@@ -207,6 +207,8 @@ version = "0.0.0"
 dependencies = [
  "io-uring",
  "libc",
+ "overkilldb-resp",
+ "overkilldb-storage",
 ]
 
 [[package]]

@@ -23,22 +23,22 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	// Protocol 2: the server speaks RESP2 only. (With the default, go-redis
-	// first tries HELLO 3 and falls back to RESP2 when it is rejected; that
-	// path is exercised below as well.)
+	// The server speaks RESP2 only. With protocol 3 (the default), go-redis
+	// first sends HELLO 3 and falls back to RESP2 when it is refused; both
+	// paths are checked. The client also identifies itself with
+	// CLIENT SETINFO on every new connection.
 	for _, protocol := range []int{2, 3} {
 		rdb := redis.NewClient(&redis.Options{
-			Addr:            *addr,
-			Protocol:        protocol,
-			DisableIdentity: true,
-			PoolSize:        16,
+			Addr:     *addr,
+			Protocol: protocol,
+			PoolSize: 16,
 		})
 		if err := check(ctx, rdb); err != nil {
 			fmt.Fprintf(os.Stderr, "FAIL go-redis (protocol %d): %v\n", protocol, err)
 			os.Exit(1)
 		}
 		_ = rdb.Close()
-		fmt.Printf("ok   go-redis (protocol %d): PING, SET, GET, DEL, pipeline, concurrent clients\n", protocol)
+		fmt.Printf("ok   go-redis (protocol %d): PING, SET, GET, DEL, SET NX PX, pipeline, concurrent clients\n", protocol)
 	}
 }
 
@@ -71,6 +71,27 @@ func check(ctx context.Context, rdb *redis.Client) error {
 	}
 	if _, err := rdb.Get(ctx, "go:key").Result(); !errors.Is(err, redis.Nil) {
 		return fmt.Errorf("GET after DEL: want redis.Nil, got %v", err)
+	}
+
+	// SET NX PX: a lock that expires.
+	if ok, err := rdb.SetNX(ctx, "go:lock", "a", 300*time.Millisecond).Result(); err != nil || !ok {
+		return fmt.Errorf("SET NX PX on a free key: %v, %v", ok, err)
+	}
+	if ok, err := rdb.SetNX(ctx, "go:lock", "b", 300*time.Millisecond).Result(); err != nil || ok {
+		return fmt.Errorf("SET NX PX on a held key: %v, %v", ok, err)
+	}
+	if ok, err := rdb.SetXX(ctx, "go:lock:none", "x", 0).Result(); err != nil || ok {
+		return fmt.Errorf("SET XX on a missing key: %v, %v", ok, err)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if _, err := rdb.Get(ctx, "go:lock").Result(); !errors.Is(err, redis.Nil) {
+		return fmt.Errorf("GET of an expired key: want redis.Nil, got %v", err)
+	}
+	if ok, err := rdb.SetNX(ctx, "go:lock", "b", time.Minute).Result(); err != nil || !ok {
+		return fmt.Errorf("SET NX PX after expiry: %v, %v", ok, err)
+	}
+	if err := rdb.Del(ctx, "go:lock").Err(); err != nil {
+		return fmt.Errorf("DEL lock: %v", err)
 	}
 
 	// A pipeline: many requests in one write, replies matched in order.

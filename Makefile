@@ -1,4 +1,4 @@
-.PHONY: baseline bench-smoke check
+.PHONY: baseline bench-smoke check check-linux
 
 # Full baseline: every target, RUNS=2, prints the table and writes raw CSV to
 # bench/results/<run-id>/. Override knobs via env, e.g. `make baseline RUNS=3`.
@@ -13,3 +13,9 @@ check:
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
+
+# The same checks inside the Linux development container, where the server and
+# its integration tests can run, followed by redis-cli and go-redis against the
+# server. Needs Docker; see docker/dev/README.md.
+check-linux:
+	docker/dev/run.sh sh -c 'make check && crates/overkilldb/tests/clients/run.sh'
