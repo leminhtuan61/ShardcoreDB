@@ -27,6 +27,19 @@ Status values:
 > is not a measurement of A1. Consequence: no claim can move past "not measured" before
 > Weeks 12–13, except what the cross-core hop checkpoint at the end of Weeks 5–7 yields.
 
+> **Note, 2026-12-20 (Week 0 complete).** PR #1 is merged and the data is in the repo under
+> `bench/baselines/`; details in the journal entry
+> [2026-12-20 — Week 0 complete](../journal/2026-12-20-week0-complete.md). This updates three
+> rows below, all still **preliminary** (local, noisy):
+> - **A2:** the incumbents' RSS-delta bytes/key depends on the key count. Over 1M, 4M, 9M and
+>   16M keys: Redis 117–145, Valkey 116–124, Dragonfly (2 threads) 124–132 B/key; one run per
+>   key count above 1M. A comparison at a single key count would be misleading.
+> - **B1:** the harness is merged. Stability over 8 runs: ops/s range 3.5%–18.8%, p99.9 range
+>   53%–263%. The stability criterion was deferred to the Linux round, not met; no definition of
+>   "stable" was adopted.
+> - **B2:** the reference is now `redis-1t` at 142,454 GET ops/s and 131,203 SET ops/s on one
+>   local core (mean of 4 runs, committed).
+
 ## A. Headline claims (from `PLAN.md` section 1)
 
 | ID | Claim (as a goal) | Evidence needed | Experiment in the plan | Status |

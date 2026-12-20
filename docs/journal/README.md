@@ -10,6 +10,7 @@ English, like every other file in the repo.
 |---|---|---|
 | [2026-12-20 — Week 0](2026-12-20-week0.md) | Week 0 (bench harness before code) | Repo + CI set up, benchmark harness, preliminary local baseline for Redis / Valkey / Dragonfly; not a single line of server code yet. |
 | [2026-12-20 — Implementation first](2026-12-20-implementation-first.md) | Plan change | Owner decision to skip benchmarking during implementation: performance exit criteria of Weeks 0–11 moved, unchanged, to one round on real Linux in Weeks 12–13; one checkpoint kept for cross-core hop cost. No new measurements. |
+| [2026-12-20 — Week 0 complete](2026-12-20-week0-complete.md) | End of Week 0, start of implementation | PR #1 merged; final local baseline (4 runs) and incumbents' memory per key now in the repo; stability criterion deferred, not met; Valkey gap unexplained; three implementation workers started in parallel. |
 
 ## Rules
 
