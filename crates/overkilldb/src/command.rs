@@ -1,9 +1,13 @@
 //! Command execution against one shard's store.
 //!
-//! Supported commands: `PING`, `GET`, `SET` (with `NX`/`XX` and
+//! Supported commands: `PING`, `GET`, `MGET`, `SET` (with `NX`/`XX` and
 //! `EX`/`PX`/`EXAT`/`PXAT`), `DEL`, and minimal `HELLO`, `COMMAND` and
 //! `CLIENT SETINFO`/`SETNAME` so that clients can complete their connection
 //! handshake.
+//!
+//! An [`Engine`] knows one shard only. Deciding which shard a key belongs to,
+//! and splitting multi-key commands between shards, is the job of
+//! [`dispatch`](crate::dispatch).
 
 use overkilldb_resp::{Request, encode};
 use overkilldb_storage::{SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore};
@@ -46,6 +50,8 @@ impl<S: ShardStore> Engine<S> {
             self.set(request, out);
         } else if name.eq_ignore_ascii_case(b"DEL") {
             self.del(request, out);
+        } else if name.eq_ignore_ascii_case(b"MGET") {
+            self.mget(request, out);
         } else if name.eq_ignore_ascii_case(b"PING") {
             match request.len() {
                 1 => encode::simple_string(out, "PONG"),
@@ -157,9 +163,33 @@ impl<S: ShardStore> Engine<S> {
         let removed = request
             .args()
             .skip(1)
-            .filter(|key| self.store.del(key, self.now_ms))
+            .filter(|key| self.del_key(key))
             .count();
         encode::integer(out, removed as i64);
+    }
+
+    /// Removes one key; `true` if it existed. This is one key's share of a
+    /// `DEL`.
+    pub fn del_key(&mut self, key: &[u8]) -> bool {
+        self.store.del(key, self.now_ms)
+    }
+
+    fn mget(&mut self, request: Request<'_, '_>, out: &mut Vec<u8>) {
+        if request.len() < 2 {
+            return wrong_arity(out, "mget");
+        }
+        encode::array_header(out, request.len() - 1);
+        for key in request.args().skip(1) {
+            self.mget_element(key, out);
+        }
+    }
+
+    /// Appends one element of an `MGET` reply: the value of `key`, or null.
+    pub fn mget_element(&mut self, key: &[u8], out: &mut Vec<u8>) {
+        match self.store.get(key, self.now_ms) {
+            Some(value) => encode::bulk_string(out, value),
+            None => encode::null(out),
+        }
     }
 }
 
@@ -242,14 +272,14 @@ fn client(request: Request<'_, '_>, out: &mut Vec<u8>) {
     }
 }
 
-fn wrong_arity(out: &mut Vec<u8>, command: &str) {
+pub(crate) fn wrong_arity(out: &mut Vec<u8>, command: &str) {
     encode::error(
         out,
         &format!("ERR wrong number of arguments for '{command}' command"),
     );
 }
 
-fn unknown_subcommand(out: &mut Vec<u8>, command: &str, sub: &[u8]) {
+pub(crate) fn unknown_subcommand(out: &mut Vec<u8>, command: &str, sub: &[u8]) {
     let mut message = String::from("ERR unknown subcommand '");
     push_sanitised(&mut message, sub, &mut { MAX_ECHO });
     message.push_str(&format!("'. Try {command} HELP."));
@@ -375,6 +405,22 @@ mod tests {
         assert_eq!(run(&mut e, &[b"DEL", b"k", b"k2", b"k", b"nope"]), ":2\r\n");
         assert_eq!(run(&mut e, &[b"DEL", b"k"]), ":0\r\n");
         assert!(e.store().is_empty());
+    }
+
+    #[test]
+    fn mget() {
+        let mut e = engine();
+        assert_eq!(run(&mut e, &[b"SET", b"a", b"1"]), "+OK\r\n");
+        assert_eq!(run(&mut e, &[b"SET", b"c", b""]), "+OK\r\n");
+        assert_eq!(
+            run(&mut e, &[b"MGET", b"a", b"b", b"c", b"a"]),
+            "*4\r\n$1\r\n1\r\n$-1\r\n$0\r\n\r\n$1\r\n1\r\n"
+        );
+        assert_eq!(run(&mut e, &[b"mget", b"b"]), "*1\r\n$-1\r\n");
+        assert_eq!(
+            run(&mut e, &[b"MGET"]),
+            "-ERR wrong number of arguments for 'mget' command\r\n"
+        );
     }
 
     #[test]

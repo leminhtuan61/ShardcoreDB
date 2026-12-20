@@ -1,0 +1,837 @@
+//! The event loop of one thread: one io_uring, one listening socket, one
+//! shard, no async runtime.
+//!
+//! I/O model (needs Linux 6.0 or later):
+//!
+//! - **Multishot accept**: one request on the listening socket produces a
+//!   completion per incoming connection. Every thread listens on the same
+//!   port with `SO_REUSEPORT`, and the kernel spreads connections over them;
+//!   a connection stays with the thread that accepted it.
+//! - **Multishot receive with a provided buffer ring**: one request per
+//!   connection; the kernel picks a buffer from the thread's [`BufRing`] for
+//!   each chunk of data and names it in the completion. The buffer is parsed
+//!   in place and handed back before the next completion is handled, so
+//!   buffers are only ever held within one loop iteration.
+//! - **Batched send**: replies are appended to a per-connection output
+//!   buffer; at the end of the iteration each connection with output gets at
+//!   most one send request. Pipelined requests therefore share one send.
+//! - **One submit per iteration**: all requests queued during an iteration
+//!   are submitted by the single `io_uring_enter` call that also waits for
+//!   the next completions. (The only exception is a full submission queue,
+//!   which forces an early submit.)
+//!
+//! # Work from other threads
+//!
+//! Requests for keys of another shard, and their results, travel in
+//! [`Batch`]es over single-producer/single-consumer rings, one ring per
+//! ordered pair of threads (see [`dispatch`](crate::dispatch)). One loop
+//! iteration is:
+//!
+//! 1. submit queued requests and wait for completions;
+//! 2. handle the completions: parse and dispatch what was received;
+//! 3. drain the incoming rings: deliver results to connections and execute
+//!    the operations other threads sent;
+//! 4. queue a send for every connection that has replies ready;
+//! 5. hand the batches filled in steps 2 and 3 to their threads.
+//!
+//! So ring work and I/O are interleaved, each thread hands over at most one
+//! batch per destination and iteration, and a full ring never blocks: the
+//! batch stays open, keeps growing and is offered again next time round.
+//!
+//! # Sleeping and waking
+//!
+//! A thread with nothing to do blocks in `io_uring_enter`. To be woken by
+//! ring work as well as by I/O, each thread owns an eventfd and keeps a read
+//! on it queued in its io_uring: a write to the eventfd then completes that
+//! read and ends the wait like any other completion. A thread that hands
+//! over a batch writes to the destination's eventfd only if the destination
+//! announced that it is going to sleep, so busy threads exchange batches
+//! without any system call; [`Waker`](crate::sys::Waker) describes the
+//! handshake that makes this free of lost wake-ups.
+//!
+//! Optionally (`Config::spin`) a thread that is waiting for results from
+//! other threads polls its rings for a bounded time before blocking, which
+//! trades CPU for skipping one sleep and wake-up per round trip.
+//!
+//! # Connection lifetime
+//!
+//! A connection slot is released only when none of its requests is
+//! outstanding in the kernel and no result is outstanding on another thread,
+//! so neither a completion nor a result ever refers to a reused slot, and an
+//! in-flight send buffer is never freed. A connection that fails or is closed
+//! by its peer while results are outstanding lingers, without its socket
+//! being read or written, until they have come back.
+
+use std::io;
+use std::mem;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use io_uring::{IoUring, cqueue, opcode, squeue, types};
+use overkilldb_resp::{Parser, encode};
+use overkilldb_spsc::{Consumer, Producer};
+use overkilldb_storage::Engine as Store;
+
+use crate::bufring::BufRing;
+use crate::dispatch::{Batch, Dispatcher};
+use crate::replies::ReplyQueue;
+use crate::server::{Config, Shared, StartError};
+use crate::session::{ProtocolError, Session};
+
+/// Preferred submission queue size. Requests beyond this within one
+/// iteration force an early submit, so this bounds batching, not the number
+/// of connections.
+pub(crate) const SQ_ENTRIES: u32 = 1024;
+/// Completion queue entries per submission queue entry. Multishot requests
+/// complete without a matching submission, so the completion queue is larger
+/// than the submission queue; anything beyond it is kept by the kernel in
+/// its overflow list, not dropped.
+const CQ_PER_SQ: u32 = 8;
+/// Smallest submission queue tried when the kernel cannot allocate the ring.
+const MIN_SQ_ENTRIES: u32 = 32;
+/// Buffer group id of the receive buffer ring.
+const RECV_GROUP: u16 = 0;
+/// An idle connection does not keep output buffers larger than this, and an
+/// emptied batch larger than this is not kept for reuse.
+const MAX_IDLE_CAPACITY: usize = 1024 * 1024;
+/// Emptied batches kept for reuse.
+const MAX_SPARE_BATCHES: usize = 64;
+
+const OP_ACCEPT: u64 = 0;
+const OP_RECV: u64 = 1;
+const OP_SEND: u64 = 2;
+const OP_WAKE: u64 = 3;
+
+/// `user_data` layout: operation in the high half, connection slot in the low
+/// half.
+fn user_data(op: u64, slot: u32) -> u64 {
+    (op << 32) | u64::from(slot)
+}
+
+/// Everything a thread needs to start; built by `Server::start`.
+pub(crate) struct Setup {
+    pub id: usize,
+    pub listener: TcpListener,
+    /// The receiving end of the ring from each other thread, with the
+    /// number of that thread.
+    pub inboxes: Vec<(usize, Consumer<Batch>)>,
+    /// The sending end of the ring to each thread; `None` for this thread.
+    pub outboxes: Vec<Option<Producer<Batch>>>,
+    pub shared: Arc<Shared>,
+}
+
+struct Conn {
+    stream: TcpStream,
+    session: Session,
+    /// Replies, in request order; its ready buffer holds what has not been
+    /// handed to the kernel yet.
+    replies: ReplyQueue,
+    /// The buffer being sent; `sending[..sent]` has been written to the
+    /// socket. Must not be touched while `send_in_flight`: the kernel holds a
+    /// pointer into it.
+    sending: Vec<u8>,
+    sent: usize,
+    send_in_flight: bool,
+    /// The multishot receive is still active in the kernel.
+    recv_armed: bool,
+    /// Stop reading; close once all replies have been sent. Set on end of
+    /// stream and after a protocol error.
+    closing: bool,
+    /// The connection failed; drop its replies and close.
+    dead: bool,
+    /// `shutdown` was called to terminate the receive.
+    shut_down: bool,
+    /// Queued in `Worker::dirty`.
+    dirty: bool,
+}
+
+impl Conn {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            session: Session::new(),
+            replies: ReplyQueue::new(),
+            sending: Vec::new(),
+            sent: 0,
+            send_in_flight: false,
+            recv_armed: false,
+            closing: false,
+            dead: false,
+            shut_down: false,
+            dirty: false,
+        }
+    }
+}
+
+pub(crate) struct Worker {
+    id: usize,
+    ring: IoUring,
+    listener: TcpListener,
+    /// Receive buffers. Leaked on purpose: the kernel may write into them
+    /// until the ring is completely torn down, which happens asynchronously
+    /// after the ring's file descriptor is closed, so there is no point at
+    /// which freeing them is known to be safe.
+    bufs: &'static mut BufRing,
+    conns: Vec<Option<Conn>>,
+    free_slots: Vec<u32>,
+    live_conns: usize,
+    /// Connections whose state changed in this iteration.
+    dirty: Vec<u32>,
+    /// Completions copied out of the ring, waiting to be handled.
+    completions: Vec<(u64, i32, u32)>,
+    /// Shared by all connections: the parser keeps no per-connection state.
+    parser: Parser,
+    /// This thread's shard and the routing of its requests.
+    dispatcher: Dispatcher<Store>,
+    inboxes: Vec<(usize, Consumer<Batch>)>,
+    outboxes: Vec<Option<Producer<Batch>>>,
+    /// Emptied batches, kept so that steady traffic allocates nothing.
+    spare: Vec<Batch>,
+    /// A batch could not be handed over because its ring was full.
+    backlog: bool,
+    shared: Arc<Shared>,
+    /// Where the kernel puts the eventfd counter when the wake-up read
+    /// completes. Leaked for the same reason as `bufs`, and never read.
+    wake_buf: *mut u64,
+    accept_armed: bool,
+    /// Accepting is suspended after running out of file descriptors or
+    /// memory; it resumes when a connection closes.
+    accept_paused: bool,
+    /// How long to poll the rings before blocking while results from other
+    /// threads are outstanding.
+    spin: Duration,
+}
+
+impl Worker {
+    /// Sets up the ring. Must be called on the thread that will run the
+    /// loop: the ring only accepts submissions from the thread that created
+    /// it.
+    pub fn new(setup: Setup, config: &Config) -> Result<Self, StartError> {
+        let bufs = BufRing::new(config.recv_buffers, config.recv_buffer_size)
+            .map_err(StartError::InvalidConfig)?;
+        let (ring, sq_entries) = build_ring(config.exact_queue_size).map_err(StartError::Uring)?;
+        if sq_entries != SQ_ENTRIES {
+            eprintln!(
+                "overkilldb: warning: thread {}: the kernel could not allocate io_uring queues \
+                 of the preferred size ({SQ_ENTRIES} submission / {} completion entries); \
+                 running with {sq_entries} / {}. This changes how much work is batched per \
+                 system call, so do not take measurements in this state \
+                 (--exact-queue-size turns it into a startup error).",
+                setup.id,
+                SQ_ENTRIES * CQ_PER_SQ,
+                sq_entries * CQ_PER_SQ,
+            );
+        }
+
+        let bufs: &'static mut BufRing = Box::leak(Box::new(bufs));
+        // SAFETY: the ring memory is `entries` descriptors long and, being
+        // leaked, stays valid for as long as the io_uring instance exists.
+        unsafe {
+            ring.submitter()
+                .register_buf_ring_with_flags(
+                    bufs.ring_addr() as u64,
+                    bufs.entries(),
+                    RECV_GROUP,
+                    0,
+                )
+                .map_err(StartError::Uring)?;
+        }
+
+        let threads = setup.outboxes.len();
+        Ok(Self {
+            id: setup.id,
+            ring,
+            listener: setup.listener,
+            bufs,
+            conns: Vec::new(),
+            free_slots: Vec::new(),
+            live_conns: 0,
+            dirty: Vec::new(),
+            completions: Vec::new(),
+            parser: Parser::new(),
+            dispatcher: Dispatcher::new(setup.id, threads, Store::new()),
+            inboxes: setup.inboxes,
+            outboxes: setup.outboxes,
+            spare: Vec::new(),
+            backlog: false,
+            shared: setup.shared,
+            wake_buf: Box::leak(Box::new(0u64)),
+            accept_armed: false,
+            accept_paused: false,
+            spin: config.spin,
+        })
+    }
+
+    /// Runs the event loop until the server is stopped (`Ok`) or an
+    /// unrecoverable error occurs.
+    pub fn run(&mut self) -> io::Result<()> {
+        self.arm_accept()?;
+        self.arm_wake()?;
+        loop {
+            if self.shared.stopping() {
+                return Ok(());
+            }
+            // Do not block if there is something to do right away:
+            // completions already reaped (a full submission queue forces an
+            // early submit), or a batch that did not fit into its ring.
+            let block = self.completions.is_empty() && !self.backlog && self.prepare_to_block();
+            let result = self.ring.submit_and_wait(usize::from(block));
+            if block {
+                self.shared.wakers[self.id].end_sleep();
+            }
+            match result {
+                Ok(_) => {}
+                // EINTR: interrupted by a signal. EBUSY: the kernel wants
+                // completions reaped before it accepts more submissions.
+                Err(error) if is_retryable(&error) => {}
+                Err(error) => return Err(error),
+            }
+            self.reap();
+            // A coarse clock: read once per iteration, so every command
+            // executed in it sees the same time and none of them pays for a
+            // clock read.
+            self.dispatcher.set_now_ms(unix_time_ms());
+
+            let mut batch = mem::take(&mut self.completions);
+            for (user_data, result, flags) in batch.drain(..) {
+                let slot = user_data as u32;
+                match user_data >> 32 {
+                    OP_ACCEPT => self.on_accept(result, flags)?,
+                    OP_RECV => self.on_recv(slot, result, flags)?,
+                    OP_SEND => self.on_send(slot, result),
+                    OP_WAKE => self.on_wake(result)?,
+                    op => unreachable!("completion for unknown operation {op}"),
+                }
+            }
+            if self.completions.is_empty() {
+                // Keep the allocation for the next iteration.
+                self.completions = batch;
+            }
+
+            self.drain_inboxes();
+
+            let mut dirty = mem::take(&mut self.dirty);
+            for slot in dirty.drain(..) {
+                self.advance(slot)?;
+            }
+            self.dirty = dirty;
+
+            self.flush_outboxes();
+        }
+    }
+
+    /// Decides whether the thread may block waiting for completions, and if
+    /// so announces it to the other threads.
+    fn prepare_to_block(&mut self) -> bool {
+        if !self.spin.is_zero() && self.dispatcher.awaiting() > 0 {
+            // Results are on their way: watch for them for a while before
+            // paying for a sleep and a wake-up.
+            let deadline = Instant::now() + self.spin;
+            loop {
+                if self.has_ring_work() {
+                    return false;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        // The other half of this handshake is `Waker::wake_if_sleeping`,
+        // called after publishing a batch: either that thread sees the flag
+        // set here, or the check below sees its batch.
+        let waker = &self.shared.wakers[self.id];
+        waker.begin_sleep();
+        if self.has_ring_work() || self.shared.stopping() {
+            waker.end_sleep();
+            return false;
+        }
+        true
+    }
+
+    fn has_ring_work(&self) -> bool {
+        self.inboxes.iter().any(|(_, inbox)| !inbox.is_empty())
+    }
+
+    /// Copies all available completions out of the ring.
+    fn reap(&mut self) {
+        let completions = self.ring.completion();
+        self.completions
+            .extend(completions.map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags())));
+    }
+
+    /// Queues a request; it is submitted by the next `io_uring_enter`.
+    ///
+    /// # Safety
+    ///
+    /// Any memory the request refers to must stay valid, and must not be
+    /// accessed in a way that conflicts with the kernel's use of it, until
+    /// the request's final completion has been reaped.
+    unsafe fn push(&mut self, sqe: squeue::Entry) -> io::Result<()> {
+        loop {
+            // SAFETY: guaranteed by the caller.
+            if unsafe { self.ring.submission().push(&sqe) }.is_ok() {
+                return Ok(());
+            }
+            // The submission queue is full: submit what is queued. Reaping
+            // makes room in the completion queue in case the kernel refused
+            // because it is backed up (EBUSY).
+            match self.ring.submit() {
+                Ok(_) => {}
+                Err(error) if is_retryable(&error) => self.reap(),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn arm_accept(&mut self) -> io::Result<()> {
+        let fd = types::Fd(self.listener.as_raw_fd());
+        let sqe = opcode::AcceptMulti::new(fd)
+            .build()
+            .user_data(user_data(OP_ACCEPT, 0));
+        self.accept_armed = true;
+        self.accept_paused = false;
+        // SAFETY: the request carries no pointers (the peer address is not
+        // requested).
+        unsafe { self.push(sqe) }
+    }
+
+    /// Queues the read on this thread's eventfd that turns a wake-up from
+    /// another thread into a completion.
+    fn arm_wake(&mut self) -> io::Result<()> {
+        let fd = types::Fd(self.shared.wakers[self.id].fd());
+        let sqe = opcode::Read::new(fd, self.wake_buf.cast::<u8>(), 8)
+            .build()
+            .user_data(user_data(OP_WAKE, 0));
+        // SAFETY: the request writes 8 bytes to `wake_buf`, a leaked `u64`
+        // that nothing else reads or writes. The eventfd stays open at least
+        // as long as this worker, which holds `shared`.
+        unsafe { self.push(sqe) }
+    }
+
+    fn on_wake(&mut self, result: i32) -> io::Result<()> {
+        // The completion itself is the wake-up: the loop goes on to drain
+        // the rings. All that is left to do is to wait for the next one.
+        if result < 0 && !matches!(-result, libc::EINTR | libc::EAGAIN) {
+            return Err(io::Error::from_raw_os_error(-result));
+        }
+        self.arm_wake()
+    }
+
+    fn arm_recv(&mut self, slot: u32) -> io::Result<()> {
+        let conn = self.conns[slot as usize].as_mut().expect("live connection");
+        let fd = types::Fd(conn.stream.as_raw_fd());
+        let sqe = opcode::RecvMulti::new(fd, RECV_GROUP)
+            .build()
+            .user_data(user_data(OP_RECV, slot));
+        conn.recv_armed = true;
+        // SAFETY: the request carries no pointers of its own. The kernel
+        // writes received data into buffers of the registered ring, which is
+        // never freed, and only into buffers currently published in it; those
+        // are not accessed by this process until a completion hands them back
+        // (see `on_recv`).
+        unsafe { self.push(sqe) }
+    }
+
+    fn on_accept(&mut self, result: i32, flags: u32) -> io::Result<()> {
+        if !cqueue::more(flags) {
+            self.accept_armed = false;
+        }
+        if result >= 0 {
+            // SAFETY: `result` is a file descriptor just created by the
+            // kernel for this accept; nothing else owns it.
+            let stream = unsafe { TcpStream::from_raw_fd(result) };
+            // Replies are written in one send per batch, so there is nothing
+            // for Nagle's algorithm to coalesce; it would only add latency.
+            let _ = stream.set_nodelay(true);
+            let slot = self.insert(Conn::new(stream));
+            self.arm_recv(slot)?;
+        } else {
+            match -result {
+                // The connection went away before it was accepted, or the
+                // request was interrupted: nothing to do but accept again.
+                libc::ECONNABORTED | libc::EINTR | libc::EAGAIN => {}
+                libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM => {
+                    let error = io::Error::from_raw_os_error(-result);
+                    eprintln!("overkilldb: cannot accept a connection: {error}");
+                    // Re-arming right away would fail the same way and spin.
+                    // If this thread holds connections, wait for one of them
+                    // to close.
+                    self.accept_paused = self.live_conns > 0;
+                }
+                errno => return Err(io::Error::from_raw_os_error(errno)),
+            }
+        }
+        if !self.accept_armed && !self.accept_paused {
+            self.arm_accept()?;
+        }
+        Ok(())
+    }
+
+    fn on_recv(&mut self, slot: u32, result: i32, flags: u32) -> io::Result<()> {
+        let conn = self.conns[slot as usize].as_mut().expect("live connection");
+        if !cqueue::more(flags) {
+            conn.recv_armed = false;
+        }
+        if result > 0 {
+            match cqueue::buffer_select(flags) {
+                Some(bid) => {
+                    // SAFETY: this completion selected buffer `bid` from the
+                    // registered ring and is redeemed exactly once, here.
+                    let data = unsafe { self.bufs.take(bid, result as usize) };
+                    if !conn.closing && !conn.dead {
+                        let dispatcher = &mut self.dispatcher;
+                        let replies = &mut conn.replies;
+                        let fed = conn.session.feed(data, &mut self.parser, |request, raw| {
+                            dispatcher.dispatch(slot, replies, request, raw);
+                        });
+                        if let Err(ProtocolError(message)) = fed {
+                            // Queued behind the replies to the requests that
+                            // came before the invalid one.
+                            encode::error(conn.replies.local(), &message);
+                            conn.closing = true;
+                        }
+                    }
+                    self.bufs.recycle(bid);
+                }
+                // Data without a buffer cannot happen with buffer selection.
+                None => conn.dead = true,
+            }
+        } else if result == 0 {
+            // End of stream. Replies to requests already received are still
+            // sent, since the peer may have closed only its sending side.
+            conn.closing = true;
+        } else {
+            match -result {
+                // ENOBUFS: every buffer was in use when data arrived. They
+                // are all recycled by the time the receive is re-armed below
+                // and submitted.
+                libc::ENOBUFS | libc::EINTR | libc::EAGAIN => {}
+                _ => conn.dead = true,
+            }
+        }
+        if !conn.recv_armed && !conn.closing && !conn.dead {
+            self.arm_recv(slot)?;
+        }
+        self.mark_dirty(slot);
+        Ok(())
+    }
+
+    fn on_send(&mut self, slot: u32, result: i32) {
+        let conn = self.conns[slot as usize].as_mut().expect("live connection");
+        conn.send_in_flight = false;
+        match result {
+            1.. => conn.sent += result as usize,
+            // Retried by `advance`.
+            _ if matches!(-result, libc::EINTR | libc::EAGAIN) => {}
+            _ => conn.dead = true,
+        }
+        self.mark_dirty(slot);
+    }
+
+    fn mark_dirty(&mut self, slot: u32) {
+        let conn = self.conns[slot as usize].as_mut().expect("live connection");
+        if !conn.dirty {
+            conn.dirty = true;
+            self.dirty.push(slot);
+        }
+    }
+
+    /// Takes the batches other threads have handed over: delivers the
+    /// results in them to this thread's connections and executes their
+    /// operations on this thread's shard.
+    fn drain_inboxes(&mut self) {
+        let Self {
+            inboxes,
+            dispatcher,
+            conns,
+            dirty,
+            spare,
+            ..
+        } = self;
+        for (from, inbox) in inboxes {
+            // At most a ring's worth per iteration, so that a thread that
+            // keeps producing cannot keep this one away from its I/O.
+            for _ in 0..inbox.capacity() {
+                let Some(mut batch) = inbox.pop() else {
+                    break;
+                };
+                dispatcher.receive(*from, &mut batch, |ticket, body| {
+                    // The connection is still there: a slot is not released
+                    // while results are outstanding.
+                    let Some(conn) = conns.get_mut(ticket.conn as usize).and_then(Option::as_mut)
+                    else {
+                        debug_assert!(false, "result for a released connection");
+                        return;
+                    };
+                    conn.replies.complete(ticket.slot, ticket.part, body);
+                    if !conn.dirty {
+                        conn.dirty = true;
+                        dirty.push(ticket.conn);
+                    }
+                });
+                if spare.len() < MAX_SPARE_BATCHES && batch.allocated_bytes() <= MAX_IDLE_CAPACITY {
+                    spare.push(batch);
+                }
+            }
+        }
+    }
+
+    /// Hands every non-empty outgoing batch to its thread, waking the thread
+    /// if it sleeps. A batch whose ring is full stays where it is.
+    fn flush_outboxes(&mut self) {
+        self.backlog = false;
+        for (to, outbox) in self.outboxes.iter_mut().enumerate() {
+            let Some(outbox) = outbox else {
+                continue;
+            };
+            let open = self.dispatcher.outgoing_mut(to);
+            if open.is_empty() {
+                continue;
+            }
+            let batch = mem::replace(open, self.spare.pop().unwrap_or_default());
+            match outbox.send(batch) {
+                Ok(()) => self.shared.wakers[to].wake_if_sleeping(),
+                Err(batch) => {
+                    // Put it back; the empty replacement goes back to the
+                    // pool. The loop does not block while this is pending.
+                    let replacement = mem::replace(self.dispatcher.outgoing_mut(to), batch);
+                    self.spare.push(replacement);
+                    self.backlog = true;
+                }
+            }
+        }
+    }
+
+    /// Moves a connection forward after its state changed: starts the next
+    /// send if there is output and none is in flight, and closes the
+    /// connection once it is finished and idle.
+    fn advance(&mut self, slot: u32) -> io::Result<()> {
+        let conn = self.conns[slot as usize].as_mut().expect("live connection");
+        conn.dirty = false;
+        if conn.send_in_flight {
+            // Its completion will bring us back here.
+            return Ok(());
+        }
+
+        if conn.dead {
+            conn.replies.ready_mut().clear();
+            conn.sending.clear();
+            conn.sent = 0;
+        } else {
+            if conn.sent == conn.sending.len() {
+                // Everything was sent: the ready replies become the next
+                // buffer to send, and the old buffer is reused for output.
+                conn.sending.clear();
+                conn.sent = 0;
+                if conn.sending.capacity() > MAX_IDLE_CAPACITY {
+                    conn.sending = Vec::new();
+                }
+                mem::swap(&mut conn.sending, conn.replies.ready_mut());
+            }
+            let rest = &conn.sending[conn.sent..];
+            if !rest.is_empty() {
+                let fd = types::Fd(conn.stream.as_raw_fd());
+                let len = u32::try_from(rest.len()).unwrap_or(u32::MAX);
+                let sqe = opcode::Send::new(fd, rest.as_ptr(), len)
+                    .build()
+                    .user_data(user_data(OP_SEND, slot));
+                conn.send_in_flight = true;
+                // SAFETY: the request points into `conn.sending`. While
+                // `send_in_flight` is set, `sending` is neither modified nor
+                // dropped: `advance` returns early above, `on_send` only
+                // clears the flag once the completion has arrived, the slot
+                // is released only when the flag is clear, and `Drop` leaks
+                // the buffer of a send still in flight. Moving the `Conn`
+                // (when `conns` grows) does not move the heap buffer.
+                return unsafe { self.push(sqe) };
+            }
+        }
+
+        // Nothing to send and nothing in flight.
+        if !conn.dead && !conn.closing {
+            return Ok(());
+        }
+        let settled = conn.replies.is_settled();
+        if !conn.dead && !settled {
+            // Closing, but replies to requests already received are still
+            // being produced by other threads. Their arrival brings us back
+            // here.
+            return Ok(());
+        }
+        if conn.recv_armed {
+            // Make the multishot receive complete so that no request refers
+            // to this slot when it is released.
+            if !conn.shut_down {
+                conn.shut_down = true;
+                let _ = conn.stream.shutdown(Shutdown::Both);
+            }
+        } else if settled {
+            self.remove(slot);
+            if self.accept_paused {
+                self.arm_accept()?;
+            }
+        }
+        // Otherwise the connection is dead but results for it are still on
+        // their way: the slot is kept until the last one has arrived, so that
+        // none of them can reach a connection that reused the slot.
+        Ok(())
+    }
+
+    fn insert(&mut self, conn: Conn) -> u32 {
+        self.live_conns += 1;
+        match self.free_slots.pop() {
+            Some(slot) => {
+                self.conns[slot as usize] = Some(conn);
+                slot
+            }
+            None => {
+                let slot = u32::try_from(self.conns.len()).expect("fewer than 2^32 connections");
+                self.conns.push(Some(conn));
+                slot
+            }
+        }
+    }
+
+    /// Releases a slot; dropping the connection closes its socket.
+    fn remove(&mut self, slot: u32) {
+        let conn = self.conns[slot as usize].take().expect("live connection");
+        debug_assert!(!conn.send_in_flight && !conn.recv_armed && conn.replies.is_settled());
+        self.live_conns -= 1;
+        self.free_slots.push(slot);
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // The kernel may still read a buffer whose send is in flight: tearing
+        // down the ring cancels requests asynchronously. Leak those buffers
+        // rather than free memory the kernel can still touch.
+        for conn in self.conns.iter_mut().flatten() {
+            if conn.send_in_flight {
+                mem::forget(mem::take(&mut conn.sending));
+            }
+        }
+    }
+}
+
+/// Creates the ring; returns it with the size of its submission queue.
+///
+/// The kernel backs each queue with one contiguous allocation, which can fail
+/// with `ENOMEM` when memory is fragmented even though plenty is free. Queue
+/// sizes only affect batching (a full submission queue is submitted early, and
+/// completions beyond the completion queue wait in the kernel), so unless
+/// `exact` is set, smaller queues are tried: a smaller ring is better than
+/// not starting. The caller reports it, because it does change how the
+/// server performs.
+fn build_ring(exact: bool) -> io::Result<(IoUring, u32)> {
+    with_fallback(exact, |sq_entries| {
+        // `SINGLE_ISSUER` arrived in Linux 6.0, the same release as multishot
+        // receive, so an older kernel fails here with a clear error instead of
+        // misbehaving later.
+        IoUring::builder()
+            .setup_single_issuer()
+            .setup_coop_taskrun()
+            .setup_cqsize(sq_entries * CQ_PER_SQ)
+            .build(sq_entries)
+    })
+}
+
+/// Calls `build` with the preferred submission queue size and, unless
+/// `exact`, with ever smaller sizes for as long as it fails with `ENOMEM`.
+/// Returns what was built and the size that worked.
+fn with_fallback<T>(
+    exact: bool,
+    mut build: impl FnMut(u32) -> io::Result<T>,
+) -> io::Result<(T, u32)> {
+    let mut sq_entries = SQ_ENTRIES;
+    loop {
+        match build(sq_entries) {
+            Err(error)
+                if error.raw_os_error() == Some(libc::ENOMEM)
+                    && sq_entries > MIN_SQ_ENTRIES
+                    && !exact =>
+            {
+                sq_entries /= 2;
+            }
+            result => return result.map(|built| (built, sq_entries)),
+        }
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+fn is_retryable(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EINTR | libc::EBUSY))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn out_of_memory() -> io::Error {
+        io::Error::from_raw_os_error(libc::ENOMEM)
+    }
+
+    #[test]
+    fn the_preferred_queue_size_is_used_when_it_can_be_allocated() {
+        let mut tried = Vec::new();
+        let built = with_fallback(false, |entries| {
+            tried.push(entries);
+            Ok(())
+        });
+        assert_eq!(built.unwrap().1, SQ_ENTRIES);
+        assert_eq!(tried, [SQ_ENTRIES]);
+    }
+
+    #[test]
+    fn smaller_queues_are_tried_when_memory_is_short() {
+        let built = with_fallback(false, |entries| {
+            if entries > SQ_ENTRIES / 4 {
+                Err(out_of_memory())
+            } else {
+                Ok(entries)
+            }
+        });
+        assert_eq!(built.unwrap(), (SQ_ENTRIES / 4, SQ_ENTRIES / 4));
+
+        // Down to the minimum, and no further.
+        let mut tried = Vec::new();
+        let built = with_fallback(false, |entries| {
+            tried.push(entries);
+            Err::<(), _>(out_of_memory())
+        });
+        assert_eq!(built.unwrap_err().raw_os_error(), Some(libc::ENOMEM));
+        assert_eq!(tried.first(), Some(&SQ_ENTRIES));
+        assert_eq!(tried.last(), Some(&MIN_SQ_ENTRIES));
+    }
+
+    #[test]
+    fn exact_queue_size_makes_a_failed_allocation_an_error() {
+        let mut tried = Vec::new();
+        let built = with_fallback(true, |entries| {
+            tried.push(entries);
+            Err::<(), _>(out_of_memory())
+        });
+        assert_eq!(built.unwrap_err().raw_os_error(), Some(libc::ENOMEM));
+        assert_eq!(tried, [SQ_ENTRIES]);
+    }
+
+    #[test]
+    fn other_errors_are_not_retried() {
+        let mut tried = 0;
+        let built = with_fallback(false, |_| {
+            tried += 1;
+            Err::<(), _>(io::Error::from_raw_os_error(libc::EPERM))
+        });
+        assert_eq!(built.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        assert_eq!(tried, 1);
+    }
+}

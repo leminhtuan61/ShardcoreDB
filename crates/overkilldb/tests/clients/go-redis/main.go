@@ -1,4 +1,4 @@
-// Checks PING, SET, GET and DEL against a running server through go-redis.
+// Checks PING, SET, GET, MGET and DEL against a running server through go-redis.
 //
 //	go run . -addr 127.0.0.1:6379
 package main
@@ -38,7 +38,7 @@ func main() {
 			os.Exit(1)
 		}
 		_ = rdb.Close()
-		fmt.Printf("ok   go-redis (protocol %d): PING, SET, GET, DEL, SET NX PX, pipeline, concurrent clients\n", protocol)
+		fmt.Printf("ok   go-redis (protocol %d): PING, SET, GET, MGET, DEL, SET NX PX, pipeline, concurrent clients\n", protocol)
 	}
 }
 
@@ -94,22 +94,65 @@ func check(ctx context.Context, rdb *redis.Client) error {
 		return fmt.Errorf("DEL lock: %v", err)
 	}
 
+	// Multi-key commands. With several server threads the keys are spread
+	// over shards, so the replies are gathered from more than one thread.
+	const multi = 64
+	keys := make([]string, 0, multi+1)
+	for i := 0; i < multi; i++ {
+		key := fmt.Sprintf("go:multi:%d", i)
+		keys = append(keys, key)
+		if err := rdb.Set(ctx, key, i, 0).Err(); err != nil {
+			return fmt.Errorf("SET %s: %v", key, err)
+		}
+	}
+	keys = append(keys, "go:multi:missing")
+	values, err := rdb.MGet(ctx, keys...).Result()
+	if err != nil || len(values) != multi+1 {
+		return fmt.Errorf("MGET: %d values, %v", len(values), err)
+	}
+	for i, value := range values[:multi] {
+		if value != fmt.Sprint(i) {
+			return fmt.Errorf("MGET value %d: %v", i, value)
+		}
+	}
+	if values[multi] != nil {
+		return fmt.Errorf("MGET of a missing key: %v", values[multi])
+	}
+	if removed, err := rdb.Del(ctx, keys...).Result(); err != nil || removed != multi {
+		return fmt.Errorf("multi-key DEL: %d, %v", removed, err)
+	}
+	if values, err := rdb.MGet(ctx, keys...).Result(); err != nil || len(values) != multi+1 || values[0] != nil || values[multi-1] != nil {
+		return fmt.Errorf("MGET after DEL: %v, %v", values, err)
+	}
+
 	// A pipeline: many requests in one write, replies matched in order.
 	pipe := rdb.Pipeline()
 	const n = 1000
 	gets := make([]*redis.StringCmd, n)
+	mgets := make([]*redis.SliceCmd, n)
+	dels := make([]*redis.IntCmd, n)
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("go:pipe:%d", i)
+		other := fmt.Sprintf("go:pipe:other:%d", i)
 		pipe.Set(ctx, key, i, 0)
 		gets[i] = pipe.Get(ctx, key)
-		pipe.Del(ctx, key)
+		pipe.Set(ctx, other, -i, 0)
+		mgets[i] = pipe.MGet(ctx, other, "go:pipe:missing", key)
+		dels[i] = pipe.Del(ctx, key, other, "go:pipe:missing")
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("pipeline: %v", err)
 	}
-	for i, get := range gets {
-		if value, err := get.Int(); err != nil || value != i {
+	for i := 0; i < n; i++ {
+		if value, err := gets[i].Int(); err != nil || value != i {
 			return fmt.Errorf("pipeline GET %d: %d, %v", i, value, err)
+		}
+		values, err := mgets[i].Result()
+		if err != nil || len(values) != 3 || values[0] != fmt.Sprint(-i) || values[1] != nil || values[2] != fmt.Sprint(i) {
+			return fmt.Errorf("pipeline MGET %d: %v, %v", i, values, err)
+		}
+		if removed, err := dels[i].Result(); err != nil || removed != 2 {
+			return fmt.Errorf("pipeline DEL %d: %d, %v", i, removed, err)
 		}
 	}
 

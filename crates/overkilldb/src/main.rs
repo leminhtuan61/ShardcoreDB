@@ -18,16 +18,26 @@ Usage: overkilldb [OPTIONS]
 Options:
       --bind <ADDR>              Address to listen on [default: 127.0.0.1]
       --port <PORT>              Port to listen on; 0 picks a free port [default: 6379]
-      --recv-buffers <N>         Number of receive buffers shared by all connections;
-                                 a power of two up to 32768 [default: 1024]
+      --threads <N>              Number of threads, each owning one shard of the keys
+                                 [default: one per available core]
+      --no-pin                   Do not pin threads to cores
+      --recv-buffers <N>         Number of receive buffers per thread, shared by its
+                                 connections; a power of two up to 32768 [default: 1024]
       --recv-buffer-size <BYTES> Size of each receive buffer [default: 16384]
+      --ring-capacity <N>        Capacity, in batches, of the ring between each pair of
+                                 threads [default: 64]
+      --spin-us <MICROS>         How long a thread waiting for results from other threads
+                                 polls for them before it sleeps [default: 0]
+      --exact-queue-size         Fail to start, instead of running with smaller io_uring
+                                 queues, if the kernel cannot allocate the preferred
+                                 size; use it when measuring performance
   -h, --help                     Print this help
   -V, --version                  Print the version
 ";
 
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
-    use overkilldb::server::Server;
+    use overkilldb::server::{self, Server};
 
     let config = match parse_args(std::env::args().skip(1)) {
         Ok(Some(config)) => config,
@@ -38,7 +48,11 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut server = match Server::bind(&config) {
+    // Before any thread exists, so that all of them inherit the mask and
+    // the signals can be picked up by the thread started below.
+    server::block_termination_signals();
+
+    let server = match Server::start(&config) {
         Ok(server) => server,
         Err(error) => {
             eprintln!("overkilldb: {error}");
@@ -50,20 +64,33 @@ fn main() -> ExitCode {
         }
     };
     // Tools that start the server on port 0 read the address from this line.
-    match server.local_addr() {
-        Ok(addr) => println!(
-            "overkilldb {} listening on {addr}",
-            env!("CARGO_PKG_VERSION")
-        ),
-        Err(error) => {
-            eprintln!("overkilldb: {error}");
-            return ExitCode::FAILURE;
-        }
+    println!(
+        "overkilldb {} with {} thread{} listening on {}",
+        env!("CARGO_PKG_VERSION"),
+        server.threads(),
+        if server.threads() == 1 { "" } else { "s" },
+        server.local_addr()
+    );
+
+    let shutdown = server.shutdown_handle();
+    let signals = std::thread::Builder::new()
+        .name("overkilldb-signals".to_owned())
+        .spawn(move || {
+            server::wait_for_termination_signal();
+            shutdown.shutdown();
+        });
+    if let Err(error) = signals {
+        eprintln!("overkilldb: cannot start the signal thread: {error}");
+        return ExitCode::FAILURE;
     }
 
-    let Err(error) = server.run();
-    eprintln!("overkilldb: event loop failed: {error}");
-    ExitCode::FAILURE
+    match server.wait() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("overkilldb: event loop failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Parses the command line. `Ok(None)` means the request was answered
@@ -74,6 +101,7 @@ fn parse_args(
 ) -> Result<Option<overkilldb::server::Config>, String> {
     use std::net::{IpAddr, SocketAddr};
     use std::str::FromStr;
+    use std::time::Duration;
 
     fn value<T: FromStr>(option: &str, value: Option<String>) -> Result<T, String> {
         let value = value.ok_or_else(|| format!("{option} needs a value"))?;
@@ -89,8 +117,18 @@ fn parse_args(
         match option.as_str() {
             "--bind" => ip = value::<IpAddr>(&option, args.next())?,
             "--port" => port = value(&option, args.next())?,
+            "--threads" => {
+                config.threads = value(&option, args.next())?;
+                if config.threads == 0 {
+                    return Err("--threads must be at least 1".to_owned());
+                }
+            }
+            "--no-pin" => config.pin = false,
             "--recv-buffers" => config.recv_buffers = value(&option, args.next())?,
             "--recv-buffer-size" => config.recv_buffer_size = value(&option, args.next())?,
+            "--ring-capacity" => config.ring_capacity = value(&option, args.next())?,
+            "--spin-us" => config.spin = Duration::from_micros(value(&option, args.next())?),
+            "--exact-queue-size" => config.exact_queue_size = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return Ok(None);

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs PING, SET, GET and DEL through redis-cli against a running server and
-# compares the output.
+# Runs PING, SET, GET, MGET and DEL through redis-cli against a running server
+# and compares the output.
 #
 #   redis-cli.sh <host> <port>
 set -euo pipefail
@@ -15,7 +15,8 @@ check() {
   shift
   actual="$(redis-cli -h "$host" -p "$port" "$@" 2>&1)" || true
   if [[ "$actual" == "$expected" ]]; then
-    echo "ok   redis-cli $*  ->  ${actual:-(empty)}"
+    actual="${actual//$'\n'/ }"
+    echo "ok   redis-cli ${*:0:120}  ->  ${actual:0:120}"
   else
     echo "FAIL redis-cli $*  ->  '$actual', expected '$expected'"
     failures=$((failures + 1))
@@ -39,6 +40,19 @@ sleep 0.4
 check "" GET lock
 check "OK" SET lock owner-b NX EX 100
 check "1" DEL lock
+
+# Multi-key commands. With several server threads the keys are spread over
+# shards, so these are gathered from more than one thread.
+keys=()
+for i in $(seq 1 32); do
+  keys+=("multi:$i")
+  check "OK" SET "multi:$i" "value-$i"
+done
+expected="$(for i in $(seq 1 32); do echo "value-$i"; done)"
+check "$expected" MGET "${keys[@]}"
+check $'value-7\n\nvalue-7\nvalue-30' MGET multi:7 multi:missing multi:7 multi:30
+check "32" DEL "${keys[@]}" multi:missing multi:1
+check "$(for _ in $(seq 1 32); do echo; done)" MGET "${keys[@]}"
 
 # What redis-cli itself asks for when it starts in interactive mode.
 check "" COMMAND DOCS
