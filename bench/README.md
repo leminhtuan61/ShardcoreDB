@@ -1,6 +1,7 @@
 # Benchmark harness
 
-One command runs every target and prints the baseline table:
+A reproducible benchmark harness for Redis-compatible servers. One command runs every target
+and prints the baseline table:
 
 ```sh
 make baseline          # = ./bench/run.sh, RUNS=2 by default
@@ -43,8 +44,8 @@ The `client CPU` column is the CPU memtier used divided by the cores it was give
 more `summary.md` prints a warning: the client is then the bottleneck and the row measures
 memtier, not the server.
 
-`results.csv` has no mean latency column on purpose. In about 1 run in 10 (17 of 157 in this
-environment) memtier 2.6.2 records a latency sample pinned at its histogram ceiling,
+`results.csv` has no mean latency column on purpose. In about 1 run in 10 (19 of the 166
+rows in the committed CSVs under `baselines/`, load steps included) memtier 2.6.2 records a latency sample pinned at its histogram ceiling,
 603,979.775 ms — longer than the whole 30 s test, so it cannot be a real response time. That
 one sample inflates memtier's reported average to as much as 645 ms while p50/p99/p99.9 are
 unaffected. The CSV carries `max_ms` instead and `summary.md` warns when a run hits the
@@ -58,9 +59,9 @@ every flag is in [`docker-compose.yml`](docker-compose.yml). Defaults for an 8-C
 
 | Target | Image | Server cpuset | Thread setting | Why it is there |
 |---|---|---|---|---|
-| `redis-1t` | `redis:8.12.2` | `0` (1 core) | `io-threads 1` (Redis default) | stock single-threaded Redis; the reference for the week 1–2 exit "memtier 1 core ≥ Redis single-thread" |
+| `redis-1t` | `redis:8.12.2` | `0` (1 core) | `io-threads 1` (Redis default) | stock single-threaded Redis; the single-core reference |
 | `redis` | `redis:8.12.2` | `0-1` (2 cores) | `io-threads 3` (cores + 1) | Redis tuned for the same core budget as the others |
-| `valkey` | `valkey/valkey:9.2.2` | `0-1` (2 cores) | `io-threads 2` (= cores) | Valkey with I/O threads, as PLAN week 0 asks |
+| `valkey` | `valkey/valkey:9.2.2` | `0-1` (2 cores) | `io-threads 2` (= cores) | Valkey with its I/O threads enabled |
 | `dragonfly` | `dragonflydb/dragonfly:v2.2.1` | `0-1` (2 cores) | `--proactor_threads=2` (= cores) | one shard thread per core |
 | client | `redislabs/memtier_benchmark:2.6.2` | `2-7` (6 cores) | 6 threads × 25 connections = 150 | |
 
@@ -81,7 +82,7 @@ and `redis-1t` the first server core only.
 | `SERVER_CPUS` / `CLIENT_CPUS` | first quarter / the rest | cpusets, e.g. `0-1` and `2-7` |
 | `REDIS_IO_THREADS` / `VALKEY_IO_THREADS` / `DRAGONFLY_THREADS` | cores + 1 / cores / cores | see "Tuning the incumbents" |
 
-To add a target (OverkillDB itself in weeks 1–2): add a service to `docker-compose.yml` and
+To add a target (for example OverkillDB itself): add a service to `docker-compose.yml` and
 one line each to `port_of`, `cpus_of` and `threads_of` in `run.sh`.
 
 ## Local baseline, 2026-12-20
@@ -139,21 +140,21 @@ These are **not reference numbers**. Counting all four invocations of the same c
   rest). p50 is repeatable. p99 and p99.9 are not: at these percentiles a 30 s run in a
   laptop VM is dominated by scheduling hiccups of the VM and host.
 - **Redis versus Dragonfly cannot be ranked from this data.** Their order flipped between
-  runs: on `get` Redis was ahead in 6 of 8 runs, on `set` Dragonfly in 7 of 8, on `mixed` 4
-  each, and their run ranges overlap in every test.
+  runs: on `get` Redis was ahead in 6 of 8 runs, on `set` Dragonfly in 7 of 8, on `mixed` Redis
+  in 5 of 8, and their run ranges overlap in every test.
 - Why it is noisy: the VM's vCPUs are host threads that macOS schedules across 6 performance
   and 2 efficiency cores, so "pinned to cpu 0-1" is only pinning inside the VM; client and
   server share one machine, one kernel and the loopback path; and other macOS processes
   compete for the same cores.
 
-Proposed, for the owner to decide, as the measurable meaning of "stable" in the week 0 exit:
+A proposed, not yet adopted, definition of when a set of runs counts as "stable":
 
 - **Local runs**: with at least 4 runs per target and test, every run's ops/s is within ±10%
   of the median, and every p50 within ±5%. p99 and p99.9 are recorded but not gated locally.
   Two targets count as different locally only if their ops/s run ranges do not overlap.
   Against this rule `baseline-c` + `baseline-d` pass; `baseline-a` + `baseline-b` fail, on
   Valkey only (one run 15% low on `get`, another 15% low on `set`).
-- **Dedicated Linux hardware** (weeks 12–13): ops/s within ±3% and p99.9 within ±15% of the
+- **Dedicated Linux hardware**: ops/s within ±3% and p99.9 within ±15% of the
   median over at least 5 runs — thresholds to be confirmed once there is data from such a
   machine.
 
@@ -168,12 +169,12 @@ Every key is 16B, every value 32B, every key has a TTL. Single run per key count
 | 1,000,000 | 118 | 124 | 132 |
 | 4,000,000 | 117 | 124 | 132 |
 | 9,000,000 | 145 | 116 | 124 |
-| 16,000,000 | 117 | 124 | 132 |
+| 16,000,000 | 117 | 124 | 131 |
 
 Bytes per key. Sources: `baseline-c`/`-d` for 1M, `experiments/mem-*` for the rest.
 
-- Fixed per-thread or start-up costs do not explain the numbers: the figure is the same at
-  1M, 4M and 16M keys.
+- Fixed per-thread or start-up costs do not explain the numbers: the figure is the same
+  (within 1 B/key) at 1M, 4M and 16M keys.
 - It does depend on the key count: 1M, 4M and 16M each sit just below a power of two, 9M sits
   just above one, and there Redis needs 145 B/key while Valkey and Dragonfly need less. That
   is what tables that grow in power-of-two steps would do, but the growth policy of each
@@ -188,7 +189,7 @@ Bytes per key. Sources: `baseline-c`/`-d` for 1M, `experiments/mem-*` for the re
 
 ## Tuning the incumbents
 
-Principle (PLAN section 5): tune the incumbents so the comparison is fair. Two defaults come
+Principle: tune the incumbents so the comparison is fair. Two defaults come
 from measurements on this machine. Each configuration below was run **once** for 10–15 s,
 which is enough to see a 2× difference and not enough to separate a few percent.
 
@@ -243,20 +244,20 @@ tested here. Treat "Valkey is 40% slower than Redis" as unconfirmed: it is speci
 
 - **Redis Cluster with N shards** — how Redis uses several cores for command execution. With
   one instance, execution stays single-threaded, so the `redis` row gets less fair as cores
-  are added. Planned for weeks 12–13.
+  are added.
 - **Client and server on separate machines** — `run.sh` assumes one docker host.
 - **A run on bare-metal Linux.** The harness uses nothing macOS-specific (docker, cgroup
   cpusets, `/proc`), but it has only ever been run on Docker Desktop. On a host with SMT, set
   `SERVER_CPUS`/`CLIENT_CPUS` by hand so the two do not share physical cores.
-- Pipelined workloads and `SET NX PX` (the payment workload) — the knobs exist
+- Pipelined workloads and `SET NX PX` — the knobs exist
   (`PIPELINE`), the tests do not.
 
 ## Developing the io_uring server from macOS
 
 Checked on this machine:
 
-- The Docker Desktop VM runs kernel **6.4.16-linuxkit**, which satisfies the plan's "kernel ≥
-  6.0" (multishot accept and provided buffer rings arrived in 5.19, multishot recv in 6.0).
+- The Docker Desktop VM runs kernel **6.4.16-linuxkit**, which satisfies the server's requirement of kernel ≥
+  6.0 (multishot accept and provided buffer rings arrived in 5.19, multishot recv in 6.0).
 - io_uring works inside containers here: Dragonfly's log shows it creating its rings
   (`IORing with 1024 entries`) rather than falling back to epoll.
 - This depends on the Docker version. This machine has Docker 24.0.6; newer Docker releases
@@ -271,11 +272,11 @@ Options:
    Good for correctness, protocol tests, fuzzing and differential testing against Redis.
    Performance numbers have the noise described above.
 2. **A separate Linux VM** (Lima, UTM, OrbStack): a choice of newer kernels, same noise.
-3. **A real Linux machine**, owned or rented by the hour (an AWS Graviton instance matches
-   the planned c7gn): the only place where performance exits can be judged.
+3. **A real Linux machine**, owned or rented by the hour (for example an AWS Graviton instance): the only
+   place where performance can be judged.
 
 Recommendation: option 1 for development, plus CI on `ubuntu-24.04` runners; option 3 for
-every exit condition that is a performance number, starting no later than weeks 5–7, whose
-exit ("scales ≥ 80% linearly to N cores") cannot be judged on vCPUs that float across
-performance and efficiency cores. The week 1–2 exit ("1 core ≥ Redis single-thread") can be
-judged locally only if the margin is clearly more than the ±10% noise.
+anything that is a performance number. Multi-core scaling in particular cannot be judged on
+vCPUs that float across performance and efficiency cores, and a single-core comparison
+against single-threaded Redis can be judged locally only if the margin is clearly more than
+the ±10% noise.
