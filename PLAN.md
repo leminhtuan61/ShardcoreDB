@@ -126,7 +126,8 @@ client ──TCP──► [core i: io_uring loop]
 
 ### Tuần 12–13 — Benchmark & launch
 - [ ] AWS c7gn vài giờ, client và server tách máy.
-- [ ] Nhờ người review độ công bằng: Redis Cluster N shard, Valkey io-threads, Dragonfly tune đúng.
+- [ ] Target của benchmark cuối: Redis, Valkey, Dragonfly, kevy (kevy chỉ có ở benchmark cuối; baseline Tuần 0 vẫn là Redis/Valkey/Dragonfly).
+- [ ] Nhờ người review độ công bằng: Redis Cluster N shard, Valkey io-threads, Dragonfly và kevy tune đúng (kevy cũng phải được tune kỹ như các đối thủ khác).
 - [ ] Công bố harness + raw CSV + p50/p99/p99.9, không chỉ QPS.
 - [ ] README: giới hạn + trường hợp thua.
 - [ ] Đăng HN, r/rust, X, cộng đồng dev Việt.
@@ -176,3 +177,10 @@ client ──TCP──► [core i: io_uring loop]
 - Garnet paper (VLDB): https://www.vldb.org/pvldb/vol19/p224-chandramouli.pdf
 - Aiven: Dragonfly vs Redis (snapshot dip): https://aiven.io/blog/aiven-for-dragonfly-vs-aiven-for-caching-benchmarking
 - Redis phản hồi Dragonfly: https://redis.io/blog/redis-architecture-13-years-later/
+- kevy (mới đọc README trên docs.rs; chưa đọc code, chưa đo): https://docs.rs/crate/kevy/6.0.0
+
+---
+
+## 8. Thay đổi so với bản gốc
+
+- 2026-12-20: thêm kevy vào danh sách đối thủ của benchmark cuối (Tuần 12–13) và mục 7. Không đổi baseline Tuần 0 và các mục tiêu số ở mục 1.
