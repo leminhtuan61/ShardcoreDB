@@ -34,7 +34,7 @@ container):
 2. **load**: `SET` every one of `KEYS` keys, with a TTL. Verify `DBSIZE == KEYS` (a server
    without `DBSIZE` is not verified here; a partial load shows up as misses in `get`).
 3. Warm up for 5 s (not recorded).
-4. Run each test for `DURATION` seconds with uniformly random keys:
+4. Run each test for `DURATION` seconds:
 
    | Test | Command | Keys |
    |---|---|---|
@@ -42,7 +42,7 @@ container):
    | `set` | `SET key value EX 3600` | the loaded keys |
    | `mixed` | `set` and `get`, 1:10 | the loaded keys |
    | `incr` | `INCR key` | `INCR_KEYS` (1,000) counters of its own: a small, hot key set, as in rate limiting |
-   | `setnx` | `SET key value NX PX 60000` | `SETNX_KEYS` (10,000,000) keys of its own, as with idempotency keys |
+   | `setnx` | `SET key value NX PX 60000` | `SETNX_KEYS` (10,000,000) keys of its own, each connection writing new keys, as with idempotency keys |
 
 5. Before and after each step read the server's `/proc/<pid>/status` and `stat`: RSS, peak RSS
    and CPU time consumed.
@@ -56,12 +56,20 @@ Notes on the tests:
 - Before `incr` and `setnx` the harness sends the command once. If the server answers with an
   error the test is skipped for that target and the summary says so; memtier would otherwise
   report the rate of error replies as throughput.
-- `setnx` draws random keys from a range much larger than a 30 s test can fill, so most
-  commands create a key and some find it already there. How many are repeats depends on how
-  many commands the server completed, so the mix is not identical between targets. The test
-  adds up to `SETNX_KEYS` keys to the server; it runs last, and RSS in its row includes them.
-  Nothing expires during the test, so this is not a steady state with keys expiring at the
-  rate they are created.
+- `setnx` uses key pattern `P`: each connection walks its own slice of the `SETNX_KEYS`
+  range, so every command creates a key until a connection has used up its slice
+  (`SETNX_KEYS` / connections keys, 66,666 by default) and starts again; from then on its
+  commands find the key already there. At pipeline 1 a 30 s test stays inside the slices.
+  At higher pipeline depths it does not, and the share of repeats then depends on how many
+  commands the server completed. The test adds up to `SETNX_KEYS` keys to the server; it
+  runs last, and RSS in its row includes them. Nothing expires during the test, so this is
+  not a steady state with keys expiring at the rate they are created.
+- Random keys are less random than they look: with `--command` and key pattern `R`, every
+  memtier connection draws the same key sequence (`--randomize` does not change that). This
+  was seen with `setnx` when it still used `R`: only about one command in 150, the number of
+  connections, created a key. `get`, `set`, `mixed` and `incr` still use `R`, so in those
+  tests the connections ask for the same keys at nearly the same time, which is kinder to
+  CPU caches than independent clients would be. It is the same for every target.
 - `mixed`, `set`, `incr` and `setnx` use memtier's arbitrary commands, for which it reports no
   hits and misses; only `get` has a miss count.
 
@@ -116,7 +124,7 @@ verified, and `info_end.txt` holds an error reply.
 | `TESTS` | `get set mixed incr setnx` | `none` = load only |
 | `TTL_SECONDS` | `3600` | TTL of every key written by the load, `set` and `mixed` |
 | `INCR_KEYS` | `1000` | number of counters `incr` spreads over |
-| `SETNX_KEYS` / `SETNX_PX` | `10000000` / `60000` | key range `setnx` draws from / its TTL in ms |
+| `SETNX_KEYS` / `SETNX_PX` | `10000000` / `60000` | key range `setnx` writes into / its TTL in ms |
 | `DURATION` / `WARMUP` | `30` / `5` | seconds |
 | `KEYS` | `1000000` | keyspace size |
 | `CLIENTS` / `THREADS` | `25` / number of client cores | connections per thread / memtier threads |

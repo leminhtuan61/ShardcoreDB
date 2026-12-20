@@ -23,7 +23,7 @@ COMPOSE_FILE="$BENCH_DIR/docker-compose.yml"
 TARGETS="${TARGETS:-overkilldb redis-1t redis valkey dragonfly kevy}"
 RUNS="${RUNS:-2}"                 # full repetitions; >=2 to report run-to-run spread
 # get = 0:1, set = 1:0 (with TTL), mixed = 1:10, incr = INCR on a small hot key
-# set, setnx = SET NX PX on a keyspace of its own. setnx adds keys, so it is last.
+# set, setnx = SET NX PX on new keys in a keyspace of its own. setnx adds keys, so it is last.
 TESTS="${TESTS:-get set mixed incr setnx}"
 DURATION="${DURATION:-30}"        # seconds per measured test
 WARMUP="${WARMUP:-5}"             # seconds of unrecorded mixed traffic before tests
@@ -33,7 +33,7 @@ CLIENTS="${CLIENTS:-25}"          # connections per memtier thread
 PIPELINE="${PIPELINE:-1}"
 TTL_SECONDS="${TTL_SECONDS:-3600}" # every SET carries a TTL (the workload of interest is keys with a TTL); long enough that nothing expires mid-run
 INCR_KEYS="${INCR_KEYS:-1000}"          # incr: number of counters, all hot
-SETNX_KEYS="${SETNX_KEYS:-10000000}"    # setnx: keys drawn from; bounds what the test can add
+SETNX_KEYS="${SETNX_KEYS:-10000000}"    # setnx: key range written into; bounds what the test can add
 SETNX_PX="${SETNX_PX:-60000}"           # setnx: TTL in ms, longer than the test
 RUN_ID="${RUN_ID:-$(date +%Y%m%d-%H%M%S)}"
 
@@ -252,7 +252,7 @@ supports() {
 # A test built from one arbitrary command, on its own key prefix and range.
 # Skipped, with the server's reply on record, if the command is not supported.
 command_step() {
-  local run="$1" target="$2" test="$3" prefix="$4" nkeys="$5" probe="$6" cmd="$7" port
+  local run="$1" target="$2" test="$3" prefix="$4" nkeys="$5" pattern="$6" probe="$7" cmd="$8" port
   port="$(port_of "$target")"
   if ! supports "$port" "$probe"; then
     log "run $run/$RUNS  $target: $test SKIPPED, server replied '${SKIP_REASON:-nothing}' to '$probe'"
@@ -260,7 +260,7 @@ command_step() {
     return 0
   fi
   KEY_PREFIX="$prefix" KEY_MAX=$((KEY_MIN + nkeys - 1)) \
-    step "$run" "$target" "$test" --command="$cmd" --command-key-pattern=R --test-time="$DURATION"
+    step "$run" "$target" "$test" --command="$cmd" --command-key-pattern="$pattern" --test-time="$DURATION"
 }
 
 # What else the machine was doing: host load average and the CPU use of every
@@ -352,9 +352,14 @@ bench_target() {
       set)   step "$run" "$target" set   --command="$SET_CMD" --command-key-pattern=R --test-time="$DURATION" ;;
       mixed) step "$run" "$target" mixed --command="$SET_CMD" --command-ratio=1 --command-key-pattern=R \
                --command="GET __key__" --command-ratio=10 --command-key-pattern=R --test-time="$DURATION" ;;
-      incr)  command_step "$run" "$target" incr "ctr:" "$INCR_KEYS" \
+      incr)  command_step "$run" "$target" incr "ctr:" "$INCR_KEYS" R \
                "INCR okbench:probe" "INCR __key__" ;;
-      setnx) command_step "$run" "$target" setnx "idm:" "$SETNX_KEYS" \
+      # Pattern P, not R: every memtier connection draws the same random key
+      # sequence (with or without --randomize), so with R all connections but
+      # one would find each key already set. With P each connection walks its
+      # own slice of the range and every command creates a key until the slice
+      # is used up.
+      setnx) command_step "$run" "$target" setnx "idm:" "$SETNX_KEYS" P \
                "SET okbench:probe x NX PX 1" "SET __key__ __data__ NX PX $SETNX_PX" ;;
       none)  ;; # load only, e.g. to measure memory at a larger KEYS
       *) die "unknown test '$test'" ;;
