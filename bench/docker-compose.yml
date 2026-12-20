@@ -19,7 +19,7 @@
 
 x-server: &server
   network_mode: host
-  cpuset: "${SERVER_CPUS:-0-3}"
+  cpuset: "${SERVER_CPUS:-0-1}"
   ulimits:
     nofile: 65535      # headroom for many client connections
     memlock: -1        # Dragonfly's io_uring needs locked memory; harmless for the others
@@ -47,8 +47,10 @@ services:
       # counts the main thread. Command execution stays single-threaded - that
       # is Redis' architecture; the multi-core answer is Redis Cluster with N
       # shards, which is deliberately left for the week 12-13 run (see README).
+      # run.sh defaults this to cores + 1: swept on 2 cores, io-threads
+      # 1/2/3/4 gave ~137K/125K/248K/230K ops/s (bench/README.md).
       - --io-threads
-      - "${REDIS_IO_THREADS:-4}"
+      - "${REDIS_IO_THREADS:-3}"
       # Per-command latency histograms cost a little CPU per command and
       # Dragonfly ships with them off; turn off so nobody pays for bookkeeping.
       - --latency-tracking
@@ -70,9 +72,11 @@ services:
       - "no"
       # PLAN week 0 explicitly asks for Valkey with io-threads (its I/O
       # threading was reworked in 8.0 and is the headline perf feature).
-      # Value counts the main thread.
+      # Value counts the main thread. run.sh defaults this to cores: swept on
+      # 2 cores, io-threads 1/2/3 gave ~143K/151K/75K ops/s (its I/O threads
+      # busy-poll, so oversubscribing the cpuset collapses throughput).
       - --io-threads
-      - "${VALKEY_IO_THREADS:-4}"
+      - "${VALKEY_IO_THREADS:-2}"
       - --latency-tracking
       - "no"
 
@@ -87,8 +91,8 @@ services:
       - --bind=127.0.0.1
       # One proactor (shard) thread per pinned core. Left at the default (0)
       # Dragonfly sizes itself from the CPUs it sees; set it explicitly so the
-      # thread count is recorded and matches the other targets' budget.
-      - --proactor_threads=${DRAGONFLY_THREADS:-4}
+      # thread count is recorded and equals the number of pinned cores.
+      - --proactor_threads=${DRAGONFLY_THREADS:-2}
       # Empty dbfilename disables snapshot on shutdown / periodic save.
       - --dbfilename=
       # No phone-home during a benchmark.
@@ -101,7 +105,7 @@ services:
     image: redislabs/memtier_benchmark:2.6.2
     container_name: okbench-client
     network_mode: host
-    cpuset: "${CLIENT_CPUS:-4-7}"
+    cpuset: "${CLIENT_CPUS:-2-7}"
     entrypoint: ["sleep", "infinity"]
     stop_grace_period: 1s
     ulimits:

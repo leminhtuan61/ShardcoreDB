@@ -55,22 +55,33 @@ cpuset_count() {
   echo "$n"
 }
 
-# ---- core split: first half of the CPUs docker sees -> server, rest -> client
+# ---- core split --------------------------------------------------------------
+# Server gets the first quarter of the CPUs docker sees, memtier the rest.
+# memtier burns more CPU per request than the servers do, so an even split
+# leaves the client as the bottleneck (measured with 4+4 on 8 CPUs: 70-80%
+# client CPU and every target flat-lining near the same QPS). See bench/README.md.
 NCPU="$(docker info --format '{{.NCPU}}')"
 [ "$NCPU" -ge 2 ] || die "need at least 2 CPUs to separate server and client"
-HALF=$((NCPU / 2))
-SERVER_CPUS="${SERVER_CPUS:-0-$((HALF - 1))}"
-CLIENT_CPUS="${CLIENT_CPUS:-$HALF-$((NCPU - 1))}"
+QUARTER=$((NCPU / 4))
+[ "$QUARTER" -ge 1 ] || QUARTER=1
+SERVER_CPUS="${SERVER_CPUS:-0-$((QUARTER - 1))}"
+CLIENT_CPUS="${CLIENT_CPUS:-$QUARTER-$((NCPU - 1))}"
 SERVER_NCPU="$(cpuset_count "$SERVER_CPUS")"
 CLIENT_NCPU="$(cpuset_count "$CLIENT_CPUS")"
-SERVER_THREADS="${SERVER_THREADS:-$SERVER_NCPU}"   # same thread budget for every target
 THREADS="${THREADS:-$CLIENT_NCPU}"                 # memtier threads = client cores
 CONNS=$((THREADS * CLIENTS))
 
+# Thread count per target. Every target gets the same SERVER_NCPU cores; the
+# setting that makes best use of them differs (swept, see bench/README.md):
+#   dragonfly: one proactor per core.
+#   valkey:    io-threads = cores (the count includes the main thread; its I/O
+#              threads busy-poll, so one more than cores halves throughput).
+#   redis:     io-threads = cores + 1 (with io-threads = cores it stayed at
+#              ~1.1 busy cores; +1 is what actually fills them).
 export SERVER_CPUS CLIENT_CPUS
-export REDIS_IO_THREADS="${REDIS_IO_THREADS:-$SERVER_THREADS}"
-export VALKEY_IO_THREADS="${VALKEY_IO_THREADS:-$SERVER_THREADS}"
-export DRAGONFLY_THREADS="${DRAGONFLY_THREADS:-$SERVER_THREADS}"
+export REDIS_IO_THREADS="${REDIS_IO_THREADS:-$((SERVER_NCPU + 1))}"
+export VALKEY_IO_THREADS="${VALKEY_IO_THREADS:-$SERVER_NCPU}"
+export DRAGONFLY_THREADS="${DRAGONFLY_THREADS:-$SERVER_NCPU}"
 
 RESULTS_DIR="$BENCH_DIR/results/$RUN_ID"
 export RESULTS_DIR
@@ -202,7 +213,7 @@ write_env() {
     echo "docker_kernel=$(docker info --format '{{.KernelVersion}}')"
     echo "docker_ncpu=$NCPU"
     echo "docker_mem_bytes=$(docker info --format '{{.MemTotal}}')"
-    echo "cpu_model=$(docker exec okbench-client sh -c "grep -m1 -E 'model name|CPU part' /proc/cpuinfo" | tr -s '\t ' ' ')"
+    echo "host_cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- || echo unknown)"
     echo "thp=$(docker exec okbench-client cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo unknown)"
     echo "memtier=$(docker exec okbench-client memtier_benchmark --version | head -n 1)"
     echo "server_cpus=$SERVER_CPUS client_cpus=$CLIENT_CPUS"

@@ -16,6 +16,7 @@ from pathlib import Path
 
 CLK_TCK = 100  # Linux USER_HZ; /proc/<pid>/stat utime/stime are in these ticks
 CLIENT_SATURATION_PCT = 85.0
+TEST_ORDER = ["get", "set", "mixed"]
 
 FIELDS = [
     "run_id", "run", "target", "image", "test",
@@ -123,7 +124,8 @@ def summarize(rows, env_text):
     for row in rows:
         groups[(row["test"], row["target"])].append(row)
     targets = list(dict.fromkeys(r["target"] for r in rows))
-    tests = [t for t in dict.fromkeys(r["test"] for r in rows) if t != "load"]
+    seen = {r["test"] for r in rows} - {"load"}
+    tests = [t for t in TEST_ORDER if t in seen] + sorted(seen - set(TEST_ORDER))
     runs = len({r["run"] for r in rows})
     first = rows[0]
 
