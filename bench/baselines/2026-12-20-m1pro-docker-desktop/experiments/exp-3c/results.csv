@@ -1,0 +1,7 @@
+run_id,run,target,image,test,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,misses_sec,rss_mb,rss_peak_mb,rss_empty_mb,server_cpu_cores,client_cpu_cores,client_cpu_pct,duration_s,server_cpus,server_ncpu,server_threads,client_cpus,threads,clients,conns,pipeline,key_bytes,value_bytes,keys
+exp-3c,1,dragonfly,docker.dragonflydb.io/dragonflydb/dragonfly:v2.2.1,get,292780.7,0.319,1.775,3.759,603979.775,0.0,124.5,125.5,14.3,2.71,3.72,74.4,15.1,0-2,3,3,3-7,5,25,125,1,16,32,1000000
+exp-3c,1,dragonfly,docker.dragonflydb.io/dragonflydb/dragonfly:v2.2.1,load,258245.1,0.391,1.727,7.391,57.855,0.0,123.9,124.5,14.3,2.48,3.38,67.6,4.0,0-2,3,3,3-7,5,25,125,1,16,32,1000000
+exp-3c,1,redis,redis:8.12.2,get,266187.2,0.375,1.767,3.151,183.295,0.0,137.6,137.8,23.9,2.36,3.31,66.2,15.0,0-2,3,4,3-7,5,25,125,1,16,32,1000000
+exp-3c,1,redis,redis:8.12.2,load,223751.6,0.479,1.775,3.199,11.711,0.0,136.9,136.9,23.9,1.98,2.49,49.8,5.1,0-2,3,4,3-7,5,25,125,1,16,32,1000000
+exp-3c,1,valkey,valkey/valkey:9.2.2,get,225648.4,0.455,2.191,9.151,110.591,0.0,129.5,135.3,12.9,2.89,3.08,61.7,15.1,0-2,3,3,3-7,5,25,125,1,16,32,1000000
+exp-3c,1,valkey,valkey/valkey:9.2.2,load,241718.1,0.463,1.663,3.631,18.687,0.0,130.7,135.3,12.9,2.61,2.64,52.8,5.0,0-2,3,3,3-7,5,25,125,1,16,32,1000000
