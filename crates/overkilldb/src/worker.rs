@@ -123,9 +123,10 @@ const MAX_SPARE_BATCHES: usize = 64;
 /// A step runs at most once per millisecond, on the event loop, between two
 /// rounds of serving clients, so this bounds both the latency a step adds
 /// (1024 slots are at most 1024 item headers read, tens of microseconds even
-/// when none is cached) and the rate of the sweep (about a million slots per
-/// second and shard, which walks a shard of a million keys about once a
-/// second).
+/// when none is cached) and the rate of the sweep (at most a million slots
+/// per second and shard, which walks a shard of a million keys about once a
+/// second; an idle thread, woken by a timer for every step, gets through
+/// fewer).
 const SWEEP_SLOTS: usize = 1024;
 /// How long an idle thread sleeps before the next sweep step when the last
 /// step found expired keys: there are probably more, so the sweep keeps its

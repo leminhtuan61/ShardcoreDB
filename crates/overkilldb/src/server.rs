@@ -19,7 +19,9 @@ use crate::dispatch::Batch;
 use crate::sys::Waker;
 use crate::worker::{Setup, Worker};
 
-pub use crate::sys::{block_termination_signals, wait_for_termination_signal};
+pub use crate::sys::{
+    block_termination_signals, return_freed_pages_to_os, wait_for_termination_signal,
+};
 
 /// Most threads a server can be started with. The number of rings grows with
 /// the square of the number of threads.
