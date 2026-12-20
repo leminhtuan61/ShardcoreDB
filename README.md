@@ -22,15 +22,16 @@ the on-disk format and the command set can all change.
 
 What works today:
 
-- A single-threaded server on an io_uring event loop that answers the commands listed
+- A multi-threaded server: one thread per core, each with its own io_uring event loop,
+  listening socket and shard of the keys. It answers the commands listed
   [below](#supported-commands). Data lives in memory only and is lost when the server stops.
+- The storage engine described under [Architecture](#architecture); every shard of the
+  server is one instance of it.
 - The benchmark harness in [`bench/`](bench/README.md), which measures Redis, Valkey and
   Dragonfly under identical conditions.
 
-- The storage engine described under [Architecture](#architecture), as a library. The server
-  does not use it yet: it still keeps its data in a plain hash map.
-
-Not there yet: multiple cores, persistence, and every command not listed.
+Not there yet: expiry commands such as `EXPIRE` and `TTL` (in progress), persistence, and
+every other command not listed.
 
 Status labels used throughout this document:
 
@@ -44,14 +45,14 @@ Status labels used throughout this document:
 | Component | Status | Where |
 |---|---|---|
 | RESP2 request parser, reply encoder, fuzz targets | Implemented | [`crates/resp`](crates/resp/README.md) |
-| Single-threaded io_uring server: `PING`, `GET`, `SET` with options, `DEL`, handshake commands | Implemented | [`crates/overkilldb`](crates/overkilldb) |
+| io_uring server: `PING`, `GET`, `MGET`, `SET` with options, `DEL`, handshake commands | Implemented | [`crates/overkilldb`](crates/overkilldb) |
+| Multi-core: thread pinning, `SO_REUSEPORT`, cross-core rings, reply slots, `MGET` and `DEL` across shards | Implemented | [`crates/overkilldb`](crates/overkilldb), [`crates/spsc`](crates/spsc) |
 | Per-shard storage interface (`ShardStore`) and the hash-map reference implementation (`HashMapStore`) | Implemented | [`crates/storage`](crates/storage) |
 | Storage engine (`Engine`): slab allocator and segmented Swiss-table index, lazy expiry | Implemented | [`crates/storage`](crates/storage) |
 | Benchmark harness for Redis-compatible servers | Implemented | [`bench/`](bench/README.md) |
 | Linux development container | Implemented | [`docker/dev/`](docker/dev/README.md) |
-| Server running on the storage engine instead of the hash map | In progress | `crates/overkilldb` |
-| Multi-core: thread pinning, `SO_REUSEPORT`, cross-core rings, reply slots, `MGET` and cross-shard `DEL` | In progress | `crates/overkilldb` |
-| Expiry commands, counters, background expiry sweeper | Planned | — |
+| Expiry commands (`EXPIRE`, `TTL` and related) | In progress | — |
+| Counters, background expiry sweeper | Planned | — |
 | Returning slab pages to the operating system, merging emptied index segments | Planned | — |
 | Differential testing against Redis | Planned | — |
 | Fork-less snapshot and load at startup | Planned | — |
@@ -68,8 +69,24 @@ redis-cli -p 6379 set greeting hello
 redis-cli -p 6379 get greeting
 ```
 
-`overkilldb --help` lists the options. The server listens on `127.0.0.1` unless `--bind` says
-otherwise; there is no authentication, so do not expose it to an untrusted network.
+The server listens on `127.0.0.1` unless `--bind` says otherwise; there is no
+authentication, so do not expose it to an untrusted network.
+
+By default the server starts one thread per available core and pins each to a core.
+`--threads N` sets the number of threads, which is also the number of shards; `--no-pin`
+leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
+
+| Option | Meaning |
+|---|---|
+| `--bind ADDR`, `--port PORT` | Address and port to listen on (default `127.0.0.1`, `6379`; port `0` picks a free port) |
+| `--threads N` | Number of threads, each owning one shard (default: one per available core) |
+| `--no-pin` | Do not pin threads to cores |
+| `--recv-buffers N`, `--recv-buffer-size BYTES` | Receive buffers per thread (default 1024 × 16 KiB) |
+| `--ring-capacity N` | Capacity, in batches, of the ring between each pair of threads (default 64) |
+| `--spin-us MICROS` | How long a thread waiting for results from other threads polls before it sleeps (default 0) |
+| `--exact-queue-size` | Fail to start instead of running with smaller io_uring queues when the kernel cannot allocate the preferred size; use it when measuring |
+
+`overkilldb --help` prints the same list.
 
 On macOS, or any host without a recent Linux kernel, run it in the development container
 (Docker required; see [`docker/dev/`](docker/dev/README.md)):
@@ -87,8 +104,9 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 |---|---|
 | `PING [message]` | |
 | `GET key` | |
+| `MGET key [key ...]` | Keys on several shards are read by their owning threads and gathered into one reply. |
 | `SET key value [NX \| XX] [EX seconds \| PX milliseconds \| EXAT unix-seconds \| PXAT unix-milliseconds]` | `KEEPTTL`, `GET` and the `IFEQ` family are not supported. |
-| `DEL key [key ...]` | |
+| `DEL key [key ...]` | Keys on several shards are deleted by their owning threads; the reply is the total. |
 
 Keys with a time limit expire lazily: an expired key is treated as missing and is removed
 when it is next touched. The server reads its clock once per event-loop iteration, so expiry
@@ -101,6 +119,12 @@ A few commands exist only so that clients can connect without errors:
 | `HELLO [2]` | Returns the server description. `HELLO 3` is refused with `NOPROTO`: RESP3 is not implemented, and clients fall back to RESP2. `AUTH` is not supported. |
 | `COMMAND`, `COMMAND DOCS`, `COMMAND INFO`, `COMMAND COUNT` | Return an empty list (or `0`): no command metadata is published. |
 | `CLIENT SETINFO`, `CLIENT SETNAME` | Accepted and ignored. |
+
+Diagnostics:
+
+| Command | Behaviour |
+|---|---|
+| `DEBUG CORE`, `DEBUG SHARD key` | The number of the thread serving the connection, and of the shard (thread) that owns `key`. |
 
 Everything else is answered with an `unknown command` error.
 
@@ -126,7 +150,7 @@ PEXPIRE rl:{user}:{window} 1000 NX
 -> count > limit: reject
 ```
 
-Needs `INCR` and `PEXPIRE ... NX` (both Planned).
+Needs `INCR` (Planned) and `PEXPIRE ... NX` (In progress).
 
 **Short lock** — hold something for a bounded time:
 
@@ -147,8 +171,9 @@ around point-in-time snapshots only. Do not use OverkillDB as a system of record
 Out of scope for the first release:
 
 - `MULTI`/`EXEC`, Lua scripting, replication, cluster mode, eviction.
-- Atomic multi-key operations across shards: `MGET` and multi-key `DEL` are fanned out per
-  shard and are **not atomic across shards**.
+- Atomic multi-key operations across shards: `MGET` and multi-key `DEL` are split per shard
+  and are **not atomic across shards**. Another client can see some keys of a `DEL` gone and
+  others still present, and an `MGET` can return values from different moments.
 - Data types other than strings.
 - RESP3.
 - Durability beyond point-in-time snapshots (no append-only file or write-ahead log).
@@ -156,12 +181,21 @@ Out of scope for the first release:
 
 Current limitations of the code on `main`:
 
-- One thread and one listener.
+- Replies on one connection are always in request order, and the commands one connection
+  sends for one key take effect in the order it sent them. There is no ordering between
+  shards.
+- The key-to-shard hash is seeded, so a client cannot compute a key's shard with plain xxh3;
+  `DEBUG SHARD key` reports it.
 - No persistence of any kind.
 - Expired keys are removed only when they are touched; there is no background sweep.
-- A connection's output buffer is unbounded: a client that sends requests and never reads
-  makes the server queue its replies.
-- No signal handling: the process simply ends on `SIGINT`/`SIGTERM`.
+- The server buffers replies without limit for a client that sends requests and does not
+  read the replies.
+- Shutdown is not graceful: on `SIGINT`/`SIGTERM` requests in progress are abandoned and
+  connections are closed.
+- If the kernel cannot allocate io_uring queues of the preferred size, the server starts with
+  smaller ones and prints a warning. This changes batching, so use `--exact-queue-size` for
+  measurements.
+- At most 256 threads.
 
 ## Architecture
 
@@ -217,14 +251,13 @@ flowchart LR
 - **Linux only.** io_uring, kernel 6.0 or later. On other systems the workspace still builds
   and the portable tests run; the binary only reports that it needs Linux.
 
-Today the code implements the left-hand column of one core — event loop, parser, command
-execution, reply — on a single thread, with a hash map in place of the shard engine.
+Everything in the diagram except the expiry sweeper and the snapshot task is on `main`.
 
 ### Request lifecycle
 
 A pipelined client connected to core 0 sends three requests in one TCP read. Key `a` lives on
 shard 0 (local); key `b` lives on shard 1 (remote). Replies leave in request order even though
-the remote one finishes last. (Target design; cross-core dispatch is In progress.)
+the remote one finishes last. (Implemented.)
 
 ```mermaid
 sequenceDiagram
@@ -254,9 +287,9 @@ sequenceDiagram
 ### Components
 
 <details>
-<summary><b>Network I/O (io_uring)</b> — single-threaded loop Implemented; multi-core In progress</summary>
+<summary><b>Network I/O (io_uring)</b> — Implemented; output limits and graceful shutdown Planned</summary>
 
-One event loop per core. Planned shape of the loop once all parts exist:
+One event loop per core. Shape of the loop:
 
 ```text
 loop {
@@ -270,8 +303,8 @@ loop {
 }
 ```
 
-The loop on `main` today reads the clock, handles completions, queues replies and submits
-once per iteration; the ring and background steps do not exist yet.
+This is a sketch, not the code. The background step (expiry sweep, snapshot) does not exist
+yet; everything else does.
 
 | Mechanism | Why | Status |
 |---|---|---|
@@ -279,31 +312,16 @@ once per iteration; the ring and background steps do not exist yet.
 | Multishot receive with a provided buffer ring | The kernel picks a buffer per chunk; no buffers posted per connection. Requests are parsed in place and only an incomplete tail is copied | Implemented |
 | Batched send, one `io_uring_enter` per iteration | Amortises system calls across connections; pipelined requests share a send | Implemented |
 | `IORING_SETUP_SINGLE_ISSUER` (with cooperative task running) | Kernel fast path for a single submitting thread | Implemented |
-| Smaller queues when ring setup fails with `ENOMEM` | The server starts with halved queue sizes instead of failing. The fallback is currently silent; reporting it, and an option to make it a hard error, are Planned | Implemented |
-| Thread pinning and one `SO_REUSEPORT` listener per core | The kernel spreads connections over cores | In progress |
-| Wake-up of a core blocked in the kernel when another core publishes to its ring (eventfd) | Without it a sleeping core would not see new messages | In progress |
+| Smaller queues when ring setup fails with `ENOMEM` | The server starts with halved queue sizes instead of failing and prints a warning naming the size it got; `--exact-queue-size` makes it a startup error | Implemented |
+| Thread pinning and one `SO_REUSEPORT` listener per core | The kernel spreads connections over cores. For a non-zero port the server first binds a probe socket without `SO_REUSEPORT`, so a second server cannot start on a port already in use and split its connections | Implemented |
+| Wake-up through an eventfd read queued in each thread's io_uring | A thread blocked in the kernel sees a batch from another thread as an ordinary completion (see Sharding and cross-core dispatch) | Implemented |
+| Stop on `SIGINT` / `SIGTERM`; a thread that fails stops the others | Clean exit | Implemented |
 | Output buffer limits, disconnecting slow clients | Bound memory per connection | Planned |
-| Graceful shutdown on `SIGTERM`, draining in-flight replies | Operability | Planned |
+| Graceful shutdown: draining in-flight requests and replies before closing | Operability | Planned |
 | Registered files, fixed buffers, zero-copy send for large values | Fewer copies and less per-operation overhead | Future |
 
-Planned design of the per-connection state (a sketch, not the current struct):
-
-```rust
-struct Conn {
-    fd: RawFd,
-    rbuf: Vec<u8>,        // unparsed bytes carried across receive completions
-    parse_hint: usize,    // do not parse again until this many bytes have arrived
-    next_seq: u64,        // sequence number of the next request
-    slots: ReplyRing,     // see "Reply ordering"
-    wbuf: Vec<u8>,        // encoded replies being sent
-    send_in_flight: bool,
-}
-```
-
-The current code already keeps the unparsed tail, the parse hint and the output buffer per
-connection; sequence numbers and reply slots arrive with multi-core.
-
-`unsafe` is confined to the buffer-ring memory (tested under Miri) and the event loop.
+`unsafe` is confined to the buffer-ring memory (tested under Miri), the event loop, the
+system-call wrappers and the SPSC ring (tested under Miri).
 
 </details>
 
@@ -359,8 +377,9 @@ struct CommandSpec {
 |---|---|---|
 | Connection | `PING`, `HELLO` (RESP2), `COMMAND` / `COMMAND DOCS` / `COMMAND INFO` / `COMMAND COUNT` stubs, `CLIENT SETINFO` / `SETNAME` | Implemented |
 | Strings | `GET`, `SET` with `NX` `XX` `EX` `PX` `EXAT` `PXAT`, `DEL` | Implemented |
-| Multi-key across shards | `MGET`, `DEL k1 k2 ...` | In progress (`DEL` with several keys works on the single-threaded server) |
-| Expiry | `SETEX`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, `PERSIST`, `EXISTS` | Planned |
+| Multi-key across shards | `MGET`, `DEL k1 k2 ...` | Implemented |
+| Diagnostics | `DEBUG CORE`, `DEBUG SHARD key` | Implemented |
+| Expiry | `SETEX`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, `PERSIST`, `EXISTS` | In progress |
 | Counters | `INCR`, `INCRBY`, `DECR`, `DECRBY` | Planned |
 | Server | `INFO`, `DBSIZE`, `SAVE` / `BGSAVE`, `FLUSHALL`, `CONFIG GET` | Planned |
 | More string commands | `SET ... GET`, `KEEPTTL`, `GETDEL`, `GETEX`, `MSET`, `APPEND`, `STRLEN` | Future |
@@ -370,39 +389,39 @@ struct CommandSpec {
 </details>
 
 <details>
-<summary><b>Sharding and cross-core dispatch</b> — In progress</summary>
+<summary><b>Sharding and cross-core dispatch</b> — Implemented</summary>
 
-- **Routing.** `shard = hash(key) % N`, where N is the number of worker threads and the hash
-  is a 64-bit non-cryptographic hash. The storage engine already hashes keys with xxh3
-  (64-bit); routing is planned to use the same function.
-- **Rings.** One bounded SPSC ring per ordered pair of cores (i→j), so N×(N−1) rings. Each has
-  exactly one writer and one reader, so only acquire/release ordering on head and tail is
-  needed.
-- **Batching.** Messages for core j accumulate during a loop iteration and are published with
-  one tail update; the reader drains everything visible in one pass.
-- **Wake-up.** After publishing to a core that may be sleeping in the kernel, the sender
-  signals that core. Whether a core spins briefly before blocking is an
+- **Routing.** `shard = xxh3(key) % N`, where N is the number of threads. The hash is seeded:
+  the storage engine indexes the keys of a shard by unseeded xxh3, and sharding by the same
+  hash would make all keys of a shard agree in some bits of the index hash. A fixed seed
+  makes the two hashes independent.
+- **Rings.** One bounded SPSC ring per ordered pair of threads (i→j), so N×(N−1) rings, each
+  with exactly one writer and one reader ([`crates/spsc`](crates/spsc)).
+- **Batching.** The ring item is a whole batch, not a single request: the operations to
+  execute for the other thread plus the results of operations it sent earlier, with their
+  bytes in one buffer. A thread hands over at most one batch per destination per loop
+  iteration. Emptied batches are pooled, so steady traffic does not allocate.
+- **Full ring.** If the ring to a destination is full, the batch stays open and keeps
+  growing. A full ring never blocks a thread and never reorders work.
+- **What crosses.** A single-key command crosses as its raw request bytes and is parsed again
+  by the owning thread; the keys of `MGET` and `DEL` cross as single-key operations.
+- **Wake-up.** Each thread keeps a read on its own eventfd queued in its io_uring, so a
+  wake-up is an ordinary completion and the thread blocks in the same `io_uring_enter` it
+  uses for I/O. A thread that hands over a batch writes to the eventfd only if the
+  destination has set its "sleeping" flag; the destination sets the flag and then checks its
+  rings again before blocking, so a wake-up cannot be lost. Busy threads exchange batches
+  with no system call. `--spin-us` adds an optional bounded poll while a thread waits for
+  results from other threads; its default is an
   [open question](#design-notes-and-open-questions).
-- **Backpressure.** When a ring is full, the sender stops reading from the clients that
-  generated the work until space frees up. It never drops a message and never blocks.
-
-Planned design of the message format (a proposal; details may change):
-
-```rust
-enum Msg {
-    Request { origin: CoreId, conn: ConnId, seq: u64, cmd: OwnedCommand }, // arguments copied once
-    Reply   { conn: ConnId, seq: u64, reply: EncodedReply },               // RESP-encoded bytes
-    Part    { conn: ConnId, seq: u64, part: u16, reply: EncodedReply },    // one shard's piece of a fan-out
-}
-```
 
 </details>
 
 <details>
-<summary><b>Reply ordering</b> — In progress</summary>
+<summary><b>Reply ordering</b> — Implemented</summary>
 
-Every connection owns a ring of reply slots indexed by request sequence number. A reply may
-arrive in any order; only the contiguous completed prefix is sent.
+Every connection owns a queue of numbered reply slots. A request for another thread reserves
+a slot; its result is written into the slot when it arrives, in any order; only the completed
+prefix moves to the output buffer.
 
 ```mermaid
 flowchart LR
@@ -414,20 +433,16 @@ flowchart LR
   s3 -.->|"blocks 44, 45"| X["held"]
 ```
 
-- Slot states: `Empty → Pending(parts_left) → Ready(bytes)`. A fan-out command starts with
-  `parts_left` equal to the number of shards it touches.
-- Bounded window: when the window is full, the connection stops parsing new requests until
-  the head advances, which is natural backpressure for long pipelines.
-- A connection that closes while replies are pending on other cores is marked closed; late
-  replies for it are discarded by connection id and generation.
-
-On the single-threaded server replies are already in request order, because every request is
-executed as it is parsed.
+- A multi-key command takes one slot that gathers one part per key.
+- While no slot is open, replies go straight to the output buffer, and consecutive replies
+  that are known immediately share one slot.
+- A connection's entry in the server is not released while results for it are outstanding on
+  other threads, so a late result can never reach a reused connection.
 
 </details>
 
 <details>
-<summary><b>Multi-key commands</b> — In progress</summary>
+<summary><b>Multi-key commands</b> — Implemented</summary>
 
 ```mermaid
 flowchart LR
@@ -476,8 +491,7 @@ There are two implementations:
 
 - `Engine`: the storage engine described below.
 - `HashMapStore`: the trait over a standard hash map. It is the reference model the engine is
-  property-tested against, and it is still what the server uses; switching the server to
-  `Engine` is In progress.
+  property-tested against. The server uses `Engine`, one per shard.
 
 Planned additions to the interface: changing the expiry without rewriting the value
 (`EXPIRE`, `PERSIST`, `KEEPTTL`), counters, get-and-set, a scan cursor, snapshot hooks and a
@@ -552,7 +566,8 @@ bound. It measures the engine's own structures, not process memory.
   (returning pages: Planned; rebalancing: Future).
 - Emptied segments shrink in place but are not merged, and the directory does not shrink
   (Planned).
-- Changing the expiry without rewriting the value: `EXPIRE`, `PERSIST`, `KEEPTTL` (Planned).
+- Changing the expiry without rewriting the value: `EXPIRE`, `PERSIST` (In progress),
+  `KEEPTTL` (Planned).
 
 **Later storage features** (all Future):
 
@@ -623,8 +638,9 @@ smaller than a segment.
 <details>
 <summary><b>Observability and operations</b> — Planned and Future</summary>
 
-Today the server takes its options from the command line (`--bind`, `--port`,
-`--recv-buffers`, `--recv-buffer-size`) and has no metrics.
+Today the server takes its options from the command line (see
+[Running the server](#running-the-server)) and has no metrics. `DEBUG CORE` and
+`DEBUG SHARD key` report which thread serves a connection and which shard owns a key.
 
 | Feature | Detail | Status |
 |---|---|---|
@@ -646,7 +662,7 @@ Today the server takes its options from the command line (`--bind`, `--port`,
 | Server I/O | Integration tests against the real binary: pipelining, partial reads, tiny receive buffers, large values with a slow reader, disconnects; Miri on the buffer ring; `redis-cli` and go-redis client checks | Implemented |
 | Storage interface | Behavioural conformance tests written against the trait and instantiated per implementation | Implemented |
 | Storage engine | The same conformance tests; property tests of random set/get/del/expiry/time-advance sequences against `HashMapStore`; the test suite under Miri; a bytes-per-key test with an upper bound | Implemented |
-| Multi-core | Reply-ordering test: random pipelines mixing local, remote and fan-out commands from many connections, compared reply by reply with a single-threaded model, over many seeds and thread counts; the SPSC ring under Miri | In progress |
+| Multi-core | A deterministic simulation of several dispatchers with a seeded scheduler, and tests against the real server: random pipelines mixing local, cross-shard and multi-key commands from concurrent connections, compared reply by reply with a model, over many seeds and thread counts (including more threads than cores); clients disconnecting with results pending; signals; the SPSC ring under Miri with several schedules | Implemented |
 | Semantics | Differential testing: the same random command stream against Redis and OverkillDB, compared reply by reply | Planned |
 | Snapshot | Write, kill, load, compare with the model; corruption tests (truncated file, bad checksum) | Planned |
 | Soak | Long mixed workload with mass expiry; memory must come back down | Planned |
@@ -683,13 +699,14 @@ flowchart TB
 
 | Topic | Question or risk | Current thinking |
 |---|---|---|
-| Cross-core hop cost | With N cores, about (N−1)/N of requests hop to another core; the cost per hop could cancel the gain from more cores | Batching per loop iteration; measure local against remote request cost early |
+| Cross-core hop cost | With N cores, about (N−1)/N of requests hop to another core; the cost per hop could cancel the gain from more cores | Batching per loop iteration; `docker/dev/hop-cost.sh` measures local against remote requests (see [`docker/dev/`](docker/dev/README.md)) |
 | Reply ordering | Out-of-order or lost replies under pipelining and disconnects | Model-based ordering test over many seeds and thread counts |
 | Bytes per key | The index load factor varies as segments grow and split, so memory per key varies with the number of keys | Segments grow in small steps; the test checks a range of key counts, not a single figure |
 | Sweeper CPU | Reading item headers to find expired keys costs cache misses | Per-segment earliest-deadline summary; budget per tick |
 | Snapshot tail latency | Copy-on-write of a whole segment stalls the write that triggers it | Smaller copy-on-write unit if it shows up in measurements |
-| Wake-up policy | **Open.** Spinning burns CPU; blocking adds latency | To be decided with measurements |
-| io_uring in containers | Ring setup has been seen to fail with `ENOMEM` in a Docker Desktop VM (cause not established); recent Docker releases block io_uring in the default seccomp profile | Fallback to smaller queues; report the fallback and allow a hard error; `docker/dev` runs with seccomp unconfined |
+| Wake-up policy | **Open.** Threads block by default and can poll first (`--spin-us`). Polling burns CPU and a polling thread does not look at its own I/O; blocking adds latency | Default for `--spin-us` to be decided with measurements on real hardware |
+| Output backpressure | A client that sends and does not read makes the server buffer replies without limit; with multi-key fan-out one such client can queue more work | Stop reading from a connection whose unsent replies exceed a limit |
+| io_uring in containers | Ring setup has been seen to fail with `ENOMEM` in a Docker Desktop VM (cause not established); recent Docker releases block io_uring in the default seccomp profile | Fallback to smaller queues with a warning; `--exact-queue-size` makes it an error; `docker/dev` runs with seccomp unconfined |
 | Differences from Redis | Stricter parsing, missing options | Differential testing; document every intentional difference |
 | Durability expectations | Users may expect no data loss | Snapshots only in the first release, stated clearly; a write-ahead log is on the roadmap |
 
@@ -717,6 +734,7 @@ The crates:
 | [`crates/overkilldb`](crates/overkilldb) | The server: io_uring event loop and command execution |
 | [`crates/resp`](crates/resp/README.md) | RESP2 request parser and reply encoder, with fuzz targets |
 | [`crates/storage`](crates/storage) | Per-shard storage interface and implementations |
+| [`crates/spsc`](crates/spsc) | Bounded single-producer/single-consumer ring that connects each pair of server threads |
 
 ## Benchmarks
 
