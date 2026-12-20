@@ -665,6 +665,18 @@ fn killed_while_saving_the_previous_snapshot_still_loads() {
             client.command(&[b"BGSAVE"]),
             Reply::Simple("Background saving started".to_owned())
         );
+        // `BGSAVE` is answered before the first file of the snapshot
+        // exists: wait until the snapshot is under way (or already over).
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while dir.files().len() <= THREADS + 1
+            && Manifest::read(&dir.0).unwrap().unwrap().generation == generation
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the second snapshot was not started"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         let status = server.stop(libc::SIGKILL);
         assert!(!status.success());
 
