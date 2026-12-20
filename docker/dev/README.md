@@ -12,6 +12,7 @@ docker/dev/run.sh                              # interactive shell in /work (the
 docker/dev/run.sh cargo test -p overkilldb     # unit and integration tests
 docker/dev/run.sh cargo +nightly miri test -p overkilldb --lib bufring
 docker/dev/run.sh crates/overkilldb/tests/clients/run.sh   # redis-cli and go-redis checks
+make check-linux                               # all checks of the workspace, from the host
 ```
 
 To reach the server from the host, publish its port and listen on all interfaces of the

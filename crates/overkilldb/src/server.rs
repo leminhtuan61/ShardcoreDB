@@ -27,10 +27,14 @@ use std::mem;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
+use overkilldb_resp::Parser;
+use overkilldb_storage::HashMapStore;
 
 use crate::bufring::BufRing;
-use crate::db::Db;
+use crate::command::Engine;
 use crate::session::{Feed, Session};
 
 /// Submission queue size. Requests beyond this within one iteration force an
@@ -40,6 +44,8 @@ const SQ_ENTRIES: u32 = 1024;
 /// submission, so the queue is larger than the submission queue; anything
 /// beyond it is kept by the kernel in its overflow list, not dropped.
 const CQ_ENTRIES: u32 = 8192;
+/// Smallest submission queue tried when the kernel cannot allocate the ring.
+const MIN_SQ_ENTRIES: u32 = 32;
 /// Buffer group id of the receive buffer ring.
 const RECV_GROUP: u16 = 0;
 /// An idle connection does not keep output buffers larger than this.
@@ -171,7 +177,10 @@ pub struct Server {
     dirty: Vec<u32>,
     /// Completions copied out of the ring, waiting to be handled.
     completions: Vec<(u64, i32, u32)>,
-    db: Db,
+    /// Shared by all connections: the parser keeps no per-connection state.
+    parser: Parser,
+    /// The keyspace. `HashMapStore` stands in for the real storage engine.
+    engine: Engine<HashMapStore>,
     accept_armed: bool,
     /// Accepting is suspended after running out of file descriptors or
     /// memory; it resumes when a connection closes.
@@ -185,15 +194,7 @@ impl Server {
         let bufs = BufRing::new(config.recv_buffers, config.recv_buffer_size)
             .map_err(StartError::InvalidConfig)?;
         let listener = TcpListener::bind(config.addr).map_err(StartError::Bind)?;
-        // `SINGLE_ISSUER` arrived in Linux 6.0, the same release as multishot
-        // receive, so an older kernel fails here with a clear error instead of
-        // misbehaving later.
-        let ring = IoUring::builder()
-            .setup_single_issuer()
-            .setup_coop_taskrun()
-            .setup_cqsize(CQ_ENTRIES)
-            .build(SQ_ENTRIES)
-            .map_err(StartError::Uring)?;
+        let ring = build_ring().map_err(StartError::Uring)?;
 
         let bufs: &'static mut BufRing = Box::leak(Box::new(bufs));
         // SAFETY: the ring memory is `entries` descriptors long and, being
@@ -218,7 +219,8 @@ impl Server {
             live_conns: 0,
             dirty: Vec::new(),
             completions: Vec::new(),
-            db: Db::new(),
+            parser: Parser::new(),
+            engine: Engine::new(HashMapStore::new()),
             accept_armed: false,
             accept_paused: false,
         })
@@ -243,6 +245,10 @@ impl Server {
                 Err(error) => return Err(error),
             }
             self.reap();
+            // A coarse clock: read once per iteration, so every command
+            // executed in it sees the same time and none of them pays for a
+            // clock read.
+            self.engine.set_now_ms(unix_time_ms());
 
             let mut batch = mem::take(&mut self.completions);
             for (user_data, result, flags) in batch.drain(..) {
@@ -372,7 +378,12 @@ impl Server {
                     // registered ring and is redeemed exactly once, here.
                     let data = unsafe { self.bufs.take(bid, result as usize) };
                     if !conn.closing && !conn.dead {
-                        match conn.session.feed(data, &mut self.db, &mut conn.out) {
+                        match conn.session.feed(
+                            data,
+                            &mut self.parser,
+                            &mut self.engine,
+                            &mut conn.out,
+                        ) {
                             Feed::Continue => {}
                             Feed::Close => conn.closing = true,
                         }
@@ -521,6 +532,43 @@ impl Drop for Server {
             }
         }
     }
+}
+
+/// Creates the ring, with smaller queues if the kernel cannot allocate the
+/// preferred size.
+///
+/// The kernel backs each queue with one contiguous allocation, which can fail
+/// with `ENOMEM` when memory is fragmented even though plenty is free. Queue
+/// sizes only affect batching (a full submission queue is submitted early, and
+/// completions beyond the completion queue wait in the kernel), so a smaller
+/// ring is always better than not starting.
+fn build_ring() -> io::Result<IoUring> {
+    let mut sq_entries = SQ_ENTRIES;
+    loop {
+        // `SINGLE_ISSUER` arrived in Linux 6.0, the same release as multishot
+        // receive, so an older kernel fails here with a clear error instead of
+        // misbehaving later.
+        let result = IoUring::builder()
+            .setup_single_issuer()
+            .setup_coop_taskrun()
+            .setup_cqsize(sq_entries * (CQ_ENTRIES / SQ_ENTRIES))
+            .build(sq_entries);
+        match result {
+            Err(error)
+                if error.raw_os_error() == Some(libc::ENOMEM) && sq_entries > MIN_SQ_ENTRIES =>
+            {
+                sq_entries /= 2;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 fn is_retryable(error: &io::Error) -> bool {

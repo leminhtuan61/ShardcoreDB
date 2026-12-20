@@ -1,0 +1,46 @@
+name: RESP fuzz
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/resp/**
+      - .github/workflows/resp.yml
+  pull_request:
+    paths:
+      - crates/resp/**
+      - .github/workflows/resp.yml
+
+concurrency:
+  group: resp-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-gnu
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: crates/resp/fuzz
+    steps:
+      - uses: actions/checkout@v4
+      # cargo-fuzz needs nightly. The fuzz crate is its own workspace, so the main CI job
+      # does not build, lint or format it; this job does.
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/resp/fuzz
+      - run: cargo fmt --check
+      # The prebuilt cargo-fuzz binary is a musl build and would default to a musl target.
+      - run: cargo fuzz build --target "$TARGET"
+      # A short smoke run per target; longer runs are done locally.
+      - run: mkdir -p corpus/parse && cargo fuzz run --target "$TARGET" parse corpus/parse seeds/parse -- -max_total_time=60 -max_len=512
+      - run: cargo fuzz run --target "$TARGET" roundtrip -- -max_total_time=60 -max_len=1024

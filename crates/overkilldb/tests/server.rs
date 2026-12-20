@@ -231,8 +231,8 @@ fn errors_keep_the_connection_usable() {
 
     roundtrip(
         &mut c,
-        &[b"HELLO", b"3"],
-        b"-ERR unknown command 'HELLO', with args beginning with: '3' \r\n",
+        &[b"FLUSHALL", b"ASYNC"],
+        b"-ERR unknown command 'FLUSHALL', with args beginning with: 'ASYNC' \r\n",
     );
     roundtrip(
         &mut c,
@@ -241,10 +241,139 @@ fn errors_keep_the_connection_usable() {
     );
     roundtrip(
         &mut c,
-        &[b"SET", b"k", b"v", b"NX"],
+        &[b"SET", b"k", b"v", b"KEEPTTL"],
         b"-ERR syntax error\r\n",
     );
+    roundtrip(
+        &mut c,
+        &[b"SET", b"k", b"v", b"PX", b"0"],
+        b"-ERR invalid expire time in 'set' command\r\n",
+    );
     roundtrip(&mut c, &[b"GET", b"k"], b"$-1\r\n");
+    roundtrip(&mut c, &[b"PING"], b"+PONG\r\n");
+}
+
+#[test]
+fn set_conditions_and_expiry() {
+    let Some(server) = Server::start(&[]) else {
+        return;
+    };
+    let mut c = server.connect();
+
+    // NX and XX.
+    roundtrip(&mut c, &[b"SET", b"k", b"1", b"XX"], b"$-1\r\n");
+    roundtrip(&mut c, &[b"SET", b"k", b"1", b"NX"], b"+OK\r\n");
+    roundtrip(&mut c, &[b"SET", b"k", b"2", b"NX"], b"$-1\r\n");
+    roundtrip(&mut c, &[b"SET", b"k", b"3", b"XX"], b"+OK\r\n");
+    roundtrip(&mut c, &[b"GET", b"k"], b"$1\r\n3\r\n");
+
+    // SET NX PX as a lock with a time limit: the second owner is refused
+    // until the first one's time is up.
+    let started = Instant::now();
+    roundtrip(
+        &mut c,
+        &[b"SET", b"lock", b"a", b"NX", b"PX", b"300"],
+        b"+OK\r\n",
+    );
+    roundtrip(
+        &mut c,
+        &[b"SET", b"lock", b"b", b"NX", b"PX", b"300"],
+        b"$-1\r\n",
+    );
+    roundtrip(&mut c, &[b"GET", b"lock"], b"$1\r\na\r\n");
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "the test machine is too slow for this test's timing"
+    );
+    thread::sleep(Duration::from_millis(320));
+    roundtrip(&mut c, &[b"GET", b"lock"], b"$-1\r\n");
+    roundtrip(
+        &mut c,
+        &[b"SET", b"lock", b"b", b"NX", b"PX", b"60000"],
+        b"+OK\r\n",
+    );
+    roundtrip(&mut c, &[b"GET", b"lock"], b"$1\r\nb\r\n");
+
+    // Seconds, and absolute Unix times.
+    roundtrip(&mut c, &[b"SET", b"ex", b"v", b"EX", b"100"], b"+OK\r\n");
+    roundtrip(&mut c, &[b"GET", b"ex"], b"$1\r\nv\r\n");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let future = (now_ms + 60_000).to_string();
+    let past = (now_ms - 1_000).to_string();
+    roundtrip(
+        &mut c,
+        &[b"SET", b"at", b"v", b"PXAT", future.as_bytes()],
+        b"+OK\r\n",
+    );
+    roundtrip(&mut c, &[b"GET", b"at"], b"$1\r\nv\r\n");
+    roundtrip(
+        &mut c,
+        &[b"SET", b"at", b"v", b"PXAT", past.as_bytes()],
+        b"+OK\r\n",
+    );
+    roundtrip(&mut c, &[b"GET", b"at"], b"$-1\r\n");
+    let past_s = (now_ms / 1000 - 1).to_string();
+    roundtrip(
+        &mut c,
+        &[b"SET", b"ex", b"v", b"EXAT", past_s.as_bytes()],
+        b"+OK\r\n",
+    );
+    roundtrip(&mut c, &[b"GET", b"ex"], b"$-1\r\n");
+
+    // A plain SET removes the time limit.
+    roundtrip(&mut c, &[b"SET", b"lock", b"c", b"PX", b"100"], b"+OK\r\n");
+    roundtrip(&mut c, &[b"SET", b"lock", b"d"], b"+OK\r\n");
+    thread::sleep(Duration::from_millis(120));
+    roundtrip(&mut c, &[b"GET", b"lock"], b"$1\r\nd\r\n");
+}
+
+/// What clients send when they connect: none of it may fail, except asking
+/// for RESP3, which must be refused the way clients expect.
+#[test]
+fn connection_handshake_commands() {
+    let Some(server) = Server::start(&[]) else {
+        return;
+    };
+    let mut c = server.connect();
+
+    let version = env!("CARGO_PKG_VERSION");
+    let hello = format!(
+        "*14\r\n$6\r\nserver\r\n$10\r\noverkilldb\r\n$7\r\nversion\r\n${}\r\n{version}\r\n\
+         $5\r\nproto\r\n:2\r\n$2\r\nid\r\n:0\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n\
+         $4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n",
+        version.len()
+    );
+    roundtrip(&mut c, &[b"HELLO"], hello.as_bytes());
+    roundtrip(&mut c, &[b"HELLO", b"2"], hello.as_bytes());
+    roundtrip(
+        &mut c,
+        &[b"HELLO", b"2", b"SETNAME", b"test"],
+        hello.as_bytes(),
+    );
+    roundtrip(
+        &mut c,
+        &[b"HELLO", b"3"],
+        b"-NOPROTO sorry, this protocol version is not supported.\r\n",
+    );
+
+    roundtrip(&mut c, &[b"COMMAND"], b"*0\r\n");
+    roundtrip(&mut c, &[b"COMMAND", b"DOCS"], b"*0\r\n");
+    roundtrip(
+        &mut c,
+        &[b"CLIENT", b"SETINFO", b"LIB-NAME", b"test"],
+        b"+OK\r\n",
+    );
+    roundtrip(
+        &mut c,
+        &[b"CLIENT", b"SETINFO", b"LIB-VER", b"1.0"],
+        b"+OK\r\n",
+    );
+    roundtrip(&mut c, &[b"CLIENT", b"SETNAME", b"test"], b"+OK\r\n");
+
+    // The connection is in a normal state afterwards.
     roundtrip(&mut c, &[b"PING"], b"+PONG\r\n");
 }
 
