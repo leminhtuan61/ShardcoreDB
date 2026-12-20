@@ -27,9 +27,10 @@ What works today:
 - The benchmark harness in [`bench/`](bench/README.md), which measures Redis, Valkey and
   Dragonfly under identical conditions.
 
-Not there yet: multiple cores, the storage engine described under
-[Architecture](#architecture) (the server currently keeps its data in a plain hash map),
-persistence, and every command not listed.
+- The storage engine described under [Architecture](#architecture), as a library. The server
+  does not use it yet: it still keeps its data in a plain hash map.
+
+Not there yet: multiple cores, persistence, and every command not listed.
 
 Status labels used throughout this document:
 
@@ -44,12 +45,14 @@ Status labels used throughout this document:
 |---|---|---|
 | RESP2 request parser, reply encoder, fuzz targets | Implemented | [`crates/resp`](crates/resp/README.md) |
 | Single-threaded io_uring server: `PING`, `GET`, `SET` with options, `DEL`, handshake commands | Implemented | [`crates/overkilldb`](crates/overkilldb) |
-| Per-shard storage interface (`ShardStore`) and the hash-map implementation (`HashMapStore`) | Implemented | [`crates/storage`](crates/storage) |
+| Per-shard storage interface (`ShardStore`) and the hash-map reference implementation (`HashMapStore`) | Implemented | [`crates/storage`](crates/storage) |
+| Storage engine (`Engine`): slab allocator and segmented Swiss-table index, lazy expiry | Implemented | [`crates/storage`](crates/storage) |
 | Benchmark harness for Redis-compatible servers | Implemented | [`bench/`](bench/README.md) |
 | Linux development container | Implemented | [`docker/dev/`](docker/dev/README.md) |
-| Storage engine: slab allocator and segmented index | In progress | `crates/storage` |
+| Server running on the storage engine instead of the hash map | In progress | `crates/overkilldb` |
 | Multi-core: thread pinning, `SO_REUSEPORT`, cross-core rings, reply slots, `MGET` and cross-shard `DEL` | In progress | `crates/overkilldb` |
 | Expiry commands, counters, background expiry sweeper | Planned | — |
+| Returning slab pages to the operating system, merging emptied index segments | Planned | — |
 | Differential testing against Redis | Planned | — |
 | Fork-less snapshot and load at startup | Planned | — |
 | `INFO`, configuration file, graceful shutdown, output buffer limits | Planned | — |
@@ -370,7 +373,8 @@ struct CommandSpec {
 <summary><b>Sharding and cross-core dispatch</b> — In progress</summary>
 
 - **Routing.** `shard = hash(key) % N`, where N is the number of worker threads and the hash
-  is a 64-bit non-cryptographic hash (xxh3 is the planned choice).
+  is a 64-bit non-cryptographic hash. The storage engine already hashes keys with xxh3
+  (64-bit); routing is planned to use the same function.
 - **Rings.** One bounded SPSC ring per ordered pair of cores (i→j), so N×(N−1) rings. Each has
   exactly one writer and one reader, so only acquire/release ordering on head and tail is
   needed.
@@ -443,7 +447,7 @@ between the parts. An atomic mode would need cross-shard coordination and is Fut
 </details>
 
 <details>
-<summary><b>Storage engine</b> — interface Implemented; engine In progress</summary>
+<summary><b>Storage engine</b> — Implemented as a library; not yet used by the server</summary>
 
 **Interface.** One shard's storage is a pure library behind the `ShardStore` trait: no I/O,
 no threads, no locks, no clock.
@@ -468,60 +472,87 @@ Rules of the interface (Implemented):
 - Expiry is lazy, on access.
 - A successful `set` replaces the expiry as well as the value.
 
-`HashMapStore` implements the trait over a standard hash map. It is what the server uses
-today and the reference model for testing other implementations.
+There are two implementations:
+
+- `Engine`: the storage engine described below.
+- `HashMapStore`: the trait over a standard hash map. It is the reference model the engine is
+  property-tested against, and it is still what the server uses; switching the server to
+  `Engine` is In progress.
 
 Planned additions to the interface: changing the expiry without rewriting the value
 (`EXPIRE`, `PERSIST`, `KEEPTTL`), counters, get-and-set, a scan cursor, snapshot hooks and a
 budgeted sweep step.
 
-**Layout** (In progress — a planned design until the engine lands).
+**Layout** (Implemented).
 
 ```mermaid
 flowchart LR
-  H["hash(key)<br/>64 bits"] --> Dir["Directory<br/>top bits select a segment"]
-  Dir --> Seg1["Segment<br/>1-4K slots"]
+  H["xxh3(key)<br/>64 bits"] --> Dir["Directory<br/>top bits select a segment"]
+  Dir --> Seg1["Segment<br/>Swiss table, up to 4096 slots"]
   Dir --> Seg2["Segment"]
   Dir --> SegN["..."]
-  Seg1 --> Ctl["Control bytes<br/>7-bit hash tag, empty, deleted<br/>(group probe)"]
-  Seg1 --> Off["Slot = 8-byte slab offset"]
+  Seg1 --> Ctl["Control byte per slot<br/>7-bit hash tag"]
+  Seg1 --> Off["8-byte word per slot<br/>40-bit item reference<br/>+ 24 more hash bits"]
   Off --> Slab["Slab arena (per shard)"]
-  Slab --> CA["small size class pages"]
-  Slab --> CB["next size class pages"]
+  Slab --> CA["1 MiB pages,<br/>one size class each"]
   Slab --> Cx["... more size classes ..."]
-  Slab --> Big["large values:<br/>separate allocation"]
+  Slab --> Big["items over 4096 bytes:<br/>own heap block"]
 ```
 
-- **Segmented Swiss table.** A directory of small Swiss-table segments. A full segment splits
-  in two, as in extendible hashing; the rest of the table is untouched, so there is no
-  whole-table rehash and no doubling of memory during growth.
-- **Slot.** One control byte plus an 8-byte offset into the slab.
-- **Slab.** Size classes in the style of memcached, one arena per shard, no locks. Freed items
-  go to their class's free list; empty pages return to the shard's page pool and eventually
-  to the operating system.
+- **Segmented Swiss table.** A directory, indexed by the top bits of the key's hash, points
+  to segments; each segment is a small Swiss table of at most 4096 slots. A full segment
+  first grows in place in steps of 1/8, then splits in two. Neither touches any other
+  segment, so there is no whole-table rehash and no doubling of memory during growth.
+- **Slot.** One control byte (a 7-bit hash tag) plus one 8-byte word holding a 40-bit item
+  reference and 24 more hash bits. Growing and splitting work from the hash bits stored in
+  the slots, without reading the keys.
+- **Slab.** Items live in chunks of fixed size classes: every multiple of 8 bytes from 16 to
+  64, then four classes per power of two up to 4096 (80, 96, 112, 128, 160, ...). Pages are
+  1 MiB and belong to one class. Freed chunks are reused through a per-class free list
+  threaded through the chunks themselves, so a chunk has no header of its own. An item over
+  4096 bytes gets its own heap block.
+- **No `unsafe` code** in the crate, and no locks: one arena and one index per shard.
 
-**Item format** (planned design).
+**Item format** (Implemented).
 
 ```text
-flags u8 | klen u8 | vlen u16 | expire_at | version u32 | key bytes | value bytes
+flags u8 | klen u8 | vlen u16 | version u32 | [deadline u64] | key bytes | value bytes
 ```
 
-`version` is used by the snapshot. The width and encoding of `expire_at` are an
-[open question](#design-notes-and-open-questions). The compact header covers small items;
-how large keys and values (the interface allows up to 512 MiB each) are represented is still
-to be defined.
+- The header is 8 bytes, plus 8 for the deadline when the key has one. A key without a
+  deadline does not pay for the field.
+- The deadline is an absolute `u64` in milliseconds: millisecond resolution as `SET ... PX`
+  needs, no maximum TTL, no per-shard epoch to maintain, and Unix timestamps from `PXAT` are
+  stored as they are. A 32-bit millisecond field would be 4 bytes smaller but covers only
+  49.7 days.
+- Keys over 255 bytes or values over 65,535 bytes use a variant of the header with two
+  32-bit lengths (8 more bytes).
+- `version` is reserved for the snapshot and is currently always zero.
 
 **Bytes per key.** Memory per key follows from the layout:
 
 ```text
 bytes per key = item size rounded up to its size class      (header + key + value)
               + slot size / index load factor               (9 bytes per slot)
-              + amortised directory, page headers and free lists
+              + amortised directory and partly used pages
 ```
 
 Two things move the result: where the item size falls relative to a size-class boundary, and
-the index load factor, which drops right after segments split and rises as they fill. A test
-that computes this from the real layout at several key counts is In progress.
+the index load factor. Because segments grow in small steps and independently of each other,
+the cost per key does not swing with the key count the way it does for a table that doubles.
+`Engine::memory_usage` reports the bytes reserved by the slab and the index; a test loads the
+engine at a range of key counts, computes bytes per key from that, and asserts an upper
+bound. It measures the engine's own structures, not process memory.
+
+**Not implemented yet.**
+
+- No background sweep: a key that expires and is never touched again keeps its memory
+  (Planned; see TTL and expiry).
+- Slab pages are never returned to the operating system and never move between size classes
+  (returning pages: Planned; rebalancing: Future).
+- Emptied segments shrink in place but are not merged, and the directory does not shrink
+  (Planned).
+- Changing the expiry without rewriting the value: `EXPIRE`, `PERSIST`, `KEEPTTL` (Planned).
 
 **Later storage features** (all Future):
 
@@ -538,12 +569,12 @@ that computes this from the real layout at several key counts is In progress.
 
 - **Coarse clock** (Implemented). The event loop reads the clock once per iteration; every
   command in that iteration sees the same time.
-- **Lazy expiry** (Implemented in `HashMapStore`; In progress in the engine). Every access
+- **Lazy expiry** (Implemented, in both `HashMapStore` and `Engine`). Every access
   checks the deadline; an expired item is treated as missing and freed.
 - **Sweeper** (Planned). Walks segments round-robin with a budget per tick, freeing expired
   items so that memory comes back after a mass expiry even for keys nobody reads.
-- **No extra structure per key** (planned design). No expiry dictionary and no timing wheel:
-  the deadline lives in the item.
+- **No extra structure per key** (Implemented). No expiry dictionary and no timing wheel:
+  the deadline lives in the item header, and only for keys that have one.
 
 Cost to watch: the sweeper has to read each item header to learn its deadline, which is a
 cache miss per item. A possible mitigation is a per-segment "earliest deadline", so segments
@@ -614,7 +645,7 @@ Today the server takes its options from the command line (`--bind`, `--port`,
 | Protocol | Unit tests at every split point, round-trip property tests, `cargo-fuzz` targets built and run in CI | Implemented |
 | Server I/O | Integration tests against the real binary: pipelining, partial reads, tiny receive buffers, large values with a slow reader, disconnects; Miri on the buffer ring; `redis-cli` and go-redis client checks | Implemented |
 | Storage interface | Behavioural conformance tests written against the trait and instantiated per implementation | Implemented |
-| Storage engine | Property tests of random set/get/del/expiry/time-advance sequences against `HashMapStore`; Miri on `unsafe` modules; bytes-per-key test | In progress |
+| Storage engine | The same conformance tests; property tests of random set/get/del/expiry/time-advance sequences against `HashMapStore`; the test suite under Miri; a bytes-per-key test with an upper bound | Implemented |
 | Multi-core | Reply-ordering test: random pipelines mixing local, remote and fan-out commands from many connections, compared reply by reply with a single-threaded model, over many seeds and thread counts; the SPSC ring under Miri | In progress |
 | Semantics | Differential testing: the same random command stream against Redis and OverkillDB, compared reply by reply | Planned |
 | Snapshot | Write, kill, load, compare with the model; corruption tests (truncated file, bad checksum) | Planned |
@@ -654,8 +685,7 @@ flowchart TB
 |---|---|---|
 | Cross-core hop cost | With N cores, about (N−1)/N of requests hop to another core; the cost per hop could cancel the gain from more cores | Batching per loop iteration; measure local against remote request cost early |
 | Reply ordering | Out-of-order or lost replies under pipelining and disconnects | Model-based ordering test over many seeds and thread counts |
-| TTL precision and field width | **Open.** The item header needs a deadline in milliseconds (`SET ... PX`). Options: a 32-bit offset in milliseconds from a per-shard epoch (about 49.7 days of range; longer TTLs need clamping or an epoch rebase); a 40-bit offset (about 34 years; an unaligned field); a 64-bit absolute timestamp (simplest; a larger header, which can push an item into the next size class) | To be decided with the storage engine |
-| Bytes per key | The index load factor right after splits is lower than its maximum, so memory per key varies with the number of keys | Report as a range across key counts, not a single figure |
+| Bytes per key | The index load factor varies as segments grow and split, so memory per key varies with the number of keys | Segments grow in small steps; the test checks a range of key counts, not a single figure |
 | Sweeper CPU | Reading item headers to find expired keys costs cache misses | Per-segment earliest-deadline summary; budget per tick |
 | Snapshot tail latency | Copy-on-write of a whole segment stalls the write that triggers it | Smaller copy-on-write unit if it shows up in measurements |
 | Wake-up policy | **Open.** Spinning burns CPU; blocking adds latency | To be decided with measurements |
