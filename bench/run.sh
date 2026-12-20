@@ -19,7 +19,7 @@ BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="$BENCH_DIR/docker-compose.yml"
 
 # ---- knobs (override via environment) ---------------------------------------
-TARGETS="${TARGETS:-redis valkey dragonfly}"
+TARGETS="${TARGETS:-redis-1t redis valkey dragonfly}"
 RUNS="${RUNS:-2}"                 # full repetitions; >=2 to report run-to-run spread
 TESTS="${TESTS:-get set mixed}"   # get = 0:1, set = 1:0 (with TTL), mixed = 1:10
 DURATION="${DURATION:-30}"        # seconds per measured test
@@ -28,7 +28,7 @@ KEYS="${KEYS:-1000000}"           # keyspace size, fully loaded before the tests
 VALUE_BYTES="${VALUE_BYTES:-32}"
 CLIENTS="${CLIENTS:-25}"          # connections per memtier thread
 PIPELINE="${PIPELINE:-1}"
-TTL_RANGE="${TTL_RANGE:-3600-7200}" # every SET carries a TTL (PLAN: "có TTL"); long enough that nothing expires mid-run
+TTL_RANGE="${TTL_RANGE:-3600-7200}" # every SET carries a TTL (PLAN section 1 measures keys with TTL); long enough that nothing expires mid-run
 RUN_ID="${RUN_ID:-$(date +%Y%m%d-%H%M%S)}"
 
 # Keys are "key:" + 12 digits = exactly 16 bytes.
@@ -78,7 +78,9 @@ CONNS=$((THREADS * CLIENTS))
 #              threads busy-poll, so one more than cores halves throughput).
 #   redis:     io-threads = cores + 1 (with io-threads = cores it stayed at
 #              ~1.1 busy cores; +1 is what actually fills them).
-export SERVER_CPUS CLIENT_CPUS
+#   redis-1t:  stock Redis, io-threads 1, pinned to the first server core only.
+SINGLE_CPU="${SERVER_CPUS%%[-,]*}"
+export SERVER_CPUS CLIENT_CPUS SINGLE_CPU
 export REDIS_IO_THREADS="${REDIS_IO_THREADS:-$((SERVER_NCPU + 1))}"
 export VALKEY_IO_THREADS="${VALKEY_IO_THREADS:-$SERVER_NCPU}"
 export DRAGONFLY_THREADS="${DRAGONFLY_THREADS:-$SERVER_NCPU}"
@@ -94,12 +96,22 @@ port_of() {
     redis) echo 7379 ;;
     valkey) echo 7380 ;;
     dragonfly) echo 7381 ;;
+    redis-1t) echo 7382 ;;
     *) die "unknown target '$1' (add it to docker-compose.yml and port_of)" ;;
+  esac
+}
+
+# cpuset a target's server is pinned to.
+cpus_of() {
+  case "$1" in
+    redis-1t) echo "$SINGLE_CPU" ;;
+    *) echo "$SERVER_CPUS" ;;
   esac
 }
 
 threads_of() {
   case "$1" in
+    redis-1t) echo 1 ;;
     redis) echo "$REDIS_IO_THREADS" ;;
     valkey) echo "$VALKEY_IO_THREADS" ;;
     dragonfly) echo "$DRAGONFLY_THREADS" ;;
@@ -175,8 +187,8 @@ run=$run
 target=$target
 image=$(docker inspect --format '{{.Config.Image}}' "okbench-$target")
 test=$test
-server_cpus=$SERVER_CPUS
-server_ncpu=$SERVER_NCPU
+server_cpus=$(cpus_of "$target")
+server_ncpu=$(cpuset_count "$(cpus_of "$target")")
 server_threads=$(threads_of "$target")
 client_cpus=$CLIENT_CPUS
 client_ncpu=$CLIENT_NCPU
@@ -216,8 +228,8 @@ write_env() {
     echo "host_cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- || echo unknown)"
     echo "thp=$(docker exec okbench-client cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo unknown)"
     echo "memtier=$(docker exec okbench-client memtier_benchmark --version | head -n 1)"
-    echo "server_cpus=$SERVER_CPUS client_cpus=$CLIENT_CPUS"
-    echo "threads: redis_io=$REDIS_IO_THREADS valkey_io=$VALKEY_IO_THREADS dragonfly=$DRAGONFLY_THREADS memtier=$THREADS"
+    echo "server_cpus=$SERVER_CPUS client_cpus=$CLIENT_CPUS single_cpu(redis-1t)=$SINGLE_CPU"
+    echo "threads: redis-1t_io=1 redis_io=$REDIS_IO_THREADS valkey_io=$VALKEY_IO_THREADS dragonfly=$DRAGONFLY_THREADS memtier=$THREADS"
     echo "workload: keys=$KEYS key_bytes=$KEY_BYTES value_bytes=$VALUE_BYTES ttl_range=$TTL_RANGE conns=$CONNS pipeline=$PIPELINE duration=$DURATION warmup=$WARMUP runs=$RUNS"
     echo "images:"
     compose config --images | sort | while read -r img; do
@@ -229,7 +241,7 @@ write_env() {
 bench_target() {
   local run="$1" target="$2" port test dbsize
   port="$(port_of "$target")"
-  log "run $run/$RUNS  $target: start (cpus $SERVER_CPUS, threads $(threads_of "$target"))"
+  log "run $run/$RUNS  $target: start (cpus $(cpus_of "$target"), threads $(threads_of "$target"))"
   compose up -d "$target" >/dev/null 2>&1 || die "failed to start $target"
   wait_ready "$port" || { docker logs "okbench-$target" 2>&1 | tail -n 20 >&2; die "$target not ready"; }
   mkdir -p "$RESULTS_DIR/run$run/$target"
@@ -252,15 +264,19 @@ bench_target() {
   fi
 
   for test in $TESTS; do
-    log "run $run/$RUNS  $target: $test (${DURATION}s)"
+    [ "$test" = none ] || log "run $run/$RUNS  $target: $test (${DURATION}s)"
     case "$test" in
       get)   step "$run" "$target" get   --ratio=0:1  --key-pattern=R:R --test-time="$DURATION" ;;
       set)   step "$run" "$target" set   --ratio=1:0  --key-pattern=R:R --test-time="$DURATION" --expiry-range="$TTL_RANGE" ;;
       mixed) step "$run" "$target" mixed --ratio=1:10 --key-pattern=R:R --test-time="$DURATION" --expiry-range="$TTL_RANGE" ;;
+      none)  ;; # load only, e.g. to measure memory at a larger KEYS
       *) die "unknown test '$test'" ;;
     esac
   done
 
+  # Full INFO at the end: raw evidence for questions the CSV cannot answer
+  # (e.g. Valkey's io_threaded_* counters show whether I/O threads did any work).
+  resp "$port" INFO > "$RESULTS_DIR/run$run/$target/info_end.txt" || true
   docker logs "okbench-$target" > "$RESULTS_DIR/run$run/$target/server.log" 2>&1 || true
   compose rm -sf "$target" >/dev/null 2>&1 || true
 }

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Turn the raw artifacts written by bench/run.sh into results.csv + summary.md.
 
-Usage: report.py <results-dir>
+Usage: report.py <results-dir>                  write results.csv + summary.md, print the table
+       report.py <results-dir> <results-dir>... print one combined table across invocations
 
 One CSV row per (run, target, test). The summary averages across runs and shows
 the run-to-run spread, (max - min) / mean, so instability is visible rather
@@ -17,13 +18,17 @@ from pathlib import Path
 CLK_TCK = 100  # Linux USER_HZ; /proc/<pid>/stat utime/stime are in these ticks
 CLIENT_SATURATION_PCT = 85.0
 TEST_ORDER = ["get", "set", "mixed"]
+# memtier clamps latency samples to its HDR histogram ceiling. A max pinned at
+# this value is longer than a whole test, so it is a measurement artifact, not a
+# response time. Seen in ~1 run in 10 inside the Docker Desktop VM; cause unknown.
+MEMTIER_HDR_CEILING_MS = 603979.775
 
 FIELDS = [
     "run_id", "run", "target", "image", "test",
-    "ops_sec", "p50_ms", "p99_ms", "p999_ms", "avg_ms", "misses_sec",
+    "ops_sec", "p50_ms", "p99_ms", "p999_ms", "max_ms", "misses_sec",
     "rss_mb", "rss_peak_mb", "rss_empty_mb",
     "server_cpu_cores", "client_cpu_cores", "client_cpu_pct",
-    "duration_s", "server_cpus", "server_threads", "client_cpus",
+    "duration_s", "server_cpus", "server_ncpu", "server_threads", "client_cpus",
     "threads", "clients", "conns", "pipeline", "key_bytes", "value_bytes", "keys",
 ]  # fmt: skip
 
@@ -84,7 +89,9 @@ def collect(results_dir):
             "p50_ms": round(pct["p50.00"], 4),
             "p99_ms": round(pct["p99.00"], 4),
             "p999_ms": round(pct["p99.90"], 4),
-            "avg_ms": round(totals["Average Latency"], 4),
+            # No mean latency on purpose: memtier's "Average Latency" is wrecked by a
+            # single bogus sample (see MEMTIER_HDR_CEILING_MS); percentiles are not.
+            "max_ms": round(totals["Max Latency"], 3),
             "misses_sec": round(totals.get("Misses/sec", 0.0), 1),
             "rss_mb": round(after["rss_kb"] / 1024, 1),
             "rss_peak_mb": round(after["hwm_kb"] / 1024, 1),
@@ -126,16 +133,18 @@ def summarize(rows, env_text):
     targets = list(dict.fromkeys(r["target"] for r in rows))
     seen = {r["test"] for r in rows} - {"load"}
     tests = [t for t in TEST_ORDER if t in seen] + sorted(seen - set(TEST_ORDER))
-    runs = len({r["run"] for r in rows})
+    runs = len({(r["run_id"], r["run"]) for r in rows})
     first = rows[0]
 
     out = [
-        f"# Baseline {first['run_id']}",
+        "# Baseline " + " + ".join(dict.fromkeys(r["run_id"] for r in rows)),
         "",
         f"{runs} run(s); key {first['key_bytes']}B, value {first['value_bytes']}B, "
         f"{int(first['keys']):,} keys with TTL; {first['conns']} connections "
         f"({first['threads']} threads x {first['clients']}), pipeline {first['pipeline']}; "
-        f"server cpus {first['server_cpus']}, client cpus {first['client_cpus']}.",
+        f"client cpus {first['client_cpus']}. Each row shows the cpuset its server was "
+        "pinned to and its thread setting (io-threads for Redis/Valkey, proactor "
+        "threads for Dragonfly).",
         "",
         "Values are the mean over runs. Spread = half-range as ±%, with the full "
         "(max-min)/mean in parentheses.",
@@ -156,12 +165,22 @@ def summarize(rows, env_text):
                     f"{target}/{test}: memtier used {client_pct:.0f}% of its cores - the "
                     "client is the bottleneck, this row understates the server."
                 )
+            bogus = sum(1 for r in g if r["max_ms"] >= MEMTIER_HDR_CEILING_MS)
+            if bogus:
+                warnings.append(
+                    f"{target}/{test}: {bogus} of {len(g)} run(s) contain a latency sample "
+                    "pinned at memtier's histogram ceiling (max_ms = 603979.775). "
+                    "Percentiles are unaffected; any mean latency for these runs is not."
+                )
             misses = max(r["misses_sec"] for r in g)
             if test == "get" and misses > 0:
                 warnings.append(f"{target}/get: {misses:.0f} misses/s - keyspace not fully loaded?")
             body.append([
                 target,
+                g[0]["server_cpus"],
+                g[0]["server_threads"],
                 f"{mean(ops):,.0f}",
+                f"{mean(ops) / int(g[0]['server_ncpu']):,.0f}",
                 fmt_spread(ops),
                 f"{mean([r['p50_ms'] for r in g]):.3f}",
                 f"{mean([r['p99_ms'] for r in g]):.3f}",
@@ -172,7 +191,7 @@ def summarize(rows, env_text):
                 f"{mean([r['client_cpu_pct'] for r in g]):.0f}%",
             ])  # fmt: skip
         out += ["", f"## {test}", "", table(
-            ["target", "ops/s", "ops/s spread", "p50 ms", "p99 ms", "p99.9 ms",
+            ["target", "cpus", "threads", "ops/s", "ops/s per core", "ops/s spread", "p50 ms", "p99 ms", "p99.9 ms",
              "p99.9 spread", "RSS MB", "server CPU (cores)", "client CPU"],
             body)]  # fmt: skip
 
@@ -207,8 +226,18 @@ def summarize(rows, env_text):
 
 
 def main():
-    if len(sys.argv) != 2:
+    if len(sys.argv) < 2:
         sys.exit(__doc__)
+    if len(sys.argv) > 2:
+        # Several invocations: print one combined summary (spread then covers
+        # every run of every invocation); the per-invocation files stay as they are.
+        dirs = [Path(a) for a in sys.argv[1:]]
+        rows = [row for d in dirs for row in collect(d)]
+        if not rows:
+            sys.exit("no results found")
+        env_path = dirs[0] / "env.txt"
+        print(summarize(rows, env_path.read_text() if env_path.exists() else ""))
+        return
     results_dir = Path(sys.argv[1])
     rows = collect(results_dir)
     if not rows:

@@ -56,6 +56,29 @@ services:
       - --latency-tracking
       - "no"
 
+  # Stock single-threaded Redis on ONE core: the reference for PLAN week 1-2's
+  # exit ("memtier 1 core >= Redis single-thread"). Same flags as `redis` except
+  # io-threads 1 (the Redis default) and a one-CPU cpuset.
+  redis-1t:
+    <<: *server
+    image: redis:8.12.2
+    container_name: okbench-redis-1t
+    cpuset: "${SINGLE_CPU:-0}"
+    command:
+      - redis-server
+      - --port
+      - "7382"
+      - --bind
+      - 127.0.0.1
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --io-threads
+      - "1"
+      - --latency-tracking
+      - "no"
+
   valkey:
     <<: *server
     image: valkey/valkey:9.2.2
