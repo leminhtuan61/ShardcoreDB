@@ -1,27 +1,20 @@
-//! Per-connection protocol state: turns received bytes into replies.
+//! Per-connection protocol state: turns received bytes into requests.
 //!
-//! A [`Session`] is independent of how bytes arrive, so the handling of
-//! pipelined requests and of requests split across reads is tested here
-//! without any I/O.
+//! A [`Session`] is independent of how bytes arrive and of how requests are
+//! executed, so the handling of pipelined requests and of requests split
+//! across reads is tested here without any I/O.
 
-use overkilldb_resp::{ParseError, Parsed, Parser, encode};
-use overkilldb_storage::ShardStore;
-
-use crate::command::Engine;
+use overkilldb_resp::{ParseError, Parsed, Parser, Request};
 
 /// Upper bound on buffered, not yet executable input per connection, matching
 /// Redis' default `client-query-buffer-limit`.
 const MAX_PENDING_INPUT: usize = 1024 * 1024 * 1024;
 
-/// What the connection should do after [`Session::feed`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Feed {
-    /// Keep reading.
-    Continue,
-    /// The input was invalid: an error reply has been queued; send it and
-    /// close the connection.
-    Close,
-}
+/// The input was invalid and the stream cannot be resynchronised: send this
+/// error reply after the replies to the requests before it, then close the
+/// connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolError(pub String);
 
 #[derive(Debug, Default)]
 pub struct Session {
@@ -38,33 +31,39 @@ impl Session {
         Self::default()
     }
 
-    /// Consumes newly received bytes, executes every complete request and
-    /// appends the replies, in order, to `out`.
+    /// Consumes newly received bytes and calls `on_request` for every
+    /// complete request, in order. The second argument of `on_request` is the
+    /// request exactly as it was received (the bytes the first argument was
+    /// parsed from).
     ///
-    /// When no partial request is pending, requests are parsed and executed
-    /// straight from `data` with no copy; only an incomplete tail is copied
-    /// into the session.
+    /// When no partial request is pending, requests are parsed straight from
+    /// `data` with no copy; only an incomplete tail is copied into the
+    /// session.
     ///
     /// The parser holds no per-connection state, so one `parser` serves all
     /// sessions of a thread.
-    pub fn feed<S: ShardStore>(
+    ///
+    /// # Errors
+    ///
+    /// On invalid input. The requests before it have been passed to
+    /// `on_request`.
+    pub fn feed(
         &mut self,
         data: &[u8],
         parser: &mut Parser,
-        engine: &mut Engine<S>,
-        out: &mut Vec<u8>,
-    ) -> Feed {
+        on_request: impl FnMut(Request<'_, '_>, &[u8]),
+    ) -> Result<(), ProtocolError> {
         let result = if self.pending.is_empty() {
-            drain(data, parser, engine, out).map(|(consumed, missing)| {
+            drain(data, parser, on_request).map(|(consumed, missing)| {
                 self.pending.extend_from_slice(&data[consumed..]);
                 missing
             })
         } else {
             self.pending.extend_from_slice(data);
             if self.pending.len() < self.needed {
-                return self.check_limit(out);
+                return self.check_limit();
             }
-            drain(&self.pending, parser, engine, out).map(|(consumed, missing)| {
+            drain(&self.pending, parser, on_request).map(|(consumed, missing)| {
                 self.pending.drain(..consumed);
                 missing
             })
@@ -72,43 +71,42 @@ impl Session {
         match result {
             Ok(missing) => {
                 self.needed = self.pending.len().saturating_add(missing);
-                self.check_limit(out)
+                self.check_limit()
             }
-            Err(error) => self.fail(out, &format!("ERR {error}")),
+            Err(error) => Err(self.fail(format!("ERR {error}"))),
         }
     }
 
-    fn check_limit(&mut self, out: &mut Vec<u8>) -> Feed {
+    fn check_limit(&mut self) -> Result<(), ProtocolError> {
         if self.pending.len() <= MAX_PENDING_INPUT {
-            Feed::Continue
+            Ok(())
         } else {
-            self.fail(out, "ERR Protocol error: request too large")
+            Err(self.fail("ERR Protocol error: request too large".to_owned()))
         }
     }
 
-    fn fail(&mut self, out: &mut Vec<u8>, message: &str) -> Feed {
+    fn fail(&mut self, message: String) -> ProtocolError {
         self.pending = Vec::new();
         self.needed = 0;
-        encode::error(out, message);
-        Feed::Close
+        ProtocolError(message)
     }
 }
 
-/// Executes every complete request at the front of `buf`. Returns how many
-/// bytes they occupy and a lower bound on how many more bytes the request
-/// after them needs.
-fn drain<S: ShardStore>(
+/// Passes every complete request at the front of `buf` to `on_request`.
+/// Returns how many bytes they occupy and a lower bound on how many more
+/// bytes the request after them needs.
+fn drain(
     buf: &[u8],
     parser: &mut Parser,
-    engine: &mut Engine<S>,
-    out: &mut Vec<u8>,
+    mut on_request: impl FnMut(Request<'_, '_>, &[u8]),
 ) -> Result<(usize, usize), ParseError> {
     let mut pos = 0;
     loop {
         match parser.parse(&buf[pos..])? {
             Parsed::Request(request) => {
-                pos += request.consumed();
-                engine.execute(request, out);
+                let end = pos + request.consumed();
+                on_request(request, &buf[pos..end]);
+                pos = end;
             }
             Parsed::Incomplete { at_least } => return Ok((pos, at_least)),
         }
@@ -117,9 +115,11 @@ fn drain<S: ShardStore>(
 
 #[cfg(test)]
 mod tests {
+    use overkilldb_resp::encode;
     use overkilldb_storage::HashMapStore;
 
     use super::*;
+    use crate::command::Engine;
 
     const PIPELINE: &[u8] = b"*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n\
         *2\r\n$3\r\nGET\r\n$3\r\nkey\r\n\
@@ -129,6 +129,37 @@ mod tests {
         *2\r\n$4\r\nPING\r\n$2\r\n\r\n\r\n";
     const REPLIES: &[u8] = b"+OK\r\n$5\r\nvalue\r\n+PONG\r\n:1\r\n$-1\r\n$2\r\n\r\n\r\n";
 
+    /// What the connection does after its input was fed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Feed {
+        Continue,
+        Close,
+    }
+
+    /// Feeds one chunk, executing its requests on `engine`. A protocol error
+    /// is appended to the replies, as the server does.
+    fn feed(
+        session: &mut Session,
+        chunk: &[u8],
+        parser: &mut Parser,
+        engine: &mut Engine<HashMapStore>,
+        out: &mut Vec<u8>,
+    ) -> Feed {
+        let mut raw_matches = true;
+        let result = session.feed(chunk, parser, |request, raw| {
+            raw_matches &= raw.len() == request.consumed();
+            engine.execute(request, out);
+        });
+        assert!(raw_matches, "the raw request is not what was parsed");
+        match result {
+            Ok(()) => Feed::Continue,
+            Err(ProtocolError(message)) => {
+                encode::error(out, &message);
+                Feed::Close
+            }
+        }
+    }
+
     /// Feeds `chunks` to a fresh session; returns the replies.
     fn feed_all(chunks: &[&[u8]]) -> (Vec<u8>, Feed) {
         let mut session = Session::new();
@@ -136,7 +167,7 @@ mod tests {
         let mut engine = Engine::new(HashMapStore::new());
         let mut out = Vec::new();
         for chunk in chunks {
-            if session.feed(chunk, &mut parser, &mut engine, &mut out) == Feed::Close {
+            if feed(&mut session, chunk, &mut parser, &mut engine, &mut out) == Feed::Close {
                 return (out, Feed::Close);
             }
         }
@@ -186,7 +217,7 @@ mod tests {
         let mut out = Vec::new();
         let (head, body) = request.split_at(40);
         assert_eq!(
-            session.feed(head, &mut parser, &mut engine, &mut out),
+            feed(&mut session, head, &mut parser, &mut engine, &mut out),
             Feed::Continue
         );
         // The parser said exactly how much of the value is missing.
@@ -194,7 +225,7 @@ mod tests {
         assert_eq!(session.needed, set_len);
         for chunk in body.chunks(7) {
             assert_eq!(
-                session.feed(chunk, &mut parser, &mut engine, &mut out),
+                feed(&mut session, chunk, &mut parser, &mut engine, &mut out),
                 Feed::Continue
             );
         }

@@ -8,10 +8,14 @@ publish.workspace = true
 [dependencies]
 overkilldb-resp = { path = "../resp" }
 overkilldb-storage = { path = "../storage" }
+xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+core_affinity = "0.8"
 io-uring = "0.7"
 libc = "0.2"
+overkilldb-spsc = { path = "../spsc" }
+socket2 = { version = "0.6", features = ["all"] }
 
 [lints]
 workspace = true

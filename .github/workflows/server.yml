@@ -6,6 +6,7 @@ on:
     paths:
       - crates/overkilldb/**
       - crates/resp/**
+      - crates/spsc/**
       - crates/storage/**
       - Cargo.toml
       - Cargo.lock
@@ -14,6 +15,7 @@ on:
     paths:
       - crates/overkilldb/**
       - crates/resp/**
+      - crates/spsc/**
       - crates/storage/**
       - Cargo.toml
       - Cargo.lock
@@ -39,10 +41,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: uname -r
+      - run: nproc
       - name: Unit and integration tests
-        run: cargo test --package overkilldb --locked
+        run: cargo test --package overkilldb --package overkilldb-spsc --locked
       - name: Integration tests (release build)
-        run: cargo test --package overkilldb --locked --release --test server
+        run: cargo test --package overkilldb --locked --release --test server --test multicore
+        env:
+          # More random pipelines per server configuration than the default.
+          OVERKILLDB_ORDERING_SEEDS: "100"
       - uses: actions/setup-go@v5
         with:
           go-version-file: crates/overkilldb/tests/clients/go-redis/go.mod
@@ -51,10 +57,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends redis-tools
       - name: redis-cli and go-redis against the server
         run: crates/overkilldb/tests/clients/run.sh target/release/overkilldb
+      - name: redis-cli and go-redis against a single-threaded server
+        run: crates/overkilldb/tests/clients/run.sh target/release/overkilldb --threads 1
 
   miri:
-    # The provided buffer ring is the one module with pointer arithmetic that
-    # can be exercised without a kernel.
+    # The two places with pointer arithmetic that can be exercised without a
+    # kernel: the ring between threads and the provided buffer ring.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -62,4 +70,8 @@ jobs:
         with:
           components: miri
       - uses: Swatinem/rust-cache@v2
+      - name: Ring between threads, under several thread schedules
+        run: cargo miri test --package overkilldb-spsc --locked --lib
+        env:
+          MIRIFLAGS: -Zmiri-many-seeds=0..16
       - run: cargo miri test --package overkilldb --locked --lib bufring
