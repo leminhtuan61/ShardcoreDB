@@ -69,7 +69,7 @@ biggest design risk, and finding it late would force a rewrite.
 only to confirm that it works. **Its numbers are not results** and must not be quoted in this
 journal as measurements.
 
-**Blog posts.** Posts 1, 2 and 3 stay in the plan; any numbers in them come from the later
+**Blog posts.** Posts 1, 2, 3 and 4 stay in the plan; any numbers in them come from the later
 Linux round or are omitted.
 
 ### D15 — Flag the `expire_at` unit conflict, do not resolve it (owner/coordinator; report)
@@ -91,8 +91,8 @@ None. This entry records a plan change only.
 - **Most of Week 0's open measurement questions are now parked, not answered.** Q1 (what is
   "stable"), Q2 (Valkey) and Q6 (which physical cores the VM's vCPUs map to) from the Week 0
   entry will not be investigated during implementation. Q3 (the implausible `avg_ms` column)
-  is a possible harness bug rather than a benchmarking question; whether it is still to be
-  looked at was not stated.
+  is **resolved** and needs no further work: see the resolution note under Q3 in the Week 0
+  entry.
 
 ## 6. Open questions and unverified hypotheses
 
@@ -105,10 +105,9 @@ None. This entry records a plan change only.
   does not include allocator slack, fragmentation across size classes, or segment fill levels
   after splits at 10M keys. The measured ≤ 80B/key criterion still has to be met in the Linux
   round. See the note in [`claims.md`](../paper/claims.md).
-- **What does the cross-core hop checkpoint have to show?** No threshold was set for it. What
-  result would count as "the design is at risk" is undecided.
-- **Post 4 (fork-less snapshot)** would also normally quote numbers that now come only from
-  the Linux round; the decision named Posts 1–3 only.
+- **The cross-core hop checkpoint has no threshold, on purpose.** Clarified by the coordinator
+  after this entry was first written: it is a measurement to inform the design, not a gate.
+  How its result will be used is therefore a judgement to be recorded when it is taken.
 - **Is the "few hours on c7gn" budget enough** for a round that now carries every performance
   criterion of the project plus the final comparison?
 

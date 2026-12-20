@@ -125,7 +125,7 @@ client ──TCP──► [core i: io_uring loop]
 - [ ] Versioned segments, per-segment COW.
 - [ ] Write/read the snapshot via io_uring.
 - **Exit:** snapshot write/read round-trip is correct. ("Snapshot of 10M keys: throughput drop < 10%, RSS increase < 5%" and the side-by-side measurement of Redis BGSAVE and Dragonfly → moved to the performance round in Weeks 12–13.)
-- 📝 Post 4: *Fork-less snapshot*.
+- 📝 Post 4: *Fork-less snapshot*. (Numbers come from the later Linux round, or are omitted.)
 
 ### Weeks 12–13 — Benchmark & launch
 
@@ -197,4 +197,4 @@ client ──TCP──► [core i: io_uring loop]
 
 - 2026-12-20: added kevy to the competitors of the final benchmark (Weeks 12–13) and to section 7. The Week 0 baseline and the numeric targets in section 1 are unchanged.
 - 2026-12-20: translated the whole plan from Vietnamese into English (owner's rule: every file in the repo is in English). Translation only: no number, target, exit criterion, scope item, ordering or checkbox state was changed.
-- 2026-12-20: implementation first. Benchmarking is skipped during implementation: the performance exit criteria of Week 0 (stable reruns), Weeks 1–2, 3–4, 5–7 and 10–11 moved, unchanged, to a performance round on real Linux in Weeks 12–13; nothing was deleted. Exit criteria during implementation are correctness plus a bytes-per-key unit test; one performance checkpoint is kept at the end of Weeks 5–7 (cost of cross-core hops); each milestone keeps a smoke run whose numbers are not results. Posts 1–3 take their numbers from the later Linux round or omit them. Also flagged in section 2.3: `expire_at` in seconds conflicts with `SET NX PX`.
+- 2026-12-20: implementation first. Benchmarking is skipped during implementation: the performance exit criteria of Week 0 (stable reruns), Weeks 1–2, 3–4, 5–7 and 10–11 moved, unchanged, to a performance round on real Linux in Weeks 12–13; nothing was deleted. Exit criteria during implementation are correctness plus a bytes-per-key unit test; one performance checkpoint is kept at the end of Weeks 5–7 (cost of cross-core hops); each milestone keeps a smoke run whose numbers are not results. Posts 1–4 take their numbers from the later Linux round or omit them. Also flagged in section 2.3: `expire_at` in seconds conflicts with `SET NX PX`.
