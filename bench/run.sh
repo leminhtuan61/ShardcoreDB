@@ -268,7 +268,8 @@ command_step() {
 # anything else that is busy on the docker host shows up in the numbers.
 machine_state() {
   echo "  load_average=$(uptime | sed 's/.*load average[s]*: *//')"
-  docker stats --no-stream --format '  container {{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}}' 2>/dev/null || true
+  docker stats --no-stream --format 'container {{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}}' 2>/dev/null \
+    | sed 's/^/  /' || true
 }
 
 write_env() {

@@ -104,9 +104,8 @@ io_uring system calls in the default profile. OverkillDB, Dragonfly and kevy use
 kevy's log line `reactor = io_uring` and Dragonfly's `IORing` line in `server.log` confirm it
 for a run.
 
-OverkillDB does not implement `DBSIZE`, `INFO` or (at the time of writing) `INCR`: its key
-count after the load is not verified, `info_end.txt` holds an error reply, and `incr` is
-skipped for it.
+OverkillDB does not implement `DBSIZE` or `INFO`: its key count after the load is not
+verified, and `info_end.txt` holds an error reply.
 
 ### Knobs (environment variables)
 
