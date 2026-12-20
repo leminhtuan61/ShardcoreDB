@@ -1,23 +1,25 @@
 # Benchmark harness
 
 A reproducible benchmark harness for Redis-compatible servers. One command runs every target
-and prints the baseline table:
+and prints the comparison table:
 
 ```sh
 make baseline          # = ./bench/run.sh, RUNS=2 by default
 ```
 
 Requirements: `docker` (with compose v2) and `python3`. Nothing else is installed on the host:
-memtier and every server run in containers at pinned versions. Results go to
+memtier and every server run in containers at pinned versions. OverkillDB is built from this
+checkout and kevy from crates.io, each in its own image, the first time they are needed. Results go to
 `bench/results/<run-id>/`:
 
 | File | Content |
 |---|---|
 | `results.csv` | one row per (run, target, test): ops/s, p50/p99/p99.9, RSS, server CPU, client CPU |
-| `summary.md` | the table printed on screen (mean over runs + run-to-run spread + warnings) |
-| `env.txt` | kernel, Docker, CPU count, THP, image digests, workload parameters |
+| `summary.md` | the table printed on screen (median over runs + run-to-run spread + warnings + tests that were skipped) |
+| `env.txt` | kernel, Docker, CPU count, THP, image digests, workload parameters, source commit, and the load average and per-container CPU of the machine at the start and the end |
 | `run<N>/<target>/<test>/` | raw: `memtier.json`, `memtier.log`, `/proc` snapshots of the server, client CPU time |
 | `run<N>/<target>/info_end.txt`, `server.log` | full `INFO` and server log at the end of the target |
+| `run<N>/<target>/<test>.skipped` | the server's error reply, when a test was skipped because the server does not implement its command |
 
 `bench/results/` is scratch space and is git-ignored. Results that are quoted anywhere are
 copied to [`baselines/`](baselines/) (`results.csv`, `summary.md`, `env.txt`) and committed.
@@ -29,14 +31,41 @@ For every run and every target (only **one** server is up at a time, always in a
 container):
 
 1. Start the server pinned to its cpuset.
-2. **load**: `SET` every one of `KEYS` keys exactly once, with a TTL. Verify `DBSIZE == KEYS`.
+2. **load**: `SET` every one of `KEYS` keys, with a TTL. Verify `DBSIZE == KEYS` (a server
+   without `DBSIZE` is not verified here; a partial load shows up as misses in `get`).
 3. Warm up for 5 s (not recorded).
-4. Run each test for `DURATION` seconds with uniformly random keys: `get` (0:1), `set` (1:0,
-   with TTL), `mixed` (SET:GET 1:10).
+4. Run each test for `DURATION` seconds with uniformly random keys:
+
+   | Test | Command | Keys |
+   |---|---|---|
+   | `get` | `GET key` | the loaded keys |
+   | `set` | `SET key value EX 3600` | the loaded keys |
+   | `mixed` | `set` and `get`, 1:10 | the loaded keys |
+   | `incr` | `INCR key` | `INCR_KEYS` (1,000) counters of its own: a small, hot key set, as in rate limiting |
+   | `setnx` | `SET key value NX PX 60000` | `SETNX_KEYS` (10,000,000) keys of its own, as with idempotency keys |
+
 5. Before and after each step read the server's `/proc/<pid>/status` and `stat`: RSS, peak RSS
    and CPU time consumed.
 
-Identical for every target: **16B** keys (`key:` + 12 digits), **32B** values, the same number
+Notes on the tests:
+
+- Every write is sent as `SET key value EX seconds` with a fixed TTL, through memtier's
+  `--command`. memtier's own `--expiry-range` sends `SETEX`, which not every target
+  implements. The committed baseline of 2026-12-20 was taken with `SETEX` and a TTL drawn
+  from 3600–7200 s.
+- Before `incr` and `setnx` the harness sends the command once. If the server answers with an
+  error the test is skipped for that target and the summary says so; memtier would otherwise
+  report the rate of error replies as throughput.
+- `setnx` draws random keys from a range much larger than a 30 s test can fill, so most
+  commands create a key and some find it already there. How many are repeats depends on how
+  many commands the server completed, so the mix is not identical between targets. The test
+  adds up to `SETNX_KEYS` keys to the server; it runs last, and RSS in its row includes them.
+  Nothing expires during the test, so this is not a steady state with keys expiring at the
+  rate they are created.
+- `mixed`, `set`, `incr` and `setnx` use memtier's arbitrary commands, for which it reports no
+  hits and misses; only `get` has a miss count.
+
+Identical for every target: **16B** keys (a 4-byte prefix + 12 digits), **32B** values, the same number
 of connections, the same pipeline depth, the same client. memtier runs in its own container
 pinned to `CLIENT_CPUS`, which never overlaps the server's cpuset.
 
@@ -59,31 +88,51 @@ every flag is in [`docker-compose.yml`](docker-compose.yml). Defaults for an 8-C
 
 | Target | Image | Server cpuset | Thread setting | Why it is there |
 |---|---|---|---|---|
+| `overkilldb` | built from this checkout ([`overkilldb.Dockerfile`](overkilldb.Dockerfile), release profile) | `0-1` (2 cores) | `--threads 2` (= cores), `--exact-queue-size` | the server in this repository |
 | `redis-1t` | `redis:8.12.2` | `0` (1 core) | `io-threads 1` (Redis default) | stock single-threaded Redis; the single-core reference |
 | `redis` | `redis:8.12.2` | `0-1` (2 cores) | `io-threads 3` (cores + 1) | Redis tuned for the same core budget as the others |
 | `valkey` | `valkey/valkey:9.2.2` | `0-1` (2 cores) | `io-threads 2` (= cores) | Valkey with its I/O threads enabled |
 | `dragonfly` | `dragonflydb/dragonfly:v2.2.1` | `0-1` (2 cores) | `--proactor_threads=2` (= cores) | one shard thread per core |
+| `kevy` | [kevy](https://crates.io/crates/kevy) 6.0.0, built from crates.io ([`kevy.Dockerfile`](kevy.Dockerfile), default features, `--locked`) | `0-1` (2 cores) | `--threads 2` (= cores), `--no-aof` | another thread-per-core, shared-nothing server on io_uring |
 | client | `redislabs/memtier_benchmark:2.6.2` | `2-7` (6 cores) | 6 threads × 25 connections = 150 | |
 
 In general: the server gets the first quarter of the CPUs docker reports, memtier the rest,
 and `redis-1t` the first server core only.
 
+All server containers run with `seccomp=unconfined`, because recent Docker releases block the
+io_uring system calls in the default profile. OverkillDB, Dragonfly and kevy use io_uring;
+kevy's log line `reactor = io_uring` and Dragonfly's `IORing` line in `server.log` confirm it
+for a run.
+
+OverkillDB does not implement `DBSIZE`, `INFO` or (at the time of writing) `INCR`: its key
+count after the load is not verified, `info_end.txt` holds an error reply, and `incr` is
+skipped for it.
+
 ### Knobs (environment variables)
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TARGETS` | `redis-1t redis valkey dragonfly` | which targets to run |
+| `TARGETS` | `overkilldb redis-1t redis valkey dragonfly kevy` | which targets to run |
 | `RUNS` | `2` | full repetitions; ≥ 2 is needed for a spread |
-| `TESTS` | `get set mixed` | `none` = load only |
+| `TESTS` | `get set mixed incr setnx` | `none` = load only |
+| `TTL_SECONDS` | `3600` | TTL of every key written by the load, `set` and `mixed` |
+| `INCR_KEYS` | `1000` | number of counters `incr` spreads over |
+| `SETNX_KEYS` / `SETNX_PX` | `10000000` / `60000` | key range `setnx` draws from / its TTL in ms |
 | `DURATION` / `WARMUP` | `30` / `5` | seconds |
 | `KEYS` | `1000000` | keyspace size |
 | `CLIENTS` / `THREADS` | `25` / number of client cores | connections per thread / memtier threads |
 | `PIPELINE` | `1` | |
 | `SERVER_CPUS` / `CLIENT_CPUS` | first quarter / the rest | cpusets, e.g. `0-1` and `2-7` |
 | `REDIS_IO_THREADS` / `VALKEY_IO_THREADS` / `DRAGONFLY_THREADS` | cores + 1 / cores / cores | see "Tuning the incumbents" |
+| `OVERKILLDB_THREADS` / `KEVY_THREADS` | cores / cores | one shard thread per core |
 
-To add a target (for example OverkillDB itself): add a service to `docker-compose.yml` and
-one line each to `port_of`, `cpus_of` and `threads_of` in `run.sh`.
+To add a target: add a service to `docker-compose.yml` (with a `build:` section if there is
+no published image), one line each to `port_of` and `threads_of` in `run.sh`, one to `cpus_of`
+if it does not use the full server cpuset, and its process name to `server_snapshot`.
+
+With two server cores and six client cores, a server that answers more than about 350K
+requests per second at pipeline 1 pushes memtier towards the 85% warning threshold. Such a
+row is a lower bound for the server; a higher `PIPELINE` moves the limit back to the server.
 
 ## Local baseline, 2026-12-20
 
@@ -249,8 +298,9 @@ tested here. Treat "Valkey is 40% slower than Redis" as unconfirmed: it is speci
 - **A run on bare-metal Linux.** The harness uses nothing macOS-specific (docker, cgroup
   cpusets, `/proc`), but it has only ever been run on Docker Desktop. On a host with SMT, set
   `SERVER_CPUS`/`CLIENT_CPUS` by hand so the two do not share physical cores.
-- Pipelined workloads and `SET NX PX` — the knobs exist
-  (`PIPELINE`), the tests do not.
+- A committed comparison that includes OverkillDB and kevy. The tables in this file cover
+  Redis, Valkey and Dragonfly only.
+- A steady-state `setnx` test, long enough for keys to expire at the rate they are created.
 
 ## Developing the io_uring server from macOS
 
