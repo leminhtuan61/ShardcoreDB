@@ -1,4 +1,4 @@
-# Baseline targets + load generator for the OverkillDB benchmark harness.
+# Targets + load generator for the OverkillDB benchmark harness.
 #
 # Driven by bench/run.sh, which exports the variables below. Servers are started
 # ONE AT A TIME (never concurrently), each pinned to SERVER_CPUS; the memtier
@@ -24,8 +24,35 @@ x-server: &server
     nofile: 65535      # headroom for many client connections
     memlock: -1        # Dragonfly's io_uring needs locked memory; harmless for the others
   stop_grace_period: 5s
+  # Recent Docker releases block the io_uring system calls in the default
+  # seccomp profile. OverkillDB cannot start without them, and Dragonfly and
+  # kevy would silently fall back to epoll.
+  security_opt:
+    - seccomp=unconfined
 
 services:
+  # OverkillDB, built from this checkout (release profile).
+  overkilldb:
+    <<: *server
+    build:
+      context: ..
+      dockerfile: bench/overkilldb.Dockerfile
+    image: okbench-overkilldb:local
+    container_name: okbench-overkilldb
+    command:
+      - overkilldb
+      - --port
+      - "7383"
+      - --bind
+      - 127.0.0.1
+      # One thread, and so one shard, per pinned core. The server pins each
+      # thread to one core of its cpuset.
+      - --threads
+      - "${OVERKILLDB_THREADS:-2}"
+      # Refuse to start with smaller io_uring queues than preferred: that
+      # would change batching between runs without anyone noticing.
+      - --exact-queue-size
+
   redis:
     <<: *server
     image: redis:8.12.2
@@ -120,6 +147,32 @@ services:
       - --dbfilename=
       # No phone-home during a benchmark.
       - --version_check=false
+
+  # kevy: thread-per-core, shared-nothing, io_uring. Built from crates.io at a
+  # pinned version (kevy.Dockerfile).
+  kevy:
+    <<: *server
+    build:
+      context: .
+      dockerfile: kevy.Dockerfile
+      args:
+        KEVY_VERSION: "6.0.0"
+    image: okbench-kevy:6.0.0
+    container_name: okbench-kevy
+    working_dir: /tmp
+    command:
+      - kevy
+      - --port
+      - "7384"
+      - --bind
+      - 127.0.0.1
+      # One shard thread per pinned core.
+      - --threads
+      - "${KEVY_THREADS:-2}"
+      # AOF is on by default; off like every other target's persistence.
+      - --no-aof
+      - --dir
+      - /tmp
 
   # Load generator. Kept alive with `sleep` so run.sh can `docker exec` each
   # memtier invocation (and read its CPU time) without container start-up cost

@@ -4,8 +4,8 @@
 Usage: report.py <results-dir>                  write results.csv + summary.md, print the table
        report.py <results-dir> <results-dir>... print one combined table across invocations
 
-One CSV row per (run, target, test). The summary averages across runs and shows
-the run-to-run spread, (max - min) / mean, so instability is visible rather
+One CSV row per (run, target, test). The summary shows the median across runs
+and the run-to-run spread, (max - min) / mean, so instability is visible rather
 than averaged away. Standard library only.
 """
 
@@ -13,11 +13,12 @@ import csv
 import json
 import sys
 from collections import defaultdict
+from statistics import median
 from pathlib import Path
 
 CLK_TCK = 100  # Linux USER_HZ; /proc/<pid>/stat utime/stime are in these ticks
 CLIENT_SATURATION_PCT = 85.0
-TEST_ORDER = ["get", "set", "mixed"]
+TEST_ORDER = ["get", "set", "mixed", "incr", "setnx"]
 # memtier clamps latency samples to its HDR histogram ceiling. A max pinned at
 # this value is longer than a whole test, so it is a measurement artifact, not a
 # response time. Seen in ~1 run in 10 inside the Docker Desktop VM; cause unknown.
@@ -104,6 +105,14 @@ def collect(results_dir):
     return rows
 
 
+def collect_skipped(results_dir):
+    """Tests run.sh skipped: (target, test, server reply), once per target and test."""
+    found = {}
+    for path in sorted(results_dir.glob("run*/*/*.skipped")):
+        found[(path.parent.name, path.name[: -len(".skipped")])] = path.read_text().strip()
+    return [(target, test, reply) for (target, test), reply in found.items()]
+
+
 def mean(values):
     return sum(values) / len(values)
 
@@ -126,7 +135,7 @@ def table(headers, body):
     return "\n".join(out)
 
 
-def summarize(rows, env_text):
+def summarize(rows, env_text, skipped=()):
     groups = defaultdict(list)
     for row in rows:
         groups[(row["test"], row["target"])].append(row)
@@ -143,12 +152,15 @@ def summarize(rows, env_text):
         f"{int(first['keys']):,} keys with TTL; {first['conns']} connections "
         f"({first['threads']} threads x {first['clients']}), pipeline {first['pipeline']}; "
         f"client cpus {first['client_cpus']}. Each row shows the cpuset its server was "
-        "pinned to and its thread setting (io-threads for Redis/Valkey, proactor "
-        "threads for Dragonfly).",
+        "pinned to and its thread setting (io-threads for Redis/Valkey, shard "
+        "threads for the others).",
         "",
-        "Values are the mean over runs. Spread = half-range as ±%, with the full "
+        "Values are the median over runs. Spread = half-range as ±%, with the full "
         "(max-min)/mean in parentheses.",
     ]
+    if skipped:
+        out += ["", "Not run, because the server does not implement the command:", ""]
+        out += [f"- {target}/{test}: server replied `{reply}`" for target, test, reply in skipped]
 
     warnings = []
     for test in tests:
@@ -179,16 +191,16 @@ def summarize(rows, env_text):
                 target,
                 g[0]["server_cpus"],
                 g[0]["server_threads"],
-                f"{mean(ops):,.0f}",
-                f"{mean(ops) / int(g[0]['server_ncpu']):,.0f}",
+                f"{median(ops):,.0f}",
+                f"{median(ops) / int(g[0]['server_ncpu']):,.0f}",
                 fmt_spread(ops),
-                f"{mean([r['p50_ms'] for r in g]):.3f}",
-                f"{mean([r['p99_ms'] for r in g]):.3f}",
-                f"{mean(p999):.3f}",
+                f"{median([r['p50_ms'] for r in g]):.3f}",
+                f"{median([r['p99_ms'] for r in g]):.3f}",
+                f"{median(p999):.3f}",
                 fmt_spread(p999),
-                f"{mean([r['rss_mb'] for r in g]):.0f}",
-                f"{mean([r['server_cpu_cores'] for r in g]):.2f}",
-                f"{mean([r['client_cpu_pct'] for r in g]):.0f}%",
+                f"{median([r['rss_mb'] for r in g]):.0f}",
+                f"{median([r['server_cpu_cores'] for r in g]):.2f}",
+                f"{median([r['client_cpu_pct'] for r in g]):.0f}%",
             ])  # fmt: skip
         out += ["", f"## {test}", "", table(
             ["target", "cpus", "threads", "ops/s", "ops/s per core", "ops/s spread", "p50 ms", "p99 ms", "p99.9 ms",
@@ -203,11 +215,11 @@ def summarize(rows, env_text):
         per_key = [(r["rss_mb"] - r["rss_empty_mb"]) * 1024 * 1024 / int(r["keys"]) for r in g]
         body.append([
             target,
-            f"{mean([r['rss_empty_mb'] for r in g]):.1f}",
-            f"{mean([r['rss_mb'] for r in g]):.1f}",
-            f"{mean(per_key):.0f}",
+            f"{median([r['rss_empty_mb'] for r in g]):.1f}",
+            f"{median([r['rss_mb'] for r in g]):.1f}",
+            f"{median(per_key):.0f}",
             fmt_spread(per_key),
-            f"{mean([r['ops_sec'] for r in g]):,.0f}",
+            f"{median([r['ops_sec'] for r in g]):,.0f}",
         ])  # fmt: skip
     if body:
         out += ["", "## memory after load", "", table(
@@ -236,7 +248,8 @@ def main():
         if not rows:
             sys.exit("no results found")
         env_path = dirs[0] / "env.txt"
-        print(summarize(rows, env_path.read_text() if env_path.exists() else ""))
+        skipped = list(dict.fromkeys(s for d in dirs for s in collect_skipped(d)))
+        print(summarize(rows, env_path.read_text() if env_path.exists() else "", skipped))
         return
     results_dir = Path(sys.argv[1])
     rows = collect(results_dir)
@@ -247,7 +260,9 @@ def main():
         writer.writeheader()
         writer.writerows(rows)
     env_path = results_dir / "env.txt"
-    summary = summarize(rows, env_path.read_text() if env_path.exists() else "")
+    summary = summarize(
+        rows, env_path.read_text() if env_path.exists() else "", collect_skipped(results_dir)
+    )
     (results_dir / "summary.md").write_text(summary)
     print(summary)
     print(f"raw CSV: {results_dir / 'results.csv'}")
