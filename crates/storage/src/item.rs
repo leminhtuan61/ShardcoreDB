@@ -1,0 +1,216 @@
+//! The byte layout of one stored item.
+//!
+//! An item is a header followed by the key bytes and the value bytes, stored
+//! in one slab chunk (or one heap block for large items):
+//!
+//! ```text
+//! offset  size  field
+//!      0     1  flags      bit 0: HAS_DEADLINE, bit 1: WIDE
+//!      1     1  klen       key length            (0 when WIDE)
+//!      2     2  vlen       value length, LE      (0 when WIDE)
+//!      4     4  version    reserved for snapshots, LE
+//!      8     8  deadline   absolute expiry in ms, LE   (only if HAS_DEADLINE)
+//!   8/16     8  klen, vlen two u32, LE                 (only if WIDE)
+//!      …        key bytes, then value bytes
+//! ```
+//!
+//! * The common case (key up to 255 bytes, value up to 65 535 bytes) has an
+//!   8-byte header, or 16 bytes when the key has a deadline.
+//! * The deadline is a full `u64` of milliseconds, so there is no maximum TTL
+//!   and no per-shard epoch to maintain. A key without a deadline does not pay
+//!   for the field at all.
+//! * `WIDE` items carry 32-bit lengths. They only exist for keys or values that
+//!   do not fit the compact fields, where 8 more bytes are noise.
+//!
+//! All multi-byte fields are little-endian and are read with safe, unaligned
+//! byte copies; since chunks are 8-byte aligned the fields happen to be
+//! naturally aligned anyway.
+
+const FLAG_DEADLINE: u8 = 1 << 0;
+const FLAG_WIDE: u8 = 1 << 1;
+
+const BASE_HEADER: usize = 8;
+const DEADLINE_LEN: usize = 8;
+const WIDE_LEN: usize = 8;
+
+const COMPACT_MAX_KEY: usize = u8::MAX as usize;
+const COMPACT_MAX_VALUE: usize = u16::MAX as usize;
+
+const fn is_wide(klen: usize, vlen: usize) -> bool {
+    klen > COMPACT_MAX_KEY || vlen > COMPACT_MAX_VALUE
+}
+
+/// Total size in bytes of an item with these lengths.
+pub(crate) const fn item_size(klen: usize, vlen: usize, has_deadline: bool) -> usize {
+    let mut size = BASE_HEADER + klen + vlen;
+    if has_deadline {
+        size += DEADLINE_LEN;
+    }
+    if is_wide(klen, vlen) {
+        size += WIDE_LEN;
+    }
+    size
+}
+
+/// Writes an item at the start of `buf`, which must hold at least
+/// [`item_size`] bytes.
+pub(crate) fn write(buf: &mut [u8], key: &[u8], value: &[u8], deadline_ms: Option<u64>) {
+    let wide = is_wide(key.len(), value.len());
+    let mut flags = 0;
+    if deadline_ms.is_some() {
+        flags |= FLAG_DEADLINE;
+    }
+    if wide {
+        flags |= FLAG_WIDE;
+    }
+
+    buf[0] = flags;
+    if wide {
+        buf[1..4].fill(0);
+    } else {
+        buf[1] = key.len() as u8;
+        buf[2..4].copy_from_slice(&(value.len() as u16).to_le_bytes());
+    }
+    // Version: reserved, always 0 for now.
+    buf[4..8].fill(0);
+
+    let mut at = BASE_HEADER;
+    if let Some(deadline_ms) = deadline_ms {
+        buf[at..at + DEADLINE_LEN].copy_from_slice(&deadline_ms.to_le_bytes());
+        at += DEADLINE_LEN;
+    }
+    if wide {
+        // Lengths are bounded by MAX_KEY_LEN / MAX_VALUE_LEN, far below u32::MAX.
+        buf[at..at + 4].copy_from_slice(&(key.len() as u32).to_le_bytes());
+        buf[at + 4..at + 8].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        at += WIDE_LEN;
+    }
+    buf[at..at + key.len()].copy_from_slice(key);
+    at += key.len();
+    buf[at..at + value.len()].copy_from_slice(value);
+}
+
+/// A parsed view of an item.
+#[derive(Clone, Copy)]
+pub(crate) struct Item<'a> {
+    buf: &'a [u8],
+    /// Offset of the key bytes, i.e. the header length.
+    body: usize,
+    klen: usize,
+    vlen: usize,
+}
+
+impl<'a> Item<'a> {
+    /// Parses the item that starts at `buf[0]`. `buf` may extend past the end
+    /// of the item.
+    #[inline]
+    pub(crate) fn parse(buf: &'a [u8]) -> Self {
+        let flags = buf[0];
+        let mut body = BASE_HEADER;
+        if flags & FLAG_DEADLINE != 0 {
+            body += DEADLINE_LEN;
+        }
+        let (klen, vlen) = if flags & FLAG_WIDE != 0 {
+            let klen = u32::from_le_bytes([buf[body], buf[body + 1], buf[body + 2], buf[body + 3]]);
+            let vlen =
+                u32::from_le_bytes([buf[body + 4], buf[body + 5], buf[body + 6], buf[body + 7]]);
+            body += WIDE_LEN;
+            (klen as usize, vlen as usize)
+        } else {
+            (
+                buf[1] as usize,
+                u16::from_le_bytes([buf[2], buf[3]]) as usize,
+            )
+        };
+        Self {
+            buf,
+            body,
+            klen,
+            vlen,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn key(&self) -> &'a [u8] {
+        &self.buf[self.body..self.body + self.klen]
+    }
+
+    #[inline]
+    pub(crate) fn value(&self) -> &'a [u8] {
+        let start = self.body + self.klen;
+        &self.buf[start..start + self.vlen]
+    }
+
+    /// The absolute expiry deadline in milliseconds, if the item has one.
+    #[inline]
+    pub(crate) fn deadline_ms(&self) -> Option<u64> {
+        if self.buf[0] & FLAG_DEADLINE == 0 {
+            return None;
+        }
+        let mut raw = [0u8; DEADLINE_LEN];
+        raw.copy_from_slice(&self.buf[BASE_HEADER..BASE_HEADER + DEADLINE_LEN]);
+        Some(u64::from_le_bytes(raw))
+    }
+
+    /// Total size of the item in bytes; equals [`item_size`] of its parts.
+    #[inline]
+    pub(crate) fn size(&self) -> usize {
+        self.body + self.klen + self.vlen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip(key: &[u8], value: &[u8], deadline_ms: Option<u64>) -> usize {
+        let size = item_size(key.len(), value.len(), deadline_ms.is_some());
+        // Trailing garbage must not confuse the parser.
+        let mut buf = vec![0xAA; size + 13];
+        write(&mut buf, key, value, deadline_ms);
+        let item = Item::parse(&buf);
+        assert_eq!(item.key(), key);
+        assert_eq!(item.value(), value);
+        assert_eq!(item.deadline_ms(), deadline_ms);
+        assert_eq!(item.size(), size);
+        assert!(
+            buf[size..].iter().all(|&b| b == 0xAA),
+            "wrote past the item"
+        );
+        size
+    }
+
+    #[test]
+    fn header_sizes() {
+        // Compact header: 8 bytes, 16 with a deadline.
+        assert_eq!(roundtrip(b"", b"", None), 8);
+        assert_eq!(roundtrip(b"", b"", Some(0)), 16);
+        assert_eq!(roundtrip(b"0123456789abcdef", &[1; 32], None), 56);
+        assert_eq!(roundtrip(b"0123456789abcdef", &[1; 32], Some(u64::MAX)), 64);
+        // The largest compact item.
+        assert_eq!(
+            roundtrip(&[2; 255], &vec![3; 65_535], Some(7)),
+            16 + 255 + 65_535
+        );
+        // Wide header: 8 more bytes.
+        assert_eq!(roundtrip(&[2; 256], b"v", None), 16 + 256 + 1);
+        assert_eq!(roundtrip(b"k", &vec![3; 65_536], None), 16 + 1 + 65_536);
+        assert_eq!(
+            roundtrip(&[2; 300], &vec![3; 70_000], Some(1 << 40)),
+            24 + 300 + 70_000
+        );
+    }
+
+    #[test]
+    fn rewrite_clears_old_header() {
+        let mut buf = vec![0u8; 128];
+        write(&mut buf, &[9; 16], &[8; 32], Some(u64::MAX));
+        write(&mut buf, b"k", b"v", None);
+        let item = Item::parse(&buf);
+        assert_eq!(
+            (item.key(), item.value(), item.deadline_ms()),
+            (&b"k"[..], &b"v"[..], None)
+        );
+        assert_eq!(item.size(), 10);
+    }
+}

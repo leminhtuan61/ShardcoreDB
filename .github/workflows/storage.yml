@@ -1,0 +1,50 @@
+name: Storage
+
+# Extra checks for the storage crate, on top of the workspace-wide CI.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/storage/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/storage.yml
+  pull_request:
+    paths:
+      - crates/storage/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/storage.yml
+
+concurrency:
+  group: storage-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  miri:
+    # Runs the unit, conformance and property tests under Miri. The tests
+    # shrink themselves with cfg!(miri); the multi-million-key memory tests
+    # are skipped.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo miri test -p overkilldb-storage --locked
+
+  bytes-per-key:
+    # The full 1M-16M key sweep is too slow for a debug build, so it is an
+    # ignored test that runs here in release mode. It computes memory from
+    # the engine's own layout, so the result does not depend on the runner.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p overkilldb-storage --release --locked -- --ignored --nocapture bytes_per_key
