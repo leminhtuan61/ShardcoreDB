@@ -28,6 +28,9 @@ Options:
                                  threads [default: 64]
       --spin-us <MICROS>         How long a thread waiting for results from other threads
                                  polls for them before it sleeps [default: 0]
+      --snapshot-dir <DIR>       Directory for snapshots: BGSAVE and SAVE write the keys
+                                 there, and the server loads them from there when it
+                                 starts [default: none, no snapshots]
       --exact-queue-size         Fail to start, instead of running with smaller io_uring
                                  queues, if the kernel cannot allocate the preferred
                                  size; use it when measuring performance
@@ -131,6 +134,9 @@ fn parse_args(
             "--ring-capacity" => config.ring_capacity = value(&option, args.next())?,
             "--spin-us" => config.spin = Duration::from_micros(value(&option, args.next())?),
             "--exact-queue-size" => config.exact_queue_size = true,
+            "--snapshot-dir" => {
+                config.snapshot_dir = Some(value::<std::path::PathBuf>(&option, args.next())?);
+            }
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return Ok(None);

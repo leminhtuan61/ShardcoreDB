@@ -35,7 +35,8 @@
 //! 5. hand the batches filled in steps 2 and 3 to their threads.
 //!
 //! Between steps 3 and 4 the thread also spends a bounded amount of time on
-//! looking for expired keys in its shard (see below).
+//! looking for expired keys in its shard, and on the snapshot of its shard
+//! if one is being taken (see below).
 //!
 //! So ring work and I/O are interleaved, each thread hands over at most one
 //! batch per destination and iteration, and a full ring never blocks: the
@@ -72,6 +73,22 @@
 //! sweep also advances while no client is talking to it. A shard without
 //! such keys is not swept, and its thread sleeps until there is work.
 //!
+//! # Snapshots
+//!
+//! While a snapshot is being taken, every iteration serializes a bounded
+//! part of the shard and keeps one file write going on the ring
+//! ([`Shard::tick`]); the thread does not sleep as long as there is more to
+//! serialize. The file operations are requests on this ring like the socket
+//! operations, so the loop itself never waits for the disk. [`persist`]
+//! describes the one case in which a thread does wait for a write of its
+//! own, and how the files come about; [`dispatch`](crate::dispatch) says
+//! what a snapshot contains.
+//!
+//! At startup, before the thread accepts connections, it loads the keys of
+//! its shard from the snapshot directory, if there is a snapshot.
+//!
+//! [`persist`]: crate::persist
+//!
 //! # Connection lifetime
 //!
 //! A connection slot is released only when none of its requests is
@@ -86,18 +103,21 @@ use std::mem;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use overkilldb_resp::{Parser, encode};
 use overkilldb_spsc::{Consumer, Producer};
-use overkilldb_storage::{Engine as Store, ShardStore};
+use overkilldb_storage::{Engine, SetCondition, SetExpiry, SetOptions, ShardStore};
 
 use crate::bufring::BufRing;
-use crate::dispatch::{Batch, Dispatcher};
-use crate::replies::ReplyQueue;
+use crate::dispatch::{Batch, Dispatcher, SHARD_SEED};
+use crate::info::{ServerState, unix_time_ms};
+use crate::persist::{Shard, SnapshotDir, is_retryable};
+use crate::replies::{Body, ReplyQueue};
 use crate::server::{Config, Shared, StartError};
 use crate::session::{ProtocolError, Session};
+use crate::snapshot::{self, Loaded, Manifest};
 
 /// Preferred submission queue size. Requests beyond this within one
 /// iteration force an early submit, so this bounds batching, not the number
@@ -159,6 +179,11 @@ pub(crate) struct Setup {
     /// The sending end of the ring to each thread; `None` for this thread.
     pub outboxes: Vec<Option<Producer<Batch>>>,
     pub shared: Arc<Shared>,
+    pub state: Arc<ServerState>,
+    /// Where snapshots go, if the server takes any.
+    pub snapshot_dir: Option<Arc<SnapshotDir>>,
+    /// The snapshot found there at startup, to load this shard from.
+    pub manifest: Option<Arc<Manifest>>,
 }
 
 struct Conn {
@@ -206,7 +231,6 @@ impl Conn {
 
 pub(crate) struct Worker {
     id: usize,
-    ring: IoUring,
     listener: TcpListener,
     /// Receive buffers. Leaked on purpose: the kernel may write into them
     /// until the ring is completely torn down, which happens asynchronously
@@ -218,12 +242,12 @@ pub(crate) struct Worker {
     live_conns: usize,
     /// Connections whose state changed in this iteration.
     dirty: Vec<u32>,
-    /// Completions copied out of the ring, waiting to be handled.
-    completions: Vec<(u64, i32, u32)>,
     /// Shared by all connections: the parser keeps no per-connection state.
     parser: Parser,
-    /// This thread's shard and the routing of its requests.
-    dispatcher: Dispatcher<Store>,
+    /// This thread's shard and the routing of its requests. The shard also
+    /// holds the thread's io_uring and the completions copied out of it
+    /// that are waiting to be handled; see [`Shard`].
+    dispatcher: Dispatcher<Shard>,
     inboxes: Vec<(usize, Consumer<Batch>)>,
     outboxes: Vec<Option<Producer<Batch>>>,
     /// Emptied batches, kept so that steady traffic allocates nothing.
@@ -248,10 +272,13 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    /// Sets up the ring. Must be called on the thread that will run the
+    /// Sets up the ring and loads the shard from the snapshot directory, if
+    /// there is a snapshot. Must be called on the thread that will run the
     /// loop: the ring only accepts submissions from the thread that created
     /// it.
-    pub fn new(setup: Setup, config: &Config) -> Result<Self, StartError> {
+    ///
+    /// Returns the worker and what it loaded.
+    pub fn new(setup: Setup, config: &Config) -> Result<(Self, Loaded), StartError> {
         let bufs = BufRing::new(config.recv_buffers, config.recv_buffer_size)
             .map_err(StartError::InvalidConfig)?;
         let (ring, sq_entries) = build_ring(config.exact_queue_size).map_err(StartError::Uring)?;
@@ -283,18 +310,40 @@ impl Worker {
         }
 
         let threads = setup.outboxes.len();
-        Ok(Self {
+        let mut engine = Engine::new();
+        let mut loaded = Loaded::default();
+        if let (Some(dir), Some(manifest)) = (&setup.snapshot_dir, &setup.manifest) {
+            let now_ms = unix_time_ms();
+            let insert = |key: &[u8], value: &[u8], deadline_ms: Option<u64>| {
+                let options = SetOptions {
+                    condition: SetCondition::Always,
+                    expiry: deadline_ms.map_or(SetExpiry::Never, SetExpiry::At),
+                };
+                // Cannot fail: the reader has checked the lengths.
+                let _ = engine.set(key, value, options, now_ms);
+            };
+            loaded = snapshot::load_shard(
+                dir.path(),
+                manifest,
+                setup.id,
+                threads,
+                SHARD_SEED,
+                now_ms,
+                insert,
+            )
+            .map_err(StartError::Snapshot)?;
+        }
+        let shard = Shard::new(engine, ring, setup.id, threads, setup.snapshot_dir);
+        let worker = Self {
             id: setup.id,
-            ring,
             listener: setup.listener,
             bufs,
             conns: Vec::new(),
             free_slots: Vec::new(),
             live_conns: 0,
             dirty: Vec::new(),
-            completions: Vec::new(),
             parser: Parser::new(),
-            dispatcher: Dispatcher::new(setup.id, threads, Store::new()),
+            dispatcher: Dispatcher::with_state(setup.id, threads, shard, setup.state),
             inboxes: setup.inboxes,
             outboxes: setup.outboxes,
             spare: Vec::new(),
@@ -306,7 +355,13 @@ impl Worker {
             spin: config.spin,
             swept_at_ms: 0,
             sweep_found: false,
-        })
+        };
+        Ok((worker, loaded))
+    }
+
+    /// The thread's shard, which holds its io_uring.
+    fn shard(&mut self) -> &mut Shard {
+        self.dispatcher.store_mut()
     }
 
     /// Runs the event loop until the server is stopped (`Ok`) or an
@@ -320,17 +375,22 @@ impl Worker {
             }
             // Do not block if there is something to do right away:
             // completions already reaped (a full submission queue forces an
-            // early submit), or a batch that did not fit into its ring.
-            let block = self.completions.is_empty() && !self.backlog && self.prepare_to_block();
+            // early submit, and so does a snapshot that waits for the
+            // disk), a batch that did not fit into its ring, or a snapshot
+            // with more to serialize.
+            let block = self.dispatcher.store().completions.is_empty()
+                && !self.backlog
+                && !self.dispatcher.store().busy()
+                && self.prepare_to_block();
             let result = match self.sweep_wait().filter(|_| block) {
                 // Keys with a deadline are stored: wake up in time for the
                 // next sweep step even if nothing else happens.
                 Some(wait) => {
                     let timeout = types::Timespec::from(wait);
                     let args = types::SubmitArgs::new().timespec(&timeout);
-                    self.ring.submitter().submit_with_args(1, &args)
+                    self.shard().ring.submitter().submit_with_args(1, &args)
                 }
-                None => self.ring.submit_and_wait(usize::from(block)),
+                None => self.shard().ring.submit_and_wait(usize::from(block)),
             };
             if block {
                 self.shared.wakers[self.id].end_sleep();
@@ -343,14 +403,14 @@ impl Worker {
                 Err(error) if is_retryable(&error) => {}
                 Err(error) => return Err(error),
             }
-            self.reap();
+            self.shard().reap();
             // A coarse clock: read once per iteration, so every command
             // executed in it sees the same time and none of them pays for a
             // clock read.
             let now_ms = unix_time_ms();
             self.dispatcher.set_now_ms(now_ms);
 
-            let mut batch = mem::take(&mut self.completions);
+            let mut batch = mem::take(&mut self.shard().completions);
             for (user_data, result, flags) in batch.drain(..) {
                 let slot = user_data as u32;
                 match user_data >> 32 {
@@ -358,16 +418,19 @@ impl Worker {
                     OP_RECV => self.on_recv(slot, result, flags)?,
                     OP_SEND => self.on_send(slot, result),
                     OP_WAKE => self.on_wake(result)?,
+                    // Completions of file operations (`OP_FILE`) are handled
+                    // by the shard when they are reaped.
                     op => unreachable!("completion for unknown operation {op}"),
                 }
             }
-            if self.completions.is_empty() {
+            if self.shard().completions.is_empty() {
                 // Keep the allocation for the next iteration.
-                self.completions = batch;
+                self.shard().completions = batch;
             }
 
             self.drain_inboxes();
             self.sweep(now_ms);
+            self.snapshot();
 
             let mut dirty = mem::take(&mut self.dirty);
             for slot in dirty.drain(..) {
@@ -435,15 +498,44 @@ impl Worker {
         })
     }
 
-    fn has_ring_work(&self) -> bool {
-        self.inboxes.iter().any(|(_, inbox)| !inbox.is_empty())
+    /// One step of the snapshot in progress, if there is one, and the
+    /// bookkeeping between the shard, which writes the files, and the
+    /// dispatcher, which coordinates the shards.
+    fn snapshot(&mut self) {
+        self.shard().tick();
+        if let Some(outcome) = self.shard().take_outcome() {
+            self.dispatcher.shard_saved(outcome);
+        }
+        // Only on the thread that received the `BGSAVE` or `SAVE`.
+        if let Some(finished) = self.dispatcher.take_finished_save() {
+            let previous = self.dispatcher.state().committed();
+            self.shard().begin_commit(finished, previous);
+        }
+        if let Some(keys) = self.shard().take_committed() {
+            let (reply, waiters) = self.dispatcher.save_committed(keys);
+            for ticket in waiters {
+                // The connection is still there: a slot is not released
+                // while a reply is outstanding.
+                let Some(conn) = self
+                    .conns
+                    .get_mut(ticket.conn as usize)
+                    .and_then(Option::as_mut)
+                else {
+                    debug_assert!(false, "reply for a released connection");
+                    continue;
+                };
+                conn.replies
+                    .complete(ticket.slot, ticket.part, Body::Bytes(reply));
+                if !conn.dirty {
+                    conn.dirty = true;
+                    self.dirty.push(ticket.conn);
+                }
+            }
+        }
     }
 
-    /// Copies all available completions out of the ring.
-    fn reap(&mut self) {
-        let completions = self.ring.completion();
-        self.completions
-            .extend(completions.map(|cqe| (cqe.user_data(), cqe.result(), cqe.flags())));
+    fn has_ring_work(&self) -> bool {
+        self.inboxes.iter().any(|(_, inbox)| !inbox.is_empty())
     }
 
     /// Queues a request; it is submitted by the next `io_uring_enter`.
@@ -454,20 +546,8 @@ impl Worker {
     /// accessed in a way that conflicts with the kernel's use of it, until
     /// the request's final completion has been reaped.
     unsafe fn push(&mut self, sqe: squeue::Entry) -> io::Result<()> {
-        loop {
-            // SAFETY: guaranteed by the caller.
-            if unsafe { self.ring.submission().push(&sqe) }.is_ok() {
-                return Ok(());
-            }
-            // The submission queue is full: submit what is queued. Reaping
-            // makes room in the completion queue in case the kernel refused
-            // because it is backed up (EBUSY).
-            match self.ring.submit() {
-                Ok(_) => {}
-                Err(error) if is_retryable(&error) => self.reap(),
-                Err(error) => return Err(error),
-            }
-        }
+        // SAFETY: guaranteed by the caller.
+        unsafe { self.shard().push(sqe) }
     }
 
     fn arm_accept(&mut self) -> io::Result<()> {
@@ -843,20 +923,6 @@ fn with_fallback<T>(
             result => return result.map(|built| (built, sq_entries)),
         }
     }
-}
-
-/// Milliseconds since the Unix epoch.
-fn unix_time_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
-}
-
-fn is_retryable(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::EINTR | libc::EBUSY | libc::ETIME)
-    )
 }
 
 #[cfg(test)]

@@ -1,0 +1,511 @@
+//! What the server knows about itself: the state shared by its threads that
+//! `INFO`, `DBSIZE`, `LASTSAVE` and the snapshot commands report and change.
+//!
+//! Each thread only knows its own shard, so the figures that describe the
+//! data ([`ShardStats`]) are asked of every shard and added up; the reply is
+//! put together when the last answer is in ([`StatsReply`]). Everything else
+//! is in [`ServerState`], which every thread can read at any time: a few
+//! numbers behind atomics, none of them on the path of a data command.
+
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use overkilldb_resp::encode;
+
+/// The Redis version reported by `INFO`, for clients that choose their
+/// commands by it. The commands this server implements behave as they do in
+/// that version.
+const REDIS_VERSION: &str = "7.4.0";
+
+/// Milliseconds since the Unix epoch.
+pub fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+/// Figures of one shard, or their sum over all shards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShardStats {
+    /// Keys stored, including expired ones that have not been removed yet.
+    pub keys: u64,
+    /// Keys with a deadline among them.
+    pub expiring: u64,
+    /// Bytes of memory the store uses, by its own accounting.
+    pub memory: u64,
+    /// How often the thread has waited for a snapshot write to complete
+    /// before it went on with an operation, since the server started.
+    pub snapshot_waits: u64,
+}
+
+impl ShardStats {
+    pub fn add(&mut self, other: &Self) {
+        self.keys += other.keys;
+        self.expiring += other.expiring;
+        self.memory += other.memory;
+        self.snapshot_waits += other.snapshot_waits;
+    }
+}
+
+/// The outcome of the last snapshot and the progress of the current one.
+/// Shared by all threads.
+#[derive(Debug)]
+pub struct ServerState {
+    /// When the server started, Unix time in milliseconds.
+    started_ms: u64,
+    /// The port the server listens on, as reported by `INFO`.
+    port: u16,
+    /// Snapshots can be taken: the server has a snapshot directory.
+    snapshots: bool,
+    /// A snapshot is being taken. Set by the thread that starts one, which
+    /// from then on coordinates it, and cleared by that thread at the end.
+    saving: AtomicBool,
+    /// When the snapshot in progress was started, Unix time in ms.
+    save_started_ms: AtomicU64,
+    /// The generation of the last snapshot started.
+    generation: AtomicU64,
+    /// The generation of the snapshot the manifest names, 0 if there is
+    /// none, and the number of shard files it has.
+    committed_generation: AtomicU64,
+    committed_shards: AtomicU32,
+    /// When the last snapshot that succeeded was started, in Unix seconds;
+    /// the start of the server before the first one, as in Redis.
+    last_save_s: AtomicU64,
+    /// The last snapshot attempted succeeded (true before the first one).
+    last_ok: AtomicBool,
+    /// How long the last snapshot attempted took, in ms; `u64::MAX` before
+    /// the first one.
+    last_duration_ms: AtomicU64,
+    /// Number of keys in the last snapshot that succeeded.
+    last_keys: AtomicU64,
+}
+
+impl ServerState {
+    /// The state of a server that listens on `port`, with (`snapshots`) or
+    /// without a snapshot directory. `committed` is the generation and
+    /// number of shards of the snapshot found there at startup.
+    pub fn new(port: u16, snapshots: bool, committed: Option<(u64, usize)>) -> Self {
+        let started_ms = unix_time_ms();
+        let (generation, shards) = committed.unwrap_or_default();
+        Self {
+            started_ms,
+            port,
+            snapshots,
+            saving: AtomicBool::new(false),
+            save_started_ms: AtomicU64::new(0),
+            generation: AtomicU64::new(generation),
+            committed_generation: AtomicU64::new(generation),
+            committed_shards: AtomicU32::new(shards as u32),
+            last_save_s: AtomicU64::new(started_ms / 1000),
+            last_ok: AtomicBool::new(true),
+            last_duration_ms: AtomicU64::new(u64::MAX),
+            last_keys: AtomicU64::new(0),
+        }
+    }
+
+    /// `true` if the server has a snapshot directory.
+    pub fn snapshots_enabled(&self) -> bool {
+        self.snapshots
+    }
+
+    /// `true` while a snapshot is being taken.
+    pub fn saving(&self) -> bool {
+        self.saving.load(Ordering::SeqCst)
+    }
+
+    /// Unix time, in seconds, of the last snapshot that succeeded.
+    pub fn last_save_s(&self) -> u64 {
+        self.last_save_s.load(Ordering::SeqCst)
+    }
+
+    /// The generation and number of shards of the snapshot the manifest
+    /// names, if there is one.
+    pub fn committed(&self) -> Option<(u64, usize)> {
+        let generation = self.committed_generation.load(Ordering::SeqCst);
+        let shards = self.committed_shards.load(Ordering::SeqCst) as usize;
+        (generation != 0).then_some((generation, shards))
+    }
+
+    /// Claims the right to take a snapshot. Returns its generation, or
+    /// `None` if a snapshot is already being taken. Whoever gets a
+    /// generation must call [`end_save`](Self::end_save) in the end.
+    pub fn begin_save(&self, now_ms: u64) -> Option<u64> {
+        self.saving
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()?;
+        self.save_started_ms.store(now_ms, Ordering::SeqCst);
+        Some(self.generation.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    /// Records how the snapshot in progress ended. `committed` describes it
+    /// if it succeeded: generation, number of shards, number of keys.
+    pub fn end_save(&self, committed: Option<(u64, usize, u64)>, now_ms: u64) {
+        let started_ms = self.save_started_ms.load(Ordering::SeqCst);
+        self.last_duration_ms
+            .store(now_ms.saturating_sub(started_ms), Ordering::SeqCst);
+        self.last_ok.store(committed.is_some(), Ordering::SeqCst);
+        if let Some((generation, shards, keys)) = committed {
+            self.committed_generation
+                .store(generation, Ordering::SeqCst);
+            self.committed_shards.store(shards as u32, Ordering::SeqCst);
+            self.last_save_s.store(started_ms / 1000, Ordering::SeqCst);
+            self.last_keys.store(keys, Ordering::SeqCst);
+        }
+        self.saving.store(false, Ordering::SeqCst);
+    }
+
+    fn server_section(&self, shards: usize, now_ms: u64, out: &mut String) {
+        let uptime_s = now_ms.saturating_sub(self.started_ms) / 1000;
+        let _ = write!(
+            out,
+            "# Server\r\n\
+             redis_version:{REDIS_VERSION}\r\n\
+             overkilldb_version:{}\r\n\
+             redis_mode:standalone\r\n\
+             os:{} {}\r\n\
+             arch_bits:{}\r\n\
+             process_id:{}\r\n\
+             tcp_port:{}\r\n\
+             uptime_in_seconds:{uptime_s}\r\n\
+             uptime_in_days:{}\r\n\
+             shards:{shards}\r\n",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            usize::BITS,
+            std::process::id(),
+            self.port,
+            uptime_s / 86_400,
+        );
+    }
+
+    fn persistence_section(&self, now_ms: u64, out: &mut String) {
+        let saving = self.saving();
+        let seconds = |ms: u64| ms.div_ceil(1000);
+        let current = if saving {
+            let started_ms = self.save_started_ms.load(Ordering::SeqCst);
+            seconds(now_ms.saturating_sub(started_ms)) as i64
+        } else {
+            -1
+        };
+        let last = match self.last_duration_ms.load(Ordering::SeqCst) {
+            u64::MAX => -1,
+            ms => seconds(ms) as i64,
+        };
+        let _ = write!(
+            out,
+            "# Persistence\r\n\
+             loading:0\r\n\
+             rdb_bgsave_in_progress:{}\r\n\
+             rdb_last_save_time:{}\r\n\
+             rdb_last_bgsave_status:{}\r\n\
+             rdb_last_bgsave_time_sec:{last}\r\n\
+             rdb_current_bgsave_time_sec:{current}\r\n\
+             aof_enabled:0\r\n\
+             snapshot_enabled:{}\r\n\
+             snapshot_generation:{}\r\n\
+             snapshot_last_keys:{}\r\n",
+            u8::from(saving),
+            self.last_save_s(),
+            if self.last_ok.load(Ordering::SeqCst) {
+                "ok"
+            } else {
+                "err"
+            },
+            u8::from(self.snapshots),
+            self.committed_generation.load(Ordering::SeqCst),
+            self.last_keys.load(Ordering::SeqCst),
+        );
+    }
+}
+
+/// One part of an `INFO` reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Section {
+    /// Text that was complete when the command was received.
+    Text(String),
+    /// `# Persistence`: text that was complete when the command was
+    /// received, and a figure from the shards.
+    Persistence(String),
+    /// `# Memory`, from the sum of the shards' figures.
+    Memory,
+    /// `# Keyspace`, from the sum of the shards' figures.
+    Keyspace,
+}
+
+/// A reply that needs the figures of every shard: how to turn their sum
+/// into the reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatsReply {
+    /// `DBSIZE`: the number of keys, as an integer.
+    Dbsize,
+    /// `INFO`: the sections asked for, as one bulk string.
+    Info(Vec<Section>),
+}
+
+impl StatsReply {
+    /// The reply to `INFO` with the given section names (the arguments of
+    /// the command; none means all sections). Sections that do not depend
+    /// on the shards are filled in now.
+    pub fn info<'a>(
+        state: &ServerState,
+        shards: usize,
+        now_ms: u64,
+        names: impl Iterator<Item = &'a [u8]>,
+    ) -> Self {
+        let (mut server, mut memory, mut persistence, mut keyspace) = (false, false, false, false);
+        let mut any = false;
+        for name in names {
+            any = true;
+            let is = |section: &str| name.eq_ignore_ascii_case(section.as_bytes());
+            if is("all") || is("everything") || is("default") {
+                (server, memory, persistence, keyspace) = (true, true, true, true);
+            }
+            server |= is("server");
+            memory |= is("memory");
+            persistence |= is("persistence");
+            keyspace |= is("keyspace");
+        }
+        if !any {
+            (server, memory, persistence, keyspace) = (true, true, true, true);
+        }
+        let mut sections = Vec::new();
+        if server {
+            let mut text = String::new();
+            state.server_section(shards, now_ms, &mut text);
+            sections.push(Section::Text(text));
+        }
+        if memory {
+            sections.push(Section::Memory);
+        }
+        if persistence {
+            let mut text = String::new();
+            state.persistence_section(now_ms, &mut text);
+            sections.push(Section::Persistence(text));
+        }
+        if keyspace {
+            sections.push(Section::Keyspace);
+        }
+        Self::Info(sections)
+    }
+
+    /// Appends the reply, given the sum of the figures of all shards.
+    pub fn render(&self, total: &ShardStats, out: &mut Vec<u8>) {
+        let sections = match self {
+            Self::Dbsize => return encode::integer(out, total.keys as i64),
+            Self::Info(sections) => sections,
+        };
+        let mut text = String::new();
+        for section in sections {
+            if !text.is_empty() {
+                text.push_str("\r\n");
+            }
+            match section {
+                Section::Text(section) => text.push_str(section),
+                Section::Persistence(section) => {
+                    let _ = write!(
+                        text,
+                        "{section}snapshot_backpressure_waits:{}\r\n",
+                        total.snapshot_waits
+                    );
+                }
+                Section::Memory => {
+                    let _ = write!(
+                        text,
+                        "# Memory\r\nused_memory:{}\r\nused_memory_human:{}\r\n",
+                        total.memory,
+                        human(total.memory)
+                    );
+                }
+                Section::Keyspace => {
+                    text.push_str("# Keyspace\r\n");
+                    // As in Redis, a database without keys has no line.
+                    if total.keys > 0 {
+                        let _ = write!(
+                            text,
+                            "db0:keys={},expires={},avg_ttl=0\r\n",
+                            total.keys, total.expiring
+                        );
+                    }
+                }
+            }
+        }
+        encode::bulk_string(out, text.as_bytes());
+    }
+}
+
+/// A number of bytes the way Redis prints it: `1.50M`.
+fn human(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 4] = [("G", 1 << 30), ("M", 1 << 20), ("K", 1 << 10), ("B", 1)];
+    let (unit, size) = UNITS
+        .into_iter()
+        .find(|&(_, size)| bytes >= size)
+        .unwrap_or(("B", 1));
+    if size == 1 {
+        format!("{bytes}B")
+    } else {
+        format!("{:.2}{unit}", bytes as f64 / size as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(reply: &StatsReply, total: &ShardStats) -> String {
+        let mut out = Vec::new();
+        reply.render(total, &mut out);
+        let reply = String::from_utf8(out).unwrap();
+        // A bulk string: "$<len>\r\n<text>\r\n".
+        let (len, rest) = reply[1..].split_once("\r\n").unwrap();
+        assert_eq!(len.parse::<usize>().unwrap() + 2, rest.len());
+        rest[..rest.len() - 2].to_owned()
+    }
+
+    const TOTAL: ShardStats = ShardStats {
+        keys: 1_500,
+        expiring: 20,
+        memory: 3 << 20,
+        snapshot_waits: 9,
+    };
+
+    #[test]
+    fn dbsize_is_the_number_of_keys() {
+        let mut out = Vec::new();
+        StatsReply::Dbsize.render(&TOTAL, &mut out);
+        assert_eq!(out, b":1500\r\n");
+    }
+
+    #[test]
+    fn info_has_the_sections_clients_look_for() {
+        let state = ServerState::new(6379, true, Some((4, 2)));
+        let now = unix_time_ms();
+        let all = text(
+            &StatsReply::info(&state, 2, now, std::iter::empty()),
+            &TOTAL,
+        );
+        for line in [
+            "# Server",
+            "redis_mode:standalone",
+            "tcp_port:6379",
+            "shards:2",
+            "# Memory",
+            "used_memory:3145728",
+            "used_memory_human:3.00M",
+            "# Persistence",
+            "rdb_bgsave_in_progress:0",
+            "rdb_last_bgsave_status:ok",
+            "rdb_last_bgsave_time_sec:-1",
+            "snapshot_enabled:1",
+            "snapshot_generation:4",
+            "snapshot_backpressure_waits:9",
+            "# Keyspace",
+            "db0:keys=1500,expires=20,avg_ttl=0",
+        ] {
+            assert!(
+                all.split("\r\n").any(|found| found == line),
+                "no line {line:?} in {all:?}"
+            );
+        }
+        // Every line is a section title, a `name:value` pair or empty.
+        assert!(
+            all.split("\r\n")
+                .all(|line| line.is_empty() || line.starts_with("# ") || line.contains(':'))
+        );
+        assert_eq!(
+            all,
+            text(
+                &StatsReply::info(&state, 2, now, [&b"ALL"[..]].into_iter()),
+                &TOTAL
+            )
+        );
+    }
+
+    #[test]
+    fn info_sections_can_be_chosen() {
+        let state = ServerState::new(1, false, None);
+        let sections = |names: &[&[u8]]| {
+            let reply = StatsReply::info(&state, 1, 0, names.iter().copied());
+            text(&reply, &ShardStats::default())
+                .split("\r\n")
+                .filter(|line| line.starts_with('#'))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sections(&[b"memory"]), ["# Memory"]);
+        assert_eq!(
+            sections(&[b"KEYSPACE", b"Server"]),
+            ["# Server", "# Keyspace"]
+        );
+        assert_eq!(sections(&[b"nonsense"]), [""; 0]);
+        assert_eq!(sections(&[b"nonsense", b"persistence"]), ["# Persistence"]);
+        // No keys: the keyspace section is there, without a line for db0.
+        let empty = text(
+            &StatsReply::info(&state, 1, 0, [&b"keyspace"[..]].into_iter()),
+            &ShardStats::default(),
+        );
+        assert_eq!(empty, "# Keyspace\r\n");
+    }
+
+    #[test]
+    fn only_one_snapshot_at_a_time_and_its_outcome_is_recorded() {
+        let state = ServerState::new(1, true, None);
+        assert_eq!(state.committed(), None);
+        let started_s = state.last_save_s();
+        assert!(!state.saving());
+
+        let now = unix_time_ms() + 5_000;
+        assert_eq!(state.begin_save(now), Some(1));
+        assert!(state.saving());
+        assert_eq!(state.begin_save(now), None);
+        let mut section = String::new();
+        state.persistence_section(now + 1_500, &mut section);
+        assert!(
+            section.contains("rdb_bgsave_in_progress:1\r\n"),
+            "{section}"
+        );
+        assert!(
+            section.contains("rdb_current_bgsave_time_sec:2\r\n"),
+            "{section}"
+        );
+
+        // A failure changes neither the time of the last save nor what is
+        // committed.
+        state.end_save(None, now + 2_000);
+        assert!(!state.saving());
+        assert_eq!((state.last_save_s(), state.committed()), (started_s, None));
+        let mut section = String::new();
+        state.persistence_section(now + 9_000, &mut section);
+        assert!(
+            section.contains("rdb_last_bgsave_status:err\r\n"),
+            "{section}"
+        );
+        assert!(
+            section.contains("rdb_last_bgsave_time_sec:2\r\n"),
+            "{section}"
+        );
+
+        assert_eq!(state.begin_save(now + 10_000), Some(2));
+        state.end_save(Some((2, 4, 77)), now + 10_001);
+        assert_eq!(state.last_save_s(), (now + 10_000) / 1000);
+        assert_eq!(state.committed(), Some((2, 4)));
+        let mut section = String::new();
+        state.persistence_section(now + 20_000, &mut section);
+        assert!(
+            section.contains("rdb_last_bgsave_status:ok\r\n"),
+            "{section}"
+        );
+        assert!(section.contains("snapshot_last_keys:77\r\n"), "{section}");
+        assert_eq!(state.begin_save(now + 20_000), Some(3));
+    }
+
+    #[test]
+    fn sizes_for_humans() {
+        assert_eq!(human(0), "0B");
+        assert_eq!(human(1023), "1023B");
+        assert_eq!(human(1024), "1.00K");
+        assert_eq!(human(1536 << 10), "1.50M");
+        assert_eq!(human(5 << 30), "5.00G");
+    }
+}

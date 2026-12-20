@@ -3,11 +3,17 @@
 //! [`Server::start`] binds one listening socket per thread, all on the same
 //! port (`SO_REUSEPORT`), connects every ordered pair of threads with a ring,
 //! and starts the threads, each pinned to a core and running the event loop
-//! in `worker`. The threads share nothing but those rings, a stop flag and
-//! the eventfds used to wake each other.
+//! in `worker`. The threads share nothing but those rings, a stop flag, the
+//! eventfds used to wake each other, and a few numbers about the server as
+//! a whole ([`ServerState`]).
+//!
+//! With a snapshot directory, the server loads the snapshot found there
+//! before it serves anything: each thread reads the keys of its shard. A
+//! snapshot that cannot be read completely is a failure to start.
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -16,6 +22,9 @@ use std::time::Duration;
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::dispatch::Batch;
+use crate::info::ServerState;
+use crate::persist::SnapshotDir;
+use crate::snapshot::{self, Loaded, Manifest, SnapshotError};
 use crate::sys::Waker;
 use crate::worker::{Setup, Worker};
 
@@ -53,6 +62,10 @@ pub struct Config {
     /// preferred size, instead of falling back to smaller ones (which changes
     /// batching, and with it any measurement).
     pub exact_queue_size: bool,
+    /// The directory snapshots are written to (`BGSAVE`, `SAVE`) and the
+    /// keys are loaded from at startup. Created if it does not exist.
+    /// `None`: the server takes no snapshots and starts empty.
+    pub snapshot_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -66,6 +79,7 @@ impl Default for Config {
             ring_capacity: 64,
             spin: Duration::ZERO,
             exact_queue_size: false,
+            snapshot_dir: None,
         }
     }
 }
@@ -80,6 +94,11 @@ pub enum StartError {
     Uring(io::Error),
     /// Creating a thread or its wake-up eventfd failed.
     Thread(io::Error),
+    /// The snapshot directory cannot be used.
+    SnapshotDir(PathBuf, io::Error),
+    /// The snapshot in the snapshot directory cannot be loaded. Nothing of
+    /// it is served: the server does not start.
+    Snapshot(SnapshotError),
 }
 
 impl StartError {
@@ -106,6 +125,16 @@ impl std::fmt::Display for StartError {
                  seccomp profile)"
             ),
             Self::Thread(error) => write!(f, "cannot start a thread: {error}"),
+            Self::SnapshotDir(path, error) => write!(
+                f,
+                "cannot use the snapshot directory {}: {error}",
+                path.display()
+            ),
+            Self::Snapshot(error) => write!(
+                f,
+                "cannot load the snapshot: {error} (the server does not start with a snapshot \
+                 it cannot read completely; move the snapshot files away to start empty)"
+            ),
         }
     }
 }
@@ -184,8 +213,31 @@ impl Server {
             ));
         }
 
+        // Before anything else is set up: a snapshot that cannot be read is
+        // a reason not to start at all.
+        let mut snapshot_dir = None;
+        let mut manifest = None;
+        if let Some(path) = &config.snapshot_dir {
+            let dir_error = |error| StartError::SnapshotDir(path.clone(), error);
+            let dir = SnapshotDir::open(path).map_err(dir_error)?;
+            manifest = Manifest::read(dir.path())
+                .map_err(StartError::Snapshot)?
+                .map(Arc::new);
+            // What a server that died while saving left behind.
+            let current = manifest.as_ref().map(|manifest| manifest.generation);
+            snapshot::remove_stale_files(dir.path(), current).map_err(dir_error)?;
+            snapshot_dir = Some(Arc::new(dir));
+        }
+
         let listeners = bind(config.addr, threads).map_err(StartError::Bind)?;
         let addr = listeners[0].local_addr().map_err(StartError::Bind)?;
+        let state = Arc::new(ServerState::new(
+            addr.port(),
+            snapshot_dir.is_some(),
+            manifest
+                .as_ref()
+                .map(|manifest| (manifest.generation, manifest.shards())),
+        ));
 
         let wakers = (0..threads)
             .map(|_| Waker::new())
@@ -226,6 +278,9 @@ impl Server {
                 inboxes,
                 outboxes,
                 shared: Arc::clone(&shared),
+                state: Arc::clone(&state),
+                snapshot_dir: snapshot_dir.clone(),
+                manifest: manifest.clone(),
             };
             let core = (config.pin && !cores.is_empty()).then(|| cores[id % cores.len()]);
             let config = config.clone();
@@ -241,14 +296,15 @@ impl Server {
                     }
                     // The ring is created here, not by the caller: it only
                     // takes submissions from the thread that created it.
-                    let mut worker = match Worker::new(setup, &config) {
+                    // The thread also loads its shard from the snapshot.
+                    let (mut worker, loaded) = match Worker::new(setup, &config) {
                         Ok(worker) => worker,
                         Err(error) => {
                             let _ = ready.send(Err(error));
                             return Ok(());
                         }
                     };
-                    let _ = ready.send(Ok(()));
+                    let _ = ready.send(Ok(loaded));
                     drop(ready);
                     worker.run()
                 });
@@ -260,9 +316,15 @@ impl Server {
         }
         drop(ready_tx);
 
+        // Every thread must have loaded its shard: a server with some
+        // shards loaded and others not must never serve.
+        let mut loaded = Loaded::default();
         for _ in 0..threads {
             match ready_rx.recv() {
-                Ok(Ok(())) => {}
+                Ok(Ok(shard)) => {
+                    loaded.keys += shard.keys;
+                    loaded.expired += shard.expired;
+                }
                 Ok(Err(error)) => return Err(error),
                 Err(_) => {
                     return Err(StartError::Thread(io::Error::other(
@@ -270,6 +332,18 @@ impl Server {
                     )));
                 }
             }
+        }
+        if let (Some(manifest), Some(path)) = (&manifest, &config.snapshot_dir) {
+            eprintln!(
+                "overkilldb: loaded {} keys from snapshot {} in {} (written with {} shard{}; {} \
+                 expired keys left out)",
+                loaded.keys,
+                manifest.generation,
+                path.display(),
+                manifest.shards(),
+                if manifest.shards() == 1 { "" } else { "s" },
+                loaded.expired,
+            );
         }
         Ok(server)
     }

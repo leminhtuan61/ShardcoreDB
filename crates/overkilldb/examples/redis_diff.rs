@@ -15,8 +15,8 @@
 //!
 //! The stream is a function of the seed alone. It covers `GET`, `MGET`,
 //! `SET` with every option, `SETEX`, `PSETEX`, `DEL`, `EXISTS`, the `INCR`
-//! and `EXPIRE` families, `TTL`, `PTTL` and `PERSIST`, valid and invalid,
-//! over a few dozen keys, so that commands collide on the same keys all the
+//! and `EXPIRE` families, `TTL`, `PTTL`, `PERSIST` and `DBSIZE`, valid and
+//! invalid, over a few dozen keys, so that commands collide on the same keys all the
 //! time. Commands are sent in pipelined batches of random size over several
 //! connections, used one at a time: each batch is answered in full by both
 //! servers before the next one is sent, so both see the same sequence.
@@ -51,6 +51,14 @@
 //! 3. **`EXPIRE ... GT` or `LT` with a time that the key's own deadline
 //!    interval overlaps.** The comparison can go either way on either
 //!    server; treated like case 2.
+//!
+//! `DBSIZE` counts keys that have run out but that a server has not removed
+//! yet, and each server removes them in its own time. Its replies must be
+//! identical when no key of the test can be in that state: none has a
+//! deadline that has passed or is about to, unless a later command named
+//! the key (which makes both servers remove it). Otherwise the reply falls
+//! under case 2, without consequences for any key. Both servers must hold
+//! no keys other than those of the test.
 //!
 //! The harness keeps case 2 rare: before it sends a batch it waits until no
 //! key of the batch is about to expire. Short TTLs therefore do run out, on
@@ -249,6 +257,8 @@ enum Kind {
     Persist,
     /// `INCR`, `DECR`, `INCRBY`, `DECRBY`: keep the deadline of the key.
     Incr,
+    /// `DBSIZE`: depends on every key, names none.
+    Dbsize,
 }
 
 struct Command {
@@ -483,10 +493,11 @@ impl Generator {
 
     fn next(&mut self) -> Command {
         match self.rng.below(1000) {
-            0..90 => {
+            0..80 => {
                 let key = self.key();
                 self.simple("GET", vec![key], Kind::Plain)
             }
+            80..90 => self.simple("DBSIZE", Vec::new(), Kind::Dbsize),
             90..140 => {
                 let keys = self.several_keys(6);
                 self.simple("MGET", keys, Kind::Plain)
@@ -748,6 +759,10 @@ struct KeyState {
     /// The servers may disagree about this key; it is deleted on both
     /// before it is relied upon again.
     tainted: bool,
+    /// The key has run out, or was stored with a deadline in the past, and
+    /// no command has looked it up since: a server may still count it in
+    /// `DBSIZE`.
+    lingering: bool,
 }
 
 #[derive(Debug, Default)]
@@ -800,18 +815,37 @@ fn judge(
 ) -> Result<(), String> {
     // First, what the batch window says about each key.
     let mut expiring = false;
+    if command.kind == Kind::Dbsize {
+        // The count is the same on both servers only if neither can be
+        // holding a key that has run out: a deadline that has passed stays
+        // in `keys` until a command names the key.
+        expiring = keys.iter().any(|state| {
+            state.tainted
+                || state.lingering
+                || state
+                    .deadline
+                    .is_some_and(|(lo, _)| lo.saturating_sub(SLACK_MS) <= b)
+        });
+    }
+    // A command that is rejected may not have got as far as its key.
+    let looked_up = !is_error(redis) && !is_error(overkilldb);
     for &key in &command.keys {
         let state = &mut keys[key];
         if let Some((lo, hi)) = state.deadline {
             if hi.saturating_add(SLACK_MS) < a {
                 // The deadline has passed on both servers: the key is gone.
                 state.deadline = None;
+                state.lingering = true;
                 stats.expirations += 1;
             } else if lo.saturating_sub(SLACK_MS) <= b {
                 expiring = true;
             }
         }
         expiring |= state.tainted;
+        if looked_up {
+            // Both servers removed the key if it had run out.
+            state.lingering = false;
+        }
     }
 
     // `GT` and `LT` compare the new deadline with the current one. If the
@@ -883,7 +917,7 @@ fn judge(
     let unsure = (expiring || too_close) && !same;
     let failed = is_error(redis) && is_error(overkilldb);
     match command.kind {
-        Kind::Plain | Kind::Fails | Kind::Ttl { .. } => {}
+        Kind::Plain | Kind::Fails | Kind::Ttl { .. } | Kind::Dbsize => {}
         // Whatever the servers thought of the keys before, they are gone on
         // both now.
         Kind::Del if !failed => {
@@ -910,7 +944,10 @@ fn judge(
                         state.deadline = Some((a.saturating_add(ms), b.saturating_add(ms)));
                     }
                     // Stored, and expired already.
-                    Expiry::At(at) if at.saturating_add(SLACK_MS) < a => state.deadline = None,
+                    Expiry::At(at) if at.saturating_add(SLACK_MS) < a => {
+                        state.deadline = None;
+                        state.lingering = true;
+                    }
                     Expiry::At(at) => state.deadline = Some((at, at)),
                 }
             } else if (expiring || unsure) && !failed {
@@ -1313,6 +1350,9 @@ fn run(options: &Options) -> io::Result<bool> {
         last.push(generator.simple("PTTL", vec![key], Kind::Ttl { unit_ms: 1 }));
         last.push(generator.simple("TTL", vec![key], Kind::Ttl { unit_ms: 1000 }));
     }
+    // Every key has been named by now, so the count is that of the keys
+    // that are left.
+    last.push(generator.simple("DBSIZE", Vec::new(), Kind::Dbsize));
     let stats_before = std::mem::take(&mut harness.stats);
     let agreed = harness.run_batch(&last, 0, "comparing the final state")?;
     let last_stats = std::mem::replace(&mut harness.stats, stats_before);

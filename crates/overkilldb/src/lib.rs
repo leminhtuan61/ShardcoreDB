@@ -16,26 +16,36 @@
 //!   when they complete out of order.
 //! - [`dispatch`]: decides which shard executes a request, batches what is
 //!   bound for other threads, and splits multi-key commands.
+//! - [`info`]: the state all threads share for `INFO`, `DBSIZE`, `LASTSAVE`
+//!   and the snapshot commands.
+//! - [`snapshot`]: the format of snapshot files, and loading them.
 //! - [`bufring`]: memory for the io_uring provided buffer ring.
 //! - `server` (Linux only): starts and stops the threads.
 //! - `worker` (Linux only): the io_uring event loop of one thread.
+//! - `persist` (Linux only): a thread's shard together with its io_uring,
+//!   and the writing of snapshot files through it.
 //! - `sys` (Linux only): the few system calls made directly.
 //!
 //! Request parsing and reply encoding come from `overkilldb-resp`, the rings
 //! from `overkilldb-spsc`, and each shard is a
 //! [`ShardStore`](overkilldb_storage::ShardStore) from `overkilldb-storage`.
 //!
-//! Everything except `server`, `worker` and `sys` is portable, so its tests
-//! run on any host. `unsafe` is confined to [`bufring`], `worker` and `sys`
-//! (and, outside this crate, to the ring in `overkilldb-spsc`).
+//! Everything except `server`, `worker`, `persist` and `sys` is portable, so
+//! its tests run on any host. `unsafe` is confined to [`bufring`], `worker`,
+//! `persist` and `sys` (and, outside this crate, to the ring in
+//! `overkilldb-spsc`).
 
 pub mod bufring;
 pub mod command;
 pub mod dispatch;
+pub mod info;
+#[cfg(target_os = "linux")]
+mod persist;
 pub mod replies;
 #[cfg(target_os = "linux")]
 pub mod server;
 pub mod session;
+pub mod snapshot;
 #[cfg(target_os = "linux")]
 mod sys;
 #[cfg(target_os = "linux")]

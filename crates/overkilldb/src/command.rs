@@ -10,6 +10,10 @@
 //! - `PING`, and minimal `HELLO`, `COMMAND` and `CLIENT SETINFO`/`SETNAME` so
 //!   that clients can complete their connection handshake.
 //!
+//! Commands about the server as a whole (`DBSIZE`, `INFO`, `BGSAVE`, `SAVE`,
+//! `LASTSAVE`, `DEBUG`) are not executed here but by
+//! [`dispatch`](crate::dispatch), which knows about the other shards.
+//!
 //! Replies, error messages and corner cases follow Redis; the server is
 //! checked against a real Redis with random command streams (see
 //! `examples/redis_diff.rs`).
@@ -191,8 +195,17 @@ impl<S: ShardStore> Engine<S> {
         self.now_ms = now_ms;
     }
 
+    /// The time set with [`set_now_ms`](Self::set_now_ms).
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
     pub fn store(&self) -> &S {
         &self.store
+    }
+
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
     }
 
     /// One step of the expiry sweep: looks at about `budget` slots of the

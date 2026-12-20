@@ -153,6 +153,18 @@
 //! why it approaches 64 as the key count grows. The same key without a
 //! deadline costs 8 bytes less.
 //!
+//! ## Snapshots
+//!
+//! [`Engine::snapshot_begin`] starts a point-in-time image of the shard that
+//! is produced a few segments at a time, on the thread that owns the shard,
+//! while reads and writes go on. It is copy-on-write at the granularity of
+//! an index segment: a segment is serialized before the first change made to
+//! it after the snapshot began, and otherwise when the walk gets to it. The
+//! result is exactly the keys that were live when the snapshot began. The
+//! cost is one 16-bit number per segment, kept in padding, and a buffer
+//! whose size the caller controls; nothing is added per key. The stream of
+//! records it produces is described in [`snapshot`].
+//!
 //! ## Not implemented yet
 //!
 //! * Items are never moved between slab pages. A page is only given back
@@ -162,6 +174,8 @@
 //! * Emptied segments shrink in place but are not merged, and the directory
 //!   does not shrink.
 //! * The `version` field of the item header is reserved and always zero.
+//!   Snapshots keep track of what they have serialized per segment, not per
+//!   item.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -171,6 +185,7 @@ mod index;
 mod item;
 mod model;
 mod slab;
+pub mod snapshot;
 
 #[cfg(test)]
 pub(crate) mod conformance;
@@ -178,8 +193,10 @@ pub(crate) mod conformance;
 mod memory_tests;
 #[cfg(test)]
 mod proptests;
+#[cfg(test)]
+mod snapshot_tests;
 
-pub use engine::{Engine, MemoryUsage};
+pub use engine::{Engine, MemoryUsage, SnapshotProgress};
 pub use model::HashMapStore;
 
 /// Longest accepted key, in bytes (512 MiB, the Redis limit for a bulk string).
