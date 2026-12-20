@@ -7,6 +7,7 @@ Redis clients can talk to it.
 - [Status](#status)
 - [Running the server](#running-the-server)
 - [Supported commands](#supported-commands)
+- [Snapshots](#snapshots)
 - [Usage patterns](#usage-patterns)
 - [Limitations](#limitations)
 - [Architecture](#architecture)
@@ -24,14 +25,16 @@ What works today:
 
 - A multi-threaded server: one thread per core, each with its own io_uring event loop,
   listening socket and shard of the keys. It answers the commands listed
-  [below](#supported-commands). Data lives in memory only and is lost when the server stops.
+  [below](#supported-commands).
+- [Snapshots](#snapshots) to disk, taken without `fork` while the server keeps serving, and
+  loaded again at startup. Without a snapshot directory the data lives in memory only and is
+  lost when the server stops; with one, writes made after the last snapshot are.
 - The storage engine described under [Architecture](#architecture); every shard of the
   server is one instance of it.
 - The benchmark harness in [`bench/`](bench/README.md), which measures Redis, Valkey and
   Dragonfly under identical conditions.
 
-Not there yet: persistence, and
-every other command not listed.
+Not there yet: automatic snapshots, a write-ahead log, and every command not listed.
 
 Status labels used throughout this document:
 
@@ -54,8 +57,8 @@ Status labels used throughout this document:
 | Benchmark harness for Redis-compatible servers | Implemented | [`bench/`](bench/README.md) |
 | Linux development container | Implemented | [`docker/dev/`](docker/dev/README.md) |
 | Slab compaction, merging emptied index segments | Planned | — |
-| Fork-less snapshot and load at startup | Planned | — |
-| `INFO`, configuration file, graceful shutdown, output buffer limits | Planned | — |
+| Snapshots without `fork` (`BGSAVE`, `SAVE`, `LASTSAVE`) and loading at startup; `DBSIZE`, `INFO` | Implemented | [`crates/overkilldb`](crates/overkilldb), [`crates/storage`](crates/storage) |
+| Automatic snapshots, configuration file, graceful shutdown, output buffer limits | Planned | — |
 | Write-ahead log, replication, cluster mode, eviction, more data types, transactions, RESP3, TLS and ACLs, tiering | Future | — |
 
 ## Running the server
@@ -80,6 +83,7 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | `--bind ADDR`, `--port PORT` | Address and port to listen on (default `127.0.0.1`, `6379`; port `0` picks a free port) |
 | `--threads N` | Number of threads, each owning one shard (default: one per available core) |
 | `--no-pin` | Do not pin threads to cores |
+| `--snapshot-dir DIR` | Directory for [snapshots](#snapshots): `BGSAVE` and `SAVE` write there, and the server loads from there when it starts (default: none, no snapshots) |
 | `--recv-buffers N`, `--recv-buffer-size BYTES` | Receive buffers per thread (default 1024 × 16 KiB) |
 | `--ring-capacity N` | Capacity, in batches, of the ring between each pair of threads (default 64) |
 | `--spin-us MICROS` | How long a thread waiting for results from other threads polls before it sleeps (default 0) |
@@ -112,6 +116,9 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 | `TTL key`, `PTTL key` | |
 | `PERSIST key` | |
 | `INCR key`, `INCRBY key increment`, `DECR key`, `DECRBY key decrement` | 64-bit signed integers. The key keeps its time limit. |
+| `DBSIZE` | Keys on all shards, added up. Can include expired keys that have not been removed yet. |
+| `INFO [section ...]` | Sections `Server`, `Memory`, `Persistence` and `Keyspace`, added up over all shards. `redis_version` is reported for clients that choose their commands by it. |
+| `BGSAVE`, `SAVE`, `LASTSAVE` | See [Snapshots](#snapshots). They need `--snapshot-dir`; without it `BGSAVE` and `SAVE` are answered with an error. |
 
 Replies, error messages and corner cases follow Redis; a
 [differential test](#building-and-testing) compares them reply by reply.
@@ -135,6 +142,40 @@ Diagnostics:
 | `DEBUG CORE`, `DEBUG SHARD key` | The number of the thread serving the connection, and of the shard (thread) that owns `key`. |
 
 Everything else is answered with an `unknown command` error.
+
+## Snapshots
+
+Start the server with `--snapshot-dir <DIR>` to keep the data set on disk. `BGSAVE` starts a
+snapshot and answers at once; `SAVE` answers when the snapshot is complete. `LASTSAVE` gives
+the Unix time at which the last successful snapshot was started (the start of the server if
+there has been none). At startup the server loads the snapshot it finds in the directory.
+There is no automatic save: run `BGSAVE` when you want one. Only one snapshot runs at a time.
+
+```sh
+cargo run --release -p overkilldb -- --snapshot-dir /var/lib/overkilldb
+redis-cli bgsave
+redis-cli info persistence
+```
+
+A snapshot is taken without `fork`. Each thread writes its own shard through io_uring while
+it keeps serving commands, and writes a part of its index out ahead of its turn only when a
+command is about to change it. The extra memory is a few buffers, not a copy of the data.
+
+**What a snapshot contains.** Each shard is saved exactly as it was when its thread started
+the snapshot. Shards do not start at one common instant: commands sent on the connection
+that issued `BGSAVE` are in the snapshot if and only if they came before it; commands from
+other connections at about the same time may or may not be, and a multi-key command from
+another connection can be in for one shard and out for another. Keys that had already
+expired when the snapshot started are not written.
+
+**Files.** A snapshot is one file per thread plus `snapshot.manifest`. A new snapshot
+replaces the old one atomically, so a crash while saving leaves the previous snapshot in
+place. Files carry checksums; the server refuses to start on a damaged or incomplete
+snapshot rather than load part of it, and names the file in the error. A snapshot can be
+loaded by a server with a different `--threads`. The format is OverkillDB's own, not RDB.
+
+Differences from Redis and other limits are listed under [Limitations](#limitations); the
+design is under [Architecture](#architecture).
 
 ## Usage patterns
 
@@ -171,8 +212,8 @@ DEL lock:{resource}
 `SET NX PX` and `DEL` are Implemented. Releasing a lock safely (delete only if the token still
 matches) needs a compare-and-delete command, which is Future.
 
-Data is not durable: nothing is written to disk today, and the first release is designed
-around point-in-time snapshots only. Do not use OverkillDB as a system of record.
+Data is durable only up to the last [snapshot](#snapshots), and snapshots are taken only on
+request. Do not use OverkillDB as a system of record.
 
 ## Limitations
 
@@ -194,7 +235,16 @@ Current limitations of the code on `main`:
   shards.
 - The key-to-shard hash is seeded, so a client cannot compute a key's shard with plain xxh3;
   `DEBUG SHARD key` reports it.
-- No persistence of any kind.
+- Without `--snapshot-dir` nothing is written to disk. With it, writes made after the last
+  snapshot are lost when the server stops: there is no automatic save, no append-only log
+  and no replication.
+- `SAVE` does not block other clients, unlike in Redis: it only delays its own reply until
+  the snapshot is complete.
+- A snapshot is not one instant across shards (see [Snapshots](#snapshots)).
+- Under heavy writes during a snapshot a thread waits for the disk once its snapshot
+  buffer is full, and serves nothing from its shard or its connections while it waits.
+  `INFO` counts these waits.
+- `DBSIZE` can count expired keys that have not been removed yet.
 - `SET ... GET` and the `IFEQ` family of `SET` options are not supported.
 - A slab page is returned to the operating system only when it is completely empty; nothing
   is compacted, so a page with one live item stays allocated until items of the same size
@@ -250,7 +300,7 @@ flowchart LR
   D0 <-->|"SPSC rings, batched"| D1
   D0 <-->|"SPSC rings"| DN
   D1 <-->|"SPSC rings"| DN
-  SN0 -.->|"io_uring writes"| F[("Snapshot file")]
+  SN0 -.->|"io_uring writes"| F[("Snapshot file<br/>per shard")]
 ```
 
 - **Shared-nothing.** Each shard is touched by exactly one thread, so the data path needs no
@@ -262,7 +312,7 @@ flowchart LR
 - **Linux only.** io_uring, kernel 6.0 or later. On other systems the workspace still builds
   and the portable tests run; the binary only reports that it needs Linux.
 
-Everything in the diagram except the snapshot task is on `main`.
+Everything in the diagram is on `main`.
 
 ### Request lifecycle
 
@@ -309,12 +359,12 @@ loop {
     drain_incoming_rings();          // requests and replies from other cores
     flush_outgoing_ring_batches();   // one publish per destination core
     flush_ready_replies();           // contiguous reply prefixes -> send
-    run_background_budget();         // expiry sweep step; later also a snapshot step
+    run_background_budget();         // expiry sweep step, snapshot step
     submit_and_wait();               // one io_uring_enter per iteration
 }
 ```
 
-This is a sketch, not the code. The snapshot step does not exist yet; everything else does.
+This is a sketch, not the code.
 
 | Mechanism | Why | Status |
 |---|---|---|
@@ -391,7 +441,8 @@ struct CommandSpec {
 | Diagnostics | `DEBUG CORE`, `DEBUG SHARD key` | Implemented |
 | Expiry | `SETEX`, `PSETEX`, `SET ... KEEPTTL`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT` with `NX` `XX` `GT` `LT`, `TTL`, `PTTL`, `PERSIST`, `EXISTS` | Implemented |
 | Counters | `INCR`, `INCRBY`, `DECR`, `DECRBY` | Implemented |
-| Server | `INFO`, `DBSIZE`, `SAVE` / `BGSAVE`, `FLUSHALL`, `CONFIG GET` | Planned |
+| Server | `INFO`, `DBSIZE`, `SAVE`, `BGSAVE`, `LASTSAVE` | Implemented |
+| Server | `FLUSHALL`, `CONFIG GET` | Planned |
 | More string commands | `SET ... GET`, `GETDEL`, `GETEX`, `MSET`, `APPEND`, `STRLEN` | Future |
 | Other types | Hash, List, Set, Sorted Set, Stream | Future |
 | Transactions and scripting | `MULTI` / `EXEC`, `WATCH`, Lua and functions | Future |
@@ -506,8 +557,9 @@ There are two implementations:
 - `HashMapStore`: the trait over a standard hash map. It is the reference model the engine is
   property-tested against. The server uses `Engine`, one per shard.
 
-Counters are built by the server from `get` and `set`. Planned additions to the interface:
-get-and-set, a scan cursor and snapshot hooks.
+Counters are built by the server from `get` and `set`. Snapshots are a set of methods on
+`Engine` itself (`snapshot_begin`, `snapshot_step` and companions), not part of the trait.
+Planned additions to the interface: get-and-set and a scan cursor.
 
 **Layout** (Implemented).
 
@@ -554,7 +606,8 @@ flags u8 | klen u8 | vlen u16 | version u32 | [deadline u64] | key bytes | value
   49.7 days.
 - Keys over 255 bytes or values over 65,535 bytes use a variant of the header with two
   32-bit lengths (8 more bytes).
-- `version` is reserved for the snapshot and is currently always zero.
+- `version` is reserved and currently always zero. The snapshot does not use it: it keeps
+  track of what it has written per index segment, not per item.
 
 **Bytes per key.** Memory per key follows from the layout:
 
@@ -620,40 +673,57 @@ with nothing due are skipped.
 </details>
 
 <details>
-<summary><b>Fork-less snapshot</b> — Planned</summary>
-
-Planned design; nothing of it is implemented, and the file format is a proposal.
+<summary><b>Snapshot without fork</b> — Implemented</summary>
 
 ```mermaid
 sequenceDiagram
   participant W as Writes (commands)
   participant S as Shard segments
-  participant SN as Snapshot cursor
-  participant F as File (io_uring)
-  Note over S,SN: Snapshot starts at epoch E, every segment marked "not yet saved"
-  loop Background, budgeted per tick
-    SN->>S: next unsaved segment
-    S->>F: serialise items with version up to E, mark saved
+  participant SN as Snapshot walk
+  participant F as Shard file (io_uring)
+  Note over S,SN: Snapshot starts, every segment counts as "not yet written"
+  loop Each event-loop iteration, bounded work
+    SN->>S: next segments not yet written
+    S->>F: serialise their live records, mark written
   end
-  W->>S: write to an unsaved segment
+  W->>S: change to a segment not yet written
   S->>F: serialise that segment first (copy-on-write per segment)
-  S-->>W: then apply the write
-  Note over F: footer with per-shard counts and checksum, fsync, rename
+  S-->>W: then apply the change
+  Note over F: end marker with counts, fsync, rename
+  Note over F: all shards done: manifest written, fsync, rename (the commit)
 ```
 
-- A consistent point-in-time image per shard at epoch E without `fork()`. The extra memory
-  is a few segments, not a copy of the dataset.
-- Each core writes its own shard's section through its own io_uring; a manifest ties the
-  sections together.
-- Proposed file format: a header (magic, format version, shard count, epoch), per-shard
-  sections of length-prefixed records (key, value, deadline), a checksum per block, and a
-  footer with counts.
-- Startup: load sections in parallel, one per core, re-hashing records if the number of
-  shards changed.
+- **Per shard, a point-in-time image without `fork()`.** Every index segment carries the
+  number of the last snapshot that wrote it, in two bytes that used to be padding, so the
+  segment descriptor keeps its size and nothing is added per key. The walk serialises a
+  bounded number of index slots per event-loop iteration. Before a set, a delete, an expiry
+  change, the sweep, growth or a split touches a segment the walk has not reached, that
+  segment is serialised first.
+- **Across shards, not one instant.** The thread that receives `BGSAVE` or `SAVE` starts its
+  own shard at once and sends the request to the other threads in the same ordered batches
+  as its commands. So for commands received by that thread the snapshot holds exactly those
+  that came before, on every shard; a command another thread received at about the same
+  time may be in or out.
+- **Bounded extra memory.** Serialised records wait in a buffer until the write in flight
+  completes. When the buffer exceeds its limit, the thread waits in place for that write
+  before it goes on, so writers are slowed to the speed of the disk instead of memory
+  growing. Nothing else is served by that thread during the wait.
+- **No blocking file calls on the event loop.** Creating, writing, syncing, renaming and
+  removing files are all io_uring requests on the shard's own ring.
+- **Files.** One file per shard and a manifest. A shard file has a header (magic, format
+  version, shard, shard count, hash seed, generation, checksum), blocks of whole records
+  (key, value, optional deadline) with an XXH3 checksum each, and an end marker with the
+  block and record counts. Files are written under a temporary name, synced and renamed;
+  the rename of the manifest is the commit, after which the previous generation is removed.
+  A server killed at any point leaves the previous snapshot loadable.
+- **Startup.** Each thread loads its own shard's file. If the snapshot was written with a
+  different number of threads, every file is read and every key is routed again. Keys whose
+  deadline has passed are skipped. A truncated or damaged file, an unknown version or a
+  missing file is a startup error; nothing is loaded partially.
 
-Known risk: the first write to an unsaved segment waits for that whole segment to be
-serialised, which can show up in tail latency. If it does, the copy-on-write unit can be made
-smaller than a segment.
+Known costs, not measured yet: the first change to a segment the walk has not reached waits
+for that whole segment to be serialised, and a thread that outruns the disk stalls its shard
+and its connections while it waits. Both can show up in tail latency.
 
 </details>
 
@@ -661,12 +731,13 @@ smaller than a segment.
 <summary><b>Observability and operations</b> — Planned and Future</summary>
 
 Today the server takes its options from the command line (see
-[Running the server](#running-the-server)) and has no metrics. `DEBUG CORE` and
+[Running the server](#running-the-server)). `INFO` reports totals over all shards. `DEBUG CORE` and
 `DEBUG SHARD key` report which thread serves a connection and which shard owns a key.
 
 | Feature | Detail | Status |
 |---|---|---|
-| `INFO` | Per core: operations, connections, share of requests that hop cores, ring depth and ring-full events, slab fill by class, index load factor, expired and swept keys, snapshot progress | Planned |
+| `INFO`, `DBSIZE` | Totals over all shards: server description and uptime, memory by the engine's own accounting, snapshot state (in progress, last result and duration, keys in the last snapshot, waits for the disk), number of keys and of keys with a time limit | Implemented |
+| `INFO`, per core | Operations, connections, share of requests that hop cores, ring depth and ring-full events, slab fill by class, index load factor, expired and swept keys | Planned |
 | Configuration | Threads, port, bind address, snapshot path and schedule, maximum clients, output buffer limits; command-line flags and a configuration file; `CONFIG GET` | Planned |
 | Prometheus endpoint | The same counters over HTTP on a separate port | Future |
 | `SLOWLOG`, latency histograms | Per-core histograms merged on read | Future |
@@ -686,7 +757,7 @@ Today the server takes its options from the command line (see
 | Storage engine | The same conformance tests; property tests of random set/get/del/expiry/time-advance sequences against `HashMapStore`; the test suite under Miri; a bytes-per-key test with an upper bound | Implemented |
 | Multi-core | A deterministic simulation of several dispatchers with a seeded scheduler, and tests against the real server: random pipelines mixing local, cross-shard and multi-key commands from concurrent connections, compared reply by reply with a model, over many seeds and thread counts (including more threads than cores); clients disconnecting with results pending; signals; the SPSC ring under Miri with several schedules | Implemented |
 | Semantics | Differential test: the same seeded random command stream on a pinned Redis and on OverkillDB with 4 threads, every reply compared; run in CI with a fresh seed each time | Implemented |
-| Snapshot | Write, kill, load, compare with the model; corruption tests (truncated file, bad checksum) | Planned |
+| Snapshot | Engine: random writes, deletes, expiry changes, sweeps and snapshot steps interleaved over many seeds, the loaded snapshot compared with the model as it was when the snapshot began; a bound on the engine's extra memory during a snapshot. Server: connections writing during `BGSAVE` on several thread counts, restart (also with a different thread count), comparison with a model per connection; the server killed in the middle of a snapshot; heavy writes during a snapshot. Files: truncation at every length and a flipped bit at every position are detected; wrong version and missing files are startup errors | Implemented |
 | Mass expiry | An engine test expires a large number of keys that nobody reads and checks that the engine's accounted memory comes back down; a server test checks that expired keys are swept while the server is idle | Implemented |
 | Soak | Long mixed workload with mass expiry on a running server; process memory must come back down | Planned |
 
@@ -726,13 +797,14 @@ flowchart TB
 | Reply ordering | Out-of-order or lost replies under pipelining and disconnects | Model-based ordering test over many seeds and thread counts |
 | Bytes per key | The index load factor varies as segments grow and split, so memory per key varies with the number of keys | Segments grow in small steps; the test checks a range of key counts, not a single figure |
 | Sweeper CPU | Reading item headers to find expired keys costs cache misses | Per-segment earliest-deadline summary; budget per tick |
-| Snapshot tail latency | Copy-on-write of a whole segment stalls the write that triggers it | Smaller copy-on-write unit if it shows up in measurements |
+| Snapshot tail latency | Copy-on-write of a whole segment stalls the write that triggers it, and a thread that fills its snapshot buffer waits for the disk | **Open.** Not measured yet. Smaller copy-on-write unit, or a different response to a slow disk, if it shows up in measurements |
+| Snapshot consistency | A snapshot is exact per shard but not one instant across shards | Accepted for now, in exchange for never pausing all threads |
 | Wake-up policy | **Open.** Threads block by default and can poll first (`--spin-us`). Polling burns CPU and a polling thread does not look at its own I/O; blocking adds latency | Default for `--spin-us` to be decided with measurements on real hardware |
 | Output backpressure | A client that sends and does not read makes the server buffer replies without limit; with multi-key fan-out one such client can queue more work | Stop reading from a connection whose unsent replies exceed a limit |
 | io_uring in containers | Ring setup has been seen to fail with `ENOMEM` in a Docker Desktop VM (cause not established); recent Docker releases block io_uring in the default seccomp profile | Fallback to smaller queues with a warning; `--exact-queue-size` makes it an error; `docker/dev` runs with seccomp unconfined |
 | Differences from Redis | Stricter parsing, missing options | The differential test covers the supported commands; document every intentional difference |
 | Slab fragmentation | Pages are freed only when completely empty, so a few live items can pin many pages after random deletes | Compaction, or moving items out of sparse pages |
-| Durability expectations | Users may expect no data loss | Snapshots only in the first release, stated clearly; a write-ahead log is on the roadmap |
+| Durability expectations | Users may expect no data loss, or `SAVE` to block as in Redis | Snapshots on request only, stated clearly; automatic snapshots are planned and a write-ahead log is on the roadmap |
 
 ## Building and testing
 
