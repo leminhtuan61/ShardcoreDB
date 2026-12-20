@@ -1,0 +1,12 @@
+[package]
+name = "overkilldb-resp"
+description = "Zero-copy, incremental RESP2 request parser and reply encoder for OverkillDB"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true
