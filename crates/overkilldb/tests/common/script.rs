@@ -62,14 +62,30 @@ const NULL: &[u8] = b"$-1\r\n";
 const OK: &[u8] = b"+OK\r\n";
 
 /// The reference: one map, one thread, commands executed one after another.
+///
+/// Time does not pass in the model: a key either has a time limit that is
+/// far away, or none, and the scripts never ask how much of it is left.
 #[derive(Debug, Default)]
 pub struct Model {
-    map: HashMap<Vec<u8>, Vec<u8>>,
+    map: HashMap<Vec<u8>, Entry>,
+}
+
+#[derive(Debug)]
+struct Entry {
+    value: Vec<u8>,
+    /// The key has a time limit (far in the future).
+    limited: bool,
+}
+
+fn integer(value: i64) -> Vec<u8> {
+    format!(":{value}\r\n").into_bytes()
 }
 
 impl Model {
     pub fn get(&self, key: &[u8]) -> Vec<u8> {
-        self.map.get(key).map_or(NULL.to_vec(), |value| bulk(value))
+        self.map
+            .get(key)
+            .map_or(NULL.to_vec(), |entry| bulk(&entry.value))
     }
 
     pub fn mget(&self, keys: &[&[u8]]) -> Vec<u8> {
@@ -80,8 +96,32 @@ impl Model {
         out
     }
 
+    pub fn exists(&self, keys: &[&[u8]]) -> Vec<u8> {
+        let found = keys
+            .iter()
+            .filter(|key| self.map.contains_key(**key))
+            .count();
+        integer(found as i64)
+    }
+
     pub fn set(&mut self, key: &[u8], value: &[u8]) -> Vec<u8> {
-        self.map.insert(key.to_vec(), value.to_vec());
+        self.store(key, value, false)
+    }
+
+    /// `SET key value EX <far away>`, `SETEX`, `PSETEX`.
+    pub fn set_limited(&mut self, key: &[u8], value: &[u8]) -> Vec<u8> {
+        self.store(key, value, true)
+    }
+
+    /// `SET key value KEEPTTL`.
+    pub fn set_keeping_limit(&mut self, key: &[u8], value: &[u8]) -> Vec<u8> {
+        let limited = self.map.get(key).is_some_and(|entry| entry.limited);
+        self.store(key, value, limited)
+    }
+
+    fn store(&mut self, key: &[u8], value: &[u8], limited: bool) -> Vec<u8> {
+        let value = value.to_vec();
+        self.map.insert(key.to_vec(), Entry { value, limited });
         OK.to_vec()
     }
 
@@ -99,12 +139,66 @@ impl Model {
             .iter()
             .filter(|key| self.map.remove(**key).is_some())
             .count();
-        format!(":{removed}\r\n").into_bytes()
+        integer(removed as i64)
+    }
+
+    /// `INCRBY key delta` and its relatives. The scripts only store values
+    /// that are not numbers or small ones, so nothing overflows.
+    pub fn incr_by(&mut self, key: &[u8], delta: i64) -> Vec<u8> {
+        let current = match self.map.get(key) {
+            None => Some(0),
+            Some(entry) => std::str::from_utf8(&entry.value)
+                .ok()
+                .and_then(|text| text.parse::<i64>().ok())
+                // "+1", "01" and "-0" are not numbers to the server.
+                .filter(|number| number.to_string().as_bytes() == entry.value),
+        };
+        let Some(current) = current else {
+            return b"-ERR value is not an integer or out of range\r\n".to_vec();
+        };
+        let sum = current + delta;
+        self.set_keeping_limit(key, sum.to_string().as_bytes());
+        integer(sum)
+    }
+
+    /// `EXPIRE key <far away>`.
+    pub fn limit(&mut self, key: &[u8]) -> Vec<u8> {
+        match self.map.get_mut(key) {
+            Some(entry) => {
+                entry.limited = true;
+                integer(1)
+            }
+            None => integer(0),
+        }
+    }
+
+    /// `PERSIST key`.
+    pub fn persist(&mut self, key: &[u8]) -> Vec<u8> {
+        match self.map.get_mut(key) {
+            Some(entry) if entry.limited => {
+                entry.limited = false;
+                integer(1)
+            }
+            _ => integer(0),
+        }
+    }
+
+    /// `TTL key` or `PTTL key` for a key without a time limit; `None` if the
+    /// key has one, because the reply then depends on the time.
+    pub fn ttl(&self, key: &[u8]) -> Option<Vec<u8>> {
+        match self.map.get(key) {
+            None => Some(integer(-2)),
+            Some(entry) if !entry.limited => Some(integer(-1)),
+            Some(_) => None,
+        }
     }
 
     /// The keys and values left at the end.
     pub fn into_map(self) -> HashMap<Vec<u8>, Vec<u8>> {
         self.map
+            .into_iter()
+            .map(|(key, entry)| (key, entry.value))
+            .collect()
     }
 }
 
@@ -163,7 +257,7 @@ impl Script {
                 request(&args)
             };
 
-            let (request, reply) = match rng.below(100) {
+            let (request, reply) = match rng.below(140) {
                 0..20 => (request(&[b"GET", key]), model.get(key)),
                 20..40 => (request(&[b"SET", key, &value]), model.set(key, &value)),
                 40..44 => (
@@ -174,10 +268,11 @@ impl Script {
                     request(&[b"SET", key, &value, b"xx"]),
                     model.set_if(key, &value, false),
                 ),
-                // A time limit far in the future changes nothing.
+                // A time limit far in the future changes nothing but the
+                // replies of the commands that ask about it.
                 48..50 => (
                     request(&[b"SET", key, &value, b"EX", b"100000"]),
-                    model.set(key, &value),
+                    model.set_limited(key, &value),
                 ),
                 // A deadline in the past: stored if the condition holds, and
                 // gone at once.
@@ -206,7 +301,7 @@ impl Script {
                     b"-ERR wrong number of arguments for 'get' command\r\n".to_vec(),
                 ),
                 93..95 => (
-                    request(&[b"SET", key, &value, b"KEEPTTL"]),
+                    request(&[b"SET", key, &value, b"GET"]),
                     b"-ERR syntax error\r\n".to_vec(),
                 ),
                 // An inline command; the generated keys contain no blanks.
@@ -217,7 +312,62 @@ impl Script {
                     (line, model.get(key))
                 }
                 // An empty request gets no reply at all.
-                _ => (b"*0\r\n".to_vec(), Vec::new()),
+                98..100 => (b"*0\r\n".to_vec(), Vec::new()),
+                100..108 => {
+                    let keys = several(rng, 6);
+                    (with(b"EXISTS", &keys), model.exists(&keys))
+                }
+                // Counters. Most values are not numbers, so now and then a
+                // key is set to one first.
+                108..112 => {
+                    let number = (rng.below(2_000) as i64 - 1_000).to_string();
+                    (
+                        request(&[b"SET", key, number.as_bytes(), b"KEEPTTL"]),
+                        model.set_keeping_limit(key, number.as_bytes()),
+                    )
+                }
+                112..116 => (request(&[b"INCR", key]), model.incr_by(key, 1)),
+                116..118 => (request(&[b"decr", key]), model.incr_by(key, -1)),
+                118..122 => {
+                    let delta = rng.below(200_001) as i64 - 100_000;
+                    let (name, sign): (&[u8], i64) = if rng.below(2) == 0 {
+                        (b"INCRBY", 1)
+                    } else {
+                        (b"DECRBY", -1)
+                    };
+                    (
+                        request(&[name, key, delta.to_string().as_bytes()]),
+                        model.incr_by(key, sign * delta),
+                    )
+                }
+                // Time limits, all far away or long gone.
+                122..125 => (
+                    request(&[b"SETEX", key, b"100000", &value]),
+                    model.set_limited(key, &value),
+                ),
+                125..127 => (
+                    request(&[b"PSETEX", key, b"100000000", &value]),
+                    model.set_limited(key, &value),
+                ),
+                127..130 => (request(&[b"EXPIRE", key, b"100000"]), model.limit(key)),
+                130..132 => (
+                    request(&[b"PEXPIREAT", key, b"99999999999999", b"NX"]),
+                    if model.ttl(key).is_some() {
+                        model.limit(key)
+                    } else {
+                        b":0\r\n".to_vec()
+                    },
+                ),
+                132..134 => (request(&[b"PEXPIRE", key, b"0"]), model.del(&[key])),
+                134..137 => (request(&[b"PERSIST", key]), model.persist(key)),
+                _ => {
+                    let name: &[u8] = if rng.below(2) == 0 { b"TTL" } else { b"PTTL" };
+                    match model.ttl(key) {
+                        Some(reply) => (request(&[name, key]), reply),
+                        // How much time is left is not for the model to say.
+                        None => (request(&[b"EXISTS", key]), model.exists(&[key])),
+                    }
+                }
             };
             let text = String::from_utf8_lossy(&request[..request.len().min(120)])
                 .escape_debug()

@@ -8,6 +8,7 @@ on:
       - crates/resp/**
       - crates/spsc/**
       - crates/storage/**
+      - docker/dev/redis-diff.sh
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/server.yml
@@ -17,6 +18,7 @@ on:
       - crates/resp/**
       - crates/spsc/**
       - crates/storage/**
+      - docker/dev/redis-diff.sh
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/server.yml
@@ -59,6 +61,13 @@ jobs:
         run: crates/overkilldb/tests/clients/run.sh target/release/overkilldb
       - name: redis-cli and go-redis against a single-threaded server
         run: crates/overkilldb/tests/clients/run.sh target/release/overkilldb --threads 1
+      # The same random command stream on a pinned Redis (in a container) and
+      # on the server, every reply compared. The seed is new on every run and
+      # printed; longer runs are done locally.
+      - name: Replies compared with Redis
+        run: docker/dev/redis-diff.sh
+        env:
+          COMMANDS: "100000"
 
   miri:
     # The two places with pointer arithmetic that can be exercised without a

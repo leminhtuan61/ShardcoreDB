@@ -3,6 +3,7 @@
 
 use proptest::prelude::*;
 
+use crate::conformance::sweep_all;
 use crate::engine::{Config, Engine};
 use crate::index::IndexConfig;
 use crate::slab::MAX_CHUNK;
@@ -20,6 +21,12 @@ enum Op {
     Get(u16),
     Del(u16),
     Expiry(u16),
+    /// `EXPIRE` and friends, and `PERSIST` (`Deadline::Never`).
+    SetExpiry(u16, Deadline),
+    /// One sweep step with this budget.
+    Sweep(usize),
+    /// Sweep steps until every key has been looked at.
+    SweepAll(usize),
     Advance(u64),
 }
 
@@ -30,6 +37,19 @@ enum Deadline {
     Never,
     In(u64),
     Ago(u64),
+    /// Whatever the key has now (`KEEPTTL`).
+    Keep,
+}
+
+impl Deadline {
+    fn at(self, now: u64) -> SetExpiry {
+        match self {
+            Deadline::Never => SetExpiry::Never,
+            Deadline::In(ms) => SetExpiry::At(now + ms),
+            Deadline::Ago(ms) => SetExpiry::At(now - ms),
+            Deadline::Keep => SetExpiry::Keep,
+        }
+    }
 }
 
 /// Number of distinct keys. Small enough that operations collide on the same
@@ -79,9 +99,10 @@ fn op() -> impl Strategy<Value = Op> {
         2 => Just(Deadline::Never),
         5 => (0..60u64).prop_map(Deadline::In),
         1 => (1..5u64).prop_map(Deadline::Ago),
+        2 => Just(Deadline::Keep),
     ];
     prop_oneof![
-        8 => (key.clone(), value_len, any::<u8>(), condition, expiry).prop_map(
+        8 => (key.clone(), value_len, any::<u8>(), condition, expiry.clone()).prop_map(
             |(key, value_len, fill, condition, expiry)| Op::Set {
                 key,
                 value_len,
@@ -92,17 +113,27 @@ fn op() -> impl Strategy<Value = Op> {
         ),
         4 => key.clone().prop_map(Op::Get),
         3 => key.clone().prop_map(Op::Del),
-        2 => key.prop_map(Op::Expiry),
+        2 => key.clone().prop_map(Op::Expiry),
+        4 => (key, expiry).prop_map(|(key, expiry)| Op::SetExpiry(key, expiry)),
+        3 => prop_oneof![1..40usize, 200..2_000usize].prop_map(Op::Sweep),
+        1 => (1..300usize).prop_map(Op::SweepAll),
         2 => (0..25u64).prop_map(Op::Advance),
     ]
 }
 
 /// Applies `ops` to an engine and to the model, comparing every result.
+///
+/// The two stores remove expired keys at different moments once sweeps are
+/// involved (the engine sweeps in steps, the model all at once), so what is
+/// compared is what a client can see, plus two things about the sweep: it
+/// never removes a live key, and after a complete walk no expired key is
+/// left.
 fn run(config: Config, ops: &[Op]) -> Result<(), TestCaseError> {
     let mut engine = Engine::with_config(config);
     let mut model = HashMapStore::new();
     // Start well above zero so `Deadline::Ago` cannot underflow.
     let mut now = 1_000u64;
+    let mut peak_slab = 0;
 
     for (step, op) in ops.iter().enumerate() {
         match *op {
@@ -117,11 +148,7 @@ fn run(config: Config, ops: &[Op]) -> Result<(), TestCaseError> {
                 let value = vec![fill; value_len];
                 let options = SetOptions {
                     condition,
-                    expiry: match expiry {
-                        Deadline::Never => SetExpiry::Never,
-                        Deadline::In(ms) => SetExpiry::At(now + ms),
-                        Deadline::Ago(ms) => SetExpiry::At(now - ms),
-                    },
+                    expiry: expiry.at(now),
                 };
                 prop_assert_eq!(
                     engine.set(&key, &value, options, now),
@@ -148,11 +175,45 @@ fn run(config: Config, ops: &[Op]) -> Result<(), TestCaseError> {
                     step
                 );
             }
+            Op::SetExpiry(key, expiry) => {
+                let key = key_bytes(key);
+                prop_assert_eq!(
+                    engine.set_expiry(&key, expiry.at(now), now),
+                    model.set_expiry(&key, expiry.at(now), now),
+                    "step {}: {:?}",
+                    step,
+                    op
+                );
+            }
+            Op::Sweep(budget) => {
+                let before = engine.len();
+                let swept = engine.sweep(budget, now);
+                // A step removes no more than it may look at (in whole
+                // groups of 8 slots)...
+                prop_assert!(swept.removed <= budget.div_ceil(8) * 8, "step {}", step);
+                prop_assert_eq!(engine.len(), before - swept.removed, "step {}", step);
+                // ...and only expired keys: the model drops all of them, and
+                // the engine must still hold everything the model holds.
+                model.sweep(usize::MAX, now);
+                prop_assert!(engine.len() >= model.len(), "step {}", step);
+            }
+            Op::SweepAll(budget) => {
+                sweep_all(&mut engine, budget, now);
+                model.sweep(usize::MAX, now);
+                // Nothing expired is left, and nothing live was removed.
+                prop_assert_eq!(engine.len(), model.len(), "step {}", step);
+            }
             Op::Advance(ms) => now += ms,
         }
-        // Both stores expire lazily and on the same operations, so even the
-        // count of not-yet-collected keys must agree.
-        prop_assert_eq!(engine.len(), model.len(), "step {}: {:?}", step, op);
+        // Expired keys the engine has not come across yet are still counted.
+        prop_assert!(engine.len() >= model.len(), "step {}: {:?}", step, op);
+        prop_assert!(
+            engine.expiring() >= model.expiring(),
+            "step {}: {:?}",
+            step,
+            op
+        );
+        peak_slab = peak_slab.max(engine.memory_usage().slab);
         if step % 64 == 0 {
             engine.check_invariants();
         }
@@ -165,8 +226,29 @@ fn run(config: Config, ops: &[Op]) -> Result<(), TestCaseError> {
         prop_assert_eq!(engine.expiry(&key, now), model.expiry(&key, now));
         prop_assert_eq!(engine.get(&key, now), model.get(&key, now));
     }
+    // Every key was just looked up, which removed the expired ones.
     prop_assert_eq!(engine.len(), model.len());
+    prop_assert_eq!(engine.expiring(), model.expiring());
     engine.check_invariants();
+
+    // Mass expiry: give every key that is left a deadline that has passed
+    // and let the sweep find them. Every slab page is given back but the
+    // spare one; what else remains is the page table, a small fraction of
+    // the pages it once described.
+    for id in 0..KEYS {
+        engine.set_expiry(&key_bytes(id), SetExpiry::At(now), now);
+    }
+    sweep_all(&mut engine, 64, now + 1);
+    prop_assert_eq!(engine.len(), 0);
+    prop_assert_eq!(engine.expiring(), 0);
+    engine.check_invariants();
+    let slab = engine.memory_usage().slab;
+    prop_assert!(
+        slab <= config.page_size + peak_slab / 16 + 512,
+        "the slab holds {} bytes after everything expired (peak {})",
+        slab,
+        peak_slab
+    );
     Ok(())
 }
 

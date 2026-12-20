@@ -34,6 +34,9 @@
 //! 4. queue a send for every connection that has replies ready;
 //! 5. hand the batches filled in steps 2 and 3 to their threads.
 //!
+//! Between steps 3 and 4 the thread also spends a bounded amount of time on
+//! looking for expired keys in its shard (see below).
+//!
 //! So ring work and I/O are interleaved, each thread hands over at most one
 //! batch per destination and iteration, and a full ring never blocks: the
 //! batch stays open, keeps growing and is offered again next time round.
@@ -52,6 +55,22 @@
 //! Optionally (`Config::spin`) a thread that is waiting for results from
 //! other threads polls its rings for a bounded time before blocking, which
 //! trades CPU for skipping one sleep and wake-up per round trip.
+//!
+//! # Expiry
+//!
+//! The time is read once per iteration and every command executed in that
+//! iteration sees it. A command that finds an expired key removes it on the
+//! spot. Keys that expire and are never asked for again are found by a sweep:
+//! at most once per millisecond the thread looks at [`SWEEP_SLOTS`] slots of
+//! its shard's index, continuing where the previous step stopped, and
+//! removes the expired keys among them. There is no table of keys with
+//! deadlines and no timer per key; the sweep just walks the index round and
+//! round.
+//!
+//! A thread whose shard holds keys with a deadline does not block
+//! indefinitely: its wait for completions is given a timeout, so that the
+//! sweep also advances while no client is talking to it. A shard without
+//! such keys is not swept, and its thread sleeps until there is work.
 //!
 //! # Connection lifetime
 //!
@@ -72,7 +91,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use overkilldb_resp::{Parser, encode};
 use overkilldb_spsc::{Consumer, Producer};
-use overkilldb_storage::Engine as Store;
+use overkilldb_storage::{Engine as Store, ShardStore};
 
 use crate::bufring::BufRing;
 use crate::dispatch::{Batch, Dispatcher};
@@ -98,6 +117,26 @@ const RECV_GROUP: u16 = 0;
 const MAX_IDLE_CAPACITY: usize = 1024 * 1024;
 /// Emptied batches kept for reuse.
 const MAX_SPARE_BATCHES: usize = 64;
+
+/// Slots of the shard's index one sweep step looks at.
+///
+/// A step runs at most once per millisecond, on the event loop, between two
+/// rounds of serving clients, so this bounds both the latency a step adds
+/// (1024 slots are at most 1024 item headers read, tens of microseconds even
+/// when none is cached) and the rate of the sweep (at most a million slots
+/// per second and shard, which walks a shard of a million keys about once a
+/// second; an idle thread, woken by a timer for every step, gets through
+/// fewer).
+const SWEEP_SLOTS: usize = 1024;
+/// How long an idle thread sleeps before the next sweep step when the last
+/// step found expired keys: there are probably more, so the sweep keeps its
+/// full rate of one step per millisecond.
+const SWEEP_BUSY_WAIT: Duration = Duration::from_millis(1);
+/// How long an idle thread sleeps before the next sweep step when the last
+/// step found nothing. Waking up a thousand times a second to find nothing
+/// would be a waste, so an idle sweep slows down to 50 steps per second
+/// until a step finds something again.
+const SWEEP_IDLE_WAIT: Duration = Duration::from_millis(20);
 
 const OP_ACCEPT: u64 = 0;
 const OP_RECV: u64 = 1;
@@ -202,6 +241,10 @@ pub(crate) struct Worker {
     /// How long to poll the rings before blocking while results from other
     /// threads are outstanding.
     spin: Duration,
+    /// The time of the last sweep step, in milliseconds.
+    swept_at_ms: u64,
+    /// The last sweep step removed expired keys.
+    sweep_found: bool,
 }
 
 impl Worker {
@@ -261,6 +304,8 @@ impl Worker {
             accept_armed: false,
             accept_paused: false,
             spin: config.spin,
+            swept_at_ms: 0,
+            sweep_found: false,
         })
     }
 
@@ -277,7 +322,16 @@ impl Worker {
             // completions already reaped (a full submission queue forces an
             // early submit), or a batch that did not fit into its ring.
             let block = self.completions.is_empty() && !self.backlog && self.prepare_to_block();
-            let result = self.ring.submit_and_wait(usize::from(block));
+            let result = match self.sweep_wait().filter(|_| block) {
+                // Keys with a deadline are stored: wake up in time for the
+                // next sweep step even if nothing else happens.
+                Some(wait) => {
+                    let timeout = types::Timespec::from(wait);
+                    let args = types::SubmitArgs::new().timespec(&timeout);
+                    self.ring.submitter().submit_with_args(1, &args)
+                }
+                None => self.ring.submit_and_wait(usize::from(block)),
+            };
             if block {
                 self.shared.wakers[self.id].end_sleep();
             }
@@ -285,6 +339,7 @@ impl Worker {
                 Ok(_) => {}
                 // EINTR: interrupted by a signal. EBUSY: the kernel wants
                 // completions reaped before it accepts more submissions.
+                // ETIME: the timeout of the wait ran out.
                 Err(error) if is_retryable(&error) => {}
                 Err(error) => return Err(error),
             }
@@ -292,7 +347,8 @@ impl Worker {
             // A coarse clock: read once per iteration, so every command
             // executed in it sees the same time and none of them pays for a
             // clock read.
-            self.dispatcher.set_now_ms(unix_time_ms());
+            let now_ms = unix_time_ms();
+            self.dispatcher.set_now_ms(now_ms);
 
             let mut batch = mem::take(&mut self.completions);
             for (user_data, result, flags) in batch.drain(..) {
@@ -311,6 +367,7 @@ impl Worker {
             }
 
             self.drain_inboxes();
+            self.sweep(now_ms);
 
             let mut dirty = mem::take(&mut self.dirty);
             for slot in dirty.drain(..) {
@@ -349,6 +406,33 @@ impl Worker {
             return false;
         }
         true
+    }
+
+    /// One step of the expiry sweep, unless one was already done in this
+    /// millisecond.
+    ///
+    /// The step is bounded by [`SWEEP_SLOTS`], not by the number of expired
+    /// keys or the size of the shard, so the loop is never kept from its
+    /// clients for long.
+    fn sweep(&mut self, now_ms: u64) {
+        if now_ms == self.swept_at_ms {
+            return;
+        }
+        self.swept_at_ms = now_ms;
+        self.sweep_found = self.dispatcher.sweep(SWEEP_SLOTS).removed > 0;
+    }
+
+    /// How long the thread may sleep before the next sweep step is due, or
+    /// `None` if the shard holds no key with a deadline.
+    fn sweep_wait(&self) -> Option<Duration> {
+        if self.dispatcher.store().expiring() == 0 {
+            return None;
+        }
+        Some(if self.sweep_found {
+            SWEEP_BUSY_WAIT
+        } else {
+            SWEEP_IDLE_WAIT
+        })
     }
 
     fn has_ring_work(&self) -> bool {
@@ -769,7 +853,10 @@ fn unix_time_ms() -> u64 {
 }
 
 fn is_retryable(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(libc::EINTR | libc::EBUSY))
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINTR | libc::EBUSY | libc::ETIME)
+    )
 }
 
 #[cfg(test)]

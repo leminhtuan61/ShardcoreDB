@@ -9,8 +9,8 @@
 
 mod common;
 
-use std::io::Write;
-use std::net::Shutdown;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -93,7 +93,7 @@ fn errors_keep_the_connection_usable() {
     );
     roundtrip(
         &mut c,
-        &[b"SET", b"k", b"v", b"KEEPTTL"],
+        &[b"SET", b"k", b"v", b"GET"],
         b"-ERR syntax error\r\n",
     );
     roundtrip(
@@ -180,6 +180,157 @@ fn set_conditions_and_expiry() {
     roundtrip(&mut c, &[b"SET", b"lock", b"d"], b"+OK\r\n");
     thread::sleep(Duration::from_millis(120));
     roundtrip(&mut c, &[b"GET", b"lock"], b"$1\r\nd\r\n");
+}
+
+/// Reads an integer reply.
+fn integer(stream: &mut TcpStream, args: &[&[u8]]) -> i64 {
+    stream.write_all(&request(args)).unwrap();
+    let mut line = String::new();
+    let mut byte = [0u8; 1];
+    while !line.ends_with("\r\n") {
+        stream.read_exact(&mut byte).unwrap();
+        line.push(byte[0] as char);
+    }
+    line.strip_prefix(':')
+        .and_then(|rest| rest.trim_end().parse().ok())
+        .unwrap_or_else(|| panic!("not an integer reply to {args:?}: {line:?}"))
+}
+
+#[test]
+fn time_limits_and_counters() {
+    // Several threads, so that most keys below are served by another thread
+    // than the one the connection is on.
+    let Some(server) = Server::start(&["--threads", "3"]) else {
+        return;
+    };
+    let mut c = server.connect();
+
+    // Counters keep the time limit of their key.
+    roundtrip(&mut c, &[b"INCR", b"hits"], b":1\r\n");
+    roundtrip(&mut c, &[b"INCRBY", b"hits", b"41"], b":42\r\n");
+    roundtrip(&mut c, &[b"DECR", b"hits"], b":41\r\n");
+    roundtrip(&mut c, &[b"DECRBY", b"hits", b"-9"], b":50\r\n");
+    roundtrip(&mut c, &[b"TTL", b"hits"], b":-1\r\n");
+    roundtrip(&mut c, &[b"EXPIRE", b"hits", b"100"], b":1\r\n");
+    roundtrip(&mut c, &[b"INCR", b"hits"], b":51\r\n");
+    let left = integer(&mut c, &[b"PTTL", b"hits"]);
+    assert!((90_000..=100_000).contains(&left), "PTTL {left}");
+    assert_eq!(integer(&mut c, &[b"TTL", b"hits"]), 100);
+    roundtrip(&mut c, &[b"SET", b"hits", b"x", b"KEEPTTL"], b"+OK\r\n");
+    assert_eq!(integer(&mut c, &[b"TTL", b"hits"]), 100);
+    roundtrip(
+        &mut c,
+        &[b"INCR", b"hits"],
+        b"-ERR value is not an integer or out of range\r\n",
+    );
+    roundtrip(
+        &mut c,
+        &[b"SET", b"big", b"9223372036854775807"],
+        b"+OK\r\n",
+    );
+    roundtrip(
+        &mut c,
+        &[b"INCR", b"big"],
+        b"-ERR increment or decrement would overflow\r\n",
+    );
+
+    // PERSIST, and the conditions of EXPIRE.
+    roundtrip(&mut c, &[b"PERSIST", b"hits"], b":1\r\n");
+    roundtrip(&mut c, &[b"PERSIST", b"hits"], b":0\r\n");
+    roundtrip(&mut c, &[b"EXPIRE", b"hits", b"100", b"XX"], b":0\r\n");
+    roundtrip(&mut c, &[b"EXPIRE", b"hits", b"100", b"NX"], b":1\r\n");
+    roundtrip(&mut c, &[b"EXPIRE", b"hits", b"50", b"GT"], b":0\r\n");
+    roundtrip(&mut c, &[b"EXPIRE", b"hits", b"50", b"LT"], b":1\r\n");
+    assert_eq!(integer(&mut c, &[b"TTL", b"hits"]), 50);
+    roundtrip(&mut c, &[b"TTL", b"missing"], b":-2\r\n");
+    roundtrip(&mut c, &[b"PTTL", b"missing"], b":-2\r\n");
+
+    // SETEX, PSETEX and keys that run out of time.
+    roundtrip(&mut c, &[b"SETEX", b"s", b"100", b"v"], b"+OK\r\n");
+    roundtrip(&mut c, &[b"PSETEX", b"p", b"150", b"v"], b"+OK\r\n");
+    roundtrip(&mut c, &[b"SET", b"e", b"v"], b"+OK\r\n");
+    roundtrip(&mut c, &[b"PEXPIRE", b"e", b"150"], b":1\r\n");
+    roundtrip(&mut c, &[b"SET", b"n", b"7", b"PX", b"150"], b"+OK\r\n");
+    roundtrip(
+        &mut c,
+        &[b"EXISTS", b"s", b"p", b"e", b"n", b"p", b"none"],
+        b":5\r\n",
+    );
+    thread::sleep(Duration::from_millis(170));
+    roundtrip(
+        &mut c,
+        &[b"EXISTS", b"s", b"p", b"e", b"n", b"p", b"none"],
+        b":1\r\n",
+    );
+    roundtrip(
+        &mut c,
+        &[b"MGET", b"s", b"p", b"e"],
+        b"*3\r\n$1\r\nv\r\n$-1\r\n$-1\r\n",
+    );
+    roundtrip(&mut c, &[b"PTTL", b"p"], b":-2\r\n");
+    roundtrip(&mut c, &[b"PERSIST", b"e"], b":0\r\n");
+    roundtrip(&mut c, &[b"EXPIRE", b"e", b"10"], b":0\r\n");
+    // A counter whose key ran out of time starts over, without a limit.
+    roundtrip(&mut c, &[b"INCR", b"n"], b":1\r\n");
+    roundtrip(&mut c, &[b"TTL", b"n"], b":-1\r\n");
+
+    // A time that has passed deletes the key.
+    roundtrip(&mut c, &[b"EXPIRE", b"s", b"0"], b":1\r\n");
+    roundtrip(&mut c, &[b"EXISTS", b"s"], b":0\r\n");
+    roundtrip(&mut c, &[b"PEXPIREAT", b"n", b"1"], b":1\r\n");
+    roundtrip(&mut c, &[b"GET", b"n"], b"$-1\r\n");
+}
+
+/// Keys that run out of time and are never asked for again are removed by
+/// the sweep, also while no client sends anything.
+#[test]
+fn expired_keys_are_swept_while_the_server_is_idle() {
+    const KEYS: usize = 30_000;
+    // One thread, so that `DEBUG KEYS` counts every key.
+    let Some(server) = Server::start(&["--threads", "1"]) else {
+        return;
+    };
+    let mut c = server.connect();
+
+    let mut requests = Vec::new();
+    for i in 0..KEYS {
+        let key = format!("volatile:{i}").into_bytes();
+        requests.extend(request(&[b"SET", &key, b"value", b"PX", b"400"]));
+    }
+    for i in 0..100 {
+        let key = format!("lasting:{i}").into_bytes();
+        requests.extend(request(&[b"SET", &key, b"value"]));
+        let key = format!("later:{i}").into_bytes();
+        requests.extend(request(&[b"SET", &key, b"value", b"EX", b"1000"]));
+    }
+    let mut writer = c.try_clone().unwrap();
+    let writing = thread::spawn(move || writer.write_all(&requests).unwrap());
+    expect(&mut c, &b"+OK\r\n".repeat(KEYS + 200));
+    writing.join().unwrap();
+
+    let stored = integer(&mut c, &[b"DEBUG", b"KEYS"]) as usize;
+    assert!(
+        stored > 200 && stored <= KEYS + 200,
+        "{stored} keys stored right after writing them"
+    );
+
+    // Nothing reads the keys. Asking for the count every now and then is
+    // all the traffic there is.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        let stored = integer(&mut c, &[b"DEBUG", b"KEYS"]);
+        if stored == 200 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{stored} keys are still stored long after {KEYS} of them expired"
+        );
+    }
+    roundtrip(&mut c, &[b"GET", b"lasting:7"], b"$5\r\nvalue\r\n");
+    roundtrip(&mut c, &[b"GET", b"later:7"], b"$5\r\nvalue\r\n");
+    roundtrip(&mut c, &[b"EXISTS", b"volatile:7"], b":0\r\n");
 }
 
 /// What clients send when they connect: none of it may fail, except asking

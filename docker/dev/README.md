@@ -13,6 +13,7 @@ docker/dev/run.sh cargo test -p overkilldb     # unit and integration tests
 docker/dev/run.sh cargo +nightly miri test -p overkilldb --lib bufring
 docker/dev/run.sh cargo +nightly miri test -p overkilldb-spsc --lib
 docker/dev/run.sh crates/overkilldb/tests/clients/run.sh   # redis-cli and go-redis checks
+docker/dev/redis-diff.sh                       # compare replies with Redis (run on the host)
 make check-linux                               # all checks of the workspace, from the host
 ```
 
@@ -32,6 +33,44 @@ NAME=overkilldb-dev docker/dev/run.sh cargo run --release -p overkilldb
 docker run --rm --network container:overkilldb-dev redislabs/memtier_benchmark:2.6.2 \
   --server 127.0.0.1 --port 6379 --protocol redis --test-time 10
 ```
+
+## Comparing with Redis
+
+`redis-diff.sh` runs one random command stream on Redis and on OverkillDB and compares
+every reply: values, integers and error messages, byte for byte.
+
+```sh
+docker/dev/redis-diff.sh                             # 100000 commands, random seed
+COMMANDS=10000000 SEED=1 docker/dev/redis-diff.sh    # a long run with a chosen seed
+```
+
+It needs Docker. Redis runs in a container of its own, from the image pinned at the top of
+the script (replies are compared literally, so the version matters). On Linux the server and
+the test program are built and run on the host; on macOS they run in the development
+container, which shares the network and the clock of the Redis container.
+
+The test program is
+[`examples/redis_diff.rs`](../../crates/overkilldb/examples/redis_diff.rs):
+
+- The stream follows from the seed alone, and the program prints the seed it used. It covers
+  `GET`, `MGET`, `SET` with all its options, `SETEX`, `PSETEX`, `DEL`, `EXISTS`, `INCR`,
+  `INCRBY`, `DECR`, `DECRBY`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL` and
+  `PERSIST`, well-formed and malformed, on 32 keys, so that commands hit the same keys all
+  the time.
+- Commands go out in pipelines of random length over several connections, one pipeline at a
+  time, so both servers execute the same sequence. OverkillDB runs with 4 threads: most
+  commands cross to another thread and multi-key commands are gathered from several.
+- Time limits are either far away, long gone, or a few milliseconds long. The short ones
+  run out during the test: the program waits for a key's deadline to pass before it sends
+  the next command for that key, and from then on both servers must treat the key as gone.
+- `TTL` and `PTTL` cannot be equal on two servers that execute a command a moment apart.
+  The program knows the interval each key's deadline lies in and requires each server's
+  reply to be within the bounds that interval allows.
+- A reply to a command on a key that could expire while the command was under way is not
+  held against either server, and the key is deleted on both afterwards. The same goes for
+  `EXPIRE ... GT` and `LT` when the new deadline is within milliseconds of the old one.
+  The summary at the end says how many replies that were; a difference anywhere else stops
+  the run with a report of the pipeline and both servers' replies.
 
 ## Measuring the cost of a cross-thread hop
 

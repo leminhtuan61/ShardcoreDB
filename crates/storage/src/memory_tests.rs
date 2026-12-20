@@ -175,3 +175,71 @@ fn index_bytes_per_key_at_small_key_counts() {
     assert!(min >= 9.0 / 0.875, "{min}");
     assert!(max <= 12.25, "{max}");
 }
+
+/// Memory goes down again after a mass expiry that nobody reads: the sweep
+/// finds the keys, emptied slab pages go back to the allocator and emptied
+/// index segments shrink.
+#[test]
+#[cfg_attr(miri, ignore = "loads 1M keys")]
+fn memory_returns_to_baseline_after_mass_expiry() {
+    const KEYS: u64 = 1_000_000;
+    const SURVIVORS: u64 = 1_000;
+    let mut engine = Engine::new();
+    let baseline = engine.memory_usage().total();
+
+    // A few keys without a deadline, written first so that they share slab
+    // pages with nothing else, then a million keys that expire at 60 s.
+    let value = [0x5A; VALUE_LEN];
+    for i in 0..SURVIVORS {
+        engine
+            .set(&key(u64::MAX - i), &value, SetOptions::new(), 0)
+            .unwrap();
+    }
+    let small = engine.memory_usage().total();
+    load(&mut engine, 0, KEYS);
+    let loaded = engine.memory_usage();
+    assert!(loaded.total() > 70 * KEYS as usize);
+    assert_eq!(engine.expiring() as u64, KEYS);
+
+    // Before the deadlines pass, sweeping frees nothing.
+    let mut steps = 0;
+    while !engine.sweep(1024, 59_000).pass_completed {
+        steps += 1;
+    }
+    assert!(
+        steps > 100,
+        "one pass took {steps} steps: the budget is not honoured"
+    );
+    assert_eq!(engine.len() as u64, KEYS + SURVIVORS);
+    assert_eq!(engine.memory_usage(), loaded);
+
+    // After them, nothing but the sweep touches the keys.
+    for _ in 0..2 {
+        while !engine.sweep(1024, 61_001).pass_completed {}
+    }
+    assert_eq!(engine.len() as u64, SURVIVORS);
+    assert_eq!(engine.expiring(), 0);
+    let after = engine.memory_usage();
+    println!(
+        "empty {baseline} B, {SURVIVORS} keys {small} B, {KEYS} more keys {} B, after expiry {} B \
+         (slab {} B, index {} B)",
+        loaded.total(),
+        after.total(),
+        after.slab,
+        after.index
+    );
+    // What is left: the survivors, one spare 1 MiB slab page, the tables of
+    // pages and segments that are now vacant, and the segments at their
+    // minimum size. Together under 2% of the loaded size.
+    assert!(
+        after.total() <= small + (1 << 20) + loaded.total() / 100,
+        "{after:?} after a mass expiry, {loaded:?} before"
+    );
+    assert!(after.slab <= 3 << 20, "{after:?}");
+    // The survivors are intact, and the freed memory is used again.
+    for i in (0..SURVIVORS).step_by(7) {
+        assert_eq!(engine.get(&key(u64::MAX - i), 61_001), Some(&value[..]));
+    }
+    load(&mut engine, 0, KEYS);
+    assert!(engine.memory_usage().total() <= loaded.total() + loaded.total() / 50);
+}

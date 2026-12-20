@@ -42,8 +42,9 @@ pub enum Body<'a> {
     /// Encoded reply bytes: a complete reply, or one element of an `MGET`
     /// reply.
     Bytes(&'a [u8]),
-    /// Whether one key of a multi-key `DEL` was removed.
-    Deleted(bool),
+    /// Whether one key of a multi-key `DEL` or `EXISTS` counts towards the
+    /// reply: it was removed, or it exists.
+    Counted(bool),
 }
 
 #[derive(Debug)]
@@ -60,8 +61,9 @@ enum Slot {
         /// Where the element of each key is in `data`.
         elements: Vec<Range<usize>>,
     },
-    /// A multi-key `DEL` adding up the keys removed on each shard.
-    Del { missing: usize, removed: i64 },
+    /// A multi-key `DEL` or `EXISTS` adding up the keys that each shard
+    /// removed or found.
+    Count { missing: usize, total: i64 },
 }
 
 #[derive(Debug, Default)]
@@ -121,12 +123,13 @@ impl ReplyQueue {
         })
     }
 
-    /// Opens a slot for a `DEL` of `keys` keys. Each part says whether one
-    /// key was removed.
-    pub fn del(&mut self, keys: usize) -> u64 {
-        self.open(Slot::Del {
+    /// Opens a slot for a `DEL` or `EXISTS` of `keys` keys. Each part says
+    /// whether one key counts (was removed, or exists); the reply is the
+    /// number of parts that do.
+    pub fn count(&mut self, keys: usize) -> u64 {
+        self.open(Slot::Count {
             missing: keys,
-            removed: 0,
+            total: 0,
         })
     }
 
@@ -181,11 +184,11 @@ impl ReplyQueue {
                 }
                 *missing == 0
             }
-            (Slot::Del { missing, removed }, Body::Deleted(deleted)) if *missing > 0 => {
-                *removed += i64::from(deleted);
+            (Slot::Count { missing, total }, Body::Counted(counted)) if *missing > 0 => {
+                *total += i64::from(counted);
                 *missing -= 1;
                 if *missing == 0 {
-                    encode::integer(out, *removed);
+                    encode::integer(out, *total);
                 }
                 *missing == 0
             }
@@ -295,13 +298,13 @@ mod tests {
     }
 
     #[test]
-    fn del_adds_up_its_parts() {
+    fn a_count_adds_up_its_parts() {
         let mut queue = ReplyQueue::new();
-        let del = queue.del(3);
-        queue.complete(del, 1, Body::Deleted(true));
-        queue.complete(del, 0, Body::Deleted(false));
+        let del = queue.count(3);
+        queue.complete(del, 1, Body::Counted(true));
+        queue.complete(del, 0, Body::Counted(false));
         assert_eq!(ready(&mut queue), "");
-        queue.complete(del, 2, Body::Deleted(true));
+        queue.complete(del, 2, Body::Counted(true));
         assert_eq!(ready(&mut queue), ":2\r\n");
         assert!(queue.is_settled());
     }
@@ -310,8 +313,8 @@ mod tests {
     fn a_gather_at_the_front_releases_what_follows() {
         let mut queue = ReplyQueue::new();
         let mget = queue.mget(1);
-        let del = queue.del(1);
-        queue.complete(del, 0, Body::Deleted(true));
+        let del = queue.count(1);
+        queue.complete(del, 0, Body::Counted(true));
         queue.complete(mget, 0, Body::Bytes(b"$-1\r\n"));
         assert_eq!(ready(&mut queue), "*1\r\n$-1\r\n:1\r\n");
     }

@@ -51,6 +51,8 @@ fn main() -> ExitCode {
     // Before any thread exists, so that all of them inherit the mask and
     // the signals can be picked up by the thread started below.
     server::block_termination_signals();
+    // Also before any thread exists: it changes a setting of the allocator.
+    server::return_freed_pages_to_os();
 
     let server = match Server::start(&config) {
         Ok(server) => server,

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs PING, SET, GET, MGET and DEL through redis-cli against a running server
-# and compares the output.
+# Runs PING, SET, GET, MGET, DEL, the counters and the commands for time limits
+# through redis-cli against a running server and compares the output.
 #
 #   redis-cli.sh <host> <port>
 set -euo pipefail
@@ -40,6 +40,32 @@ sleep 0.4
 check "" GET lock
 check "OK" SET lock owner-b NX EX 100
 check "1" DEL lock
+
+# Counters and time limits.
+check "1" INCR counter
+check "42" INCRBY counter 41
+check "40" DECRBY counter 2
+check "39" DECR counter
+check "-1" TTL counter
+check "1" EXPIRE counter 100
+check "100" TTL counter
+check "0" EXPIRE counter 200 NX
+check "1" EXPIRE counter 200 GT
+check "40" INCR counter
+check "200" TTL counter
+check "1" PERSIST counter
+check "-1" PTTL counter
+check "OK" SETEX session 100 token
+check "OK" SET session token2 KEEPTTL
+check "100" TTL session
+check "OK" PSETEX brief 200 x
+check "3" EXISTS counter session brief missing
+sleep 0.3
+check "2" EXISTS counter session brief missing
+check "-2" TTL brief
+check "ERR value is not an integer or out of range" INCR session
+check "1" PEXPIRE session 0
+check "1" DEL counter session
 
 # Multi-key commands. With several server threads the keys are spread over
 # shards, so these are gathered from more than one thread.

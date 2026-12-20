@@ -54,6 +54,13 @@
 //! `DELETED` tombstone otherwise. Tombstones are purged by rebuilds. A segment
 //! that drops below a quarter of its capacity is rebuilt smaller; segments are
 //! never merged and the directory never shrinks.
+//!
+//! # Sweeping
+//!
+//! [`Index::sweep`] visits the slots of the index a bounded number at a time,
+//! segment after segment, and removes the entries its caller declares dead.
+//! A [`Cursor`] remembers where the next call continues. It is how expired
+//! keys that nobody asks for are found, without any structure on the side.
 
 use crate::slab::{ALLOC_OVERHEAD, ItemRef};
 
@@ -337,6 +344,29 @@ impl Segment {
     }
 }
 
+/// Where the next [`Index::sweep`] continues: a segment and a group in it.
+///
+/// The cursor stays usable whatever happens to the index between two calls.
+/// Segments are only ever added at the end, so the walk reaches them later in
+/// the same pass. A segment that is rebuilt between two calls (grown, split
+/// or shrunk) places its entries anew, so a few of them can be visited twice
+/// in a pass or not at all; they are visited in the next one.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Cursor {
+    segment: u32,
+    group: u32,
+}
+
+/// What one [`Index::sweep`] call did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SweepStep {
+    /// Entries removed.
+    pub(crate) removed: usize,
+    /// The call reached the end of the last segment; the next one starts a
+    /// new pass at the first segment.
+    pub(crate) wrapped: bool,
+}
+
 /// The position of an entry, valid until the next mutation of the index.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Pos {
@@ -422,7 +452,69 @@ impl Index {
         let segment = &mut self.segments[pos.segment as usize];
         segment.remove(pos.slot as usize);
         self.len -= 1;
-        // Give memory back when a segment is less than a quarter full.
+        Self::shrink_if_sparse(segment, min_groups);
+    }
+
+    /// Visits up to `budget` slots (rounded up to whole groups), starting at
+    /// `cursor`, and removes every entry for which `dead` returns `true`.
+    /// The call ends early at the end of the last segment.
+    ///
+    /// `dead` is called once per occupied slot visited. An entry it returns
+    /// `true` for is gone from the index when the call returns, so `dead` is
+    /// the place to release the item.
+    pub(crate) fn sweep(
+        &mut self,
+        cursor: &mut Cursor,
+        budget: usize,
+        mut dead: impl FnMut(ItemRef) -> bool,
+    ) -> SweepStep {
+        let mut step = SweepStep::default();
+        let mut groups_left = budget.div_ceil(GROUP).max(1);
+        if cursor.segment as usize >= self.segments.len() {
+            *cursor = Cursor::default();
+        }
+        while groups_left > 0 {
+            let segment = &mut self.segments[cursor.segment as usize];
+            // The segment may have been rebuilt smaller since the last call.
+            let first = cursor.group.min(segment.groups) as usize;
+            let last = (first + groups_left).min(segment.groups as usize);
+            let mut removed = 0;
+            for group in first..last {
+                let mut full = match_full(segment.words[group]);
+                while full != 0 {
+                    let slot = group * GROUP + (full.trailing_zeros() / 8) as usize;
+                    full &= full - 1;
+                    if dead(ItemRef::from_raw(segment.slot_word(slot) & REF_MASK)) {
+                        segment.remove(slot);
+                        removed += 1;
+                    }
+                }
+            }
+            groups_left -= last - first;
+            step.removed += removed;
+            self.len -= removed;
+
+            if last < segment.groups as usize {
+                cursor.group = last as u32;
+                break;
+            }
+            // The whole segment has been visited. Only now may it be rebuilt
+            // smaller: a rebuild moves the entries that are left, which
+            // would lose the place in a segment still being walked.
+            Self::shrink_if_sparse(segment, self.config.min_groups);
+            cursor.group = 0;
+            cursor.segment += 1;
+            if cursor.segment as usize == self.segments.len() {
+                cursor.segment = 0;
+                step.wrapped = true;
+                break;
+            }
+        }
+        step
+    }
+
+    /// Gives memory back when a segment is less than a quarter full.
+    fn shrink_if_sparse(segment: &mut Segment, min_groups: u32) {
         if segment.groups > min_groups && segment.items * 4 < segment.capacity() {
             let groups = groups_for(segment.items).clamp(min_groups, segment.groups);
             *segment = segment.rebuilt(groups);
@@ -796,6 +888,124 @@ mod tests {
                 h.check(n);
             }
         }
+    }
+
+    /// Sweeps until a pass is complete; returns the ids that were visited.
+    fn sweep_pass(
+        h: &mut Harness<impl Fn(u64) -> u64>,
+        cursor: &mut Cursor,
+        budget: usize,
+        dead: impl Fn(u64) -> bool,
+    ) -> Vec<u64> {
+        let mut visited = Vec::new();
+        loop {
+            let step = h.index.sweep(cursor, budget, |item| {
+                visited.push(item.raw());
+                dead(item.raw())
+            });
+            if step.wrapped {
+                break;
+            }
+        }
+        for &id in &visited {
+            if dead(id) {
+                h.model.remove(&id);
+            }
+        }
+        visited
+    }
+
+    #[test]
+    fn sweep_visits_every_entry_once_per_pass_and_removes_the_dead() {
+        let n: u64 = if cfg!(miri) { 300 } else { 20_000 };
+        for config in [TINY, IndexConfig::default()] {
+            for budget in [1, 8, 64, 1024, usize::MAX / 2] {
+                let mut h = Harness::new(config, mix);
+                for id in 0..n {
+                    h.insert(id);
+                }
+                let mut cursor = Cursor::default();
+
+                // Nothing is dead: one pass sees every entry exactly once.
+                let mut visited = sweep_pass(&mut h, &mut cursor, budget, |_| false);
+                visited.sort_unstable();
+                assert_eq!(visited, (0..n).collect::<Vec<_>>(), "budget {budget}");
+                h.check(n);
+
+                // Two thirds are dead: one pass removes them all, and the
+                // segments shrink.
+                let before = h.index.memory_bytes();
+                sweep_pass(&mut h, &mut cursor, budget, |id| id % 3 != 0);
+                h.check(n);
+                assert_eq!(h.index.len() as u64, n.div_ceil(3));
+                // Everything is dead.
+                sweep_pass(&mut h, &mut cursor, budget, |_| true);
+                h.check(n);
+                assert_eq!(h.index.len(), 0);
+                assert!(h.index.memory_bytes() < before);
+            }
+        }
+    }
+
+    #[test]
+    fn sweep_respects_its_budget() {
+        let mut h = Harness::new(IndexConfig::default(), mix);
+        for id in 0..10_000 {
+            h.insert(id);
+        }
+        let mut cursor = Cursor::default();
+        for budget in [1usize, 8, 9, 100, 1024] {
+            let mut seen = 0;
+            h.index.sweep(&mut cursor, budget, |_| {
+                seen += 1;
+                false
+            });
+            assert!(seen <= budget.div_ceil(GROUP) * GROUP, "budget {budget}");
+        }
+    }
+
+    #[test]
+    fn sweep_survives_changes_between_calls() {
+        // Inserts, removals, growth, splits and shrinking between sweep
+        // calls: the cursor stays valid and the index stays consistent.
+        let n: u64 = if cfg!(miri) { 400 } else { 8_000 };
+        let mut h = Harness::new(TINY, mix);
+        let mut cursor = Cursor::default();
+        let mut passes = 0;
+        for id in 0..n {
+            h.insert(id);
+            if id % 3 == 0 {
+                // Sweep away everything below a moving threshold.
+                let threshold = id / 2;
+                let mut dead = Vec::new();
+                let step = h.index.sweep(&mut cursor, 24, |item| {
+                    let is_dead = item.raw() < threshold;
+                    if is_dead {
+                        dead.push(item.raw());
+                    }
+                    is_dead
+                });
+                assert_eq!(step.removed, dead.len());
+                passes += usize::from(step.wrapped);
+                for id in dead {
+                    h.model.remove(&id);
+                }
+            }
+            if id % 7 == 0 && h.model.contains_key(&(id / 3)) {
+                h.remove(id / 3);
+            }
+            if id % 211 == 0 {
+                h.check(id + 1);
+            }
+        }
+        h.check(n);
+        assert!(passes > 0, "the sweep never completed a pass");
+        // Whatever was skipped while segments were rebuilt is found by the
+        // passes that follow.
+        sweep_pass(&mut h, &mut cursor, 24, |id| id < n);
+        sweep_pass(&mut h, &mut cursor, 24, |id| id < n);
+        h.check(n);
+        assert_eq!(h.index.len(), 0);
     }
 
     #[test]
