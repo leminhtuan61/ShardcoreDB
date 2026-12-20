@@ -56,6 +56,7 @@ client ──TCP──► [core i: io_uring loop]
   flags u8 | klen u8 | vlen u16 | expire_at u32 | version u32 | key | value
   ```
   - `expire_at`: seconds, relative to the shard's epoch base.
+    - ⚠️ Open issue (flagged 2026-12-20): `expire_at` in seconds conflicts with the `SET NX PX` workload, which sets TTLs in milliseconds. Not resolved here; the storage worker will propose the fix.
   - `version`: used by snapshot.
 - [ ] Memcached-style slab size classes, a separate arena per shard, no locks; values > ~4KB are allocated separately.
 - [ ] Estimate: 16B key + 32B value → 60B item → 64B class; slot ~10B at load 0.875 → **~74B/key**.
@@ -80,27 +81,29 @@ client ──TCP──► [core i: io_uring loop]
 
 ## 3. Roadmap
 
+> **Implementation first (owner decision, 2026-12-20).** Benchmarking is skipped during implementation (Weeks 1–11). Exit criteria in those weeks are about correctness; every performance exit criterion has been moved, unchanged, to the performance round on real Linux in Weeks 12–13. The one exception is a single performance checkpoint at the end of Weeks 5–7 (cost of cross-core hops). Each milestone still gets a quick smoke run (redis-cli plus ~10 s of memtier) only to confirm that it works; the numbers from a smoke run are not results. Also dropped during implementation: repeated baseline runs, the question of what counts as "stable" on the local machine, and the investigation of Valkey's local results.
+
 ### Week 0 — Bench harness before code
 - [ ] Repo + CI (fmt, clippy, test).
 - [ ] Docker: Redis, Valkey (io-threads enabled), Dragonfly.
 - [ ] memtier script that pins server/client cores and outputs CSV: QPS, p50/p99/p99.9, RSS.
 - [ ] Run the baseline on the local machine.
-- **Exit:** 1 command produces the baseline table, and reruns give stable results.
+- **Exit:** 1 command produces the baseline table. ("Reruns give stable results" → moved to the performance round in Weeks 12–13.)
 
 ### Weeks 1–2 — Single-core server
 - [ ] Event loop on the `io-uring` crate (no runtime).
 - [ ] Zero-copy RESP parser + `cargo-fuzz`.
 - [ ] `PING`, `GET`, `SET`, `DEL` (using `HashMap` for now).
-- **Exit:** redis-cli & go-redis work; memtier on 1 core ≥ Redis single-thread.
-- 📝 Post 1: *Why build yet another DB* + baseline numbers.
+- **Exit:** redis-cli & go-redis work; `cargo-fuzz` on the RESP parser passes. ("memtier on 1 core ≥ Redis single-thread" → moved to the performance round in Weeks 12–13.)
+- 📝 Post 1: *Why build yet another DB* + baseline numbers. (Numbers come from the later Linux round, or are omitted.)
 
 ### Weeks 3–4 — Storage engine
 - [ ] Slab allocator + size classes.
 - [ ] Segment Swiss table + split.
 - [ ] Gather `unsafe` into 1 module; Miri; proptest against a `HashMap` model.
-- [ ] `criterion` microbench: lookup/insert ns at 10M keys.
-- **Exit:** ≤ 80B/key at 10M keys (16B/32B); lookup < 100ns.
-- 📝 Post 2: *74 bytes per key: slab + segment*.
+- [ ] Bytes per key as a unit test computed from the real slab + index layout, at several key counts (not a server benchmark).
+- **Exit:** Miri and proptest against the model pass; ≤ 80B/key (16B/32B) in the unit test at several key counts. (The `criterion` microbench at 10M keys, "lookup < 100ns" and the measured "≤ 80B/key at 10M keys" → moved to the performance round in Weeks 12–13.)
+- 📝 Post 2: *74 bytes per key: slab + segment*. (Measured numbers come from the later Linux round, or are omitted.)
 
 ### Weeks 5–7 — Multi-core shared-nothing (the hardest phase, with 1 week of buffer)
 - [ ] N pinned threads + `SO_REUSEPORT`.
@@ -108,8 +111,9 @@ client ──TCP──► [core i: io_uring loop]
 - [ ] Reply slots by seq, in-order flush.
 - [ ] MGET / multi-key DEL fan-out + gather.
 - [ ] Ordering test: random pipelines containing cross-shard commands, compared against a model.
-- **Exit:** scaling ≥ 80% of linear up to N cores; ≥ 80K ops/s/core non-pipelined.
-- 📝 Post 3: *Keeping reply order when requests hop between cores*.
+- [ ] **Performance checkpoint (the only one during implementation):** at the end of this phase, measure the cost of cross-core hops over the SPSC rings, preferably on real Linux. It is the biggest design risk, and finding it late would force a rewrite.
+- **Exit:** the reply-ordering tests pass; the cross-core hop checkpoint has been measured. ("Scaling ≥ 80% of linear up to N cores; ≥ 80K ops/s/core non-pipelined" → moved to the performance round in Weeks 12–13.)
+- 📝 Post 3: *Keeping reply order when requests hop between cores*. (Numbers come from the later Linux round, or are omitted.)
 
 ### Weeks 8–9 — TTL + payment commands
 - [ ] `SETEX`, `SET NX PX`, `EXPIRE`, `TTL`, `INCR`, `INCRBY`.
@@ -120,11 +124,19 @@ client ──TCP──► [core i: io_uring loop]
 ### Weeks 10–11 — Fork-less snapshot
 - [ ] Versioned segments, per-segment COW.
 - [ ] Write/read the snapshot via io_uring.
-- [ ] Measure Redis BGSAVE (fork spike) and Dragonfly alongside.
-- **Exit:** snapshot of 10M keys: throughput drop < 10%, RSS increase < 5%.
+- **Exit:** snapshot write/read round-trip is correct. ("Snapshot of 10M keys: throughput drop < 10%, RSS increase < 5%" and the side-by-side measurement of Redis BGSAVE and Dragonfly → moved to the performance round in Weeks 12–13.)
 - 📝 Post 4: *Fork-less snapshot*.
 
 ### Weeks 12–13 — Benchmark & launch
+
+**Performance round (one focused round on real Linux, before the benchmark write-up).** Everything below was moved here from earlier weeks on 2026-12-20; the targets are unchanged.
+- [ ] From Week 0: reruns of the baseline give stable results.
+- [ ] From Weeks 1–2: memtier on 1 core ≥ Redis single-thread.
+- [ ] From Weeks 3–4: `criterion` microbench: lookup/insert ns at 10M keys; ≤ 80B/key at 10M keys (16B/32B); lookup < 100ns.
+- [ ] From Weeks 5–7: scaling ≥ 80% of linear up to N cores; ≥ 80K ops/s/core non-pipelined.
+- [ ] From Weeks 10–11: measure Redis BGSAVE (fork spike) and Dragonfly alongside; snapshot of 10M keys: throughput drop < 10%, RSS increase < 5%.
+
+**Benchmark & launch.**
 - [ ] AWS c7gn for a few hours, client and server on separate machines.
 - [ ] Targets of the final benchmark: Redis, Valkey, Dragonfly, kevy (kevy only in the final benchmark; the Week 0 baseline is still Redis/Valkey/Dragonfly).
 - [ ] Ask someone to review fairness: Redis Cluster with N shards, Valkey io-threads, Dragonfly and kevy tuned properly (kevy must be tuned as carefully as the other competitors).
@@ -185,3 +197,4 @@ client ──TCP──► [core i: io_uring loop]
 
 - 2026-12-20: added kevy to the competitors of the final benchmark (Weeks 12–13) and to section 7. The Week 0 baseline and the numeric targets in section 1 are unchanged.
 - 2026-12-20: translated the whole plan from Vietnamese into English (owner's rule: every file in the repo is in English). Translation only: no number, target, exit criterion, scope item, ordering or checkbox state was changed.
+- 2026-12-20: implementation first. Benchmarking is skipped during implementation: the performance exit criteria of Week 0 (stable reruns), Weeks 1–2, 3–4, 5–7 and 10–11 moved, unchanged, to a performance round on real Linux in Weeks 12–13; nothing was deleted. Exit criteria during implementation are correctness plus a bytes-per-key unit test; one performance checkpoint is kept at the end of Weeks 5–7 (cost of cross-core hops); each milestone keeps a smoke run whose numbers are not results. Posts 1–3 take their numbers from the later Linux round or omit them. Also flagged in section 2.3: `expire_at` in seconds conflicts with `SET NX PX`.

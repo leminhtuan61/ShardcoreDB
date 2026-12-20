@@ -16,6 +16,17 @@ Status values:
 
 **As of this update every claim about OverkillDB is "not measured": there is no server.**
 
+> **Note, 2026-12-20 (implementation first).** After this table was written the owner moved every
+> performance exit criterion of Weeks 0–11 into one performance round on real Linux in Weeks
+> 12–13 (`PLAN.md` section 8; journal entry
+> [2026-12-20 — Implementation first](../journal/2026-12-20-implementation-first.md)). Wherever
+> the "Experiment in the plan" column below names Weeks 1–11 for a *performance* measurement
+> (A1, A2, A3, A4, A5, B1 stability, B2, B3, B4, B9), read it as that round. Correctness items
+> (B5, B6) and "RSS returns after a mass expiry" (B8) stay where they are. During
+> implementation, bytes per key is checked only by a unit test computed from the layout, which
+> is not a measurement of A1. Consequence: no claim can move past "not measured" before
+> Weeks 12–13, except what the cross-core hop checkpoint at the end of Weeks 5–7 yields.
+
 ## A. Headline claims (from `PLAN.md` section 1)
 
 | ID | Claim (as a goal) | Evidence needed | Experiment in the plan | Status |
