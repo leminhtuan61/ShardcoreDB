@@ -2,3 +2,8 @@
 /bench/results/
 .DS_Store
 __pycache__/
+
+# Local notes
+PLAN.md
+docs/journal/
+docs/paper/

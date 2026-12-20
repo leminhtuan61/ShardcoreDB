@@ -13,8 +13,8 @@
 #                         unauthenticated server on every interface.
 #   cpuset              - hard core pinning via cgroup cpuset (same mechanism on
 #                         bare-metal Linux and inside the Docker Desktop VM).
-#   persistence off     - week-0 baseline measures the in-memory path only;
-#                         snapshot cost gets its own benchmark (PLAN week 10-11).
+#   persistence off     - this baseline measures the in-memory path only;
+#                         snapshot cost needs its own benchmark.
 #   pinned versions     - bump deliberately, re-run the baseline, commit both.
 
 x-server: &server
@@ -46,7 +46,7 @@ services:
       # and the comparison against multi-threaded servers is unfair. The value
       # counts the main thread. Command execution stays single-threaded - that
       # is Redis' architecture; the multi-core answer is Redis Cluster with N
-      # shards, which is deliberately left for the week 12-13 run (see README).
+      # shards, which is deliberately not part of this harness yet (see README).
       # run.sh defaults this to cores + 1: swept on 2 cores, io-threads
       # 1/2/3/4 gave ~137K/125K/248K/230K ops/s (bench/README.md).
       - --io-threads
@@ -56,8 +56,8 @@ services:
       - --latency-tracking
       - "no"
 
-  # Stock single-threaded Redis on ONE core: the reference for PLAN week 1-2's
-  # exit ("memtier 1 core >= Redis single-thread"). Same flags as `redis` except
+  # Stock single-threaded Redis on ONE core: the single-core reference for a
+  # server measured on one core. Same flags as `redis` except
   # io-threads 1 (the Redis default) and a one-CPU cpuset.
   redis-1t:
     <<: *server
@@ -93,8 +93,8 @@ services:
       - ""
       - --appendonly
       - "no"
-      # PLAN week 0 explicitly asks for Valkey with io-threads (its I/O
-      # threading was reworked in 8.0 and is the headline perf feature).
+      # Valkey runs with io-threads on purpose (its I/O threading was
+      # reworked in 8.0 and is the headline perf feature).
       # Value counts the main thread. run.sh defaults this to cores: swept on
       # 2 cores, io-threads 1/2/3 gave ~143K/151K/75K ops/s (its I/O threads
       # busy-poll, so oversubscribing the cpuset collapses throughput).

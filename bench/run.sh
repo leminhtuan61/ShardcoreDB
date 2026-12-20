@@ -28,7 +28,7 @@ KEYS="${KEYS:-1000000}"           # keyspace size, fully loaded before the tests
 VALUE_BYTES="${VALUE_BYTES:-32}"
 CLIENTS="${CLIENTS:-25}"          # connections per memtier thread
 PIPELINE="${PIPELINE:-1}"
-TTL_RANGE="${TTL_RANGE:-3600-7200}" # every SET carries a TTL (PLAN section 1 measures keys with TTL); long enough that nothing expires mid-run
+TTL_RANGE="${TTL_RANGE:-3600-7200}" # every SET carries a TTL (the workload of interest is keys with a TTL); long enough that nothing expires mid-run
 RUN_ID="${RUN_ID:-$(date +%Y%m%d-%H%M%S)}"
 
 # Keys are "key:" + 12 digits = exactly 16 bytes.
