@@ -112,8 +112,8 @@ resp() {
 }
 
 wait_ready() {
-  local port="$1" i
-  for i in $(seq 1 100); do
+  local port="$1"
+  for _ in $(seq 1 100); do
     if [ "$(resp "$port" PING | head -n 1)" = "+PONG" ]; then return 0; fi
     sleep 0.2
   done
