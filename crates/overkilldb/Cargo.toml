@@ -1,0 +1,9 @@
+[package]
+name = "overkilldb"
+description = "In-memory KV, shared-nothing thread-per-core, RESP-compatible (work in progress)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
