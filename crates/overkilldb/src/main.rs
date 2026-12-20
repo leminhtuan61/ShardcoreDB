@@ -31,6 +31,15 @@ Options:
       --snapshot-dir <DIR>       Directory for snapshots: BGSAVE and SAVE write the keys
                                  there, and the server loads them from there when it
                                  starts [default: none, no snapshots]
+      --output-buffer-limit <BYTES>
+                                 Replies a connection may have waiting to be read by
+                                 its client before the server stops taking requests
+                                 from it; it resumes at half of this. 0 disables the
+                                 limit [default: 1048576]
+      --output-buffer-hard-limit <BYTES>
+                                 Replies waiting to be read above which a connection
+                                 is closed; a single reply larger than this cannot be
+                                 delivered. 0 disables the limit [default: 67108864]
       --exact-queue-size         Fail to start, instead of running with smaller io_uring
                                  queues, if the kernel cannot allocate the preferred
                                  size; use it when measuring performance
@@ -133,6 +142,10 @@ fn parse_args(
             "--recv-buffer-size" => config.recv_buffer_size = value(&option, args.next())?,
             "--ring-capacity" => config.ring_capacity = value(&option, args.next())?,
             "--spin-us" => config.spin = Duration::from_micros(value(&option, args.next())?),
+            "--output-buffer-limit" => config.output_buffer_limit = value(&option, args.next())?,
+            "--output-buffer-hard-limit" => {
+                config.output_buffer_hard_limit = value(&option, args.next())?;
+            }
             "--exact-queue-size" => config.exact_queue_size = true,
             "--snapshot-dir" => {
                 config.snapshot_dir = Some(value::<std::path::PathBuf>(&option, args.next())?);

@@ -42,6 +42,7 @@ every reply: values, integers and error messages, byte for byte.
 ```sh
 docker/dev/redis-diff.sh                             # 100000 commands, random seed
 COMMANDS=10000000 SEED=1 docker/dev/redis-diff.sh    # a long run with a chosen seed
+SERVER_ARGS="--output-buffer-limit 64" docker/dev/redis-diff.sh   # more server options
 ```
 
 It needs Docker. Redis runs in a container of its own, from the image pinned at the top of

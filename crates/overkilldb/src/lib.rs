@@ -11,9 +11,10 @@
 //!
 //! - [`command`]: command execution against one shard's store.
 //! - [`session`]: per-connection input buffering; turns received bytes into
-//!   requests.
+//!   requests, and holds them back while the connection is paused.
 //! - [`replies`]: per-connection reply slots; keeps replies in request order
-//!   when they complete out of order.
+//!   when they complete out of order, and decides when a connection whose
+//!   client does not read is paused or closed.
 //! - [`dispatch`]: decides which shard executes a request, batches what is
 //!   bound for other threads, and splits multi-key commands.
 //! - [`info`]: the state all threads share for `INFO`, `DBSIZE`, `LASTSAVE`

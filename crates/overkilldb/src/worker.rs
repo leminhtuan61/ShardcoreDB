@@ -89,6 +89,32 @@
 //!
 //! [`persist`]: crate::persist
 //!
+//! # Clients that do not read
+//!
+//! Replies wait in memory until the client's socket takes them, so a client
+//! that sends requests and does not read would make its connection's buffers
+//! grow without end. Two limits prevent that ([`OutputLimits`]):
+//!
+//! - A connection whose pending output reaches the soft limit is *paused*:
+//!   the requests it has sent are not parsed any further, and its multishot
+//!   receive is cancelled, so that what the client goes on sending stays in
+//!   the kernel's socket buffer and TCP flow control stops the client. What
+//!   had already been received when the pause began (the rest of the buffer
+//!   being parsed, and data the kernel delivered before the cancellation
+//!   took effect) is kept, unparsed, in the connection's [`Session`]. When
+//!   the output has drained to half the limit, those requests are taken up
+//!   where parsing stopped and the receive is armed again. Nothing is
+//!   dropped or reordered: pausing only delays the parsing of requests, and
+//!   every request parsed is answered as usual.
+//! - A connection that nevertheless holds more replies than the hard limit
+//!   is closed, and its replies are dropped.
+//!
+//! Pending output is checked after every request, and once more for every
+//! connection whose state changed in an iteration. It includes an estimate
+//! for the results the connection is waiting for from other threads, and
+//! their number has a limit of its own, so a paused connection has a bounded
+//! number of operations in the batches and rings between threads as well.
+//!
 //! # Connection lifetime
 //!
 //! A connection slot is released only when none of its requests is
@@ -114,9 +140,9 @@ use crate::bufring::BufRing;
 use crate::dispatch::{Batch, Dispatcher, SHARD_SEED};
 use crate::info::{ServerState, unix_time_ms};
 use crate::persist::{Shard, SnapshotDir, is_retryable};
-use crate::replies::{Body, ReplyQueue};
+use crate::replies::{Body, OutputLimits, ReplyQueue};
 use crate::server::{Config, Shared, StartError};
-use crate::session::{ProtocolError, Session};
+use crate::session::{Flow, ProtocolError, Session};
 use crate::snapshot::{self, Loaded, Manifest};
 
 /// Preferred submission queue size. Requests beyond this within one
@@ -162,6 +188,8 @@ const OP_ACCEPT: u64 = 0;
 const OP_RECV: u64 = 1;
 const OP_SEND: u64 = 2;
 const OP_WAKE: u64 = 3;
+// 4 is `persist::OP_FILE`.
+const OP_CANCEL: u64 = 5;
 
 /// `user_data` layout: operation in the high half, connection slot in the low
 /// half.
@@ -200,8 +228,19 @@ struct Conn {
     send_in_flight: bool,
     /// The multishot receive is still active in the kernel.
     recv_armed: bool,
-    /// Stop reading; close once all replies have been sent. Set on end of
-    /// stream and after a protocol error.
+    /// A request to cancel the receive is on its way, and the receive has
+    /// not ended yet.
+    recv_cancelling: bool,
+    /// The pending output is over the soft limit: requests are neither read
+    /// from the socket nor parsed until it has drained. Input that arrives
+    /// anyway is held in `session`.
+    paused: bool,
+    /// The peer has closed its sending side. Seen while paused; the
+    /// requests held are still to be answered.
+    eof: bool,
+    /// Stop reading and parsing; close once all replies have been sent. Set
+    /// on end of stream, once every request received has been parsed, and
+    /// after a protocol error.
     closing: bool,
     /// The connection failed; drop its replies and close.
     dead: bool,
@@ -212,19 +251,79 @@ struct Conn {
 }
 
 impl Conn {
-    fn new(stream: TcpStream) -> Self {
+    fn new(stream: TcpStream, limits: &OutputLimits) -> Self {
         Self {
             stream,
             session: Session::new(),
-            replies: ReplyQueue::new(),
+            replies: ReplyQueue::with_estimate(limits.initial_estimate()),
             sending: Vec::new(),
             sent: 0,
             send_in_flight: false,
             recv_armed: false,
+            recv_cancelling: false,
+            paused: false,
+            eof: false,
             closing: false,
             dead: false,
             shut_down: false,
             dirty: false,
+        }
+    }
+
+    /// Bytes handed to `sending` that the socket has not taken yet.
+    fn unsent(&self) -> usize {
+        self.sending.len() - self.sent
+    }
+
+    fn set_paused(&mut self, paused: bool, state: &ServerState) {
+        if self.paused != paused {
+            self.paused = paused;
+            state.client_paused(paused);
+        }
+    }
+
+    /// Parses the input held in the session followed by `data`, and
+    /// dispatches the requests, until the input is used up or the pending
+    /// output is over the limit; pauses the connection in that case. What
+    /// is not parsed stays in the session.
+    fn feed(
+        &mut self,
+        slot: u32,
+        data: &[u8],
+        dispatcher: &mut Dispatcher<Shard>,
+        parser: &mut Parser,
+        limits: &OutputLimits,
+        state: &ServerState,
+    ) {
+        let unsent = self.unsent();
+        let replies = &mut self.replies;
+        let fed = self.session.feed(data, parser, |request, raw| {
+            dispatcher.dispatch(slot, replies, request, raw);
+            // Beyond the hard limit the connection is about to be closed
+            // (by `advance`): no point in taking more of its requests.
+            if limits.is_over(replies, unsent) || limits.is_exceeded(replies, unsent) {
+                Flow::Stop
+            } else {
+                Flow::Continue
+            }
+        });
+        match fed {
+            Ok(()) => {
+                let over = limits.is_over(&self.replies, unsent);
+                self.set_paused(over, state);
+                // The end of the stream was seen while requests were held
+                // back, and now the last of them has been parsed.
+                if self.eof && !over {
+                    self.closing = true;
+                }
+            }
+            Err(ProtocolError(message)) => {
+                // Queued behind the replies to the requests that came
+                // before the invalid one.
+                encode::error(self.replies.local(), &message);
+                self.closing = true;
+                self.set_paused(false, state);
+            }
         }
     }
 }
@@ -255,6 +354,10 @@ pub(crate) struct Worker {
     /// A batch could not be handed over because its ring was full.
     backlog: bool,
     shared: Arc<Shared>,
+    /// The counts of connections that `INFO` reports.
+    state: Arc<ServerState>,
+    /// When a connection is paused and when it is given up.
+    limits: OutputLimits,
     /// Where the kernel puts the eventfd counter when the wake-up read
     /// completes. Leaked for the same reason as `bufs`, and never read.
     wake_buf: *mut u64,
@@ -343,12 +446,14 @@ impl Worker {
             live_conns: 0,
             dirty: Vec::new(),
             parser: Parser::new(),
-            dispatcher: Dispatcher::with_state(setup.id, threads, shard, setup.state),
+            dispatcher: Dispatcher::with_state(setup.id, threads, shard, Arc::clone(&setup.state)),
             inboxes: setup.inboxes,
             outboxes: setup.outboxes,
             spare: Vec::new(),
             backlog: false,
             shared: setup.shared,
+            state: setup.state,
+            limits: OutputLimits::new(config.output_buffer_limit, config.output_buffer_hard_limit),
             wake_buf: Box::leak(Box::new(0u64)),
             accept_armed: false,
             accept_paused: false,
@@ -415,9 +520,10 @@ impl Worker {
                 let slot = user_data as u32;
                 match user_data >> 32 {
                     OP_ACCEPT => self.on_accept(result, flags)?,
-                    OP_RECV => self.on_recv(slot, result, flags)?,
+                    OP_RECV => self.on_recv(slot, result, flags),
                     OP_SEND => self.on_send(slot, result),
                     OP_WAKE => self.on_wake(result)?,
+                    OP_CANCEL => self.on_cancel(slot, result),
                     // Completions of file operations (`OP_FILE`) are handled
                     // by the shard when they are reaped.
                     op => unreachable!("completion for unknown operation {op}"),
@@ -610,7 +716,7 @@ impl Worker {
             // Replies are written in one send per batch, so there is nothing
             // for Nagle's algorithm to coalesce; it would only add latency.
             let _ = stream.set_nodelay(true);
-            let slot = self.insert(Conn::new(stream));
+            let slot = self.insert(Conn::new(stream, &self.limits));
             self.arm_recv(slot)?;
         } else {
             match -result {
@@ -634,53 +740,93 @@ impl Worker {
         Ok(())
     }
 
-    fn on_recv(&mut self, slot: u32, result: i32, flags: u32) -> io::Result<()> {
+    /// Asks the kernel to end the multishot receive of a connection. The
+    /// receive then completes one last time, which clears `recv_armed`.
+    fn cancel_recv(&mut self, slot: u32) -> io::Result<()> {
         let conn = self.conns[slot as usize].as_mut().expect("live connection");
+        conn.recv_cancelling = true;
+        let sqe = opcode::AsyncCancel::new(user_data(OP_RECV, slot))
+            .build()
+            .user_data(user_data(OP_CANCEL, slot));
+        // SAFETY: the request carries no pointers.
+        unsafe { self.push(sqe) }
+    }
+
+    fn on_cancel(&mut self, slot: u32, result: i32) {
+        // A cancellation that found its receive (0) is followed by the last
+        // completion of that receive, and one that found none (ENOENT) was
+        // preceded by it; either way there is nothing to do here. The slot
+        // may even belong to another connection by now. Only if the receive
+        // is somehow still armed is the cancellation tried again.
+        let Some(conn) = self.conns.get_mut(slot as usize).and_then(Option::as_mut) else {
+            return;
+        };
+        if result < 0 && conn.recv_armed && conn.recv_cancelling {
+            conn.recv_cancelling = false;
+            self.mark_dirty(slot);
+        }
+    }
+
+    fn on_recv(&mut self, slot: u32, result: i32, flags: u32) {
+        let Self {
+            conns,
+            bufs,
+            dispatcher,
+            parser,
+            limits,
+            state,
+            ..
+        } = self;
+        let conn = conns[slot as usize].as_mut().expect("live connection");
         if !cqueue::more(flags) {
             conn.recv_armed = false;
+            conn.recv_cancelling = false;
         }
         if result > 0 {
             match cqueue::buffer_select(flags) {
                 Some(bid) => {
                     // SAFETY: this completion selected buffer `bid` from the
                     // registered ring and is redeemed exactly once, here.
-                    let data = unsafe { self.bufs.take(bid, result as usize) };
-                    if !conn.closing && !conn.dead {
-                        let dispatcher = &mut self.dispatcher;
-                        let replies = &mut conn.replies;
-                        let fed = conn.session.feed(data, &mut self.parser, |request, raw| {
-                            dispatcher.dispatch(slot, replies, request, raw);
-                        });
-                        if let Err(ProtocolError(message)) = fed {
-                            // Queued behind the replies to the requests that
-                            // came before the invalid one.
+                    let data = unsafe { bufs.take(bid, result as usize) };
+                    if conn.closing || conn.dead {
+                        // Not wanted any more.
+                    } else if conn.paused {
+                        // Delivered before the cancellation of the receive
+                        // took effect: kept for when the connection resumes.
+                        if let Err(ProtocolError(message)) = conn.session.hold(data) {
                             encode::error(conn.replies.local(), &message);
                             conn.closing = true;
+                            conn.set_paused(false, state);
                         }
+                    } else {
+                        conn.feed(slot, data, dispatcher, parser, limits, state);
                     }
-                    self.bufs.recycle(bid);
+                    bufs.recycle(bid);
                 }
                 // Data without a buffer cannot happen with buffer selection.
                 None => conn.dead = true,
             }
         } else if result == 0 {
             // End of stream. Replies to requests already received are still
-            // sent, since the peer may have closed only its sending side.
-            conn.closing = true;
+            // sent, since the peer may have closed only its sending side;
+            // that includes the requests a paused connection has not parsed
+            // yet.
+            if conn.paused {
+                conn.eof = true;
+            } else {
+                conn.closing = true;
+            }
         } else {
             match -result {
                 // ENOBUFS: every buffer was in use when data arrived. They
-                // are all recycled by the time the receive is re-armed below
-                // and submitted.
-                libc::ENOBUFS | libc::EINTR | libc::EAGAIN => {}
+                // are all recycled by the time the receive is armed again
+                // (by `advance`) and submitted. ECANCELED: the receive was
+                // cancelled because the connection is paused.
+                libc::ENOBUFS | libc::EINTR | libc::EAGAIN | libc::ECANCELED => {}
                 _ => conn.dead = true,
             }
         }
-        if !conn.recv_armed && !conn.closing && !conn.dead {
-            self.arm_recv(slot)?;
-        }
         self.mark_dirty(slot);
-        Ok(())
     }
 
     fn on_send(&mut self, slot: u32, result: i32) {
@@ -769,20 +915,78 @@ impl Worker {
         }
     }
 
-    /// Moves a connection forward after its state changed: starts the next
-    /// send if there is output and none is in flight, and closes the
-    /// connection once it is finished and idle.
+    /// Moves a connection forward after its state changed: pauses or
+    /// resumes it according to its pending output, gives it up if that is
+    /// beyond the hard limit, starts the next send if there is output and
+    /// none is in flight, and closes the connection once it is finished and
+    /// idle.
     fn advance(&mut self, slot: u32) -> io::Result<()> {
-        let conn = self.conns[slot as usize].as_mut().expect("live connection");
+        let Self {
+            conns,
+            dispatcher,
+            parser,
+            limits,
+            state,
+            ..
+        } = self;
+        let conn = conns[slot as usize].as_mut().expect("live connection");
         conn.dirty = false;
+
+        if conn.paused
+            && !conn.dead
+            && !conn.closing
+            && limits.is_under(&conn.replies, conn.unsent())
+        {
+            // Room again: go on where parsing stopped. This may pause the
+            // connection again at once.
+            conn.feed(slot, &[], dispatcher, parser, limits, state);
+        }
+        if !conn.dead && limits.is_exceeded(&conn.replies, conn.unsent()) {
+            let peer = conn
+                .stream
+                .peer_addr()
+                .map_or_else(|_| "unknown address".to_owned(), |addr| addr.to_string());
+            eprintln!(
+                "overkilldb: closing the connection from {peer}: {} bytes of replies are \
+                 waiting to be read by the client, more than the hard limit of {} bytes \
+                 (--output-buffer-hard-limit)",
+                conn.replies.buffered() + conn.unsent(),
+                limits.hard,
+            );
+            state.client_overflowed();
+            conn.dead = true;
+        }
+        if conn.dead {
+            // Free what the connection holds without waiting for it to be
+            // released: results for it may be outstanding for a while.
+            conn.set_paused(false, state);
+            conn.replies.abandon();
+            conn.session.clear();
+            // A send to a peer that does not read would never complete, and
+            // neither does the receive by itself. This ends both.
+            if !conn.shut_down && (conn.send_in_flight || conn.recv_armed) {
+                conn.shut_down = true;
+                let _ = conn.stream.shutdown(Shutdown::Both);
+            }
+        } else if !conn.closing {
+            // Read from the socket exactly while requests are wanted.
+            if conn.paused {
+                if conn.recv_armed && !conn.recv_cancelling {
+                    self.cancel_recv(slot)?;
+                }
+            } else if !conn.recv_armed {
+                self.arm_recv(slot)?;
+            }
+        }
+
+        let conn = self.conns[slot as usize].as_mut().expect("live connection");
         if conn.send_in_flight {
             // Its completion will bring us back here.
             return Ok(());
         }
 
         if conn.dead {
-            conn.replies.ready_mut().clear();
-            conn.sending.clear();
+            conn.sending = Vec::new();
             conn.sent = 0;
         } else {
             if conn.sent == conn.sending.len() {
@@ -846,6 +1050,7 @@ impl Worker {
 
     fn insert(&mut self, conn: Conn) -> u32 {
         self.live_conns += 1;
+        self.state.client_connected();
         match self.free_slots.pop() {
             Some(slot) => {
                 self.conns[slot as usize] = Some(conn);
@@ -863,7 +1068,12 @@ impl Worker {
     fn remove(&mut self, slot: u32) {
         let conn = self.conns[slot as usize].take().expect("live connection");
         debug_assert!(!conn.send_in_flight && !conn.recv_armed && conn.replies.is_settled());
+        debug_assert!(
+            !conn.paused,
+            "a paused connection is neither closing nor dead"
+        );
         self.live_conns -= 1;
+        self.state.client_disconnected();
         self.free_slots.push(slot);
     }
 }

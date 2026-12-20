@@ -1,0 +1,510 @@
+//! Integration tests of the output buffer limits: what the server does with
+//! clients that send requests and do not read the replies.
+//!
+//! Like `server.rs`, these start the real server binary; see
+//! `common::process` for when they are skipped.
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use std::io::Write;
+use std::net::{Shutdown, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::process::{
+    IO_TIMEOUT, Server, drain_until_closed, expect, expect_eof, info, roundtrip, run_script,
+};
+use common::script::{Rng, Script, bulk, request};
+
+const MIB: u64 = 1024 * 1024;
+/// For the tests that watch the server's memory: 1 MiB of receive buffers
+/// per thread instead of 16 MiB. The buffers only become resident memory
+/// when they are first used, which would otherwise hide what the
+/// connections hold.
+const SMALL_RING: [&str; 2] = ["--recv-buffers", "64"];
+/// Keys with sizeable values; 16 keys reach every shard of four threads.
+const BIG_KEYS: usize = 16;
+const BIG_VALUE: usize = 8 * 1024;
+
+fn big_key(i: usize) -> Vec<u8> {
+    format!("big:{i}").into_bytes()
+}
+
+fn big_value(i: usize) -> Vec<u8> {
+    vec![b'a' + i as u8; BIG_VALUE]
+}
+
+fn store_big_values(stream: &mut TcpStream) {
+    for i in 0..BIG_KEYS {
+        roundtrip(stream, &[b"SET", &big_key(i), &big_value(i)], b"+OK\r\n");
+    }
+}
+
+/// One round of cross-shard work with about 140 KiB of replies, and those
+/// replies. The replies of a round depend on its number, so a reply that is
+/// missing, repeated or out of place does not go unnoticed.
+fn round(tag: &str, round: usize) -> (Vec<u8>, Vec<u8>) {
+    let keys: Vec<Vec<u8>> = (0..BIG_KEYS).map(big_key).collect();
+    let mut mget: Vec<&[u8]> = vec![b"MGET"];
+    mget.extend(keys.iter().map(Vec::as_slice));
+    let key = format!("{tag}:{round}").into_bytes();
+    let counter = format!("{tag}:counter").into_bytes();
+    let value = format!("value-{round}").into_bytes();
+    let big = round % BIG_KEYS;
+
+    let mut requests = Vec::new();
+    let mut replies = Vec::new();
+    requests.extend(request(&mget));
+    replies.extend(format!("*{BIG_KEYS}\r\n").into_bytes());
+    for i in 0..BIG_KEYS {
+        replies.extend(bulk(&big_value(i)));
+    }
+    requests.extend(request(&[b"SET", &key, &value]));
+    replies.extend(b"+OK\r\n");
+    requests.extend(request(&[b"GET", &key]));
+    replies.extend(bulk(&value));
+    requests.extend(request(&[b"GET", &keys[big]]));
+    replies.extend(bulk(&big_value(big)));
+    requests.extend(request(&[b"DEL", &key, b"missing:a", b"missing:b"]));
+    replies.extend(b":1\r\n");
+    requests.extend(request(&[b"INCR", &counter]));
+    replies.extend(format!(":{}\r\n", round + 1).into_bytes());
+    (requests, replies)
+}
+
+fn pipeline(tag: &str, rounds: usize) -> Vec<u8> {
+    (0..rounds).flat_map(|r| round(tag, r).0).collect()
+}
+
+fn used_memory(stream: &mut TcpStream) -> u64 {
+    info(stream, "memory", "used_memory").parse().unwrap()
+}
+
+fn count(stream: &mut TcpStream, section: &str, name: &str) -> u64 {
+    info(stream, section, name).parse().unwrap()
+}
+
+/// Waits until a figure of `INFO` has the expected value.
+#[track_caller]
+fn wait_for(stream: &mut TcpStream, section: &str, name: &str, expected: u64) {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    loop {
+        let found = count(stream, section, name);
+        if found == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{name} is {found}, expected {expected}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn clients_that_never_read_are_paused_and_later_get_every_reply_in_order() {
+    const SLOW_CLIENTS: usize = 3;
+    // About 85 MiB of replies per client.
+    const ROUNDS: usize = 600;
+    // What the server's memory outside the store may grow by while the
+    // clients do not read. Without a limit it would hold all the replies:
+    // over 250 MiB. With the default limit of 1 MiB, each paused
+    // connection holds its pending output (the limit, exceeded by at most
+    // the replies of one request and the results that were on their way)
+    // and the requests received and not parsed (less than 1 MiB here), in
+    // buffers that may have up to twice that capacity; the rest is memory
+    // of the allocator that is free but not returned to the system.
+    const BUFFER_BOUND: u64 = 32 * MIB;
+    // What the store may grow by: the keys of the bystanders below and of
+    // the few rounds the paused clients got through. (It grows by whole
+    // pages per size class and shard.)
+    const STORE_BOUND: u64 = 32 * MIB;
+
+    let Some(server) = Server::start(&[&["--threads", "4"], &SMALL_RING[..]].concat()) else {
+        return;
+    };
+    let mut control = server.connect();
+    store_big_values(&mut control);
+    assert_eq!(count(&mut control, "clients", "connected_clients"), 1);
+    assert_eq!(
+        count(&mut control, "clients", "clients_paused_for_output"),
+        0
+    );
+    let memory_before = server.resident_memory();
+    let used_before = used_memory(&mut control);
+
+    let mut slow: Vec<TcpStream> = (0..SLOW_CLIENTS)
+        .map(|id| {
+            let mut stream = server.connect();
+            stream
+                .write_all(&pipeline(&format!("slow:{id}"), ROUNDS))
+                .unwrap();
+            stream
+        })
+        .collect();
+    wait_for(
+        &mut control,
+        "clients",
+        "clients_paused_for_output",
+        SLOW_CLIENTS as u64,
+    );
+
+    let grown = server.resident_memory().saturating_sub(memory_before);
+    eprintln!("paused clients: resident memory grew by {grown} bytes");
+    assert!(
+        grown <= BUFFER_BOUND,
+        "the server's memory grew by {grown} bytes"
+    );
+
+    // The server stays within its bound for as long as the clients stay
+    // away, and serves everybody else.
+    let mut peak = 0;
+    for seed in 0..5 {
+        let mut rng = Rng::new(seed);
+        let script = Script::generate(&mut rng, &format!("bystander:{seed}"), 12, 300);
+        run_script(
+            server.connect(),
+            &script,
+            &mut rng,
+            "next to paused clients",
+        );
+        peak = peak.max(server.resident_memory());
+        thread::sleep(Duration::from_millis(50));
+    }
+    let used = used_memory(&mut control).saturating_sub(used_before);
+    assert!(used <= STORE_BOUND, "the store grew by {used} bytes");
+    let grown = peak.saturating_sub(memory_before);
+    eprintln!("paused clients: resident memory grew by {grown} bytes, the store by {used}");
+    assert!(
+        grown <= BUFFER_BOUND + used,
+        "the server's memory grew by {grown} bytes, {used} of them in the store"
+    );
+    assert_eq!(
+        count(&mut control, "clients", "clients_paused_for_output"),
+        SLOW_CLIENTS as u64
+    );
+    assert_eq!(
+        count(&mut control, "clients", "connected_clients"),
+        SLOW_CLIENTS as u64 + 1
+    );
+
+    // When the clients read at last, nothing is missing or out of order.
+    for (id, stream) in slow.iter_mut().enumerate() {
+        for r in 0..ROUNDS {
+            expect(stream, &round(&format!("slow:{id}"), r).1);
+        }
+        roundtrip(stream, &[b"PING", b"end"], b"$3\r\nend\r\n");
+    }
+    wait_for(&mut control, "clients", "clients_paused_for_output", 0);
+    assert_eq!(
+        count(
+            &mut control,
+            "stats",
+            "client_output_buffer_limit_disconnections"
+        ),
+        0
+    );
+    let grown = server.resident_memory().saturating_sub(memory_before);
+    assert!(
+        grown <= BUFFER_BOUND + used,
+        "the server's memory grew by {grown} bytes, {used} of them in the store"
+    );
+}
+
+#[test]
+fn a_client_that_does_not_read_is_stopped_by_tcp_flow_control() {
+    // 64 MiB of requests, each answered with a reply of its own size: far
+    // more than socket buffers hold.
+    const REQUESTS: usize = 16 * 1024;
+    const PAYLOAD: usize = 4 * 1024;
+    // The pending output (1 MiB) and what had been received when the
+    // server stopped reading, which is at most what its socket buffer
+    // holds.
+    const MEMORY_BOUND: u64 = 16 * MIB;
+    let payload = |n: usize| {
+        let mut payload = format!("{n:08}").into_bytes();
+        payload.resize(PAYLOAD, b'p');
+        payload
+    };
+
+    let Some(server) = Server::start(&[&["--threads", "2"], &SMALL_RING[..]].concat()) else {
+        return;
+    };
+    let mut control = server.connect();
+    let memory_before = server.resident_memory();
+
+    let mut stream = server.connect();
+    let mut writer = stream.try_clone().unwrap();
+    // Longer than the client is kept waiting below.
+    writer.set_write_timeout(None).unwrap();
+    let written = Arc::new(AtomicBool::new(false));
+    let writing = {
+        let written = Arc::clone(&written);
+        thread::spawn(move || {
+            for n in 0..REQUESTS {
+                writer.write_all(&request(&[b"PING", &payload(n)])).unwrap();
+            }
+            written.store(true, Ordering::SeqCst);
+        })
+    };
+
+    wait_for(&mut control, "clients", "clients_paused_for_output", 1);
+    thread::sleep(Duration::from_secs(1));
+    // The server has stopped reading, so the client cannot get rid of its
+    // requests, and the server holds neither them nor their replies.
+    assert!(
+        !written.load(Ordering::SeqCst),
+        "all requests were accepted from a client that reads nothing"
+    );
+    let grown = server.resident_memory().saturating_sub(memory_before);
+    eprintln!("flow control: resident memory grew by {grown} bytes");
+    assert!(
+        grown <= MEMORY_BOUND,
+        "the server's memory grew by {grown} bytes"
+    );
+    roundtrip(&mut control, &[b"PING"], b"+PONG\r\n");
+
+    for n in 0..REQUESTS {
+        expect(&mut stream, &bulk(&payload(n)));
+    }
+    writing.join().unwrap();
+    roundtrip(&mut stream, &[b"PING", b"end"], b"$3\r\nend\r\n");
+    wait_for(&mut control, "clients", "clients_paused_for_output", 0);
+    let grown = server.resident_memory().saturating_sub(memory_before);
+    assert!(
+        grown <= MEMORY_BOUND,
+        "the server's memory grew by {grown} bytes"
+    );
+}
+
+#[test]
+fn a_half_closed_client_that_reads_late_gets_every_reply() {
+    // A limit of a few bytes: the connection is paused most of the time,
+    // also when the end of the client's stream arrives.
+    let Some(server) = Server::start(&["--threads", "4", "--output-buffer-limit", "256"]) else {
+        return;
+    };
+    let baseline = server.open_fds();
+    for seed in 0..20 {
+        let mut rng = Rng::new(seed);
+        let script = Script::generate(&mut rng, &format!("half:{seed}"), 12, 400);
+        let mut stream = server.connect();
+        stream.write_all(&script.input()).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        if seed % 2 == 0 {
+            thread::sleep(Duration::from_millis(20));
+        }
+        expect(&mut stream, &script.output());
+        expect_eof(&mut stream);
+    }
+    server.wait_for_open_fds(baseline);
+}
+
+#[test]
+fn clients_that_vanish_while_paused_are_released() {
+    let Some(server) = Server::start(&[&["--threads", "4"], &SMALL_RING[..]].concat()) else {
+        return;
+    };
+    let mut control = server.connect();
+    store_big_values(&mut control);
+    let baseline = server.open_fds();
+    let memory_before = server.resident_memory();
+
+    for wave in 0..5 {
+        let clients: Vec<TcpStream> = (0..8)
+            .map(|id| {
+                let mut stream = server.connect();
+                // About 14 MiB of replies each.
+                stream
+                    .write_all(&pipeline(&format!("vanish:{wave}:{id}"), 100))
+                    .unwrap();
+                stream
+            })
+            .collect();
+        wait_for(&mut control, "clients", "clients_paused_for_output", 8);
+        // Unread replies make the close a reset.
+        drop(clients);
+        wait_for(&mut control, "clients", "clients_paused_for_output", 0);
+        wait_for(&mut control, "clients", "connected_clients", 1);
+    }
+    server.wait_for_open_fds(baseline);
+    // 40 connections with about 560 MiB of replies between them have come
+    // and gone.
+    let grown = server.resident_memory().saturating_sub(memory_before);
+    eprintln!("vanished clients: resident memory grew by {grown} bytes");
+    assert!(
+        grown <= 32 * MIB,
+        "the server's memory grew by {grown} bytes"
+    );
+
+    let mut rng = Rng::new(11);
+    let script = Script::generate(&mut rng, "after-vanishing", 12, 500);
+    run_script(control, &script, &mut rng, "after the clients vanished");
+}
+
+#[test]
+fn the_hard_limit_closes_a_client_that_does_not_read() {
+    const WAVES: usize = 4;
+    const CLIENTS: usize = 3;
+    const HARD_LIMIT: u64 = 4 * MIB;
+    // About 85 MiB of replies per client.
+    const ROUNDS: usize = 600;
+    // What the server's memory may have grown by in the end. Nothing is
+    // left of the connections, so this is memory of the allocator that is
+    // free but not returned to the system. All the replies together come
+    // to about 1 GiB.
+    const MEMORY_BOUND: u64 = 128 * MIB;
+
+    let log = std::env::temp_dir().join(format!("okdb-hard-limit-{}.log", std::process::id()));
+    // No pausing: the server takes every request, so the replies pile up
+    // until the hard limit is reached, and results keep arriving from
+    // other threads after the connection has been given up.
+    let hard_limit = HARD_LIMIT.to_string();
+    let args = [
+        &["--threads", "4", "--output-buffer-limit", "0"],
+        &["--output-buffer-hard-limit", &hard_limit][..],
+        &SMALL_RING[..],
+    ]
+    .concat();
+    let Some(server) = Server::start_logging_to(&args, &log) else {
+        return;
+    };
+    let mut control = server.connect();
+    store_big_values(&mut control);
+    let baseline = server.open_fds();
+    let memory_before = server.resident_memory();
+
+    let most = ROUNDS * round("over:0:0", 0).1.len();
+    for wave in 0..WAVES {
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|id| {
+                let mut stream = server.connect();
+                thread::spawn(move || {
+                    // Fails if the server closes the connection first.
+                    let _ = stream.write_all(&pipeline(&format!("over:{wave}:{id}"), ROUNDS));
+                    stream
+                })
+            })
+            .collect();
+        let clients: Vec<TcpStream> = clients
+            .into_iter()
+            .map(|client| client.join().unwrap())
+            .collect();
+        wait_for(
+            &mut control,
+            "stats",
+            "client_output_buffer_limit_disconnections",
+            ((wave + 1) * CLIENTS) as u64,
+        );
+        // The clients get the beginning of their replies at most, and then
+        // the end of the stream or a reset.
+        for stream in clients {
+            let read = drain_until_closed(stream);
+            assert!(read < most, "all {read} bytes of replies were delivered");
+        }
+    }
+
+    // Everything the connections held is released: their sockets, their
+    // replies, and the results that were still on their way to them.
+    server.wait_for_open_fds(baseline);
+    wait_for(&mut control, "clients", "connected_clients", 1);
+    // The server is as good as new.
+    for seed in 0..3 {
+        let mut rng = Rng::new(seed);
+        let script = Script::generate(&mut rng, &format!("after-overflow:{seed}"), 4, 400);
+        run_script(server.connect(), &script, &mut rng, "after the overflows");
+    }
+    let grown = server.resident_memory().saturating_sub(memory_before);
+    eprintln!("hard limit: resident memory grew by {grown} bytes");
+    assert!(
+        grown <= MEMORY_BOUND,
+        "the server's memory grew by {grown} bytes"
+    );
+    assert_eq!(
+        count(&mut control, "clients", "clients_paused_for_output"),
+        0
+    );
+
+    // One line in the log for each connection that was closed.
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let _ = std::fs::remove_file(&log);
+    let lines: Vec<&str> = logged
+        .lines()
+        .filter(|line| line.contains("--output-buffer-hard-limit"))
+        .collect();
+    assert_eq!(lines.len(), WAVES * CLIENTS, "{logged}");
+    assert!(
+        lines[0].starts_with("overkilldb: closing the connection from 127.0.0.1:"),
+        "{logged}"
+    );
+}
+
+#[test]
+fn a_reply_larger_than_the_hard_limit_closes_the_connection() {
+    // Paused at 16 KiB, closed above 64 KiB.
+    let args = [
+        "--threads",
+        "4",
+        "--output-buffer-limit",
+        "16384",
+        "--output-buffer-hard-limit",
+        "65536",
+    ];
+    let Some(server) = Server::start(&args) else {
+        return;
+    };
+    let mut control = server.connect();
+    store_big_values(&mut control);
+    let baseline = server.open_fds();
+
+    // Replies below the hard limit are delivered however many are asked
+    // for at once: the connection is paused in time, not closed.
+    let mut reader = server.connect();
+    let rounds = 500;
+    reader
+        .write_all(&request(&[b"GET", &big_key(3)]).repeat(rounds))
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let reply = bulk(&big_value(3));
+    for _ in 0..rounds {
+        expect(&mut reader, &reply);
+    }
+
+    // One reply of 128 KiB is more than the connection may hold, even for
+    // a client that reads.
+    let keys: Vec<Vec<u8>> = (0..BIG_KEYS).map(big_key).collect();
+    let mut mget: Vec<&[u8]> = vec![b"MGET"];
+    mget.extend(keys.iter().map(Vec::as_slice));
+    reader.write_all(&request(&mget)).unwrap();
+    let read = drain_until_closed(reader);
+    assert!(read < BIG_KEYS * BIG_VALUE, "{read} bytes were delivered");
+
+    wait_for(
+        &mut control,
+        "stats",
+        "client_output_buffer_limit_disconnections",
+        1,
+    );
+    server.wait_for_open_fds(baseline);
+    roundtrip(&mut control, &[b"GET", &big_key(0)], &bulk(&big_value(0)));
+}
+
+#[test]
+fn the_hard_limit_must_not_be_below_the_soft_limit() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_overkilldb"))
+        .args(["--port", "0", "--output-buffer-limit", "4096"])
+        .args(["--output-buffer-hard-limit", "1024"])
+        .output()
+        .unwrap();
+    let message = String::from_utf8_lossy(&output.stderr);
+    // Where io_uring is unavailable the server may not get as far as
+    // checking its configuration; either way it does not start.
+    assert!(!output.status.success(), "{message}");
+    assert!(
+        message.contains("output buffer hard limit") || message.contains("io_uring"),
+        "{message}"
+    );
+}

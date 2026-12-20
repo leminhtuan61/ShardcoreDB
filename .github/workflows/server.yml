@@ -47,7 +47,7 @@ jobs:
       - name: Unit and integration tests
         run: cargo test --package overkilldb --package overkilldb-spsc --locked
       - name: Integration tests (release build)
-        run: cargo test --package overkilldb --locked --release --test server --test multicore --test snapshot
+        run: cargo test --package overkilldb --locked --release --test server --test multicore --test snapshot --test backpressure
         env:
           # More random pipelines per server configuration than the default.
           OVERKILLDB_ORDERING_SEEDS: "100"
@@ -68,6 +68,13 @@ jobs:
         run: docker/dev/redis-diff.sh
         env:
           COMMANDS: "100000"
+      # Once more with an output buffer limit so small that connections are
+      # paused and resumed all the time.
+      - name: Replies compared with Redis (connections paused all the time)
+        run: docker/dev/redis-diff.sh
+        env:
+          COMMANDS: "100000"
+          SERVER_ARGS: "--output-buffer-limit 64"
 
   miri:
     # The two places with pointer arithmetic that can be exercised without a

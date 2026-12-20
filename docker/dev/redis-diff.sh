@@ -15,6 +15,8 @@
 #   SEED         seed of the command stream [default: taken from the clock;
 #                the program prints the one it used]
 #   THREADS      threads of the OverkillDB server [default: 4]
+#   SERVER_ARGS  more options for the OverkillDB server, separated by blanks
+#                (optional), e.g. "--output-buffer-limit 64"
 #   REDIS_IMAGE  the Redis to compare with [default: the pinned one below]
 set -euo pipefail
 
@@ -33,13 +35,14 @@ if [[ "${1:-}" != "--inner" ]]; then
   trap cleanup EXIT
   redis=(redis-server --save "" --appendonly no)
   export COMMANDS="$commands" THREADS="$threads" REDIS_VERSION="${redis_image##*:}"
+  export SERVER_ARGS="${SERVER_ARGS:-}"
   if [[ "$(uname -s)" == Linux ]]; then
     docker run --detach --name "$container" --publish 127.0.0.1::6379 "$redis_image" "${redis[@]}" >/dev/null
     port="$(docker port "$container" 6379/tcp | head -n 1 | sed 's/.*://')"
     REDIS_ADDR="127.0.0.1:$port" "$here/redis-diff.sh" --inner
   else
     docker run --detach --name "$container" "$redis_image" "${redis[@]}" >/dev/null
-    DOCKER_ARGS="${DOCKER_ARGS:-} --network container:$container --env COMMANDS --env THREADS --env REDIS_VERSION --env SEED=${SEED:-}" \
+    DOCKER_ARGS="${DOCKER_ARGS:-} --network container:$container --env COMMANDS --env THREADS --env REDIS_VERSION --env SERVER_ARGS --env SEED=${SEED:-}" \
       "$here/run.sh" docker/dev/redis-diff.sh --inner
   fi
   exit
@@ -52,7 +55,8 @@ cargo build --release --package overkilldb --bin overkilldb --example redis_diff
 target_dir="$(cargo metadata --format-version 1 --no-deps | sed -E 's/.*"target_directory":"([^"]+)".*/\1/')"
 
 log="$(mktemp)"
-"$target_dir/release/overkilldb" --port 0 --threads "$threads" >"$log" &
+read -r -a server_args <<<"${SERVER_ARGS:-}"
+"$target_dir/release/overkilldb" --port 0 --threads "$threads" "${server_args[@]}" >"$log" &
 server_pid=$!
 trap 'kill "$server_pid" 2>/dev/null || true; rm -f "$log"' EXIT
 

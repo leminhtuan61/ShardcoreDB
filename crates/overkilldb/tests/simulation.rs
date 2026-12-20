@@ -10,6 +10,15 @@
 //! exactly the replies of the single-threaded model, and at no point with
 //! anything but a prefix of them.
 //!
+//! The scheduler also decides when a client reads replies, and the
+//! connections follow the server's rules for clients that do not
+//! (`OutputLimits`, with small random limits): a connection whose pending
+//! output is over the limit parses no more requests, holds the input that
+//! still arrives, and resumes once enough has been read. Now and then a
+//! connection is given up in the middle of its script, as the server does
+//! with one that exceeds the hard limit; the results still on their way to
+//! it must be dropped without disturbing anyone.
+//!
 //! A failure names its seed, and replays exactly.
 
 mod common;
@@ -18,13 +27,16 @@ use std::collections::VecDeque;
 
 use common::script::{Rng, Script};
 use overkilldb::dispatch::{Batch, Dispatcher, shard_of};
-use overkilldb::replies::ReplyQueue;
-use overkilldb::session::{ProtocolError, Session};
+use overkilldb::replies::{OutputLimits, ReplyQueue};
+use overkilldb::session::{Flow, ProtocolError, Session};
 use overkilldb_resp::Parser;
 use overkilldb_storage::{Engine, ShardStore};
 
 /// Most keys one connection uses.
 const MAX_KEYS: usize = 12;
+/// Most results a single command of a script can wait for: the keys of an
+/// `MGET`, `DEL` or `EXISTS`.
+const MAX_PARTS: usize = 6;
 
 struct Conn {
     /// The simulated thread that accepted the connection.
@@ -35,9 +47,38 @@ struct Conn {
     /// How much of `input` the server has received.
     fed: usize,
     expected: Vec<u8>,
-    /// How much of the ready replies has been compared with `expected`.
+    /// How many bytes of replies the client has read; they are no longer in
+    /// the queue's ready buffer.
+    taken: usize,
+    /// How much of the replies (read or ready) has been compared with
+    /// `expected`.
     checked: usize,
+    /// No requests are parsed: the pending output is over the limit.
+    paused: bool,
+    /// The connection was given up.
+    killed: bool,
     script: Script,
+}
+
+impl Conn {
+    /// Parses held input followed by `data` until the limit is reached, as
+    /// the server's event loop does.
+    fn feed(&mut self, id: usize, data: &[u8], node: &mut Node, limits: &OutputLimits) {
+        let dispatcher = &mut node.dispatcher;
+        let replies = &mut self.replies;
+        let fed = self.session.feed(data, &mut node.parser, |request, raw| {
+            dispatcher.dispatch(id as u32, replies, request, raw);
+            if limits.is_over(replies, 0) {
+                Flow::Stop
+            } else {
+                Flow::Continue
+            }
+        });
+        if let Err(ProtocolError(message)) = fed {
+            panic!("connection {id}: protocol error: {message}");
+        }
+        self.paused = limits.is_over(&self.replies, 0);
+    }
 }
 
 struct Node {
@@ -50,6 +91,12 @@ struct Node {
 enum Action {
     /// A connection receives more input.
     Feed(usize),
+    /// A client reads some of the replies that are ready.
+    Read(usize),
+    /// A paused connection whose output has drained takes requests again.
+    Resume(usize),
+    /// A connection is given up.
+    Kill(usize),
     /// A thread hands its open batch for another thread to the ring.
     HandOver(usize, usize),
     /// A thread takes a batch from one of its rings.
@@ -61,6 +108,14 @@ fn run(seed: u64, threads: usize) {
     let context = format!("seed {seed}, {threads} threads");
     let ring_capacity = rng.between(1, 4);
     let max_chunk = [1, 7, 64, 4096][rng.below(4)];
+    let limits = OutputLimits {
+        soft: [0, 1, 64, 300, 5_000, 1 << 20][rng.below(6)],
+        hard: 0,
+        max_outstanding: [1, 2, 5, 1024][rng.below(4)],
+    };
+    // One connection in a few runs is given up on the way.
+    let mut kill = (rng.below(4) == 0).then(|| rng.below(6));
+    let context = format!("{context}, {limits:?}");
 
     let mut nodes: Vec<Node> = (0..threads)
         .map(|id| {
@@ -81,11 +136,14 @@ fn run(seed: u64, threads: usize) {
             Conn {
                 node: rng.below(threads),
                 session: Session::new(),
-                replies: ReplyQueue::new(),
+                replies: ReplyQueue::with_estimate(limits.initial_estimate()),
                 input: script.input(),
                 fed: 0,
                 expected: script.output(),
+                taken: 0,
                 checked: 0,
+                paused: false,
+                killed: false,
                 script,
             }
         })
@@ -95,11 +153,31 @@ fn run(seed: u64, threads: usize) {
         .map(|_| (0..threads).map(|_| VecDeque::new()).collect())
         .collect();
 
+    // The largest reply of any script: no single result is longer.
+    let largest = conns
+        .iter()
+        .flat_map(|conn| &conn.script.steps)
+        .map(|step| step.reply.len())
+        .max()
+        .unwrap_or(0);
+
     loop {
         let mut actions = Vec::new();
-        for (id, conn) in conns.iter().enumerate() {
+        for (id, conn) in conns.iter_mut().enumerate() {
+            if conn.killed {
+                continue;
+            }
             if conn.fed < conn.input.len() {
                 actions.push(Action::Feed(id));
+            }
+            if !conn.replies.ready_mut().is_empty() {
+                actions.push(Action::Read(id));
+            }
+            if conn.paused && limits.is_under(&conn.replies, 0) {
+                actions.push(Action::Resume(id));
+            }
+            if kill == Some(id) && rng.below(40) == 0 {
+                actions.push(Action::Kill(id));
             }
         }
         for (from, node) in nodes.iter_mut().enumerate() {
@@ -122,19 +200,37 @@ fn run(seed: u64, threads: usize) {
         match actions.swap_remove(rng.below(actions.len())) {
             Action::Feed(id) => {
                 let conn = &mut conns[id];
-                let node = &mut nodes[conn.node];
                 let end = (conn.fed + rng.between(1, max_chunk)).min(conn.input.len());
-                let dispatcher = &mut node.dispatcher;
-                let replies = &mut conn.replies;
-                let fed = conn.session.feed(
-                    &conn.input[conn.fed..end],
-                    &mut node.parser,
-                    |request, raw| dispatcher.dispatch(id as u32, replies, request, raw),
-                );
-                if let Err(ProtocolError(message)) = fed {
-                    panic!("{context}: connection {id}: protocol error: {message}");
+                let data = conn.input[conn.fed..end].to_vec();
+                if conn.paused {
+                    // What arrives before the server has stopped reading.
+                    conn.session.hold(&data).unwrap();
+                } else {
+                    let node = conn.node;
+                    conn.feed(id, &data, &mut nodes[node], &limits);
                 }
                 conn.fed = end;
+            }
+            Action::Read(id) => {
+                let conn = &mut conns[id];
+                let ready = conn.replies.ready_mut();
+                let count = rng.between(1, ready.len());
+                ready.drain(..count);
+                conn.taken += count;
+                // Bytes are compared before they can be read.
+                assert!(conn.taken <= conn.checked, "{context}: connection {id}");
+            }
+            Action::Resume(id) => {
+                let conn = &mut conns[id];
+                let node = conn.node;
+                conn.feed(id, &[], &mut nodes[node], &limits);
+            }
+            Action::Kill(id) => {
+                let conn = &mut conns[id];
+                conn.killed = true;
+                conn.replies.abandon();
+                conn.session.clear();
+                kill = None;
             }
             Action::HandOver(from, to) => {
                 let batch = std::mem::take(nodes[from].dispatcher.outgoing_mut(to));
@@ -153,21 +249,58 @@ fn run(seed: u64, threads: usize) {
             }
         }
 
+        for (id, conn) in conns.iter_mut().enumerate() {
+            // The figures the limits work with are right...
+            let (held, outstanding) = conn.replies.recount();
+            let ready = conn.replies.ready_mut().len();
+            assert_eq!(
+                (conn.replies.buffered(), conn.replies.outstanding()),
+                (ready + held, outstanding),
+                "{context}: connection {id}"
+            );
+            if conn.killed {
+                assert_eq!(conn.replies.buffered(), 0, "{context}: connection {id}");
+                continue;
+            }
+            if limits.soft == 0 {
+                continue;
+            }
+            // ...and they bound what a connection has under way: a request
+            // is only taken below the limits, and adds at most its own
+            // parts.
+            let most = limits.max_outstanding - 1 + MAX_PARTS;
+            assert!(
+                outstanding <= most,
+                "{context}: connection {id}: {outstanding} results outstanding"
+            );
+            assert!(
+                conn.replies.buffered() <= limits.soft + (most + 1) * largest,
+                "{context}: connection {id}: {} bytes buffered",
+                conn.replies.buffered()
+            );
+        }
+
         // Whatever happened, no connection may have been sent anything but
         // the beginning of what it is due.
         for (id, conn) in conns.iter_mut().enumerate() {
+            if conn.killed {
+                continue;
+            }
+            // `ready` continues what the client has read.
+            let taken = conn.taken;
             let ready = conn.replies.ready_mut();
             // Only what was added since the last look.
             let checked = conn.checked;
-            conn.checked = ready.len();
-            if conn.expected.get(checked..ready.len()) == Some(&ready[checked..]) {
+            conn.checked = taken + ready.len();
+            if conn.expected.get(checked..conn.checked) == Some(&ready[checked - taken..]) {
                 continue;
             }
-            let at = ready
-                .iter()
-                .zip(&conn.expected)
-                .position(|(a, b)| a != b)
-                .unwrap_or(conn.expected.len());
+            let at = taken
+                + ready
+                    .iter()
+                    .zip(&conn.expected[taken..])
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(conn.expected.len() - taken);
             let mut offset = 0;
             let step = conn
                 .script
@@ -182,7 +315,9 @@ fn run(seed: u64, threads: usize) {
                 "{context}: connection {id}: replies differ at byte {at}, in the reply to \
                  command {step} ({}): got {:?}",
                 conn.script.steps.get(step).map_or("-", |s| s.text.as_str()),
-                String::from_utf8_lossy(&ready[at.saturating_sub(20)..(at + 40).min(ready.len())]),
+                String::from_utf8_lossy(
+                    &ready[(at - taken).saturating_sub(20)..(at - taken + 40).min(ready.len())]
+                ),
             );
         }
     }
@@ -190,8 +325,13 @@ fn run(seed: u64, threads: usize) {
     // Everything was answered...
     for (id, conn) in conns.iter_mut().enumerate() {
         assert!(conn.replies.is_settled(), "{context}: connection {id}");
+        assert_eq!(conn.session.buffered(), 0, "{context}: connection {id}");
+        if conn.killed {
+            continue;
+        }
+        assert_eq!(conn.fed, conn.input.len(), "{context}: connection {id}");
         assert_eq!(
-            conn.replies.ready_mut().len(),
+            conn.taken + conn.replies.ready_mut().len(),
             conn.expected.len(),
             "{context}: connection {id}: replies missing"
         );
@@ -201,7 +341,8 @@ fn run(seed: u64, threads: usize) {
     }
     // ...and the shards together hold what the models hold, every key on
     // the shard it hashes to.
-    for (id, conn) in conns.iter().enumerate() {
+    // (A connection that was given up did not run its script to the end.)
+    for (id, conn) in conns.iter().enumerate().filter(|(_, conn)| !conn.killed) {
         for n in 0..MAX_KEYS {
             let key = format!("c{id}:{n}").into_bytes();
             // Asked of the thread that owns the key, so answered at once.
