@@ -1,0 +1,15 @@
+.PHONY: baseline bench-smoke check
+
+# Full baseline: every target, RUNS=2, prints the table and writes raw CSV to
+# bench/results/<run-id>/. Override knobs via env, e.g. `make baseline RUNS=3`.
+baseline:
+	./bench/run.sh
+
+# ~2 minute sanity check of the harness itself; the numbers are meaningless.
+bench-smoke:
+	RUNS=1 DURATION=5 WARMUP=2 KEYS=200000 RUN_ID=smoke ./bench/run.sh
+
+check:
+	cargo fmt --all --check
+	cargo clippy --workspace --all-targets -- -D warnings
+	cargo test --workspace

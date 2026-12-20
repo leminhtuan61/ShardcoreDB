@@ -1,0 +1,110 @@
+# Baseline targets + load generator for the OverkillDB benchmark harness.
+#
+# Driven by bench/run.sh, which exports the variables below. Servers are started
+# ONE AT A TIME (never concurrently), each pinned to SERVER_CPUS; the memtier
+# client is pinned to the disjoint CLIENT_CPUS.
+#
+# Shared choices (apply to every service):
+#   network_mode: host  - no docker bridge/NAT/veth in the data path, so the
+#                         numbers measure the server, not docker networking.
+#                         On Docker Desktop "host" is the Linux VM, which is
+#                         fine: client and server both live there.
+#   bind 127.0.0.1      - host networking would otherwise expose an
+#                         unauthenticated server on every interface.
+#   cpuset              - hard core pinning via cgroup cpuset (same mechanism on
+#                         bare-metal Linux and inside the Docker Desktop VM).
+#   persistence off     - week-0 baseline measures the in-memory path only;
+#                         snapshot cost gets its own benchmark (PLAN week 10-11).
+#   pinned versions     - bump deliberately, re-run the baseline, commit both.
+
+x-server: &server
+  network_mode: host
+  cpuset: "${SERVER_CPUS:-0-3}"
+  ulimits:
+    nofile: 65535      # headroom for many client connections
+    memlock: -1        # Dragonfly's io_uring needs locked memory; harmless for the others
+  stop_grace_period: 5s
+
+services:
+  redis:
+    <<: *server
+    image: redis:8.12.2
+    container_name: okbench-redis
+    command:
+      - redis-server
+      - --port
+      - "7379"
+      - --bind
+      - 127.0.0.1
+      # RDB snapshots off: a BGSAVE fork mid-run would add latency spikes and RSS.
+      - --save
+      - ""
+      # AOF off: no fsync/write cost; all three targets run purely in memory.
+      - --appendonly
+      - "no"
+      # Threaded I/O: without it Redis is single-threaded for socket read/write
+      # and the comparison against multi-threaded servers is unfair. The value
+      # counts the main thread. Command execution stays single-threaded - that
+      # is Redis' architecture; the multi-core answer is Redis Cluster with N
+      # shards, which is deliberately left for the week 12-13 run (see README).
+      - --io-threads
+      - "${REDIS_IO_THREADS:-4}"
+      # Per-command latency histograms cost a little CPU per command and
+      # Dragonfly ships with them off; turn off so nobody pays for bookkeeping.
+      - --latency-tracking
+      - "no"
+
+  valkey:
+    <<: *server
+    image: valkey/valkey:9.2.2
+    container_name: okbench-valkey
+    command:
+      - valkey-server
+      - --port
+      - "7380"
+      - --bind
+      - 127.0.0.1
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      # PLAN week 0 explicitly asks for Valkey with io-threads (its I/O
+      # threading was reworked in 8.0 and is the headline perf feature).
+      # Value counts the main thread.
+      - --io-threads
+      - "${VALKEY_IO_THREADS:-4}"
+      - --latency-tracking
+      - "no"
+
+  dragonfly:
+    <<: *server
+    image: docker.dragonflydb.io/dragonflydb/dragonfly:v2.2.1
+    container_name: okbench-dragonfly
+    command:
+      - dragonfly
+      - --logtostderr
+      - --port=7381
+      - --bind=127.0.0.1
+      # One proactor (shard) thread per pinned core. Left at the default (0)
+      # Dragonfly sizes itself from the CPUs it sees; set it explicitly so the
+      # thread count is recorded and matches the other targets' budget.
+      - --proactor_threads=${DRAGONFLY_THREADS:-4}
+      # Empty dbfilename disables snapshot on shutdown / periodic save.
+      - --dbfilename=
+      # No phone-home during a benchmark.
+      - --version_check=false
+
+  # Load generator. Kept alive with `sleep` so run.sh can `docker exec` each
+  # memtier invocation (and read its CPU time) without container start-up cost
+  # landing inside a measurement.
+  client:
+    image: redislabs/memtier_benchmark:2.6.2
+    container_name: okbench-client
+    network_mode: host
+    cpuset: "${CLIENT_CPUS:-4-7}"
+    entrypoint: ["sleep", "infinity"]
+    stop_grace_period: 1s
+    ulimits:
+      nofile: 65535
+    volumes:
+      - "${RESULTS_DIR:-./results}:/out"
