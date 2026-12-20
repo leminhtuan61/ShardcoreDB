@@ -14,6 +14,8 @@
 //! - `MGET`, multi-key `DEL` and multi-key `EXISTS` are split per key. Keys
 //!   of this shard are handled at once, the others travel as single-key
 //!   operations, and the connection's reply slot gathers the parts.
+//! - `DBSIZE` and `INFO` ask every shard for its figures and add them up.
+//! - `BGSAVE` and `SAVE` start a snapshot on every shard (see below).
 //!
 //! # Batches
 //!
@@ -44,18 +46,50 @@
 //! the command is under way may count for one shard's part and not for
 //! another's. Within one shard the keys of a command are handled together.
 //!
+//! # Snapshots
+//!
+//! `BGSAVE` (or `SAVE`) is handled by the thread that receives it, which
+//! becomes the *coordinator* of that snapshot. It claims the right to take
+//! one (there is only ever one at a time, see
+//! [`ServerState::begin_save`]), starts the snapshot of its own shard on the
+//! spot, and appends an operation "start a snapshot" to the batch for every
+//! other thread. Each thread writes the file of its shard and then reports
+//! back to the coordinator, in a batch again; when all have reported, the
+//! coordinator writes the manifest that makes the snapshot the current one.
+//!
+//! **What a snapshot shows.** Each shard's part is an exact image of that
+//! shard at one instant: the instant its thread started the snapshot. Those
+//! instants are not the same for all shards, because the request travels to
+//! the other threads like any other operation. So a snapshot is consistent
+//! per shard, not across shards: of two writes to keys of different shards
+//! that were made while the snapshot was starting, it can contain the later
+//! one and not the earlier one. One guarantee does hold across shards,
+//! because the request to start is queued behind the operations dispatched
+//! before it and ahead of those dispatched after it: **of the commands
+//! received by the coordinating thread (those of the connection that sent
+//! `BGSAVE`, and of the other connections of that thread), the snapshot
+//! contains the effects of exactly those dispatched before the `BGSAVE`**,
+//! whatever shard their keys are on. Writes received by other threads at
+//! about that time may or may not be included, shard by shard.
+//!
 //! This module does no I/O and knows nothing about threads or rings: a batch
 //! is plain data, and the caller moves it. That keeps the routing testable on
-//! any host, with any interleaving.
+//! any host, with any interleaving. Writing the files is the caller's
+//! business as well: the store is told to begin
+//! ([`ServerStore::begin_snapshot`]) and the caller reports the outcome
+//! ([`Dispatcher::shard_saved`], [`Dispatcher::save_committed`]).
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use overkilldb_resp::{Parsed, Parser, Request, encode};
-use overkilldb_storage::{ShardStore, Sweep};
+use overkilldb_storage::{HashMapStore, ShardStore, Sweep};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 use crate::command::{self, Command, Engine, Routing};
+use crate::info::{ServerState, ShardStats, StatsReply};
 use crate::replies::{Body, ReplyQueue};
+use crate::snapshot::ShardFile;
 
 /// Seed of the hash that assigns keys to shards.
 ///
@@ -64,7 +98,7 @@ use crate::replies::{Body, ReplyQueue};
 /// agree in some of its bits (with a power-of-two number of shards, the low
 /// ones) and the index would have that much less to tell keys apart with. A
 /// seed makes the two hashes independent.
-const SHARD_SEED: u64 = 0x6f76_6572_6b69_6c6c;
+pub const SHARD_SEED: u64 = 0x6f76_6572_6b69_6c6c;
 
 /// The shard that owns `key` when there are `shards` shards:
 /// `xxh3(key) % shards`.
@@ -73,6 +107,113 @@ pub fn shard_of(key: &[u8], shards: usize) -> usize {
         return 0;
     }
     (xxh3_64_with_seed(key, SHARD_SEED) % shards as u64) as usize
+}
+
+/// What the server needs from the store of a shard on top of the data
+/// operations.
+pub trait ServerStore: ShardStore {
+    /// Bytes of memory the store uses, by its own accounting.
+    fn used_memory(&self) -> usize {
+        0
+    }
+
+    /// How often an operation had to wait for a snapshot write to complete
+    /// before it could go on, since the store was created.
+    fn snapshot_waits(&self) -> u64 {
+        0
+    }
+
+    /// Starts a snapshot of the store as it is at this moment, `now_ms`, as
+    /// part of the snapshot of this generation. The store goes on serving
+    /// operations; whoever drives it writes the image out and reports the
+    /// outcome with [`Dispatcher::shard_saved`].
+    ///
+    /// Only called on a server whose [`ServerState`] has snapshots enabled.
+    fn begin_snapshot(&mut self, generation: u64, now_ms: u64) {
+        let _ = (generation, now_ms);
+    }
+}
+
+impl ServerStore for HashMapStore {}
+
+impl ServerStore for overkilldb_storage::Engine {
+    fn used_memory(&self) -> usize {
+        self.memory_usage().total()
+    }
+}
+
+/// How writing the snapshot file of one shard ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardOutcome {
+    pub generation: u64,
+    /// The file, or `None` if it could not be written.
+    pub file: Option<ShardFile>,
+}
+
+/// A snapshot whose shard files have all been dealt with; see
+/// [`Dispatcher::take_finished_save`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedSave {
+    pub generation: u64,
+    /// When the snapshot was started, Unix time in milliseconds.
+    pub started_ms: u64,
+    /// The files, in shard order, or `None` if one of them failed.
+    pub files: Option<Vec<ShardFile>>,
+}
+
+/// The snapshot a thread is coordinating.
+#[derive(Debug)]
+struct Saving {
+    generation: u64,
+    started_ms: u64,
+    /// What each shard reported; `None` until it has.
+    outcomes: Vec<Option<ShardOutcome>>,
+    /// All shards have reported and the caller has been told.
+    handed_over: bool,
+    /// The `SAVE` commands waiting for the snapshot to be complete.
+    waiters: Vec<Ticket>,
+}
+
+/// The commands that are about the server as a whole, not about a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerCommand {
+    Debug,
+    Dbsize,
+    Info,
+    Bgsave,
+    Save,
+    Lastsave,
+}
+
+impl ServerCommand {
+    fn parse(name: &[u8]) -> Option<Self> {
+        let is = |command: &str| name.eq_ignore_ascii_case(command.as_bytes());
+        Some(if is("DEBUG") {
+            Self::Debug
+        } else if is("DBSIZE") {
+            Self::Dbsize
+        } else if is("INFO") {
+            Self::Info
+        } else if is("BGSAVE") {
+            Self::Bgsave
+        } else if is("SAVE") {
+            Self::Save
+        } else if is("LASTSAVE") {
+            Self::Lastsave
+        } else {
+            return None;
+        })
+    }
+}
+
+/// The figures of one shard.
+fn stats_of(store: &impl ServerStore) -> ShardStats {
+    ShardStats {
+        keys: store.len() as u64,
+        expiring: store.expiring() as u64,
+        memory: store.used_memory() as u64,
+        snapshot_waits: store.snapshot_waits(),
+    }
 }
 
 /// Where the result of a remote operation goes: a part of a reply slot of a
@@ -87,7 +228,7 @@ pub struct Ticket {
     pub slot: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpKind {
     /// A complete command, as the request bytes received from the client.
     /// The result is its encoded reply.
@@ -98,6 +239,11 @@ enum OpKind {
     DelKey,
     /// One key of an `EXISTS`. The result says whether the key exists.
     ExistsKey,
+    /// The figures of the shard, for a `DBSIZE` or `INFO`.
+    Stats,
+    /// Start a snapshot; the bytes are its generation. There is no result:
+    /// the outcome is reported much later, as a [`ShardOutcome`].
+    Snapshot,
 }
 
 #[derive(Debug)]
@@ -114,6 +260,8 @@ enum Outcome {
     Bytes(Range<usize>),
     /// Whether the key counts towards the reply of a `DEL` or `EXISTS`.
     Counted(bool),
+    /// The figures of the shard.
+    Stats(ShardStats),
 }
 
 #[derive(Debug)]
@@ -130,6 +278,9 @@ pub struct Batch {
     data: Vec<u8>,
     ops: Vec<Op>,
     replies: Vec<Reply>,
+    /// Snapshot files the sending thread has finished, for the thread that
+    /// coordinates the snapshot.
+    saved: Vec<ShardOutcome>,
 }
 
 impl Batch {
@@ -138,12 +289,12 @@ impl Batch {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ops.is_empty() && self.replies.is_empty()
+        self.ops.is_empty() && self.replies.is_empty() && self.saved.is_empty()
     }
 
     /// Number of operations and results in the batch.
     pub fn len(&self) -> usize {
-        self.ops.len() + self.replies.len()
+        self.ops.len() + self.replies.len() + self.saved.len()
     }
 
     /// Bytes of heap memory the batch holds on to, used or not.
@@ -151,6 +302,7 @@ impl Batch {
         self.data.capacity()
             + self.ops.capacity() * size_of::<Op>()
             + self.replies.capacity() * size_of::<Reply>()
+            + self.saved.capacity() * size_of::<ShardOutcome>()
     }
 
     /// Empties the batch, keeping its memory for reuse.
@@ -158,6 +310,7 @@ impl Batch {
         self.data.clear();
         self.ops.clear();
         self.replies.clear();
+        self.saved.clear();
     }
 
     fn push_op(&mut self, kind: OpKind, ticket: Ticket, bytes: &[u8]) {
@@ -186,16 +339,30 @@ pub struct Dispatcher<S> {
     awaiting: usize,
     /// Scratch space for one `MGET` element.
     element: Vec<u8>,
+    /// What all threads of the server share.
+    state: Arc<ServerState>,
+    /// The snapshot this thread coordinates, if any.
+    saving: Option<Saving>,
+    /// The thread that coordinates the snapshot this thread's shard is part
+    /// of.
+    coordinator: usize,
 }
 
-impl<S: ShardStore> Dispatcher<S> {
+impl<S: ServerStore> Dispatcher<S> {
     /// The dispatcher of thread `id` out of `shards`, owning `store` as
-    /// shard `id`.
+    /// shard `id`, of a server that takes no snapshots.
     ///
     /// # Panics
     ///
     /// If `id` is not below `shards`.
     pub fn new(id: usize, shards: usize, store: S) -> Self {
+        let state = Arc::new(ServerState::new(0, false, None));
+        Self::with_state(id, shards, store, state)
+    }
+
+    /// Like [`new`](Self::new), for a thread of a server whose threads share
+    /// `state`.
+    pub fn with_state(id: usize, shards: usize, store: S, state: Arc<ServerState>) -> Self {
         assert!(id < shards, "thread {id} out of {shards}");
         Self {
             id,
@@ -205,6 +372,9 @@ impl<S: ShardStore> Dispatcher<S> {
             outgoing: (0..shards).map(|_| Batch::new()).collect(),
             awaiting: 0,
             element: Vec::new(),
+            state,
+            saving: None,
+            coordinator: id,
         }
     }
 
@@ -223,6 +393,15 @@ impl<S: ShardStore> Dispatcher<S> {
 
     pub fn store(&self) -> &S {
         self.engine.store()
+    }
+
+    pub fn store_mut(&mut self) -> &mut S {
+        self.engine.store_mut()
+    }
+
+    /// What all threads of the server share.
+    pub fn state(&self) -> &ServerState {
+        &self.state
     }
 
     /// One step of the expiry sweep of this thread's shard; see
@@ -261,10 +440,10 @@ impl<S: ShardStore> Dispatcher<S> {
         };
         let routing = match Command::parse(name) {
             Some(command) => command.routing(request.len()),
-            None if name.eq_ignore_ascii_case(b"DEBUG") => {
-                return self.debug(queue.local(), request);
-            }
-            None => Routing::Anywhere,
+            None => match ServerCommand::parse(name) {
+                Some(command) => return self.server_command(command, conn, queue, request),
+                None => Routing::Anywhere,
+            },
         };
         match routing {
             // Includes arity errors and unknown commands.
@@ -338,6 +517,178 @@ impl<S: ShardStore> Dispatcher<S> {
         }
     }
 
+    /// A command about the server as a whole.
+    fn server_command(
+        &mut self,
+        command: ServerCommand,
+        conn: u32,
+        queue: &mut ReplyQueue,
+        request: Request<'_, '_>,
+    ) {
+        let args = request.len();
+        match command {
+            ServerCommand::Debug => self.debug(queue.local(), request),
+            ServerCommand::Dbsize if args == 1 => self.gather(conn, queue, StatsReply::Dbsize),
+            ServerCommand::Dbsize => command::wrong_arity(queue.local(), "dbsize"),
+            ServerCommand::Info => {
+                let now_ms = self.engine.now_ms();
+                let sections = request.args().skip(1);
+                let reply = StatsReply::info(&self.state, self.shards, now_ms, sections);
+                self.gather(conn, queue, reply);
+            }
+            ServerCommand::Lastsave if args == 1 => {
+                encode::integer(queue.local(), self.state.last_save_s() as i64);
+            }
+            ServerCommand::Lastsave => command::wrong_arity(queue.local(), "lastsave"),
+            ServerCommand::Bgsave => match (request.get(1), args) {
+                (None, _) => self.save(conn, queue, false),
+                // `SCHEDULE` asks Redis to wait for a rewrite of its
+                // append-only file, which does not exist here.
+                (Some(option), 2) if option.eq_ignore_ascii_case(b"SCHEDULE") => {
+                    self.save(conn, queue, false);
+                }
+                (Some(_), 2) => encode::error(queue.local(), "ERR syntax error"),
+                _ => command::wrong_arity(queue.local(), "bgsave"),
+            },
+            ServerCommand::Save if args == 1 => self.save(conn, queue, true),
+            ServerCommand::Save => command::wrong_arity(queue.local(), "save"),
+        }
+    }
+
+    /// `DBSIZE` and `INFO`: asks every shard for its figures; `reply` turns
+    /// their sum into the reply. Like a multi-key command, this is not one
+    /// instant across shards: each shard answers when the question reaches
+    /// it.
+    fn gather(&mut self, conn: u32, queue: &mut ReplyQueue, reply: StatsReply) {
+        let own = stats_of(self.engine.store());
+        if self.shards == 1 {
+            return reply.render(&own, queue.local());
+        }
+        let slot = queue.stats(self.shards, reply);
+        for shard in 0..self.shards {
+            let part = shard as u32;
+            if shard == self.id {
+                queue.complete(slot, part, Body::Stats(own));
+            } else {
+                self.send(shard, OpKind::Stats, Ticket { conn, part, slot }, &[]);
+            }
+        }
+    }
+
+    /// `BGSAVE`, and `SAVE` if `wait`: starts a snapshot of every shard,
+    /// with this thread as its coordinator. `BGSAVE` is answered at once,
+    /// `SAVE` when the snapshot is complete (or has failed); unlike in
+    /// Redis, other commands are served in the meantime.
+    ///
+    /// See the module documentation for what the snapshot contains.
+    fn save(&mut self, conn: u32, queue: &mut ReplyQueue, wait: bool) {
+        if !self.state.snapshots_enabled() {
+            return encode::error(
+                queue.local(),
+                "ERR snapshots are disabled: the server was started without --snapshot-dir",
+            );
+        }
+        let now_ms = self.engine.now_ms();
+        let Some(generation) = self.state.begin_save(now_ms) else {
+            return encode::error(queue.local(), "ERR Background save already in progress");
+        };
+        let mut saving = Saving {
+            generation,
+            started_ms: now_ms,
+            outcomes: vec![None; self.shards],
+            handed_over: false,
+            waiters: Vec::new(),
+        };
+        if wait {
+            let ticket = Ticket {
+                conn,
+                part: 0,
+                slot: queue.pending(),
+            };
+            saving.waiters.push(ticket);
+        } else {
+            encode::simple_string(queue.local(), "Background saving started");
+        }
+        self.saving = Some(saving);
+
+        // The other shards start when this reaches them: behind everything
+        // this thread has sent them so far, ahead of everything it sends
+        // from now on.
+        let ticket = Ticket {
+            conn: 0,
+            part: 0,
+            slot: 0,
+        };
+        for shard in (0..self.shards).filter(|&shard| shard != self.id) {
+            self.outgoing[shard].push_op(OpKind::Snapshot, ticket, &generation.to_le_bytes());
+        }
+        self.coordinator = self.id;
+        self.engine.store_mut().begin_snapshot(generation, now_ms);
+    }
+
+    /// Reports that the snapshot file of this thread's shard has been
+    /// written, or could not be. The report goes to the thread that
+    /// coordinates the snapshot.
+    pub fn shard_saved(&mut self, outcome: ShardOutcome) {
+        if self.coordinator == self.id {
+            self.record(self.id, outcome);
+        } else {
+            self.outgoing[self.coordinator].saved.push(outcome);
+        }
+    }
+
+    fn record(&mut self, shard: usize, outcome: ShardOutcome) {
+        match &mut self.saving {
+            Some(saving) if saving.generation == outcome.generation => {
+                saving.outcomes[shard] = Some(outcome);
+            }
+            _ => debug_assert!(false, "{outcome:?} for a snapshot this thread does not run"),
+        }
+    }
+
+    /// On the coordinating thread: the snapshot whose shards have all
+    /// reported, once. The caller commits it (or cleans up after it, if a
+    /// shard failed) and then calls [`save_committed`](Self::save_committed).
+    pub fn take_finished_save(&mut self) -> Option<FinishedSave> {
+        let saving = self.saving.as_mut()?;
+        if saving.handed_over || saving.outcomes.iter().any(Option::is_none) {
+            return None;
+        }
+        saving.handed_over = true;
+        let files = saving
+            .outcomes
+            .iter()
+            .map(|outcome| outcome.and_then(|outcome| outcome.file))
+            .collect();
+        Some(FinishedSave {
+            generation: saving.generation,
+            started_ms: saving.started_ms,
+            files,
+        })
+    }
+
+    /// Ends the snapshot this thread coordinates: `keys` is the number of
+    /// keys in it if it is now the current one, `None` if it failed.
+    /// Another snapshot can be started from here on.
+    ///
+    /// Returns the reply to the `SAVE` commands that waited for it and
+    /// where it goes; the caller completes those slots
+    /// ([`ReplyQueue::complete`]).
+    pub fn save_committed(&mut self, keys: Option<u64>) -> (&'static [u8], Vec<Ticket>) {
+        let Some(saving) = self.saving.take() else {
+            debug_assert!(false, "no snapshot to end");
+            return (b"", Vec::new());
+        };
+        let committed = keys.map(|keys| (saving.generation, self.shards, keys));
+        self.state.end_save(committed, crate::info::unix_time_ms());
+        let reply: &[u8] = if keys.is_some() {
+            b"+OK\r\n"
+        } else {
+            b"-ERR the snapshot could not be written; see the server's error output\r\n"
+        };
+        (reply, saving.waiters)
+    }
+
     /// `DEBUG CORE`: the number of the thread serving this connection.
     /// `DEBUG SHARD key`: the number of the shard (and thread) that owns
     /// `key`. Tools use the two to choose keys that are, or are not, local to
@@ -379,10 +730,14 @@ impl<S: ShardStore> Dispatcher<S> {
             let body = match &reply.outcome {
                 Outcome::Bytes(bytes) => Body::Bytes(&batch.data[bytes.clone()]),
                 Outcome::Counted(counted) => Body::Counted(*counted),
+                Outcome::Stats(stats) => Body::Stats(*stats),
             };
             deliver(reply.ticket, body);
         }
         self.awaiting = self.awaiting.saturating_sub(batch.replies.len());
+        for outcome in batch.saved.drain(..) {
+            self.record(from, outcome);
+        }
 
         let back = &mut self.outgoing[from];
         for op in &batch.ops {
@@ -405,6 +760,17 @@ impl<S: ShardStore> Dispatcher<S> {
                 }
                 OpKind::DelKey => Outcome::Counted(self.engine.del_key(bytes)),
                 OpKind::ExistsKey => Outcome::Counted(self.engine.exists_key(bytes)),
+                OpKind::Stats => Outcome::Stats(stats_of(self.engine.store())),
+                OpKind::Snapshot => {
+                    let generation = <[u8; 8]>::try_from(bytes).map(u64::from_le_bytes);
+                    debug_assert!(generation.is_ok(), "malformed snapshot request");
+                    if let Ok(generation) = generation {
+                        self.coordinator = from;
+                        let now_ms = self.engine.now_ms();
+                        self.engine.store_mut().begin_snapshot(generation, now_ms);
+                    }
+                    continue;
+                }
             };
             back.replies.push(Reply {
                 ticket: op.ticket,
@@ -728,6 +1094,202 @@ mod tests {
              -ERR unknown subcommand 'SLEEP'. Try DEBUG HELP.\r\n\
              -ERR wrong number of arguments for 'debug' command\r\n"
         );
+    }
+
+    #[test]
+    fn dbsize_adds_up_the_shards_in_the_order_of_the_pipeline() {
+        let keys = keys_by_shard(2);
+        let mut d0 = Dispatcher::new(0, 2, HashMapStore::new());
+        let mut d1 = Dispatcher::new(1, 2, HashMapStore::new());
+        let mut queue = ReplyQueue::new();
+
+        dispatch(&mut d0, &mut queue, &[b"DBSIZE"]);
+        dispatch(&mut d0, &mut queue, &[b"SET", keys[1][0].as_bytes(), b"v"]);
+        dispatch(&mut d0, &mut queue, &[b"SET", keys[0][0].as_bytes(), b"v"]);
+        dispatch(&mut d0, &mut queue, &[b"SET", keys[0][1].as_bytes(), b"v"]);
+        dispatch(&mut d0, &mut queue, &[b"DBSIZE"]);
+        dispatch(&mut d0, &mut queue, &[b"SET", keys[1][1].as_bytes(), b"v"]);
+        dispatch(&mut d0, &mut queue, &[b"dbsize"]);
+        dispatch(&mut d0, &mut queue, &[b"DBSIZE", b"now"]);
+        // Nothing is answered before the other shard has been asked.
+        assert_eq!(ready(&mut queue), "");
+
+        hand_over(&mut d0, &mut d1, &mut queue);
+        hand_over(&mut d1, &mut d0, &mut queue);
+        assert_eq!(
+            ready(&mut queue),
+            ":0\r\n+OK\r\n+OK\r\n+OK\r\n:3\r\n+OK\r\n:4\r\n\
+             -ERR wrong number of arguments for 'dbsize' command\r\n"
+        );
+        assert!(queue.is_settled());
+        assert_eq!(d0.awaiting(), 0);
+
+        // One shard: answered at once.
+        let mut single = Dispatcher::new(0, 1, HashMapStore::new());
+        dispatch(&mut single, &mut queue, &[b"SET", b"k", b"v"]);
+        dispatch(&mut single, &mut queue, &[b"DBSIZE"]);
+        assert_eq!(ready(&mut queue), "+OK\r\n:1\r\n");
+    }
+
+    #[test]
+    fn info_reports_the_keys_of_all_shards() {
+        let keys = keys_by_shard(2);
+        let mut d0 = Dispatcher::new(0, 2, HashMapStore::new());
+        let mut d1 = Dispatcher::new(1, 2, HashMapStore::new());
+        let mut queue = ReplyQueue::new();
+        dispatch(&mut d0, &mut queue, &[b"SET", keys[0][0].as_bytes(), b"v"]);
+        dispatch(
+            &mut d0,
+            &mut queue,
+            &[b"SET", keys[1][0].as_bytes(), b"v", b"EX", b"1000"],
+        );
+        dispatch(&mut d0, &mut queue, &[b"SET", keys[1][1].as_bytes(), b"v"]);
+        dispatch(&mut d0, &mut queue, &[b"INFO"]);
+        dispatch(&mut d0, &mut queue, &[b"INFO", b"keyspace"]);
+        hand_over(&mut d0, &mut d1, &mut queue);
+        hand_over(&mut d1, &mut d0, &mut queue);
+
+        let replies = ready(&mut queue);
+        let replies = replies.strip_prefix("+OK\r\n+OK\r\n+OK\r\n").unwrap();
+        for section in ["# Server", "# Memory", "# Persistence", "# Keyspace"] {
+            assert_eq!(
+                replies.matches(section).count(),
+                1 + usize::from(section == "# Keyspace")
+            );
+        }
+        assert_eq!(replies.matches("db0:keys=3,expires=1,").count(), 2);
+        assert!(replies.contains("\r\nused_memory:"));
+        assert!(replies.contains("\r\nrdb_bgsave_in_progress:0\r\n"));
+        assert!(replies.contains("\r\nshards:2\r\n"));
+        assert!(queue.is_settled());
+    }
+
+    #[test]
+    fn snapshot_commands_without_a_snapshot_directory() {
+        let mut d0 = Dispatcher::new(0, 2, HashMapStore::new());
+        let mut queue = ReplyQueue::new();
+        let disabled =
+            "-ERR snapshots are disabled: the server was started without --snapshot-dir\r\n";
+        dispatch(&mut d0, &mut queue, &[b"BGSAVE"]);
+        assert_eq!(ready(&mut queue), disabled);
+        dispatch(&mut d0, &mut queue, &[b"SAVE"]);
+        assert_eq!(ready(&mut queue), disabled);
+        dispatch(&mut d0, &mut queue, &[b"LASTSAVE"]);
+        let last = ready(&mut queue);
+        assert!(last.starts_with(':') && last.ends_with("\r\n"), "{last:?}");
+        dispatch(&mut d0, &mut queue, &[b"BGSAVE", b"NOW"]);
+        dispatch(&mut d0, &mut queue, &[b"BGSAVE", b"SCHEDULE", b"x"]);
+        dispatch(&mut d0, &mut queue, &[b"SAVE", b"x"]);
+        dispatch(&mut d0, &mut queue, &[b"LASTSAVE", b"x"]);
+        assert_eq!(
+            ready(&mut queue),
+            "-ERR syntax error\r\n\
+             -ERR wrong number of arguments for 'bgsave' command\r\n\
+             -ERR wrong number of arguments for 'save' command\r\n\
+             -ERR wrong number of arguments for 'lastsave' command\r\n"
+        );
+        assert!(d0.outgoing_mut(1).is_empty());
+        assert!(d0.take_finished_save().is_none());
+    }
+
+    #[test]
+    fn a_snapshot_is_started_in_order_and_ends_when_every_shard_has_reported() {
+        let keys = keys_by_shard(2);
+        let state = Arc::new(ServerState::new(0, true, None));
+        let mut d0 = Dispatcher::with_state(0, 2, HashMapStore::new(), state.clone());
+        let mut d1 = Dispatcher::with_state(1, 2, HashMapStore::new(), state.clone());
+        let mut queue = ReplyQueue::new();
+        let mut other = ReplyQueue::new();
+
+        dispatch(
+            &mut d0,
+            &mut queue,
+            &[b"SET", keys[1][0].as_bytes(), b"before"],
+        );
+        dispatch(&mut d0, &mut queue, &[b"BGSAVE"]);
+        dispatch(
+            &mut d0,
+            &mut queue,
+            &[b"SET", keys[1][1].as_bytes(), b"after"],
+        );
+        assert!(state.saving());
+        // The request to start is between the two writes.
+        let kinds: Vec<OpKind> = d0.outgoing_mut(1).ops.iter().map(|op| op.kind).collect();
+        assert_eq!(kinds, [OpKind::Command, OpKind::Snapshot, OpKind::Command]);
+
+        // A second one is refused, from any thread, waiting or not.
+        dispatch(&mut d0, &mut queue, &[b"BGSAVE"]);
+        dispatch(&mut d1, &mut other, &[b"BGSAVE", b"SCHEDULE"]);
+        dispatch(&mut d1, &mut other, &[b"SAVE"]);
+        let busy = "-ERR Background save already in progress\r\n";
+        assert_eq!(ready(&mut other), format!("{busy}{busy}"));
+
+        hand_over(&mut d0, &mut d1, &mut queue);
+        hand_over(&mut d1, &mut d0, &mut queue);
+        assert_eq!(
+            ready(&mut queue),
+            format!("+OK\r\n+Background saving started\r\n+OK\r\n{busy}")
+        );
+        assert!(queue.is_settled());
+
+        // Not finished before both shards have reported.
+        let generation = 1;
+        let file = |records| ShardFile { len: 100, records };
+        assert!(d0.take_finished_save().is_none());
+        d0.shard_saved(ShardOutcome {
+            generation,
+            file: Some(file(5)),
+        });
+        assert!(d0.take_finished_save().is_none());
+        d1.shard_saved(ShardOutcome {
+            generation,
+            file: Some(file(7)),
+        });
+        assert!(d1.take_finished_save().is_none());
+        hand_over(&mut d1, &mut d0, &mut queue);
+        let finished = d0.take_finished_save().unwrap();
+        assert_eq!(finished.generation, generation);
+        assert_eq!(finished.files, Some(vec![file(5), file(7)]));
+        // Handed out once; the snapshot is in progress until it is committed.
+        assert!(d0.take_finished_save().is_none());
+        assert!(state.saving());
+
+        let (reply, waiters) = d0.save_committed(Some(12));
+        assert_eq!(reply, b"+OK\r\n");
+        assert!(waiters.is_empty());
+        assert!(!state.saving());
+        assert_eq!(state.committed(), Some((generation, 2)));
+
+        // The next one is coordinated by the other thread and fails on one
+        // shard; `SAVE` is answered when that is known.
+        dispatch(&mut d1, &mut other, &[b"SAVE"]);
+        dispatch(&mut d1, &mut other, &[b"PING"]);
+        assert_eq!(ready(&mut other), "");
+        let mut batch = std::mem::take(d1.outgoing_mut(0));
+        d0.receive(1, &mut batch, |_, _| panic!("nothing to deliver"));
+        d0.shard_saved(ShardOutcome {
+            generation: 2,
+            file: None,
+        });
+        d1.shard_saved(ShardOutcome {
+            generation: 2,
+            file: Some(file(1)),
+        });
+        let mut batch = std::mem::take(d0.outgoing_mut(1));
+        d1.receive(0, &mut batch, |_, _| panic!("nothing to deliver"));
+        let finished = d1.take_finished_save().unwrap();
+        assert_eq!((finished.generation, finished.files), (2, None));
+        let (reply, waiters) = d1.save_committed(None);
+        for ticket in waiters {
+            other.complete(ticket.slot, ticket.part, Body::Bytes(reply));
+        }
+        assert_eq!(
+            ready(&mut other),
+            "-ERR the snapshot could not be written; see the server's error output\r\n+PONG\r\n"
+        );
+        assert!(!state.saving());
+        // The snapshot that succeeded is still the current one.
+        assert_eq!(state.committed(), Some((generation, 2)));
     }
 
     #[test]

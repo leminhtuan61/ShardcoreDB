@@ -29,12 +29,15 @@
 //!   slot 9).
 //!
 //! A multi-key command occupies a single slot that collects one part per key
-//! and completes when the last part arrives.
+//! and completes when the last part arrives. So does a command about the
+//! whole server (`DBSIZE`, `INFO`), with one part per shard.
 
 use std::collections::VecDeque;
 use std::ops::Range;
 
 use overkilldb_resp::encode;
+
+use crate::info::{ShardStats, StatsReply};
 
 /// The result of one remote operation, as delivered to a [`ReplyQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +48,8 @@ pub enum Body<'a> {
     /// Whether one key of a multi-key `DEL` or `EXISTS` counts towards the
     /// reply: it was removed, or it exists.
     Counted(bool),
+    /// The figures of one shard, for a `DBSIZE` or `INFO`.
+    Stats(ShardStats),
 }
 
 #[derive(Debug)]
@@ -64,6 +69,12 @@ enum Slot {
     /// A multi-key `DEL` or `EXISTS` adding up the keys that each shard
     /// removed or found.
     Count { missing: usize, total: i64 },
+    /// A `DBSIZE` or `INFO` adding up the figures of every shard.
+    Stats {
+        missing: usize,
+        total: ShardStats,
+        reply: StatsReply,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -133,6 +144,17 @@ impl ReplyQueue {
         })
     }
 
+    /// Opens a slot for a reply made from the figures of `shards` shards.
+    /// Each part is the [`ShardStats`] of one shard, in any order; `reply`
+    /// turns their sum into the reply.
+    pub fn stats(&mut self, shards: usize, reply: StatsReply) -> u64 {
+        self.open(Slot::Stats {
+            missing: shards,
+            total: ShardStats::default(),
+            reply,
+        })
+    }
+
     fn open(&mut self, slot: Slot) -> u64 {
         self.slots.push_back(slot);
         self.first + (self.slots.len() - 1) as u64
@@ -189,6 +211,21 @@ impl ReplyQueue {
                 *missing -= 1;
                 if *missing == 0 {
                     encode::integer(out, *total);
+                }
+                *missing == 0
+            }
+            (
+                Slot::Stats {
+                    missing,
+                    total,
+                    reply,
+                },
+                Body::Stats(stats),
+            ) if *missing > 0 => {
+                total.add(&stats);
+                *missing -= 1;
+                if *missing == 0 {
+                    reply.render(total, out);
                 }
                 *missing == 0
             }
@@ -306,6 +343,24 @@ mod tests {
         assert_eq!(ready(&mut queue), "");
         queue.complete(del, 2, Body::Counted(true));
         assert_eq!(ready(&mut queue), ":2\r\n");
+        assert!(queue.is_settled());
+    }
+
+    #[test]
+    fn stats_of_all_shards_are_added_up() {
+        let mut queue = ReplyQueue::new();
+        let blocker = queue.pending();
+        let dbsize = queue.stats(3, StatsReply::Dbsize);
+        for keys in [5, 0, 37] {
+            let stats = ShardStats {
+                keys,
+                ..ShardStats::default()
+            };
+            queue.complete(dbsize, 0, Body::Stats(stats));
+        }
+        assert_eq!(ready(&mut queue), "");
+        queue.complete(blocker, 0, Body::Bytes(b"+first\r\n"));
+        assert_eq!(ready(&mut queue), "+first\r\n:42\r\n");
         assert!(queue.is_settled());
     }
 
