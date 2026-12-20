@@ -30,7 +30,7 @@ What works today:
 - The benchmark harness in [`bench/`](bench/README.md), which measures Redis, Valkey and
   Dragonfly under identical conditions.
 
-Not there yet: expiry commands such as `EXPIRE` and `TTL` (in progress), persistence, and
+Not there yet: persistence, and
 every other command not listed.
 
 Status labels used throughout this document:
@@ -49,12 +49,11 @@ Status labels used throughout this document:
 | Multi-core: thread pinning, `SO_REUSEPORT`, cross-core rings, reply slots, `MGET` and `DEL` across shards | Implemented | [`crates/overkilldb`](crates/overkilldb), [`crates/spsc`](crates/spsc) |
 | Per-shard storage interface (`ShardStore`) and the hash-map reference implementation (`HashMapStore`) | Implemented | [`crates/storage`](crates/storage) |
 | Storage engine (`Engine`): slab allocator and segmented Swiss-table index, lazy expiry | Implemented | [`crates/storage`](crates/storage) |
+| Expiry and counter commands; incremental expiry sweep on the event loop; empty slab pages returned to the operating system | Implemented | [`crates/overkilldb`](crates/overkilldb), [`crates/storage`](crates/storage) |
+| Differential test against Redis | Implemented | [`docker/dev/redis-diff.sh`](docker/dev/README.md) |
 | Benchmark harness for Redis-compatible servers | Implemented | [`bench/`](bench/README.md) |
 | Linux development container | Implemented | [`docker/dev/`](docker/dev/README.md) |
-| Expiry commands (`EXPIRE`, `TTL` and related) | In progress | — |
-| Counters, background expiry sweeper | Planned | — |
-| Returning slab pages to the operating system, merging emptied index segments | Planned | — |
-| Differential testing against Redis | Planned | — |
+| Slab compaction, merging emptied index segments | Planned | — |
 | Fork-less snapshot and load at startup | Planned | — |
 | `INFO`, configuration file, graceful shutdown, output buffer limits | Planned | — |
 | Write-ahead log, replication, cluster mode, eviction, more data types, transactions, RESP3, TLS and ACLs, tiering | Future | — |
@@ -105,12 +104,21 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 | `PING [message]` | |
 | `GET key` | |
 | `MGET key [key ...]` | Keys on several shards are read by their owning threads and gathered into one reply. |
-| `SET key value [NX \| XX] [EX seconds \| PX milliseconds \| EXAT unix-seconds \| PXAT unix-milliseconds]` | `KEEPTTL`, `GET` and the `IFEQ` family are not supported. |
+| `SET key value [NX \| XX] [EX seconds \| PX milliseconds \| EXAT unix-seconds \| PXAT unix-milliseconds \| KEEPTTL]` | `GET` and the `IFEQ` family are not supported and are answered with a syntax error. |
+| `SETEX key seconds value`, `PSETEX key milliseconds value` | |
 | `DEL key [key ...]` | Keys on several shards are deleted by their owning threads; the reply is the total. |
+| `EXISTS key [key ...]` | Split per key across shards like `MGET`; a key mentioned twice is counted twice. |
+| `EXPIRE key seconds`, `PEXPIRE key milliseconds`, `EXPIREAT key unix-seconds`, `PEXPIREAT key unix-milliseconds`, each with `[NX \| XX \| GT \| LT]` | |
+| `TTL key`, `PTTL key` | |
+| `PERSIST key` | |
+| `INCR key`, `INCRBY key increment`, `DECR key`, `DECRBY key decrement` | 64-bit signed integers. The key keeps its time limit. |
 
-Keys with a time limit expire lazily: an expired key is treated as missing and is removed
-when it is next touched. The server reads its clock once per event-loop iteration, so expiry
-is accurate to about a millisecond under load.
+Replies, error messages and corner cases follow Redis; a
+[differential test](#building-and-testing) compares them reply by reply.
+
+An expired key is treated as missing and is removed when it is next touched; keys that
+nobody touches again are removed by a background sweep on each thread. The server reads its
+clock once per event-loop iteration, so expiry is accurate to about a millisecond under load.
 
 A few commands exist only so that clients can connect without errors:
 
@@ -150,7 +158,7 @@ PEXPIRE rl:{user}:{window} 1000 NX
 -> count > limit: reject
 ```
 
-Needs `INCR` (Planned) and `PEXPIRE ... NX` (In progress).
+Needs `INCR` and `PEXPIRE ... NX` (both Implemented).
 
 **Short lock** — hold something for a bounded time:
 
@@ -171,8 +179,8 @@ around point-in-time snapshots only. Do not use OverkillDB as a system of record
 Out of scope for the first release:
 
 - `MULTI`/`EXEC`, Lua scripting, replication, cluster mode, eviction.
-- Atomic multi-key operations across shards: `MGET` and multi-key `DEL` are split per shard
-  and are **not atomic across shards**. Another client can see some keys of a `DEL` gone and
+- Atomic multi-key operations across shards: `MGET`, multi-key `DEL` and multi-key `EXISTS`
+  are split per shard and are **not atomic across shards**. Another client can see some keys of a `DEL` gone and
   others still present, and an `MGET` can return values from different moments.
 - Data types other than strings.
 - RESP3.
@@ -187,7 +195,10 @@ Current limitations of the code on `main`:
 - The key-to-shard hash is seeded, so a client cannot compute a key's shard with plain xxh3;
   `DEBUG SHARD key` reports it.
 - No persistence of any kind.
-- Expired keys are removed only when they are touched; there is no background sweep.
+- `SET ... GET` and the `IFEQ` family of `SET` options are not supported.
+- A slab page is returned to the operating system only when it is completely empty; nothing
+  is compacted, so a page with one live item stays allocated until items of the same size
+  class fill it again.
 - The server buffers replies without limit for a client that sends requests and does not
   read the replies.
 - Shutdown is not graceful: on `SIGINT`/`SIGTERM` requests in progress are abandoned and
@@ -251,7 +262,7 @@ flowchart LR
 - **Linux only.** io_uring, kernel 6.0 or later. On other systems the workspace still builds
   and the portable tests run; the binary only reports that it needs Linux.
 
-Everything in the diagram except the expiry sweeper and the snapshot task is on `main`.
+Everything in the diagram except the snapshot task is on `main`.
 
 ### Request lifecycle
 
@@ -298,13 +309,12 @@ loop {
     drain_incoming_rings();          // requests and replies from other cores
     flush_outgoing_ring_batches();   // one publish per destination core
     flush_ready_replies();           // contiguous reply prefixes -> send
-    run_background_budget();         // expiry sweep step, snapshot step
+    run_background_budget();         // expiry sweep step; later also a snapshot step
     submit_and_wait();               // one io_uring_enter per iteration
 }
 ```
 
-This is a sketch, not the code. The background step (expiry sweep, snapshot) does not exist
-yet; everything else does.
+This is a sketch, not the code. The snapshot step does not exist yet; everything else does.
 
 | Mechanism | Why | Status |
 |---|---|---|
@@ -357,7 +367,7 @@ Deliberate differences from Redis:
 </details>
 
 <details>
-<summary><b>Command layer</b> — basic commands Implemented; command table Planned</summary>
+<summary><b>Command layer</b> — string, expiry and counter commands Implemented; command table Planned</summary>
 
 Today commands are matched by name in one function and executed against a `ShardStore`.
 
@@ -379,10 +389,10 @@ struct CommandSpec {
 | Strings | `GET`, `SET` with `NX` `XX` `EX` `PX` `EXAT` `PXAT`, `DEL` | Implemented |
 | Multi-key across shards | `MGET`, `DEL k1 k2 ...` | Implemented |
 | Diagnostics | `DEBUG CORE`, `DEBUG SHARD key` | Implemented |
-| Expiry | `SETEX`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, `PERSIST`, `EXISTS` | In progress |
-| Counters | `INCR`, `INCRBY`, `DECR`, `DECRBY` | Planned |
+| Expiry | `SETEX`, `PSETEX`, `SET ... KEEPTTL`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT` with `NX` `XX` `GT` `LT`, `TTL`, `PTTL`, `PERSIST`, `EXISTS` | Implemented |
+| Counters | `INCR`, `INCRBY`, `DECR`, `DECRBY` | Implemented |
 | Server | `INFO`, `DBSIZE`, `SAVE` / `BGSAVE`, `FLUSHALL`, `CONFIG GET` | Planned |
-| More string commands | `SET ... GET`, `KEEPTTL`, `GETDEL`, `GETEX`, `MSET`, `APPEND`, `STRLEN` | Future |
+| More string commands | `SET ... GET`, `GETDEL`, `GETEX`, `MSET`, `APPEND`, `STRLEN` | Future |
 | Other types | Hash, List, Set, Sorted Set, Stream | Future |
 | Transactions and scripting | `MULTI` / `EXEC`, `WATCH`, Lua and functions | Future |
 
@@ -471,9 +481,12 @@ no threads, no locks, no clock.
 trait ShardStore {
     fn get(&mut self, key: &[u8], now_ms: u64) -> Option<&[u8]>;
     fn set(&mut self, key: &[u8], value: &[u8], options: SetOptions, now_ms: u64)
-        -> Result<SetOutcome, StoreError>;   // NX / XX; absolute deadline in ms, or none
+        -> Result<SetOutcome, StoreError>;   // NX / XX; a deadline in ms, none, or KEEPTTL
     fn del(&mut self, key: &[u8], now_ms: u64) -> bool;
     fn expiry(&mut self, key: &[u8], now_ms: u64) -> KeyExpiry;   // TTL / PTTL / EXISTS
+    fn set_expiry(&mut self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> bool;  // EXPIRE family, PERSIST
+    fn sweep(&mut self, budget: usize, now_ms: u64) -> Sweep;     // look at `budget` slots, free the expired
+    fn expiring(&self) -> usize;                                  // keys that have a deadline
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool;
 }
@@ -484,8 +497,8 @@ Rules of the interface (Implemented):
 - The store never reads a clock; the current time is a parameter of every operation.
 - Deadlines are absolute milliseconds on the caller's timeline.
 - An expired key behaves exactly like a missing one.
-- Expiry is lazy, on access.
-- A successful `set` replaces the expiry as well as the value.
+- Expiry is lazy, on access; `sweep` collects expired keys that are never accessed again.
+- A successful `set` replaces the expiry as well as the value, unless it asks to keep it.
 
 There are two implementations:
 
@@ -493,9 +506,8 @@ There are two implementations:
 - `HashMapStore`: the trait over a standard hash map. It is the reference model the engine is
   property-tested against. The server uses `Engine`, one per shard.
 
-Planned additions to the interface: changing the expiry without rewriting the value
-(`EXPIRE`, `PERSIST`, `KEEPTTL`), counters, get-and-set, a scan cursor, snapshot hooks and a
-budgeted sweep step.
+Counters are built by the server from `get` and `set`. Planned additions to the interface:
+get-and-set, a scan cursor and snapshot hooks.
 
 **Layout** (Implemented).
 
@@ -524,7 +536,8 @@ flowchart LR
   64, then four classes per power of two up to 4096 (80, 96, 112, 128, 160, ...). Pages are
   1 MiB and belong to one class. Freed chunks are reused through a per-class free list
   threaded through the chunks themselves, so a chunk has no header of its own. An item over
-  4096 bytes gets its own heap block.
+  4096 bytes gets its own heap block. When the last chunk of a page is freed, the page is
+  given back to the allocator (one page is kept as a spare).
 - **No `unsafe` code** in the crate, and no locks: one arena and one index per shard.
 
 **Item format** (Implemented).
@@ -560,14 +573,13 @@ bound. It measures the engine's own structures, not process memory.
 
 **Not implemented yet.**
 
-- No background sweep: a key that expires and is never touched again keeps its memory
-  (Planned; see TTL and expiry).
-- Slab pages are never returned to the operating system and never move between size classes
-  (returning pages: Planned; rebalancing: Future).
+- Items are never moved between slab pages. A page is given back only once its last item is
+  gone, so after deleting a random subset of the keys the pages stay, partly used, until new
+  items of the same size class fill them again (compaction: Planned; moving pages between
+  size classes: Future).
 - Emptied segments shrink in place but are not merged, and the directory does not shrink
-  (Planned).
-- Changing the expiry without rewriting the value: `EXPIRE`, `PERSIST` (In progress),
-  `KEEPTTL` (Planned).
+  (Planned). Freed index memory goes back to the allocator, not necessarily to the operating
+  system.
 
 **Later storage features** (all Future):
 
@@ -580,18 +592,28 @@ bound. It measures the engine's own structures, not process memory.
 </details>
 
 <details>
-<summary><b>TTL and expiry</b> — clock and lazy expiry Implemented; sweeper Planned</summary>
+<summary><b>TTL and expiry</b> — Implemented</summary>
 
-- **Coarse clock** (Implemented). The event loop reads the clock once per iteration; every
-  command in that iteration sees the same time.
-- **Lazy expiry** (Implemented, in both `HashMapStore` and `Engine`). Every access
-  checks the deadline; an expired item is treated as missing and freed.
-- **Sweeper** (Planned). Walks segments round-robin with a budget per tick, freeing expired
-  items so that memory comes back after a mass expiry even for keys nobody reads.
-- **No extra structure per key** (Implemented). No expiry dictionary and no timing wheel:
-  the deadline lives in the item header, and only for keys that have one.
+- **Coarse clock.** The event loop reads the clock once per iteration; every command in that
+  iteration sees the same time.
+- **Lazy expiry.** Every operation that finds an expired key frees it and behaves as if the
+  key had not been there.
+- **Sweep.** Keys that expire and are never asked for again are found by an incremental
+  sweep on the event loop: at most once per millisecond a thread looks at 1024 slots of its
+  shard's index, continuing where the previous step stopped, and frees the expired keys
+  among them. A thread whose shard holds keys with a deadline gives its wait for completions
+  a timeout, so the sweep also advances while the server is idle; a shard without such keys
+  is not swept at all.
+- **No extra structure per key.** No expiry dictionary, no timing wheel and no timer per
+  key: the deadline lives in the item header, and only for keys that have one. The sweep
+  just walks the index round and round.
+- **Memory comes back.** When the last item of a slab page is freed, the page goes back to
+  the allocator. On glibc the server sets the allocator's mmap threshold below the page
+  size, so a freed page is unmapped and returned to the operating system instead of staying
+  in the heap. Pages are freed only when completely empty; see the storage engine's list of
+  what is not implemented.
 
-Cost to watch: the sweeper has to read each item header to learn its deadline, which is a
+Cost to watch: the sweep has to read each item header to learn its deadline, which is a
 cache miss per item. A possible mitigation is a per-segment "earliest deadline", so segments
 with nothing due are skipped.
 
@@ -663,9 +685,10 @@ Today the server takes its options from the command line (see
 | Storage interface | Behavioural conformance tests written against the trait and instantiated per implementation | Implemented |
 | Storage engine | The same conformance tests; property tests of random set/get/del/expiry/time-advance sequences against `HashMapStore`; the test suite under Miri; a bytes-per-key test with an upper bound | Implemented |
 | Multi-core | A deterministic simulation of several dispatchers with a seeded scheduler, and tests against the real server: random pipelines mixing local, cross-shard and multi-key commands from concurrent connections, compared reply by reply with a model, over many seeds and thread counts (including more threads than cores); clients disconnecting with results pending; signals; the SPSC ring under Miri with several schedules | Implemented |
-| Semantics | Differential testing: the same random command stream against Redis and OverkillDB, compared reply by reply | Planned |
+| Semantics | Differential test: the same seeded random command stream on a pinned Redis and on OverkillDB with 4 threads, every reply compared; run in CI with a fresh seed each time | Implemented |
 | Snapshot | Write, kill, load, compare with the model; corruption tests (truncated file, bad checksum) | Planned |
-| Soak | Long mixed workload with mass expiry; memory must come back down | Planned |
+| Mass expiry | An engine test expires a large number of keys that nobody reads and checks that the engine's accounted memory comes back down; a server test checks that expired keys are swept while the server is idle | Implemented |
+| Soak | Long mixed workload with mass expiry on a running server; process memory must come back down | Planned |
 
 </details>
 
@@ -707,7 +730,8 @@ flowchart TB
 | Wake-up policy | **Open.** Threads block by default and can poll first (`--spin-us`). Polling burns CPU and a polling thread does not look at its own I/O; blocking adds latency | Default for `--spin-us` to be decided with measurements on real hardware |
 | Output backpressure | A client that sends and does not read makes the server buffer replies without limit; with multi-key fan-out one such client can queue more work | Stop reading from a connection whose unsent replies exceed a limit |
 | io_uring in containers | Ring setup has been seen to fail with `ENOMEM` in a Docker Desktop VM (cause not established); recent Docker releases block io_uring in the default seccomp profile | Fallback to smaller queues with a warning; `--exact-queue-size` makes it an error; `docker/dev` runs with seccomp unconfined |
-| Differences from Redis | Stricter parsing, missing options | Differential testing; document every intentional difference |
+| Differences from Redis | Stricter parsing, missing options | The differential test covers the supported commands; document every intentional difference |
+| Slab fragmentation | Pages are freed only when completely empty, so a few live items can pin many pages after random deletes | Compaction, or moving items out of sparse pages |
 | Durability expectations | Users may expect no data loss | Snapshots only in the first release, stated clearly; a write-ahead log is on the roadmap |
 
 ## Building and testing
@@ -726,6 +750,25 @@ container (see [`docker/dev/`](docker/dev/README.md)):
 ```sh
 make check-linux   # make check, plus redis-cli and go-redis against the server, in the container
 ```
+
+### Differential test against Redis
+
+`docker/dev/redis-diff.sh` runs one seeded random command stream on Redis (a pinned version,
+in a container of its own) and on OverkillDB with 4 threads, and compares every reply:
+values, integers and error messages, byte for byte. It needs Docker.
+
+```sh
+docker/dev/redis-diff.sh                             # 100000 commands, random seed
+COMMANDS=10000000 SEED=1 docker/dev/redis-diff.sh    # a long run with a chosen seed
+```
+
+The stream covers every supported data command, well-formed and malformed, on a small set of
+keys, and follows from the seed alone; the seed is printed, so a failure can be replayed.
+Time limits are tracked as intervals: `TTL`/`PTTL` replies are checked against the bounds
+the key's deadline allows, short time limits are left to run out during the test, and a
+reply for a key that could expire in the middle of a pipeline is counted as a race instead
+of compared. CI runs it with a fresh seed on every run. Details are in
+[`docker/dev/`](docker/dev/README.md).
 
 The crates:
 
