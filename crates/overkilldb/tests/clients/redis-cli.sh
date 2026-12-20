@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs PING, SET, GET, MGET, DEL, the counters and the commands for time limits
-# through redis-cli against a running server and compares the output.
+# Runs PING, SET, GET, MGET, DEL, the counters, the commands for time limits,
+# DBSIZE and INFO through redis-cli against a running server and compares the output.
 #
 #   redis-cli.sh <host> <port>
 set -euo pipefail
@@ -77,7 +77,14 @@ done
 expected="$(for i in $(seq 1 32); do echo "value-$i"; done)"
 check "$expected" MGET "${keys[@]}"
 check $'value-7\n\nvalue-7\nvalue-30' MGET multi:7 multi:missing multi:7 multi:30
+# The server as a whole: the keys of all shards are counted.
+check "32" DBSIZE
+# (INFO lines end with a carriage return.)
+check $'# Keyspace\r\ndb0:keys=32,expires=0,avg_ttl=0\r' INFO keyspace
 check "32" DEL "${keys[@]}" multi:missing multi:1
+check "0" DBSIZE
+check $'# Keyspace\r' INFO keyspace
+check "ERR snapshots are disabled: the server was started without --snapshot-dir" BGSAVE
 check "$(for _ in $(seq 1 32); do echo; done)" MGET "${keys[@]}"
 
 # What redis-cli itself asks for when it starts in interactive mode.

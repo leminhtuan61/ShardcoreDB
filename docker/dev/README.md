@@ -54,9 +54,9 @@ The test program is
 
 - The stream follows from the seed alone, and the program prints the seed it used. It covers
   `GET`, `MGET`, `SET` with all its options, `SETEX`, `PSETEX`, `DEL`, `EXISTS`, `INCR`,
-  `INCRBY`, `DECR`, `DECRBY`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL` and
-  `PERSIST`, well-formed and malformed, on 32 keys, so that commands hit the same keys all
-  the time.
+  `INCRBY`, `DECR`, `DECRBY`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL`,
+  `PERSIST` and `DBSIZE`, well-formed and malformed, on 32 keys, so that commands hit the
+  same keys all the time.
 - Commands go out in pipelines of random length over several connections, one pipeline at a
   time, so both servers execute the same sequence. OverkillDB runs with 4 threads: most
   commands cross to another thread and multi-key commands are gathered from several.
@@ -69,6 +69,8 @@ The test program is
 - A reply to a command on a key that could expire while the command was under way is not
   held against either server, and the key is deleted on both afterwards. The same goes for
   `EXPIRE ... GT` and `LT` when the new deadline is within milliseconds of the old one.
+  `DBSIZE` is compared only when no key can be past its deadline and still held by a
+  server, which each server cleans up in its own time.
   The summary at the end says how many replies that were; a difference anywhere else stops
   the run with a report of the pipeline and both servers' replies.
 

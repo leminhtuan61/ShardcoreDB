@@ -47,7 +47,7 @@ jobs:
       - name: Unit and integration tests
         run: cargo test --package overkilldb --package overkilldb-spsc --locked
       - name: Integration tests (release build)
-        run: cargo test --package overkilldb --locked --release --test server --test multicore
+        run: cargo test --package overkilldb --locked --release --test server --test multicore --test snapshot
         env:
           # More random pipelines per server configuration than the default.
           OVERKILLDB_ORDERING_SEEDS: "100"
@@ -71,7 +71,10 @@ jobs:
 
   miri:
     # The two places with pointer arithmetic that can be exercised without a
-    # kernel: the ring between threads and the provided buffer ring.
+    # kernel: the ring between threads and the provided buffer ring. (The
+    # snapshot writer's unsafe code is the submission of io_uring requests,
+    # which needs a kernel; the snapshot tests of the integration job run
+    # it.)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
