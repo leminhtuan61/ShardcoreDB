@@ -17,9 +17,9 @@
 //! | [`ShardStore::expiry`] | `TTL`, `PTTL`, `EXISTS` |
 //!
 //! ```
-//! use overkilldb_storage::{HashMapStore, KeyExpiry, SetOptions, SetOutcome, ShardStore};
+//! use overkilldb_storage::{Engine, KeyExpiry, SetOptions, SetOutcome, ShardStore};
 //!
-//! let mut shard = HashMapStore::new();
+//! let mut shard = Engine::new();
 //! let now = 1_000; // milliseconds, read once per event-loop tick by the caller
 //!
 //! // SET lock:42 owner-a NX PX 250
@@ -64,18 +64,111 @@
 //!
 //! # Implementations
 //!
+//! * [`Engine`]: the real storage engine, described below.
 //! * [`HashMapStore`]: a small `HashMap`-backed implementation. It is the
-//!   reference model that other implementations are tested against, and a
-//!   perfectly usable store until the real engine is plugged in.
+//!   reference model that [`Engine`] is property-tested against.
+//!
+//! # The engine
+//!
+//! [`Engine`] is two structures, both owned by one shard and free of locks:
+//!
+//! ```text
+//!   hash index                               slab arena
+//!   directory ─► segments (Swiss tables)     1 MiB pages, one size class each
+//!                 slot = 1 B tag             ┌──────┬──────┬──────┬────
+//!                      + 8 B (window, ref) ─►│ item │ item │ free │ …
+//!                                            └──────┴──────┴──────┴────
+//! ```
+//!
+//! **Slab.** Items are stored in chunks of fixed size classes: every multiple
+//! of 8 from 16 to 64 bytes, then four classes per power of two up to 4096
+//! (80, 96, 112, 128, 160, …). A page belongs to one class; freed chunks are
+//! reused through a per-class free list threaded through the chunks, so a
+//! chunk has no header of its own. Items above 4096 bytes are allocated
+//! individually.
+//!
+//! **Index.** A directory, indexed by the top bits of the key's hash, points
+//! to segments; each segment is a small Swiss table of at most 4096 slots.
+//! A slot is one control byte (7-bit hash tag) plus one 8-byte word holding a
+//! 40-bit item reference and 24 more hash bits. A full segment first grows in
+//! place in steps of 1/8, then splits in two; neither touches any other
+//! segment, and both work from the hash bits stored in the slots without
+//! reading the keys.
+//!
+//! **Item layout.**
+//!
+//! ```text
+//! flags u8 | klen u8 | vlen u16 | version u32 | [deadline u64] | key | value
+//! ```
+//!
+//! The header is 8 bytes, plus 8 for the deadline when the key has one. Keys
+//! over 255 bytes or values over 65 535 bytes use a variant with 32-bit
+//! lengths (8 more bytes).
+//!
+//! ## Expiry deadlines
+//!
+//! The deadline is stored as an absolute `u64` in milliseconds, and only for
+//! keys that have one.
+//!
+//! * Resolution is one millisecond, as `SET … PX` needs.
+//! * The range is the whole `u64`: no maximum TTL, no per-shard epoch, no
+//!   rebasing of stored deadlines as time passes, and Unix timestamps from
+//!   `PXAT` are stored as they are.
+//! * The cost is 8 bytes for a key with a deadline and nothing for a key
+//!   without one. A 32-bit field would save 4 bytes but covers only 49.7 days
+//!   in milliseconds, which is too short for a store that accepts arbitrary
+//!   Redis TTLs, and a field of seconds cannot express `PX` at all.
+//!
+//! ## Memory per key
+//!
+//! For a 16-byte key and a 32-byte value with a deadline, the item is
+//! `8 + 8 + 16 + 32 = 64` bytes and fills a 64-byte chunk exactly. The index
+//! adds 9 bytes per slot at a load factor between 0.75 and 0.875, about 11
+//! bytes per key. Computed from the engine's own structures
+//! ([`Engine::memory_usage`]), not from process memory:
+//!
+//! | Keys | Bytes per key | of which slab | of which index |
+//! |---:|---:|---:|---:|
+//! | 1M | 76.13 | 65.01 | 11.12 |
+//! | 4M | 75.34 | 64.23 | 11.11 |
+//! | 10M | 75.01 | 64.07 | 10.94 |
+//! | 16M | 75.14 | 64.03 | 11.11 |
+//!
+//! Sampled every 250K keys from 1M to 16M, the cost stays between 74.56 and
+//! 76.13 bytes per key. It does not swing with the key count the way a table
+//! that doubles does, because segments grow in small steps and independently
+//! of each other. The slab column includes the one partly used page, which is
+//! why it approaches 64 as the key count grows. The same key without a
+//! deadline costs 8 bytes less.
+//!
+//! ## Not implemented yet
+//!
+//! * Expiry is only lazy. There is no background sweep, so a key that expires
+//!   and is never touched again keeps its memory. The index is built for one:
+//!   a sweep can walk it one segment at a time.
+//! * Slab pages are never returned to the allocator and never move between
+//!   size classes; freed chunks are only reused by items of the same class.
+//! * Emptied segments shrink in place but are not merged, and the directory
+//!   does not shrink.
+//! * The `version` field of the item header is reserved and always zero.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod engine;
+mod index;
+mod item;
 mod model;
+mod slab;
 
 #[cfg(test)]
 pub(crate) mod conformance;
+#[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
+mod proptests;
 
+pub use engine::{Engine, MemoryUsage};
 pub use model::HashMapStore;
 
 /// Longest accepted key, in bytes (512 MiB, the Redis limit for a bulk string).

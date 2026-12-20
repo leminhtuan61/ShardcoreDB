@@ -254,6 +254,10 @@ pub(crate) fn len_counts_keys(s: &mut impl ShardStore) {
 }
 
 pub(crate) fn length_limits(s: &mut impl ShardStore) {
+    // A 512 MiB buffer is too much for an interpreter.
+    if cfg!(miri) {
+        return;
+    }
     // One byte over each limit. The buffer is zeroed and never written to, so
     // the operating system does not actually back it with memory.
     let big = vec![0u8; MAX_KEY_LEN.max(MAX_VALUE_LEN) + 1];
