@@ -5,3 +5,7 @@ version = 4
 [[package]]
 name = "overkilldb"
 version = "0.0.0"
+
+[[package]]
+name = "overkilldb-storage"
+version = "0.0.0"
