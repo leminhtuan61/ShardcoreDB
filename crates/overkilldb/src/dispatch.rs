@@ -11,9 +11,9 @@
 //!   [`Batch`] bound for that thread, and a slot is reserved for its reply in
 //!   the connection's [`ReplyQueue`]. The owning thread executes it and sends
 //!   the reply back in a batch of its own.
-//! - `MGET` and multi-key `DEL` are split per key. Keys of this shard are
-//!   handled at once, the others travel as single-key operations, and the
-//!   connection's reply slot gathers the parts.
+//! - `MGET`, multi-key `DEL` and multi-key `EXISTS` are split per key. Keys
+//!   of this shard are handled at once, the others travel as single-key
+//!   operations, and the connection's reply slot gathers the parts.
 //!
 //! # Batches
 //!
@@ -35,8 +35,14 @@
 //! All operations on one key go to the same shard, so the commands a
 //! connection sends for one key take effect in the order it sent them, and
 //! each connection gets its replies in request order (see [`ReplyQueue`]).
-//! There is no ordering between shards: a multi-key command is not atomic,
-//! and other connections can observe some of its keys handled before others.
+//!
+//! There is no ordering between shards, so **a multi-key command is not
+//! atomic across shards**: each shard handles its keys when the operation
+//! reaches it, each at its own time. Other connections can observe an
+//! `MGET`, `DEL` or `EXISTS` half done (some keys deleted and others not
+//! yet, or values read at different moments), and a key that expires while
+//! the command is under way may count for one shard's part and not for
+//! another's. Within one shard the keys of a command are handled together.
 //!
 //! This module does no I/O and knows nothing about threads or rings: a batch
 //! is plain data, and the caller moves it. That keeps the routing testable on
@@ -45,10 +51,10 @@
 use std::ops::Range;
 
 use overkilldb_resp::{Parsed, Parser, Request, encode};
-use overkilldb_storage::ShardStore;
+use overkilldb_storage::{ShardStore, Sweep};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
-use crate::command::{self, Engine};
+use crate::command::{self, Command, Engine, Routing};
 use crate::replies::{Body, ReplyQueue};
 
 /// Seed of the hash that assigns keys to shards.
@@ -90,6 +96,8 @@ enum OpKind {
     MgetKey,
     /// One key of a `DEL`. The result says whether the key existed.
     DelKey,
+    /// One key of an `EXISTS`. The result says whether the key exists.
+    ExistsKey,
 }
 
 #[derive(Debug)]
@@ -104,7 +112,8 @@ struct Op {
 enum Outcome {
     /// Encoded reply bytes, in the batch's `data`.
     Bytes(Range<usize>),
-    Deleted(bool),
+    /// Whether the key counts towards the reply of a `DEL` or `EXISTS`.
+    Counted(bool),
 }
 
 #[derive(Debug)]
@@ -216,6 +225,12 @@ impl<S: ShardStore> Dispatcher<S> {
         self.engine.store()
     }
 
+    /// One step of the expiry sweep of this thread's shard; see
+    /// [`Engine::sweep`].
+    pub fn sweep(&mut self, budget: usize) -> Sweep {
+        self.engine.sweep(budget)
+    }
+
     /// Number of operations sent to other threads and not yet answered.
     pub fn awaiting(&self) -> usize {
         self.awaiting
@@ -244,32 +259,30 @@ impl<S: ShardStore> Dispatcher<S> {
         let Some(name) = request.name() else {
             return;
         };
-        let args = request.len();
-        // Only well-formed commands are routed by key; everything else,
-        // including arity errors, is answered here.
-        let single_key = (name.eq_ignore_ascii_case(b"GET") && args == 2)
-            || (name.eq_ignore_ascii_case(b"SET") && args >= 3)
-            || (name.eq_ignore_ascii_case(b"DEL") && args == 2);
-        if single_key {
-            let shard = shard_of(request.get(1).unwrap_or_default(), self.shards);
-            if shard == self.id {
-                self.engine.execute(request, queue.local());
-            } else {
-                let ticket = Ticket {
-                    conn,
-                    part: 0,
-                    slot: queue.pending(),
-                };
-                self.send(shard, OpKind::Command, ticket, raw);
+        let routing = match Command::parse(name) {
+            Some(command) => command.routing(request.len()),
+            None if name.eq_ignore_ascii_case(b"DEBUG") => {
+                return self.debug(queue.local(), request);
             }
-        } else if name.eq_ignore_ascii_case(b"MGET") && args >= 2 {
-            self.mget(conn, queue, request);
-        } else if name.eq_ignore_ascii_case(b"DEL") && args > 2 {
-            self.del(conn, queue, request);
-        } else if name.eq_ignore_ascii_case(b"DEBUG") {
-            self.debug(queue.local(), request);
-        } else {
-            self.engine.execute(request, queue.local());
+            None => Routing::Anywhere,
+        };
+        match routing {
+            // Includes arity errors and unknown commands.
+            Routing::Anywhere => self.engine.execute(request, queue.local()),
+            Routing::Key => {
+                let shard = shard_of(request.get(1).unwrap_or_default(), self.shards);
+                if shard == self.id {
+                    self.engine.execute(request, queue.local());
+                } else {
+                    let ticket = Ticket {
+                        conn,
+                        part: 0,
+                        slot: queue.pending(),
+                    };
+                    self.send(shard, OpKind::Command, ticket, raw);
+                }
+            }
+            Routing::EachKey => self.each_key(conn, queue, request),
         }
     }
 
@@ -278,46 +291,50 @@ impl<S: ShardStore> Dispatcher<S> {
         self.awaiting += 1;
     }
 
-    fn all_keys_are_local(&self, request: Request<'_, '_>) -> bool {
-        self.shards == 1
+    /// `MGET`, `DEL` or `EXISTS` with several keys: every key is handled by
+    /// the shard that owns it and the reply is put together from the parts.
+    ///
+    /// The command is **not atomic across shards**: each shard handles its
+    /// keys at its own time, in between whatever else it is doing. Other
+    /// connections can see some keys of a `DEL` gone and others still there,
+    /// and an `MGET` or `EXISTS` can combine states of different moments.
+    /// When all keys belong to this thread's shard the command is executed
+    /// in one go.
+    fn each_key(&mut self, conn: u32, queue: &mut ReplyQueue, request: Request<'_, '_>) {
+        let all_local = self.shards == 1
             || request
                 .args()
                 .skip(1)
-                .all(|key| shard_of(key, self.shards) == self.id)
-    }
-
-    fn mget(&mut self, conn: u32, queue: &mut ReplyQueue, request: Request<'_, '_>) {
-        if self.all_keys_are_local(request) {
+                .all(|key| shard_of(key, self.shards) == self.id);
+        if all_local {
             return self.engine.execute(request, queue.local());
         }
-        let slot = queue.mget(request.len() - 1);
+        let keys = request.len() - 1;
+        let name = request.name().unwrap_or_default();
+        let (kind, slot) = if name.eq_ignore_ascii_case(b"MGET") {
+            (OpKind::MgetKey, queue.mget(keys))
+        } else if name.eq_ignore_ascii_case(b"DEL") {
+            (OpKind::DelKey, queue.count(keys))
+        } else {
+            (OpKind::ExistsKey, queue.count(keys))
+        };
         for (part, key) in request.args().skip(1).enumerate() {
             let part = part as u32;
             let shard = shard_of(key, self.shards);
-            if shard == self.id {
-                self.element.clear();
-                self.engine.mget_element(key, &mut self.element);
-                queue.complete(slot, part, Body::Bytes(&self.element));
-            } else {
-                self.send(shard, OpKind::MgetKey, Ticket { conn, part, slot }, key);
+            if shard != self.id {
+                self.send(shard, kind, Ticket { conn, part, slot }, key);
+                continue;
             }
-        }
-    }
-
-    fn del(&mut self, conn: u32, queue: &mut ReplyQueue, request: Request<'_, '_>) {
-        if self.all_keys_are_local(request) {
-            return self.engine.execute(request, queue.local());
-        }
-        let slot = queue.del(request.len() - 1);
-        for (part, key) in request.args().skip(1).enumerate() {
-            let part = part as u32;
-            let shard = shard_of(key, self.shards);
-            if shard == self.id {
-                let deleted = self.engine.del_key(key);
-                queue.complete(slot, part, Body::Deleted(deleted));
-            } else {
-                self.send(shard, OpKind::DelKey, Ticket { conn, part, slot }, key);
-            }
+            let body = match kind {
+                OpKind::MgetKey => {
+                    self.element.clear();
+                    self.engine.mget_element(key, &mut self.element);
+                    Body::Bytes(&self.element)
+                }
+                OpKind::DelKey => Body::Counted(self.engine.del_key(key)),
+                _ => Body::Counted(self.engine.exists_key(key)),
+            };
+            queue.complete(slot, part, body);
         }
     }
 
@@ -325,11 +342,17 @@ impl<S: ShardStore> Dispatcher<S> {
     /// `DEBUG SHARD key`: the number of the shard (and thread) that owns
     /// `key`. Tools use the two to choose keys that are, or are not, local to
     /// a connection.
+    /// `DEBUG KEYS`: the number of keys stored in the shard of the thread
+    /// serving this connection, including expired keys that have not been
+    /// removed yet. Tests use it to watch the expiry sweep.
     fn debug(&self, out: &mut Vec<u8>, request: Request<'_, '_>) {
         match (request.get(1), request.len()) {
             (None, _) => command::wrong_arity(out, "debug"),
             (Some(sub), 2) if sub.eq_ignore_ascii_case(b"CORE") => {
                 encode::integer(out, self.id as i64);
+            }
+            (Some(sub), 2) if sub.eq_ignore_ascii_case(b"KEYS") => {
+                encode::integer(out, self.engine.store().len() as i64);
             }
             (Some(sub), 3) if sub.eq_ignore_ascii_case(b"SHARD") => {
                 let key = request.get(2).unwrap_or_default();
@@ -355,7 +378,7 @@ impl<S: ShardStore> Dispatcher<S> {
         for reply in &batch.replies {
             let body = match &reply.outcome {
                 Outcome::Bytes(bytes) => Body::Bytes(&batch.data[bytes.clone()]),
-                Outcome::Deleted(deleted) => Body::Deleted(*deleted),
+                Outcome::Counted(counted) => Body::Counted(*counted),
             };
             deliver(reply.ticket, body);
         }
@@ -380,7 +403,8 @@ impl<S: ShardStore> Dispatcher<S> {
                     self.engine.mget_element(bytes, &mut back.data);
                     Outcome::Bytes(start..back.data.len())
                 }
-                OpKind::DelKey => Outcome::Deleted(self.engine.del_key(bytes)),
+                OpKind::DelKey => Outcome::Counted(self.engine.del_key(bytes)),
+                OpKind::ExistsKey => Outcome::Counted(self.engine.exists_key(bytes)),
             };
             back.replies.push(Reply {
                 ticket: op.ticket,
@@ -554,6 +578,75 @@ mod tests {
     }
 
     #[test]
+    fn exists_is_split_per_key_and_counts_duplicates() {
+        let keys = keys_by_shard(3);
+        let mut d: Vec<_> = (0..3)
+            .map(|id| Dispatcher::new(id, 3, HashMapStore::new()))
+            .collect();
+        let mut queue = ReplyQueue::new();
+        let [a, b, c] = [&keys[0][0], &keys[1][0], &keys[2][0]].map(|key| key.as_bytes());
+        let missing = keys[1][1].as_bytes();
+        let (d0, rest) = d.split_first_mut().unwrap();
+        let (d1, rest) = rest.split_first_mut().unwrap();
+        let d2 = &mut rest[0];
+
+        for key in [a, b, c] {
+            dispatch(d0, &mut queue, &[b"SET", key, b"v"]);
+        }
+        dispatch(d0, &mut queue, &[b"EXISTS", a, b, missing, c, b, a, a]);
+        dispatch(d0, &mut queue, &[b"exists", b]);
+        dispatch(d0, &mut queue, &[b"EXISTS", missing, missing]);
+        assert_eq!(d0.awaiting(), 2 + 4 + 1 + 2);
+        for other in [d1, d2] {
+            hand_over(d0, other, &mut queue);
+            hand_over(other, d0, &mut queue);
+        }
+        assert_eq!(ready(&mut queue), "+OK\r\n+OK\r\n+OK\r\n:6\r\n:1\r\n:0\r\n");
+        assert!(queue.is_settled());
+        assert_eq!(d0.awaiting(), 0);
+    }
+
+    #[test]
+    fn single_key_commands_are_executed_by_the_owning_shard() {
+        let keys = keys_by_shard(2);
+        let mut d0 = Dispatcher::new(0, 2, HashMapStore::new());
+        let mut d1 = Dispatcher::new(1, 2, HashMapStore::new());
+        d0.set_now_ms(1_000_000);
+        d1.set_now_ms(1_000_000);
+        let mut queue = ReplyQueue::new();
+        let k = keys[1][0].as_bytes();
+        let commands: [&[&[u8]]; 14] = [
+            &[b"INCR", k],
+            &[b"INCRBY", k, b"41"],
+            &[b"DECR", k],
+            &[b"DECRBY", k, b"1"],
+            &[b"TTL", k],
+            &[b"EXPIRE", k, b"100"],
+            &[b"PTTL", k],
+            &[b"PERSIST", k],
+            &[b"SETEX", k, b"10", b"v"],
+            &[b"TTL", k],
+            &[b"PSETEX", k, b"10", b"w"],
+            &[b"PEXPIREAT", k, b"2000000", b"GT"],
+            &[b"EXISTS", k],
+            &[b"MGET", k],
+        ];
+        for command in commands {
+            dispatch(&mut d0, &mut queue, command);
+        }
+        assert_eq!(d0.awaiting(), commands.len());
+        assert_eq!(d0.store().len(), 0);
+        hand_over(&mut d0, &mut d1, &mut queue);
+        hand_over(&mut d1, &mut d0, &mut queue);
+        assert_eq!(
+            ready(&mut queue),
+            ":1\r\n:42\r\n:41\r\n:40\r\n:-1\r\n:1\r\n:100000\r\n:1\r\n+OK\r\n:10\r\n\
+             +OK\r\n:1\r\n:1\r\n*1\r\n$1\r\nw\r\n"
+        );
+        assert_eq!((d0.store().len(), d1.store().len()), (0, 1));
+    }
+
+    #[test]
     fn multi_key_commands_on_one_shard_need_no_round_trip() {
         let keys = keys_by_shard(2);
         let mut d0 = Dispatcher::new(0, 2, HashMapStore::new());
@@ -561,9 +654,13 @@ mod tests {
         let [a, b] = [&keys[0][0], &keys[0][1]].map(|key| key.as_bytes());
         dispatch(&mut d0, &mut queue, &[b"SET", a, b"1"]);
         dispatch(&mut d0, &mut queue, &[b"MGET", a, b]);
+        dispatch(&mut d0, &mut queue, &[b"EXISTS", a, b, a]);
         dispatch(&mut d0, &mut queue, &[b"DEL", a, b]);
         assert_eq!(d0.awaiting(), 0);
-        assert_eq!(ready(&mut queue), "+OK\r\n*2\r\n$1\r\n1\r\n$-1\r\n:1\r\n");
+        assert_eq!(
+            ready(&mut queue),
+            "+OK\r\n*2\r\n$1\r\n1\r\n$-1\r\n:2\r\n:1\r\n"
+        );
     }
 
     #[test]
@@ -579,8 +676,14 @@ mod tests {
         dispatch(&mut d0, &mut queue, &[b"MGET"]);
         dispatch(&mut d0, &mut queue, &[b"NOPE", remote]);
         dispatch(&mut d0, &mut queue, &[]);
+        dispatch(&mut d0, &mut queue, &[b"EXISTS"]);
+        dispatch(&mut d0, &mut queue, &[b"INCR", remote, remote]);
+        dispatch(&mut d0, &mut queue, &[b"INCRBY", remote]);
+        dispatch(&mut d0, &mut queue, &[b"EXPIRE", remote]);
+        dispatch(&mut d0, &mut queue, &[b"TTL"]);
+        dispatch(&mut d0, &mut queue, &[b"SETEX", remote, b"1"]);
         assert_eq!(d0.awaiting(), 0);
-        assert_eq!(ready(&mut queue).matches("-ERR").count(), 6);
+        assert_eq!(ready(&mut queue).matches("-ERR").count(), 12);
     }
 
     #[test]
@@ -592,7 +695,7 @@ mod tests {
         dispatch(
             &mut d0,
             &mut queue,
-            &[b"SET", keys[1][0].as_bytes(), b"v", b"KEEPTTL"],
+            &[b"SET", keys[1][0].as_bytes(), b"v", b"GET"],
         );
         hand_over(&mut d0, &mut d1, &mut queue);
         hand_over(&mut d1, &mut d0, &mut queue);
@@ -616,11 +719,12 @@ mod tests {
             &mut queue,
             &[b"DEBUG", b"SHARD", keys[0][1].as_bytes()],
         );
+        dispatch(&mut d2, &mut queue, &[b"DEBUG", b"KEYS"]);
         dispatch(&mut d2, &mut queue, &[b"DEBUG", b"SLEEP", b"1"]);
         dispatch(&mut d2, &mut queue, &[b"DEBUG"]);
         assert_eq!(
             ready(&mut queue),
-            ":2\r\n:3\r\n:0\r\n\
+            ":2\r\n:3\r\n:0\r\n:0\r\n\
              -ERR unknown subcommand 'SLEEP'. Try DEBUG HELP.\r\n\
              -ERR wrong number of arguments for 'debug' command\r\n"
         );
