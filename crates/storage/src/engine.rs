@@ -4,7 +4,8 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::index::{Cursor, Index, IndexConfig, Pos};
 use crate::item::{self, Item};
-use crate::slab::{DEFAULT_PAGE_SIZE, ItemRef, Slab};
+use crate::slab::{ALLOC_OVERHEAD, DEFAULT_PAGE_SIZE, ItemRef, Slab};
+use crate::snapshot::encode_record;
 use crate::{
     KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
     check_lengths, is_expired,
@@ -36,6 +37,35 @@ pub struct Engine {
     expiring: usize,
     /// Holds a copy of a value while its item is rewritten.
     scratch: Vec<u8>,
+    /// The snapshot being taken, if any.
+    snapshot: Option<Box<Snapshot>>,
+    /// Number of the last snapshot; segments carry the number of the last
+    /// one that serialized them.
+    epoch: u16,
+}
+
+/// A snapshot in progress; see [`Engine::snapshot_begin`].
+struct Snapshot {
+    /// A segment whose epoch equals this has been serialized.
+    epoch: u16,
+    /// The moment the snapshot shows. Keys expired by then are left out.
+    start_ms: u64,
+    /// The walk has dealt with every segment below this one.
+    next: u32,
+    /// Records serialized and not yet taken by the caller.
+    buffer: Vec<u8>,
+    /// Records serialized so far.
+    records: u64,
+}
+
+/// What one [`Engine::snapshot_step`] left to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotProgress {
+    /// Some segments have not been serialized yet.
+    Walking,
+    /// Every key of the snapshot has been serialized. What the caller has
+    /// not taken yet is in the buffer.
+    Complete,
 }
 
 /// Where the memory of an [`Engine`] goes, in bytes.
@@ -53,12 +83,16 @@ pub struct MemoryUsage {
     pub large: usize,
     /// The hash index: directory and segments.
     pub index: usize,
+    /// The buffer of a snapshot in progress: records serialized and not yet
+    /// taken with [`Engine::snapshot_swap_buffer`]. Zero when no snapshot
+    /// is being taken.
+    pub snapshot: usize,
 }
 
 impl MemoryUsage {
     /// Sum of all parts.
     pub const fn total(&self) -> usize {
-        self.slab + self.large + self.index
+        self.slab + self.large + self.index + self.snapshot
     }
 }
 
@@ -112,6 +146,8 @@ impl Engine {
             cursor: Cursor::default(),
             expiring: 0,
             scratch: Vec::new(),
+            snapshot: None,
+            epoch: 0,
         }
     }
 
@@ -121,11 +157,182 @@ impl Engine {
             slab: self.slab.page_bytes(),
             large: self.slab.large_bytes(),
             index: self.index.memory_bytes() + size_of::<Self>() + self.scratch.capacity(),
+            snapshot: self.snapshot.as_ref().map_or(0, |snapshot| {
+                size_of::<Snapshot>() + snapshot.buffer.capacity() + 2 * ALLOC_OVERHEAD
+            }),
+        }
+    }
+
+    /// Starts a snapshot: a consistent image of every key that is live at
+    /// `now_ms`, produced a piece at a time while the engine stays in use.
+    ///
+    /// # How it works
+    ///
+    /// The image is a stream of records (see [`snapshot`](crate::snapshot))
+    /// that the engine appends to a buffer. The index is walked one segment
+    /// at a time by [`snapshot_step`](Self::snapshot_step). Every segment
+    /// remembers the number of the last snapshot that serialized it, and
+    /// before any operation changes a segment that this snapshot has not
+    /// serialized yet (writing, overwriting or deleting a key, changing its
+    /// deadline, removing an expired key on a read or in a sweep, and with
+    /// them the growth, shrinking or split of the segment), the whole
+    /// segment is serialized first. Then the operation proceeds. So every
+    /// segment is serialized exactly once, in the state it had when the
+    /// snapshot began, and the stream holds **exactly the keys that were
+    /// live at `now_ms`, each once, with the value and deadline it had at
+    /// that moment**, whatever happens to them while the snapshot is under
+    /// way. A key whose deadline had passed at `now_ms` is left out.
+    ///
+    /// Nothing is copied aside for this and no key pays for it: the number
+    /// lives in the padding of the segment header.
+    ///
+    /// # Memory
+    ///
+    /// The only memory a snapshot needs is the buffer, reported as
+    /// [`MemoryUsage::snapshot`]. A walk step adds whole segments until its
+    /// budget is used up, and one operation adds at most the segment it is
+    /// about to change (a sweep step: the segments it visits). The caller
+    /// keeps the buffer small by taking its contents with
+    /// [`snapshot_swap_buffer`](Self::snapshot_swap_buffer): if it does so
+    /// whenever [`snapshot_buffered`](Self::snapshot_buffered) exceeds some
+    /// limit, before the next operation, the buffer never holds more than
+    /// that limit plus the records of the segments one operation touches,
+    /// however large the store is.
+    ///
+    /// # Protocol
+    ///
+    /// 1. `snapshot_begin(now_ms)`.
+    /// 2. Call `snapshot_step` until it returns
+    ///    [`SnapshotProgress::Complete`], taking the buffer whenever it
+    ///    suits. Operations on the engine may be freely interleaved.
+    /// 3. Take the rest of the buffer, then
+    ///    [`snapshot_end`](Self::snapshot_end).
+    ///
+    /// Calling `snapshot_end` earlier abandons the snapshot.
+    ///
+    /// # Panics
+    ///
+    /// If a snapshot is already in progress.
+    pub fn snapshot_begin(&mut self, now_ms: u64) {
+        assert!(self.snapshot.is_none(), "a snapshot is already in progress");
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            // The numbers have wrapped around: a segment last serialized
+            // 65536 snapshots ago must not pass for one of this snapshot.
+            self.index.reset_epochs(0);
+            self.epoch = 1;
+        }
+        self.snapshot = Some(Box::new(Snapshot {
+            epoch: self.epoch,
+            start_ms: now_ms,
+            next: 0,
+            buffer: Vec::new(),
+            records: 0,
+        }));
+    }
+
+    /// `true` between [`snapshot_begin`](Self::snapshot_begin) and
+    /// [`snapshot_end`](Self::snapshot_end).
+    pub fn snapshot_active(&self) -> bool {
+        self.snapshot.is_some()
+    }
+
+    /// Serializes segments the snapshot has not serialized yet, in index
+    /// order, until about `budget` slots have been dealt with. At least one
+    /// segment is serialized per call, and a segment is never split between
+    /// calls, so a call can exceed the budget by one segment (4096 slots
+    /// with the default configuration).
+    ///
+    /// # Panics
+    ///
+    /// If no snapshot is in progress.
+    pub fn snapshot_step(&mut self, budget: usize) -> SnapshotProgress {
+        let Self {
+            index,
+            slab,
+            snapshot,
+            ..
+        } = self;
+        let snapshot = snapshot.as_mut().expect("no snapshot is in progress");
+        let mut left = budget.max(1);
+        while left > 0 && (snapshot.next as usize) < index.segment_count() {
+            let segment = snapshot.next;
+            if index.segment_epoch(segment) == snapshot.epoch {
+                // Serialized earlier, ahead of a change. Skipping still
+                // counts, so that a call is bounded even then.
+                left -= 1;
+            } else {
+                left = left.saturating_sub(index.segment_slots(segment));
+                serialize_segment(index, slab, snapshot, segment);
+            }
+            snapshot.next += 1;
+        }
+        // Segments are only ever added by a split, at the end, and inherit
+        // the number of the segment they were split from. A split is part of
+        // an insertion, which serializes that segment first, so a segment
+        // that appears behind the walk never needs serializing.
+        if snapshot.next as usize == index.segment_count() {
+            SnapshotProgress::Complete
+        } else {
+            SnapshotProgress::Walking
+        }
+    }
+
+    /// Number of bytes in the snapshot buffer; 0 if no snapshot is in
+    /// progress.
+    #[inline]
+    pub fn snapshot_buffered(&self) -> usize {
+        self.snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.buffer.len())
+    }
+
+    /// Number of records serialized since the snapshot began; 0 if no
+    /// snapshot is in progress.
+    pub fn snapshot_records(&self) -> u64 {
+        self.snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.records)
+    }
+
+    /// Exchanges the snapshot buffer with `buffer`: the caller gets the
+    /// records serialized since the last exchange, and the engine goes on
+    /// appending to what it was given.
+    ///
+    /// The buffer always holds whole records. Bytes that are already in the
+    /// buffer handed in are left alone and stay in front of the records
+    /// appended later, which lets the caller reserve room for a header of
+    /// its own; they count towards
+    /// [`snapshot_buffered`](Self::snapshot_buffered).
+    ///
+    /// # Panics
+    ///
+    /// If no snapshot is in progress.
+    pub fn snapshot_swap_buffer(&mut self, buffer: &mut Vec<u8>) {
+        let snapshot = self.snapshot.as_mut().expect("no snapshot is in progress");
+        std::mem::swap(&mut snapshot.buffer, buffer);
+    }
+
+    /// Ends the snapshot and frees its buffer, whether the walk is complete
+    /// or not. Does nothing if no snapshot is in progress.
+    pub fn snapshot_end(&mut self) {
+        self.snapshot = None;
+    }
+
+    /// Serializes `segment` if a snapshot is in progress and has not done so
+    /// yet. Called before every change to a segment.
+    #[inline]
+    fn touch(&mut self, segment: u32) {
+        if let Some(snapshot) = &mut self.snapshot
+            && self.index.segment_epoch(segment) != snapshot.epoch
+        {
+            serialize_segment(&mut self.index, &self.slab, snapshot, segment);
         }
     }
 
     /// Removes the entry at `pos` and releases its item.
     fn remove(&mut self, pos: Pos, item_ref: ItemRef) {
+        self.touch(pos.segment());
         let item = Item::parse(self.slab.bytes(item_ref));
         let size = item.size();
         self.expiring -= usize::from(item.deadline_ms().is_some());
@@ -143,6 +350,7 @@ impl Engine {
         value: &[u8],
         deadline_ms: Option<u64>,
     ) {
+        self.touch(pos.segment());
         let old = Item::parse(self.slab.bytes(old_ref));
         let old_size = old.size();
         self.expiring -= usize::from(old.deadline_ms().is_some());
@@ -220,6 +428,9 @@ impl ShardStore for Engine {
                 let new_ref = self.slab.alloc(size);
                 item::write(self.slab.bytes_mut(new_ref), key, value, deadline_ms);
                 self.expiring += usize::from(deadline_ms.is_some());
+                // The new item is not in the index yet, so a snapshot that
+                // serializes the segment now does not see it.
+                self.touch(self.index.segment_for(hash));
                 let slab = &self.slab;
                 self.index.insert(hash, new_ref, |item| {
                     hash_key(Item::parse(slab.bytes(item)).key())
@@ -250,6 +461,7 @@ impl ShardStore for Engine {
         match (item.deadline_ms(), deadline_ms) {
             (None, None) => {}
             (Some(_), Some(deadline_ms)) => {
+                self.touch(pos.segment());
                 item::set_deadline(self.slab.bytes_mut(item_ref), deadline_ms);
             }
             _ => {
@@ -277,27 +489,42 @@ impl ShardStore for Engine {
                 pass_completed: true,
             };
         }
-        let Self {
-            index,
-            slab,
-            cursor,
-            expiring,
-            ..
-        } = self;
-        let step = index.sweep(cursor, budget, |item_ref| {
-            let item = Item::parse(slab.bytes(item_ref));
-            let expired = item.deadline_ms().is_some_and(|d| is_expired(d, now_ms));
-            if expired {
-                let size = item.size();
-                slab.free(item_ref, size);
-                *expiring -= 1;
+        // While a snapshot is being taken the sweep goes one segment at a
+        // time, so that each can be serialized before keys are removed from
+        // it. Otherwise the first round takes the whole budget.
+        let by_segment = self.snapshot.is_some();
+        let mut swept = Sweep::default();
+        let mut left = budget.max(1);
+        while left > 0 && !swept.pass_completed {
+            if by_segment {
+                self.touch(self.index.sweep_segment(&self.cursor));
             }
-            expired
-        });
-        Sweep {
-            removed: step.removed,
-            pass_completed: step.wrapped,
+            let Self {
+                index,
+                slab,
+                cursor,
+                expiring,
+                ..
+            } = self;
+            let step = index.sweep(cursor, left, by_segment, |item_ref| {
+                let item = Item::parse(slab.bytes(item_ref));
+                let expired = item.deadline_ms().is_some_and(|d| is_expired(d, now_ms));
+                if expired {
+                    let size = item.size();
+                    slab.free(item_ref, size);
+                    *expiring -= 1;
+                }
+                expired
+            });
+            swept.removed += step.removed;
+            swept.pass_completed = step.wrapped;
+            left = if by_segment {
+                left.saturating_sub(step.visited)
+            } else {
+                0
+            };
         }
+        swept
     }
 
     fn expiring(&self) -> usize {
@@ -319,8 +546,30 @@ impl ShardStore for Engine {
     }
 }
 
+/// Appends the keys of `segment` that are live at the snapshot's start to
+/// its buffer and marks the segment as serialized.
+fn serialize_segment(index: &mut Index, slab: &Slab, snapshot: &mut Snapshot, segment: u32) {
+    for item_ref in index.segment_items(segment) {
+        let item = Item::parse(slab.bytes(item_ref));
+        let deadline_ms = item.deadline_ms();
+        if deadline_ms.is_some_and(|d| is_expired(d, snapshot.start_ms)) {
+            continue;
+        }
+        encode_record(&mut snapshot.buffer, item.key(), item.value(), deadline_ms);
+        snapshot.records += 1;
+    }
+    index.set_segment_epoch(segment, snapshot.epoch);
+}
+
 #[cfg(test)]
 impl Engine {
+    /// The number of the last snapshot, so that tests can bring it close to
+    /// the point where it wraps around.
+    pub(crate) fn set_snapshot_epoch(&mut self, epoch: u16) {
+        assert!(self.snapshot.is_none());
+        self.epoch = epoch;
+    }
+
     /// Verifies the invariants that tie the index and the slab together, on
     /// top of the index's own.
     pub(crate) fn check_invariants(&self) {

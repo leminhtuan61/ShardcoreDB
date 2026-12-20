@@ -46,6 +46,17 @@ impl HashMapStore {
     }
 }
 
+#[cfg(test)]
+impl HashMapStore {
+    /// Every key the model holds, expired or not, with its value and
+    /// deadline.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&[u8], &[u8], Option<u64>)> {
+        self.map
+            .iter()
+            .map(|(key, entry)| (&**key, &*entry.value, entry.deadline_ms))
+    }
+}
+
 impl ShardStore for HashMapStore {
     fn get(&mut self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
         self.purge_if_expired(key, now_ms);

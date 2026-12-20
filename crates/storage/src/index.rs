@@ -61,6 +61,15 @@
 //! segment after segment, and removes the entries its caller declares dead.
 //! A [`Cursor`] remembers where the next call continues. It is how expired
 //! keys that nobody asks for are found, without any structure on the side.
+//!
+//! # Snapshots
+//!
+//! Every segment carries a 16-bit *snapshot epoch*: the number of the last
+//! snapshot that has serialized it. The index only stores the number and
+//! keeps it across rebuilds and splits (both halves of a split inherit it);
+//! what it means is up to the engine, which serializes a segment before the
+//! first change made to it while a snapshot is running. The field fits in
+//! the padding of the segment header, so it costs no memory.
 
 use crate::slab::{ALLOC_OVERHEAD, ItemRef};
 
@@ -186,10 +195,13 @@ struct Segment {
     depth: u8,
     /// First hash bit covered by the windows stored in this segment.
     base: u8,
+    /// The last snapshot that serialized this segment; see the module
+    /// documentation.
+    epoch: u16,
 }
 
 impl Segment {
-    fn new(groups: u32, depth: u8, base: u8) -> Self {
+    fn new(groups: u32, depth: u8, base: u8, epoch: u16) -> Self {
         let groups_usize = groups as usize;
         let mut words = vec![0u64; groups_usize * (1 + GROUP)].into_boxed_slice();
         words[..groups_usize].fill(u64::MAX); // every control byte EMPTY
@@ -200,6 +212,7 @@ impl Segment {
             tombstones: 0,
             depth,
             base,
+            epoch,
         }
     }
 
@@ -332,7 +345,7 @@ impl Segment {
     /// A copy of this segment with a different number of groups and no
     /// tombstones. Uses only the stored tags and windows.
     fn rebuilt(&self, groups: u32) -> Self {
-        let mut new = Self::new(groups, self.depth, self.base);
+        let mut new = Self::new(groups, self.depth, self.base, self.epoch);
         for (tag, window, item) in self.entries() {
             new.insert(tag, window, item);
         }
@@ -362,6 +375,8 @@ pub(crate) struct Cursor {
 pub(crate) struct SweepStep {
     /// Entries removed.
     pub(crate) removed: usize,
+    /// Slots looked at.
+    pub(crate) visited: usize,
     /// The call reached the end of the last segment; the next one starts a
     /// new pass at the first segment.
     pub(crate) wrapped: bool,
@@ -372,6 +387,14 @@ pub(crate) struct SweepStep {
 pub(crate) struct Pos {
     segment: u32,
     slot: u32,
+}
+
+impl Pos {
+    /// The segment the entry is in.
+    #[inline]
+    pub(crate) fn segment(&self) -> u32 {
+        self.segment
+    }
 }
 
 pub(crate) struct Index {
@@ -389,7 +412,7 @@ impl Index {
         Self {
             config,
             directory: vec![0],
-            segments: vec![Segment::new(config.min_groups, 0, 0)],
+            segments: vec![Segment::new(config.min_groups, 0, 0, 0)],
             global_depth: 0,
             len: 0,
         }
@@ -462,10 +485,15 @@ impl Index {
     /// `dead` is called once per occupied slot visited. An entry it returns
     /// `true` for is gone from the index when the call returns, so `dead` is
     /// the place to release the item.
+    ///
+    /// With `one_segment` the call also ends at the end of the segment the
+    /// cursor is in ([`sweep_segment`](Self::sweep_segment)), so that the
+    /// caller can do something about each segment before it is swept.
     pub(crate) fn sweep(
         &mut self,
         cursor: &mut Cursor,
         budget: usize,
+        one_segment: bool,
         mut dead: impl FnMut(ItemRef) -> bool,
     ) -> SweepStep {
         let mut step = SweepStep::default();
@@ -491,6 +519,7 @@ impl Index {
                 }
             }
             groups_left -= last - first;
+            step.visited += (last - first) * GROUP;
             step.removed += removed;
             self.len -= removed;
 
@@ -509,8 +538,63 @@ impl Index {
                 step.wrapped = true;
                 break;
             }
+            if one_segment {
+                break;
+            }
         }
         step
+    }
+
+    /// The segment the next [`sweep`](Self::sweep) with this cursor starts
+    /// in.
+    pub(crate) fn sweep_segment(&self, cursor: &Cursor) -> u32 {
+        if cursor.segment as usize >= self.segments.len() {
+            0
+        } else {
+            cursor.segment
+        }
+    }
+
+    /// The segment that holds, or would hold, the entries with this hash.
+    #[inline]
+    pub(crate) fn segment_for(&self, hash: u64) -> u32 {
+        self.segment_of(hash) as u32
+    }
+
+    /// Number of segments. Segments are the unit a background pass (expiry
+    /// sweeps, snapshots) walks one at a time; new ones are only ever added
+    /// at the end.
+    pub(crate) fn segment_count(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// Number of slots of a segment, occupied or not.
+    pub(crate) fn segment_slots(&self, segment: u32) -> usize {
+        self.segments[segment as usize].groups as usize * GROUP
+    }
+
+    /// The snapshot epoch of a segment; see the module documentation.
+    #[inline]
+    pub(crate) fn segment_epoch(&self, segment: u32) -> u16 {
+        self.segments[segment as usize].epoch
+    }
+
+    pub(crate) fn set_segment_epoch(&mut self, segment: u32, epoch: u16) {
+        self.segments[segment as usize].epoch = epoch;
+    }
+
+    /// Sets the snapshot epoch of every segment.
+    pub(crate) fn reset_epochs(&mut self, epoch: u16) {
+        for segment in &mut self.segments {
+            segment.epoch = epoch;
+        }
+    }
+
+    /// The items of one segment, in slot order.
+    pub(crate) fn segment_items(&self, segment: u32) -> impl Iterator<Item = ItemRef> + '_ {
+        self.segments[segment as usize]
+            .entries()
+            .map(|(_, _, item)| ItemRef::from_raw(item))
     }
 
     /// Gives memory back when a segment is less than a quarter full.
@@ -546,6 +630,9 @@ impl Index {
         let depth = old_depth + 1;
         let rebase = depth - old.base > config.max_rel_depth;
         let base = if rebase { depth } else { old.base };
+        // Whatever snapshot has serialized the segment has serialized the
+        // entries of both halves.
+        let epoch = old.epoch;
 
         let mut halves: [Vec<(u8, u32, u64)>; 2] = [
             Vec::with_capacity(old.items as usize),
@@ -567,7 +654,7 @@ impl Index {
         let [low, high] = halves.map(|entries| {
             let groups =
                 groups_for(entries.len() as u32).clamp(config.min_groups, config.max_groups);
-            let mut segment = Segment::new(groups, depth, base);
+            let mut segment = Segment::new(groups, depth, base, epoch);
             for (tag, window, item) in entries {
                 segment.insert(tag, window, item);
             }
@@ -599,13 +686,6 @@ impl Index {
                 .map(Segment::memory_bytes)
                 .sum::<usize>()
             + 2 * ALLOC_OVERHEAD
-    }
-
-    /// Number of segments. Segments are the unit a background pass (expiry
-    /// sweeps, snapshots) can walk one at a time.
-    #[cfg(test)]
-    pub(crate) fn segment_count(&self) -> usize {
-        self.segments.len()
     }
 
     /// Verifies every structural invariant; `rehash` returns the hash of a
@@ -899,7 +979,7 @@ mod tests {
     ) -> Vec<u64> {
         let mut visited = Vec::new();
         loop {
-            let step = h.index.sweep(cursor, budget, |item| {
+            let step = h.index.sweep(cursor, budget, false, |item| {
                 visited.push(item.raw());
                 dead(item.raw())
             });
@@ -956,7 +1036,7 @@ mod tests {
         let mut cursor = Cursor::default();
         for budget in [1usize, 8, 9, 100, 1024] {
             let mut seen = 0;
-            h.index.sweep(&mut cursor, budget, |_| {
+            h.index.sweep(&mut cursor, budget, false, |_| {
                 seen += 1;
                 false
             });
@@ -978,7 +1058,7 @@ mod tests {
                 // Sweep away everything below a moving threshold.
                 let threshold = id / 2;
                 let mut dead = Vec::new();
-                let step = h.index.sweep(&mut cursor, 24, |item| {
+                let step = h.index.sweep(&mut cursor, 24, false, |item| {
                     let is_dead = item.raw() < threshold;
                     if is_dead {
                         dead.push(item.raw());
@@ -1006,6 +1086,57 @@ mod tests {
         sweep_pass(&mut h, &mut cursor, 24, |id| id < n);
         h.check(n);
         assert_eq!(h.index.len(), 0);
+    }
+
+    #[test]
+    fn the_snapshot_epoch_costs_no_memory_and_survives_rebuilds_and_splits() {
+        // The epoch lives in what used to be padding.
+        assert_eq!(size_of::<Segment>(), 32);
+
+        let mut h = Harness::new(TINY, mix);
+        h.index.reset_epochs(7);
+        for id in 0..300 {
+            h.insert(id);
+        }
+        assert!(h.index.segment_count() > 4);
+        for segment in 0..h.index.segment_count() as u32 {
+            assert_eq!(h.index.segment_epoch(segment), 7);
+        }
+        h.index.set_segment_epoch(1, 8);
+        for id in 0..300 {
+            h.remove(id);
+        }
+        assert_eq!(h.index.segment_epoch(1), 8);
+        assert_eq!(h.index.segment_epoch(0), 7);
+    }
+
+    #[test]
+    fn a_sweep_can_stop_at_every_segment_boundary() {
+        let mut h = Harness::new(TINY, mix);
+        for id in 0..500 {
+            h.insert(id);
+        }
+        let mut cursor = Cursor::default();
+        let mut segments = Vec::new();
+        let mut visited = Vec::new();
+        loop {
+            let segment = h.index.sweep_segment(&cursor);
+            let step = h.index.sweep(&mut cursor, usize::MAX / 2, true, |item| {
+                visited.push(item.raw());
+                false
+            });
+            assert_eq!(step.visited, h.index.segment_slots(segment));
+            segments.push(segment);
+            if step.wrapped {
+                break;
+            }
+        }
+        assert_eq!(
+            segments,
+            (0..h.index.segment_count() as u32).collect::<Vec<_>>()
+        );
+        visited.sort_unstable();
+        assert_eq!(visited, (0..500).collect::<Vec<_>>());
     }
 
     #[test]
