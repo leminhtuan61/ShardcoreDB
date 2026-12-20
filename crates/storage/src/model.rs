@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError,
+    KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
     check_lengths, is_expired,
 };
 
@@ -77,6 +77,7 @@ impl ShardStore for HashMapStore {
             deadline_ms: match options.expiry {
                 SetExpiry::Never => None,
                 SetExpiry::At(deadline_ms) => Some(deadline_ms),
+                SetExpiry::Keep => self.map.get(key).and_then(|e| e.deadline_ms),
             },
         };
         self.map.insert(key.into(), entry);
@@ -100,6 +101,37 @@ impl ShardStore for HashMapStore {
                 ..
             }) => KeyExpiry::At(*deadline_ms),
         }
+    }
+
+    fn set_expiry(&mut self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> bool {
+        self.purge_if_expired(key, now_ms);
+        let Some(entry) = self.map.get_mut(key) else {
+            return false;
+        };
+        match expiry {
+            SetExpiry::Never => entry.deadline_ms = None,
+            SetExpiry::At(deadline_ms) => entry.deadline_ms = Some(deadline_ms),
+            SetExpiry::Keep => {}
+        }
+        true
+    }
+
+    /// The model does not sweep in steps: every call removes all expired
+    /// keys, whatever the budget.
+    fn sweep(&mut self, _budget: usize, now_ms: u64) -> Sweep {
+        let before = self.map.len();
+        self.map.retain(|_, entry| !entry.is_expired(now_ms));
+        Sweep {
+            removed: before - self.map.len(),
+            pass_completed: true,
+        }
+    }
+
+    fn expiring(&self) -> usize {
+        self.map
+            .values()
+            .filter(|entry| entry.deadline_ms.is_some())
+            .count()
     }
 
     fn len(&self) -> usize {

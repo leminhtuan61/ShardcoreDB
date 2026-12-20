@@ -90,6 +90,13 @@ pub(crate) fn write(buf: &mut [u8], key: &[u8], value: &[u8], deadline_ms: Optio
     buf[at..at + value.len()].copy_from_slice(value);
 }
 
+/// Replaces the deadline of the item at the start of `buf`, which must
+/// already have one.
+pub(crate) fn set_deadline(buf: &mut [u8], deadline_ms: u64) {
+    debug_assert!(buf[0] & FLAG_DEADLINE != 0);
+    buf[BASE_HEADER..BASE_HEADER + DEADLINE_LEN].copy_from_slice(&deadline_ms.to_le_bytes());
+}
+
 /// A parsed view of an item.
 #[derive(Clone, Copy)]
 pub(crate) struct Item<'a> {
@@ -199,6 +206,19 @@ mod tests {
             roundtrip(&[2; 300], &vec![3; 70_000], Some(1 << 40)),
             24 + 300 + 70_000
         );
+    }
+
+    #[test]
+    fn deadline_is_replaced_in_place() {
+        let mut buf = vec![0xAA; 80];
+        write(&mut buf, b"key", b"value", Some(7));
+        set_deadline(&mut buf, u64::MAX - 1);
+        let item = Item::parse(&buf);
+        assert_eq!(
+            (item.key(), item.value(), item.deadline_ms()),
+            (&b"key"[..], &b"value"[..], Some(u64::MAX - 1))
+        );
+        assert!(buf[item.size()..].iter().all(|&b| b == 0xAA));
     }
 
     #[test]

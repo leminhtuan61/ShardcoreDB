@@ -11,10 +11,12 @@
 //!
 //! | Method | Redis commands it serves |
 //! |---|---|
-//! | [`ShardStore::get`] | `GET` |
-//! | [`ShardStore::set`] | `SET` with `NX` / `XX` and `EX` / `PX` / `EXAT` / `PXAT`, `SETEX`, `SETNX` |
+//! | [`ShardStore::get`] | `GET`, `MGET`, the read half of `INCR` and friends |
+//! | [`ShardStore::set`] | `SET` with `NX` / `XX`, `EX` / `PX` / `EXAT` / `PXAT` and `KEEPTTL`; `SETEX`, `PSETEX`; the write half of `INCR` and friends |
 //! | [`ShardStore::del`] | `DEL` (one key) |
 //! | [`ShardStore::expiry`] | `TTL`, `PTTL`, `EXISTS` |
+//! | [`ShardStore::set_expiry`] | `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `PERSIST` |
+//! | [`ShardStore::sweep`] | none: called by the event loop to collect expired keys |
 //!
 //! ```
 //! use overkilldb_storage::{Engine, KeyExpiry, SetOptions, SetOutcome, ShardStore};
@@ -58,9 +60,17 @@
 //! a key that was never set: `get` misses, `del` reports nothing deleted,
 //! `expiry` reports [`KeyExpiry::Missing`], `NX` succeeds and `XX` fails.
 //!
-//! Expiry is lazy: a store may keep the bytes of an expired key until an
-//! operation touches that key. That is why the read operations take
-//! `&mut self`.
+//! Expired keys are removed in two ways, and nothing is stored for either
+//! beyond the deadline in the item itself (there is no second table of keys
+//! with deadlines and no timer structure):
+//!
+//! * **Lazily.** Every operation that finds an expired key removes it on the
+//!   spot and carries on as if it had not been there. That is why the read
+//!   operations take `&mut self`.
+//! * **By sweeping.** [`ShardStore::sweep`] looks at a bounded number of slots
+//!   per call, continuing where the previous call stopped, and removes the
+//!   expired keys among them. Called regularly, it reclaims the keys that
+//!   expire and are never asked for again.
 //!
 //! # Implementations
 //!
@@ -83,9 +93,11 @@
 //! **Slab.** Items are stored in chunks of fixed size classes: every multiple
 //! of 8 from 16 to 64 bytes, then four classes per power of two up to 4096
 //! (80, 96, 112, 128, 160, …). A page belongs to one class; freed chunks are
-//! reused through a per-class free list threaded through the chunks, so a
-//! chunk has no header of its own. Items above 4096 bytes are allocated
-//! individually.
+//! reused through a per-page free list threaded through the chunks, so a
+//! chunk has no header of its own. A page whose chunks are all free is given
+//! back to the allocator (one is kept as a spare), so memory goes down again
+//! after many keys are deleted or expire. Items above 4096 bytes are
+//! allocated individually.
 //!
 //! **Index.** A directory, indexed by the top bits of the key's hash, points
 //! to segments; each segment is a small Swiss table of at most 4096 slots.
@@ -129,13 +141,13 @@
 //!
 //! | Keys | Bytes per key | of which slab | of which index |
 //! |---:|---:|---:|---:|
-//! | 1M | 76.13 | 65.01 | 11.12 |
+//! | 1M | 76.14 | 65.02 | 11.12 |
 //! | 4M | 75.34 | 64.23 | 11.11 |
 //! | 10M | 75.01 | 64.07 | 10.94 |
 //! | 16M | 75.14 | 64.03 | 11.11 |
 //!
 //! Sampled every 250K keys from 1M to 16M, the cost stays between 74.56 and
-//! 76.13 bytes per key. It does not swing with the key count the way a table
+//! 76.14 bytes per key. It does not swing with the key count the way a table
 //! that doubles does, because segments grow in small steps and independently
 //! of each other. The slab column includes the one partly used page, which is
 //! why it approaches 64 as the key count grows. The same key without a
@@ -143,11 +155,10 @@
 //!
 //! ## Not implemented yet
 //!
-//! * Expiry is only lazy. There is no background sweep, so a key that expires
-//!   and is never touched again keeps its memory. The index is built for one:
-//!   a sweep can walk it one segment at a time.
-//! * Slab pages are never returned to the allocator and never move between
-//!   size classes; freed chunks are only reused by items of the same class.
+//! * Items are never moved between slab pages. A page is only given back
+//!   once its last item is gone, so after deleting a random subset of the
+//!   keys the pages stay, partly used, until new items of the same size
+//!   class fill them again.
 //! * Emptied segments shrink in place but are not merged, and the directory
 //!   does not shrink.
 //! * The `version` field of the item header is reserved and always zero.
@@ -193,7 +204,8 @@ pub trait ShardStore {
     ///
     /// A successful `set` replaces both the value and the expiry: with
     /// [`SetExpiry::Never`] a deadline left over from a previous value is
-    /// dropped, as a plain Redis `SET` does.
+    /// dropped, as a plain Redis `SET` does. [`SetExpiry::Keep`] carries the
+    /// deadline of the previous value over instead (`KEEPTTL`).
     ///
     /// A deadline that is already in the past is accepted: the key is stored
     /// and is expired from the first read on, which is indistinguishable from
@@ -218,6 +230,29 @@ pub trait ShardStore {
 
     /// Reports whether `key` exists and, if so, when it expires.
     fn expiry(&mut self, key: &[u8], now_ms: u64) -> KeyExpiry;
+
+    /// Changes when `key` expires and leaves its value alone. Returns `false`
+    /// if the key is missing or expired; nothing is created in that case.
+    ///
+    /// [`SetExpiry::Never`] removes the deadline, [`SetExpiry::At`] sets or
+    /// replaces it, and [`SetExpiry::Keep`] changes nothing. As with
+    /// [`set`](Self::set), a deadline in the past is accepted and makes the
+    /// key expired from the next operation on.
+    fn set_expiry(&mut self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> bool;
+
+    /// Removes expired keys, looking at no more than about `budget` slots of
+    /// the store, and remembers where to continue.
+    ///
+    /// One call does a bounded amount of work, whatever the size of the
+    /// store; calling it repeatedly walks the whole store again and again.
+    /// [`Sweep::pass_completed`] is set by the call that reaches the end. A
+    /// key that expires behind the sweep's position is found by the next
+    /// pass, or earlier by any operation that touches it.
+    fn sweep(&mut self, budget: usize, now_ms: u64) -> Sweep;
+
+    /// Number of stored keys that have a deadline, expired or not. While it
+    /// is zero, [`sweep`](Self::sweep) has nothing to find.
+    fn expiring(&self) -> usize;
 
     /// Number of keys held by the store.
     ///
@@ -297,6 +332,18 @@ pub enum SetExpiry {
     /// The key is live up to and including this absolute time, in milliseconds
     /// on the timeline of `now_ms`, and expired after it.
     At(u64),
+    /// The key keeps the deadline it has (Redis `KEEPTTL`). A key that did
+    /// not exist, or had expired, gets none.
+    Keep,
+}
+
+/// What one [`ShardStore::sweep`] call did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sweep {
+    /// Expired keys removed by this call.
+    pub removed: usize,
+    /// This call reached the end of the store; the next one starts over.
+    pub pass_completed: bool,
 }
 
 /// The result of a [`ShardStore::set`] that did not fail.
