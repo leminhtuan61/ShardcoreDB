@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Differential test: runs the same random command stream on Redis and on
+# OverkillDB and compares every reply. See README.md in this directory.
+#
+#   docker/dev/redis-diff.sh                               # 100000 commands, random seed
+#   COMMANDS=10000000 SEED=1 docker/dev/redis-diff.sh
+#
+# Redis runs in a container of its own, from the image named below. On Linux
+# the server and the test program are built and run on the host; elsewhere
+# they run in the development container, which shares the network (and the
+# clock) of the Redis container.
+#
+# Environment:
+#   COMMANDS     number of commands [default: 100000]
+#   SEED         seed of the command stream [default: taken from the clock;
+#                the program prints the one it used]
+#   THREADS      threads of the OverkillDB server [default: 4]
+#   REDIS_IMAGE  the Redis to compare with [default: the pinned one below]
+set -euo pipefail
+
+# The Redis version OverkillDB is compared with. Replies are compared byte
+# for byte, error messages included, so this is pinned to an exact release.
+redis_image="${REDIS_IMAGE:-redis:8.12.2}"
+commands="${COMMANDS:-100000}"
+threads="${THREADS:-4}"
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$here/../.."
+
+if [[ "${1:-}" != "--inner" ]]; then
+  container="overkilldb-redis-diff-$$"
+  cleanup() { docker rm --force "$container" >/dev/null 2>&1 || true; }
+  trap cleanup EXIT
+  redis=(redis-server --save "" --appendonly no)
+  export COMMANDS="$commands" THREADS="$threads" REDIS_VERSION="${redis_image##*:}"
+  if [[ "$(uname -s)" == Linux ]]; then
+    docker run --detach --name "$container" --publish 127.0.0.1::6379 "$redis_image" "${redis[@]}" >/dev/null
+    port="$(docker port "$container" 6379/tcp | head -n 1 | sed 's/.*://')"
+    REDIS_ADDR="127.0.0.1:$port" "$here/redis-diff.sh" --inner
+  else
+    docker run --detach --name "$container" "$redis_image" "${redis[@]}" >/dev/null
+    DOCKER_ARGS="${DOCKER_ARGS:-} --network container:$container --env COMMANDS --env THREADS --env REDIS_VERSION --env SEED=${SEED:-}" \
+      "$here/run.sh" docker/dev/redis-diff.sh --inner
+  fi
+  exit
+fi
+
+# From here on: where the server can run, with Redis reachable at REDIS_ADDR.
+redis_addr="${REDIS_ADDR:-127.0.0.1:6379}"
+
+cargo build --release --package overkilldb --bin overkilldb --example redis_diff
+target_dir="$(cargo metadata --format-version 1 --no-deps | sed -E 's/.*"target_directory":"([^"]+)".*/\1/')"
+
+log="$(mktemp)"
+"$target_dir/release/overkilldb" --port 0 --threads "$threads" >"$log" &
+server_pid=$!
+trap 'kill "$server_pid" 2>/dev/null || true; rm -f "$log"' EXIT
+
+# The server's first line of output ends with "listening on <ip>:<port>".
+for _ in $(seq 100); do
+  [[ -s "$log" ]] && break
+  kill -0 "$server_pid" 2>/dev/null || { echo "the server failed to start" >&2; exit 1; }
+  sleep 0.05
+done
+overkilldb_addr="$(awk '{print $NF; exit}' "$log")"
+
+# Redis may still be starting.
+for _ in $(seq 100); do
+  (exec 3<>"/dev/tcp/${redis_addr%:*}/${redis_addr##*:}") 2>/dev/null && break
+  sleep 0.1
+done
+
+args=(--redis "$redis_addr" --overkilldb "$overkilldb_addr" --commands "$commands")
+[[ -n "${SEED:-}" ]] && args+=(--seed "$SEED")
+[[ -n "${REDIS_VERSION:-}" ]] && args+=(--redis-version "$REDIS_VERSION")
+"$target_dir/release/examples/redis_diff" "${args[@]}"
+
+kill -0 "$server_pid" 2>/dev/null || { echo "the server died during the test" >&2; exit 1; }

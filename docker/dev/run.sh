@@ -8,6 +8,8 @@
 # Environment:
 #   PUBLISH   host port to forward to the same port in the container (optional)
 #   NAME      container name (optional), e.g. to `docker exec` into it
+#   DOCKER_ARGS  more arguments for `docker run`, separated by blanks
+#                (optional), e.g. "--network container:other --env KEY=value"
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -30,6 +32,10 @@ args=(
 [[ -t 0 && -t 1 ]] && args+=(--interactive --tty)
 [[ -n "${PUBLISH:-}" ]] && args+=(--publish "127.0.0.1:${PUBLISH}:${PUBLISH}")
 [[ -n "${NAME:-}" ]] && args+=(--name "$NAME")
+if [[ -n "${DOCKER_ARGS:-}" ]]; then
+  read -r -a extra <<<"$DOCKER_ARGS"
+  args+=("${extra[@]}")
+fi
 
 if [[ $# -eq 0 ]]; then
   set -- bash

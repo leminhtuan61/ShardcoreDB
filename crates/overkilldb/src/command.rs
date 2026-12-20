@@ -305,8 +305,10 @@ impl<S: ShardStore> Engine<S> {
     /// Parses the options that follow `SET key value`.
     ///
     /// As in Redis, the options are read first and the expiry value is
-    /// checked afterwards, so a syntax error anywhere wins over a bad number;
-    /// `NX` and `KEEPTTL` may be repeated, the options with a value may not.
+    /// checked afterwards, so a syntax error anywhere wins over a bad number.
+    /// Any option may be repeated (of a repeated expiry option the last
+    /// value counts), but `NX` excludes `XX`, and `EX`, `PX`, `EXAT`, `PXAT`
+    /// and `KEEPTTL` exclude each other.
     fn set_options(&self, request: Request<'_, '_>) -> Result<SetOptions, &'static str> {
         let mut options = SetOptions::new();
         // The unit (in milliseconds), whether the time is relative, and the
@@ -327,7 +329,10 @@ impl<S: ShardStore> Engine<S> {
                 None
             };
             if let Some((unit_ms, relative)) = unit {
-                if ttl.is_some() || options.expiry == SetExpiry::Keep {
+                // The same option may come again, and then its last value
+                // counts; a different one may not.
+                let other = ttl.is_some_and(|(unit, rel, _)| (unit, rel) != (unit_ms, relative));
+                if other || options.expiry == SetExpiry::Keep {
                     return Err(SYNTAX);
                 }
                 ttl = Some((unit_ms, relative, args.next().ok_or(SYNTAX)?));
@@ -869,7 +874,13 @@ mod tests {
             (&[b"XX", b"NX"], syntax),
             (&[b"EX"], syntax),
             (&[b"EX", b"1", b"PX", b"1"], syntax),
-            (&[b"EX", b"1", b"EX", b"1"], syntax),
+            (&[b"EX", b"1", b"EX"], syntax),
+            (
+                &[b"EXAT", b"99999999999", b"PXAT", b"99999999999999"],
+                syntax,
+            ),
+            (&[b"EX", b"10", b"EX", b"abc"], not_int),
+            (&[b"EX", b"10", b"EX", b"0"], invalid),
             (&[b"KEEPTTL", b"EX", b"1"], syntax),
             (&[b"PXAT", b"1", b"KEEPTTL"], syntax),
             (&[b"GET"], syntax),
@@ -915,6 +926,16 @@ mod tests {
             "+OK\r\n"
         );
         assert_eq!(run(&mut e, &[b"TTL", b"k"]), ":10\r\n");
+        // Of a repeated expiry option the last value counts; the earlier
+        // ones are not even checked.
+        assert_eq!(
+            run(
+                &mut e,
+                &[b"SET", b"k", b"4", b"EX", b"abc", b"EX", b"0", b"ex", b"20"]
+            ),
+            "+OK\r\n"
+        );
+        assert_eq!(run(&mut e, &[b"TTL", b"k"]), ":20\r\n");
         // The largest deadlines that fit.
         assert_eq!(
             run(

@@ -1,0 +1,1355 @@
+//! Differential test: runs one random command stream on Redis and on
+//! OverkillDB and compares every reply.
+//!
+//! ```sh
+//! redis-server --port 6380 --save '' &
+//! overkilldb --port 6381 &
+//! cargo run --release -p overkilldb --example redis_diff -- \
+//!     --redis 127.0.0.1:6380 --overkilldb 127.0.0.1:6381 --commands 1000000 --seed 7
+//! ```
+//!
+//! `docker/dev/redis-diff.sh` starts both servers and runs this program; see
+//! `docker/dev/README.md`.
+//!
+//! # The command stream
+//!
+//! The stream is a function of the seed alone. It covers `GET`, `MGET`,
+//! `SET` with every option, `SETEX`, `PSETEX`, `DEL`, `EXISTS`, the `INCR`
+//! and `EXPIRE` families, `TTL`, `PTTL` and `PERSIST`, valid and invalid,
+//! over a few dozen keys, so that commands collide on the same keys all the
+//! time. Commands are sent in pipelined batches of random size over several
+//! connections, used one at a time: each batch is answered in full by both
+//! servers before the next one is sent, so both see the same sequence.
+//!
+//! # Time
+//!
+//! The two servers run on the same clock but do not execute a command at the
+//! same instant, so everything that depends on time needs care. The harness
+//! records the window `[a, b]` in which a batch was executed (its clock
+//! before sending and after the last reply) and tracks, per key, the
+//! interval `[lo, hi]` that contains the key's deadline on both servers:
+//!
+//! - a relative time (`EX`, `PX`, `SETEX`, `PSETEX`, `EXPIRE`, `PEXPIRE`)
+//!   of `t` gives `[a + t, b + t]`;
+//! - an absolute time (`EXAT`, `PXAT`, `EXPIREAT`, `PEXPIREAT`) gives
+//!   `[t, t]`.
+//!
+//! With that, each reply falls into one of three cases:
+//!
+//! 1. **The key cannot be expiring during the batch** (its deadline is
+//!    clearly before `a` or clearly after `b`, or it has none). The replies
+//!    must be identical, byte for byte. `TTL` and `PTTL` of a key with a
+//!    deadline are the exception: each server's reply must lie within the
+//!    bounds that `[lo, hi]` and `[a, b]` allow.
+//! 2. **The key may expire during the batch.** One server may see it and the
+//!    other not, so a difference in the reply is counted as a race, not as a
+//!    divergence. Because the two servers may now disagree on the key, it is
+//!    marked as tainted unless the command leaves the same state on both
+//!    whatever it found (`DEL`, an unconditional `SET` without `KEEPTTL`,
+//!    `SETEX`, `PSETEX`); a tainted key is deleted on both servers at the
+//!    start of the next batch.
+//! 3. **`EXPIRE ... GT` or `LT` with a time that the key's own deadline
+//!    interval overlaps.** The comparison can go either way on either
+//!    server; treated like case 2.
+//!
+//! The harness keeps case 2 rare: before it sends a batch it waits until no
+//! key of the batch is about to expire. Short TTLs therefore do run out, on
+//! both servers, between batches, and the commands that follow see the
+//! expired key under case 1. All counts are printed at the end.
+//!
+//! The exit status is 0 if no reply diverged, 1 if one did, 2 on bad usage
+//! or a connection problem.
+
+use std::fmt::Write as _;
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const USAGE: &str = "\
+Usage: redis_diff --redis <HOST:PORT> --overkilldb <HOST:PORT> [OPTIONS]
+
+Options:
+      --redis <HOST:PORT>       Address of the Redis server (the reference)
+      --overkilldb <HOST:PORT>  Address of the OverkillDB server
+      --commands <N>            Number of commands to run [default: 100000]
+      --seed <N>                Seed of the command stream [default: from the clock]
+      --keys <N>                Number of distinct keys [default: 32]
+      --max-batch <N>           Most commands sent in one pipeline [default: 48]
+      --connections <N>         Connections to each server [default: 4]
+      --redis-version <V>       Fail unless the Redis server reports this version
+";
+
+/// How far a server's idea of the time may lag behind the harness clock, in
+/// milliseconds. OverkillDB reads its clock once per event-loop iteration,
+/// and a thread that executes a command for another thread may have read it
+/// before the command was sent. Every comparison of a deadline with a batch
+/// window allows for this much on either side.
+const SLACK_MS: i64 = 5;
+
+/// Before sending a batch, the harness waits until no key of the batch has
+/// a deadline within this many milliseconds: longer than a batch normally
+/// takes, so that keys do not expire while a batch is under way.
+const LOOKAHEAD_MS: i64 = 10;
+
+/// Requests larger than this are written by a second thread while the
+/// replies are being read, so that neither side can block the other.
+const MAX_INLINE_WRITE: usize = 32 * 1024;
+
+fn main() -> ExitCode {
+    let options = match parse_args() {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("redis_diff: {message}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(&options) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(error) => {
+            eprintln!("redis_diff: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+struct Options {
+    redis: String,
+    overkilldb: String,
+    commands: u64,
+    seed: u64,
+    keys: usize,
+    max_batch: usize,
+    connections: usize,
+    redis_version: Option<String>,
+}
+
+fn parse_args() -> Result<Options, String> {
+    fn value<T: std::str::FromStr>(option: &str, value: Option<String>) -> Result<T, String> {
+        let value = value.ok_or_else(|| format!("{option} needs a value"))?;
+        value
+            .parse()
+            .map_err(|_| format!("invalid value '{value}' for {option}"))
+    }
+
+    let mut redis = None;
+    let mut overkilldb = None;
+    let mut options = Options {
+        redis: String::new(),
+        overkilldb: String::new(),
+        commands: 100_000,
+        seed: now_ms() as u64,
+        keys: 32,
+        max_batch: 48,
+        connections: 4,
+        redis_version: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(option) = args.next() {
+        match option.as_str() {
+            "--redis" => redis = Some(value::<String>(&option, args.next())?),
+            "--overkilldb" => overkilldb = Some(value::<String>(&option, args.next())?),
+            "--commands" => options.commands = value(&option, args.next())?,
+            "--seed" => options.seed = value(&option, args.next())?,
+            "--keys" => options.keys = value(&option, args.next())?,
+            "--max-batch" => options.max_batch = value(&option, args.next())?,
+            "--connections" => options.connections = value(&option, args.next())?,
+            "--redis-version" => options.redis_version = Some(value(&option, args.next())?),
+            "-h" | "--help" => return Err("help requested".to_owned()),
+            other => return Err(format!("unknown option '{other}'")),
+        }
+    }
+    options.redis = redis.ok_or("--redis is required")?;
+    options.overkilldb = overkilldb.ok_or("--overkilldb is required")?;
+    if options.keys == 0 || options.max_batch == 0 || options.connections == 0 {
+        return Err("--keys, --max-batch and --connections must be at least 1".to_owned());
+    }
+    Ok(options)
+}
+
+/// Milliseconds since the Unix epoch: the clock both servers use.
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+/// A small deterministic generator (SplitMix64).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// A number in `0..bound`.
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+
+    /// A number in `low..=high`.
+    fn between(&mut self, low: i64, high: i64) -> i64 {
+        low + self.below((high - low + 1) as u64) as i64
+    }
+
+    /// `true` once in `n` calls.
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+
+    fn pick<'a, T: ?Sized>(&mut self, items: &[&'a T]) -> &'a T {
+        items[self.below(items.len() as u64) as usize]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+/// The expiry a successful `SET`, `SETEX` or `PSETEX` leaves on its key.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Expiry {
+    /// No deadline.
+    None,
+    /// The deadline the key had (`KEEPTTL`).
+    Keep,
+    /// This many milliseconds after the command is executed.
+    In(i64),
+    /// At this Unix time in milliseconds.
+    At(i64),
+}
+
+/// What a command does to the keys it names, as far as the judge needs to
+/// know. Only commands that the generator believes to be well-formed get a
+/// kind other than `Plain`; if a server then answers with an error, the
+/// command has no effect.
+#[derive(Debug, Clone, PartialEq)]
+enum Kind {
+    /// Reads keys or none (`GET`, `MGET`, `EXISTS`, `PING`). Replies are
+    /// compared; no state changes.
+    Plain,
+    /// Malformed: both servers must reply with an error. If one of them
+    /// accepted the command, the harness would lose track of the keys, so
+    /// that is reported even when the two agree.
+    Fails,
+    /// `TTL` (`unit_ms` 1000) or `PTTL` (`unit_ms` 1).
+    Ttl { unit_ms: i64 },
+    /// `DEL`: leaves every key absent, whatever was there.
+    Del,
+    /// `SET`, `SETEX`, `PSETEX`. `conditional` if it has `NX` or `XX`.
+    Set { conditional: bool, expiry: Expiry },
+    /// The `EXPIRE` family. `compares` if it has `GT` or `LT`.
+    Expire { when: Expiry, compares: bool },
+    /// `PERSIST`.
+    Persist,
+    /// `INCR`, `DECR`, `INCRBY`, `DECRBY`: keep the deadline of the key.
+    Incr,
+}
+
+struct Command {
+    args: Vec<Vec<u8>>,
+    /// Indices of the keys the command names.
+    keys: Vec<usize>,
+    kind: Kind,
+}
+
+impl Command {
+    fn new(args: Vec<Vec<u8>>, keys: Vec<usize>, kind: Kind) -> Self {
+        Self { args, keys, kind }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(format!("*{}\r\n", self.args.len()).as_bytes());
+        for arg in &self.args {
+            out.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+            out.extend_from_slice(arg);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut text = String::new();
+        for arg in &self.args {
+            let shown = &arg[..arg.len().min(48)];
+            let _ = write!(text, "{} ", String::from_utf8_lossy(shown).escape_debug());
+            if arg.len() > shown.len() {
+                let _ = write!(text, "...({} bytes) ", arg.len());
+            }
+        }
+        text.trim_end().to_owned()
+    }
+}
+
+/// Produces the command stream.
+struct Generator {
+    rng: Rng,
+    keys: Vec<Vec<u8>>,
+    /// The time the run started, for absolute expiry times.
+    start_ms: i64,
+}
+
+/// A time argument of a command and what it means.
+struct Time {
+    text: Vec<u8>,
+    /// The amount in the command's own unit, if `text` is a number.
+    amount: Option<i64>,
+}
+
+impl Generator {
+    fn new(seed: u64, keys: usize, start_ms: i64) -> Self {
+        Self {
+            rng: Rng(seed),
+            // Names of different lengths, so that the items differ in size.
+            keys: (0..keys)
+                .map(|n| format!("key:{n}{}", "-".repeat(n % 7 * 5)).into_bytes())
+                .collect(),
+            start_ms,
+        }
+    }
+
+    fn key(&mut self) -> usize {
+        self.rng.below(self.keys.len() as u64) as usize
+    }
+
+    fn several_keys(&mut self, most: i64) -> Vec<usize> {
+        (0..self.rng.between(1, most)).map(|_| self.key()).collect()
+    }
+
+    /// A command name in upper, lower or mixed case.
+    fn name(&mut self, name: &str) -> Vec<u8> {
+        match self.rng.below(8) {
+            0 => name.to_ascii_lowercase().into_bytes(),
+            1 => name
+                .bytes()
+                .enumerate()
+                .map(|(i, b)| {
+                    if i % 2 == 0 {
+                        b.to_ascii_lowercase()
+                    } else {
+                        b
+                    }
+                })
+                .collect(),
+            _ => name.as_bytes().to_vec(),
+        }
+    }
+
+    /// A value to store: mostly numbers, since half of the commands count.
+    fn value(&mut self) -> Vec<u8> {
+        match self.rng.below(100) {
+            0..40 => self.rng.between(-1_000, 1_000).to_string().into_bytes(),
+            40..50 => self
+                .rng
+                .pick(&[
+                    "9223372036854775807",
+                    "9223372036854775806",
+                    "-9223372036854775808",
+                    "-9223372036854775807",
+                    "9223372036854775808",
+                    "-9223372036854775809",
+                    "4611686018427387904",
+                    "-4611686018427387904",
+                ])
+                .as_bytes()
+                .to_vec(),
+            50..60 => self
+                .rng
+                .pick(&[
+                    "", "abc", "1.5", " 1", "1 ", "+1", "01", "-0", "-", "0x10", "1e3", "--1",
+                    "12a", "0", "-1", "00",
+                ])
+                .as_bytes()
+                .to_vec(),
+            60..97 => {
+                let len = self.rng.between(1, 200) as usize;
+                (0..len).map(|i| b'a' + (i % 26) as u8).collect()
+            }
+            97..99 => vec![b'm'; self.rng.between(3_000, 6_000) as usize],
+            // Past the 16-bit length of a compact item header.
+            _ => vec![b'w'; self.rng.between(65_000, 70_000) as usize],
+        }
+    }
+
+    /// An increment for `INCRBY` and `DECRBY`.
+    fn delta(&mut self) -> Vec<u8> {
+        match self.rng.below(100) {
+            0..70 => self.rng.between(-100_000, 100_000).to_string().into_bytes(),
+            70..90 => self
+                .rng
+                .pick(&[
+                    "9223372036854775807",
+                    "-9223372036854775808",
+                    "-9223372036854775807",
+                    "4611686018427387904",
+                    "-4611686018427387905",
+                    "0",
+                ])
+                .as_bytes()
+                .to_vec(),
+            _ => self
+                .rng
+                .pick(&[
+                    "",
+                    "x",
+                    "1.0",
+                    "+5",
+                    "05",
+                    "-0",
+                    " 3",
+                    "9223372036854775808",
+                ])
+                .as_bytes()
+                .to_vec(),
+        }
+    }
+
+    /// A time for a command that takes one, in units of `unit_ms`
+    /// milliseconds, relative or absolute.
+    ///
+    /// Relative times are either short (they run out during the test), long
+    /// (they never do) or not positive. Absolute times are far in the past
+    /// or far in the future, never close to the present, where the outcome
+    /// would depend on the instant of execution.
+    fn time(&mut self, unit_ms: i64, relative: bool) -> Time {
+        let amount = match self.rng.below(100) {
+            // Short.
+            0..10 if relative && unit_ms == 1 => self.rng.between(1, 25),
+            0..10 if relative => 1,
+            10..55 if relative => self.rng.between(100_000, 100_000_000) / unit_ms * 10,
+            0..55 => (self.start_ms + self.rng.between(10_000_000, 1_000_000_000_000)) / unit_ms,
+            55..63 if relative => -self.rng.between(0, 1_000_000),
+            55..63 => self.rng.between(-1_000, 1_000_000),
+            63..70 if relative => self.rng.between(-2, 0),
+            63..70 => (self.start_ms - self.rng.between(100_000, 1_000_000_000)) / unit_ms,
+            70..90 => {
+                let text = self.rng.pick(&[
+                    "9223372036854775807",
+                    "9223372036854775806",
+                    "9223372036854775",
+                    "9223372036854776",
+                    "4611686018427387904",
+                    "4611686018427387",
+                    "-9223372036854775808",
+                    "-9223372036854775",
+                    "-9223372036854776",
+                    "0",
+                ]);
+                return Time {
+                    text: text.as_bytes().to_vec(),
+                    amount: text.parse().ok(),
+                };
+            }
+            _ => {
+                let text = self.rng.pick(&[
+                    "",
+                    "abc",
+                    "1.5",
+                    "+5",
+                    "007",
+                    " 5",
+                    "5 ",
+                    "1e3",
+                    "-0",
+                    "9223372036854775808",
+                    "99999999999999999999999",
+                ]);
+                return Time {
+                    text: text.as_bytes().to_vec(),
+                    amount: None,
+                };
+            }
+        };
+        Time {
+            text: amount.to_string().into_bytes(),
+            amount: Some(amount),
+        }
+    }
+
+    /// The deadline a time stands for, if it is a number that does not
+    /// overflow on the way (in which case the servers reply with an error).
+    fn deadline(time: &Time, unit_ms: i64, relative: bool) -> Option<Expiry> {
+        let ms = time.amount?.checked_mul(unit_ms)?;
+        Some(if relative {
+            Expiry::In(ms)
+        } else {
+            Expiry::At(ms)
+        })
+    }
+
+    fn next(&mut self) -> Command {
+        match self.rng.below(1000) {
+            0..90 => {
+                let key = self.key();
+                self.simple("GET", vec![key], Kind::Plain)
+            }
+            90..140 => {
+                let keys = self.several_keys(6);
+                self.simple("MGET", keys, Kind::Plain)
+            }
+            140..200 => {
+                let keys = self.several_keys(6);
+                self.simple("EXISTS", keys, Kind::Plain)
+            }
+            200..240 => {
+                let key = self.key();
+                self.simple("DEL", vec![key], Kind::Del)
+            }
+            240..270 => {
+                let keys = self.several_keys(5);
+                self.simple("DEL", keys, Kind::Del)
+            }
+            270..380 => {
+                let key = self.key();
+                let args = vec![self.name("SET"), self.keys[key].clone(), self.value()];
+                let kind = Kind::Set {
+                    conditional: false,
+                    expiry: Expiry::None,
+                };
+                Command::new(args, vec![key], kind)
+            }
+            380..500 => self.set_with_options(),
+            500..530 => self.setex("SETEX", 1000),
+            530..560 => self.setex("PSETEX", 1),
+            560..605 => self.expire("EXPIRE", 1000, true),
+            605..650 => self.expire("PEXPIRE", 1, true),
+            650..680 => self.expire("EXPIREAT", 1000, false),
+            680..710 => self.expire("PEXPIREAT", 1, false),
+            710..760 => {
+                let key = self.key();
+                self.simple("TTL", vec![key], Kind::Ttl { unit_ms: 1000 })
+            }
+            760..810 => {
+                let key = self.key();
+                self.simple("PTTL", vec![key], Kind::Ttl { unit_ms: 1 })
+            }
+            810..840 => {
+                let key = self.key();
+                self.simple("PERSIST", vec![key], Kind::Persist)
+            }
+            840..890 => {
+                let key = self.key();
+                self.simple("INCR", vec![key], Kind::Incr)
+            }
+            890..920 => {
+                let key = self.key();
+                self.simple("DECR", vec![key], Kind::Incr)
+            }
+            920..975 => {
+                let key = self.key();
+                let name = if self.rng.below(5) < 3 {
+                    "INCRBY"
+                } else {
+                    "DECRBY"
+                };
+                let args = vec![self.name(name), self.keys[key].clone(), self.delta()];
+                Command::new(args, vec![key], Kind::Incr)
+            }
+            _ => self.malformed(),
+        }
+    }
+
+    /// `NAME key [key ...]`.
+    fn simple(&mut self, name: &str, keys: Vec<usize>, kind: Kind) -> Command {
+        let mut args = vec![self.name(name)];
+        args.extend(keys.iter().map(|&key| self.keys[key].clone()));
+        Command::new(args, keys, kind)
+    }
+
+    /// `SET key value` followed by a random sequence of options, valid or
+    /// not. The kind is worked out from the options the way Redis reads
+    /// them, so that an accepted command has the effect the judge expects.
+    fn set_with_options(&mut self) -> Command {
+        let key = self.key();
+        let mut args = vec![self.name("SET"), self.keys[key].clone(), self.value()];
+        let (mut nx, mut xx, mut keep) = (false, false, false);
+        // The expiry option seen, and the deadline its last value stands
+        // for (none if that value is not a usable number).
+        let mut time: Option<(&str, Option<Expiry>)> = None;
+        let mut valid = true;
+        for _ in 0..[1, 1, 1, 2, 2, 3, 4][self.rng.below(7) as usize] {
+            let option = match self.rng.below(100) {
+                // Now and then the expiry option that is there already.
+                0..30 if time.is_some() && self.rng.one_in(2) => {
+                    time.map_or("EX", |(seen, _)| seen)
+                }
+                0..17 => "NX",
+                17..34 => "XX",
+                34..46 => "KEEPTTL",
+                46..58 => "EX",
+                58..76 => "PX",
+                76..86 => "EXAT",
+                86..97 => "PXAT",
+                97..98 => "GT",
+                _ => "bogus",
+            };
+            args.push(self.name(option));
+            match option {
+                "NX" => valid &= !xx,
+                "XX" => valid &= !nx,
+                "KEEPTTL" => valid &= time.is_none(),
+                "EX" | "PX" | "EXAT" | "PXAT" => {
+                    // The same option may be repeated (its last value
+                    // counts); a different one, or KEEPTTL, may not join it.
+                    valid &= time.is_none_or(|(seen, _)| seen == option) && !keep;
+                    // Now and then the value is missing.
+                    if self.rng.one_in(25) {
+                        valid = false;
+                        break;
+                    }
+                    let unit_ms = if option.starts_with('E') { 1000 } else { 1 };
+                    let relative = !option.ends_with("AT");
+                    let amount = self.time(unit_ms, relative);
+                    time = Some((option, Self::deadline(&amount, unit_ms, relative)));
+                    args.push(amount.text);
+                }
+                _ => valid = false,
+            }
+            match option {
+                "NX" => nx = true,
+                "XX" => xx = true,
+                "KEEPTTL" => keep = true,
+                _ => {}
+            }
+            if !valid {
+                // A server stops reading at the first error; whatever
+                // follows does not matter, so nothing follows.
+                break;
+            }
+        }
+        let kind = match (valid, time) {
+            (false, _) | (true, Some((_, None))) => Kind::Fails,
+            (true, Some((_, Some(expiry)))) => Kind::Set {
+                conditional: nx || xx,
+                expiry,
+            },
+            (true, None) => Kind::Set {
+                conditional: nx || xx,
+                expiry: if keep { Expiry::Keep } else { Expiry::None },
+            },
+        };
+        Command::new(args, vec![key], kind)
+    }
+
+    /// `SETEX key seconds value` or `PSETEX key milliseconds value`.
+    fn setex(&mut self, name: &str, unit_ms: i64) -> Command {
+        let key = self.key();
+        let time = self.time(unit_ms, true);
+        let kind = match Self::deadline(&time, unit_ms, true) {
+            Some(expiry) => Kind::Set {
+                conditional: false,
+                expiry,
+            },
+            None => Kind::Fails,
+        };
+        let args = vec![
+            self.name(name),
+            self.keys[key].clone(),
+            time.text,
+            self.value(),
+        ];
+        Command::new(args, vec![key], kind)
+    }
+
+    /// `EXPIRE key time [NX | XX | GT | LT ...]` and its relatives.
+    fn expire(&mut self, name: &str, unit_ms: i64, relative: bool) -> Command {
+        let key = self.key();
+        let time = self.time(unit_ms, relative);
+        let mut args = vec![self.name(name), self.keys[key].clone(), time.text.clone()];
+        let (mut nx, mut xx, mut gt, mut lt, mut valid) = (false, false, false, false, true);
+        for _ in 0..[0, 0, 0, 1, 1, 1, 1, 2, 2, 3][self.rng.below(10) as usize] {
+            let option = match self.rng.below(100) {
+                0..24 => "NX",
+                24..48 => "XX",
+                48..72 => "GT",
+                72..96 => "LT",
+                96..98 => "KEEPTTL",
+                _ => "bogus",
+            };
+            args.push(self.name(option));
+            match option {
+                "NX" => nx = true,
+                "XX" => xx = true,
+                "GT" => gt = true,
+                "LT" => lt = true,
+                _ => valid = false,
+            }
+        }
+        valid &= !(nx && (xx || gt || lt)) && !(gt && lt);
+        let kind = match Self::deadline(&time, unit_ms, relative) {
+            Some(when) if valid => Kind::Expire {
+                when,
+                compares: gt || lt,
+            },
+            _ => Kind::Fails,
+        };
+        Command::new(args, vec![key], kind)
+    }
+
+    /// Commands with the wrong number of arguments, an unknown one and
+    /// `PING`.
+    fn malformed(&mut self) -> Command {
+        let key = self.key();
+        let k = self.keys[key].clone();
+        let v = b"1".to_vec();
+        let choice = self.rng.below(24);
+        let (name, rest): (&str, Vec<Vec<u8>>) = match choice {
+            0 => ("GET", vec![]),
+            1 => ("GET", vec![k.clone(), k]),
+            2 => ("SET", vec![k]),
+            3 => ("SET", vec![]),
+            4 => ("SETEX", vec![k, v]),
+            5 => ("PSETEX", vec![k, v.clone(), v.clone(), v]),
+            6 => ("EXPIRE", vec![k]),
+            7 => ("PEXPIREAT", vec![]),
+            8 => ("TTL", vec![]),
+            9 => ("TTL", vec![k.clone(), k]),
+            10 => ("PTTL", vec![]),
+            11 => ("PERSIST", vec![k.clone(), k]),
+            12 => ("EXISTS", vec![]),
+            13 => ("INCR", vec![]),
+            14 => ("INCR", vec![k, v]),
+            15 => ("DECR", vec![k, v]),
+            16 => ("INCRBY", vec![k]),
+            17 => ("DECRBY", vec![k, v.clone(), v]),
+            18 => ("DEL", vec![]),
+            19 => ("MGET", vec![]),
+            20 => ("PEXPIRE", vec![k]),
+            21 => ("NOSUCHCOMMAND", vec![k, v]),
+            22 => ("PING", vec![]),
+            _ => ("PING", vec![b"hello".to_vec()]),
+        };
+        let mut args = vec![self.name(name)];
+        args.extend(rest);
+        // None of these touches a key.
+        let kind = if choice < 22 {
+            Kind::Fails
+        } else {
+            Kind::Plain
+        };
+        Command::new(args, Vec::new(), kind)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The judge
+
+/// What the harness knows about a key.
+#[derive(Debug, Clone, Copy, Default)]
+struct KeyState {
+    /// The interval that contains the key's deadline on both servers, in
+    /// milliseconds since the epoch. `Some` means the key exists (until the
+    /// deadline) and has a deadline; `None` means it is absent or has none.
+    deadline: Option<(i64, i64)>,
+    /// The servers may disagree about this key; it is deleted on both
+    /// before it is relied upon again.
+    tainted: bool,
+}
+
+#[derive(Debug, Default)]
+struct Stats {
+    /// Commands of the stream that were run.
+    commands: u64,
+    /// Replies that had to be identical.
+    exact: u64,
+    /// `TTL`/`PTTL` replies checked against the bounds of the deadline.
+    bounded: u64,
+    /// Replies to commands on a key that might have been expiring, or whose
+    /// `GT`/`LT` comparison was too close to call.
+    racy: u64,
+    /// ...of which the two servers actually replied differently.
+    racy_differed: u64,
+    /// Keys deleted on both servers because the servers might have
+    /// disagreed about them.
+    resyncs: u64,
+    /// Times a key was found to have outlived its deadline: the commands
+    /// after that saw it expired on both servers.
+    expirations: u64,
+    /// Time spent waiting for keys to get past their deadlines.
+    waited: Duration,
+    batches: u64,
+}
+
+const OK: &[u8] = b"+OK\r\n";
+const ONE: &[u8] = b":1\r\n";
+
+fn is_error(reply: &[u8]) -> bool {
+    reply.first() == Some(&b'-')
+}
+
+fn parse_integer(reply: &[u8]) -> Option<i64> {
+    let text = std::str::from_utf8(reply).ok()?;
+    text.strip_prefix(':')?.strip_suffix("\r\n")?.parse().ok()
+}
+
+/// Checks the two replies to one command and updates what is known about
+/// its keys. `a..=b` is the window in which the command was executed.
+///
+/// Returns an explanation if the replies diverge.
+fn judge(
+    command: &Command,
+    redis: &[u8],
+    overkilldb: &[u8],
+    (a, b): (i64, i64),
+    keys: &mut [KeyState],
+    stats: &mut Stats,
+) -> Result<(), String> {
+    // First, what the batch window says about each key.
+    let mut expiring = false;
+    for &key in &command.keys {
+        let state = &mut keys[key];
+        if let Some((lo, hi)) = state.deadline {
+            if hi.saturating_add(SLACK_MS) < a {
+                // The deadline has passed on both servers: the key is gone.
+                state.deadline = None;
+                stats.expirations += 1;
+            } else if lo.saturating_sub(SLACK_MS) <= b {
+                expiring = true;
+            }
+        }
+        expiring |= state.tainted;
+    }
+
+    // `GT` and `LT` compare the new deadline with the current one. If the
+    // intervals of the two overlap, the outcome is not determined.
+    let mut too_close = false;
+    if let Kind::Expire {
+        when,
+        compares: true,
+    } = command.kind
+        && let Some((lo, hi)) = keys[command.keys[0]].deadline
+    {
+        let (when_lo, when_hi) = match when {
+            Expiry::In(ms) => (a.saturating_add(ms), b.saturating_add(ms)),
+            Expiry::At(at) => (at, at),
+            Expiry::None | Expiry::Keep => unreachable!("EXPIRE always has a time"),
+        };
+        too_close =
+            when_lo.saturating_sub(SLACK_MS) <= hi && when_hi.saturating_add(SLACK_MS) >= lo;
+    }
+
+    let same = redis == overkilldb;
+    if command.kind == Kind::Fails && !(is_error(redis) && is_error(overkilldb)) {
+        return Err("the command is malformed, yet a server accepted it".to_owned());
+    }
+    // Whether a command is rejected never depends on the key, except for
+    // the counters, which reject a value that is not a number.
+    let error_differs = !same && (is_error(redis) || is_error(overkilldb));
+    if error_differs && command.kind != Kind::Incr {
+        return Err("one server rejects the command, the other does not".to_owned());
+    }
+    if expiring || too_close {
+        stats.racy += 1;
+        stats.racy_differed += u64::from(!same);
+    } else if let (Kind::Ttl { unit_ms }, Some((lo, hi))) = (
+        &command.kind,
+        command.keys.first().and_then(|&key| keys[key].deadline),
+    ) {
+        // The key lives throughout the batch. Each server computed
+        // `deadline - now` with a deadline in `lo..=hi` and a time in
+        // `a - SLACK_MS..=b`.
+        let round = |ms: i64| {
+            if *unit_ms == 1 {
+                ms
+            } else {
+                ms.saturating_add(500) / 1000
+            }
+        };
+        let least = round(lo.saturating_sub(b));
+        let most = round(hi.saturating_sub(a).saturating_add(SLACK_MS));
+        for (server, reply) in [("Redis", redis), ("OverkillDB", overkilldb)] {
+            match parse_integer(reply) {
+                Some(left) if (least..=most).contains(&left) => {}
+                _ => {
+                    return Err(format!(
+                        "{server} reports a time to live outside {least}..={most}, the range \
+                         that a deadline in {lo}..={hi} allows"
+                    ));
+                }
+            }
+        }
+        stats.bounded += 1;
+    } else if same {
+        stats.exact += 1;
+    } else {
+        return Err("the replies differ".to_owned());
+    }
+
+    // Then, what the command did.
+    let unsure = (expiring || too_close) && !same;
+    let failed = is_error(redis) && is_error(overkilldb);
+    match command.kind {
+        Kind::Plain | Kind::Fails | Kind::Ttl { .. } => {}
+        // Whatever the servers thought of the keys before, they are gone on
+        // both now.
+        Kind::Del if !failed => {
+            for &key in &command.keys {
+                keys[key] = KeyState::default();
+            }
+        }
+        Kind::Del => {}
+        Kind::Set {
+            conditional,
+            expiry,
+        } => {
+            let state = &mut keys[command.keys[0]];
+            let stored = redis == OK && overkilldb == OK;
+            // An unconditional SET that does not keep the old deadline
+            // leaves the same key on both servers whatever was there.
+            let defines = !conditional && expiry != Expiry::Keep;
+            if stored && (defines || !(expiring || state.tainted)) {
+                state.tainted &= !defines;
+                match expiry {
+                    Expiry::None => state.deadline = None,
+                    Expiry::Keep => {}
+                    Expiry::In(ms) => {
+                        state.deadline = Some((a.saturating_add(ms), b.saturating_add(ms)));
+                    }
+                    // Stored, and expired already.
+                    Expiry::At(at) if at.saturating_add(SLACK_MS) < a => state.deadline = None,
+                    Expiry::At(at) => state.deadline = Some((at, at)),
+                }
+            } else if (expiring || unsure) && !failed {
+                taint(state);
+            }
+        }
+        Kind::Expire { when, .. } => {
+            let state = &mut keys[command.keys[0]];
+            if expiring || unsure {
+                if !failed {
+                    taint(state);
+                }
+            } else if redis == ONE {
+                state.deadline = match when {
+                    // A time that is not in the future deletes the key.
+                    Expiry::In(ms) if ms <= 0 => None,
+                    Expiry::In(ms) => Some((a.saturating_add(ms), b.saturating_add(ms))),
+                    Expiry::At(at) if at.saturating_add(SLACK_MS) < a => None,
+                    Expiry::At(at) => Some((at, at)),
+                    Expiry::None | Expiry::Keep => unreachable!("EXPIRE always has a time"),
+                };
+            }
+        }
+        Kind::Persist => {
+            let state = &mut keys[command.keys[0]];
+            if expiring {
+                taint(state);
+            } else if redis == ONE {
+                state.deadline = None;
+            }
+        }
+        Kind::Incr => {
+            // A counter keeps its deadline; one that is created has none,
+            // and then the key had none before either.
+            if expiring && !failed {
+                taint(&mut keys[command.keys[0]]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn taint(state: &mut KeyState) {
+    state.tainted = true;
+    state.deadline = None;
+}
+
+// ---------------------------------------------------------------------------
+// Connections
+
+struct Conn {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    /// Bytes of `buf` already handed out as replies.
+    consumed: usize,
+}
+
+impl Conn {
+    fn connect(addr: &str) -> io::Result<Self> {
+        let stream = TcpStream::connect(addr)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+        Ok(Self {
+            stream,
+            buf: Vec::new(),
+            consumed: 0,
+        })
+    }
+
+    /// Sends `requests` and reads `count` replies.
+    fn exchange(&mut self, requests: &[u8], count: usize) -> io::Result<Vec<Vec<u8>>> {
+        if requests.len() <= MAX_INLINE_WRITE {
+            self.stream.write_all(requests)?;
+            return (0..count).map(|_| self.read_reply()).collect();
+        }
+        // Large requests: the server may stop reading while it cannot write
+        // its replies, so somebody has to read them meanwhile.
+        let mut writer = self.stream.try_clone()?;
+        thread::scope(|scope| {
+            let writing = scope.spawn(move || writer.write_all(requests));
+            let replies: io::Result<Vec<Vec<u8>>> = (0..count).map(|_| self.read_reply()).collect();
+            writing.join().expect("the writing thread panicked")?;
+            replies
+        })
+    }
+
+    /// Reads one complete reply and returns its bytes as received.
+    fn read_reply(&mut self) -> io::Result<Vec<u8>> {
+        let start = self.consumed;
+        let mut at = start;
+        // Number of replies still to be read; an array adds its elements.
+        let mut pending = 1usize;
+        while pending > 0 {
+            let line_end = self.line_end(at)?;
+            let line = &self.buf[at..line_end - 2];
+            let number = || {
+                std::str::from_utf8(&line[1..])
+                    .ok()
+                    .and_then(|text| text.parse::<i64>().ok())
+                    .ok_or_else(|| invalid(format!("bad length in {:?}", lossy(line))))
+            };
+            pending -= 1;
+            at = match line.first() {
+                Some(b'+' | b'-' | b':') => line_end,
+                Some(b'$') => match number()? {
+                    -1 => line_end,
+                    len => {
+                        let end = line_end + len as usize + 2;
+                        self.fill(end)?;
+                        end
+                    }
+                },
+                Some(b'*') => {
+                    pending += number()?.max(0) as usize;
+                    line_end
+                }
+                _ => return Err(invalid(format!("unexpected reply {:?}", lossy(line)))),
+            };
+        }
+        let reply = self.buf[start..at].to_vec();
+        self.consumed = at;
+        if self.consumed == self.buf.len() {
+            self.buf.clear();
+            self.consumed = 0;
+        }
+        Ok(reply)
+    }
+
+    /// The end of the line that starts at `from`, past its CR LF.
+    fn line_end(&mut self, from: usize) -> io::Result<usize> {
+        let mut searched = from;
+        loop {
+            if let Some(found) = self.buf[searched..].windows(2).position(|w| w == b"\r\n") {
+                return Ok(searched + found + 2);
+            }
+            searched = self.buf.len().saturating_sub(1).max(from);
+            let len = self.buf.len();
+            self.fill(len + 1)?;
+        }
+    }
+
+    /// Reads until the buffer holds at least `len` bytes.
+    fn fill(&mut self, len: usize) -> io::Result<()> {
+        let mut chunk = [0u8; 16 * 1024];
+        while self.buf.len() < len {
+            match self.stream.read(&mut chunk)? {
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                read => self.buf.extend_from_slice(&chunk[..read]),
+            }
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, args: &[&[u8]]) -> io::Result<Vec<u8>> {
+        let command = Command::new(
+            args.iter().map(|arg| arg.to_vec()).collect(),
+            Vec::new(),
+            Kind::Plain,
+        );
+        let mut request = Vec::new();
+        command.encode(&mut request);
+        Ok(self.exchange(&request, 1)?.remove(0))
+    }
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn lossy(bytes: &[u8]) -> String {
+    let shown = &bytes[..bytes.len().min(200)];
+    let mut text = String::from_utf8_lossy(shown).escape_debug().to_string();
+    if bytes.len() > shown.len() {
+        let _ = write!(text, "...({} bytes)", bytes.len());
+    }
+    text
+}
+
+// ---------------------------------------------------------------------------
+// The run
+
+struct Harness {
+    redis: Vec<Conn>,
+    overkilldb: Vec<Conn>,
+    keys: Vec<KeyState>,
+    stats: Stats,
+}
+
+impl Harness {
+    /// Waits until no key of `batch` is close to its deadline.
+    fn wait_for_deadlines(&mut self, batch: &[Command]) {
+        let started = Instant::now();
+        loop {
+            let now = now_ms();
+            let clear_at = batch
+                .iter()
+                .flat_map(|command| &command.keys)
+                .filter_map(|&key| self.keys[key].deadline)
+                .filter(|&(lo, hi)| {
+                    lo.saturating_sub(SLACK_MS + LOOKAHEAD_MS) <= now
+                        && now <= hi.saturating_add(SLACK_MS)
+                })
+                .map(|(_, hi)| hi.saturating_add(SLACK_MS + 1))
+                .max();
+            match clear_at {
+                None => break,
+                Some(at) => thread::sleep(Duration::from_millis((at - now).max(1) as u64)),
+            }
+        }
+        self.stats.waited += started.elapsed();
+    }
+
+    /// Runs one batch on both servers and judges every reply. `Ok(false)`
+    /// if a reply diverged; the report has been printed.
+    fn run_batch(&mut self, batch: &[Command], conn: usize, context: &str) -> io::Result<bool> {
+        self.wait_for_deadlines(batch);
+        let mut requests = Vec::new();
+        for command in batch {
+            command.encode(&mut requests);
+        }
+
+        let a = now_ms();
+        // Both servers get the batch before either is waited for, so that
+        // they execute it at nearly the same time.
+        let (redis, overkilldb) = if requests.len() <= MAX_INLINE_WRITE {
+            self.redis[conn].stream.write_all(&requests)?;
+            self.overkilldb[conn].stream.write_all(&requests)?;
+            (
+                self.redis[conn].exchange(&[], batch.len())?,
+                self.overkilldb[conn].exchange(&[], batch.len())?,
+            )
+        } else {
+            let redis = &mut self.redis[conn];
+            let overkilldb = &mut self.overkilldb[conn];
+            thread::scope(|scope| {
+                let other = scope.spawn(|| overkilldb.exchange(&requests, batch.len()));
+                let redis = redis.exchange(&requests, batch.len());
+                let overkilldb = other.join().expect("the exchange thread panicked");
+                io::Result::Ok((redis?, overkilldb?))
+            })?
+        };
+        // The clock is cut to milliseconds: the true time is below `b`.
+        let b = now_ms() + 1;
+        self.stats.batches += 1;
+
+        for (index, command) in batch.iter().enumerate() {
+            let before = command
+                .keys
+                .first()
+                .map(|&key| self.keys[key])
+                .unwrap_or_default();
+            let verdict = judge(
+                command,
+                &redis[index],
+                &overkilldb[index],
+                (a, b),
+                &mut self.keys,
+                &mut self.stats,
+            );
+            let Err(reason) = verdict else {
+                continue;
+            };
+            println!("\nDIVERGENCE: {reason}");
+            println!("  {context}, command {index} of a batch of {}", batch.len());
+            println!("  executed between {a} and {b} (ms since the epoch)");
+            println!("  what was known about its first key: {before:?}");
+            println!("  the batch up to and including the command:");
+            for (earlier, command) in batch.iter().enumerate().take(index + 1) {
+                println!("    [{earlier}] {}", command.text());
+                println!("        Redis:      {}", lossy(&redis[earlier]));
+                println!("        OverkillDB: {}", lossy(&overkilldb[earlier]));
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// `DEL` for every tainted key, so that both servers agree on it again.
+    fn resync(&mut self, generator: &Generator) -> Vec<Command> {
+        let tainted: Vec<usize> = (0..self.keys.len())
+            .filter(|&key| self.keys[key].tainted)
+            .collect();
+        self.stats.resyncs += tainted.len() as u64;
+        tainted
+            .into_iter()
+            .map(|key| {
+                let args = vec![b"DEL".to_vec(), generator.keys[key].clone()];
+                Command::new(args, vec![key], Kind::Del)
+            })
+            .collect()
+    }
+}
+
+fn connect_all(addr: &str, count: usize, what: &str) -> io::Result<Vec<Conn>> {
+    (0..count)
+        .map(|_| Conn::connect(addr))
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot connect to {what} at {addr}: {error}"),
+            )
+        })
+}
+
+fn run(options: &Options) -> io::Result<bool> {
+    let mut harness = Harness {
+        redis: connect_all(&options.redis, options.connections, "Redis")?,
+        overkilldb: connect_all(&options.overkilldb, options.connections, "OverkillDB")?,
+        keys: vec![KeyState::default(); options.keys],
+        stats: Stats::default(),
+    };
+
+    // Which Redis is the reference?
+    let info = harness.redis[0].command(&[b"INFO", b"server"])?;
+    let info = String::from_utf8_lossy(&info);
+    let version = info
+        .lines()
+        .find_map(|line| line.strip_prefix("redis_version:"))
+        .unwrap_or("unknown")
+        .trim()
+        .to_owned();
+    if let Some(expected) = &options.redis_version
+        && *expected != version
+    {
+        return Err(invalid(format!(
+            "the Redis server is version {version}, expected {expected}"
+        )));
+    }
+    let threads: Vec<String> = harness
+        .overkilldb
+        .iter_mut()
+        .map(|conn| Ok(lossy(&conn.command(&[b"DEBUG", b"CORE"])?).replace("\\r\\n", "")))
+        .collect::<io::Result<_>>()?;
+    println!(
+        "redis_diff: seed {}, {} commands, {} keys, batches of up to {}, {} connections",
+        options.seed, options.commands, options.keys, options.max_batch, options.connections
+    );
+    println!("reference: Redis {version} at {}", options.redis);
+    println!(
+        "under test: OverkillDB at {} (connections on threads {})",
+        options.overkilldb,
+        threads.join(" ")
+    );
+
+    let started = Instant::now();
+    let mut generator = Generator::new(options.seed, options.keys, now_ms());
+    // Both servers start without the keys of the test.
+    let all_keys: Vec<usize> = (0..options.keys).collect();
+    let clear = generator.simple("DEL", all_keys.clone(), Kind::Del);
+    if !harness.run_batch(&[clear], 0, "clearing the keys")? {
+        return Ok(false);
+    }
+    harness.stats = Stats::default();
+
+    let mut done = 0u64;
+    let mut reported = Instant::now();
+    while done < options.commands {
+        // The sizes and the connection come from the same generator as the
+        // commands, so the whole stream follows from the seed.
+        let size = match generator.rng.below(4) {
+            0 => generator.rng.between(1, 3),
+            _ => generator.rng.between(1, options.max_batch as i64),
+        } as u64;
+        let size = size.min(options.commands - done);
+        let conn = generator.rng.below(options.connections as u64) as usize;
+        let mut batch = harness.resync(&generator);
+        let resyncs = batch.len() as u64;
+        batch.extend((0..size).map(|_| generator.next()));
+
+        let context = format!(
+            "seed {}, commands {done}..{} of the stream",
+            options.seed,
+            done + size
+        );
+        if !harness.run_batch(&batch, conn, &context)? {
+            return Ok(false);
+        }
+        done += size;
+        harness.stats.commands = done;
+        // The deletions that bring keys back in line are not part of the
+        // stream; they were counted as racy replies by the judge.
+        harness.stats.racy -= resyncs;
+        if reported.elapsed() >= Duration::from_secs(10) {
+            reported = Instant::now();
+            println!(
+                "  {done} commands, {:.0} s, {} expirations, {} racy replies",
+                started.elapsed().as_secs_f64(),
+                harness.stats.expirations,
+                harness.stats.racy
+            );
+        }
+    }
+
+    // The state the stream left behind: every key's value and time to live.
+    let mut last = harness.resync(&generator);
+    for &key in &all_keys {
+        last.push(generator.simple("GET", vec![key], Kind::Plain));
+        last.push(generator.simple("PTTL", vec![key], Kind::Ttl { unit_ms: 1 }));
+        last.push(generator.simple("TTL", vec![key], Kind::Ttl { unit_ms: 1000 }));
+    }
+    let stats_before = std::mem::take(&mut harness.stats);
+    let agreed = harness.run_batch(&last, 0, "comparing the final state")?;
+    let last_stats = std::mem::replace(&mut harness.stats, stats_before);
+    if !agreed {
+        return Ok(false);
+    }
+
+    let stats = &harness.stats;
+    println!(
+        "\n{} commands in {:.1} s ({} batches, {:.1} s of it waiting for keys to expire)",
+        stats.commands,
+        started.elapsed().as_secs_f64(),
+        stats.batches,
+        stats.waited.as_secs_f64()
+    );
+    println!("  {:>10} replies identical", stats.exact);
+    println!(
+        "  {:>10} TTL/PTTL replies within the bounds of the key's deadline",
+        stats.bounded
+    );
+    println!(
+        "  {:>10} replies not held against the servers: the key could expire during the \
+         batch, or a GT/LT comparison was too close to call ({} of them differed)",
+        stats.racy, stats.racy_differed
+    );
+    println!(
+        "  {:>10} times a key was deleted on both servers after such a reply",
+        stats.resyncs
+    );
+    println!(
+        "  {:>10} times a key was seen to have outlived its deadline (expired on both servers)",
+        stats.expirations
+    );
+    println!(
+        "final state: {} replies identical, {} within bounds, {} racy",
+        last_stats.exact, last_stats.bounded, last_stats.racy
+    );
+    println!("0 divergences (seed {})", options.seed);
+    Ok(true)
+}
