@@ -24,3 +24,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  bench-harness:
+    # Static checks only: CI runners are far too noisy to produce benchmark numbers.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck bench/run.sh
+      - run: python3 -m py_compile bench/report.py
+      - run: docker compose -f bench/docker-compose.yml config --quiet

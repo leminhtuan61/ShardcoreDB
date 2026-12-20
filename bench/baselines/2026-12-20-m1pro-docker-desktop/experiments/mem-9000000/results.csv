@@ -1,0 +1,4 @@
+run_id,run,target,image,test,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,misses_sec,rss_mb,rss_peak_mb,rss_empty_mb,server_cpu_cores,client_cpu_cores,client_cpu_pct,duration_s,server_cpus,server_ncpu,server_threads,client_cpus,threads,clients,conns,pipeline,key_bytes,value_bytes,keys
+mem-9000000,1,dragonfly,docker.dragonflydb.io/dragonflydb/dragonfly:v2.2.1,load,193710.6,0.703,2.335,7.167,83.967,0.0,1078.4,1078.8,14.0,1.93,2.66,44.3,47.2,0-1,2,2,2-7,6,25,150,1,16,32,9000000
+mem-9000000,1,redis,redis:8.12.2,load,204882.6,0.639,1.951,5.343,62.207,0.0,1266.7,1266.7,23.9,1.89,2.54,42.3,46.2,0-1,2,3,2-7,6,25,150,1,16,32,9000000
+mem-9000000,1,valkey,valkey/valkey:9.2.2,load,150411.6,0.967,1.839,5.439,603979.775,0.0,1012.4,1012.4,12.6,1.98,1.61,26.8,60.2,0-1,2,2,2-7,6,25,150,1,16,32,9000000

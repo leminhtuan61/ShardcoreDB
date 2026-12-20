@@ -1,0 +1,5 @@
+run_id,run,target,image,test,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,misses_sec,rss_mb,rss_peak_mb,rss_empty_mb,server_cpu_cores,client_cpu_cores,client_cpu_pct,duration_s,server_cpus,server_ncpu,server_threads,client_cpus,threads,clients,conns,pipeline,key_bytes,value_bytes,keys
+exp-iot-2,1,redis,redis:8.12.2,load,124886.5,1.015,2.223,5.311,49.919,0.0,136.2,136.2,24.0,1.05,1.64,27.4,9.1,0-1,2,2,2-7,6,25,150,1,16,32,1000000
+exp-iot-2,1,redis,redis:8.12.2,mixed,124843.2,1.031,2.271,2.671,8.127,0.0,136.5,137.5,24.0,1.11,1.84,30.6,10.0,0-1,2,2,2-7,6,25,150,1,16,32,1000000
+exp-iot-2,1,valkey,valkey/valkey:9.2.2,load,140949.0,0.999,2.047,8.511,122.879,0.0,130.3,135.4,12.6,1.81,1.5,25.0,8.1,0-1,2,2,2-7,6,25,150,1,16,32,1000000
+exp-iot-2,1,valkey,valkey/valkey:9.2.2,mixed,150543.0,0.983,1.391,2.847,26.751,0.0,129.2,135.4,12.6,1.97,1.67,27.9,10.0,0-1,2,2,2-7,6,25,150,1,16,32,1000000
