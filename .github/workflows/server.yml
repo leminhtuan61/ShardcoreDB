@@ -1,0 +1,61 @@
+name: Server
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/overkilldb/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/server.yml
+  pull_request:
+    paths:
+      - crates/overkilldb/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/server.yml
+
+concurrency:
+  group: server-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  integration:
+    # The integration tests and the client checks run the real server, which
+    # needs io_uring (Linux 6.0 or later).
+    runs-on: ubuntu-24.04
+    env:
+      # Fail, rather than skip, if io_uring turns out to be unavailable.
+      OVERKILLDB_REQUIRE_IO_URING: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: uname -r
+      - name: Unit and integration tests
+        run: cargo test --package overkilldb --locked
+      - name: Integration tests (release build)
+        run: cargo test --package overkilldb --locked --release --test server
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: crates/overkilldb/tests/clients/go-redis/go.mod
+          cache-dependency-path: crates/overkilldb/tests/clients/go-redis/go.sum
+      - name: Install redis-cli
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends redis-tools
+      - name: redis-cli and go-redis against the server
+        run: crates/overkilldb/tests/clients/run.sh target/release/overkilldb
+
+  miri:
+    # The provided buffer ring is the one module with pointer arithmetic that
+    # can be exercised without a kernel.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo miri test --package overkilldb --locked --lib bufring
