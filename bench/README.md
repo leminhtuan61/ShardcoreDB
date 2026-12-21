@@ -81,7 +81,7 @@ The `client CPU` column is the CPU memtier used divided by the cores it was give
 more `summary.md` prints a warning: the client is then the bottleneck and the row measures
 memtier, not the server.
 
-`results.csv` has no mean latency column on purpose. In about 1 run in 10 (19 of the 166
+`results.csv` has no mean latency column on purpose. In about 1 run in 8 (32 of the 271
 rows in the committed CSVs under `baselines/`, load steps included) memtier 2.6.2 records a latency sample pinned at its histogram ceiling,
 603,979.775 ms — longer than the whole 30 s test, so it cannot be a real response time. That
 one sample inflates memtier's reported average to as much as 645 ms while p50/p99/p99.9 are
@@ -306,7 +306,9 @@ tested here. Treat "Valkey is 40% slower than Redis" as unconfirmed: it is speci
   cpusets, `/proc`), but it has only ever been run on Docker Desktop. On a host with SMT, set
   `SERVER_CPUS`/`CLIENT_CPUS` by hand so the two do not share physical cores.
 - A committed comparison that includes OverkillDB and kevy. The tables in this file cover
-  Redis, Valkey and Dragonfly only.
+  Redis, Valkey and Dragonfly only. A preliminary run of OverkillDB, Valkey and Dragonfly on 2
+  cores is in [`baselines/2026-12-21-docker-desktop-2c/`](baselines/2026-12-21-docker-desktop-2c/)
+  and summarised in the [top-level README](../README.md#preliminary-results-2026-12-21).
 - A steady-state `setnx` test, long enough for keys to expire at the rate they are created.
 
 ## Developing the io_uring server from macOS
