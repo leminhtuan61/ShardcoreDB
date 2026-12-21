@@ -259,7 +259,7 @@ back when keys go away.
 It uses the same containers, images, core pinning and thread settings as `run.sh`, starts one
 server at a time, and writes to `bench/results/<run-id>/`: `results.csv` (one row per cell,
 target, repeat and phase), `summary.md` (the memory tables, printed at the end), `env.txt`
-and the raw files under `mem/`. With the default settings a full run takes about two hours.
+and the raw files under `mem/`. With the default settings a full run takes about an hour.
 `TARGETS` selects the servers; any target of `docker-compose.yml` can be named.
 
 ### Definitions
