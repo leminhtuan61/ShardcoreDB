@@ -258,8 +258,10 @@ back when keys go away.
 
 It uses the same containers, images, core pinning and thread settings as `run.sh`, starts one
 server at a time, and writes to `bench/results/<run-id>/`: `results.csv` (one row per cell,
-target, repeat and phase), `summary.md` (the memory tables, printed at the end), `env.txt`
-and the raw files under `mem/`. With the default settings a full run takes about an hour.
+target, repeat and phase, with every figure defined below), `summary.md` (medians over the
+repeats, printed at the end), `env.txt` and the raw files under `mem/`. `summary.md` names
+the value content and the baseline at its top, then gives one short table of memory
+efficiency, cells as rows and targets as columns, and after it the detailed tables. With the default settings a full run takes about an hour.
 `TARGETS` selects the servers; any target of `docker-compose.yml` can be named.
 
 ### Definitions
@@ -271,6 +273,22 @@ and the raw files under `mem/`. With the default settings a full run takes about
 | payload | key bytes + value bytes of one pair (the mean, in the mixed cell) |
 | overhead per key | bytes per key (RSS) − payload |
 | ratio to payload | bytes per key (RSS) / payload |
+| payload stored (MB) | keys × (key bytes + value bytes). In the mixed cell the value bytes are the exact total of the values that were sent, not keys × the mean |
+| memory used (MB) | the difference behind bytes per key, not divided by the keys: once by RSS and once by `used_memory` |
+| memory efficiency (%) | payload stored / memory used: the share of the server's memory that is the user's data. A value above 100% means the server stores the values in less than their size, which it can only do when the test data is compressible |
+| overhead (%) | (memory used − payload stored) / payload stored |
+| relative cost (%) | memory used by this target / memory used by the baseline target in the same cell − 1, by RSS. Negative = less memory than the baseline |
+| payload deleted (%) | churn: the share of the loaded payload that the delete step removed |
+| memory returned (%) | churn: (memory used after the load − memory used when RSS has settled after the delete) / memory used after the load. Read next to payload deleted: 90% of the data gone against x% of the memory returned. Negative = memory grew |
+
+MB is 2^20 bytes. Efficiency and overhead are given by RSS and by `used_memory`; relative
+cost only by RSS, because `used_memory` is not the same quantity in two servers (see the
+limits below).
+
+The baseline of the relative cost is the first target in `TARGETS`, or the one named in
+`BASELINE`. `memory.sh` records it with the results and `summary.md` prints which one was
+used. `BASELINE=<target> python3 bench/report.py <dir>` writes the report again against
+another target without a new run.
 
 RSS is `VmRSS` in `/proc/<pid>/status` of the server process, read inside its container, as
 in `run.sh`. "Empty" is read right after the server answers its first `PING`.
@@ -280,9 +298,30 @@ in `run.sh`. "Empty" is read right after the server answers its first `PING`.
 Every load is the same for every target: memtier with 4 threads × 25 connections = 100
 connections, pipeline 1, key pattern `P`, so that every connection writes its own slice of
 the key range and **every key is written exactly once**. The key count has to be a multiple
-of the connection count. Keys are 16 bytes (`key:` + 12 digits); a value is the byte `x`
-repeated. With a TTL the command is `SET key value EX 3600`, without it `SET key value`.
+of the connection count. Keys are 16 bytes (`key:` + 12 digits). With a TTL the command is `SET key value EX 3600`, without it `SET key value`.
 After every load `DBSIZE` must equal the number of keys, or the cell fails.
+
+### Value content
+
+`VALUE_CONTENT` chooses what the values are made of:
+
+| `VALUE_CONTENT` | Values | What it shows |
+|---|---|---|
+| `random` (default) | random bytes (memtier `--random-data`) | the cost of data that cannot be stored in less than its size |
+| `repeat` | the byte `x` repeated, as in `run.sh` | the cost of data that compresses as well as data can |
+
+Random bytes are the default because the efficiency figure should not depend on a server
+finding redundancy that the suite itself put there: a server that packs or compresses values
+stores a repeated byte in a fraction of its size, and its figure then says little about real
+payloads. Real payloads lie between the two: text and JSON pack to some degree, while
+compressed, encrypted or binary data does not. A server that stores values as they are gives
+the same figure for both, so the difference between a `random` run and a `repeat` run is the
+saving a server takes from compressible values, and `repeat` is its upper end. The choice is
+a column of `results.csv` and of every table in `summary.md`, and results of both can be
+combined in one report. Results that do not record the choice were taken with `repeat`.
+
+The churn part follows the same choice: its first load and its reload use the chosen
+content, and the reference server receives the surviving values byte for byte.
 
 ### Static matrix
 
@@ -343,12 +382,16 @@ On the 32-byte and the mixed cell, both with a TTL, at 1,000,000 keys:
    again. This shows whether memory freed by the delete is used again by items of another
    size.
 5. **Reference: the survivors alone.** The surviving keys are read back with `GET`, and a
-   fresh server is loaded with exactly these keys and value lengths (same TTL setting, one
+   fresh server is loaded with exactly these keys and values (same TTL setting, one
    connection, 16 commands at a time). Its RSS delta is what the survivors cost without a
    history.
 
 The summary reports the memory held after step 3 as a multiple of the reference ("held /
-fresh"): 1.0 means the server gave back everything the deleted keys had used.
+fresh"): 1.0 means the server gave back everything the deleted keys had used. A second table
+gives the same steps in percent: payload deleted next to memory returned, the memory
+efficiency after each step, and the cost relative to the baseline after the delete and after
+the reload. The memory after the reload is not compared with a fresh server that holds the
+same keys, because no step measures such a server.
 
 Every server runs with its default memory settings. Where a server has an opt-in feature
 that reclaims memory, a second row named `<target>+<feature>` is measured with it on, next to
@@ -378,8 +421,9 @@ the default row and never instead of it (`RECLAIM_ROWS=0` leaves these rows out)
 - **`used_memory` is each server's own definition** and is not comparable between servers:
   one counts the bytes its allocator handed out, another the pages its engine has reserved.
   It is reported to be compared with the same server's RSS.
-- **The values are one repeated ASCII byte**, as everywhere in this harness. A server that
-  packs or compresses values gains from that; with random bytes its figure would be higher.
+- **The values are random bytes by default**, which no server can pack or compress. A
+  server that does so needs less memory for real payloads than the default run shows, and at
+  most as little as a `VALUE_CONTENT=repeat` run shows.
 - **It is a point in time.** The static figures are taken right after a sequential load with
   no overwrites, deletes or expirations; only the churn part has a history.
 - **Swapped-out pages are not resident.** If the docker host swaps, RSS understates. Before
@@ -414,6 +458,8 @@ about 1%; `summary.md` lists every cell whose repeats differ by more.
 | `SETTLE_WINDOW` / `SETTLE_PCT` / `SETTLE_MAX` | `10` / `1` / `180` | the settling rule: seconds, percent, seconds |
 | `HEADROOM_MB` | `1024` | memory that must stay free on the docker host |
 | `TTL_SECONDS` | `3600` | TTL of every key in a cell with TTL |
+| `VALUE_CONTENT` | `random` | what the values are made of: `random` bytes or one byte `repeat`ed |
+| `BASELINE` | first of `TARGETS` | the target the relative cost is measured against |
 
 The cpuset and thread variables of `run.sh` apply here too. Several invocations are combined
 with `python3 bench/report.py <dir> <dir>...`, for example one per part:
