@@ -31,6 +31,13 @@ CELLS="${CELLS:-8:ttl 32:ttl 64:ttl 128:ttl 256:ttl 1024:ttl 32:nottl mixed:ttl 
 # The mixed cell, as a memtier --data-size-list (size:weight,...). memtier walks
 # the list in a fixed cycle per connection, so the shares are exact.
 MIXED_SIZES="${MIXED_SIZES:-20:4,45:4,70:3,110:3,150:2,210:2,300:1,430:1}"
+# What the values are made of: "random" = random bytes, which no server can
+# store in less than their size; "repeat" = one repeated byte, the content the
+# rest of the harness uses, which a server that packs or compresses values
+# stores in less.
+VALUE_CONTENT="${VALUE_CONTENT:-random}"
+# The target the others are compared with in the summary (relative cost).
+BASELINE="${BASELINE:-${TARGETS%% *}}"
 TTL_SECONDS="${TTL_SECONDS:-3600}"        # long enough that nothing expires during a cell
 # Load settings, the same for every target and cell.
 LOAD_THREADS="${LOAD_THREADS:-4}"
@@ -71,6 +78,11 @@ die() {
   exit 1
 }
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
+
+case "$VALUE_CONTENT" in
+  random|repeat) ;;
+  *) die "VALUE_CONTENT must be 'random' or 'repeat', not '$VALUE_CONTENT'" ;;
+esac
 
 command -v docker >/dev/null || die "docker not found"
 command -v python3 >/dev/null || die "python3 not found"
@@ -174,22 +186,32 @@ wait_ready() {
   return 1
 }
 
-# Send a file of inline commands, one per line, over one connection, WINDOW
-# commands at a time: the next batch goes out only after the replies to the
-# previous one are in, so no backlog of requests or replies builds up in the
-# server and shows as memory. Every reply must be exactly $3 bytes long (4 for
-# DEL, 5 for a SET answered with +OK); the replies are saved. Paths are relative
-# to the results directory.
+# Send a file of commands over one connection, WINDOW commands at a time: the
+# next batch goes out only after the replies to the previous one are in, so no
+# backlog of requests or replies builds up in the server and shows as memory.
+# Every reply must be exactly $3 bytes long (4 for DEL, 5 for a SET answered
+# with +OK); the replies are saved. Paths are relative to the results directory.
+#
+# Without $5 the file is one inline command per line. With $5 it may hold any
+# bytes, and $5 names a file with one line per batch, "<bytes> <commands>".
 WINDOW=16
 window_send() {
-  local port="$1" stream="$2" reply_bytes="$3" replies="$4"
-  docker exec --user "$(id -u):$(id -g)" okbench-client bash -c '
+  local port="$1" stream="$2" reply_bytes="$3" replies="$4" batches="${5:-}"
+  docker exec -e LC_ALL=C --user "$(id -u):$(id -g)" okbench-client bash -c '
     exec 3<>"/dev/tcp/127.0.0.1/$1" 4<"/out/$2" || exit 1
-    while mapfile -n "$5" -u 4 batch && [ "${#batch[@]}" -gt 0 ]; do
-      printf "%s" "${batch[@]}" >&3
-      IFS= read -r -t 60 -N $((${#batch[@]} * $3)) -u 3 chunk || exit 1
-      printf "%s" "$chunk"
-    done > "/out/$4"' _ "$port" "$stream" "$reply_bytes" "$replies" "$WINDOW" \
+    if [ -n "$6" ]; then
+      while read -r bytes count; do
+        dd bs="$bytes" count=1 iflag=fullblock <&4 >&3 2>/dev/null || exit 1
+        IFS= read -r -t 60 -N $((count * $3)) -u 3 chunk || exit 1
+        printf "%s" "$chunk"
+      done < "/out/$6" > "/out/$4"
+    else
+      while mapfile -n "$5" -u 4 batch && [ "${#batch[@]}" -gt 0 ]; do
+        printf "%s" "${batch[@]}" >&3
+        IFS= read -r -t 60 -N $((${#batch[@]} * $3)) -u 3 chunk || exit 1
+        printf "%s" "$chunk"
+      done > "/out/$4"
+    fi' _ "$port" "$stream" "$reply_bytes" "$replies" "$WINDOW" "$batches" \
     || die "sending $stream failed"
 }
 
@@ -198,7 +220,7 @@ window_send() {
 # floods the server, so it is only used where nothing is measured afterwards.
 flood_send() {
   local port="$1" stream="$2" replies="$3"
-  docker exec --user "$(id -u):$(id -g)" okbench-client bash -c '
+  docker exec -e LC_ALL=C --user "$(id -u):$(id -g)" okbench-client bash -c '
     exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 1
     { cat "/out/$2"; printf "PING\r\n"; } >&3 &
     timeout 900 sed "/^+PONG/q" <&3 > "/out/$3" || exit 1
@@ -246,6 +268,22 @@ value_mean() {
   fi
 }
 
+# Exact byte total of the values of `$2` keys loaded with value spec `$1`. In
+# the mixed cell every connection walks the size list from its start, so the
+# total is whole cycles plus the first sizes of one more.
+value_total() {
+  if [ "$1" = mixed ]; then
+    echo "$MIXED_SIZES" | awk -F, -v per_conn=$(($2 / CONNS)) -v conns="$CONNS" '{
+      for (i = 1; i <= NF; i++) { split($i, a, ":"); for (j = 0; j < a[2]; j++) size[n++] = a[1] }
+      for (i = 0; i < n; i++) cycle += size[i]
+      total = int(per_conn / n) * cycle
+      for (i = 0; i < per_conn % n; i++) total += size[i]
+      printf "%d\n", total * conns }'
+  else
+    echo $(($1 * $2))
+  fi
+}
+
 # Is there room for a cell? The need is estimated generously, per key:
 # 1.3 x (key + value) + 100 bytes. Skips rather than risks the docker host
 # swapping or its OOM killer firing. Sets FIT_NOTE.
@@ -284,6 +322,8 @@ write_env() {
     echo "parts: $PARTS (repeats=$REPS)"
     echo "static: key_counts=$KEY_COUNTS cells=$CELLS"
     echo "mixed value sizes (memtier --data-size-list): $MIXED_SIZES (mean $(value_mean mixed) bytes)"
+    echo "value content: $VALUE_CONTENT"
+    echo "baseline for relative cost: $BASELINE"
     echo "load: memtier threads=$LOAD_THREADS clients=$LOAD_CLIENTS conns=$CONNS pipeline=$PIPELINE key_bytes=$KEY_BYTES ttl_seconds=$TTL_SECONDS key pattern P, every key written once"
     echo "pipeline part: cell=$PIPELINE_CELL keys=$PIPELINE_KEYS pipelines=$PIPELINE,$PIPELINE_CHECK"
     echo "churn: cells=$CHURN_CELLS keys=$CHURN_KEYS delete_pct=$CHURN_DELETE_PCT seed=$CHURN_SEED reload_value_bytes=$CHURN_RELOAD_VALUE_BYTES reclaim_rows=$RECLAIM_ROWS"
@@ -361,19 +401,20 @@ expect_dbsize() {
 # $6 ttl|nottl, $7 pipeline, $8 name of the step.
 load_keys() {
   local rel="$1" server="$2" first="$3" nkeys="$4" value="$5" ttl="$6" pipeline="$7" step="$8"
-  local port size_arg cmd
+  local port size_arg cmd content_arg=""
   port="$(port_of "$server")"
   [ $((nkeys % CONNS)) -eq 0 ] || die "$nkeys keys cannot be split evenly over $CONNS connections"
   [ $(((nkeys / CONNS) % pipeline)) -eq 0 ] || die "$((nkeys / CONNS)) requests per connection is not a multiple of pipeline $pipeline"
   if [ "$value" = mixed ]; then size_arg="--data-size-list=$MIXED_SIZES"; else size_arg="--data-size=$value"; fi
   if [ "$ttl" = ttl ]; then cmd="SET __key__ __data__ EX $TTL_SECONDS"; else cmd="SET __key__ __data__"; fi
+  if [ "$VALUE_CONTENT" = random ]; then content_arg="--random-data"; fi
   mkdir -p "$RESULTS_DIR/$rel/$step"
   if ! docker exec --user "$(id -u):$(id -g)" okbench-client bash -c '
       out="/out/$1"; shift
       memtier_benchmark "$@" --json-out-file="$out/memtier.json" > "$out/memtier.log" 2>&1' _ "$rel/$step" \
       --server=127.0.0.1 --port="$port" --protocol=redis \
       --threads="$LOAD_THREADS" --clients="$LOAD_CLIENTS" --pipeline="$pipeline" \
-      "$size_arg" --key-prefix="$KEY_PREFIX" \
+      "$size_arg" ${content_arg:+"$content_arg"} --key-prefix="$KEY_PREFIX" \
       --key-minimum="$first" --key-maximum=$((first + nkeys - 1)) \
       --command="$cmd" --command-key-pattern=P --requests=$((nkeys / CONNS)) \
       --hide-histogram; then
@@ -423,6 +464,9 @@ keys=$keys
 key_bytes=$KEY_BYTES
 value=$value
 value_mean_bytes=$(value_mean "$value")
+value_bytes_total=$(value_total "$value" "$keys")
+value_content=$VALUE_CONTENT
+baseline=$BASELINE
 ttl_seconds=$([ "$ttl" = ttl ] && echo "$TTL_SECONDS" || echo 0)
 conns=$CONNS
 pipeline=$pipeline
@@ -528,22 +572,23 @@ EOF
   record_state "$server" "$dir" reloaded
 
   # Read the survivors back, so that the reference server below gets exactly
-  # the keys and value sizes that outlived the delete. Done last on this
-  # server, because it is sent in one go.
+  # the keys and values that outlived the delete, byte for byte. Done last on
+  # this server, because it is sent in one go.
   flood_send "$port" mem/streams/survivors-get.txt "$rel/survivors.replies"
   python3 "$BENCH_DIR/keystream.py" sets --keys "$keys" --delete-pct "$CHURN_DELETE_PCT" --seed "$CHURN_SEED" \
-    --key-min "$KEY_MIN" --prefix "$KEY_PREFIX" --ttl "$ex" \
-    --replies "$dir/survivors.replies" --out "$dir/survivors/set.txt" > "$dir/survivors/payload" \
+    --key-min "$KEY_MIN" --prefix "$KEY_PREFIX" --ttl "$ex" --window "$WINDOW" \
+    --replies "$dir/survivors.replies" --out "$dir/survivors/set.resp" \
+    --batches-out "$dir/survivors/set.batches" > "$dir/survivors/payload" \
     || die "$label: could not read the surviving keys back"
   rm -f "$dir/survivors.replies"
   stop_server "$server" "$dir"
 
   log "rep $rep/$REPS  churn $cell $label: fresh server with the $survivors surviving keys only"
   start_server "$server" "$dir/survivors" "$start_cmd"
-  window_send "$port" "$rel/survivors/set.txt" 5 "$rel/survivors/set.replies"
+  window_send "$port" "$rel/survivors/set.resp" 5 "$rel/survivors/set.replies" "$rel/survivors/set.batches"
   got="$(tr -d '\r' < "$dir/survivors/set.replies" | grep -cx '+OK' || true)"
   [ "$got" = "$survivors" ] || die "$label: $got of $survivors survivor SETs were accepted"
-  rm -f "$dir/survivors/set.replies" "$dir/survivors/set.txt"
+  rm -f "$dir/survivors/set.replies" "$dir/survivors/set.resp" "$dir/survivors/set.batches"
   expect_dbsize "$server" "$survivors" "in the server with the survivors only"
   record_state "$server" "$dir/survivors" loaded
   stop_server "$server" "$dir/survivors"
