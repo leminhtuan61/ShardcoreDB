@@ -25,6 +25,10 @@ checkout and kevy from crates.io, each in its own image, the first time they are
 copied to [`baselines/`](baselines/) (`results.csv`, `summary.md`, `env.txt`) and committed.
 To combine several invocations into one table: `python3 bench/report.py <dir> <dir>...`.
 
+A second script, `memory.sh`, measures memory instead of throughput: bytes per key over a
+matrix of value sizes, and what is held after most keys are deleted. See
+[Memory suite](#memory-suite).
+
 ## What is measured
 
 For every run and every target (only **one** server is up at a time, always in a fresh
@@ -111,9 +115,6 @@ All server containers run with `seccomp=unconfined`, because recent Docker relea
 io_uring system calls in the default profile. OverkillDB, Dragonfly and kevy use io_uring;
 kevy's log line `reactor = io_uring` and Dragonfly's `IORing` line in `server.log` confirm it
 for a run.
-
-OverkillDB does not implement `DBSIZE` or `INFO`: its key count after the load is not
-verified, and `info_end.txt` holds an error reply.
 
 ### Knobs (environment variables)
 
@@ -216,6 +217,8 @@ A proposed, not yet adopted, definition of when a set of runs counts as "stable"
 
 ## Memory per key
 
+These figures predate the [memory suite](#memory-suite) and were taken with `run.sh`.
+
 Method: RSS of the server process after `load` minus its RSS when empty, divided by `KEYS`.
 Every key is 16B, every value 32B, every key has a TTL. Single run per key count, except 1M
 (8 runs, spread ≤ 0.7%).
@@ -242,6 +245,181 @@ Bytes per key. Sources: `baseline-c`/`-d` for 1M, `experiments/mem-*` for the re
   its bundled modules (bloom, search, timeseries, JSON), which raises its empty RSS (~24 MB
   against ~13–14 MB) but is subtracted out. The servers' own accounting at 16M keys
   (`used_memory` / keys: Redis 116, Valkey 124, Dragonfly 131) agrees with the RSS figure.
+
+## Memory suite
+
+`memory.sh` answers one question for every target: how many bytes of server memory does one
+key-value pair cost, for a given key count and value size, and how much of that memory comes
+back when keys go away.
+
+```sh
+./bench/memory.sh      # overkilldb, valkey and dragonfly; every cell twice
+```
+
+It uses the same containers, images, core pinning and thread settings as `run.sh`, starts one
+server at a time, and writes to `bench/results/<run-id>/`: `results.csv` (one row per cell,
+target, repeat and phase), `summary.md` (the memory tables, printed at the end), `env.txt`
+and the raw files under `mem/`. With the default settings a full run takes about two hours.
+`TARGETS` selects the servers; any target of `docker-compose.yml` can be named.
+
+### Definitions
+
+| Term | Definition |
+|---|---|
+| bytes per key (RSS) | (RSS of the server after the load − RSS of the same server when empty) / number of keys |
+| bytes per key (`used_memory`) | the same difference of the `used_memory` field of `INFO memory`: the server's own accounting |
+| payload | key bytes + value bytes of one pair (the mean, in the mixed cell) |
+| overhead per key | bytes per key (RSS) − payload |
+| ratio to payload | bytes per key (RSS) / payload |
+
+RSS is `VmRSS` in `/proc/<pid>/status` of the server process, read inside its container, as
+in `run.sh`. "Empty" is read right after the server answers its first `PING`.
+
+### The load
+
+Every load is the same for every target: memtier with 4 threads × 25 connections = 100
+connections, pipeline 1, key pattern `P`, so that every connection writes its own slice of
+the key range and **every key is written exactly once**. The key count has to be a multiple
+of the connection count. Keys are 16 bytes (`key:` + 12 digits); a value is the byte `x`
+repeated. With a TTL the command is `SET key value EX 3600`, without it `SET key value`.
+After every load `DBSIZE` must equal the number of keys, or the cell fails.
+
+### Static matrix
+
+For each target and cell: start a fresh server, record it empty, load, check `DBSIZE`, record
+RSS and `INFO memory`, stop the server.
+
+| Dimension | Values |
+|---|---|
+| Key count (`KEY_COUNTS`) | 1,000,000 and 4,000,000 |
+| Fixed value size, every key with a TTL | 8, 32, 64, 128, 256 and 1024 bytes |
+| Mixed value sizes | with a TTL and without |
+| No TTL | the 32-byte cell and the mixed cell |
+
+The mixed cell is memtier's `--data-size-list=20:4,45:4,70:3,110:3,150:2,210:2,300:1,430:1`:
+
+| Value bytes | 20 | 45 | 70 | 110 | 150 | 210 | 300 | 430 |
+|---|---|---|---|---|---|---|---|---|
+| Share of the keys | 20% | 20% | 15% | 15% | 10% | 10% | 5% | 5% |
+
+The mean value is 112.5 bytes and the mean payload 128.5 bytes. memtier walks the list in a
+fixed cycle on every connection (four keys of 20 bytes, four of 45, three of 70 and so on),
+so the shares are exact and the sizes are interleaved in every part of the key range. None
+of the sizes is a multiple of 8 or a size class of a common allocator, so the cell is not
+laid out in favour of any server's classes. In OverkillDB's slab every one of these items
+falls between two classes: 52 to 462 bytes with a deadline and 44 to 454 without, against
+classes of 48, 56, 80, 96, 112, 160, 192, 256, 384 and 512 bytes.
+
+Two key counts are there to separate the cost per key from fixed costs (see the limits
+below). 4,000,000 is the larger default because the Docker Desktop VM this was developed in
+has 7.7 GB: at 8,000,000 keys the 1024-byte cell needs more than 8 GB for the payload alone.
+
+### Pipeline depth of the load
+
+The suite loads at pipeline 1 (`PIPELINE`). A server holds larger request and reply buffers
+while a deeply pipelined load runs, and whatever of that stays resident afterwards is counted
+by the RSS delta as if it were the cost of keys. To show how much this matters, the
+`pipeline` part loads one cell (1,000,000 keys, 32-byte values, TTL) at pipeline 1 and again
+at pipeline 16 (`PIPELINE_CHECK`) and reports both.
+
+### Churn
+
+On the 32-byte and the mixed cell, both with a TTL, at 1,000,000 keys:
+
+1. **Load**, as in the static matrix.
+2. **Delete a random 90% of the keys.** [`keystream.py`](keystream.py) gives every key a
+   number from Python's `random.Random(seed)` and deletes the 900,000 keys with the smallest
+   numbers, in that order. The stream of `DEL key` commands is generated once per
+   invocation and sent unchanged to every target, over one connection, 16 commands at a
+   time: a batch goes out only when the replies to the previous one are in. (Sending the
+   whole stream at once makes a server queue megabytes of requests and replies; that memory
+   showed up in RSS and stayed.) Every `DEL` must answer `1` and `DBSIZE` must equal the
+   100,000 survivors.
+3. **Wait for memory to settle.** RSS is sampled about once a second until it has moved by
+   at most 1% over 10 s, for at most 180 s. Then RSS, `INFO memory` and `DBSIZE` are
+   recorded. `settle s` in the table is the time at which the quiet 10 s began; a wait that
+   ran into the limit is listed under warnings.
+4. **Load 900,000 new keys with 100-byte values**, back to the original count, and record
+   again. This shows whether memory freed by the delete is used again by items of another
+   size.
+5. **Reference: the survivors alone.** The surviving keys are read back with `GET`, and a
+   fresh server is loaded with exactly these keys and value lengths (same TTL setting, one
+   connection, 16 commands at a time). Its RSS delta is what the survivors cost without a
+   history.
+
+The summary reports the memory held after step 3 as a multiple of the reference ("held /
+fresh"): 1.0 means the server gave back everything the deleted keys had used.
+
+Every server runs with its default memory settings. Where a server has an opt-in feature
+that reclaims memory, a second row named `<target>+<feature>` is measured with it on, next to
+the default row and never instead of it (`RECLAIM_ROWS=0` leaves these rows out):
+
+| Row | What is switched on |
+|---|---|
+| `valkey+activedefrag` | `CONFIG SET activedefrag yes` right after start; every other defragmentation setting at its default |
+| `dragonfly+defragment` | `MEMORY DEFRAGMENT` sent once after the delete step, before the wait |
+
+### Limits of the RSS delta
+
+- **Allocator slack.** RSS counts resident pages, not bytes in use. Memory an allocator has
+  freed but keeps, and the unused part of every partly filled page or slab, is counted.
+- **Preallocation per thread and per connection.** Whatever first becomes resident during
+  the load is counted as key cost: receive and reply buffers, per-thread caches of the
+  allocator, the tables of 100 connections. It is a fixed amount and does not grow with the
+  key count, so it weighs most in the smallest cells: 10 MB is 10 bytes per key at 1,000,000
+  keys and 2.5 at 4,000,000. Compare the two key counts, and compare with `used_memory`,
+  which does not include it.
+- **The churn reference is loaded over one connection**, the measured server over 100. The
+  fixed amounts of the previous point are therefore larger in the numerator of "held / fresh"
+  than in its denominator.
+- **Page cache and kernel memory are excluded.** RSS covers the process's own resident
+  pages. Socket buffers, page tables and file pages the kernel holds for the server are not
+  in it; persistence is off for every target, so no data file is involved.
+- **`used_memory` is each server's own definition** and is not comparable between servers:
+  one counts the bytes its allocator handed out, another the pages its engine has reserved.
+  It is reported to be compared with the same server's RSS.
+- **The values are one repeated ASCII byte**, as everywhere in this harness. A server that
+  packs or compresses values gains from that; with random bytes its figure would be higher.
+- **It is a point in time.** The static figures are taken right after a sequential load with
+  no overwrites, deletes or expirations; only the churn part has a history.
+- **Swapped-out pages are not resident.** If the docker host swaps, RSS understates. Before
+  each cell the suite reads `MemAvailable` of the docker host and skips the cell unless
+  `HEADROOM_MB` (1024) is left after the cell's estimated need, 1.3 × payload + 100 bytes
+  per key. A skipped or failed cell is listed at the top of `summary.md`, and the free memory
+  and the other running containers before every cell are in `env.txt`.
+
+Each cell is repeated (`REPS`, default 2) in a fresh server. Memory should repeat within
+about 1%; `summary.md` lists every cell whose repeats differ by more.
+
+### Knobs
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TARGETS` | `overkilldb valkey dragonfly` | which targets to run |
+| `PARTS` | `static pipeline churn` | which parts to run |
+| `REPS` | `2` | repeats of every cell |
+| `KEY_COUNTS` | `1000000 4000000` | key counts of the static matrix |
+| `CELLS` | `8:ttl 32:ttl 64:ttl 128:ttl 256:ttl 1024:ttl 32:nottl mixed:ttl mixed:nottl` | static cells, as value size (or `mixed`) and `ttl` or `nottl` |
+| `MIXED_SIZES` | `20:4,45:4,70:3,110:3,150:2,210:2,300:1,430:1` | the mixed cell, as a memtier `--data-size-list` |
+| `LOAD_THREADS` / `LOAD_CLIENTS` / `PIPELINE` | `4` / `25` / `1` | the load: memtier threads, connections per thread, pipeline depth |
+| `PIPELINE_CHECK` | `16` | second pipeline depth of the `pipeline` part |
+| `CHURN_CELLS` / `CHURN_KEYS` | `32:ttl mixed:ttl` / `1000000` | cells and key count of the churn part |
+| `CHURN_DELETE_PCT` / `CHURN_SEED` | `90` / `1` | share of the keys deleted, and the seed of the choice |
+| `CHURN_RELOAD_VALUE_BYTES` | `100` | value size of the keys loaded after the delete |
+| `RECLAIM_ROWS` | `1` | `0` = default rows only |
+| `SETTLE_WINDOW` / `SETTLE_PCT` / `SETTLE_MAX` | `10` / `1` / `180` | the settling rule: seconds, percent, seconds |
+| `HEADROOM_MB` | `1024` | memory that must stay free on the docker host |
+| `TTL_SECONDS` | `3600` | TTL of every key in a cell with TTL |
+
+The cpuset and thread variables of `run.sh` apply here too. Several invocations are combined
+with `python3 bench/report.py <dir> <dir>...`, for example one per part:
+
+```sh
+for part in pipeline static churn; do
+  PARTS=$part RUN_ID=mem-$part ./bench/memory.sh
+done
+python3 bench/report.py bench/results/mem-pipeline bench/results/mem-static bench/results/mem-churn
+```
 
 ## Tuning the incumbents
 
