@@ -48,3 +48,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p overkilldb-storage --release --locked -- --ignored --nocapture bytes_per_key
+
+  cleaner-many-seeds:
+    # The log and cleaner model test under two thousand seeds: an ignored
+    # test, run here in release mode.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p overkilldb-storage --release --locked -- --ignored --nocapture many_seeds

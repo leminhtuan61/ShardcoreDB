@@ -64,8 +64,8 @@ use std::sync::Arc;
 
 use io_uring::{IoUring, opcode, squeue, types};
 use overkilldb_storage::{
-    Engine, KeyExpiry, SetExpiry, SetOptions, SetOutcome, ShardStore, SnapshotProgress, StoreError,
-    Sweep,
+    Engine, KeyExpiry, LogStats, SetExpiry, SetOptions, SetOutcome, ShardStore, SnapshotProgress,
+    StoreError, Sweep,
 };
 
 use crate::dispatch::{FinishedSave, SHARD_SEED, ServerStore, ShardOutcome};
@@ -753,7 +753,12 @@ impl ShardStore for Shard {
         self.engine.expiry(key, now_ms)
     }
 
-    fn set_expiry(&mut self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> bool {
+    fn set_expiry(
+        &mut self,
+        key: &[u8],
+        expiry: SetExpiry,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
         self.relieve();
         self.engine.set_expiry(key, expiry, now_ms)
     }
@@ -790,6 +795,22 @@ impl ServerStore for Shard {
 
     fn snapshot_waits(&self) -> u64 {
         self.waits
+    }
+
+    fn log_stats(&self) -> LogStats {
+        self.engine.log_stats()
+    }
+
+    fn clean(&mut self, budget: usize, now_ms: u64) -> bool {
+        // A cleaner step can add an index segment's worth of records to the
+        // buffer of a snapshot in progress. It is background work, so while
+        // the buffer is over its limit the step is skipped, not made to wait
+        // for the disk like an operation of a client; the event loop comes
+        // back to it once a write has completed.
+        if self.engine.snapshot_buffered() > BUFFER_LIMIT {
+            return false;
+        }
+        self.engine.clean(budget, now_ms).pending
     }
 
     fn begin_snapshot(&mut self, generation: u64, now_ms: u64) {

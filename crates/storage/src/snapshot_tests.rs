@@ -1,8 +1,9 @@
 //! Snapshots taken while the engine is being written to.
 //!
 //! The model tests run a random sequence of operations on an [`Engine`] and
-//! on the [`HashMapStore`] model, start snapshots at random moments and
-//! advance them in random steps between the operations. Whatever happened in
+//! on the [`HashMapStore`] model, with steps of the expiry sweep and of the
+//! log cleaner in between, start snapshots at random moments and advance
+//! them in random steps between the operations. Whatever happened in
 //! the meantime, the records of a snapshot must be exactly the keys the
 //! model held, and that were live, at the moment the snapshot began.
 
@@ -10,17 +11,17 @@ use std::collections::HashMap;
 
 use crate::engine::{Config, Engine};
 use crate::index::IndexConfig;
-use crate::slab::MAX_CHUNK;
+use crate::log::MAX_ITEM;
 use crate::snapshot::{self, record_len};
 use crate::{
     HashMapStore, KeyExpiry, SetCondition, SetExpiry, SetOptions, ShardStore, SnapshotProgress,
 };
 
 /// SplitMix64.
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -28,19 +29,21 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, bound: u64) -> u64 {
+    pub(crate) fn below(&mut self, bound: u64) -> u64 {
         self.next() % bound
     }
 
-    fn one_in(&mut self, n: u64) -> bool {
+    pub(crate) fn one_in(&mut self, n: u64) -> bool {
         self.below(n) == 0
     }
 }
 
-/// Tiny segments and pages: a few hundred keys go through growth, splits,
-/// rebases, the depth limit, shrinking and page turnover.
+/// Tiny index and log segments: a few hundred keys go through growth,
+/// splits, rebases, the depth limit, shrinking, log segment turnover and
+/// cleaning.
 const TINY: Config = Config {
-    page_size: MAX_CHUNK,
+    segment_size: 4096,
+    max_segments: usize::MAX,
     index: IndexConfig {
         min_groups: 1,
         max_groups: 2,
@@ -55,7 +58,7 @@ fn key_bytes(id: u64) -> Vec<u8> {
     let len = match id % 53 {
         1 => 255,
         2 => 256,
-        3 => MAX_CHUNK + 50,
+        3 => MAX_ITEM + 50,
         other => 3 + other as usize % 30,
     };
     let mut key = vec![b'k'; len];
@@ -76,15 +79,15 @@ fn image_of(model: &HashMapStore, now: u64) -> Image {
 }
 
 /// A snapshot in progress, as its consumer sees it.
-struct Taking {
+pub(crate) struct Taking {
     expected: Image,
     began_at: u64,
     stream: Vec<u8>,
-    complete: bool,
+    pub(crate) complete: bool,
 }
 
 impl Taking {
-    fn begin(engine: &mut Engine, model: &HashMapStore, now: u64) -> Self {
+    pub(crate) fn begin(engine: &mut Engine, model: &HashMapStore, now: u64) -> Self {
         engine.snapshot_begin(now);
         Self {
             expected: image_of(model, now),
@@ -94,7 +97,7 @@ impl Taking {
         }
     }
 
-    fn drain(&mut self, engine: &mut Engine) {
+    pub(crate) fn drain(&mut self, engine: &mut Engine) {
         let mut buffer = Vec::new();
         engine.snapshot_swap_buffer(&mut buffer);
         self.stream.extend_from_slice(&buffer);
@@ -102,7 +105,7 @@ impl Taking {
     }
 
     /// Finishes the walk, ends the snapshot and checks the stream.
-    fn finish(mut self, engine: &mut Engine, config: Config, context: &str) {
+    pub(crate) fn finish(mut self, engine: &mut Engine, config: Config, context: &str) {
         while !self.complete {
             self.complete = engine.snapshot_step(64) == SnapshotProgress::Complete;
         }
@@ -230,11 +233,12 @@ fn run(seed: u64, config: Config, keys: u64, ops: usize, snapshots: u64) -> u64 
             7 => SetExpiry::At(now - 1 - rng.below(5)),
             _ => SetExpiry::Keep,
         };
-        match rng.below(22) {
+        match rng.below(25) {
             0..8 => {
-                let len = match rng.below(15) {
-                    0 => MAX_CHUNK - 64 + rng.below(128) as usize,
+                let len = match rng.below(16) {
+                    0 => MAX_ITEM - 64 + rng.below(128) as usize,
                     1 => 65_500 + rng.below(100) as usize,
+                    2 => 448 + rng.below(128) as usize,
                     _ => rng.below(96) as usize,
                 };
                 let value = vec![rng.next() as u8; len];
@@ -265,6 +269,13 @@ fn run(seed: u64, config: Config, keys: u64, ops: usize, snapshots: u64) -> u64 
             18..20 => {
                 let budget = [1, 30, 300, 5_000][rng.below(4) as usize];
                 engine.sweep(budget, now);
+                model.sweep(usize::MAX, now);
+            }
+            20..23 => {
+                // The cleaner moves items in the log, and drops expired
+                // ones, whether or not a snapshot has serialized them.
+                let budget = [1, 64, 600, 100_000][rng.below(4) as usize];
+                engine.clean(budget, now);
                 model.sweep(usize::MAX, now);
             }
             _ => now += rng.below(25),
@@ -473,6 +484,7 @@ fn snapshot_memory_is_bounded_by_a_few_segments_not_by_the_store() {
     engine.snapshot_begin(0);
     let mut complete = false;
     let mut writes = 0u64;
+    let mut cleaned = 0usize;
     while !complete {
         // Sixteen writes to random keys for every walk step: most segments
         // are serialized ahead of a write, not by the walk.
@@ -486,7 +498,7 @@ fn snapshot_memory_is_bounded_by_a_few_segments_not_by_the_store() {
                     engine.del(&k, 0);
                 }
                 1 => {
-                    engine.set_expiry(&k, SetExpiry::Never, 0);
+                    engine.set_expiry(&k, SetExpiry::Never, 0).unwrap();
                 }
                 2 => {
                     engine
@@ -500,6 +512,14 @@ fn snapshot_memory_is_bounded_by_a_few_segments_not_by_the_store() {
             writes += 1;
             peak = peak.max(engine.memory_usage().snapshot);
         }
+        // The deletes and rewrites above leave garbage in the log. A
+        // cleaner step moves items, each of which is a change to an index
+        // segment like any other; it adds one segment to the buffer at most.
+        if engine.snapshot_buffered() > LIMIT {
+            take(&mut engine, &mut spare);
+        }
+        cleaned += engine.clean(64 * 1024, 0).relocated;
+        peak = peak.max(engine.memory_usage().snapshot);
         if engine.snapshot_buffered() <= LIMIT {
             complete = engine.snapshot_step(STEP_SLOTS) == SnapshotProgress::Complete;
             peak = peak.max(engine.memory_usage().snapshot);
@@ -514,8 +534,8 @@ fn snapshot_memory_is_bounded_by_a_few_segments_not_by_the_store() {
     assert_eq!(records, KEYS);
     assert_eq!(taken, KEYS as usize * record_len(16, VALUE.len(), true));
     println!(
-        "{KEYS} keys, {taken} bytes of records, {writes} writes meanwhile: the buffer peaked at \
-         {peak} bytes (bound {bound})"
+        "{KEYS} keys, {taken} bytes of records, {writes} writes and {cleaned} items moved by the \
+         cleaner meanwhile: the buffer peaked at {peak} bytes (bound {bound})"
     );
     assert!(
         peak <= bound,

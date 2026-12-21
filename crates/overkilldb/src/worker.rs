@@ -73,6 +73,16 @@
 //! sweep also advances while no client is talking to it. A shard without
 //! such keys is not swept, and its thread sleeps until there is work.
 //!
+//! # Cleaning the log
+//!
+//! Deleted, replaced and expired items leave dead bytes in the shard's log.
+//! While there are enough of them to be worth collecting, every iteration
+//! runs one step of the log cleaner, which looks at [`CLEAN_BYTES`] of the
+//! log, copies what is still in use out of a segment and gives the
+//! segment's memory back; the thread does not go to sleep until the cleaner
+//! is done. Otherwise a step runs at most once per millisecond, and all it
+//! does is look for segments in which every item has expired.
+//!
 //! # Snapshots
 //!
 //! While a snapshot is being taken, every iteration serializes a bounded
@@ -143,7 +153,7 @@ use crate::persist::{Shard, SnapshotDir, is_retryable};
 use crate::replies::{Body, OutputLimits, ReplyQueue};
 use crate::server::{Config, Shared, StartError};
 use crate::session::{Flow, ProtocolError, Session};
-use crate::snapshot::{self, Loaded, Manifest};
+use crate::snapshot::{self, Loaded, Manifest, SnapshotError};
 
 /// Preferred submission queue size. Requests beyond this within one
 /// iteration force an early submit, so this bounds batching, not the number
@@ -174,6 +184,17 @@ const MAX_SPARE_BATCHES: usize = 64;
 /// second; an idle thread, woken by a timer for every step, gets through
 /// fewer).
 const SWEEP_SLOTS: usize = 1024;
+/// Bytes of the shard's log one step of the cleaner looks at.
+///
+/// A step runs on the event loop, between two rounds of serving clients:
+/// in every iteration while the cleaner has garbage to collect, and
+/// otherwise at most once per millisecond, to look for log segments in
+/// which everything has expired. 64 KiB are at most 1024 entries to look up
+/// in the index and at most 64 KiB to copy (one item more at the end), so a
+/// step is of the order of the expiry sweep's. A thread whose cleaner has
+/// work does not go to sleep, so an idle shard is cleaned as fast as one
+/// core can do it, and a busy one at one step per round of requests.
+const CLEAN_BYTES: usize = 64 * 1024;
 /// How long an idle thread sleeps before the next sweep step when the last
 /// step found expired keys: there are probably more, so the sweep keeps its
 /// full rate of one step per millisecond.
@@ -372,6 +393,10 @@ pub(crate) struct Worker {
     swept_at_ms: u64,
     /// The last sweep step removed expired keys.
     sweep_found: bool,
+    /// The time of the last step of the log cleaner, in milliseconds.
+    cleaned_at_ms: u64,
+    /// The last step of the log cleaner left work to do right away.
+    clean_pending: bool,
 }
 
 impl Worker {
@@ -417,13 +442,17 @@ impl Worker {
         let mut loaded = Loaded::default();
         if let (Some(dir), Some(manifest)) = (&setup.snapshot_dir, &setup.manifest) {
             let now_ms = unix_time_ms();
+            let mut refused = None;
             let insert = |key: &[u8], value: &[u8], deadline_ms: Option<u64>| {
                 let options = SetOptions {
                     condition: SetCondition::Always,
                     expiry: deadline_ms.map_or(SetExpiry::Never, SetExpiry::At),
                 };
-                // Cannot fail: the reader has checked the lengths.
-                let _ = engine.set(key, value, options, now_ms);
+                // The reader has checked the lengths: what is left to go
+                // wrong is that there is no memory for the key.
+                if let Err(error) = engine.set(key, value, options, now_ms) {
+                    refused.get_or_insert(error);
+                }
             };
             loaded = snapshot::load_shard(
                 dir.path(),
@@ -435,6 +464,13 @@ impl Worker {
                 insert,
             )
             .map_err(StartError::Snapshot)?;
+            // A snapshot that is served in part is worse than none.
+            if let Some(error) = refused {
+                return Err(StartError::Snapshot(SnapshotError::new(
+                    dir.path(),
+                    format!("cannot load shard {}: {error}", setup.id),
+                )));
+            }
         }
         let shard = Shard::new(engine, ring, setup.id, threads, setup.snapshot_dir);
         let worker = Self {
@@ -460,6 +496,8 @@ impl Worker {
             spin: config.spin,
             swept_at_ms: 0,
             sweep_found: false,
+            cleaned_at_ms: 0,
+            clean_pending: false,
         };
         Ok((worker, loaded))
     }
@@ -481,10 +519,11 @@ impl Worker {
             // Do not block if there is something to do right away:
             // completions already reaped (a full submission queue forces an
             // early submit, and so does a snapshot that waits for the
-            // disk), a batch that did not fit into its ring, or a snapshot
-            // with more to serialize.
+            // disk), a batch that did not fit into its ring, a snapshot with
+            // more to serialize, or garbage in the log to collect.
             let block = self.dispatcher.store().completions.is_empty()
                 && !self.backlog
+                && !self.clean_pending
                 && !self.dispatcher.store().busy()
                 && self.prepare_to_block();
             let result = match self.sweep_wait().filter(|_| block) {
@@ -536,6 +575,7 @@ impl Worker {
 
             self.drain_inboxes();
             self.sweep(now_ms);
+            self.clean(now_ms);
             self.snapshot();
 
             let mut dirty = mem::take(&mut self.dirty);
@@ -589,6 +629,19 @@ impl Worker {
         }
         self.swept_at_ms = now_ms;
         self.sweep_found = self.dispatcher.sweep(SWEEP_SLOTS).removed > 0;
+    }
+
+    /// One step of the log cleaner: in every iteration while it has garbage
+    /// to collect, and otherwise at most once per millisecond.
+    ///
+    /// The step is bounded by [`CLEAN_BYTES`], not by the amount of garbage
+    /// or the size of the shard.
+    fn clean(&mut self, now_ms: u64) {
+        if !self.clean_pending && now_ms == self.cleaned_at_ms {
+            return;
+        }
+        self.cleaned_at_ms = now_ms;
+        self.clean_pending = self.dispatcher.clean(CLEAN_BYTES);
     }
 
     /// How long the thread may sleep before the next sweep step is due, or

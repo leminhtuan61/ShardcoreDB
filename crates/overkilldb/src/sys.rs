@@ -120,22 +120,22 @@ pub fn wait_for_termination_signal() -> i32 {
     }
 }
 
-/// Makes the memory of freed slab pages go back to the operating system.
+/// Makes the memory of freed log segments go back to the operating system.
 ///
-/// The storage engine frees a slab page (1 MiB) as soon as the last item in
-/// it is gone. Whether the process then shrinks is up to the allocator.
+/// The storage engine frees a segment of its log (1 MiB) as soon as the last
+/// item in it is gone or has been moved out by the cleaner. Whether the process then shrinks is up to the allocator.
 /// glibc gives a block back at once if it was a mapping of its own, which is
 /// what blocks above its "mmap threshold" are; but by default it raises
 /// that threshold to the size of the first such block that is freed, and
-/// from then on slab pages come out of the heap, where a freed page is only
+/// from then on segments come out of the heap, where a freed block is only
 /// returned once everything above it is free too. Setting the threshold
-/// explicitly, to less than a slab page, switches that adjustment off: every
-/// slab page is a mapping, and freeing it unmaps it.
+/// explicitly, to less than a segment, switches that adjustment off: every
+/// segment is a mapping, and freeing it unmaps it.
 ///
 /// Call it once, before the server's threads are started. It does nothing
 /// with allocators other than glibc's.
 pub fn return_freed_pages_to_os() {
-    /// Half a slab page. Smaller blocks (items too large for the slab,
+    /// Half a log segment. Smaller blocks (items too large for the log,
     /// connection buffers) are served from the heap as before.
     #[cfg(target_env = "gnu")]
     const MMAP_THRESHOLD: libc::c_int = 512 * 1024;

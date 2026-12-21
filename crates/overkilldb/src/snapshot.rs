@@ -138,7 +138,7 @@ pub struct SnapshotError {
 }
 
 impl SnapshotError {
-    fn new(path: &Path, problem: impl Into<String>) -> Self {
+    pub(crate) fn new(path: &Path, problem: impl Into<String>) -> Self {
         Self {
             path: path.to_owned(),
             problem: problem.into(),

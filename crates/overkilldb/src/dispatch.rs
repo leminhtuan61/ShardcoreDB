@@ -83,7 +83,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use overkilldb_resp::{Parsed, Parser, Request, encode};
-use overkilldb_storage::{HashMapStore, ShardStore, Sweep};
+use overkilldb_storage::{HashMapStore, LogStats, ShardStore, Sweep};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 use crate::command::{self, Command, Engine, Routing};
@@ -123,6 +123,20 @@ pub trait ServerStore: ShardStore {
         0
     }
 
+    /// Live and dead bytes of the store's log and the segments it holds;
+    /// all zero for a store without a log.
+    fn log_stats(&self) -> LogStats {
+        LogStats::default()
+    }
+
+    /// One step of the store's log cleaner, which looks at about `budget`
+    /// bytes of the log at the time `now_ms`. Returns `true` if the cleaner
+    /// has more to do right away.
+    fn clean(&mut self, budget: usize, now_ms: u64) -> bool {
+        let _ = (budget, now_ms);
+        false
+    }
+
     /// Starts a snapshot of the store as it is at this moment, `now_ms`, as
     /// part of the snapshot of this generation. The store goes on serving
     /// operations; whoever drives it writes the image out and reports the
@@ -139,6 +153,14 @@ impl ServerStore for HashMapStore {}
 impl ServerStore for overkilldb_storage::Engine {
     fn used_memory(&self) -> usize {
         self.memory_usage().total()
+    }
+
+    fn log_stats(&self) -> LogStats {
+        overkilldb_storage::Engine::log_stats(self)
+    }
+
+    fn clean(&mut self, budget: usize, now_ms: u64) -> bool {
+        overkilldb_storage::Engine::clean(self, budget, now_ms).pending
     }
 }
 
@@ -208,10 +230,14 @@ impl ServerCommand {
 
 /// The figures of one shard.
 fn stats_of(store: &impl ServerStore) -> ShardStats {
+    let log = store.log_stats();
     ShardStats {
         keys: store.len() as u64,
         expiring: store.expiring() as u64,
         memory: store.used_memory() as u64,
+        log_live: log.live_bytes as u64,
+        log_dead: log.dead_bytes as u64,
+        log_segments: log.segments as u64,
         snapshot_waits: store.snapshot_waits(),
     }
 }
@@ -408,6 +434,13 @@ impl<S: ServerStore> Dispatcher<S> {
     /// [`Engine::sweep`].
     pub fn sweep(&mut self, budget: usize) -> Sweep {
         self.engine.sweep(budget)
+    }
+
+    /// One step of the log cleaner of this thread's shard; see
+    /// [`ServerStore::clean`].
+    pub fn clean(&mut self, budget: usize) -> bool {
+        let now_ms = self.engine.now_ms();
+        self.engine.store_mut().clean(budget, now_ms)
     }
 
     /// Number of operations sent to other threads and not yet answered.

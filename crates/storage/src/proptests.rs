@@ -6,7 +6,7 @@ use proptest::prelude::*;
 use crate::conformance::sweep_all;
 use crate::engine::{Config, Engine};
 use crate::index::IndexConfig;
-use crate::slab::MAX_CHUNK;
+use crate::log::MAX_ITEM;
 use crate::{HashMapStore, SetCondition, SetExpiry, SetOptions, ShardStore};
 
 #[derive(Clone, Debug)]
@@ -27,6 +27,10 @@ enum Op {
     Sweep(usize),
     /// Sweep steps until every key has been looked at.
     SweepAll(usize),
+    /// One step of the log cleaner with this budget.
+    Clean(usize),
+    /// Cleaner steps until it has nothing left to do.
+    CleanAll(usize),
     Advance(u64),
 }
 
@@ -65,7 +69,7 @@ fn key_bytes(id: u16) -> Vec<u8> {
         1 => 255,
         2 => 256,
         3 => 300,
-        4 => MAX_CHUNK + 50,
+        4 => MAX_ITEM + 50,
         _ => 2 + (id as usize % 40),
     };
     let mut key = vec![b'k'; len];
@@ -85,8 +89,10 @@ fn op() -> impl Strategy<Value = Op> {
     ];
     let value_len = prop_oneof![
         12 => 0..96usize,
-        // Around the slab's largest chunk and the large-item path.
-        2 => MAX_CHUNK - 64..MAX_CHUNK + 64,
+        // Around the largest item the log stores itself, with tiny segments
+        // and with the default ones, and the large-item path.
+        2 => 448..576usize,
+        2 => MAX_ITEM - 64..MAX_ITEM + 64,
         // Past the 16-bit length of the compact header.
         1 => 65_500..65_600usize,
     ];
@@ -117,6 +123,8 @@ fn op() -> impl Strategy<Value = Op> {
         4 => (key, expiry).prop_map(|(key, expiry)| Op::SetExpiry(key, expiry)),
         3 => prop_oneof![1..40usize, 200..2_000usize].prop_map(Op::Sweep),
         1 => (1..300usize).prop_map(Op::SweepAll),
+        3 => prop_oneof![1..200usize, 1_000..100_000usize].prop_map(Op::Clean),
+        1 => (64..10_000usize).prop_map(Op::CleanAll),
         2 => (0..25u64).prop_map(Op::Advance),
     ]
 }
@@ -127,13 +135,14 @@ fn op() -> impl Strategy<Value = Op> {
 /// involved (the engine sweeps in steps, the model all at once), so what is
 /// compared is what a client can see, plus two things about the sweep: it
 /// never removes a live key, and after a complete walk no expired key is
-/// left.
+/// left. The cleaner moves items and removes expired ones as it goes; it
+/// must be invisible but for that.
 fn run(config: Config, ops: &[Op]) -> Result<(), TestCaseError> {
     let mut engine = Engine::with_config(config);
     let mut model = HashMapStore::new();
     // Start well above zero so `Deadline::Ago` cannot underflow.
     let mut now = 1_000u64;
-    let mut peak_slab = 0;
+    let mut peak_log = 0;
 
     for (step, op) in ops.iter().enumerate() {
         match *op {
@@ -203,6 +212,19 @@ fn run(config: Config, ops: &[Op]) -> Result<(), TestCaseError> {
                 // Nothing expired is left, and nothing live was removed.
                 prop_assert_eq!(engine.len(), model.len(), "step {}", step);
             }
+            Op::Clean(budget) => {
+                let before = engine.len();
+                let cleaned = engine.clean(budget, now);
+                // It removes nothing but the expired keys it reports.
+                prop_assert_eq!(engine.len(), before - cleaned.expired, "step {}", step);
+                model.sweep(usize::MAX, now);
+                prop_assert!(engine.len() >= model.len(), "step {}", step);
+            }
+            Op::CleanAll(budget) => {
+                engine.clean_to_quiescence(budget, now);
+                prop_assert!(!engine.clean_pending(), "step {}", step);
+                model.sweep(usize::MAX, now);
+            }
             Op::Advance(ms) => now += ms,
         }
         // Expired keys the engine has not come across yet are still counted.
@@ -213,7 +235,7 @@ fn run(config: Config, ops: &[Op]) -> Result<(), TestCaseError> {
             step,
             op
         );
-        peak_slab = peak_slab.max(engine.memory_usage().slab);
+        peak_log = peak_log.max(engine.memory_usage().log);
         if step % 64 == 0 {
             engine.check_invariants();
         }
@@ -232,23 +254,29 @@ fn run(config: Config, ops: &[Op]) -> Result<(), TestCaseError> {
     engine.check_invariants();
 
     // Mass expiry: give every key that is left a deadline that has passed
-    // and let the sweep find them. Every slab page is given back but the
-    // spare one; what else remains is the page table, a small fraction of
-    // the pages it once described.
+    // and let the sweep find them. Every log segment is given back but the
+    // spare one (the cleaner gets a last turn, to let go of a segment it
+    // may be in the middle of); what else remains is the segment table, a
+    // small fraction of the segments it once described.
     for id in 0..KEYS {
-        engine.set_expiry(&key_bytes(id), SetExpiry::At(now), now);
+        engine
+            .set_expiry(&key_bytes(id), SetExpiry::At(now), now)
+            .unwrap();
     }
     sweep_all(&mut engine, 64, now + 1);
     prop_assert_eq!(engine.len(), 0);
     prop_assert_eq!(engine.expiring(), 0);
     engine.check_invariants();
-    let slab = engine.memory_usage().slab;
+    engine.clean_to_quiescence(4096, now + 1);
+    let log = engine.memory_usage().log;
     prop_assert!(
-        slab <= config.page_size + peak_slab / 16 + 512,
-        "the slab holds {} bytes after everything expired (peak {})",
-        slab,
-        peak_slab
+        log <= config.segment_size + peak_log / 16 + 512,
+        "the log holds {} bytes after everything expired (peak {})",
+        log,
+        peak_log
     );
+    let stats = engine.log_stats();
+    prop_assert_eq!((stats.live_bytes, stats.dead_bytes), (0, 0));
     Ok(())
 }
 
@@ -264,10 +292,12 @@ fn proptest_config() -> ProptestConfig {
 
 const MAX_OPS: usize = if cfg!(miri) { 120 } else { 3_000 };
 
-/// Tiny segments and pages: a few hundred keys go through growth, splits,
-/// rebases, the depth limit, tombstone purges, shrinking and page turnover.
+/// Tiny index and log segments: a few hundred keys go through growth,
+/// splits, rebases, the depth limit, tombstone purges, shrinking, log
+/// segment turnover and cleaning.
 const TINY: Config = Config {
-    page_size: MAX_CHUNK,
+    segment_size: 4096,
+    max_segments: usize::MAX,
     index: IndexConfig {
         min_groups: 1,
         max_groups: 2,

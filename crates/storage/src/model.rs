@@ -55,6 +55,13 @@ impl HashMapStore {
             .iter()
             .map(|(key, entry)| (&**key, &*entry.value, entry.deadline_ms))
     }
+
+    /// What `key` holds at `now_ms`, without removing it if it has expired:
+    /// the value and the deadline.
+    pub(crate) fn peek(&self, key: &[u8], now_ms: u64) -> Option<(&[u8], Option<u64>)> {
+        let entry = self.map.get(key)?;
+        (!entry.is_expired(now_ms)).then_some((&*entry.value, entry.deadline_ms))
+    }
 }
 
 impl ShardStore for HashMapStore {
@@ -114,17 +121,22 @@ impl ShardStore for HashMapStore {
         }
     }
 
-    fn set_expiry(&mut self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> bool {
+    fn set_expiry(
+        &mut self,
+        key: &[u8],
+        expiry: SetExpiry,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
         self.purge_if_expired(key, now_ms);
         let Some(entry) = self.map.get_mut(key) else {
-            return false;
+            return Ok(false);
         };
         match expiry {
             SetExpiry::Never => entry.deadline_ms = None,
             SetExpiry::At(deadline_ms) => entry.deadline_ms = Some(deadline_ms),
             SetExpiry::Keep => {}
         }
-        true
+        Ok(true)
     }
 
     /// The model does not sweep in steps: every call removes all expired

@@ -19,6 +19,11 @@ talked to the server over loopback (Docker Desktop 24.0.6, kernel 6.4.16-linuxki
 7.7 GB). **It is not a result on real Linux hardware and will be replaced by one.** The harness has more targets than the three shown; only these three are
 published here.
 
+**These numbers were measured on the previous storage engine, which kept items in a slab
+allocator (build `eb651a2`). The storage engine has since been replaced by a log-structured
+one, and the measurements have not been repeated on it:** nothing in this section says how
+the current engine performs or how much memory it uses.
+
 | Server | Version | Threads on its 2 cores |
 |---|---|---|
 | `overkilldb` | `main` at `eb651a2`, release build | `--threads 2` |
@@ -110,8 +115,9 @@ OverkillDB runs range from 1.527 to 1.903 ms.
   [`bench/README.md`](../bench/README.md#targets-and-their-thread-configuration). No better
   Valkey setting was found for 2 cores in this VM, and why its I/O thread adds so little
   there was not determined; see [the tuning notes](../bench/README.md#tuning-the-incumbents).
-- **The build measured is older than `main`.** It predates snapshots, `DBSIZE`, `INFO` and
-  the output buffer limits; `main` has not been measured again.
+- **The build measured is older than `main`.** It has the previous, slab-based storage
+  engine, and predates the log-structured one, snapshots, `DBSIZE`, `INFO` and the output
+  buffer limits; `main` has not been measured again.
 
 ### Reproducing
 

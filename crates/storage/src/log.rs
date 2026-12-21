@@ -1,0 +1,1300 @@
+//! The log of one shard: where items are stored.
+//!
+//! Memory is a set of fixed-size *segments*. A new item is appended to the
+//! segment at the *head* of the log with a bump pointer, right behind the
+//! item before it: there are no size classes, no rounding and no padding, so
+//! an item of `n` bytes takes `n` bytes. An item is located by its byte
+//! offset in the log ([`ItemRef`]), which fits in 40 bits.
+//!
+//! Nothing in a segment says which of its entries are still in use. The
+//! index is the source of truth: **an entry is live if and only if the index
+//! points at it**. Deleting a key, replacing its value with one of another
+//! size, or its expiry, leaves the old entry behind as dead bytes. Every
+//! segment counts the bytes of its live entries, and that is all the
+//! bookkeeping there is per item: none.
+//!
+//! Dead bytes are reclaimed in three ways:
+//!
+//! * A segment whose live bytes drop to zero, open or closed, is released
+//!   on the spot: its memory goes back to the allocator (one segment is
+//!   kept as a spare).
+//! * An entry that is replaced by one of exactly the same size is
+//!   overwritten in place and never becomes garbage.
+//! * The *cleaner* (driven by [`Engine::clean`](crate::Engine::clean))
+//!   picks a segment, copies its live entries to a *survivor* segment and
+//!   releases it. This module chooses the segment and keeps the counters;
+//!   the engine walks it, because only the engine can ask the index whether
+//!   an entry is live.
+//!
+//! # Segments
+//!
+//! ```text
+//!              closed            closed          survivor (open)   head (open)
+//!           ┌───────────┐     ┌───────────┐     ┌───────────┐     ┌───────────┐
+//!           │▓▓░░▓▓▓░▓▓░│     │▓▓▓▓▓▓▓▓░▓▓│     │▓▓▓▓▓      │     │▓▓▓░▓▓▓    │
+//!           └───────────┘     └───────────┘     └───────────┘     └───────────┘
+//!            ▓ live  ░ dead        cleaner copies live entries ──┘   new items ┘
+//! ```
+//!
+//! Two segments are open at a time: the head, which takes new and rewritten
+//! items, and the survivor segment, which takes the entries the cleaner
+//! moves. Keeping them apart separates entries that have already outlived a
+//! cleaning, and are likely to stay, from fresh ones, of which many are
+//! short-lived; a segment of survivors then stays nearly full and seldom
+//! needs cleaning again. An open segment that cannot take the next entry is
+//! closed and stays as it is until it is released.
+//!
+//! A segment is a `Vec<u8>` with the capacity of a segment; its length is
+//! the bump pointer. The part that has not been written is never read and,
+//! with an allocator that maps large blocks lazily, not even resident.
+//!
+//! Items larger than [`Log::max_item`] bypass the log and get a heap block
+//! each, which is freed as soon as the item is removed.
+//!
+//! # Choosing a segment to clean
+//!
+//! The cleaner runs while the dead bytes in closed segments exceed a fifth
+//! of the memory the log holds (and at least one segment's worth), or while
+//! the log has no segment left to open. It picks the closed segment with the
+//! highest ratio of benefit to cost,
+//!
+//! ```text
+//! benefit / cost = (1 - u) * age / u
+//! ```
+//!
+//! where `u` is the fraction of the segment that is live and `age` is how
+//! many segments have been opened since this one was. This is the
+//! cost-benefit policy of RAMCloud (Rumble, Kejriwal and Ousterhout,
+//! "Log-structured Memory for DRAM-based Storage", FAST '14, section 9):
+//! the cost is only the live bytes to copy, as the segment is in memory, and
+//! the age is that of the segment, not of its entries. Compared with always
+//! taking the emptiest segment, it prefers an old segment that is still
+//! mostly live to a young one that is emptying fast and will be cheaper to
+//! clean a little later.
+//!
+//! A closed segment in which every entry has a deadline, and the latest of
+//! them has passed, is taken first whatever its counters say: all of it can
+//! be dropped without copying a byte. Each segment keeps the latest deadline
+//! ever written to it for this.
+//!
+//! The log belongs to one shard and one thread, so nothing here is locked or
+//! atomic.
+
+use crate::StoreError;
+use crate::item;
+
+/// Default segment size: 1 MiB.
+///
+/// A segment is the unit in which memory is taken from and returned to the
+/// allocator, and the most the cleaner copies before it can release
+/// something. 1 MiB keeps the cost of the two open segments and the spare
+/// one small even for a small shard, and is large enough for the allocator
+/// to serve each segment with a mapping of its own.
+pub(crate) const DEFAULT_SEGMENT_SIZE: usize = 1 << 20;
+
+/// Largest item stored in the log with default-size segments. Anything
+/// bigger is a large item with a heap block of its own.
+pub(crate) const MAX_ITEM: usize = 4096;
+
+/// A segment holds at least this many items of the largest size, which
+/// bounds the space lost at the end of a segment to 1/8 of it. With the
+/// default sizes the bound is 1/256.
+const MIN_ITEMS_PER_SEGMENT: usize = 8;
+
+/// The cleaner starts when the dead bytes in closed segments exceed
+/// `1 / DEAD_FRACTION` of the bytes the log holds.
+const DEAD_FRACTION: usize = 5;
+
+/// Estimated bookkeeping cost of one heap allocation made through the global
+/// allocator. Used only for memory accounting.
+pub(crate) const ALLOC_OVERHEAD: usize = 16;
+
+/// What looking at one entry of the segment table costs the cleaner, in the
+/// bytes of its budget.
+const SCAN_COST: usize = 16;
+
+/// Where an item lives. Only the low [`ItemRef::BITS`] bits are ever set, so
+/// the index can pack a reference together with hash bits into one `u64`.
+///
+/// * Item in the log: its byte offset (bit 39 clear), which is
+///   `segment * segment_size + offset_in_segment`. That addresses 512 GiB
+///   per shard.
+/// * Large item: bit 39 set, the rest is an index into the large-item table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ItemRef(u64);
+
+impl ItemRef {
+    /// Number of significant bits in a reference.
+    pub(crate) const BITS: u32 = 40;
+    const LARGE: u64 = 1 << (Self::BITS - 1);
+
+    #[inline]
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        debug_assert!(raw >> Self::BITS == 0);
+        Self(raw)
+    }
+
+    #[inline]
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    const fn is_large(self) -> bool {
+        self.0 & Self::LARGE != 0
+    }
+}
+
+/// "No segment".
+const NONE: u32 = u32::MAX;
+
+/// Which open segment an entry is appended to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// New and rewritten items.
+    Head = 0,
+    /// Entries moved by the cleaner.
+    Survivor = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// An unused entry of the segment table, without memory.
+    Vacant,
+    /// The head or the survivor segment: entries are appended to it.
+    Open,
+    /// Full. Stays until its live bytes drop to zero or the cleaner takes it.
+    Closed,
+    /// Being emptied by the cleaner, which releases it when it is done.
+    Cleaning,
+}
+
+/// One segment of the log, or a vacant entry of the segment table.
+struct Segment {
+    /// The entries, one after the other; the length is the bump pointer and
+    /// the capacity is the segment size. Empty, without capacity, while the
+    /// entry is vacant.
+    mem: Vec<u8>,
+    /// Bytes of the entries the index points at.
+    live: u32,
+    state: State,
+    /// The value of [`Log::opened`] when the segment was opened: its age is
+    /// the difference to the current one.
+    opened: u64,
+    /// The latest deadline of any item ever written to the segment;
+    /// `u64::MAX` once it has taken an item without one. Once it has passed,
+    /// every live entry of the segment is expired.
+    max_deadline: u64,
+}
+
+/// Figures about the log; see [`Engine::log_stats`](crate::Engine::log_stats).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogStats {
+    /// Bytes of the items in the log that the index points at. Items too
+    /// large for the log are not included.
+    pub live_bytes: usize,
+    /// Bytes of the log that hold no live item and that only the cleaner
+    /// gets back: entries that were deleted, replaced or expired, and the
+    /// unused ends of closed segments.
+    pub dead_bytes: usize,
+    /// Segments that hold memory, the spare one included.
+    pub segments: usize,
+    /// Bytes of one segment.
+    pub segment_size: usize,
+}
+
+pub(crate) struct Log {
+    segment_size: usize,
+    shift: u32,
+    max_item: usize,
+    /// Segments the log may hold at a time. The last one is only ever opened
+    /// for the cleaner, so that it can always make room.
+    max_segments: usize,
+    /// The segment table. An [`ItemRef`] names a segment by its index here,
+    /// so an entry keeps its index for as long as the segment holds memory.
+    segments: Vec<Segment>,
+    /// Indices of vacant entries in `segments`.
+    vacant: Vec<u32>,
+    /// The memory of a released segment, kept for the next one to open. One
+    /// is enough to keep a workload that fills and empties a segment over
+    /// and over from allocating and releasing memory every time.
+    spare: Option<Vec<u8>>,
+    /// The open segments, by [`Target`]; [`NONE`] before the first append.
+    open: [u32; 2],
+    /// Segments that have memory, not counting the spare one.
+    held: usize,
+    /// Closed segments, including the one being cleaned.
+    closed: usize,
+    /// Live bytes in all segments, and in the closed ones.
+    live: usize,
+    live_closed: usize,
+    /// Segments opened so far.
+    opened: u64,
+
+    /// The segment being cleaned, and how far the walk has got in it.
+    victim: u32,
+    victim_at: usize,
+    /// Where the search for the next segment to clean continues in the
+    /// table, and the best candidate so far.
+    scan_next: u32,
+    best: Option<(f64, u32)>,
+    /// The last search found nothing to clean, or the cleaner could not get
+    /// memory. Cleared when an entry dies or a segment is closed.
+    futile: bool,
+
+    large: Vec<Option<Box<[u8]>>>,
+    /// Indices of vacant entries in `large`.
+    large_vacant: Vec<u32>,
+    large_bytes: usize,
+    large_count: usize,
+}
+
+impl Log {
+    /// `segment_size` must be a power of two of at least 64 bytes;
+    /// `max_segments` is clamped to what an [`ItemRef`] can address.
+    pub(crate) fn new(segment_size: usize, max_segments: usize) -> Self {
+        assert!(segment_size.is_power_of_two() && segment_size >= 64);
+        assert!(segment_size <= u32::MAX as usize);
+        let shift = segment_size.trailing_zeros();
+        let addressable = (ItemRef::LARGE >> shift) as usize;
+        let max_segments = max_segments.min(addressable);
+        assert!(max_segments >= 4, "the log needs at least four segments");
+        Self {
+            segment_size,
+            shift,
+            max_item: Self::max_item_for(segment_size),
+            max_segments,
+            segments: Vec::new(),
+            vacant: Vec::new(),
+            spare: None,
+            open: [NONE; 2],
+            held: 0,
+            closed: 0,
+            live: 0,
+            live_closed: 0,
+            opened: 0,
+            victim: NONE,
+            victim_at: 0,
+            scan_next: 0,
+            best: None,
+            futile: false,
+            large: Vec::new(),
+            large_vacant: Vec::new(),
+            large_bytes: 0,
+            large_count: 0,
+        }
+    }
+
+    /// The largest item a log with segments of this size stores itself.
+    pub(crate) const fn max_item_for(segment_size: usize) -> usize {
+        let fraction = segment_size / MIN_ITEMS_PER_SEGMENT;
+        if fraction < MAX_ITEM {
+            fraction
+        } else {
+            MAX_ITEM
+        }
+    }
+
+    /// The largest item stored in the log; larger ones get a heap block.
+    #[cfg(test)]
+    pub(crate) fn max_item(&self) -> usize {
+        self.max_item
+    }
+
+    /// Appends an item and returns where it is.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::OutOfMemory`] if the item needs a new segment (or, for
+    /// a large item, a heap block) and there is none to be had. No entry has
+    /// been added or changed in that case.
+    pub(crate) fn append(
+        &mut self,
+        target: Target,
+        key: &[u8],
+        value: &[u8],
+        deadline_ms: Option<u64>,
+    ) -> Result<ItemRef, StoreError> {
+        let size = item::item_size(key.len(), value.len(), deadline_ms.is_some());
+        if size > self.max_item {
+            return self.append_large(size, key, value, deadline_ms);
+        }
+        let id = self.room_for(target, size)?;
+        let segment = &mut self.segments[id as usize];
+        let at = segment.mem.len();
+        item::append(&mut segment.mem, key, value, deadline_ms);
+        debug_assert_eq!(segment.mem.len(), at + size);
+        debug_assert_eq!(segment.mem.capacity(), self.segment_size);
+        segment.live += size as u32;
+        segment.max_deadline = segment.max_deadline.max(deadline_ms.unwrap_or(u64::MAX));
+        self.live += size;
+        Ok(ItemRef((u64::from(id) << self.shift) | at as u64))
+    }
+
+    /// Copies the entry at `from`, of `size` bytes, to the survivor segment
+    /// and returns where the copy is. The original stays as it is: the
+    /// caller points the index at the copy and then releases the original
+    /// with [`free`](Self::free).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::OutOfMemory`] if there is no memory for a new survivor
+    /// segment. Nothing has changed in that case.
+    pub(crate) fn relocate(
+        &mut self,
+        from: ItemRef,
+        size: usize,
+        deadline_ms: Option<u64>,
+    ) -> Result<ItemRef, StoreError> {
+        debug_assert!(!from.is_large() && size <= self.max_item);
+        let id = self.room_for(Target::Survivor, size)?;
+        let from_id = (from.0 >> self.shift) as usize;
+        let from_at = from.0 as usize & (self.segment_size - 1);
+        // The survivor segment is open and the entry is in a segment that is
+        // being cleaned, so the two are never the same.
+        let [source, survivor] = self
+            .segments
+            .get_disjoint_mut([from_id, id as usize])
+            .expect("an entry is moved within its own segment");
+        let at = survivor.mem.len();
+        survivor
+            .mem
+            .extend_from_slice(&source.mem[from_at..from_at + size]);
+        survivor.live += size as u32;
+        survivor.max_deadline = survivor.max_deadline.max(deadline_ms.unwrap_or(u64::MAX));
+        self.live += size;
+        Ok(ItemRef((u64::from(id) << self.shift) | at as u64))
+    }
+
+    /// The open segment of `target`, with room for `size` more bytes; a new
+    /// one if the current one is full.
+    fn room_for(&mut self, target: Target, size: usize) -> Result<u32, StoreError> {
+        let current = self.open[target as usize];
+        if current != NONE && self.fits(current, size) {
+            return Ok(current);
+        }
+        // The new segment is opened before the full one is closed, so that a
+        // failure leaves every entry where it was.
+        match self.open_segment(target) {
+            Ok(id) => {
+                if current != NONE {
+                    self.close(current);
+                }
+                self.open[target as usize] = id;
+                Ok(id)
+            }
+            Err(error) if target == Target::Head => {
+                // No segment for the head. Close the full one all the same,
+                // so that the cleaner can get at the dead entries in it...
+                if current != NONE {
+                    self.close(current);
+                    self.open[Target::Head as usize] = NONE;
+                }
+                // ...and use the room the cleaner has made in the survivor
+                // segment, unless it is in the middle of a segment: then the
+                // room is spoken for.
+                let survivor = self.open[Target::Survivor as usize];
+                if self.victim == NONE && survivor != NONE && self.fits(survivor, size) {
+                    return Ok(survivor);
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn fits(&self, id: u32, size: usize) -> bool {
+        self.segments[id as usize].mem.len() + size <= self.segment_size
+    }
+
+    fn open_segment(&mut self, target: Target) -> Result<u32, StoreError> {
+        // The last segment is reserved for the cleaner: with it, the cleaner
+        // can always empty one more segment, which gives the reserve back.
+        let limit = match target {
+            Target::Head => self.max_segments - 1,
+            Target::Survivor => self.max_segments,
+        };
+        if self.held >= limit {
+            return Err(StoreError::OutOfMemory);
+        }
+        let mem = match self.spare.take() {
+            Some(mem) => mem,
+            None => {
+                let mut mem = Vec::new();
+                mem.try_reserve_exact(self.segment_size)
+                    .map_err(|_| StoreError::OutOfMemory)?;
+                mem
+            }
+        };
+        self.opened += 1;
+        let segment = Segment {
+            mem,
+            live: 0,
+            state: State::Open,
+            opened: self.opened,
+            max_deadline: 0,
+        };
+        let id = match self.vacant.pop() {
+            Some(id) => {
+                self.segments[id as usize] = segment;
+                id
+            }
+            None => {
+                // `max_segments` keeps every offset below the large-item bit.
+                self.segments.push(segment);
+                self.segments.len() as u32 - 1
+            }
+        };
+        self.held += 1;
+        Ok(id)
+    }
+
+    /// Closes an open segment: nothing is appended to it any more.
+    fn close(&mut self, id: u32) {
+        let segment = &mut self.segments[id as usize];
+        debug_assert_eq!(segment.state, State::Open);
+        segment.state = State::Closed;
+        let live = segment.live as usize;
+        self.closed += 1;
+        self.live_closed += live;
+        self.futile = false;
+        if live == 0 {
+            self.release(id);
+        }
+    }
+
+    /// Gives the memory of a segment without live entries back: to the
+    /// spare if there is none, to the allocator otherwise.
+    fn release(&mut self, id: u32) {
+        let segment = &mut self.segments[id as usize];
+        debug_assert_eq!(segment.live, 0);
+        match segment.state {
+            State::Open => {
+                for open in &mut self.open {
+                    if *open == id {
+                        *open = NONE;
+                    }
+                }
+            }
+            State::Closed | State::Cleaning => self.closed -= 1,
+            State::Vacant => unreachable!("a vacant segment was released"),
+        }
+        segment.state = State::Vacant;
+        let mut mem = std::mem::take(&mut segment.mem);
+        mem.clear();
+        if self.spare.is_none() {
+            self.spare = Some(mem);
+        }
+        self.vacant.push(id);
+        self.held -= 1;
+    }
+
+    fn append_large(
+        &mut self,
+        size: usize,
+        key: &[u8],
+        value: &[u8],
+        deadline_ms: Option<u64>,
+    ) -> Result<ItemRef, StoreError> {
+        let mut block = Vec::new();
+        block
+            .try_reserve_exact(size)
+            .map_err(|_| StoreError::OutOfMemory)?;
+        item::append(&mut block, key, value, deadline_ms);
+        let block = block.into_boxed_slice();
+        self.large_bytes += size;
+        self.large_count += 1;
+        let index = match self.large_vacant.pop() {
+            Some(index) => {
+                self.large[index as usize] = Some(block);
+                u64::from(index)
+            }
+            None => {
+                self.large.push(Some(block));
+                self.large.len() as u64 - 1
+            }
+        };
+        assert!(index < ItemRef::LARGE, "too many large items");
+        Ok(ItemRef(ItemRef::LARGE | index))
+    }
+
+    /// Declares the entry at `item`, of `size` bytes, dead: the index no
+    /// longer points at it.
+    pub(crate) fn free(&mut self, item: ItemRef, size: usize) {
+        if item.is_large() {
+            let index = (item.0 & !ItemRef::LARGE) as usize;
+            let block = self.large[index].take().expect("large item freed twice");
+            debug_assert_eq!(block.len(), size);
+            self.large_bytes -= block.len();
+            self.large_count -= 1;
+            self.large_vacant.push(index as u32);
+            return;
+        }
+        let id = (item.0 >> self.shift) as u32;
+        let segment = &mut self.segments[id as usize];
+        debug_assert!(segment.live as usize >= size);
+        segment.live -= size as u32;
+        self.live -= size;
+        self.futile = false;
+        match segment.state {
+            // Nothing in it is in use: give it up instead of letting it
+            // fill with dead entries. The next append opens a new one, from
+            // the spare memory this one leaves behind.
+            State::Open => {
+                if segment.live == 0 {
+                    self.release(id);
+                }
+            }
+            State::Closed => {
+                self.live_closed -= size;
+                if segment.live == 0 {
+                    self.release(id);
+                }
+            }
+            // The cleaner releases it, so that it does not lose its place.
+            State::Cleaning => self.live_closed -= size,
+            State::Vacant => unreachable!("an entry of a vacant segment was freed"),
+        }
+    }
+
+    /// The bytes of an item. The slice starts at the item and may extend
+    /// past its end (up to the last byte written to its segment).
+    #[inline]
+    pub(crate) fn bytes(&self, item: ItemRef) -> &[u8] {
+        if item.is_large() {
+            let index = (item.0 & !ItemRef::LARGE) as usize;
+            return self.large[index].as_deref().expect("dangling large item");
+        }
+        let segment = &self.segments[(item.0 >> self.shift) as usize];
+        &segment.mem[item.0 as usize & (self.segment_size - 1)..]
+    }
+
+    /// Writes an item over the one at `item`, which must have exactly the
+    /// same size.
+    pub(crate) fn write_in_place(
+        &mut self,
+        item: ItemRef,
+        key: &[u8],
+        value: &[u8],
+        deadline_ms: Option<u64>,
+    ) {
+        item::write(self.bytes_mut(item), key, value, deadline_ms);
+        self.note_deadline(item, deadline_ms);
+    }
+
+    /// Replaces the deadline of the item at `item`, which must have one.
+    pub(crate) fn set_deadline(&mut self, item: ItemRef, deadline_ms: u64) {
+        item::set_deadline(self.bytes_mut(item), deadline_ms);
+        self.note_deadline(item, Some(deadline_ms));
+    }
+
+    fn bytes_mut(&mut self, item: ItemRef) -> &mut [u8] {
+        if item.is_large() {
+            let index = (item.0 & !ItemRef::LARGE) as usize;
+            return self.large[index]
+                .as_deref_mut()
+                .expect("dangling large item");
+        }
+        let segment = &mut self.segments[(item.0 >> self.shift) as usize];
+        &mut segment.mem[item.0 as usize & (self.segment_size - 1)..]
+    }
+
+    /// Keeps the latest deadline of a segment up to date when one of its
+    /// items is changed in place.
+    fn note_deadline(&mut self, item: ItemRef, deadline_ms: Option<u64>) {
+        if !item.is_large() {
+            let segment = &mut self.segments[(item.0 >> self.shift) as usize];
+            segment.max_deadline = segment.max_deadline.max(deadline_ms.unwrap_or(u64::MAX));
+        }
+    }
+
+    // ---- The cleaner's side ----
+
+    /// Bytes in closed segments that hold no live entry.
+    fn dead_closed(&self) -> usize {
+        self.closed * self.segment_size - self.live_closed
+    }
+
+    /// `true` if the head cannot open another segment.
+    fn out_of_segments(&self) -> bool {
+        self.held + 1 >= self.max_segments
+    }
+
+    /// `true` if there is enough garbage to be worth cleaning.
+    fn over_threshold(&self) -> bool {
+        let dead = self.dead_closed();
+        dead > (self.held * self.segment_size / DEAD_FRACTION).max(self.segment_size)
+            || (self.out_of_segments() && dead >= self.max_item)
+    }
+
+    /// `true` if the cleaner has something to do right now: a segment it is
+    /// in the middle of, enough garbage to pick one, or a search of the
+    /// segment table to finish.
+    pub(crate) fn pending(&self) -> bool {
+        self.victim != NONE || self.scan_next != 0 || (!self.futile && self.over_threshold())
+    }
+
+    /// Looks for a segment to clean and makes it the one being cleaned.
+    ///
+    /// Examines entries of the segment table, charging `budget` for each,
+    /// and continues where the previous call stopped. A segment whose
+    /// entries have all expired at `now_ms` is taken as soon as it is seen
+    /// (only looked for with `expiring`: there are keys with a deadline at
+    /// all). Otherwise, once the whole table has been seen and there is
+    /// enough garbage, the segment with the best benefit-to-cost ratio is
+    /// taken.
+    pub(crate) fn select(&mut self, now_ms: u64, expiring: bool, budget: &mut usize) -> bool {
+        debug_assert_eq!(self.victim, NONE);
+        let wanted = !self.futile && self.over_threshold();
+        if !wanted && !expiring {
+            self.scan_next = 0;
+            self.best = None;
+            return false;
+        }
+        while *budget > 0 && (self.scan_next as usize) < self.segments.len() {
+            let id = self.scan_next;
+            self.scan_next += 1;
+            *budget = budget.saturating_sub(SCAN_COST);
+            let segment = &self.segments[id as usize];
+            if segment.state != State::Closed {
+                continue;
+            }
+            if expiring && segment.max_deadline < now_ms {
+                self.begin_cleaning(id);
+                return true;
+            }
+            if let Some(score) = self.score(segment)
+                && self.best.is_none_or(|(best, _)| score > best)
+            {
+                self.best = Some((score, id));
+            }
+        }
+        if (self.scan_next as usize) < self.segments.len() {
+            return false;
+        }
+        // The whole table has been seen.
+        self.scan_next = 0;
+        let best = self.best.take();
+        if !wanted {
+            return false;
+        }
+        match best {
+            // The candidate may have changed since it was seen.
+            Some((_, id)) if self.segments[id as usize].state == State::Closed => {
+                if self.score(&self.segments[id as usize]).is_some() {
+                    self.begin_cleaning(id);
+                    return true;
+                }
+                false
+            }
+            Some(_) => false,
+            None => {
+                self.futile = true;
+                false
+            }
+        }
+    }
+
+    /// The benefit-to-cost ratio of cleaning a closed segment, or `None` if
+    /// it would free too little to be sure of making progress: the entries
+    /// that are copied can lose up to one item's worth of space at the end
+    /// of a survivor segment.
+    fn score(&self, segment: &Segment) -> Option<f64> {
+        let live = segment.live as usize;
+        let dead = self.segment_size - live;
+        if dead < self.max_item {
+            return None;
+        }
+        let age = self.opened - segment.opened;
+        Some(dead as f64 * age as f64 / live as f64)
+    }
+
+    fn begin_cleaning(&mut self, id: u32) {
+        self.segments[id as usize].state = State::Cleaning;
+        self.victim = id;
+        self.victim_at = 0;
+    }
+
+    /// `true` while a segment is being cleaned.
+    pub(crate) fn cleaning(&self) -> bool {
+        self.victim != NONE
+    }
+
+    /// The next entry of the segment being cleaned that the walk has not
+    /// looked at, or `None` if it has reached the end or no live entry is
+    /// left in the segment.
+    pub(crate) fn victim_entry(&self) -> Option<ItemRef> {
+        let segment = &self.segments[self.victim as usize];
+        if segment.live == 0 || self.victim_at >= segment.mem.len() {
+            return None;
+        }
+        Some(ItemRef(
+            (u64::from(self.victim) << self.shift) | self.victim_at as u64,
+        ))
+    }
+
+    /// Moves the walk past an entry of `size` bytes.
+    pub(crate) fn victim_advance(&mut self, size: usize) {
+        self.victim_at += size;
+    }
+
+    /// Releases the segment being cleaned once the walk is through with it.
+    /// Returns `false`, and changes nothing, if entries are left to look at.
+    pub(crate) fn finish_victim(&mut self) -> bool {
+        if self.victim_entry().is_some() {
+            return false;
+        }
+        let id = self.victim;
+        // Every entry has been looked at, and every one the index pointed at
+        // has been moved or dropped.
+        assert_eq!(
+            self.segments[id as usize].live, 0,
+            "live entries are left in a cleaned segment"
+        );
+        self.victim = NONE;
+        self.release(id);
+        true
+    }
+
+    /// The cleaner could not get memory for a survivor segment: it is not
+    /// [`pending`](Self::pending) again until something has been freed.
+    pub(crate) fn stall(&mut self) {
+        self.futile = true;
+        if self.victim != NONE {
+            // Give the segment back to the pool of candidates; the entries
+            // already moved out of it are simply dead now.
+            self.segments[self.victim as usize].state = State::Closed;
+            let id = self.victim;
+            self.victim = NONE;
+            if self.segments[id as usize].live == 0 {
+                self.release(id);
+            }
+        }
+    }
+
+    // ---- Accounting ----
+
+    /// Figures about the segments of the log.
+    pub(crate) fn stats(&self) -> LogStats {
+        let open_used: usize = self
+            .open
+            .iter()
+            .filter(|&&id| id != NONE)
+            .map(|&id| self.segments[id as usize].mem.len())
+            .sum();
+        LogStats {
+            live_bytes: self.live,
+            dead_bytes: self.closed * self.segment_size + open_used - self.live,
+            segments: self.held + usize::from(self.spare.is_some()),
+            segment_size: self.segment_size,
+        }
+    }
+
+    /// Bytes held by the segments (including the spare one) and the table
+    /// that describes them.
+    pub(crate) fn segment_bytes(&self) -> usize {
+        (self.held + usize::from(self.spare.is_some())) * (self.segment_size + ALLOC_OVERHEAD)
+            + self.segments.capacity() * size_of::<Segment>()
+            + self.vacant.capacity() * size_of::<u32>()
+    }
+
+    /// Bytes held by large items, including their table.
+    pub(crate) fn large_bytes(&self) -> usize {
+        self.large_bytes
+            + self.large_count * ALLOC_OVERHEAD
+            + self.large.capacity() * size_of::<Option<Box<[u8]>>>()
+            + self.large_vacant.capacity() * size_of::<u32>()
+    }
+}
+
+#[cfg(test)]
+impl Log {
+    /// Segments that hold memory, not counting the spare one.
+    pub(crate) fn held_segments(&self) -> usize {
+        self.held
+    }
+
+    /// Verifies the log against the complete list of references the index
+    /// holds: every reference points at the start of a well-formed entry,
+    /// no two share one, and every counter equals a recount.
+    pub(crate) fn check(&self, refs: &[ItemRef]) {
+        use crate::item::Item;
+        use std::collections::HashMap;
+
+        // Walk every segment: the entries, dead or alive, follow each other
+        // without gaps up to the bump pointer.
+        let mut entries: HashMap<u64, usize> = HashMap::new();
+        let mut held = 0;
+        let mut closed = 0;
+        for (id, segment) in self.segments.iter().enumerate() {
+            if segment.state == State::Vacant {
+                assert!(segment.mem.is_empty() && segment.mem.capacity() == 0);
+                assert!(self.vacant.contains(&(id as u32)));
+                continue;
+            }
+            held += 1;
+            closed += usize::from(segment.state != State::Open);
+            assert_eq!(segment.mem.capacity(), self.segment_size);
+            assert_eq!(
+                segment.state == State::Open,
+                self.open.contains(&(id as u32)),
+                "segment {id}"
+            );
+            assert_eq!(
+                segment.state == State::Cleaning,
+                self.victim == id as u32,
+                "segment {id}"
+            );
+            let mut at = 0;
+            while at < segment.mem.len() {
+                let size = Item::parse(&segment.mem[at..]).size();
+                assert!(size <= self.max_item, "segment {id}: entry of {size} bytes");
+                assert!(
+                    at + size <= segment.mem.len(),
+                    "segment {id}: the entry at {at} runs past the bump pointer"
+                );
+                entries.insert(((id as u64) << self.shift) | at as u64, size);
+                at += size;
+            }
+        }
+        assert_eq!(held, self.held);
+        assert_eq!(closed, self.closed);
+        assert_eq!(self.vacant.len() + held, self.segments.len());
+        assert!(held <= self.max_segments);
+
+        let mut live = vec![0usize; self.segments.len()];
+        let mut seen = std::collections::HashSet::new();
+        let mut large = 0;
+        for &item in refs {
+            assert!(seen.insert(item.raw()), "two index entries share an item");
+            if item.is_large() {
+                let index = (item.0 & !ItemRef::LARGE) as usize;
+                let block = self.large[index].as_deref().expect("dangling large item");
+                assert_eq!(Item::parse(block).size(), block.len());
+                assert!(block.len() > self.max_item);
+                large += 1;
+                continue;
+            }
+            let size = *entries
+                .get(&item.raw())
+                .unwrap_or_else(|| panic!("{item:?} does not point at an entry of the log"));
+            live[(item.0 >> self.shift) as usize] += size;
+        }
+        assert_eq!(large, self.large_count);
+        assert_eq!(
+            self.large.iter().filter(|block| block.is_some()).count(),
+            self.large_count
+        );
+
+        let mut live_closed = 0;
+        for (id, segment) in self.segments.iter().enumerate() {
+            assert_eq!(
+                segment.live as usize, live[id],
+                "live bytes of segment {id} ({:?})",
+                segment.state
+            );
+            match segment.state {
+                State::Vacant | State::Cleaning => {}
+                // An emptied segment is released at once.
+                State::Open | State::Closed => {
+                    assert!(segment.live > 0, "segment {id} is empty");
+                }
+            }
+            if matches!(segment.state, State::Closed | State::Cleaning) {
+                live_closed += live[id];
+            }
+        }
+        assert_eq!(live.iter().sum::<usize>(), self.live);
+        assert_eq!(live_closed, self.live_closed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::{Item, item_size};
+
+    const SEGMENT: usize = 4096;
+
+    fn value(len: usize, byte: u8) -> Vec<u8> {
+        vec![byte; len]
+    }
+
+    /// Appends an item of exactly `size` bytes (no deadline) with a key that
+    /// tells it apart.
+    fn put(log: &mut Log, id: u32, size: usize) -> ItemRef {
+        let key = id.to_le_bytes();
+        let value = value(size - item_size(key.len(), 0, false), id as u8);
+        let item = log.append(Target::Head, &key, &value, None).unwrap();
+        assert_eq!(Item::parse(log.bytes(item)).size(), size);
+        item
+    }
+
+    fn check_item(log: &Log, item: ItemRef, id: u32, size: usize) {
+        let parsed = Item::parse(log.bytes(item));
+        assert_eq!(parsed.key(), id.to_le_bytes());
+        assert_eq!(parsed.size(), size);
+        assert!(parsed.value().iter().all(|&b| b == id as u8));
+    }
+
+    #[test]
+    fn items_are_packed_without_padding() {
+        let mut log = Log::new(SEGMENT, usize::MAX);
+        assert_eq!(log.max_item(), 512);
+        let sizes = [13usize, 64, 65, 17, 100, 12];
+        let mut expected = 0;
+        for (id, &size) in sizes.iter().enumerate() {
+            let item = put(&mut log, id as u32, size);
+            assert_eq!(item.raw(), expected);
+            expected += size as u64;
+        }
+        let stats = log.stats();
+        assert_eq!(stats.live_bytes, expected as usize);
+        assert_eq!(stats.dead_bytes, 0);
+        assert_eq!(log.held_segments(), 1);
+    }
+
+    #[test]
+    fn a_full_segment_is_closed_and_an_emptied_one_released() {
+        let mut log = Log::new(SEGMENT, usize::MAX);
+        let per_segment = SEGMENT / 64;
+        let segments = 10;
+        let items: Vec<ItemRef> = (0..segments * per_segment)
+            .map(|id| put(&mut log, id as u32, 64))
+            .collect();
+        assert_eq!(log.held_segments(), segments);
+        log.check(&items);
+        for (id, &item) in items.iter().enumerate() {
+            check_item(&log, item, id as u32, 64);
+        }
+        let full = log.segment_bytes();
+
+        // Free all but one entry of every segment: nothing can be released,
+        // and what was freed is counted as dead.
+        let mut kept = Vec::new();
+        for (id, &item) in items.iter().enumerate() {
+            if id % per_segment == 0 {
+                kept.push(item);
+            } else {
+                log.free(item, 64);
+            }
+        }
+        assert_eq!(log.held_segments(), segments);
+        assert_eq!(log.segment_bytes(), full);
+        log.check(&kept);
+        let stats = log.stats();
+        assert_eq!(stats.live_bytes, segments * 64);
+        assert_eq!(stats.dead_bytes, segments * (SEGMENT - 64));
+
+        // The last entry of each segment releases it, the head included; one
+        // is kept as a spare.
+        for &item in &kept {
+            log.free(item, 64);
+        }
+        log.check(&[]);
+        assert_eq!(log.held_segments(), 0);
+        let stats = log.stats();
+        assert_eq!(
+            (stats.live_bytes, stats.dead_bytes, stats.segments),
+            (0, 0, 1)
+        );
+
+        // New segments reuse the spare memory and the vacant table entries.
+        let table = log.segments.len();
+        let again: Vec<ItemRef> = (0..segments * per_segment)
+            .map(|id| put(&mut log, id as u32, 64))
+            .collect();
+        assert_eq!(log.segments.len(), table);
+        log.check(&again);
+    }
+
+    #[test]
+    fn large_items_have_blocks_of_their_own() {
+        let mut log = Log::new(SEGMENT, usize::MAX);
+        let small = put(&mut log, 1, 512);
+        let a = put(&mut log, 2, 513);
+        let b = put(&mut log, 3, 60_000);
+        assert!(!small.is_large() && a.is_large() && b.is_large());
+        assert_eq!(log.bytes(a).len(), 513);
+        check_item(&log, a, 2, 513);
+        check_item(&log, b, 3, 60_000);
+        assert!(log.large_bytes() >= 513 + 60_000);
+        log.check(&[small, a, b]);
+
+        log.free(a, 513);
+        // The vacant table entry is reused.
+        let c = put(&mut log, 4, 5_000);
+        assert_eq!(c, a);
+        check_item(&log, b, 3, 60_000);
+        log.free(b, 60_000);
+        log.free(c, 5_000);
+        log.free(small, 512);
+        log.check(&[]);
+        assert_eq!(log.large_bytes, 0);
+    }
+
+    #[test]
+    fn writing_in_place_keeps_the_entry_and_raises_the_latest_deadline() {
+        let mut log = Log::new(SEGMENT, usize::MAX);
+        let item = log
+            .append(Target::Head, b"key", b"value", Some(100))
+            .unwrap();
+        assert_eq!(log.segments[0].max_deadline, 100);
+        log.write_in_place(item, b"key", b"other", Some(50));
+        assert_eq!(log.segments[0].max_deadline, 100);
+        log.set_deadline(item, 300);
+        assert_eq!(log.segments[0].max_deadline, 300);
+        let parsed = Item::parse(log.bytes(item));
+        assert_eq!(
+            (parsed.key(), parsed.value(), parsed.deadline_ms()),
+            (&b"key"[..], &b"other"[..], Some(300))
+        );
+        // Dropping the deadline while keeping the size: 8 bytes more value.
+        log.write_in_place(item, b"key", b"other-1234567", None);
+        assert_eq!(log.segments[0].max_deadline, u64::MAX);
+        assert_eq!(log.stats().dead_bytes, 0);
+        log.check(&[item]);
+    }
+
+    /// Fills `segments` segments with 64-byte items and frees all but
+    /// `keep` of the items of each. Returns what is left.
+    fn sparse(log: &mut Log, segments: usize, keep: usize) -> Vec<(ItemRef, u32)> {
+        let per_segment = SEGMENT / 64;
+        let mut kept = Vec::new();
+        for id in 0..(segments * per_segment) as u32 {
+            let item = put(log, id, 64);
+            if (id as usize % per_segment) < keep {
+                kept.push((item, id));
+            } else {
+                log.free(item, 64);
+            }
+        }
+        kept
+    }
+
+    /// Moves every live entry of the segment being cleaned, as the engine
+    /// does, given what is live.
+    fn clean_victim(log: &mut Log, live: &mut [(ItemRef, u32)]) {
+        while let Some(entry) = log.victim_entry() {
+            let size = Item::parse(log.bytes(entry)).size();
+            if let Some(slot) = live.iter_mut().find(|(item, _)| *item == entry) {
+                slot.0 = log.relocate(entry, size, None).unwrap();
+                log.free(entry, size);
+            }
+            log.victim_advance(size);
+        }
+        assert!(log.finish_victim());
+    }
+
+    #[test]
+    fn the_cleaner_starts_above_the_threshold_and_stops_below_it() {
+        let mut log = Log::new(SEGMENT, usize::MAX);
+        // 20 segments, one item in eight still live.
+        let mut live = sparse(&mut log, 20, 8);
+        assert!(log.pending());
+        let before = log.held_segments();
+        let mut rounds = 0;
+        let mut budget = usize::MAX;
+        while log.select(0, false, &mut budget) {
+            clean_victim(&mut log, &mut live);
+            rounds += 1;
+        }
+        assert!(!log.pending());
+        assert!(rounds >= 14, "{rounds} segments were cleaned");
+        let refs: Vec<ItemRef> = live.iter().map(|&(item, _)| item).collect();
+        log.check(&refs);
+        for &(item, id) in &live {
+            check_item(&log, item, id, 64);
+        }
+        // What is left is within the threshold: dead bytes are at most a
+        // fifth of what the log holds, or one segment.
+        let stats = log.stats();
+        let held = log.held_segments();
+        assert!(held < before / 2, "{held} segments of {before}");
+        assert!(stats.dead_bytes <= (held * SEGMENT / 5).max(SEGMENT) + 2 * SEGMENT);
+
+        // Below the threshold nothing is picked.
+        let mut log = Log::new(SEGMENT, usize::MAX);
+        let _live = sparse(&mut log, 20, 60);
+        assert!(!log.pending());
+        let mut budget = usize::MAX;
+        assert!(!log.select(0, false, &mut budget));
+    }
+
+    #[test]
+    fn the_emptier_and_the_older_segment_is_cleaned_first() {
+        let mut log = Log::new(SEGMENT, usize::MAX);
+        let per_segment = (SEGMENT / 64) as u32;
+        // Segment 0 keeps 40 of 64 items, segment 1 keeps 8, segments 2..8
+        // keep 40 again.
+        let mut live = Vec::new();
+        for id in 0..8 * per_segment {
+            let item = put(&mut log, id, 64);
+            let keep = if id / per_segment == 1 { 8 } else { 40 };
+            if id % per_segment < keep {
+                live.push((item, id));
+            } else {
+                log.free(item, 64);
+            }
+        }
+        let mut budget = usize::MAX;
+        assert!(log.select(0, false, &mut budget));
+        assert_eq!(log.victim, 1, "the emptiest segment goes first");
+        clean_victim(&mut log, &mut live);
+        // Of equally full segments, the oldest goes first.
+        assert!(log.select(0, false, &mut budget));
+        assert_eq!(log.victim, 0);
+    }
+
+    #[test]
+    fn a_segment_whose_entries_have_all_expired_is_taken_first() {
+        let mut log = Log::new(SEGMENT, usize::MAX);
+        let mut refs = Vec::new();
+        // Three full segments: deadlines up to 10, no deadline, up to 30.
+        for (segment, deadline) in [Some(10u64), None, Some(30)].into_iter().enumerate() {
+            for i in 0..SEGMENT / 64 {
+                let key = [segment as u8, i as u8, 0, 0];
+                let value = value(64 - item_size(4, 0, deadline.is_some()), 7);
+                let deadline = deadline.map(|d| d - (i as u64 % 3));
+                refs.push(log.append(Target::Head, &key, &value, deadline).unwrap());
+            }
+        }
+        // Close the third segment.
+        refs.push(log.append(Target::Head, b"last", b"", None).unwrap());
+        log.check(&refs);
+        assert!(!log.pending(), "nothing is dead");
+        let mut budget = usize::MAX;
+        assert!(!log.select(10, true, &mut budget), "none has expired yet");
+        assert!(log.select(11, true, &mut budget));
+        assert_eq!(log.victim, 0);
+        // Without keys that have a deadline the table is not even looked at.
+        log.stall();
+        assert!(!log.select(1_000, false, &mut budget));
+        assert!(log.select(31, true, &mut budget));
+        assert_eq!(log.victim, 0);
+        // The search goes on behind the segment it took; the one without
+        // deadlines is skipped.
+        log.stall();
+        assert!(log.select(31, true, &mut budget));
+        assert_eq!(log.victim, 2);
+    }
+
+    #[test]
+    fn the_search_for_a_segment_is_spread_over_calls() {
+        let mut log = Log::new(SEGMENT, usize::MAX);
+        let _live = sparse(&mut log, 40, 8);
+        let mut calls = 0;
+        loop {
+            calls += 1;
+            let mut budget = 4 * SCAN_COST;
+            if log.select(0, false, &mut budget) {
+                break;
+            }
+            assert_eq!(budget, 0);
+        }
+        assert!(calls >= 10, "the table was seen in {calls} calls");
+    }
+
+    #[test]
+    fn the_last_segment_is_kept_for_the_cleaner() {
+        const MAX: usize = 6;
+        let mut log = Log::new(SEGMENT, MAX);
+        let per_segment = SEGMENT / 64;
+        let mut live = Vec::new();
+        let mut id = 0u32;
+        // Fill the log until an append is refused.
+        let refused = loop {
+            let key = id.to_le_bytes();
+            let value = value(64 - item_size(4, 0, false), id as u8);
+            match log.append(Target::Head, &key, &value, None) {
+                Ok(item) => live.push((item, id)),
+                Err(error) => break error,
+            }
+            id += 1;
+        };
+        assert_eq!(refused, StoreError::OutOfMemory);
+        assert_eq!(log.held_segments(), MAX - 1);
+        assert_eq!(live.len(), (MAX - 1) * per_segment);
+        let refs = |live: &[(ItemRef, u32)]| live.iter().map(|&(item, _)| item).collect::<Vec<_>>();
+        log.check(&refs(&live));
+        // Nothing is dead: the cleaner has nothing to do either, and says so.
+        let mut budget = usize::MAX;
+        assert!(!log.select(0, false, &mut budget));
+        assert!(!log.pending());
+
+        // Free an eighth of every segment: far below the usual threshold,
+        // but the log is out of segments, so the cleaner goes to work, using
+        // the segment that was kept for it.
+        let mut kept = Vec::new();
+        for (item, id) in live {
+            if id as usize % per_segment < 8 {
+                log.free(item, 64);
+            } else {
+                kept.push((item, id));
+            }
+        }
+        let mut live = kept;
+        assert!(log.pending());
+        let mut rounds = 0;
+        while log.pending() {
+            let mut budget = usize::MAX;
+            if log.select(0, false, &mut budget) {
+                clean_victim(&mut log, &mut live);
+                assert!(log.held_segments() <= MAX);
+                rounds += 1;
+            }
+        }
+        assert!(rounds >= 2);
+        log.check(&refs(&live));
+        // Appends succeed again.
+        for id in 0..(per_segment / 2) as u32 {
+            live.push((put(&mut log, 1_000_000 + id, 64), 1_000_000 + id));
+        }
+        for &(item, id) in &live {
+            check_item(&log, item, id, 64);
+        }
+        log.check(&refs(&live));
+    }
+
+    /// Random appends and frees against a list of what is live.
+    #[test]
+    fn random_churn_keeps_entries_apart() {
+        let mut log = Log::new(SEGMENT, usize::MAX);
+        let mut live: Vec<(ItemRef, u32, usize)> = Vec::new();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let sizes = [12usize, 13, 24, 64, 200, 511, 512, 513, 5_000];
+        let rounds = if cfg!(miri) { 400 } else { 20_000 };
+        for round in 0..rounds {
+            // Phases of growth and of shrinking down to nothing.
+            let grow = (round / 500) % 2 == 0;
+            if (next() % 100 < if grow { 70 } else { 25 }) || live.is_empty() {
+                let size = sizes[(next() % sizes.len() as u64) as usize];
+                let item = put(&mut log, round, size);
+                live.push((item, round, size));
+            } else {
+                let (item, id, size) = live.swap_remove((next() % live.len() as u64) as usize);
+                check_item(&log, item, id, size);
+                log.free(item, size);
+            }
+            if round % 256 == 0 {
+                let refs: Vec<ItemRef> = live.iter().map(|entry| entry.0).collect();
+                log.check(&refs);
+            }
+        }
+        for &(item, id, size) in &live {
+            check_item(&log, item, id, size);
+        }
+        for (item, _, size) in live {
+            log.free(item, size);
+        }
+        log.check(&[]);
+        assert_eq!(log.held_segments(), 0);
+        assert_eq!(log.stats().dead_bytes, 0);
+    }
+}

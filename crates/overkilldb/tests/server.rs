@@ -14,7 +14,7 @@ use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::process::{Server, expect, expect_eof, roundtrip};
+use common::process::{Server, expect, expect_eof, info, roundtrip};
 use common::script::{bulk, request};
 
 /// A pipeline of `count` SET/GET/DEL/GET rounds on distinct keys, and the
@@ -331,6 +331,100 @@ fn expired_keys_are_swept_while_the_server_is_idle() {
     roundtrip(&mut c, &[b"GET", b"lasting:7"], b"$5\r\nvalue\r\n");
     roundtrip(&mut c, &[b"GET", b"later:7"], b"$5\r\nvalue\r\n");
     roundtrip(&mut c, &[b"EXISTS", b"volatile:7"], b":0\r\n");
+}
+
+/// Deleting most keys leaves dead bytes in the log. The cleaner runs on the
+/// event loop, also while no client sends anything, and gives the segments
+/// back; `INFO` reports the live bytes, the dead bytes and the segments.
+#[test]
+fn the_log_is_cleaned_while_the_server_is_idle() {
+    const KEYS: usize = 120_000;
+    let Some(server) = Server::start(&["--threads", "1"]) else {
+        return;
+    };
+    let mut c = server.connect();
+    let count = |c: &mut TcpStream, name: &str| -> u64 {
+        info(c, "memory", name)
+            .parse()
+            .unwrap_or_else(|_| panic!("{name} is not a number"))
+    };
+    let pipeline = |c: &mut TcpStream, requests: Vec<u8>, replies: Vec<u8>| {
+        let mut writer = c.try_clone().unwrap();
+        let writing = thread::spawn(move || writer.write_all(&requests).unwrap());
+        expect(c, &replies);
+        writing.join().unwrap();
+    };
+
+    let value = [b'v'; 100];
+    let mut requests = Vec::new();
+    for i in 0..KEYS {
+        let key = format!("key:{i}").into_bytes();
+        requests.extend(request(&[b"SET", &key, &value]));
+    }
+    pipeline(&mut c, requests, b"+OK\r\n".repeat(KEYS));
+
+    let full_segments = count(&mut c, "log_segments");
+    let full_live = count(&mut c, "log_live_bytes");
+    let full_memory = count(&mut c, "used_memory");
+    assert!(
+        full_live > (KEYS * value.len()) as u64,
+        "{full_live} live bytes for {KEYS} values of {} bytes",
+        value.len()
+    );
+    assert!(
+        full_segments >= 12,
+        "{full_segments} segments hold the keys"
+    );
+    // Nothing was overwritten or deleted: the only bytes that hold no item
+    // are the ends of the full segments, each too short for the next item.
+    let unused = count(&mut c, "log_dead_bytes");
+    assert!(
+        unused < full_segments * 200,
+        "{unused} dead bytes in {full_segments} segments before anything was deleted"
+    );
+
+    // Nine keys in ten go, spread over every segment.
+    let mut requests = Vec::new();
+    let mut deleted = 0;
+    for i in (0..KEYS).filter(|i| i % 10 != 0) {
+        let key = format!("key:{i}").into_bytes();
+        requests.extend(request(&[b"DEL", &key]));
+        deleted += 1;
+    }
+    pipeline(&mut c, requests, b":1\r\n".repeat(deleted));
+    let live = count(&mut c, "log_live_bytes");
+    assert!(
+        live >= full_live / 10 && live < full_live / 9,
+        "{live} of {full_live} bytes are live after nine keys in ten went"
+    );
+
+    // Asking for the numbers every now and then is all the traffic there is.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        let segments = count(&mut c, "log_segments");
+        let dead = count(&mut c, "log_dead_bytes");
+        // The cleaner stops when the garbage in full segments is down to
+        // a fifth of the log or one segment, whichever is more; the segment
+        // new writes go to is not cleaned while it is open.
+        if segments <= full_segments / 2 && dead <= 9 << 18 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{segments} of {full_segments} segments and {dead} dead bytes are still held \
+             long after the keys were deleted"
+        );
+    }
+    assert_eq!(count(&mut c, "log_live_bytes"), live);
+    let memory = count(&mut c, "used_memory");
+    assert!(
+        memory < full_memory,
+        "used_memory was {full_memory} and is {memory} after cleaning"
+    );
+    assert_eq!(integer(&mut c, &[b"DEBUG", b"KEYS"]) as usize, KEYS / 10);
+    roundtrip(&mut c, &[b"GET", b"key:119990"], &bulk(&value));
+    roundtrip(&mut c, &[b"GET", b"key:119991"], b"$-1\r\n");
 }
 
 /// What clients send when they connect: none of it may fail, except asking

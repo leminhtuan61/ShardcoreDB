@@ -35,7 +35,7 @@ flowchart LR
   subgraph T0["Core 0 (pinned thread)"]
     direction TB
     IO0["io_uring loop<br/>accept, recv, send"] --> P0["RESP parser<br/>zero-copy"] --> D0["Dispatcher<br/>shard = hash(key) % N"]
-    D0 --> S0[("Shard 0<br/>slab + segmented index")]
+    D0 --> S0[("Shard 0<br/>log + segmented index")]
     D0 --> R0["Reply slots<br/>per connection"]
     S0 --> R0
     R0 --> IO0
@@ -338,10 +338,10 @@ flowchart LR
   Dir --> SegN["..."]
   Seg1 --> Ctl["Control byte per slot<br/>7-bit hash tag"]
   Seg1 --> Off["8-byte word per slot<br/>40-bit item reference<br/>+ 24 more hash bits"]
-  Off --> Slab["Slab arena (per shard)"]
-  Slab --> CA["1 MiB pages,<br/>one size class each"]
-  Slab --> Cx["... more size classes ..."]
-  Slab --> Big["items over 4096 bytes:<br/>own heap block"]
+  Off --> Log["Log (per shard)"]
+  Log --> Head["1 MiB segments,<br/>items appended at the head"]
+  Log --> Surv["survivor segment:<br/>items moved by the cleaner"]
+  Log --> Big["items over 4096 bytes:<br/>own heap block"]
 ```
 
 - **Segmented Swiss table.** A directory, indexed by the top bits of the key's hash, points
@@ -351,13 +351,13 @@ flowchart LR
 - **Slot.** One control byte (a 7-bit hash tag) plus one 8-byte word holding a 40-bit item
   reference and 24 more hash bits. Growing and splitting work from the hash bits stored in
   the slots, without reading the keys.
-- **Slab.** Items live in chunks of fixed size classes: every multiple of 8 bytes from 16 to
-  64, then four classes per power of two up to 4096 (80, 96, 112, 128, 160, ...). Pages are
-  1 MiB and belong to one class. Freed chunks are reused through a per-class free list
-  threaded through the chunks themselves, so a chunk has no header of its own. An item over
-  4096 bytes gets its own heap block. When the last chunk of a page is freed, the page is
-  given back to the allocator (one page is kept as a spare).
-- **No `unsafe` code** in the crate, and no locks: one arena and one index per shard.
+- **Log.** Items are stored one after the other in 1 MiB segments. A new item is appended at
+  the head of the log with a bump pointer: no size classes, no rounding and no alignment
+  padding, so an item takes exactly its own size. An item is located by its byte offset in
+  the log, which fits the 40-bit reference (512 GiB per shard). An item over 4096 bytes gets
+  its own heap block. See [Log and cleaner](#log-and-cleaner).
+- **No `unsafe` code** in the crate, and no locks: one log and one index per shard. Items
+  are read through byte slices, which is why they need no alignment.
 
 ### Item format
 
@@ -375,30 +375,147 @@ flags u8 | klen u8 | vlen u16 | version u32 | [deadline u64] | key bytes | value
   32-bit lengths (8 more bytes).
 - `version` is reserved and currently always zero. The snapshot does not use it: it keeps
   track of what it has written per index segment, not per item.
+- The header gives the size of the item, so a log segment can be walked from its first byte
+  entry by entry. A log entry has no header of its own on top of the item's.
+
+### Log and cleaner
+
+*Status: Implemented.*
+
+**Liveness.** The index is the source of truth: a log entry is live if and only if the
+index points at it. Deleting a key, replacing its value with one of another size, and
+expiry leave the old entry behind as dead bytes. Each log segment counts the bytes of its
+live entries; nothing else is kept per item. A segment whose count reaches zero is given
+back to the allocator at once (one segment is kept as a spare).
+
+**In-place updates.** A write whose encoded item has exactly the size of the one it
+replaces is written over it: a counter that keeps its number of digits, a `SET` of a value
+of the same length, a new deadline for a key that already has one (only the 8 bytes of the
+field are written). Such a write leaves no garbage and does not touch the index, so hot
+counters do not turn into a stream of dead entries. Every other write appends at the head
+and leaves the old entry dead.
+
+**The cleaner** reclaims dead bytes, one bounded step per iteration of the event loop:
+
+| | |
+|---|---|
+| Starts | When the dead bytes in closed segments exceed a fifth of the memory the log holds, and at least one segment's worth. Also, whatever the amount of garbage, when the log cannot open another segment. |
+| Stops | When the dead bytes are back under that threshold. It always finishes the segment it has begun. |
+| Picks | The closed segment with the highest `(1 - u) * age / u`, where `u` is the live fraction of the segment and `age` the number of segments opened since it was. Before any of those: a segment in which every item has expired. |
+| Does | Walks the segment entry by entry. An entry the index points at is copied to the *survivor segment* and its index slot is pointed at the copy; if its deadline has passed it is removed instead. Then the segment's memory is released. |
+| One step | Looks at 64 KiB of log entries (an entry counts for at least 64 bytes), so at most 1024 index lookups and 64 KiB copied, plus one item. A thread whose cleaner has work does not go to sleep. |
+
+- *Why cost-benefit and not the emptiest segment.* The formula is RAMCloud's: the cost of
+  cleaning a segment is the live bytes to copy, the benefit is the space freed weighted by
+  how long it is likely to stay free, estimated by the segment's age. Taking the emptiest
+  segment every time is the same when all data dies at the same rate; when some of it is
+  long-lived, it keeps cleaning the segments of fresh data over and over while old segments
+  sit just above the cut with their dead bytes never collected. It costs 8 bytes per
+  segment and no extra pass, since the choice is one scan of the segment table either way.
+- *Why a separate survivor segment.* An item that has outlived a cleaning is more likely to
+  stay than one just written. Copying survivors to their own segment keeps them together,
+  so that segment stays nearly full and seldom needs cleaning again, instead of diluting
+  the head with them.
+- *Memory while it runs.* The live entries of one segment exist twice at most, until that
+  segment is released: the cleaner needs one segment more than the log held when it
+  started. The log keeps the last segment it may ever hold for this, so the cleaner can
+  always proceed. Only segments with at least 4096 dead bytes are candidates: a copy can
+  lose up to one item's worth of space at the end of a survivor segment, and the cleaner
+  must free more than it loses.
+- *What it costs at worst.* Cleaning a segment with live fraction `u` copies `u / (1 - u)`
+  bytes for every byte it frees. The threshold of one fifth means that, with dead bytes
+  spread evenly, the first segments cleaned are 80% live: 4 bytes copied per byte freed.
+  Workloads whose garbage is concentrated (most are) do better, because the segments
+  picked are emptier than the average. A log that is out of segments is cleaned at any
+  utilisation, in the worst case a 1 MiB segment for 4 KiB, 255 bytes copied per byte
+  freed; that is the regime RAMCloud describes above 90% utilisation, and here it can only
+  be reached at the 512 GiB a shard can address.
+- *What it leaves.* When the cleaner has nothing left to do, a shard's log holds its live
+  bytes, dead bytes in closed segments of at most a fifth of the log or one segment
+  (whichever is more), and at most three more segments: the unfilled parts and the dead
+  bytes of the two segments being filled (an open segment is not cleaned) and the spare.
+  With little data that is a floor of about 4 MiB per shard; with a lot of it, memory is
+  at most 1.25 times the live bytes plus that floor. A test deletes or expires a random
+  90% of the keys and holds the engine to this bound.
+- *What is not bounded.* The step is fixed. If clients produce garbage faster than one step
+  per loop iteration collects it, dead bytes grow until the load drops; writers are not
+  slowed down (see [Limitations](limitations.md)).
+
+**Expiry.** Each log segment keeps the latest deadline of any item written to it. Once it
+has passed, everything live in the segment is expired, and the cleaner drops the segment by
+walking it: one index removal per entry, nothing copied, 1 MiB back at a time, without
+waiting for the index sweep to come by. In any other segment the cleaner checks the
+deadline of each live entry and removes an expired one instead of copying it. Lazy expiry
+and the index sweep work as before; what they remove becomes dead bytes.
+
+**Snapshots.** Moving an entry changes an index slot, and dropping an expired one removes a
+key, so the cleaner goes through the same copy-on-write hook as every write: the index
+segment is serialized first if the snapshot in progress has not done so. A step ends
+before it would cause a second index segment to be serialized, which keeps the snapshot
+buffer within its bound; while that buffer is over its limit the cleaner pauses instead of
+waiting for the disk.
+
+**Out of memory.** A write that needs a new segment when there is none (the log holds what
+it can address, or the allocator refuses) fails with an error and changes nothing:
+`SET`, `INCR` and friends, and `EXPIRE`/`PERSIST` when they have to add or drop the
+deadline field. The client gets `-OOM`. Writes of the same size, deletes and reads go on
+working, and so does the cleaner, whose room is reserved.
+
+**Prior art.** The log follows three papers, each for a different part:
+
+- Rumble, Kejriwal and Ousterhout, *Log-structured Memory for DRAM-based Storage*
+  (FAST '14), on RAMCloud: memory as a log of fixed-size segments; liveness decided by
+  whether the hash table points at the entry; a cleaner that works a few segments at a
+  time and copies to survivor segments apart from the head; cost-benefit selection with
+  the cost `u` (the data is in memory, so only the copy costs) and the age of the segment
+  instead of the age of its objects; memory reserved so that the cleaner cannot deadlock;
+  and the finding that the cost of cleaning rises steeply as utilisation approaches 100%
+  (they recommend 80–90%), which is why the cleaner here tolerates a fifth of dead bytes.
+  Not taken: tombstones, and two-level cleaning with seglets, both of which exist there
+  for the copy of the log on disk; cleaner threads.
+- Lim, Han, Andersen and Kaminsky, *MICA: A Holistic Approach to Fast In-Memory Key-Value
+  Storage* (NSDI '14): one log per partition, owned by one core, and updating an item in
+  place when the new one fits. MICA's circular log has no cleaner because in cache mode it
+  makes room by evicting the oldest items, live or not, which a store cannot do; for its
+  store mode MICA does not use a log but an allocator with segregated free lists.
+- Chandramouli, Prasaad, Kossmann, Levandoski, Hunter and Barnett, *FASTER: A Concurrent
+  Key-Value Store with In-Place Updates* (SIGMOD '18): the hybrid log updates records in
+  place in the mutable region at its tail and copies only records of the read-only region,
+  because an append-only log grows fast under update-heavy workloads. The read-only region
+  exists there so that pages can be written to disk; this log is never written to disk, so
+  every entry is mutable wherever it is, as long as its size stays the same.
 
 ### Bytes per key
 
 Memory per key follows from the layout:
 
 ```text
-bytes per key = item size rounded up to its size class      (header + key + value)
+bytes per key = item size                                    (header + key + value)
               + slot size / index load factor               (9 bytes per slot)
-              + amortised directory and partly used pages
+              + amortised directory and the partly used head segment
+              + dead bytes not yet cleaned                  (none after a plain load)
 ```
 
-Two things move the result: where the item size falls relative to a size-class boundary, and
-the index load factor. Because segments grow in small steps and independently of each other,
-the cost per key does not swing with the key count the way it does for a table that doubles.
-`Engine::memory_usage` reports the bytes reserved by the slab and the index; a test loads the
-engine at a range of key counts, computes bytes per key from that, and asserts an upper
-bound. It measures the engine's own structures, not process memory.
+For a 16-byte key and a 32-byte value with a deadline the item is 64 bytes, and the total
+is 76.14 bytes per key at 1M keys and 75.14 at 16M (between 74.56 and 76.14 at every 250K
+in between); a test asserts that it stays under 78. An item costs its own size whatever
+that is: 72 bytes for a 40-byte value, 132 for a 100-byte value.
+
+What moves the result is the index load factor, and, under a workload that deletes or
+rewrites, the dead bytes: up to a fifth of the log before the cleaner starts. Because
+index segments grow in small steps and independently of each other, the cost per key does
+not swing with the key count the way it does for a table that doubles.
+`Engine::memory_usage` reports the bytes reserved by the log and the index, and
+`Engine::log_stats` how much of the log is live and how much dead; a test loads the engine
+at a range of key counts, computes bytes per key from that, and asserts the upper bound. It
+measures the engine's own structures, not process memory.
 
 ### Not implemented yet
 
-- Items are never moved between slab pages. A page is given back only once its last item is
-  gone, so after deleting a random subset of the keys the pages stay, partly used, until new
-  items of the same size class fill them again (compaction: Planned; moving pages between
-  size classes: Future).
+- No memory limit and no eviction, and nothing that slows writers down when they outrun
+  the cleaner (Future).
+- An item that shrinks or grows is appended, even by one byte (in-place updates within the
+  space of the old entry: Future).
 - Emptied segments shrink in place but are not merged, and the directory does not shrink
   (Planned). Freed index memory goes back to the allocator, not necessarily to the operating
   system.
@@ -407,9 +524,9 @@ bound. It measures the engine's own structures, not process memory.
 
 All Future:
 
-- Storing very small values in the slot itself, avoiding the slab lookup.
+- Storing very small values in the slot itself, avoiding the lookup in the log.
 - Integer encoding for counters.
-- Rebalancing slab pages between size classes.
+- A cleaner budget that follows the rate at which garbage is produced.
 - Eviction under a memory limit: sampled LRU/LFU per segment, using spare flag bits.
 - Tiering cold values to SSD.
 
@@ -430,11 +547,12 @@ All Future:
 - **No extra structure per key.** No expiry dictionary, no timing wheel and no timer per
   key: the deadline lives in the item header, and only for keys that have one. The sweep
   just walks the index round and round.
-- **Memory comes back.** When the last item of a slab page is freed, the page goes back to
-  the allocator. On glibc the server sets the allocator's mmap threshold below the page
-  size, so a freed page is unmapped and returned to the operating system instead of staying
-  in the heap. Pages are freed only when completely empty; see
-  [Not implemented yet](#not-implemented-yet).
+- **Memory comes back.** Expired items become dead bytes in the log. A log segment whose
+  last live item is gone goes back to the allocator at once, and the
+  [cleaner](#log-and-cleaner) empties the segments that are left partly dead, starting with
+  those in which everything has expired. On glibc the server sets the allocator's mmap
+  threshold below the segment size, so a freed segment is unmapped and returned to the
+  operating system instead of staying in the heap.
 
 Cost to watch: the sweep has to read each item header to learn its deadline, which is a
 cache miss per item. A possible mitigation is a per-segment "earliest deadline", so segments
@@ -504,8 +622,8 @@ Today the server takes its options from the command line (see
 
 | Feature | Detail | Status |
 |---|---|---|
-| `INFO`, `DBSIZE` | Totals over all shards: server description and uptime, connected clients, clients paused for output, connections closed for output overflow, memory by the engine's own accounting, snapshot state (in progress, last result and duration, keys in the last snapshot, waits for the disk), number of keys and of keys with a time limit | Implemented |
-| `INFO`, per core | Operations, connections, share of requests that hop cores, ring depth and ring-full events, slab fill by class, index load factor, expired and swept keys | Planned |
+| `INFO`, `DBSIZE` | Totals over all shards: server description and uptime, connected clients, clients paused for output, connections closed for output overflow, memory by the engine's own accounting, live and dead bytes and segments of the item log, snapshot state (in progress, last result and duration, keys in the last snapshot, waits for the disk), number of keys and of keys with a time limit | Implemented |
+| `INFO`, per core | Operations, connections, share of requests that hop cores, ring depth and ring-full events, log utilisation and cleaner activity, index load factor, expired and swept keys | Planned |
 | Configuration | Threads, port, bind address, snapshot path and schedule, maximum clients; a configuration file; `CONFIG GET` (threads, port, bind address, snapshot directory and output buffer limits are command-line flags today) | Planned |
 | Prometheus endpoint | The same counters over HTTP on a separate port | Future |
 | `SLOWLOG`, latency histograms | Per-core histograms merged on read | Future |
@@ -526,5 +644,5 @@ Today the server takes its options from the command line (see
 | Output backpressure | The hard limit closes a connection at once, even one whose client is reading, when a single reply or a burst of large results from other threads exceeds it | **Open.** Alternatives: no hard limit by default, or closing only after a grace period over the limit |
 | io_uring in containers | Ring setup has been seen to fail with `ENOMEM` in a Docker Desktop VM (cause not established); recent Docker releases block io_uring in the default seccomp profile | Fallback to smaller queues with a warning; `--exact-queue-size` makes it an error; `docker/dev` runs with seccomp unconfined |
 | Differences from Redis | Stricter parsing, missing options | The differential test covers the supported commands; document every intentional difference |
-| Slab fragmentation | Pages are freed only when completely empty, so a few live items can pin many pages after random deletes | Compaction, or moving items out of sparse pages |
+| Log cleaning | The cleaner's step per loop iteration is fixed, so writers can outrun it; and a step, like a sweep step, reads items that are probably not in the cache | **Open.** Not measured yet. A budget that follows the garbage produced, or slowing writers down, if it shows up in measurements |
 | Durability expectations | Users may expect no data loss, or `SAVE` to block as in Redis | Snapshots on request only, stated clearly; automatic snapshots are planned and a write-ahead log is on the roadmap |

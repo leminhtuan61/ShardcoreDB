@@ -276,31 +276,31 @@ pub(crate) fn set_expiry_changes_only_the_deadline(s: &mut impl ShardStore) {
     let long = [3u8; 300];
     for value in [&b""[..], b"v", &long] {
         set(s, b"k", value, 0);
-        assert!(s.set_expiry(b"k", SetExpiry::At(100), 0));
+        assert_eq!(s.set_expiry(b"k", SetExpiry::At(100), 0), Ok(true));
         assert_eq!(s.expiry(b"k", 0), KeyExpiry::At(100));
         assert_eq!(s.get(b"k", 100), Some(value));
 
-        assert!(s.set_expiry(b"k", SetExpiry::At(40), 0));
+        assert_eq!(s.set_expiry(b"k", SetExpiry::At(40), 0), Ok(true));
         assert_eq!(s.expiry(b"k", 0), KeyExpiry::At(40));
-        assert!(s.set_expiry(b"k", SetExpiry::Keep, 0));
+        assert_eq!(s.set_expiry(b"k", SetExpiry::Keep, 0), Ok(true));
         assert_eq!(s.expiry(b"k", 0), KeyExpiry::At(40));
 
-        assert!(s.set_expiry(b"k", SetExpiry::Never, 0));
+        assert_eq!(s.set_expiry(b"k", SetExpiry::Never, 0), Ok(true));
         assert_eq!(s.expiry(b"k", 0), KeyExpiry::Never);
-        assert!(s.set_expiry(b"k", SetExpiry::Never, 0));
+        assert_eq!(s.set_expiry(b"k", SetExpiry::Never, 0), Ok(true));
         assert_eq!(s.get(b"k", u64::MAX), Some(value));
         assert_eq!(s.len(), 1);
     }
 
     // A deadline in the past: the key is gone from the next operation on.
-    assert!(s.set_expiry(b"k", SetExpiry::At(5), 10));
+    assert_eq!(s.set_expiry(b"k", SetExpiry::At(5), 10), Ok(true));
     assert_eq!(s.get(b"k", 10), None);
     assert_eq!(s.len(), 0);
 }
 
 pub(crate) fn set_expiry_on_missing_and_expired_keys(s: &mut impl ShardStore) {
     for expiry in [SetExpiry::At(100), SetExpiry::Never, SetExpiry::Keep] {
-        assert!(!s.set_expiry(b"missing", expiry, 0));
+        assert_eq!(s.set_expiry(b"missing", expiry, 0), Ok(false));
     }
     assert_eq!(s.len(), 0, "set_expiry creates nothing");
 
@@ -309,8 +309,8 @@ pub(crate) fn set_expiry_on_missing_and_expired_keys(s: &mut impl ShardStore) {
         Ok(Stored)
     );
     // An expired key cannot be brought back.
-    assert!(!s.set_expiry(b"k", SetExpiry::Never, 11));
-    assert!(!s.set_expiry(b"k", SetExpiry::At(1_000), 11));
+    assert_eq!(s.set_expiry(b"k", SetExpiry::Never, 11), Ok(false));
+    assert_eq!(s.set_expiry(b"k", SetExpiry::At(1_000), 11), Ok(false));
     assert_eq!(s.get(b"k", 0), None);
     assert_eq!(s.len(), 0);
 }
@@ -349,9 +349,9 @@ pub(crate) fn sweep_removes_exactly_the_expired_keys(s: &mut impl ShardStore) {
 
     // A key that was given more time is not removed; one whose time was cut
     // short is.
-    assert!(s.set_expiry(&[b'k', 2], SetExpiry::At(500), 11));
-    assert!(s.set_expiry(&[b'k', 6], SetExpiry::Never, 11));
-    assert!(s.set_expiry(&[b'k', 0], SetExpiry::At(15), 11));
+    assert_eq!(s.set_expiry(&[b'k', 2], SetExpiry::At(500), 11), Ok(true));
+    assert_eq!(s.set_expiry(&[b'k', 6], SetExpiry::Never, 11), Ok(true));
+    assert_eq!(s.set_expiry(&[b'k', 0], SetExpiry::At(15), 11), Ok(true));
     assert_eq!(sweep_all(s, 7, 21), 49);
     assert_eq!(s.len(), 101);
 
@@ -380,7 +380,7 @@ pub(crate) fn expiring_counts_keys_with_a_deadline(s: &mut impl ShardStore) {
         s.set(b"b", b"1", SetOptions::new().expire_at(10), 0),
         Ok(Stored)
     );
-    assert!(s.set_expiry(b"a", SetExpiry::At(20), 0));
+    assert_eq!(s.set_expiry(b"a", SetExpiry::At(20), 0), Ok(true));
     assert_eq!(s.expiring(), 2);
     // Overwriting keeps or drops the deadline as asked.
     assert_eq!(s.set(b"a", b"2", KEEP, 0), Ok(Stored));
@@ -402,7 +402,7 @@ pub(crate) fn expiring_counts_keys_with_a_deadline(s: &mut impl ShardStore) {
         s.set(b"d", b"1", SetOptions::new().expire_at(10), 0),
         Ok(Stored)
     );
-    assert!(s.set_expiry(b"d", SetExpiry::Never, 0));
+    assert_eq!(s.set_expiry(b"d", SetExpiry::Never, 0), Ok(true));
     assert_eq!(s.expiring(), 0);
     assert_eq!(
         s.set(b"e", b"1", SetOptions::new().expire_at(10), 0),
