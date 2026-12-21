@@ -1,0 +1,58 @@
+# Status and roadmap
+
+**Early development — not ready for production.** There is no released version; interfaces,
+the on-disk format and the command set can all change.
+
+## Status labels
+
+| Label | Meaning |
+|---|---|
+| **Implemented** | In the code on `main` |
+| **In progress** | Being built; not on `main` yet, or only partly |
+| **Planned** | Designed for the first release; not started |
+| **Future** | A direction after the first release; no commitment |
+
+## Component status
+
+| Component | Status | Where |
+|---|---|---|
+| RESP2 request parser, reply encoder, fuzz targets | Implemented | [`crates/resp`](../crates/resp/README.md) |
+| io_uring server: `PING`, `GET`, `MGET`, `SET` with options, `DEL`, handshake commands | Implemented | [`crates/overkilldb`](../crates/overkilldb) |
+| Multi-core: thread pinning, `SO_REUSEPORT`, cross-core rings, reply slots, `MGET` and `DEL` across shards | Implemented | [`crates/overkilldb`](../crates/overkilldb), [`crates/spsc`](../crates/spsc) |
+| Per-shard storage interface (`ShardStore`) and the hash-map reference implementation (`HashMapStore`) | Implemented | [`crates/storage`](../crates/storage) |
+| Storage engine (`Engine`): slab allocator and segmented Swiss-table index, lazy expiry | Implemented | [`crates/storage`](../crates/storage) |
+| Expiry and counter commands; incremental expiry sweep on the event loop; empty slab pages returned to the operating system | Implemented | [`crates/overkilldb`](../crates/overkilldb), [`crates/storage`](../crates/storage) |
+| Differential test against Redis | Implemented | [`docker/dev/redis-diff.sh`](../docker/dev/README.md) |
+| Benchmark harness for Redis-compatible servers | Implemented | [`bench/`](../bench/README.md) |
+| Linux development container | Implemented | [`docker/dev/`](../docker/dev/README.md) |
+| Slab compaction, merging emptied index segments | Planned | — |
+| Snapshots without `fork` (`BGSAVE`, `SAVE`, `LASTSAVE`) and loading at startup; `DBSIZE`, `INFO` | Implemented | [`crates/overkilldb`](../crates/overkilldb), [`crates/storage`](../crates/storage) |
+| Output buffer limits per connection: pausing clients that do not read, closing them at a hard limit | Implemented | [`crates/overkilldb`](../crates/overkilldb) |
+| Automatic snapshots, configuration file, graceful shutdown | Planned | — |
+| Write-ahead log, replication, cluster mode, eviction, more data types, transactions, RESP3, TLS and ACLs, tiering | Future | — |
+
+## Roadmap
+
+Directions after the first release. These are planned designs, not commitments, and none of
+them is started.
+
+```mermaid
+flowchart TB
+  REL["First release<br/>strings, TTL, counters<br/>multi-core, snapshot"] --> D["Durability<br/>per-core write-ahead log via io_uring<br/>group commit, snapshot + log replay"]
+  REL --> E["Memory control<br/>memory limit, sampled LRU/LFU eviction<br/>slab rebalancing"]
+  D --> R["Replication<br/>snapshot streaming + log tailing<br/>asynchronous replicas, per-shard streams"]
+  R --> CL["Cluster<br/>Redis Cluster slot compatibility<br/>MOVED/ASK, resharding by segment"]
+  REL --> T["More types<br/>Hash, Set, Sorted Set, List"]
+  T --> TX["Transactions<br/>MULTI/EXEC, single-shard first<br/>cross-shard via ordered locking"]
+  REL --> P["Protocol<br/>RESP3, client tracking<br/>AUTH/ACL, TLS"]
+  E --> TI["Tiering<br/>cold values on NVMe<br/>keys and metadata stay in RAM"]
+```
+
+| Capability | Design direction |
+|---|---|
+| Durability | Each core appends to its own log through io_uring, with a group commit per loop iteration and fsync policies (always, every second, never). Recovery is the latest snapshot plus a replay of log entries after its epoch. |
+| Replication | A replica bootstraps from a streamed fork-less snapshot, then tails each shard's log. Shared-nothing makes per-shard streams natural; ordering is per shard. |
+| Cluster | Map Redis Cluster's 16,384 slots onto cores and nodes (hashing by slot instead of by shard); migrate whole segments rather than single keys. |
+| Eviction | Use spare flag bits for an approximate access clock; evict by sampling within a segment, so there is no global LRU list and no extra bytes per key. |
+| Transactions | A single-shard `MULTI`/`EXEC` executes as one message on the owning core. Cross-shard: lock keys in a global order, then execute. |
+| Data types | Compact encodings stored as slab items first; segment-backed structures for large collections. |
