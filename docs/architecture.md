@@ -500,7 +500,9 @@ Memory per key follows from the layout:
 bytes per key = item size                                    (header + key + value)
               + slot size / index load factor               (9 bytes per slot)
               + amortised directory and the partly used head segment
-              + dead bytes not yet cleaned                  (none after a plain load)
+              + dead bytes not yet cleaned                  (after a plain load, only the end
+                                                             of each segment, where the next
+                                                             item did not fit)
 ```
 
 For a 16-byte key and a 32-byte value with a deadline the item is 64 bytes, and the total

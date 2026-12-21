@@ -22,7 +22,7 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 | `PERSIST key` | |
 | `INCR key`, `INCRBY key increment`, `DECR key`, `DECRBY key decrement` | 64-bit signed integers. The key keeps its time limit. |
 | `DBSIZE` | Keys on all shards, added up. Can include expired keys that have not been removed yet. |
-| `INFO [section ...]` | Sections `Server`, `Clients`, `Memory`, `Persistence`, `Stats` and `Keyspace`, added up over all shards. `Memory` has `used_memory` by the engine's own accounting and, of the item log, `log_live_bytes`, `log_dead_bytes` (awaiting the cleaner) and `log_segments` (1 MiB each). `redis_version` is reported for clients that choose their commands by it. |
+| `INFO [section ...]` | Sections `Server`, `Clients`, `Memory`, `Persistence`, `Stats` and `Keyspace`, added up over all shards. `Memory` has `used_memory` by the engine's own accounting and, of the item log, `log_live_bytes`, `log_dead_bytes` and `log_segments` (1 MiB each, including one kept as a spare). `log_dead_bytes` is every byte of the log that holds no live item: what deletes, overwrites and expiry left behind and the cleaner has not collected, and also the unused end of each full segment, where the next item did not fit. It is therefore not zero after a plain load, and it includes dead bytes in the segments still being filled, which the cleaner does not count towards its threshold. `redis_version` is reported for clients that choose their commands by it. |
 | `BGSAVE`, `SAVE`, `LASTSAVE` | See [Snapshots](snapshots.md). They need `--snapshot-dir`; without it `BGSAVE` and `SAVE` are answered with an error. |
 
 Replies, error messages and corner cases follow Redis; a
