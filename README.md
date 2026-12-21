@@ -58,7 +58,8 @@ Status labels used throughout this document:
 | Linux development container | Implemented | [`docker/dev/`](docker/dev/README.md) |
 | Slab compaction, merging emptied index segments | Planned | — |
 | Snapshots without `fork` (`BGSAVE`, `SAVE`, `LASTSAVE`) and loading at startup; `DBSIZE`, `INFO` | Implemented | [`crates/overkilldb`](crates/overkilldb), [`crates/storage`](crates/storage) |
-| Automatic snapshots, configuration file, graceful shutdown, output buffer limits | Planned | — |
+| Output buffer limits per connection: pausing clients that do not read, closing them at a hard limit | Implemented | [`crates/overkilldb`](crates/overkilldb) |
+| Automatic snapshots, configuration file, graceful shutdown | Planned | — |
 | Write-ahead log, replication, cluster mode, eviction, more data types, transactions, RESP3, TLS and ACLs, tiering | Future | — |
 
 ## Running the server
@@ -87,6 +88,8 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | `--recv-buffers N`, `--recv-buffer-size BYTES` | Receive buffers per thread (default 1024 × 16 KiB) |
 | `--ring-capacity N` | Capacity, in batches, of the ring between each pair of threads (default 64) |
 | `--spin-us MICROS` | How long a thread waiting for results from other threads polls before it sleeps (default 0) |
+| `--output-buffer-limit BYTES` | Replies a connection may have waiting to be read by its client before the server stops taking requests from it; it resumes at half of this (default 1048576; 0 disables) |
+| `--output-buffer-hard-limit BYTES` | Replies waiting to be read above which a connection is closed (default 67108864; 0 disables; must not be below `--output-buffer-limit`). A single reply larger than this cannot be delivered |
 | `--exact-queue-size` | Fail to start instead of running with smaller io_uring queues when the kernel cannot allocate the preferred size; use it when measuring |
 
 `overkilldb --help` prints the same list.
@@ -117,7 +120,7 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 | `PERSIST key` | |
 | `INCR key`, `INCRBY key increment`, `DECR key`, `DECRBY key decrement` | 64-bit signed integers. The key keeps its time limit. |
 | `DBSIZE` | Keys on all shards, added up. Can include expired keys that have not been removed yet. |
-| `INFO [section ...]` | Sections `Server`, `Memory`, `Persistence` and `Keyspace`, added up over all shards. `redis_version` is reported for clients that choose their commands by it. |
+| `INFO [section ...]` | Sections `Server`, `Clients`, `Memory`, `Persistence`, `Stats` and `Keyspace`, added up over all shards. `redis_version` is reported for clients that choose their commands by it. |
 | `BGSAVE`, `SAVE`, `LASTSAVE` | See [Snapshots](#snapshots). They need `--snapshot-dir`; without it `BGSAVE` and `SAVE` are answered with an error. |
 
 Replies, error messages and corner cases follow Redis; a
@@ -249,8 +252,13 @@ Current limitations of the code on `main`:
 - A slab page is returned to the operating system only when it is completely empty; nothing
   is compacted, so a page with one live item stays allocated until items of the same size
   class fill it again.
-- The server buffers replies without limit for a client that sends requests and does not
-  read the replies.
+- A single reply larger than `--output-buffer-hard-limit` (64 MiB by default) closes the
+  connection; raise the limit to read values or `MGET` results of that size.
+- The size of a result produced by another thread is only known when it arrives, so a
+  connection that switches from small to large values within one pipeline can exceed the
+  output buffer limit by the results then outstanding (at most 1024).
+- There are no idle timeouts: a paused connection whose client never reads stays open,
+  holding at most its pending output.
 - Shutdown is not graceful: on `SIGINT`/`SIGTERM` requests in progress are abandoned and
   connections are closed.
 - If the kernel cannot allocate io_uring queues of the preferred size, the server starts with
@@ -348,7 +356,7 @@ sequenceDiagram
 ### Components
 
 <details>
-<summary><b>Network I/O (io_uring)</b> — Implemented; output limits and graceful shutdown Planned</summary>
+<summary><b>Network I/O (io_uring)</b> — Implemented; graceful shutdown Planned</summary>
 
 One event loop per core. Shape of the loop:
 
@@ -376,9 +384,23 @@ This is a sketch, not the code.
 | Thread pinning and one `SO_REUSEPORT` listener per core | The kernel spreads connections over cores. For a non-zero port the server first binds a probe socket without `SO_REUSEPORT`, so a second server cannot start on a port already in use and split its connections | Implemented |
 | Wake-up through an eventfd read queued in each thread's io_uring | A thread blocked in the kernel sees a batch from another thread as an ordinary completion (see Sharding and cross-core dispatch) | Implemented |
 | Stop on `SIGINT` / `SIGTERM`; a thread that fails stops the others | Clean exit | Implemented |
-| Output buffer limits, disconnecting slow clients | Bound memory per connection | Planned |
+| Output buffer limits: pausing a connection by cancelling its multishot receive, closing it at a hard limit | Bound memory per connection (see below) | Implemented |
 | Graceful shutdown: draining in-flight requests and replies before closing | Operability | Planned |
 | Registered files, fixed buffers, zero-copy send for large values | Fewer copies and less per-operation overhead | Future |
+
+**Clients that do not read.** Replies wait in memory until the client's socket takes them. A
+connection whose pending output reaches `--output-buffer-limit` (1 MiB by default) is
+paused: the server parses no more of its requests and stops reading its socket, so TCP flow
+control holds the client back. Requests already parsed are answered as usual, and when the
+output has drained to half the limit the connection continues where it stopped; nothing is
+dropped or reordered. Pending output counts the replies not yet sent, the replies waiting in
+reply slots, and an estimate for results still outstanding on other threads; a connection
+also has at most 1024 such results outstanding. The limits are checked between requests, so
+pending output can exceed the limit by the replies to one request and by the error of that
+estimate. A connection that nevertheless holds more than `--output-buffer-hard-limit`
+(64 MiB by default) of replies is closed and one line is logged. `INFO` reports
+`connected_clients`, `clients_paused_for_output` and
+`client_output_buffer_limit_disconnections`.
 
 `unsafe` is confined to the buffer-ring memory (tested under Miri), the event loop, the
 system-call wrappers and the SPSC ring (tested under Miri).
@@ -736,9 +758,9 @@ Today the server takes its options from the command line (see
 
 | Feature | Detail | Status |
 |---|---|---|
-| `INFO`, `DBSIZE` | Totals over all shards: server description and uptime, memory by the engine's own accounting, snapshot state (in progress, last result and duration, keys in the last snapshot, waits for the disk), number of keys and of keys with a time limit | Implemented |
+| `INFO`, `DBSIZE` | Totals over all shards: server description and uptime, connected clients, clients paused for output, connections closed for output overflow, memory by the engine's own accounting, snapshot state (in progress, last result and duration, keys in the last snapshot, waits for the disk), number of keys and of keys with a time limit | Implemented |
 | `INFO`, per core | Operations, connections, share of requests that hop cores, ring depth and ring-full events, slab fill by class, index load factor, expired and swept keys | Planned |
-| Configuration | Threads, port, bind address, snapshot path and schedule, maximum clients, output buffer limits; command-line flags and a configuration file; `CONFIG GET` | Planned |
+| Configuration | Threads, port, bind address, snapshot path and schedule, maximum clients; a configuration file; `CONFIG GET` (threads, port, bind address, snapshot directory and output buffer limits are command-line flags today) | Planned |
 | Prometheus endpoint | The same counters over HTTP on a separate port | Future |
 | `SLOWLOG`, latency histograms | Per-core histograms merged on read | Future |
 | Security | `AUTH` and ACLs, TLS | Future |
@@ -752,7 +774,7 @@ Today the server takes its options from the command line (see
 | Layer | Technique | Status |
 |---|---|---|
 | Protocol | Unit tests at every split point, round-trip property tests, `cargo-fuzz` targets built and run in CI | Implemented |
-| Server I/O | Integration tests against the real binary: pipelining, partial reads, tiny receive buffers, large values with a slow reader, disconnects; Miri on the buffer ring; `redis-cli` and go-redis client checks | Implemented |
+| Server I/O | Integration tests against the real binary: pipelining, partial reads, tiny receive buffers, large values with a slow reader, disconnects; clients that never read or read late, with the server's memory checked against a bound; the hard limit; Miri on the buffer ring; `redis-cli` and go-redis client checks | Implemented |
 | Storage interface | Behavioural conformance tests written against the trait and instantiated per implementation | Implemented |
 | Storage engine | The same conformance tests; property tests of random set/get/del/expiry/time-advance sequences against `HashMapStore`; the test suite under Miri; a bytes-per-key test with an upper bound | Implemented |
 | Multi-core | A deterministic simulation of several dispatchers with a seeded scheduler, and tests against the real server: random pipelines mixing local, cross-shard and multi-key commands from concurrent connections, compared reply by reply with a model, over many seeds and thread counts (including more threads than cores); clients disconnecting with results pending; signals; the SPSC ring under Miri with several schedules | Implemented |
@@ -800,7 +822,7 @@ flowchart TB
 | Snapshot tail latency | Copy-on-write of a whole segment stalls the write that triggers it, and a thread that fills its snapshot buffer waits for the disk | **Open.** Not measured yet. Smaller copy-on-write unit, or a different response to a slow disk, if it shows up in measurements |
 | Snapshot consistency | A snapshot is exact per shard but not one instant across shards | Accepted for now, in exchange for never pausing all threads |
 | Wake-up policy | **Open.** Threads block by default and can poll first (`--spin-us`). Polling burns CPU and a polling thread does not look at its own I/O; blocking adds latency | Default for `--spin-us` to be decided with measurements on real hardware |
-| Output backpressure | A client that sends and does not read makes the server buffer replies without limit; with multi-key fan-out one such client can queue more work | Stop reading from a connection whose unsent replies exceed a limit |
+| Output backpressure | The hard limit closes a connection at once, even one whose client is reading, when a single reply or a burst of large results from other threads exceeds it | **Open.** Alternatives: no hard limit by default, or closing only after a grace period over the limit |
 | io_uring in containers | Ring setup has been seen to fail with `ENOMEM` in a Docker Desktop VM (cause not established); recent Docker releases block io_uring in the default seccomp profile | Fallback to smaller queues with a warning; `--exact-queue-size` makes it an error; `docker/dev` runs with seccomp unconfined |
 | Differences from Redis | Stricter parsing, missing options | The differential test covers the supported commands; document every intentional difference |
 | Slab fragmentation | Pages are freed only when completely empty, so a few live items can pin many pages after random deletes | Compaction, or moving items out of sparse pages |
