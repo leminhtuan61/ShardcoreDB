@@ -355,12 +355,24 @@ def cell_label(row):
     return (f"{int(row['keys']):,}", row["value"], "yes" if int(row["ttl_seconds"]) else "no")
 
 
+def cell_order(row):
+    """Sort key: key count, then value size with the mixed cell last, then TTL first."""
+    value = row["value"]
+    return (
+        int(row["keys"]),
+        float("inf") if value == "mixed" else int(value),
+        int(row["ttl_seconds"]) == 0,
+        int(row["pipeline"]),
+    )
+
+
 def summarize_memory(rows, env_text, skipped=()):
+    rows = sorted(rows, key=cell_order)  # stable: repeats keep their order
     groups = defaultdict(list)
     for row in rows:
         groups[(row["part"], row["cell"], row["target"], row["phase"])].append(row)
-    targets = list(dict.fromkeys(r["target"] for r in rows))
-    reps = len({(r["run_id"], r["rep"]) for r in rows})
+    targets = sorted(dict.fromkeys(r["target"] for r in rows))
+    reps = max(len(g) for g in groups.values())
     first = rows[0]
     warnings = []
 
@@ -373,7 +385,7 @@ def summarize_memory(rows, env_text, skipped=()):
     out = [
         "# Memory " + " + ".join(dict.fromkeys(r["run_id"] for r in rows)),
         "",
-        f"{reps} repeat(s) of every cell, each in a fresh server; keys are {first['key_bytes']}B; "
+        f"Up to {reps} repeat(s) per cell, each in a fresh server; keys are {first['key_bytes']}B; "
         f"loaded over {first['conns']} connections, every key written once. Values are the "
         "median over repeats; spread = half-range as ±%, with the full (max-min)/mean in "
         "parentheses.",

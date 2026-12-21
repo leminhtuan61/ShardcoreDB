@@ -386,7 +386,11 @@ the default row and never instead of it (`RECLAIM_ROWS=0` leaves these rows out)
   each cell the suite reads `MemAvailable` of the docker host and skips the cell unless
   `HEADROOM_MB` (1024) is left after the cell's estimated need, 1.3 × payload + 100 bytes
   per key. A skipped or failed cell is listed at the top of `summary.md`, and the free memory
-  and the other running containers before every cell are in `env.txt`.
+  and the other running containers before every cell are in `env.txt`. On Docker Desktop the
+  memory of the VM is not reserved on the host: a cell that fits in the VM can still push
+  the host into swapping, and the load then slows down by orders of magnitude. On such a
+  machine raise `HEADROOM_MB` so that the largest cells are skipped, or leave them out with
+  `CELLS` and `KEY_COUNTS`.
 
 Each cell is repeated (`REPS`, default 2) in a fresh server. Memory should repeat within
 about 1%; `summary.md` lists every cell whose repeats differ by more.
