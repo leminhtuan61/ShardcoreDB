@@ -422,14 +422,21 @@ and leaves the old entry dead.
   always proceed. Only segments with at least 4096 dead bytes are candidates: a copy can
   lose up to one item's worth of space at the end of a survivor segment, and the cleaner
   must free more than it loses.
-- *What it costs at worst.* Cleaning a segment with live fraction `u` copies `u / (1 - u)`
-  bytes for every byte it frees. The threshold of one fifth means that, with dead bytes
-  spread evenly, the first segments cleaned are 80% live: 4 bytes copied per byte freed.
-  Workloads whose garbage is concentrated (most are) do better, because the segments
-  picked are emptier than the average. A log that is out of segments is cleaned at any
-  utilisation, in the worst case a 1 MiB segment for 4 KiB, 255 bytes copied per byte
-  freed; that is the regime RAMCloud describes above 90% utilisation, and here it can only
-  be reached at the 512 GiB a shard can address.
+- *What it costs.* Cleaning a segment with live fraction `u` copies `u / (1 - u)` bytes
+  for every byte it frees. With dead bytes spread evenly, the threshold of one fifth means
+  that the segments cleaned are 80% live: 4 bytes copied per byte freed. That is the
+  evenly spread case, not a worst case. A segment is a candidate as soon as it has 4096
+  dead bytes, so the fullest one the cleaner may pick is a 1 MiB segment with 4 KiB to
+  gain: 255 bytes copied per byte freed. That happens when the log is out of segments
+  (the 512 GiB a shard can address, or the allocator refusing memory), where the cleaner
+  takes whatever there is; and it can happen in normal operation, because the score
+  weighs the gain by the segment's age and so can prefer a nearly full segment that is
+  much older (about 255 times older, against a half-empty one) to an emptier, younger
+  one. What is bounded is the amount of garbage (the cleaner runs only while dead bytes
+  exceed the threshold, and every segment it cleans frees more than it loses), not the
+  bytes copied per byte freed for a single segment. Workloads whose garbage is
+  concentrated do better than 4 to 1, because the segments picked are emptier than the
+  average.
 - *What it leaves.* When the cleaner has nothing left to do, a shard's log holds its live
   bytes, dead bytes in closed segments of at most a fifth of the log or one segment
   (whichever is more), and at most three more segments: the unfilled parts and the dead
