@@ -1151,7 +1151,14 @@ mod tests {
 
         let replies = ready(&mut queue);
         let replies = replies.strip_prefix("+OK\r\n+OK\r\n+OK\r\n").unwrap();
-        for section in ["# Server", "# Memory", "# Persistence", "# Keyspace"] {
+        for section in [
+            "# Server",
+            "# Clients",
+            "# Memory",
+            "# Persistence",
+            "# Stats",
+            "# Keyspace",
+        ] {
             assert_eq!(
                 replies.matches(section).count(),
                 1 + usize::from(section == "# Keyspace")

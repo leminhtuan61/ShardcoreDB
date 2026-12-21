@@ -48,8 +48,8 @@ impl ShardStats {
     }
 }
 
-/// The outcome of the last snapshot and the progress of the current one.
-/// Shared by all threads.
+/// The outcome of the last snapshot, the progress of the current one, and
+/// a few counts of connections. Shared by all threads.
 #[derive(Debug)]
 pub struct ServerState {
     /// When the server started, Unix time in milliseconds.
@@ -79,6 +79,14 @@ pub struct ServerState {
     last_duration_ms: AtomicU64,
     /// Number of keys in the last snapshot that succeeded.
     last_keys: AtomicU64,
+    /// Connections open, over all threads.
+    clients: AtomicU64,
+    /// Connections among them that are paused: no requests are taken from
+    /// them until the client has read more of its replies.
+    paused_clients: AtomicU64,
+    /// Connections closed because their replies exceeded the hard limit of
+    /// the output buffer, since the server started.
+    overflow_closed: AtomicU64,
 }
 
 impl ServerState {
@@ -101,7 +109,36 @@ impl ServerState {
             last_ok: AtomicBool::new(true),
             last_duration_ms: AtomicU64::new(u64::MAX),
             last_keys: AtomicU64::new(0),
+            clients: AtomicU64::new(0),
+            paused_clients: AtomicU64::new(0),
+            overflow_closed: AtomicU64::new(0),
         }
+    }
+
+    /// Counts a connection that was accepted.
+    pub fn client_connected(&self) {
+        self.clients.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a connection that is gone.
+    pub fn client_disconnected(&self) {
+        self.clients.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Counts a connection that was paused (`true`) or is no longer paused
+    /// (`false`).
+    pub fn client_paused(&self, paused: bool) {
+        if paused {
+            self.paused_clients.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.paused_clients.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts a connection closed for exceeding the hard limit of the
+    /// output buffer.
+    pub fn client_overflowed(&self) {
+        self.overflow_closed.fetch_add(1, Ordering::Relaxed);
     }
 
     /// `true` if the server has a snapshot directory.
@@ -180,6 +217,26 @@ impl ServerState {
         );
     }
 
+    fn clients_section(&self, out: &mut String) {
+        let _ = write!(
+            out,
+            "# Clients\r\n\
+             connected_clients:{}\r\n\
+             clients_paused_for_output:{}\r\n",
+            self.clients.load(Ordering::Relaxed),
+            self.paused_clients.load(Ordering::Relaxed),
+        );
+    }
+
+    fn stats_section(&self, out: &mut String) {
+        let _ = write!(
+            out,
+            "# Stats\r\n\
+             client_output_buffer_limit_disconnections:{}\r\n",
+            self.overflow_closed.load(Ordering::Relaxed),
+        );
+    }
+
     fn persistence_section(&self, now_ms: u64, out: &mut String) {
         let saving = self.saving();
         let seconds = |ms: u64| ms.div_ceil(1000);
@@ -254,26 +311,40 @@ impl StatsReply {
         now_ms: u64,
         names: impl Iterator<Item = &'a [u8]>,
     ) -> Self {
-        let (mut server, mut memory, mut persistence, mut keyspace) = (false, false, false, false);
+        // Server, clients, memory, persistence, stats, keyspace.
+        let mut wanted = [false; 6];
         let mut any = false;
         for name in names {
             any = true;
             let is = |section: &str| name.eq_ignore_ascii_case(section.as_bytes());
             if is("all") || is("everything") || is("default") {
-                (server, memory, persistence, keyspace) = (true, true, true, true);
+                wanted = [true; 6];
             }
-            server |= is("server");
-            memory |= is("memory");
-            persistence |= is("persistence");
-            keyspace |= is("keyspace");
+            let names = [
+                "server",
+                "clients",
+                "memory",
+                "persistence",
+                "stats",
+                "keyspace",
+            ];
+            for (wanted, name) in wanted.iter_mut().zip(names) {
+                *wanted |= is(name);
+            }
         }
         if !any {
-            (server, memory, persistence, keyspace) = (true, true, true, true);
+            wanted = [true; 6];
         }
+        let [server, clients, memory, persistence, stats, keyspace] = wanted;
         let mut sections = Vec::new();
         if server {
             let mut text = String::new();
             state.server_section(shards, now_ms, &mut text);
+            sections.push(Section::Text(text));
+        }
+        if clients {
+            let mut text = String::new();
+            state.clients_section(&mut text);
             sections.push(Section::Text(text));
         }
         if memory {
@@ -283,6 +354,11 @@ impl StatsReply {
             let mut text = String::new();
             state.persistence_section(now_ms, &mut text);
             sections.push(Section::Persistence(text));
+        }
+        if stats {
+            let mut text = String::new();
+            state.stats_section(&mut text);
+            sections.push(Section::Text(text));
         }
         if keyspace {
             sections.push(Section::Keyspace);
@@ -380,6 +456,14 @@ mod tests {
     #[test]
     fn info_has_the_sections_clients_look_for() {
         let state = ServerState::new(6379, true, Some((4, 2)));
+        for _ in 0..3 {
+            state.client_connected();
+        }
+        state.client_disconnected();
+        state.client_paused(true);
+        state.client_paused(true);
+        state.client_paused(false);
+        state.client_overflowed();
         let now = unix_time_ms();
         let all = text(
             &StatsReply::info(&state, 2, now, std::iter::empty()),
@@ -390,6 +474,9 @@ mod tests {
             "redis_mode:standalone",
             "tcp_port:6379",
             "shards:2",
+            "# Clients",
+            "connected_clients:2",
+            "clients_paused_for_output:1",
             "# Memory",
             "used_memory:3145728",
             "used_memory_human:3.00M",
@@ -400,6 +487,8 @@ mod tests {
             "snapshot_enabled:1",
             "snapshot_generation:4",
             "snapshot_backpressure_waits:9",
+            "# Stats",
+            "client_output_buffer_limit_disconnections:1",
             "# Keyspace",
             "db0:keys=1500,expires=20,avg_ttl=0",
         ] {
@@ -440,6 +529,7 @@ mod tests {
         );
         assert_eq!(sections(&[b"nonsense"]), [""; 0]);
         assert_eq!(sections(&[b"nonsense", b"persistence"]), ["# Persistence"]);
+        assert_eq!(sections(&[b"stats", b"CLIENTS"]), ["# Clients", "# Stats"]);
         // No keys: the keyspace section is there, without a line for db0.
         let empty = text(
             &StatsReply::info(&state, 1, 0, [&b"keyspace"[..]].into_iter()),

@@ -6,9 +6,11 @@
 //! `OVERKILLDB_REQUIRE_IO_URING` is set, in which case it fails; CI sets it
 //! so that a silent skip cannot pass for a green run.
 
-use super::script::request;
+use super::script::{Rng, Script, request};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,12 +30,26 @@ impl Server {
     /// Starts the server on a free port. Returns `None` if the test should be
     /// skipped because io_uring is unavailable.
     pub fn start(extra_args: &[&str]) -> Option<Self> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_overkilldb"))
+        Self::spawn(extra_args, None)
+    }
+
+    /// Like [`start`](Self::start), with the server's error output written
+    /// to the file `log` instead of this process's error output.
+    pub fn start_logging_to(extra_args: &[&str], log: &Path) -> Option<Self> {
+        let log = File::create(log).expect("create the log file");
+        Self::spawn(extra_args, Some(log))
+    }
+
+    fn spawn(extra_args: &[&str], log: Option<File>) -> Option<Self> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_overkilldb"));
+        command
             .args(["--port", "0"])
             .args(extra_args)
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start the server");
+            .stdout(Stdio::piped());
+        if let Some(log) = log {
+            command.stderr(log);
+        }
+        let mut child = command.spawn().expect("start the server");
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
@@ -74,6 +90,19 @@ impl Server {
         std::fs::read_dir(format!("/proc/{}/fd", self.child.id()))
             .expect("list the server's file descriptors")
             .count()
+    }
+
+    /// Resident memory of the server process, in bytes.
+    pub fn resident_memory(&self) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.child.id()))
+            .expect("read the server's process status");
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .and_then(|value| value.trim().strip_suffix("kB"))
+            .and_then(|kib| kib.trim().parse::<u64>().ok())
+            .expect("VmRSS in the server's process status")
+            * 1024
     }
 
     /// Sends `signal` to the server and waits for it to exit.
@@ -172,4 +201,89 @@ pub fn expect_eof(stream: &mut TcpStream) {
         "",
         "unexpected trailing data"
     );
+}
+
+/// Runs one connection's script: writes the whole pipeline in chunks while
+/// reading the replies, and compares them one by one with the model's.
+pub fn run_script(mut stream: TcpStream, script: &Script, rng: &mut Rng, context: &str) {
+    let input = script.input();
+    let mut chunks = Vec::new();
+    let mut rest = input.as_slice();
+    let max_chunk = [3, 50, 1_000, 100_000][rng.below(4)];
+    while !rest.is_empty() {
+        let (chunk, tail) = rest.split_at(rng.between(1, max_chunk).min(rest.len()));
+        // Now and then a pause, so that the server sees separate reads.
+        chunks.push((chunk.to_vec(), rng.below(20) == 0));
+        rest = tail;
+    }
+
+    let mut writer = stream.try_clone().unwrap();
+    let writing = thread::spawn(move || {
+        for (chunk, pause) in chunks {
+            writer.write_all(&chunk).unwrap();
+            if pause {
+                thread::sleep(Duration::from_micros(200));
+            }
+        }
+    });
+
+    for (index, step) in script.steps.iter().enumerate() {
+        let mut reply = vec![0; step.reply.len()];
+        if let Err(error) = stream.read_exact(&mut reply) {
+            panic!(
+                "{context}: reading the reply to command {index} ({}) failed: {error}",
+                step.text
+            );
+        }
+        assert!(
+            reply == step.reply,
+            "{context}: wrong reply to command {index} ({}): got {:?}, expected {:?}",
+            step.text,
+            String::from_utf8_lossy(&reply[..reply.len().min(200)]),
+            String::from_utf8_lossy(&step.reply[..step.reply.len().min(200)]),
+        );
+    }
+    writing.join().unwrap();
+    // Nothing more was sent than the script's replies.
+    roundtrip(&mut stream, &[b"PING", b"end"], b"$3\r\nend\r\n");
+}
+
+/// One line of an `INFO` section, as `name:value`: the value.
+#[track_caller]
+pub fn info(stream: &mut TcpStream, section: &str, name: &str) -> String {
+    stream
+        .write_all(&request(&[b"INFO", section.as_bytes()]))
+        .unwrap();
+    // A bulk string: "$<len>\r\n<text>\r\n".
+    let mut reader = BufReader::new(&mut *stream);
+    let mut header = String::new();
+    reader.read_line(&mut header).expect("read the INFO reply");
+    let len: usize = header
+        .trim()
+        .strip_prefix('$')
+        .and_then(|len| len.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected reply to INFO: {header:?}"));
+    let mut text = vec![0; len + 2];
+    reader.read_exact(&mut text).expect("read the INFO reply");
+    assert!(reader.buffer().is_empty(), "data after the INFO reply");
+    let text = String::from_utf8(text).unwrap();
+    text.lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+        .unwrap_or_else(|| panic!("no {name} in INFO {section}: {text:?}"))
+        .to_owned()
+}
+
+/// Reads and discards until the server closes the connection; returns the
+/// number of bytes read.
+pub fn drain_until_closed(mut stream: TcpStream) -> usize {
+    let mut buf = vec![0; 64 * 1024];
+    let mut total = 0;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return total,
+            Ok(count) => total += count,
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => return total,
+            Err(error) => panic!("the connection was not closed: {error}"),
+        }
+    }
 }

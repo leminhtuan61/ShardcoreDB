@@ -8,12 +8,12 @@
 
 mod common;
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::Duration;
 
-use common::process::{Server, expect, roundtrip};
+use common::process::{Server, drain_until_closed, expect, roundtrip, run_script};
 use common::script::{Rng, Script, bulk, request};
 
 /// Concurrent connections per seed.
@@ -28,51 +28,6 @@ fn seeds() -> u64 {
         .ok()
         .and_then(|seeds| seeds.parse().ok())
         .unwrap_or(25)
-}
-
-/// Runs one connection's script: writes the whole pipeline in chunks while
-/// reading the replies, and compares them one by one with the model's.
-fn run_script(mut stream: TcpStream, script: &Script, rng: &mut Rng, context: &str) {
-    let input = script.input();
-    let mut chunks = Vec::new();
-    let mut rest = input.as_slice();
-    let max_chunk = [3, 50, 1_000, 100_000][rng.below(4)];
-    while !rest.is_empty() {
-        let (chunk, tail) = rest.split_at(rng.between(1, max_chunk).min(rest.len()));
-        // Now and then a pause, so that the server sees separate reads.
-        chunks.push((chunk.to_vec(), rng.below(20) == 0));
-        rest = tail;
-    }
-
-    let mut writer = stream.try_clone().unwrap();
-    let writing = thread::spawn(move || {
-        for (chunk, pause) in chunks {
-            writer.write_all(&chunk).unwrap();
-            if pause {
-                thread::sleep(Duration::from_micros(200));
-            }
-        }
-    });
-
-    for (index, step) in script.steps.iter().enumerate() {
-        let mut reply = vec![0; step.reply.len()];
-        if let Err(error) = stream.read_exact(&mut reply) {
-            panic!(
-                "{context}: reading the reply to command {index} ({}) failed: {error}",
-                step.text
-            );
-        }
-        assert!(
-            reply == step.reply,
-            "{context}: wrong reply to command {index} ({}): got {:?}, expected {:?}",
-            step.text,
-            String::from_utf8_lossy(&reply[..reply.len().min(200)]),
-            String::from_utf8_lossy(&step.reply[..step.reply.len().min(200)]),
-        );
-    }
-    writing.join().unwrap();
-    // Nothing more was sent than the script's replies.
-    roundtrip(&mut stream, &[b"PING", b"end"], b"$3\r\nend\r\n");
 }
 
 /// Starts a server with `args` and checks it against the model with random
@@ -165,6 +120,41 @@ fn ordering_with_tiny_receive_buffers() {
 #[test]
 fn ordering_with_spinning_before_sleep() {
     check_ordering("spinning", &["--threads", "4", "--spin-us", "200"]);
+}
+
+/// Limits so small that a connection is paused after almost every request:
+/// each of them cancels the receive, holds what was received and resumes
+/// when the reply has been sent.
+#[test]
+fn ordering_with_an_output_buffer_limit_of_a_few_bytes() {
+    check_ordering(
+        "output limit of 64 bytes",
+        &["--threads", "4", "--output-buffer-limit", "64"],
+    );
+    check_ordering("output limit of 1 byte", &["--output-buffer-limit", "1"]);
+}
+
+#[test]
+fn ordering_with_a_small_output_buffer_limit() {
+    check_ordering(
+        "output limit of 4 KiB",
+        &["--threads", "3", "--output-buffer-limit", "4096"],
+    );
+}
+
+#[test]
+fn ordering_without_output_buffer_limits() {
+    check_ordering(
+        "no output limits",
+        &[
+            "--threads",
+            "4",
+            "--output-buffer-limit",
+            "0",
+            "--output-buffer-hard-limit",
+            "0",
+        ],
+    );
 }
 
 #[test]
@@ -309,19 +299,6 @@ fn clients_disconnect_while_replies_are_pending_on_other_threads() {
     run_script(survivor, &script, &mut rng, "after the disconnects");
 }
 
-/// Reads and discards until the server closes the connection.
-fn drain_until_closed(mut stream: TcpStream) {
-    let mut buf = vec![0; 64 * 1024];
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => return,
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::ConnectionReset => return,
-            Err(error) => panic!("the connection was not closed: {error}"),
-        }
-    }
-}
-
 #[test]
 fn stops_on_sigterm_while_idle() {
     let Some(server) = Server::start(&["--threads", "4"]) else {
@@ -348,9 +325,8 @@ fn stops_on_sigint_with_requests_in_flight_between_threads() {
     store_big_values(&mut setup, 2 * 1024);
 
     // Connections that keep every thread busy with work for the others:
-    // about 10 MB of replies each, gathered from all shards. Half of them
-    // never read, so replies pile up in the server as well. (The amount is
-    // bounded because the server buffers replies without limit.)
+    // about 40 MB of replies each, gathered from all shards. Half of them
+    // never read, so those are paused with replies waiting in the server.
     let clients: Vec<_> = (0..8)
         .map(|id| {
             let mut stream = server.connect();
@@ -359,7 +335,7 @@ fn stops_on_sigint_with_requests_in_flight_between_threads() {
                     let stream = stream.try_clone().unwrap();
                     thread::spawn(move || drain_until_closed(stream))
                 });
-                let pipeline = heavy_pipeline(&format!("busy:{id}"), 300);
+                let pipeline = heavy_pipeline(&format!("busy:{id}"), 1200);
                 // Fails if the server goes away first, which is the point.
                 let _ = stream.write_all(&pipeline);
                 if let Some(reader) = reader {

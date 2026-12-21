@@ -24,6 +24,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use crate::dispatch::Batch;
 use crate::info::ServerState;
 use crate::persist::SnapshotDir;
+use crate::replies::OutputLimits;
 use crate::snapshot::{self, Loaded, Manifest, SnapshotError};
 use crate::sys::Waker;
 use crate::worker::{Setup, Worker};
@@ -66,6 +67,13 @@ pub struct Config {
     /// keys are loaded from at startup. Created if it does not exist.
     /// `None`: the server takes no snapshots and starts empty.
     pub snapshot_dir: Option<PathBuf>,
+    /// Pending output, in bytes, at which a connection stops taking
+    /// requests until its client has read replies (see
+    /// [`OutputLimits`]); 0 means never.
+    pub output_buffer_limit: usize,
+    /// Buffered replies, in bytes, above which a connection is closed; 0
+    /// means never.
+    pub output_buffer_hard_limit: usize,
 }
 
 impl Default for Config {
@@ -80,6 +88,8 @@ impl Default for Config {
             spin: Duration::ZERO,
             exact_queue_size: false,
             snapshot_dir: None,
+            output_buffer_limit: OutputLimits::DEFAULT_SOFT,
+            output_buffer_hard_limit: OutputLimits::DEFAULT_HARD,
         }
     }
 }
@@ -210,6 +220,13 @@ impl Server {
         if config.ring_capacity == 0 || config.ring_capacity > 1 << 20 {
             return Err(StartError::InvalidConfig(
                 "the ring capacity must be between 1 and 1048576",
+            ));
+        }
+        if config.output_buffer_hard_limit != 0
+            && config.output_buffer_hard_limit < config.output_buffer_limit
+        {
+            return Err(StartError::InvalidConfig(
+                "the output buffer hard limit must not be below the output buffer limit",
             ));
         }
 
