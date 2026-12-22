@@ -43,6 +43,11 @@ Options:
       --warmup <N>          Time before measuring starts [default: 2]
       --keys <N>            Keys per connection [default: 64]
       --value-size <BYTES>  Size of the values read [default: 64]
+      --think-us <MICROS>   Pause of every connection between two round trips,
+                            for a load below what the server can take [default: 0]
+      --server-pid <PID>    Also report the CPU time and the context switches of
+                            every thread of this process during the measured
+                            time, and the CPU time of the load generator (Linux)
 ";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -63,6 +68,8 @@ struct Options {
     warmup: u64,
     keys: usize,
     value_size: usize,
+    think: Duration,
+    server_pid: Option<u32>,
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -76,6 +83,8 @@ fn parse_args() -> Result<Options, String> {
         warmup: 2,
         keys: 64,
         value_size: 64,
+        think: Duration::ZERO,
+        server_pid: None,
     };
     let mut mode = None;
     let mut args = std::env::args().skip(1);
@@ -104,6 +113,14 @@ fn parse_args() -> Result<Options, String> {
             "--warmup" => options.warmup = number(value()?)? as u64,
             "--keys" => options.keys = number(value()?)?,
             "--value-size" => options.value_size = number(value()?)?,
+            "--think-us" => {
+                let text = value()?;
+                let micros = text
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid value '{text}' for {option}"))?;
+                options.think = Duration::from_micros(micros);
+            }
+            "--server-pid" => options.server_pid = Some(number(value()?)? as u32),
             other => return Err(format!("unknown option '{other}'")),
         }
     }
@@ -269,7 +286,139 @@ fn run(
         if started >= measure_from {
             latencies.push(elapsed.as_nanos() as u64);
         }
+        if !options.think.is_zero() {
+            thread::sleep(options.think);
+        }
     }
+}
+
+/// What the kernel has charged one thread so far.
+#[derive(Clone, Default)]
+struct ThreadUsage {
+    name: String,
+    /// CPU time in user and in kernel mode, in clock ticks.
+    user: u64,
+    system: u64,
+    /// Context switches: the thread blocked, or it was preempted.
+    voluntary: u64,
+    involuntary: u64,
+}
+
+/// Clock ticks per second in `/proc/<pid>/stat`: 100 on every Linux
+/// architecture, whatever the kernel's own tick rate.
+const TICKS_PER_SECOND: f64 = 100.0;
+
+/// The usage of every thread of process `pid`, by thread id, read from
+/// `/proc`. Empty where there is no `/proc` or no such process.
+fn thread_usage(pid: &str) -> Vec<(u64, ThreadUsage)> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    let mut threads = Vec::new();
+    for task in tasks.flatten() {
+        let dir = task.path();
+        let Some(tid) = task.file_name().to_str().and_then(|tid| tid.parse().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(dir.join("stat")) else {
+            continue;
+        };
+        // "<tid> (<name>) <state> ...": the name may contain blanks, so the
+        // fields are counted from the last parenthesis.
+        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+            continue;
+        };
+        let fields: Vec<&str> = stat[close + 1..].split_ascii_whitespace().collect();
+        let ticks = |index: usize| fields.get(index).and_then(|field| field.parse().ok());
+        // utime and stime are fields 14 and 15 of the line, 11 and 12 after
+        // the name.
+        let (Some(user), Some(system)) = (ticks(11), ticks(12)) else {
+            continue;
+        };
+        let status = std::fs::read_to_string(dir.join("status")).unwrap_or_default();
+        let switches = |label: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(label))
+                .and_then(|count| count.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        threads.push((
+            tid,
+            ThreadUsage {
+                name: stat[open + 1..close].to_owned(),
+                user,
+                system,
+                voluntary: switches("voluntary_ctxt_switches:"),
+                involuntary: switches("nonvoluntary_ctxt_switches:"),
+            },
+        ));
+    }
+    threads.sort_by(|a, b| (&a.1.name, a.0).cmp(&(&b.1.name, b.0)));
+    threads
+}
+
+/// CPU time of this process so far, in user and in kernel mode, in clock
+/// ticks. Unlike the sum over its threads this includes the threads that
+/// have ended.
+fn own_cpu_ticks() -> (u64, u64) {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let fields: Vec<&str> = stat
+        .rfind(')')
+        .map(|close| stat[close + 1..].split_ascii_whitespace().collect())
+        .unwrap_or_default();
+    let ticks = |index: usize| {
+        fields
+            .get(index)
+            .and_then(|field| field.parse().ok())
+            .unwrap_or(0)
+    };
+    (ticks(11), ticks(12))
+}
+
+/// Prints what the threads of a process used between two readings: one line
+/// per thread, and the sum.
+fn report_usage(
+    label: &str,
+    before: &[(u64, ThreadUsage)],
+    after: &[(u64, ThreadUsage)],
+    seconds: f64,
+) {
+    let mut total = ThreadUsage::default();
+    for (tid, end) in after {
+        let start = before
+            .iter()
+            .find(|(other, _)| other == tid)
+            .map(|(_, usage)| usage.clone())
+            .unwrap_or_default();
+        let used = ThreadUsage {
+            name: end.name.clone(),
+            user: end.user.saturating_sub(start.user),
+            system: end.system.saturating_sub(start.system),
+            voluntary: end.voluntary.saturating_sub(start.voluntary),
+            involuntary: end.involuntary.saturating_sub(start.involuntary),
+        };
+        total.user += used.user;
+        total.system += used.system;
+        total.voluntary += used.voluntary;
+        total.involuntary += used.involuntary;
+        if used.user + used.system + used.voluntary + used.involuntary > 0 {
+            print_usage(&format!("{label}_thread={}", used.name), &used, seconds);
+        }
+    }
+    print_usage(&format!("{label}_total"), &total, seconds);
+}
+
+fn print_usage(label: &str, used: &ThreadUsage, seconds: f64) {
+    let cores = |ticks: u64| ticks as f64 / TICKS_PER_SECOND / seconds;
+    println!(
+        "{label} user_cores={:.3} system_cores={:.3} voluntary_switches/s={:.0} \
+         involuntary_switches/s={:.0}",
+        cores(used.user),
+        cores(used.system),
+        used.voluntary as f64 / seconds,
+        used.involuntary as f64 / seconds,
+    );
 }
 
 fn main() -> ExitCode {
@@ -311,6 +460,16 @@ fn main() -> ExitCode {
             })
         })
         .collect();
+
+    // The usage of the server and of this process over the measured time.
+    let server_pid = options.server_pid.map(|pid| pid.to_string());
+    let usage = server_pid.as_deref().map(|pid| {
+        let read = || (thread_usage(pid), own_cpu_ticks(), Instant::now());
+        thread::sleep(measure_from.saturating_duration_since(Instant::now()));
+        let before = read();
+        thread::sleep(end.saturating_duration_since(Instant::now()));
+        (before, read())
+    });
 
     let mut latencies = Vec::new();
     let mut per_core: Vec<usize> = Vec::new();
@@ -359,5 +518,18 @@ fn main() -> ExitCode {
         percentile(99.9),
         percentile(100.0),
     );
+    if let Some(((server, client, from), (server_end, client_end, to))) = usage {
+        let seconds = to.duration_since(from).as_secs_f64();
+        if server_end.is_empty() {
+            eprintln!("hop_cost: cannot read the usage of the server process from /proc");
+        } else {
+            report_usage("server", &server, &server_end, seconds);
+        }
+        println!(
+            "load_generator_total user_cores={:.3} system_cores={:.3}",
+            client_end.0.saturating_sub(client.0) as f64 / TICKS_PER_SECOND / seconds,
+            client_end.1.saturating_sub(client.1) as f64 / TICKS_PER_SECOND / seconds,
+        );
+    }
     ExitCode::SUCCESS
 }

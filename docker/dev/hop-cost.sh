@@ -71,7 +71,7 @@ for spin in $spins; do
         printf 'spin-us=%s run=%s ' "$spin" "$run"
         taskset -c "$client_cpus" "$client_bin" --addr "127.0.0.1:$port" --mode "$mode" \
           --connections "$connections" --server-threads "$threads" --pipeline "$pipeline" \
-          --seconds "$seconds" --warmup 2 | tr '\n' ' '
+          --seconds "$seconds" --warmup 2 --server-pid "$server_pid" | tr '\n' ' '
         echo
         stop_server
       done
