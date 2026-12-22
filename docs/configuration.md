@@ -23,7 +23,7 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | `--snapshot-dir DIR` | Directory for [snapshots](snapshots.md): `BGSAVE` and `SAVE` write there, and the server loads from there when it starts (default: none, no snapshots) |
 | `--recv-buffers N`, `--recv-buffer-size BYTES` | Receive buffers per thread (default 1024 × 16 KiB) |
 | `--ring-capacity N` | Capacity, in batches, of the ring between each pair of threads (default 64) |
-| `--spin-us MICROS` | How long a thread waiting for results from other threads polls before it sleeps (default 0) |
+| `--spin-us MICROS` | How long a thread waiting for results from other threads polls before it sleeps (default 0). The poll ends early when the thread has I/O to handle |
 | `--output-buffer-limit BYTES` | Replies a connection may have waiting to be read by its client before the server stops taking requests from it; it resumes at half of this (default 1048576; 0 disables) |
 | `--output-buffer-hard-limit BYTES` | Replies waiting to be read above which a connection is closed (default 67108864; 0 disables; must not be below `--output-buffer-limit`). A single reply larger than this cannot be delivered |
 | `--exact-queue-size` | Fail to start instead of running with smaller io_uring queues when the kernel cannot allocate the preferred size; use it when measuring |

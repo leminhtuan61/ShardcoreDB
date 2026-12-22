@@ -240,8 +240,8 @@ struct CommandSpec {
   destination has set its "sleeping" flag; the destination sets the flag and then checks its
   rings again before blocking, so a wake-up cannot be lost. Busy threads exchange batches
   with no system call. `--spin-us` adds an optional bounded poll while a thread waits for
-  results from other threads; its default is an
-  [open question](#design-notes-and-open-questions).
+  results from other threads; the poll ends at once when the thread has I/O of its own to
+  handle. Its default is an [open question](#design-notes-and-open-questions).
 
 ## Reply ordering
 
@@ -657,7 +657,7 @@ Today the server takes its options from the command line (see
 | Sweeper CPU | Reading item headers to find expired keys costs cache misses | Per-segment earliest-deadline summary; budget per tick |
 | Snapshot tail latency | Copy-on-write of a whole segment stalls the write that triggers it, and a thread that fills its snapshot buffer waits for the disk | **Open.** Not measured yet. Smaller copy-on-write unit, or a different response to a slow disk, if it shows up in measurements |
 | Snapshot consistency | A snapshot is exact per shard but not one instant across shards | Accepted for now, in exchange for never pausing all threads |
-| Wake-up policy | **Open.** Threads block by default and can poll first (`--spin-us`). Polling burns CPU and a polling thread does not look at its own I/O; blocking adds latency | Default for `--spin-us` to be decided with measurements on real hardware |
+| Wake-up policy | **Open.** Threads block by default and can poll first (`--spin-us`). Polling burns CPU while results are outstanding; blocking adds latency | Default for `--spin-us` to be decided with measurements on real hardware |
 | Output backpressure | The hard limit closes a connection at once, even one whose client is reading, when a single reply or a burst of large results from other threads exceeds it | **Open.** Alternatives: no hard limit by default, or closing only after a grace period over the limit |
 | io_uring in containers | Ring setup has been seen to fail with `ENOMEM` in a Docker Desktop VM (cause not established); recent Docker releases block io_uring in the default seccomp profile | Fallback to smaller queues with a warning; `--exact-queue-size` makes it an error; `docker/dev` runs with seccomp unconfined |
 | Differences from Redis | Stricter parsing, missing options | The differential test covers the supported commands; document every intentional difference |

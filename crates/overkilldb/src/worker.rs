@@ -56,7 +56,10 @@
 //!
 //! Optionally (`Config::spin`) a thread that is waiting for results from
 //! other threads polls its rings for a bounded time before blocking, which
-//! trades CPU for skipping one sleep and wake-up per round trip.
+//! trades CPU for skipping one sleep and wake-up per round trip. The poll
+//! also ends as soon as the kernel has completions for the thread to reap
+//! (the ring is set up to say so in memory the thread can read), so a
+//! thread that polls for results does not keep its own connections waiting.
 //!
 //! # Replies to a pipeline
 //!
@@ -645,7 +648,11 @@ impl Worker {
             // paying for a sleep and a wake-up.
             let deadline = Instant::now() + self.spin;
             loop {
-                if self.has_ring_work() {
+                // Work from another thread, or I/O of this thread's own
+                // connections that the kernel has ready to be reaped: either
+                // ends the wait, so that polling for results never keeps
+                // the thread from its clients.
+                if self.has_ring_work() || self.shard().ring.submission().taskrun() {
                     return false;
                 }
                 if Instant::now() >= deadline {
@@ -1274,6 +1281,9 @@ fn build_ring(exact: bool) -> io::Result<(IoUring, u32)> {
         IoUring::builder()
             .setup_single_issuer()
             .setup_coop_taskrun()
+            // Lets a thread that polls see, without a system call, that
+            // completions are waiting to be reaped (Linux 5.19).
+            .setup_taskrun_flag()
             .setup_cqsize(sq_entries * CQ_PER_SQ)
             .build(sq_entries)
     })

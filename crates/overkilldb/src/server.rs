@@ -57,7 +57,8 @@ pub struct Config {
     /// Capacity, in batches, of the ring between each pair of threads.
     pub ring_capacity: usize,
     /// How long a thread that is waiting for results from other threads
-    /// polls its rings before it blocks. Zero: block at once.
+    /// polls its rings before it blocks. Zero: block at once. The poll
+    /// ends early when the thread has I/O to handle.
     pub spin: Duration,
     /// Fail to start if the kernel cannot allocate io_uring queues of the
     /// preferred size, instead of falling back to smaller ones (which changes
