@@ -84,6 +84,7 @@ case "$VALUE_CONTENT" in
   *) die "VALUE_CONTENT must be 'random' or 'repeat', not '$VALUE_CONTENT'" ;;
 esac
 
+[ -z "${SERVER_SSH:-}" ] || die "the memory suite runs on one docker host; unset SERVER_SSH"
 command -v docker >/dev/null || die "docker not found"
 command -v python3 >/dev/null || die "python3 not found"
 docker info >/dev/null 2>&1 || die "docker daemon not reachable"
@@ -348,6 +349,8 @@ write_env() {
       echo "machine state at end:"
       echo "$STATE_AT_END"
     fi
+    echo "preflight:"
+    sed 's/^/  /' "$RESULTS_DIR/preflight.txt" 2>/dev/null || echo "  not run"
     echo "memory of the docker host before each cell:"
     if [ -f "$RESULTS_DIR/mem/cells.txt" ]; then
       sed 's/^/  /' "$RESULTS_DIR/mem/cells.txt"
@@ -601,6 +604,9 @@ cell_name() { echo "k$1-v$2-$3"; }   # keys, value, ttl|nottl
 log "results -> $RESULTS_DIR"
 log "server cpus $SERVER_CPUS ($SERVER_NCPU); load: $CONNS connections, pipeline $PIPELINE"
 cleanup
+# The state of the docker host before anything runs, as in run.sh. Findings are
+# warnings unless STRICT=1.
+"$BENCH_DIR/preflight.sh" "$RESULTS_DIR" || die "preflight failed"
 # Targets with a Dockerfile are built here, outside any measurement.
 # shellcheck disable=SC2086
 compose build $TARGETS >&2 || die "failed to build target images"

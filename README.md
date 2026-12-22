@@ -203,8 +203,9 @@ Read these numbers with their limits:
   not have the lowest median p99.9.
 - **The `overkilldb` rows may be limited by the client.** memtier used
   68 to 76% of its CPU on those rows at pipeline 1 and 51 to 65% at
-  pipeline 16, close to the 85% at which the harness warns; on the
-  other two servers it used 19 to 55%.
+  pipeline 16, close to the 85% at which the harness warned at the
+  time (it now marks a row from 70%); on the other two servers it
+  used 19 to 55%.
 - **Only 2 server cores were measured**, so nothing here says how any
   of the three scales.
 

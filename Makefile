@@ -1,4 +1,4 @@
-.PHONY: baseline bench-smoke check check-linux
+.PHONY: baseline bench-smoke bench-test check check-linux
 
 # Full baseline: every target, RUNS=2, prints the table and writes raw CSV to
 # bench/results/<run-id>/. Override knobs via env, e.g. `make baseline RUNS=3`.
@@ -8,6 +8,10 @@ baseline:
 # ~2 minute sanity check of the harness itself; the numbers are meaningless.
 bench-smoke:
 	RUNS=1 DURATION=5 WARMUP=2 KEYS=200000 RUN_ID=smoke ./bench/run.sh
+
+# Unit tests of the harness's own parsing and table code. Needs no docker.
+bench-test:
+	python3 -m unittest discover -s bench/tests
 
 check:
 	cargo fmt --all --check
