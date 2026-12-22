@@ -145,17 +145,24 @@ in [docs/commands.md](docs/commands.md#usage-patterns).
 
 ## Performance
 
+Two sets of results are published, and they are not from the same
+build. **Throughput and latency** were measured on the previous storage
+engine and have not been measured again on the current one.
+**Memory** was measured on the current, log-structured engine. Both
+come from a laptop VM, not from real Linux hardware.
+
 ### Preliminary results, 2026-12-21
 
 A preliminary run inside the Docker Desktop Linux VM on an Apple M1 Pro
 laptop. **It is not a result on real Linux hardware and will be
 replaced by one.**
 
-**These numbers were measured on the previous storage engine, which
-kept items in a slab allocator (build `eb651a2`). The storage engine
-has since been replaced by a log-structured one, and the measurements
-have not been repeated on it:** nothing below says how the current
-engine performs or how much memory it uses.
+**These throughput numbers were measured on the previous storage
+engine, which kept items in a slab allocator (build `eb651a2`). The
+storage engine has since been replaced by a log-structured one, and
+throughput and latency have not been measured again on it:** nothing
+in this section says how the current engine performs. How much memory
+the current engine uses is under [Memory](#memory-2026-12-21) below.
 
 Each server had 2 cores of the VM; memtier ran in
 the same VM on 6 other cores and talked to the server over loopback.
@@ -186,15 +193,6 @@ Pipeline 16, ops/s (2 runs of 15 s per test):
 | `overkilldb` / `valkey` | 1.32 | 1.50 | 1.37 | 1.34 | 1.76 |
 | `overkilldb` / `dragonfly` | 1.63 | 1.92 | 1.71 | 1.58 | 1.79 |
 
-Memory, in bytes per key (RSS after loading the 1,000,000 keys minus
-RSS when empty, divided by the number of keys):
-
-| | loaded at pipeline 1 | loaded at pipeline 16 |
-|---|---:|---:|
-| `overkilldb` | 87 | 91–93 |
-| `valkey` 9.2.2 | 124 | 125 |
-| `dragonfly` v2.2.1 | 132 | 133 |
-
 Read these numbers with their limits:
 
 - **The `overkilldb` rows may be limited by the client.** On those rows
@@ -210,15 +208,74 @@ Read these numbers with their limits:
   of the three scales.
 - **The build measured is older than `main`** (`eb651a2`). It has the
   previous, slab-based storage engine, and predates the log-structured
-  one, snapshots, `DBSIZE`, `INFO` and the output buffer limits; `main`
-  has not been measured again.
+  one, snapshots, `DBSIZE`, `INFO` and the output buffer limits. The
+  throughput and latency of `main` have not been measured again.
 
 The remaining caveats — the key pattern, the `setnx` mix at pipeline
-16, the unexplained gap between measured and computed memory, the
-run-to-run spread — are under
+16, the run-to-run spread — are under
 [How to read this](docs/benchmarks.md#how-to-read-this), and the
 commands to repeat the run under
 [Reproducing](docs/benchmarks.md#reproducing).
+
+### Memory, 2026-12-21
+
+Measured on the current, log-structured storage engine (commit
+`09ef185c`; `main` has the same crates), next to Valkey 9.2.2 and
+Dragonfly v2.2.1, with the [memory suite](bench/README.md#memory-suite).
+**It ran in the Docker Desktop Linux VM on a laptop, not on bare-metal
+Linux**, with 2 cores per server, on a host that was under desktop load
+and using swap. These are memory figures: nothing about the speed of
+any server follows from this run. Keys are 16 bytes, values are random
+bytes, every key has a TTL, and every figure is the median of two
+repeats. The full tables, the method and the limits are in
+[docs/benchmarks.md](docs/benchmarks.md#memory); the raw data is in
+[`bench/baselines/2026-12-21-memory-docker-desktop-2c/`](bench/baselines/2026-12-21-memory-docker-desktop-2c/).
+
+Memory per key at 1,000,000 keys: bytes of RSS per key (RSS after the
+load minus RSS when empty, divided by the number of keys), and memory
+efficiency (key and value bytes / memory):
+
+| value size | `overkilldb` B/key | `valkey` B/key | `dragonfly` B/key | `overkilldb` efficiency | `valkey` efficiency | `dragonfly` efficiency |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 B | 62.8 | 92.1 | 99.9 | 38.2% | 26.1% | 24.0% |
+| 32 B | 87.4 | 123.7 | 132.0 | 54.9% | 38.8% | 36.4% |
+| 128 B | 183.2 | 252.2 | 228.5 | 78.6% | 57.1% | 63.0% |
+| 1024 B | 1,082.3 | 1,376.4 | 1,125.9 | 96.1% | 75.6% | 92.4% |
+| mixed, 20–430 B | 168.4 | 210.1 | 217.2 | 76.3% | 61.2% | 59.2% |
+
+Memory after deleting a random 90% of the 1,000,000 keys and then
+loading 900,000 new keys with 100-byte values, in MiB of RSS. The two
+rows marked opt-in are the same server with a reclaim feature switched
+on that is off by default:
+
+| | 32 B: loaded | after delete | after reload | mixed: loaded | after delete | after reload |
+|---|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 83.1 | 32.3 | 143.7 | 160.4 | 44.1 | 153.4 |
+| `valkey` | 118.0 | 85.8 | 256.3 | 200.3 | 174.2 | 316.7 |
+| `valkey` with `activedefrag` (opt-in) | 118.1 | 85.5 | 256.2 | 200.6 | 94.8 | 252.0 |
+| `dragonfly` | 125.8 | 125.9 | 208.8 | 207.1 | 207.2 | 290.0 |
+| `dragonfly` with `MEMORY DEFRAGMENT` (opt-in) | 125.9 | 126.5 | 209.2 | 207.1 | 108.0 | 190.4 |
+
+After the delete OverkillDB gave back 61.2% and 72.5% of its memory.
+
+Read these numbers with their limits:
+
+- **Only 1,000,000 and 4,000,000 keys were measured**, and the
+  4,000,000 × 1024 B cell for no server: it does not fit the host.
+  In every cell at those two key counts the other two servers used
+  more memory than OverkillDB, by 4.0% to 78.2%.
+- **At 100,000 keys OverkillDB used more memory than both other
+  servers**: 11.6 MiB against 10.4 and 10.4 with 32-byte values, and
+  19.2 against 18.7 and 18.5 with mixed sizes. Its fixed memory is
+  about as large as the data at that size.
+- **The values are random bytes.** With values of one repeated byte
+  Dragonfly stores large values in less than their size, which changes
+  the ranking for large values.
+- **It is not a like-for-like product comparison.** OverkillDB
+  implements strings, expiry and counters only; Valkey and Dragonfly
+  are complete products with more machinery per key.
+- **Valkey with `activedefrag` differed by 7% between its two repeats**
+  in the mixed cell (91.6 and 98.0 MiB after the delete).
 
 ## Compatibility
 
@@ -356,7 +413,8 @@ them. The ones that matter most:
   progress are abandoned and connections are closed.
 
 The full list — snapshot behaviour under heavy writes, output buffer
-limits, memory that is not compacted, differences from Redis — is in
+limits, dead bytes the log holds until its cleaner collects them,
+differences from Redis — is in
 [docs/limitations.md](docs/limitations.md).
 
 ## Build and test

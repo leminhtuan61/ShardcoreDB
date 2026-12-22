@@ -1,0 +1,18 @@
+$531
+Page usage threshold: 80
+Pages scanned: 2
+Pages marked for reallocation: 2
+Pages full: 0
+Pages reserved for malloc: 0
+Pages skipped due to heap mismatch: 0
+Pages with usage above threshold: 0
+Objects skipped (do not require defragmentation): 0
+Objects skipped (do not support defragmentation): 0
+[Shard 0]
+ 50% pages are below 0% block usage
+ 90% pages are below 0% block usage
+ 99% pages are below 0% block usage
+[Shard 1]
+ 50% pages are below 0% block usage
+ 90% pages are below 0% block usage
+ 99% pages are below 0% block usage
