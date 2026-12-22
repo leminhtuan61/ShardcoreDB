@@ -33,6 +33,9 @@ export TARGETS="${TARGETS:-overkilldb valkey valkey-cluster dragonfly}"
 # table shows the best one and lists them all. Set to a list to choose the
 # values, or to the empty string for the single default (io-threads = cores).
 export VALKEY_IO_SWEEP="${VALKEY_IO_SWEEP-auto}"
+# Every invocation starts right after the one before it ended: let the load
+# average settle first, for at most this many seconds.
+export PREFLIGHT_WAIT="${PREFLIGHT_WAIT:-300}"
 
 max=0
 for n in $CORES; do

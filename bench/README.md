@@ -200,10 +200,11 @@ for a run.
 | `FIXED_RATE` | `0` | `1` = after each test in `RATE_TESTS`, measure latency at fixed fractions of its peak |
 | `RATE_FRACTIONS` / `RATE_TESTS` | `50 80` / `get set mixed` | the fractions, in percent of the peak / the tests that get them |
 | `VALKEY_IO_SWEEP` | empty | `io-threads` values to measure Valkey with, or `auto`; empty = `VALKEY_IO_THREADS` only |
-| `PERF` / `PERF_EVENTS` | `auto` / `cycles,instructions,cache-misses,dTLB-load-misses,context-switches` | perf counters: `auto` = when perf is usable, `1` = required, `0` = off / the events |
+| `PERF` / `PERF_EVENTS` | `auto` / `cycles,instructions,cache-misses,dTLB-load-misses,context-switches` | perf counters: `auto` = when perf is usable and the host has hardware counters, `1` = required, `0` = off / the events |
 | `SERVER_SSH` / `SERVER_ADDR` | empty / `127.0.0.1` | two-host mode: SSH destination of the server host / its address as the client reaches it |
 | `STRICT` | `0` | `1` = a preflight warning ends the invocation |
 | `PREFLIGHT_CLEAN` / `PREFLIGHT_MAX_LOAD` | `1` / `1` | `0` = list leftover containers without removing them / 1-minute load average above which the preflight warns |
+| `PREFLIGHT_WAIT` | `0` (`300` with `PROFILE=hw` and in a sweep) | seconds the preflight waits, at most, for the load average to come down to that value |
 | `DURATION` / `WARMUP` | `30` / `5` | seconds |
 | `KEYS` | `1000000` | keyspace size |
 | `CLIENTS` / `THREADS` | `25` / number of client cores | connections per thread / memtier threads |
@@ -353,10 +354,13 @@ Written with every run, next to `results.csv`:
   server that polls when idle collects cycles in that margin.
 
   Whether perf can be used is tried once per invocation and written to `env.txt` (`perf:`).
-  With `PERF=auto` (the default) a host where it cannot (no access to performance counters,
-  the image cannot be built) gives a note and no counters; events the host does not have,
-  such as the hardware counters inside most virtual machines, are named in that line and
-  stay empty in the CSV. `PERF=1` makes an unusable perf an error, `PERF=0` turns it off.
+  With `PERF=auto` (the default) a host where it cannot be used (no access to performance
+  counters, the image cannot be built) gives a note and no counters. So does a host without
+  hardware counters, as inside most virtual machines: perf could only count context
+  switches there, which `/proc` gives as well, so it is left off and the run is the same as
+  without it. `PERF=1` makes an unusable perf an error and runs it with whatever events the
+  host has (the missing ones are named in `env.txt` and stay empty in the CSV); `PERF=0`
+  turns it off.
   Counting is cheap but not free: the kernel saves and restores the counters on every
   context switch of a server thread. `PERF=0` gives a run without that.
 
@@ -369,7 +373,7 @@ mode, and writes what it finds to `preflight.txt`, to `env.txt` and to the termi
 | Check | Warning when |
 |---|---|
 | containers | any container that is not part of this harness is running. It is listed and never touched. Containers named `okbench-*` or `okdb-*` are leftovers of this harness: they are stopped and removed, and the report says so (`PREFLIGHT_CLEAN=0` lists them instead) |
-| load average | the 1-minute value is above `PREFLIGHT_MAX_LOAD` (1) |
+| load average | the 1-minute value is above `PREFLIGHT_MAX_LOAD` (1), after waiting up to `PREFLIGHT_WAIT` seconds for it to come down. The wait is for runs that follow each other, as in a sweep: the run before leaves a load average behind that takes a few minutes to decay |
 | swap | any swap is in use |
 | CPU frequency governor | it is not `performance` on every CPU (no warning where the host has no cpufreq, as in a virtual machine; the report says so) |
 | SMT | a cpuset holds two hardware threads of one core, or client and server sets share a core through such siblings |

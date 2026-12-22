@@ -39,6 +39,9 @@ case "$PROFILE" in
     : "${RUNS:=5}" "${DURATION:=60}" "${WARMUP:=10}"
     : "${TESTS:=get set mixed get-zipf mixed-zipf incr overwrite-random setnx}"
     : "${FIXED_RATE:=1}" "${DISTINCT_CLIENT_SEED:=1}"
+    # Wait up to this long for the load average to settle before a run.
+    : "${PREFLIGHT_WAIT:=300}"
+    export PREFLIGHT_WAIT
     ;;
   *) echo "error: unknown PROFILE '$PROFILE' (known: hw)" >&2; exit 1 ;;
 esac
@@ -90,7 +93,8 @@ RATE_TESTS="${RATE_TESTS:-get set mixed}"   # the tests that get fixed-rate step
 # valkey-io<N>. Empty = one `valkey` target with VALKEY_IO_THREADS.
 VALKEY_IO_SWEEP="${VALKEY_IO_SWEEP:-}"
 # perf stat counters of the server during every measured step: auto = when perf
-# can be used on the server host, 1 = required, 0 = off.
+# can be used on the server host and that host has hardware counters, 1 =
+# required (and used with whatever events the host has), 0 = off.
 PERF="${PERF:-auto}"
 PERF_EVENTS="${PERF_EVENTS:-cycles,instructions,cache-misses,dTLB-load-misses,context-switches}"
 # Two-host mode: SERVER_SSH is the SSH destination of the server host
@@ -849,13 +853,23 @@ scompose build $SERVICES >&2 || die "failed to build target images"
 compose up -d client >/dev/null 2>&1 || die "failed to start client container"
 
 # Can perf count on the server host? Tried once, with the events of the run.
+# Without hardware counters (most virtual machines) perf could only count
+# context switches, which /proc gives as well: PERF=auto then leaves it off.
 PERF_NOTE="off (PERF=0)"
 if [ "$PERF" != 0 ]; then
   if perf_probe="$(sdocker run --rm --privileged okbench-tools:local perf stat -x, -e "$PERF_EVENTS" -- true 2>&1)"; then
-    PERF_ON=1
-    PERF_NOTE="on, events $PERF_EVENTS"
     unsupported="$(echo "$perf_probe" | awk -F, '$1 ~ /^<not/ { printf "%s%s", (n++ ? " " : ""), $3 }')"
-    [ -z "$unsupported" ] || PERF_NOTE="$PERF_NOTE; not counted on this host: $unsupported"
+    case " $unsupported " in
+      *" cycles "*) hardware=0 ;;
+      *) hardware=1 ;;
+    esac
+    if [ "$hardware" = 1 ] || [ "$PERF" = 1 ]; then
+      PERF_ON=1
+      PERF_NOTE="on, events $PERF_EVENTS"
+      [ -z "$unsupported" ] || PERF_NOTE="$PERF_NOTE; not counted on this host: $unsupported"
+    else
+      PERF_NOTE="skipped, the server host has no hardware counters (not counted: $unsupported); PERF=1 runs perf with the events that are left"
+    fi
   else
     PERF_NOTE="skipped, perf cannot be used on the server host: $(echo "$perf_probe" | tr '\n' ' ' | cut -c 1-200)"
     [ "$PERF" != 1 ] || die "PERF=1, but perf was $PERF_NOTE"

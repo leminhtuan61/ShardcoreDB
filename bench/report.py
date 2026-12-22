@@ -583,7 +583,8 @@ def summarize(rows, env_text, skipped=()):
     seen = {r["test"] for r in rows} - LOAD_STEPS
     tests = [t for t in TEST_ORDER if t in seen] + sorted(seen - set(TEST_ORDER))
     runs = len({(r["run_id"], r["run"]) for r in rows})
-    first = rows[0]
+    # The load describes the main key set; a zipf step has keys of its own.
+    first = next((r for r in rows if r["test"] == "load"), rows[0])
 
     out = [
         "# Baseline " + " + ".join(dict.fromkeys(r["run_id"] for r in rows)),
