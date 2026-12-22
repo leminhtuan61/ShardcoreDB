@@ -24,6 +24,9 @@ TARGETS="${TARGETS:-overkilldb redis-1t redis valkey dragonfly kevy}"
 RUNS="${RUNS:-2}"                 # full repetitions; >=2 to report run-to-run spread
 # get = 0:1, set = 1:0 (with TTL), mixed = 1:10, incr = INCR on a small hot key
 # set, setnx = SET NX PX on new keys in a keyspace of its own. setnx adds keys, so it is last.
+# Not in the default list: overwrite = SET on the loaded keys with values whose
+# size changes from one write of a key to the next. It leaves the loaded keys
+# with values of other sizes, so list it after get, set and mixed.
 TESTS="${TESTS:-get set mixed incr setnx}"
 DURATION="${DURATION:-30}"        # seconds per measured test
 WARMUP="${WARMUP:-5}"             # seconds of unrecorded mixed traffic before tests
@@ -35,6 +38,10 @@ TTL_SECONDS="${TTL_SECONDS:-3600}" # every SET carries a TTL (the workload of in
 INCR_KEYS="${INCR_KEYS:-1000}"          # incr: number of counters, all hot
 SETNX_KEYS="${SETNX_KEYS:-10000000}"    # setnx: key range written into; bounds what the test can add
 SETNX_PX="${SETNX_PX:-60000}"           # setnx: TTL in ms, longer than the test
+# overwrite: value sizes as a memtier --data-size-list (size:weight,...). Every
+# connection walks the list in a fixed cycle of 20 values. None of the sizes is
+# VALUE_BYTES, so the first write of a key changes its size as well.
+OVERWRITE_SIZES="${OVERWRITE_SIZES:-20:4,45:4,70:3,110:3,150:2,210:2,300:1,430:1}"
 RUN_ID="${RUN_ID:-$(date +%Y%m%d-%H%M%S)}"
 
 # Keys are a 4-byte prefix + 12 digits = exactly 16 bytes. `incr` and `setnx`
@@ -49,6 +56,10 @@ KEY_BYTES=16
 # arbitrary command. memtier's own --expiry-range sends SETEX instead, which not
 # every target implements, and every target must get the same bytes.
 SET_CMD="SET __key__ __data__ EX $TTL_SECONDS"
+# Value size argument of memtier and what `meta` records for it; the overwrite
+# test replaces both for its step.
+SIZE_ARG="--data-size=$VALUE_BYTES"
+VALUE_DESC="$VALUE_BYTES"
 
 die() { echo "error: $*" >&2; exit 1; }
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
@@ -100,6 +111,14 @@ export VALKEY_IO_THREADS="${VALKEY_IO_THREADS:-$SERVER_NCPU}"
 export DRAGONFLY_THREADS="${DRAGONFLY_THREADS:-$SERVER_NCPU}"
 export OVERKILLDB_THREADS="${OVERKILLDB_THREADS:-$SERVER_NCPU}"
 export KEVY_THREADS="${KEVY_THREADS:-$SERVER_NCPU}"
+
+# overwrite: keys in the slice of one connection, and the number of values in
+# one cycle of OVERWRITE_SIZES (the sum of its weights).
+OVERWRITE_SLICE=$((KEYS / CONNS))
+OVERWRITE_PERIOD=0
+for part in $(echo "$OVERWRITE_SIZES" | tr ',' ' '); do
+  OVERWRITE_PERIOD=$((OVERWRITE_PERIOD + ${part#*:}))
+done
 
 RESULTS_DIR="$BENCH_DIR/results/$RUN_ID"
 export RESULTS_DIR
@@ -217,14 +236,17 @@ clients=$CLIENTS
 conns=$CONNS
 pipeline=$PIPELINE
 key_bytes=$KEY_BYTES
-value_bytes=$VALUE_BYTES
+value_bytes=$VALUE_DESC
 keys=$KEYS
 EOF
+  # INFO memory before and after the step, outside the window the /proc
+  # snapshots measure. For OverkillDB it holds the counters of the log.
+  resp "$port" "INFO memory" > "$RESULTS_DIR/$rel/info_memory.before" || true
   server_snapshot "$target" "$RESULTS_DIR/$rel/server.before"
   if ! memtier "$rel" \
     --server=127.0.0.1 --port="$port" --protocol=redis \
     --threads="$THREADS" --clients="$CLIENTS" --pipeline="$PIPELINE" \
-    --data-size="$VALUE_BYTES" \
+    "$SIZE_ARG" \
     --key-prefix="$KEY_PREFIX" --key-minimum="$KEY_MIN" --key-maximum="$KEY_MAX" \
     --print-percentiles=50,99,99.9 --hide-histogram \
     --json-out-file="/out/$rel/memtier.json" \
@@ -233,6 +255,7 @@ EOF
     die "memtier failed: $rel"
   fi
   server_snapshot "$target" "$RESULTS_DIR/$rel/server.after"
+  resp "$port" "INFO memory" > "$RESULTS_DIR/$rel/info_memory.after" || true
   # Key count after the step, where the server can report it.
   resp "$port" DBSIZE | head -n 1 > "$RESULTS_DIR/$rel/dbsize.after" || true
 }
@@ -288,7 +311,7 @@ write_env() {
     echo "server_cpus=$SERVER_CPUS client_cpus=$CLIENT_CPUS single_cpu(redis-1t)=$SINGLE_CPU"
     echo "threads: redis-1t_io=1 redis_io=$REDIS_IO_THREADS valkey_io=$VALKEY_IO_THREADS dragonfly=$DRAGONFLY_THREADS overkilldb=$OVERKILLDB_THREADS kevy=$KEVY_THREADS memtier=$THREADS"
     echo "workload: keys=$KEYS key_bytes=$KEY_BYTES value_bytes=$VALUE_BYTES ttl_seconds=$TTL_SECONDS conns=$CONNS pipeline=$PIPELINE duration=$DURATION warmup=$WARMUP runs=$RUNS"
-    echo "tests: $TESTS (incr_keys=$INCR_KEYS setnx_keys=$SETNX_KEYS setnx_px=$SETNX_PX)"
+    echo "tests: $TESTS (incr_keys=$INCR_KEYS setnx_keys=$SETNX_KEYS setnx_px=$SETNX_PX overwrite_sizes=$OVERWRITE_SIZES)"
     echo "targets: $TARGETS"
     echo "source: $(git -C "$BENCH_DIR" rev-parse HEAD 2>/dev/null || echo unknown)$(git -C "$BENCH_DIR" diff --quiet HEAD -- ../crates ../Cargo.toml ../Cargo.lock 2>/dev/null || echo ' +local changes')"
     echo "images:"
@@ -361,6 +384,17 @@ bench_target() {
       # is used up.
       setnx) command_step "$run" "$target" setnx "idm:" "$SETNX_KEYS" P \
                "SET okbench:probe x NX PX 1" "SET __key__ __data__ NX PX $SETNX_PX" ;;
+      # Pattern P, for another reason than in setnx: with R every connection
+      # would send the same key with the same size at nearly the same time, and
+      # all but the first of those writes would replace a value by one of equal
+      # size. With P a connection walks its own slice of the loaded keys again
+      # and again, and the size cycle shifts against the slice from one pass to
+      # the next, unless the slice is a multiple of the cycle.
+      overwrite)
+        [ $((OVERWRITE_SLICE % OVERWRITE_PERIOD)) -ne 0 ] \
+          || die "overwrite: $OVERWRITE_SLICE keys per connection is a multiple of the $OVERWRITE_PERIOD values of OVERWRITE_SIZES, so a key would get the same size on every pass; change KEYS, CLIENTS or THREADS"
+        SIZE_ARG="--data-size-list=$OVERWRITE_SIZES" VALUE_DESC="$OVERWRITE_SIZES" \
+          step "$run" "$target" overwrite --command="$SET_CMD" --command-key-pattern=P --test-time="$DURATION" ;;
       none)  ;; # load only, e.g. to measure memory at a larger KEYS
       *) die "unknown test '$test'" ;;
     esac

@@ -2,8 +2,9 @@
 
 Preliminary run of `overkilldb` (`main` at `eb651a2`), `valkey` and `dragonfly` on 2 server
 cores, on a MacBook (Apple M1 Pro) inside the Docker Desktop Linux VM. It is the
-source of the tables in the [top-level README](../../../README.md#preliminary-results-2026-12-21),
-which also lists what the numbers do and do not show.
+source of the tables under
+[Previous engine: preliminary results, 2026-12-21](../../../docs/benchmarks.md#previous-engine-preliminary-results-2026-12-21)
+in `docs/benchmarks.md`, which also lists what the numbers do and do not show.
 
 | Path | What it is |
 |---|---|

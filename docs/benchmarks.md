@@ -11,14 +11,472 @@ make baseline
 Published results, with the raw CSV behind every number, are in
 [`bench/baselines/`](../bench/baselines/).
 
-Two sets of results are published, and they are not from the same build:
+Three sets of results are published. All of them come from a laptop VM, not from real Linux
+hardware:
 
 | Results | Storage engine measured | Section |
 |---|---|---|
-| Throughput and latency | the previous, slab-based engine (build `eb651a2`); **not measured again** on the current engine | [Preliminary results, 2026-12-21](#preliminary-results-2026-12-21) |
+| Throughput and latency | the current, log-structured engine, next to the last build of the previous one | [Preliminary results, 2026-12-22](#preliminary-results-2026-12-22) |
+| Throughput and latency, earlier run | the previous, slab-based engine (build `eb651a2`) | [Previous engine: preliminary results, 2026-12-21](#previous-engine-preliminary-results-2026-12-21) |
 | Memory | the current, log-structured engine | [Memory](#memory) |
 
-## Preliminary results, 2026-12-21
+## Preliminary results, 2026-12-22
+
+**What this is:** a preliminary run of the current, log-structured storage engine inside the
+Docker Desktop Linux VM on an Apple M1 Pro laptop (Docker Desktop 24.0.6, kernel
+6.4.16-linuxkit, 8 vCPUs, 7.7 GB). Each server had 2 cores of the VM; memtier ran in the
+same VM on the 6 other cores and talked to the server over loopback. **It is a virtual
+machine on a laptop, with 2 server cores: these are preliminary figures, not results on real
+Linux hardware, and they will be replaced by such results.**
+
+**The laptop was in use during the run.** The run did not wait for an idle machine. The
+1-minute load average of the host at the start of an invocation was between 4.6 and 18.4
+(median 7.3), the host had 9.3 to 11.2 GB of swap in use, and a desktop session with
+browsers and development tools was running next to the VM. The run-to-run spread is
+accordingly large, up to 54% for ops/s in one cell, and it is given next to every figure.
+The figures are lower than those of [the run of 2026-12-21](#previous-engine-preliminary-results-2026-12-21),
+which waited for a quiet machine before each run: compare rows within this section, not
+across the two.
+
+Four rows were measured. The harness has more targets; only these are published here.
+
+| Row | What it is | Threads on its 2 cores |
+|---|---|---|
+| `overkilldb` | the current engine: `main` at `602316cc` (the `crates/` that `main` has since merge `ef1ab153`), release build | `--threads 2` |
+| `overkilldb-previous` | the previous, slab-based engine: `main` at `970aa877`, the last commit before that merge, release build | `--threads 2` |
+| `valkey` | 9.2.2 | `io-threads 2` |
+| `dragonfly` | v2.2.1 | `--proactor_threads=2` |
+
+### Method of this run
+
+| | |
+|---|---|
+| Keys | 1,000,000 loaded first, 16 bytes each, every key with a TTL (`SET key value EX 3600`) |
+| Values | 32 bytes, except in `overwrite` |
+| Client | memtier 2.6.2, 6 threads × 25 connections = 150 connections, on cores 2–7 of the VM |
+| Server | cores 0–1 of the VM, persistence off |
+| Pipeline 1 | 3 runs of 30 s per test |
+| Pipeline 16 | 3 runs of 15 s per test |
+| Figures | median of the 3 runs; spread = (max − min) / mean of the 3 runs |
+
+| Test | Command | Keys |
+|---|---|---|
+| `get` | `GET key` | random keys of the loaded set |
+| `set` | `SET key value EX 3600`, the value as long as the one it replaces | random keys of the loaded set |
+| `mixed` | `set` and `get`, 1:10 | random keys of the loaded set |
+| `incr` | `INCR key` | 1,000 counters |
+| `setnx` | `SET key value NX PX 60000` | new keys, out of a range of 10,000,000 |
+| `overwrite` | `SET key value EX 3600`, the value 20 to 430 bytes long (mean 112.5) and of another size on every write of a key | the loaded set, each connection walking its own slice |
+
+- **Every test ran in its own invocation of the harness**, on a fresh server with its own
+  load and a 5 s warm-up. In the run of 2026-12-21, `get`, `set`, `mixed` and `incr` shared
+  one server.
+- **The four rows were interleaved.** For each test the order was `overkilldb`,
+  `overkilldb-previous`, `valkey`, `dragonfly`, and that again for the second and the third
+  run, about one minute per invocation. The two OverkillDB builds were therefore measured
+  alternately, so that a slow change of the machine does not look like a difference between
+  the engines.
+- **Only the server differs between the two OverkillDB rows.** Both were built with the same
+  Dockerfile and run by the same harness, compose file and client; how the second build was
+  made is in [the README of the baseline directory](../bench/baselines/2026-12-22-docker-desktop-2c/README.md#how-the-two-builds-were-made).
+- `overwrite` is new in the harness; what it sends and why is under
+  [What is measured](../bench/README.md#what-is-measured).
+
+### Throughput
+
+**Pipeline 1** — ops/s, median of 3 runs of 30 s:
+
+|  | get | set | mixed | incr | setnx | overwrite |
+|---|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 338,831 | 316,048 | 338,015 | 347,289 | 293,070 | 315,397 |
+| `overkilldb-previous` | 326,757 | 331,266 | 344,351 | 347,849 | 301,330 | 320,870 |
+| `valkey` | 145,709 | 140,742 | 148,148 | 151,106 | 144,074 | 141,204 |
+| `dragonfly` | 243,369 | 208,501 | 239,187 | 241,823 | 197,495 | 208,955 |
+| `overkilldb` / `valkey` | 2.33 | 2.25 | 2.28 | 2.30 | 2.03 | 2.23 |
+| `overkilldb` / `dragonfly` | 1.39 | 1.52 | 1.41 | 1.44 | 1.48 | 1.51 |
+
+**Pipeline 16** — ops/s, median of 3 runs of 15 s:
+
+|  | get | set | mixed | incr | setnx | overwrite |
+|---|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 2,082,159 | 1,789,393 | 1,915,952 | 2,179,357 | 1,524,650 | 1,617,979 |
+| `overkilldb-previous` | 1,790,863 | 1,951,018 | 2,115,467 | 2,217,777 | 1,533,902 | 1,511,076 |
+| `valkey` | 1,719,962 | 1,423,955 | 1,711,424 | 1,772,472 | 785,798 | 1,194,318 |
+| `dragonfly` | 1,322,327 | 1,083,019 | 1,344,958 | 1,489,084 | 833,317 | 916,126 |
+| `overkilldb` / `valkey` | 1.21 | 1.26 | 1.12 | 1.23 | 1.94 | 1.35 |
+| `overkilldb` / `dragonfly` | 1.57 | 1.65 | 1.42 | 1.46 | 1.83 | 1.77 |
+
+Whether an order between the three servers can be read from this depends on whether their
+runs overlap. Two rows overlap when the ranges from the lowest to the highest of their 3
+runs have a value in common:
+
+| pipeline, test | order by median | first and second overlap | second and third overlap |
+|---|---:|---:|---:|
+| 1, get | `overkilldb` > `dragonfly` > `valkey` | no | no |
+| 1, set | `overkilldb` > `dragonfly` > `valkey` | no | no |
+| 1, mixed | `overkilldb` > `dragonfly` > `valkey` | no | no |
+| 1, incr | `overkilldb` > `dragonfly` > `valkey` | no | no |
+| 1, setnx | `overkilldb` > `dragonfly` > `valkey` | no | no |
+| 1, overwrite | `overkilldb` > `dragonfly` > `valkey` | no | no |
+| 16, get | `overkilldb` > `valkey` > `dragonfly` | yes | no |
+| 16, set | `overkilldb` > `valkey` > `dragonfly` | no | no |
+| 16, mixed | `overkilldb` > `valkey` > `dragonfly` | no | no |
+| 16, incr | `overkilldb` > `valkey` > `dragonfly` | no | no |
+| 16, setnx | `overkilldb` > `dragonfly` > `valkey` | no | yes |
+| 16, overwrite | `overkilldb` > `valkey` > `dragonfly` | yes | no |
+
+- **`overkilldb` has the highest median in all 12 cells.** In 10 of them its slowest run is
+  faster than the fastest run of both other servers.
+- **In two cells it cannot be ranked against `valkey`:** `get` and `overwrite` at pipeline
+  16, where the runs overlap. Its slowest `get` run there (1,627,269 ops/s) is below the
+  median of `valkey` (1,719,962), and its slowest `overwrite` run (960,128) is below every
+  run of `valkey`.
+- **`valkey` and `dragonfly` cannot be ranked on `setnx` at pipeline 16**, where their runs
+  overlap. At pipeline 1 `dragonfly` is ahead of `valkey` in every test, at pipeline 16
+  `valkey` is ahead of `dragonfly` in the other five.
+- The ratios in the two tables are ratios of medians. Where the spread of a row is 20% or
+  more (see the full tables) the ratio is not known to better than that.
+
+### Current engine against previous engine
+
+ops/s of `overkilldb` against `overkilldb-previous`, per test. "runs" is the lowest and the
+highest of the 3 runs, with the spread in parentheses:
+
+| pipeline, test | current ops/s | previous ops/s | difference | current, runs (spread) | previous, runs (spread) | runs overlap |
+|---|---:|---:|---:|---:|---:|---:|
+| 1, get | 338,831 | 326,757 | +3.7% | 282,484 to 354,950 (22.3%) | 296,960 to 347,119 (15.5%) | yes |
+| 1, set | 316,048 | 331,266 | -4.6% | 302,256 to 324,849 (7.2%) | 291,264 to 333,925 (13.4%) | yes |
+| 1, mixed | 338,015 | 344,351 | -1.8% | 330,298 to 350,046 (5.8%) | 330,414 to 351,927 (6.3%) | yes |
+| 1, incr | 347,289 | 347,849 | -0.2% | 344,403 to 353,980 (2.7%) | 340,354 to 348,329 (2.3%) | yes |
+| 1, setnx | 293,070 | 301,330 | -2.7% | 287,808 to 313,803 (8.7%) | 297,936 to 311,681 (4.5%) | yes |
+| 1, overwrite | 315,397 | 320,870 | -1.7% | 311,420 to 316,295 (1.6%) | 313,648 to 323,410 (3.1%) | yes |
+| 16, get | 2,082,159 | 1,790,863 | +16.3% | 1,627,269 to 2,084,034 (23.7%) | 1,596,172 to 1,941,752 (19.5%) | yes |
+| 16, set | 1,789,393 | 1,951,018 | -8.3% | 1,674,804 to 1,861,955 (10.5%) | 1,593,419 to 2,000,334 (22.0%) | yes |
+| 16, mixed | 1,915,952 | 2,115,467 | -9.4% | 1,757,390 to 2,147,867 (20.1%) | 2,044,530 to 2,124,187 (3.8%) | yes |
+| 16, incr | 2,179,357 | 2,217,777 | -1.7% | 2,167,325 to 2,190,913 (1.1%) | 2,214,876 to 2,239,729 (1.1%) | **no** |
+| 16, setnx | 1,524,650 | 1,533,902 | -0.6% | 1,494,597 to 1,529,581 (2.3%) | 1,467,558 to 1,553,205 (5.6%) | yes |
+| 16, overwrite | 1,617,979 | 1,511,076 | +7.1% | 960,128 to 1,618,117 (47.0%) | 821,663 to 1,520,207 (54.4%) | yes |
+
+- **In 11 of 12 cells the runs of the two engines overlap:** the difference of the medians
+  is inside the run-to-run spread, and this run does not show a difference between the
+  engines there.
+- **`incr` at pipeline 16 is the exception: the current engine is 1.7% slower, and the runs
+  do not overlap** (2,167,325 to 2,190,913 against 2,214,876 to 2,239,729 ops/s). It is 3
+  runs per engine in the quietest cell of the table. The cause was not looked for.
+- **The median of the current engine is lower in 9 of the 12 cells:** at pipeline 1 in
+  `set` (−4.6%), `mixed` (−1.8%), `incr` (−0.2%), `setnx` (−2.7%) and `overwrite` (−1.7%),
+  at pipeline 16 in `set` (−8.3%), `mixed` (−9.4%), `incr` (−1.7%) and `setnx` (−0.6%). It
+  is higher in `get` at both depths (+3.7%, +16.3%) and in `overwrite` at pipeline 16
+  (+7.1%). With spreads of up to 54%, most of these cells could not show a difference of
+  less than 10 to 20%; nine lower medians out of twelve suggest a small cost of the new
+  engine on writes and do not establish one.
+- **At pipeline 1 both builds may be held back by the client** (see
+  [below](#how-to-read-these-results)), which would hide a difference between them.
+
+The same for p99.9 latency, in ms:
+
+| pipeline, test | current | previous | current, runs | previous, runs | runs overlap |
+|---|---:|---:|---:|---:|---:|
+| 1, get | 3.807 | 5.183 | 2.879 to 7.775 | 3.183 to 6.143 | yes |
+| 1, set | 4.351 | 3.439 | 3.887 to 6.303 | 3.295 to 6.527 | yes |
+| 1, mixed | 3.391 | 3.071 | 2.127 to 3.647 | 2.671 to 5.151 | yes |
+| 1, incr | 2.511 | 2.671 | 2.287 to 2.735 | 2.559 to 2.847 | yes |
+| 1, setnx | 3.967 | 3.007 | 2.351 to 4.479 | 2.559 to 3.711 | yes |
+| 1, overwrite | 2.799 | 2.767 | 2.799 to 3.199 | 2.671 to 2.847 | yes |
+| 16, get | 6.015 | 12.159 | 5.695 to 9.599 | 7.711 to 19.327 | yes |
+| 16, set | 8.127 | 10.879 | 6.751 to 15.999 | 6.111 to 19.967 | yes |
+| 16, mixed | 8.383 | 3.663 | 3.551 to 22.783 | 3.503 to 5.087 | yes |
+| 16, incr | 5.247 | 6.303 | 4.639 to 6.079 | 3.919 to 6.847 | yes |
+| 16, setnx | 6.367 | 6.591 | 5.663 to 7.199 | 6.111 to 6.815 | yes |
+| 16, overwrite | 6.879 | 6.687 | 5.727 to 24.319 | 5.279 to 60.415 | yes |
+
+The runs overlap in every cell: no difference in tail latency between the engines can be
+read from this run.
+
+### Overwrites with changing value size
+
+`overwrite` is the one test here in which the log-structured engine has to clean. A `SET`
+that replaces a value by one of the same length is written over the old entry; in this test
+every write of a key has another length, so every write is appended to the log and leaves
+the old entry behind as dead bytes, which the cleaner has to reclaim on the same threads
+that serve the requests. The slab engine frees the old item and allocates the new one in
+another size class.
+
+Throughput is in the tables above: at pipeline 1 the current engine did 315,397 ops/s
+against 320,870 for the previous one (−1.7%), at pipeline 16 1,617,979 against 1,511,076
+(+7.1%), and the runs overlap at both depths. **This run shows no cost of the cleaner in
+throughput or in p99.9 that is larger than the run-to-run spread.**
+
+Memory of the two builds, and for the current engine the counters of the log from
+`INFO memory`, before and after each run of the test:
+
+| pipeline | build | run | ops/s | RSS after MB | RSS peak MB | live MB before | dead MB before | segments before | dead / log before | live MB after | dead MB after | segments after | dead / log after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | `overkilldb` | p1-overwrite-r1-log | 315,397 | 198 | 198 | 64.0 | 0.0 | 62 | 0.0% | 144.5 | 36.9 | 176 | 20.0% |
+| 1 | `overkilldb` | p1-overwrite-r2-log | 316,295 | 199 | 199 | 64.0 | 0.0 | 62 | 0.0% | 144.5 | 36.7 | 176 | 19.9% |
+| 1 | `overkilldb` | p1-overwrite-r3-log | 311,420 | 199 | 199 | 64.0 | 0.0 | 62 | 0.0% | 144.5 | 36.5 | 176 | 19.8% |
+| 1 | `overkilldb-previous` | p1-overwrite-r1-slab | 313,648 | 180 | 184 |  |  |  |  |  |  |  |  |
+| 1 | `overkilldb-previous` | p1-overwrite-r2-slab | 323,410 | 179 | 185 |  |  |  |  |  |  |  |  |
+| 1 | `overkilldb-previous` | p1-overwrite-r3-slab | 320,870 | 182 | 185 |  |  |  |  |  |  |  |  |
+| 16 | `overkilldb` | p16-overwrite-r1-log | 960,128 | 218 | 220 | 64.0 | 0.0 | 62 | 0.0% | 144.5 | 35.9 | 176 | 19.4% |
+| 16 | `overkilldb` | p16-overwrite-r2-log | 1,618,117 | 214 | 216 | 64.0 | 0.0 | 62 | 0.0% | 144.5 | 37.2 | 177 | 20.0% |
+| 16 | `overkilldb` | p16-overwrite-r3-log | 1,617,979 | 213 | 215 | 64.0 | 0.0 | 62 | 0.0% | 144.5 | 37.2 | 177 | 20.0% |
+| 16 | `overkilldb-previous` | p16-overwrite-r1-slab | 821,663 | 198 | 198 |  |  |  |  |  |  |  |  |
+| 16 | `overkilldb-previous` | p16-overwrite-r2-slab | 1,520,207 | 194 | 194 |  |  |  |  |  |  |  |  |
+| 16 | `overkilldb-previous` | p16-overwrite-r3-slab | 1,511,076 | 199 | 199 |  |  |  |  |  |  |  |  |
+
+`live` and `dead` are `log_live_bytes` and `log_dead_bytes` in 10^6 bytes. The log holds
+`log_segments` × 1 MiB. RSS is in MiB.
+
+- **The dead bytes ended at 19.4 to 20.0% of the log in all six runs**, which is the fifth
+  at which the cleaner starts. The log did not grow past it: 176 or 177 segments at the end
+  of every run, for 144.5 MB of live data.
+- **The log reclaimed 7 to 19 times its final size during a run.** By calculation the test
+  appended about 1.4 GB at pipeline 1 and 2.1 to 3.5 GB at pipeline 16 (writes × the mean
+  entry of 144.5 bytes) to a log that ended at 176 MiB.
+- **The current engine held more memory than the previous one in this test:** 198 to 199
+  MiB of RSS against 179 to 182 at pipeline 1, and 213 to 218 against 194 to 199 at
+  pipeline 16; by the medians 11% and 8% more. The log tolerates dead bytes of up to a
+  fifth of its size, 36 to 37 MB here, which is more than that difference.
+- No run ended with an error reply, a stall or a server that kept growing.
+
+What this test does not show:
+
+- **How much the cleaner copied is not known.** The server reports no counter for it. A log
+  segment in which everything has died is released without any copying, and this test is
+  kind to that: each connection rewrites its slice of the keys in the same order again and
+  again, so entries die in roughly the order they were written and the dead bytes are
+  concentrated in the oldest segments. Overwrites in random order, where a cleaned segment
+  is still mostly live, are the expensive case and were **not measured**: with an arbitrary
+  command memtier gives every connection the same random key sequence, so such a test would
+  write each key 150 times in a row with the same size.
+- **The tests are 30 s and 15 s long**, on 1,000,000 keys. Nothing here says what happens
+  over hours or with a log of many gigabytes.
+- **Run 1 at pipeline 16 was about 40% slower than runs 2 and 3 for both OverkillDB
+  builds** (960,128 and 821,663 ops/s against about 1.6 and 1.5 million), in two
+  invocations one minute apart, while the `valkey` and `dragonfly` runs that followed were
+  not. The current engine was evenly slow over its 15 s; the previous one dropped to 3% of
+  its rate for one second. The host's load average rose from 5.5 to 10 during the first of
+  the two. The cause was not determined; the medians are those of runs 2 and 3.
+
+### Full tables
+
+Per test: ops/s and latency as the median of 3 runs, the spread of ops/s and of p99.9, the
+CPU the server used in cores (of 2), and the CPU memtier used as a share of its 6 cores.
+
+**Pipeline 1, `get`:**
+
+|  | ops/s | ops/s spread | p50 ms | p99 ms | p99.9 ms | p99.9 spread | server CPU (cores) | client CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 338,831 | 22.3% | 0.407 | 1.231 | 3.807 | 102% | 1.91 | 74% |
+| `overkilldb-previous` | 326,757 | 15.5% | 0.423 | 1.527 | 5.183 | 61% | 1.88 | 74% |
+| `valkey` | 145,709 | 13.4% | 0.983 | 1.951 | 7.231 | 110% | 1.98 | 28% |
+| `dragonfly` | 243,369 | 2.2% | 0.607 | 1.191 | 2.239 | 39% | 1.97 | 55% |
+
+**Pipeline 1, `set`:**
+
+|  | ops/s | ops/s spread | p50 ms | p99 ms | p99.9 ms | p99.9 spread | server CPU (cores) | client CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 316,048 | 7.2% | 0.431 | 1.487 | 4.351 | 50% | 1.89 | 73% |
+| `overkilldb-previous` | 331,266 | 13.4% | 0.415 | 1.343 | 3.439 | 73% | 1.89 | 73% |
+| `valkey` | 140,742 | 4.1% | 1.007 | 2.239 | 8.319 | 14% | 1.98 | 28% |
+| `dragonfly` | 208,501 | 6.9% | 0.663 | 1.967 | 7.615 | 10% | 1.91 | 50% |
+
+**Pipeline 1, `mixed`:**
+
+|  | ops/s | ops/s spread | p50 ms | p99 ms | p99.9 ms | p99.9 spread | server CPU (cores) | client CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 338,015 | 5.8% | 0.407 | 1.351 | 3.391 | 50% | 1.90 | 74% |
+| `overkilldb-previous` | 344,351 | 6.3% | 0.407 | 1.279 | 3.071 | 68% | 1.92 | 76% |
+| `valkey` | 148,148 | 1.9% | 0.991 | 1.495 | 3.599 | 24% | 1.99 | 28% |
+| `dragonfly` | 239,187 | 8.3% | 0.599 | 1.471 | 3.647 | 82% | 1.94 | 55% |
+
+**Pipeline 1, `incr`:**
+
+|  | ops/s | ops/s spread | p50 ms | p99 ms | p99.9 ms | p99.9 spread | server CPU (cores) | client CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 347,289 | 2.7% | 0.407 | 1.151 | 2.511 | 18% | 1.92 | 76% |
+| `overkilldb-previous` | 347,849 | 2.3% | 0.407 | 1.207 | 2.671 | 11% | 1.93 | 76% |
+| `valkey` | 151,106 | 3.5% | 0.967 | 1.495 | 4.191 | 108% | 1.98 | 28% |
+| `dragonfly` | 241,823 | 2.5% | 0.591 | 1.303 | 3.231 | 19% | 1.95 | 54% |
+
+**Pipeline 1, `setnx`:**
+
+|  | ops/s | ops/s spread | p50 ms | p99 ms | p99.9 ms | p99.9 spread | server CPU (cores) | client CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 293,070 | 8.7% | 0.471 | 1.415 | 3.967 | 59% | 1.93 | 68% |
+| `overkilldb-previous` | 301,330 | 4.5% | 0.471 | 1.263 | 3.007 | 37% | 1.94 | 70% |
+| `valkey` | 144,074 | 0.9% | 1.007 | 1.871 | 5.183 | 42% | 1.99 | 27% |
+| `dragonfly` | 197,495 | 4.1% | 0.719 | 1.791 | 4.159 | 41% | 1.96 | 47% |
+
+**Pipeline 1, `overwrite`:**
+
+|  | ops/s | ops/s spread | p50 ms | p99 ms | p99.9 ms | p99.9 spread | server CPU (cores) | client CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 315,397 | 1.6% | 0.455 | 1.175 | 2.799 | 14% | 1.94 | 71% |
+| `overkilldb-previous` | 320,870 | 3.1% | 0.447 | 1.215 | 2.767 | 6% | 1.93 | 73% |
+| `valkey` | 141,204 | 0.8% | 1.039 | 1.695 | 4.351 | 13% | 1.99 | 27% |
+| `dragonfly` | 208,955 | 5.5% | 0.695 | 1.487 | 3.503 | 44% | 1.96 | 48% |
+
+**Pipeline 16, `get`:**
+
+|  | ops/s | ops/s spread | p50 ms | p99 ms | p99.9 ms | p99.9 spread | server CPU (cores) | client CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 2,082,159 | 23.7% | 1.087 | 3.007 | 6.015 | 55% | 1.84 | 61% |
+| `overkilldb-previous` | 1,790,863 | 19.5% | 1.143 | 5.183 | 12.159 | 89% | 1.76 | 58% |
+| `valkey` | 1,719,962 | 16.1% | 1.335 | 3.167 | 6.463 | 66% | 1.97 | 33% |
+| `dragonfly` | 1,322,327 | 18.4% | 1.663 | 4.287 | 9.407 | 54% | 1.92 | 30% |
+
+**Pipeline 16, `set`:**
+
+|  | ops/s | ops/s spread | p50 ms | p99 ms | p99.9 ms | p99.9 spread | server CPU (cores) | client CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 1,789,393 | 10.5% | 1.255 | 3.839 | 8.127 | 90% | 1.78 | 60% |
+| `overkilldb-previous` | 1,951,018 | 22.0% | 1.151 | 3.375 | 10.879 | 112% | 1.83 | 64% |
+| `valkey` | 1,423,955 | 0.6% | 1.607 | 3.295 | 8.383 | 18% | 1.97 | 31% |
+| `dragonfly` | 1,083,019 | 2.9% | 2.095 | 4.479 | 9.343 | 51% | 1.95 | 27% |
+
+**Pipeline 16, `mixed`:**
+
+|  | ops/s | ops/s spread | p50 ms | p99 ms | p99.9 ms | p99.9 spread | server CPU (cores) | client CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 1,915,952 | 20.1% | 1.183 | 2.991 | 8.383 | 166% | 1.83 | 57% |
+| `overkilldb-previous` | 2,115,467 | 3.8% | 1.103 | 2.255 | 3.663 | 39% | 1.90 | 68% |
+| `valkey` | 1,711,424 | 1.7% | 1.383 | 1.903 | 3.855 | 35% | 1.98 | 36% |
+| `dragonfly` | 1,344,958 | 3.9% | 1.679 | 3.343 | 6.143 | 47% | 1.96 | 32% |
+
+**Pipeline 16, `incr`:**
+
+|  | ops/s | ops/s spread | p50 ms | p99 ms | p99.9 ms | p99.9 spread | server CPU (cores) | client CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 2,179,357 | 1.1% | 1.063 | 2.223 | 5.247 | 27% | 1.87 | 65% |
+| `overkilldb-previous` | 2,217,777 | 1.1% | 1.039 | 2.191 | 6.303 | 51% | 1.89 | 68% |
+| `valkey` | 1,772,472 | 2.7% | 1.327 | 1.919 | 4.735 | 81% | 1.98 | 34% |
+| `dragonfly` | 1,489,084 | 1.0% | 1.519 | 3.007 | 4.991 | 25% | 1.96 | 32% |
+
+**Pipeline 16, `setnx`:**
+
+|  | ops/s | ops/s spread | p50 ms | p99 ms | p99.9 ms | p99.9 spread | server CPU (cores) | client CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 1,524,650 | 2.3% | 1.527 | 3.199 | 6.367 | 24% | 1.90 | 51% |
+| `overkilldb-previous` | 1,533,902 | 5.6% | 1.511 | 3.279 | 6.591 | 11% | 1.90 | 53% |
+| `valkey` | 785,798 | 10.4% | 2.495 | 13.183 | 36.863 | 25% | 1.98 | 19% |
+| `dragonfly` | 833,317 | 7.8% | 2.575 | 7.807 | 19.199 | 62% | 1.95 | 22% |
+
+**Pipeline 16, `overwrite`:**
+
+|  | ops/s | ops/s spread | p50 ms | p99 ms | p99.9 ms | p99.9 spread | server CPU (cores) | client CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 1,617,979 | 47.0% | 1.439 | 3.023 | 6.879 | 151% | 1.90 | 56% |
+| `overkilldb-previous` | 1,511,076 | 54.4% | 1.559 | 3.263 | 6.687 | 229% | 1.87 | 51% |
+| `valkey` | 1,194,318 | 3.4% | 1.959 | 3.279 | 8.127 | 37% | 1.98 | 27% |
+| `dragonfly` | 916,126 | 1.3% | 2.463 | 5.215 | 11.391 | 40% | 1.95 | 24% |
+
+### Tail latency
+
+p99.9 of the three servers in ms: the median, and in parentheses the lowest and the highest
+of the 3 runs. The last column names a server only where its highest run is below the lowest
+run of both others:
+
+| pipeline, test | `overkilldb` | `valkey` | `dragonfly` | lowest in every run |
+|---|---:|---:|---:|---:|
+| 1, get | 3.807 (2.879 to 7.775) | 7.231 (5.855 to 16.895) | 2.239 (2.031 to 2.975) | none |
+| 1, set | 4.351 (3.887 to 6.303) | 8.319 (7.871 to 9.087) | 7.615 (7.007 to 7.775) | `overkilldb` |
+| 1, mixed | 3.391 (2.127 to 3.647) | 3.599 (3.071 to 3.919) | 3.647 (2.623 to 5.983) | none |
+| 1, incr | 2.511 (2.287 to 2.735) | 4.191 (2.927 to 8.575) | 3.231 (3.183 to 3.823) | `overkilldb` |
+| 1, setnx | 3.967 (2.351 to 4.479) | 5.183 (4.799 to 7.231) | 4.159 (3.519 to 5.311) | none |
+| 1, overwrite | 2.799 (2.799 to 3.199) | 4.351 (3.935 to 4.479) | 3.503 (3.487 to 5.311) | `overkilldb` |
+| 16, get | 6.015 (5.695 to 9.599) | 6.463 (6.015 to 11.199) | 9.407 (7.455 to 12.799) | none |
+| 16, set | 8.127 (6.751 to 15.999) | 8.383 (8.127 to 9.727) | 9.343 (8.895 to 14.399) | none |
+| 16, mixed | 8.383 (3.551 to 22.783) | 3.855 (3.471 to 4.895) | 6.143 (5.119 to 8.191) | none |
+| 16, incr | 5.247 (4.639 to 6.079) | 4.735 (2.943 to 6.847) | 4.991 (4.127 to 5.311) | none |
+| 16, setnx | 6.367 (5.663 to 7.199) | 36.863 (30.463 to 39.423) | 19.199 (12.095 to 23.423) | `overkilldb` |
+| 16, overwrite | 6.879 (5.727 to 24.319) | 8.127 (6.271 to 9.215) | 11.391 (10.303 to 15.231) | none |
+
+**Tail latency cannot be ranked from this run**, as in the run of 2026-12-21. In 8 of the 12
+cells the runs of the server with the lowest median overlap with those of another server.
+In the other 4 the gap rests on 3 runs of 15 or 30 s on a machine whose p99.9 moved by up to
+229% between runs of the same row. Where `overkilldb` does not have the lowest median: `get` at pipeline 1
+(`dragonfly` 2.239 ms against 3.807), `mixed` at pipeline 16 (`valkey` 3.855 and `dragonfly`
+6.143 against 8.383, with one `overkilldb` run at 22.783 ms) and `incr` at pipeline 16
+(`valkey` 4.735 and `dragonfly` 4.991 against 5.247).
+
+### Client CPU
+
+The CPU memtier used, as a share of its 6 cores: the lowest and the highest test of a row
+by median, and the highest single run. The figure per test is in the full tables.
+
+|  | pipeline 1, medians | pipeline 1, highest run | pipeline 16, medians | pipeline 16, highest run |
+|---|---:|---:|---:|---:|
+| `overkilldb` | 68% to 76% | 77% | 51% to 65% | 70% |
+| `overkilldb-previous` | 70% to 76% | 77% | 51% to 68% | 68% |
+| `valkey` | 27% to 28% | 29% | 19% to 36% | 36% |
+| `dragonfly` | 47% to 55% | 55% | 22% to 32% | 33% |
+
+### How to read these results
+
+- **It is a laptop VM under desktop load.** The VM's cores are host threads that macOS
+  schedules over 6 performance and 2 efficiency cores, client and server share one kernel
+  and the loopback path, and other processes competed for the same cores throughout. The
+  load average and the swap in use of every invocation are in `env.txt` of the baseline
+  directory.
+- **Three runs per cell.** A median of three says little about a distribution; the spread
+  columns show how far the three were apart, not a confidence interval.
+- **The `overkilldb` and `overkilldb-previous` rows may be limited by the client.** No row
+  reached the 85% of client CPU at which the harness warns that the client is the
+  bottleneck (table under [Client CPU](#client-cpu)). The two OverkillDB rows at pipeline 1
+  are the closest, at 68 to 76% (highest run 77%), and at pipeline 16 they reach 51 to 68%
+  (highest run 70%). If the client was the limit there,
+  those rows measure memtier as much as the server, the ratios to the other two servers
+  understate the difference, and a difference between the two engines would be hidden. The
+  `valkey` and `dragonfly` rows stayed at 19 to 55%.
+- **Only 2 server cores were measured.** Nothing here says how any of the three scales.
+- **The key pattern is cache-friendly for every server.** memtier gives every connection
+  the same random key sequence, so in `get`, `set`, `mixed` and `incr` all 150 connections
+  ask for the same keys at nearly the same time. It is the same for each server, and it
+  raises the absolute numbers.
+- **`setnx` at pipeline 16 is weaker evidence than at pipeline 1.** In 15 s each server
+  completed more commands than the 10,000,000 keys the test writes into, so part of the
+  commands found a key that already existed: by calculation 55 to 57% for both OverkillDB
+  builds, 13 to 21% for `valkey` and 17 to 24% for `dragonfly`. The mix therefore differs
+  between the rows. At pipeline 1 no server reached the end of the key range.
+- **This is not a like-for-like product comparison.** OverkillDB implements strings, expiry
+  and counters only; Valkey and Dragonfly are complete products.
+- **Configuration.** Every server ran with persistence off. Thread settings are those in
+  [`bench/docker-compose.yml`](../bench/docker-compose.yml) and are explained in
+  [`bench/README.md`](../bench/README.md#targets-and-their-thread-configuration). No better
+  Valkey setting was found for 2 cores in this VM; see
+  [the tuning notes](../bench/README.md#tuning-the-incumbents).
+- **memtier's maximum latency is not usable.** In 46 of the 288 rows of the two CSV files
+  (load steps included) the maximum is pinned at memtier's histogram ceiling, as described
+  in [`bench/README.md`](../bench/README.md#what-is-measured). The percentiles are not
+  affected.
+- **Checks that passed in every invocation:** `DBSIZE` was 1,000,000 after each load, and
+  `get` had no misses.
+
+### Reproducing this run
+
+The commands, the order of the invocations and how the build of the previous engine was
+made are in
+[the README of the baseline directory](../bench/baselines/2026-12-22-docker-desktop-2c/README.md#how-the-run-was-made).
+For one server and one test:
+
+```sh
+TARGETS=overkilldb RUNS=1 TESTS=overwrite PIPELINE=16 DURATION=15 ./bench/run.sh
+```
+
+`run.sh` builds OverkillDB from the checkout it is run in. Every figure of this section can
+be computed again from the committed files, without a run:
+
+```sh
+python3 bench/baselines/2026-12-22-docker-desktop-2c/tables.py
+```
+
+Data: [`bench/baselines/2026-12-22-docker-desktop-2c/`](../bench/baselines/2026-12-22-docker-desktop-2c/)
+(`results.csv`, `summary.md`, `env.txt` and the `INFO memory` replies per pipeline depth).
+How the harness measures: [`bench/README.md`](../bench/README.md).
+
+## Previous engine: preliminary results, 2026-12-21
 
 **What this is:** a preliminary run inside the Docker Desktop Linux VM on an Apple M1 Pro
 laptop. Each server had 2 cores of the VM; memtier ran in the same VM on 6 other cores and
@@ -28,10 +486,11 @@ published here.
 
 **These numbers were measured on the previous storage engine, which kept items in a slab
 allocator (build `eb651a2`). The storage engine has since been replaced by a log-structured
-one, and the throughput and latency measurements have not been repeated on it:** nothing in
-this section says how the current engine performs. Its memory use has been measured
-separately; those figures are under [Memory](#memory), and the memory table of this section
-is kept only as part of this run.
+one:** nothing in this section says how the current engine performs. Its throughput and
+latency are under [Preliminary results, 2026-12-22](#preliminary-results-2026-12-22), where
+the previous engine was measured again next to it, and its memory use is under
+[Memory](#memory). This section is kept as the record of the earlier run, and its memory
+table only as part of that run.
 
 | Server | Version | Threads on its 2 cores |
 |---|---|---|
@@ -128,8 +587,9 @@ OverkillDB runs range from 1.527 to 1.903 ms.
   there was not determined; see [the tuning notes](../bench/README.md#tuning-the-incumbents).
 - **The build measured is older than `main`.** It has the previous, slab-based storage
   engine, and predates the log-structured one, snapshots, `DBSIZE`, `INFO` and the output
-  buffer limits. The throughput and latency of `main` have not been measured again; its
-  memory has, under [Memory](#memory).
+  buffer limits. The throughput and latency of `main` are under
+  [Preliminary results, 2026-12-22](#preliminary-results-2026-12-22), its memory under
+  [Memory](#memory).
 
 ### Reproducing
 
@@ -461,9 +921,11 @@ one after the other within each part of the suite, not interleaved.
   75.3). The engine's own figure agrees with the layout computed under
   [Bytes per key](architecture.md#bytes-per-key); what the remainder consists of was not
   broken down.
-- **There is no overwrite workload.** Every cell is a load, and in the churn part a delete
-  and another load. What the cleaner costs, in memory or in time, under sustained
-  overwrites with values of other sizes was not measured.
+- **There is no overwrite workload in the memory suite.** Every cell is a load, and in the
+  churn part a delete and another load. A first measurement of sustained overwrites with
+  values of other sizes, 15 and 30 s long, is under
+  [Overwrites with changing value size](#overwrites-with-changing-value-size); what the
+  cleaner costs when keys are overwritten in random order was not measured.
 - **The limits of an RSS difference apply:** allocator slack, memory that first becomes
   resident during the load (buffers of 100 connections, per-thread caches), and pages the
   host has swapped out are all inside or outside the figure in ways the suite cannot

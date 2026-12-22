@@ -145,77 +145,88 @@ in [docs/commands.md](docs/commands.md#usage-patterns).
 
 ## Performance
 
-Two sets of results are published, and they are not from the same
-build. **Throughput and latency** were measured on the previous storage
-engine and have not been measured again on the current one.
-**Memory** was measured on the current, log-structured engine. Both
-come from a laptop VM, not from real Linux hardware.
+Throughput, latency and memory have been measured on the current,
+log-structured storage engine. All of it comes from a laptop VM, not
+from real Linux hardware.
 
-### Preliminary results, 2026-12-21
+### Preliminary results, 2026-12-22
 
 A preliminary run inside the Docker Desktop Linux VM on an Apple M1 Pro
-laptop. **It is not a result on real Linux hardware and will be
-replaced by one.**
+laptop, with 2 cores of the VM per server. **It is a virtual machine on
+a laptop that was in use during the run, not a result on real Linux
+hardware, and it will be replaced by one.**
 
-**These throughput numbers were measured on the previous storage
-engine, which kept items in a slab allocator (build `eb651a2`). The
-storage engine has since been replaced by a log-structured one, and
-throughput and latency have not been measured again on it:** nothing
-in this section says how the current engine performs. How much memory
-the current engine uses is under [Memory](#memory-2026-12-21) below.
-
-Each server had 2 cores of the VM; memtier ran in
-the same VM on 6 other cores and talked to the server over loopback.
-The workload is 1,000,000 keys loaded first (16-byte keys, 32-byte
-values, every key with a TTL), then 150 connections; every number is
-the median over the runs. Versions, thread settings, the tests, tail
-latency and every caveat are in
-[docs/benchmarks.md](docs/benchmarks.md); the raw data is in
-[`bench/baselines/2026-12-21-docker-desktop-2c/`](bench/baselines/2026-12-21-docker-desktop-2c/).
+memtier ran in the same VM on 6 other cores and talked to the server
+over loopback. The workload is 1,000,000 keys loaded first (16-byte
+keys, 32-byte values, every key with a TTL), then 150 connections.
+`overwrite` replaces the values by values of 20 to 430 bytes, another
+size on every write of a key. Every number is the median of 3 runs.
+Versions, thread settings, latency, the spread of every figure and every
+caveat are in
+[docs/benchmarks.md](docs/benchmarks.md#preliminary-results-2026-12-22);
+the raw data is in
+[`bench/baselines/2026-12-22-docker-desktop-2c/`](bench/baselines/2026-12-22-docker-desktop-2c/).
 
 Pipeline 1, ops/s (3 runs of 30 s per test):
 
-| | get | set | mixed | incr | setnx |
-|---|---:|---:|---:|---:|---:|
-| `overkilldb` | 369,099 | 363,862 | 367,959 | 361,742 | 326,105 |
-| `valkey` 9.2.2 | 154,834 | 150,421 | 152,190 | 155,750 | 150,803 |
-| `dragonfly` v2.2.1 | 245,441 | 232,937 | 239,085 | 247,713 | 207,053 |
-| `overkilldb` / `valkey` | 2.38 | 2.42 | 2.42 | 2.32 | 2.16 |
-| `overkilldb` / `dragonfly` | 1.50 | 1.56 | 1.54 | 1.46 | 1.57 |
+| | get | set | mixed | incr | setnx | overwrite |
+|---|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 338,831 | 316,048 | 338,015 | 347,289 | 293,070 | 315,397 |
+| `valkey` 9.2.2 | 145,709 | 140,742 | 148,148 | 151,106 | 144,074 | 141,204 |
+| `dragonfly` v2.2.1 | 243,369 | 208,501 | 239,187 | 241,823 | 197,495 | 208,955 |
+| `overkilldb` / `valkey` | 2.33 | 2.25 | 2.28 | 2.30 | 2.03 | 2.23 |
+| `overkilldb` / `dragonfly` | 1.39 | 1.52 | 1.41 | 1.44 | 1.48 | 1.51 |
 
-Pipeline 16, ops/s (2 runs of 15 s per test):
+Pipeline 16, ops/s (3 runs of 15 s per test):
 
-| | get | set | mixed | incr | setnx |
-|---|---:|---:|---:|---:|---:|
-| `overkilldb` | 2,364,989 | 2,205,749 | 2,321,392 | 2,373,025 | 1,640,942 |
-| `valkey` 9.2.2 | 1,795,818 | 1,470,876 | 1,693,830 | 1,777,146 | 932,201 |
-| `dragonfly` v2.2.1 | 1,448,329 | 1,145,853 | 1,358,895 | 1,505,686 | 917,696 |
-| `overkilldb` / `valkey` | 1.32 | 1.50 | 1.37 | 1.34 | 1.76 |
-| `overkilldb` / `dragonfly` | 1.63 | 1.92 | 1.71 | 1.58 | 1.79 |
+| | get | set | mixed | incr | setnx | overwrite |
+|---|---:|---:|---:|---:|---:|---:|
+| `overkilldb` | 2,082,159 | 1,789,393 | 1,915,952 | 2,179,357 | 1,524,650 | 1,617,979 |
+| `valkey` 9.2.2 | 1,719,962 | 1,423,955 | 1,711,424 | 1,772,472 | 785,798 | 1,194,318 |
+| `dragonfly` v2.2.1 | 1,322,327 | 1,083,019 | 1,344,958 | 1,489,084 | 833,317 | 916,126 |
+| `overkilldb` / `valkey` | 1.21 | 1.26 | 1.12 | 1.23 | 1.94 | 1.35 |
+| `overkilldb` / `dragonfly` | 1.57 | 1.65 | 1.42 | 1.46 | 1.83 | 1.77 |
 
 Read these numbers with their limits:
 
-- **The `overkilldb` rows may be limited by the client.** On those rows
-  memtier used 73–80% of its CPU at pipeline 1 and 55–73% at pipeline
-  16, close to the 85% at which the harness warns that the client is
-  the bottleneck; on the other two servers it used 20–55%. If the
-  client was the limit, those rows measure memtier as much as the
-  server, and the ratios are not a clean comparison of the servers.
-- **It is a laptop VM.** The VM's cores are host threads that macOS
-  schedules, client and server share one kernel and the loopback path,
-  and other processes compete for the same cores.
+- **The spread between runs is large.** The host's load average was 4.6
+  to 19.4 during the run, and the three runs of a cell differ by up to
+  24% for `overkilldb` in `get`, `set` and `mixed` and by 47% in
+  `overwrite` at pipeline 16.
+- **Where the servers can be ranked.** `overkilldb` has the highest
+  median in all 12 cells, and in 10 of them its slowest run is above the
+  fastest run of both others. In `get` and `overwrite` at pipeline 16
+  its runs overlap with those of `valkey`, and it cannot be ranked
+  against `valkey` there.
+- **Tail latency cannot be ranked.** The p99.9 runs of the servers
+  overlap in 8 of the 12 cells, and in 3 of the 12 `overkilldb` does
+  not have the lowest median p99.9.
+- **The `overkilldb` rows may be limited by the client.** memtier used
+  68 to 76% of its CPU on those rows at pipeline 1 and 51 to 65% at
+  pipeline 16, close to the 85% at which the harness warns; on the
+  other two servers it used 19 to 55%.
 - **Only 2 server cores were measured**, so nothing here says how any
   of the three scales.
-- **The build measured is older than `main`** (`eb651a2`). It has the
-  previous, slab-based storage engine, and predates the log-structured
-  one, snapshots, `DBSIZE`, `INFO` and the output buffer limits. The
-  throughput and latency of `main` have not been measured again.
 
-The remaining caveats — the key pattern, the `setnx` mix at pipeline
-16, the run-to-run spread — are under
-[How to read this](docs/benchmarks.md#how-to-read-this), and the
-commands to repeat the run under
-[Reproducing](docs/benchmarks.md#reproducing).
+**Against the previous storage engine.** The last build with the
+slab-based engine was measured in the same run, alternating with the
+current one. In 11 of the 12 cells the runs of the two overlap, so the
+difference is inside the run-to-run spread. In `incr` at pipeline 16
+the current engine is 1.7% slower and the runs do not overlap. Its
+median is lower in 9 of the 12 cells, by 0.2 to 9.4%, and higher in 3.
+In `overwrite`, the test that makes the log cleaner work, it did
+315,397 against 320,870 ops/s at pipeline 1 and 1,617,979 against
+1,511,076 at pipeline 16, both inside the spread, and held 8 to 11%
+more memory. The table per test is under
+[Current engine against previous engine](docs/benchmarks.md#current-engine-against-previous-engine).
+
+The remaining caveats are under
+[How to read these results](docs/benchmarks.md#how-to-read-these-results),
+and the commands to repeat the run under
+[Reproducing this run](docs/benchmarks.md#reproducing-this-run). The
+earlier run of 2026-12-21, on the previous engine and a quieter machine,
+is kept under
+[Previous engine](docs/benchmarks.md#previous-engine-preliminary-results-2026-12-21).
 
 ### Memory, 2026-12-21
 
