@@ -1,0 +1,21 @@
+{
+ "ALL STATS": {
+  "Totals": {
+   "Count": 4000000,
+   "Ops/sec": 196400.79,
+   "Hits/sec": 0.0,
+   "Misses/sec": 0.0,
+   "Connection Errors/sec": 0.0,
+   "Connection Errors": 0,
+   "Latency": 0.508,
+   "Average Latency": 0.508,
+   "Accumulated Latency": 2032288,
+   "Min Latency": 0.008,
+   "Max Latency": 118.783,
+   "KB/sec": 30869.83,
+   "KB/sec RX/TX": 30869.83,
+   "KB/sec RX": 958.99,
+   "KB/sec TX": 29910.84
+  }
+ }
+}
