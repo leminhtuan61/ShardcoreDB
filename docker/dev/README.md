@@ -104,6 +104,15 @@ How it works:
   one such round trip (mean, p50, p90, p99, p99.9, max), for pipeline depths 1 and 16.
 - Every combination is also run with the server's `--spin-us 50`, which makes a thread that
   is waiting for replies from other threads poll for them for up to 50 µs before it sleeps.
+- After the latency figures every line reports what the run cost: for each server thread
+  and for the server as a whole, the CPU time in user and in kernel mode (in cores, that is
+  CPU seconds per second) and the voluntary and involuntary context switches per second
+  during the measured time, and the CPU time of the load generator. The server's cores
+  divided by the requests per second is its CPU time per request; a load generator that
+  uses nearly all of the cores it was given is the limit of the run, not the server. The
+  load generator reads these from `/proc` when it is given `--server-pid`.
+- Run by hand, the load generator also takes `--think-us`, a pause of every connection
+  between two round trips, for a load below what the server can take.
 
 Compare `local` and `remote` lines of the same pipeline depth and spin setting. In the
 container the numbers show the order of magnitude at best: the load generator shares the VM

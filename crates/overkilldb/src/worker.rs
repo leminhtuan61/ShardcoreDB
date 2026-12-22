@@ -31,7 +31,8 @@
 //! 2. handle the completions: parse and dispatch what was received;
 //! 3. drain the incoming rings: deliver results to connections and execute
 //!    the operations other threads sent;
-//! 4. queue a send for every connection that has replies ready;
+//! 4. queue a send for every connection that has replies ready (but see
+//!    "Replies to a pipeline" below);
 //! 5. hand the batches filled in steps 2 and 3 to their threads.
 //!
 //! Between steps 3 and 4 the thread also spends a bounded amount of time on
@@ -55,7 +56,28 @@
 //!
 //! Optionally (`Config::spin`) a thread that is waiting for results from
 //! other threads polls its rings for a bounded time before blocking, which
-//! trades CPU for skipping one sleep and wake-up per round trip.
+//! trades CPU for skipping one sleep and wake-up per round trip. The poll
+//! also ends as soon as the kernel has completions for the thread to reap
+//! (the ring is set up to say so in memory the thread can read), so a
+//! thread that polls for results does not keep its own connections waiting.
+//!
+//! # Replies to a pipeline
+//!
+//! The requests of one pipeline can go to several threads, and their results
+//! come back thread by thread, in different loop iterations. Sending what
+//! is ready after each of them would cost a send, and the client a read,
+//! per thread involved. So the ready replies of a connection are held back
+//! while replies to requests that were received before them or along with
+//! them are still missing ([`ReplyQueue::hold_back`]), and all go out in
+//! one send. The wait has two limits: a connection with [`HOLD_BYTES`] of
+//! replies ready sends them, and so does one that has waited for about
+//! [`HOLD_MS`] milliseconds, which only happens when another thread is held
+//! up (by a snapshot waiting for the disk, say) or the missing reply is that
+//! of a `SAVE`. While replies are held back the thread sleeps for at most
+//! [`HOLD_WAIT`], so the second limit holds on an otherwise idle thread
+//! too. Requests that arrive during the wait do not prolong it, and a
+//! connection whose requests are all for its own thread's shard never
+//! waits.
 //!
 //! # Expiry
 //!
@@ -205,6 +227,16 @@ const SWEEP_BUSY_WAIT: Duration = Duration::from_millis(1);
 /// until a step finds something again.
 const SWEEP_IDLE_WAIT: Duration = Duration::from_millis(20);
 
+/// Ready replies of a connection are not held back for the rest of their
+/// pipeline once there are this many bytes of them.
+const HOLD_BYTES: usize = 16 * 1024;
+/// How long replies may be held back for the rest of their pipeline, in
+/// milliseconds of the coarse clock: at least one millisecond less than
+/// this, at most [`HOLD_WAIT`] more.
+const HOLD_MS: u64 = 2;
+/// How long a thread sleeps at most while it holds replies back.
+const HOLD_WAIT: Duration = Duration::from_millis(1);
+
 const OP_ACCEPT: u64 = 0;
 const OP_RECV: u64 = 1;
 const OP_SEND: u64 = 2;
@@ -247,6 +279,11 @@ struct Conn {
     sending: Vec<u8>,
     sent: usize,
     send_in_flight: bool,
+    /// When the ready replies began to be held back for the rest of their
+    /// pipeline, on the coarse clock.
+    held_since_ms: Option<u64>,
+    /// Listed in `Worker::holding`.
+    holding: bool,
     /// The multishot receive is still active in the kernel.
     recv_armed: bool,
     /// A request to cancel the receive is on its way, and the receive has
@@ -280,6 +317,8 @@ impl Conn {
             sending: Vec::new(),
             sent: 0,
             send_in_flight: false,
+            held_since_ms: None,
+            holding: false,
             recv_armed: false,
             recv_cancelling: false,
             paused: false,
@@ -362,6 +401,11 @@ pub(crate) struct Worker {
     live_conns: usize,
     /// Connections whose state changed in this iteration.
     dirty: Vec<u32>,
+    /// Connections whose ready replies are being held back for the rest of
+    /// their pipeline.
+    holding: Vec<u32>,
+    /// The time of this iteration, in milliseconds.
+    now_ms: u64,
     /// Shared by all connections: the parser keeps no per-connection state.
     parser: Parser,
     /// This thread's shard and the routing of its requests. The shard also
@@ -481,6 +525,8 @@ impl Worker {
             free_slots: Vec::new(),
             live_conns: 0,
             dirty: Vec::new(),
+            holding: Vec::new(),
+            now_ms: 0,
             parser: Parser::new(),
             dispatcher: Dispatcher::with_state(setup.id, threads, shard, Arc::clone(&setup.state)),
             inboxes: setup.inboxes,
@@ -526,9 +572,10 @@ impl Worker {
                 && !self.clean_pending
                 && !self.dispatcher.store().busy()
                 && self.prepare_to_block();
-            let result = match self.sweep_wait().filter(|_| block) {
-                // Keys with a deadline are stored: wake up in time for the
-                // next sweep step even if nothing else happens.
+            let result = match self.wait_limit().filter(|_| block) {
+                // Keys with a deadline are stored, or replies are being
+                // held back: wake up in time for the next sweep step, or to
+                // send those replies, even if nothing else happens.
                 Some(wait) => {
                     let timeout = types::Timespec::from(wait);
                     let args = types::SubmitArgs::new().timespec(&timeout);
@@ -552,6 +599,7 @@ impl Worker {
             // executed in it sees the same time and none of them pays for a
             // clock read.
             let now_ms = unix_time_ms();
+            self.now_ms = now_ms;
             self.dispatcher.set_now_ms(now_ms);
 
             let mut batch = mem::take(&mut self.shard().completions);
@@ -578,11 +626,15 @@ impl Worker {
             self.clean(now_ms);
             self.snapshot();
 
+            self.release_held(true);
             let mut dirty = mem::take(&mut self.dirty);
             for slot in dirty.drain(..) {
                 self.advance(slot)?;
             }
             self.dirty = dirty;
+            // Forget the connections that have just sent their replies, so
+            // that they do not limit how long the thread may sleep.
+            self.release_held(false);
 
             self.flush_outboxes();
         }
@@ -596,7 +648,11 @@ impl Worker {
             // paying for a sleep and a wake-up.
             let deadline = Instant::now() + self.spin;
             loop {
-                if self.has_ring_work() {
+                // Work from another thread, or I/O of this thread's own
+                // connections that the kernel has ready to be reaped: either
+                // ends the wait, so that polling for results never keeps
+                // the thread from its clients.
+                if self.has_ring_work() || self.shard().ring.submission().taskrun() {
                     return false;
                 }
                 if Instant::now() >= deadline {
@@ -642,6 +698,52 @@ impl Worker {
         }
         self.cleaned_at_ms = now_ms;
         self.clean_pending = self.dispatcher.clean(CLEAN_BYTES);
+    }
+
+    /// How long the thread may sleep at most: until the next sweep step is
+    /// due, and no longer than [`HOLD_WAIT`] while replies are held back.
+    /// `None` if nothing sets a limit.
+    fn wait_limit(&self) -> Option<Duration> {
+        let hold = (!self.holding.is_empty()).then_some(HOLD_WAIT);
+        match (self.sweep_wait(), hold) {
+            (Some(sweep), Some(hold)) => Some(sweep.min(hold)),
+            (sweep, hold) => sweep.or(hold),
+        }
+    }
+
+    /// Looks at the connections whose replies are being held back and
+    /// forgets those that have sent them in the meantime. If `expire`, one
+    /// that has waited long enough is queued for
+    /// [`advance`](Self::advance), which sends what it has.
+    fn release_held(&mut self, expire: bool) {
+        if self.holding.is_empty() {
+            return;
+        }
+        let now_ms = self.now_ms;
+        let mut holding = mem::take(&mut self.holding);
+        holding.retain(|&slot| {
+            // The connection may have been released, and its slot reused.
+            let Some(conn) = self.conns.get_mut(slot as usize).and_then(Option::as_mut) else {
+                return false;
+            };
+            match conn.held_since_ms {
+                Some(since) if !expire || now_ms.abs_diff(since) < HOLD_MS => true,
+                Some(_) => {
+                    conn.holding = false;
+                    if !conn.dirty {
+                        conn.dirty = true;
+                        self.dirty.push(slot);
+                    }
+                    false
+                }
+                // Its replies have been sent in the meantime.
+                None => {
+                    conn.holding = false;
+                    false
+                }
+            }
+        });
+        self.holding = holding;
     }
 
     /// How long the thread may sleep before the next sweep step is due, or
@@ -974,6 +1076,7 @@ impl Worker {
     /// none is in flight, and closes the connection once it is finished and
     /// idle.
     fn advance(&mut self, slot: u32) -> io::Result<()> {
+        let now_ms = self.now_ms;
         let Self {
             conns,
             dispatcher,
@@ -1041,8 +1144,25 @@ impl Worker {
         if conn.dead {
             conn.sending = Vec::new();
             conn.sent = 0;
+            conn.held_since_ms = None;
         } else {
             if conn.sent == conn.sending.len() {
+                // The replies to a pipeline whose requests went to several
+                // threads become ready in several steps. They are sent in
+                // one go when the last of them is in, unless that takes too
+                // long or there is a lot to send already.
+                let ready = conn.replies.ready_mut().len();
+                let waited = conn.held_since_ms.map_or(0, |since| now_ms.abs_diff(since));
+                if ready > 0 && ready < HOLD_BYTES && waited < HOLD_MS && conn.replies.hold_back() {
+                    conn.held_since_ms.get_or_insert(now_ms);
+                    if !conn.holding {
+                        conn.holding = true;
+                        self.holding.push(slot);
+                    }
+                    return Ok(());
+                }
+                conn.held_since_ms = None;
+                conn.replies.send_now();
                 // Everything was sent: the ready replies become the next
                 // buffer to send, and the old buffer is reused for output.
                 conn.sending.clear();
@@ -1161,6 +1281,9 @@ fn build_ring(exact: bool) -> io::Result<(IoUring, u32)> {
         IoUring::builder()
             .setup_single_issuer()
             .setup_coop_taskrun()
+            // Lets a thread that polls see, without a system call, that
+            // completions are waiting to be reaped (Linux 5.19).
+            .setup_taskrun_flag()
             .setup_cqsize(sq_entries * CQ_PER_SQ)
             .build(sq_entries)
     })

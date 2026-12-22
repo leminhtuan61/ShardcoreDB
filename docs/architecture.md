@@ -240,8 +240,8 @@ struct CommandSpec {
   destination has set its "sleeping" flag; the destination sets the flag and then checks its
   rings again before blocking, so a wake-up cannot be lost. Busy threads exchange batches
   with no system call. `--spin-us` adds an optional bounded poll while a thread waits for
-  results from other threads; its default is an
-  [open question](#design-notes-and-open-questions).
+  results from other threads; the poll ends at once when the thread has I/O of its own to
+  handle. Its default is an [open question](#design-notes-and-open-questions).
 
 ## Reply ordering
 
@@ -266,6 +266,14 @@ flowchart LR
   that are known immediately share one slot.
 - A connection's entry in the server is not released while results for it are outstanding on
   other threads, so a late result can never reach a reused connection.
+- A reply that has to wait in its slot is written into a buffer an earlier slot of the same
+  connection has used, so replies that arrive out of order do not allocate.
+- **One send per pipeline.** The requests of a pipeline can go to several threads, whose
+  results come back one thread at a time. The ready replies of a connection are held back
+  while replies to requests received before or along with them are missing, and go out in
+  one send. The wait ends early once 16 KiB of replies are ready, or after about two
+  milliseconds if another thread is held up; requests that arrive in the meantime do not
+  prolong it. A connection whose requests are all for its own thread's shard never waits.
 
 ## Multi-key commands
 
@@ -649,7 +657,7 @@ Today the server takes its options from the command line (see
 | Sweeper CPU | Reading item headers to find expired keys costs cache misses | Per-segment earliest-deadline summary; budget per tick |
 | Snapshot tail latency | Copy-on-write of a whole segment stalls the write that triggers it, and a thread that fills its snapshot buffer waits for the disk | **Open.** Not measured yet. Smaller copy-on-write unit, or a different response to a slow disk, if it shows up in measurements |
 | Snapshot consistency | A snapshot is exact per shard but not one instant across shards | Accepted for now, in exchange for never pausing all threads |
-| Wake-up policy | **Open.** Threads block by default and can poll first (`--spin-us`). Polling burns CPU and a polling thread does not look at its own I/O; blocking adds latency | Default for `--spin-us` to be decided with measurements on real hardware |
+| Wake-up policy | **Open.** Threads block by default and can poll first (`--spin-us`). Polling burns CPU while results are outstanding; blocking adds latency | Default for `--spin-us` to be decided with measurements on real hardware |
 | Output backpressure | The hard limit closes a connection at once, even one whose client is reading, when a single reply or a burst of large results from other threads exceeds it | **Open.** Alternatives: no hard limit by default, or closing only after a grace period over the limit |
 | io_uring in containers | Ring setup has been seen to fail with `ENOMEM` in a Docker Desktop VM (cause not established); recent Docker releases block io_uring in the default seccomp profile | Fallback to smaller queues with a warning; `--exact-queue-size` makes it an error; `docker/dev` runs with seccomp unconfined |
 | Differences from Redis | Stricter parsing, missing options | The differential test covers the supported commands; document every intentional difference |
