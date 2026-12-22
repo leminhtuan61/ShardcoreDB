@@ -19,6 +19,12 @@
 //! with one that exceeds the hard limit; the results still on their way to
 //! it must be dropped without disturbing anyone.
 //!
+//! Replies that are ready wait for the rest of their pipeline, as the
+//! server makes them (`ReplyQueue::hold_back`): a client gets to read only
+//! once the queue lets go of them, or once the scheduler decides that the
+//! server has waited long enough. Whatever the interleaving, every reply
+//! must still arrive.
+//!
 //! A failure names its seed, and replays exactly.
 
 mod common;
@@ -53,6 +59,9 @@ struct Conn {
     /// How much of the replies (read or ready) has been compared with
     /// `expected`.
     checked: usize,
+    /// The server has begun to send the ready replies: they no longer wait
+    /// for the rest of their pipeline.
+    sending: bool,
     /// No requests are parsed: the pending output is over the limit.
     paused: bool,
     /// The connection was given up.
@@ -103,7 +112,9 @@ enum Action {
     Receive(usize, usize),
 }
 
-fn run(seed: u64, threads: usize) {
+/// Runs one interleaving; returns how often ready replies were found
+/// waiting for the rest of their pipeline.
+fn run(seed: u64, threads: usize) -> usize {
     let mut rng = Rng::new(seed ^ (threads as u64) << 48);
     let context = format!("seed {seed}, {threads} threads");
     let ring_capacity = rng.between(1, 4);
@@ -142,6 +153,7 @@ fn run(seed: u64, threads: usize) {
                 expected: script.output(),
                 taken: 0,
                 checked: 0,
+                sending: false,
                 paused: false,
                 killed: false,
                 script,
@@ -161,6 +173,7 @@ fn run(seed: u64, threads: usize) {
         .max()
         .unwrap_or(0);
 
+    let mut held = 0;
     loop {
         let mut actions = Vec::new();
         for (id, conn) in conns.iter_mut().enumerate() {
@@ -171,7 +184,20 @@ fn run(seed: u64, threads: usize) {
                 actions.push(Action::Feed(id));
             }
             if !conn.replies.ready_mut().is_empty() {
-                actions.push(Action::Read(id));
+                if !conn.sending {
+                    if !conn.replies.hold_back() {
+                        conn.sending = true;
+                    } else if rng.below(16) == 0 {
+                        // The server has waited long enough.
+                        conn.replies.send_now();
+                        conn.sending = true;
+                    } else {
+                        held += 1;
+                    }
+                }
+                if conn.sending {
+                    actions.push(Action::Read(id));
+                }
             }
             if conn.paused && limits.is_under(&conn.replies, 0) {
                 actions.push(Action::Resume(id));
@@ -216,6 +242,7 @@ fn run(seed: u64, threads: usize) {
                 let ready = conn.replies.ready_mut();
                 let count = rng.between(1, ready.len());
                 ready.drain(..count);
+                conn.sending = !ready.is_empty();
                 conn.taken += count;
                 // Bytes are compared before they can be read.
                 assert!(conn.taken <= conn.checked, "{context}: connection {id}");
@@ -362,6 +389,7 @@ fn run(seed: u64, threads: usize) {
     // Nothing else is stored (expired keys may still be counted).
     let stored: usize = nodes.iter().map(|node| node.dispatcher.store().len()).sum();
     assert!(stored <= conns.len() * MAX_KEYS, "{context}: {stored} keys");
+    held
 }
 
 #[test]
@@ -373,8 +401,9 @@ fn replies_match_the_model_under_random_interleavings() {
         .and_then(|seeds| seeds.parse().ok())
         .unwrap_or(150);
     for threads in [1, 2, 3, 5, 8] {
-        for seed in 0..seeds {
-            run(seed, threads);
-        }
+        let held: usize = (0..seeds).map(|seed| run(seed, threads)).sum();
+        // With one thread nothing is ever outstanding; with more, replies
+        // do wait for the rest of their pipeline.
+        assert_eq!(held == 0, threads == 1 || seeds == 0, "{threads} threads");
     }
 }

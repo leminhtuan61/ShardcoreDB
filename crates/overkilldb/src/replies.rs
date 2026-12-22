@@ -121,6 +121,9 @@ pub struct ReplyQueue {
     estimate: usize,
     /// The replies are not wanted any more; see [`abandon`](Self::abandon).
     abandoned: bool,
+    /// The slot whose reply the ready replies are waiting for before they
+    /// are sent; see [`hold_back`](Self::hold_back).
+    wait_for: Option<u64>,
     /// Emptied buffers of `Ready` slots. A reply that has to wait in a slot
     /// takes its buffer from here, so that a connection whose replies keep
     /// arriving out of order does not allocate one per reply.
@@ -137,6 +140,7 @@ impl Default for ReplyQueue {
             outstanding: 0,
             estimate: MIN_RESULT_ESTIMATE,
             abandoned: false,
+            wait_for: None,
             spare: Vec::new(),
         }
     }
@@ -160,6 +164,46 @@ impl ReplyQueue {
     /// buffer as it sends them.
     pub fn ready_mut(&mut self) -> &mut Vec<u8> {
         &mut self.ready
+    }
+
+    /// Whether the replies in the ready buffer should wait a little before
+    /// they are sent, because the replies to requests received along with
+    /// theirs are about to follow.
+    ///
+    /// The requests of one pipeline may go to several threads, and their
+    /// results come back thread by thread, so the replies become ready in
+    /// several steps. Sending after every step costs one system call per
+    /// step, here and in the client, for replies the client asked for in
+    /// one go. So the first time this is asked while replies are missing,
+    /// the queue notes the last request it has seen so far, and answers
+    /// `true` until the replies to everything up to that request are ready.
+    /// Requests that arrive in the meantime do not prolong the wait: once
+    /// it is over the answer is `false`, and the next call starts over.
+    ///
+    /// The caller decides how long it is willing to wait and ends a wait
+    /// that takes too long with [`send_now`](Self::send_now).
+    pub fn hold_back(&mut self) -> bool {
+        if self.slots.is_empty() {
+            self.wait_for = None;
+            return false;
+        }
+        match self.wait_for {
+            Some(last) if self.first > last => {
+                self.wait_for = None;
+                false
+            }
+            Some(_) => true,
+            None => {
+                self.wait_for = Some(self.first + (self.slots.len() - 1) as u64);
+                true
+            }
+        }
+    }
+
+    /// Ends the wait [`hold_back`](Self::hold_back) asked for, if any: the
+    /// caller sends the ready replies now.
+    pub fn send_now(&mut self) {
+        self.wait_for = None;
     }
 
     /// `true` if no reply is outstanding: everything requested so far is in
@@ -698,6 +742,82 @@ mod tests {
         assert!(queue.is_settled());
         assert_eq!(queue.buffered(), 0);
         assert_eq!(queue.spare_buffers(), 0);
+    }
+
+    #[test]
+    fn ready_replies_wait_for_the_rest_of_their_pipeline() {
+        let mut queue = ReplyQueue::new();
+        // Nothing is outstanding: nothing to wait for.
+        queue.local().extend_from_slice(b"+local\r\n");
+        assert!(!queue.hold_back());
+        queue.ready_mut().clear();
+
+        // A pipeline whose requests went to three threads.
+        let slots: Vec<u64> = (0..6).map(|_| queue.pending()).collect();
+        queue.local().extend_from_slice(b"+last\r\n");
+        for &slot in &[slots[0], slots[3]] {
+            queue.complete(slot, 0, Body::Bytes(b"+a\r\n"));
+        }
+        assert_eq!(ready(&mut queue), "+a\r\n");
+        assert!(queue.hold_back());
+        for &slot in &[slots[1], slots[4]] {
+            queue.complete(slot, 0, Body::Bytes(b"+b\r\n"));
+        }
+        assert!(queue.hold_back());
+        for &slot in &[slots[5], slots[2]] {
+            queue.complete(slot, 0, Body::Bytes(b"+c\r\n"));
+        }
+        // Complete: sent in one go.
+        assert!(!queue.hold_back());
+        assert_eq!(
+            ready(&mut queue),
+            "+a\r\n+b\r\n+c\r\n+a\r\n+b\r\n+c\r\n+last\r\n"
+        );
+    }
+
+    #[test]
+    fn later_requests_do_not_prolong_the_wait() {
+        let mut queue = ReplyQueue::new();
+        let first = [queue.pending(), queue.pending()];
+        queue.complete(first[0], 0, Body::Bytes(b"+1\r\n"));
+        assert!(queue.hold_back());
+
+        // More requests arrive while the first two are being waited for.
+        let second = [queue.pending(), queue.pending()];
+        assert!(queue.hold_back());
+        queue.complete(second[0], 0, Body::Bytes(b"+3\r\n"));
+        assert!(queue.hold_back());
+        queue.complete(first[1], 0, Body::Bytes(b"+2\r\n"));
+        // The first two are answered, and what else is ready goes with
+        // them, although the fourth reply is still missing.
+        assert!(!queue.hold_back());
+        assert_eq!(ready(&mut queue), "+1\r\n+2\r\n+3\r\n");
+        queue.ready_mut().clear();
+
+        // Nothing is ready, so nothing is held back; when the rest arrives
+        // it is complete.
+        queue.complete(second[1], 0, Body::Bytes(b"+4\r\n"));
+        assert!(!queue.hold_back());
+        assert_eq!(ready(&mut queue), "+4\r\n");
+    }
+
+    #[test]
+    fn a_wait_can_be_ended_by_the_caller() {
+        let mut queue = ReplyQueue::new();
+        let slots = [queue.pending(), queue.pending(), queue.pending()];
+        queue.complete(slots[0], 0, Body::Bytes(b"+1\r\n"));
+        assert!(queue.hold_back());
+        assert!(queue.hold_back());
+        // The caller has waited long enough and sends what there is.
+        queue.send_now();
+        queue.ready_mut().clear();
+        // What becomes ready next waits for the rest again.
+        queue.complete(slots[1], 0, Body::Bytes(b"+2\r\n"));
+        assert!(queue.hold_back());
+        queue.complete(slots[2], 0, Body::Bytes(b"+3\r\n"));
+        assert!(!queue.hold_back());
+        assert_eq!(ready(&mut queue), "+2\r\n+3\r\n");
+        assert!(queue.is_settled());
     }
 
     #[test]

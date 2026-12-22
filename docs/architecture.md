@@ -268,6 +268,12 @@ flowchart LR
   other threads, so a late result can never reach a reused connection.
 - A reply that has to wait in its slot is written into a buffer an earlier slot of the same
   connection has used, so replies that arrive out of order do not allocate.
+- **One send per pipeline.** The requests of a pipeline can go to several threads, whose
+  results come back one thread at a time. The ready replies of a connection are held back
+  while replies to requests received before or along with them are missing, and go out in
+  one send. The wait ends early once 16 KiB of replies are ready, or after about two
+  milliseconds if another thread is held up; requests that arrive in the meantime do not
+  prolong it. A connection whose requests are all for its own thread's shard never waits.
 
 ## Multi-key commands
 

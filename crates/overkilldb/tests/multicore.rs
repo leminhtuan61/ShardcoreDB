@@ -1,6 +1,6 @@
 //! Integration tests of the multi-threaded server: reply ordering across
-//! shards, and stopping or losing clients while requests are in flight
-//! between threads.
+//! shards, replies held back for the rest of their pipeline, and stopping
+//! or losing clients while requests are in flight between threads.
 //!
 //! Like `server.rs`, these start the real server binary; see
 //! `common::process` for when they are skipped.
@@ -8,10 +8,11 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::process::{Server, drain_until_closed, expect, roundtrip, run_script};
 use common::script::{Rng, Script, bulk, request};
@@ -162,6 +163,285 @@ fn ordering_without_pinning() {
     check_ordering("not pinned", &["--threads", "5", "--no-pin"]);
 }
 
+/// Sends a request that is answered with an integer; returns it.
+fn integer(stream: &mut TcpStream, args: &[&[u8]]) -> usize {
+    stream.write_all(&request(args)).unwrap();
+    let mut reply = Vec::new();
+    let mut byte = [0];
+    while !reply.ends_with(b"\r\n") {
+        stream.read_exact(&mut byte).unwrap();
+        reply.push(byte[0]);
+    }
+    let text = std::str::from_utf8(&reply).unwrap();
+    text.strip_prefix(':')
+        .unwrap_or_else(|| panic!("not an integer: {text:?}"))
+        .trim_end()
+        .parse()
+        .unwrap()
+}
+
+/// `per_shard` keys of every shard of a server with `threads` threads, as
+/// the server itself assigns them: `keys[shard]`.
+fn keys_by_shard(
+    stream: &mut TcpStream,
+    tag: &str,
+    threads: usize,
+    per_shard: usize,
+) -> Vec<Vec<Vec<u8>>> {
+    let mut keys = vec![Vec::new(); threads];
+    for i in 0..100_000 {
+        if keys
+            .iter()
+            .all(|keys: &Vec<Vec<u8>>| keys.len() == per_shard)
+        {
+            return keys;
+        }
+        let key = format!("{tag}:{i}").into_bytes();
+        let shard = integer(stream, &[b"DEBUG", b"SHARD", &key]);
+        if keys[shard].len() < per_shard {
+            keys[shard].push(key);
+        }
+    }
+    panic!("no keys for every one of {threads} shards");
+}
+
+/// A pipeline of small requests on `keys[shard]`, in an order that makes
+/// the replies become ready in as many steps as possible: every request
+/// goes to another shard than the one before it, the connection's own
+/// included, with requests that need no shard in between. Returns the
+/// requests and the replies they must get; `model` holds the values.
+fn scattered_pipeline(
+    rng: &mut Rng,
+    keys: &[Vec<Vec<u8>>],
+    model: &mut HashMap<Vec<u8>, Vec<u8>>,
+    len: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut input = Vec::new();
+    let mut output = Vec::new();
+    let mut shard = rng.below(keys.len());
+    for step in 0..len {
+        shard = (shard + 1 + rng.below(keys.len().max(2) - 1)) % keys.len();
+        let key = &keys[shard][rng.below(keys[shard].len())];
+        match rng.below(8) {
+            0 => {
+                input.extend(request(&[b"PING"]));
+                output.extend(b"+PONG\r\n");
+            }
+            1..=3 => {
+                let value = format!("{step}:{}", rng.next()).into_bytes();
+                input.extend(request(&[b"SET", key, &value]));
+                output.extend(b"+OK\r\n");
+                model.insert(key.clone(), value);
+            }
+            4 => {
+                // One key of every shard: the reply is gathered from all.
+                let all: Vec<&Vec<u8>> = keys.iter().map(|keys| &keys[0]).collect();
+                let mut args: Vec<&[u8]> = vec![b"MGET"];
+                args.extend(all.iter().map(|key| key.as_slice()));
+                input.extend(request(&args));
+                output.extend(format!("*{}\r\n", all.len()).as_bytes());
+                for key in all {
+                    match model.get(key) {
+                        Some(value) => output.extend(bulk(value)),
+                        None => output.extend(b"$-1\r\n"),
+                    }
+                }
+            }
+            _ => {
+                input.extend(request(&[b"GET", key]));
+                match model.get(key) {
+                    Some(value) => output.extend(bulk(value)),
+                    None => output.extend(b"$-1\r\n"),
+                }
+            }
+        }
+    }
+    (input, output)
+}
+
+/// Pipelines whose requests go to every shard in turn, so that their
+/// replies become ready in several steps and are held back for the rest:
+/// every reply arrives, in request order, whether the pipeline comes in
+/// one piece or in several with requests arriving while replies wait.
+#[test]
+fn pipelines_spread_over_all_shards_are_answered_in_order() {
+    for (threads, extra) in [
+        (2, &[][..]),
+        (3, &[]),
+        (4, &[]),
+        // Batches that do not fit into their ring at once.
+        (4, &["--ring-capacity", "1"]),
+        // Requests split over many small reads.
+        (3, &["--recv-buffers", "16", "--recv-buffer-size", "64"]),
+    ] {
+        let threads_arg = threads.to_string();
+        let mut args = vec!["--threads", threads_arg.as_str()];
+        args.extend_from_slice(extra);
+        let Some(server) = Server::start(&args) else {
+            return;
+        };
+        let clients: Vec<_> = (0..4u64)
+            .map(|id| {
+                let mut stream = server.connect();
+                thread::spawn(move || {
+                    let mut rng = Rng::new(0x5ca7 + id);
+                    let tag = format!("scatter:{threads}:{id}");
+                    let keys = keys_by_shard(&mut stream, &tag, threads, 3);
+                    let mut model = HashMap::new();
+                    for round in 0..150 {
+                        let len = rng.between(2, 48);
+                        let (input, output) = scattered_pipeline(&mut rng, &keys, &mut model, len);
+                        if round % 3 == 0 {
+                            // In pieces, so that requests arrive while the
+                            // replies to earlier ones are on their way.
+                            for piece in input.chunks(rng.between(1, input.len())) {
+                                stream.write_all(piece).unwrap();
+                                thread::sleep(Duration::from_micros(rng.below(200) as u64));
+                            }
+                        } else {
+                            stream.write_all(&input).unwrap();
+                        }
+                        expect(&mut stream, &output);
+                    }
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().unwrap();
+        }
+    }
+}
+
+/// A client that sends a pipeline spread over all shards and closes its
+/// sending side at once still gets every reply before the server closes.
+#[test]
+fn a_half_closed_connection_gets_the_replies_of_a_scattered_pipeline() {
+    let threads = 4;
+    let Some(server) = Server::start(&["--threads", "4"]) else {
+        return;
+    };
+    let mut setup = server.connect();
+    let keys = keys_by_shard(&mut setup, "half-closed", threads, 3);
+    let mut rng = Rng::new(11);
+    let mut model = HashMap::new();
+    for _ in 0..100 {
+        let (input, output) = scattered_pipeline(&mut rng, &keys, &mut model, 40);
+        let mut stream = server.connect();
+        stream.write_all(&input).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut replies = Vec::new();
+        stream.read_to_end(&mut replies).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&replies),
+            String::from_utf8_lossy(&output)
+        );
+    }
+}
+
+/// Clients that go away while a few small replies are held back for the
+/// rest of their pipeline: every connection is released, and nobody else
+/// is disturbed.
+#[test]
+fn clients_disconnect_while_replies_are_held_back() {
+    let threads = 4;
+    let Some(server) = Server::start(&["--threads", "4"]) else {
+        return;
+    };
+    let baseline = server.open_fds();
+    let mut survivor = server.connect();
+    let keys = keys_by_shard(&mut survivor, "held", threads, 3);
+    let with_survivor = server.open_fds();
+    assert_eq!(with_survivor, baseline + 1);
+
+    let mut rng = Rng::new(23);
+    let mut model = HashMap::new();
+    for round in 0..300 {
+        let (input, _) = scattered_pipeline(&mut rng, &keys, &mut model, 32);
+        let mut c = server.connect();
+        c.write_all(&input).unwrap();
+        match round % 4 {
+            // Gone at once.
+            0 => {}
+            // Gone while other threads are working on the requests, or
+            // while the first replies wait for the rest.
+            1 => thread::sleep(Duration::from_micros(rng.below(400) as u64)),
+            // Gone after the first byte of the replies.
+            2 => {
+                let mut some = [0; 1];
+                c.read_exact(&mut some).unwrap();
+            }
+            // Half-closed, then gone without reading.
+            _ => {
+                c.shutdown(Shutdown::Write).unwrap();
+                thread::sleep(Duration::from_micros(rng.below(400) as u64));
+            }
+        }
+        drop(c);
+    }
+    server.wait_for_open_fds(with_survivor);
+
+    // And the server still gets everything right. (What the abandoned
+    // pipelines wrote is not checked: a connection that is reset may not
+    // have had all of its requests read.)
+    let script = Script::generate(&mut rng, "after-held", 12, 500);
+    run_script(survivor, &script, &mut rng, "after the disconnects");
+}
+
+/// Replies wait for the rest of their pipeline only briefly: a reply that
+/// is ready is sent although the reply to a later request of the same
+/// pipeline, here a `SAVE` of a lot of data, takes much longer.
+#[test]
+fn ready_replies_do_not_wait_for_a_slow_one() {
+    let dir = std::env::temp_dir().join(format!("okdb-multicore-test-slow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let started = Server::start(&["--threads", "2", "--snapshot-dir", dir.to_str().unwrap()]);
+    let Some(server) = started else {
+        return;
+    };
+    let mut stream = server.connect();
+    // Enough for a snapshot to take a while, in items small enough for
+    // the thread to get round to its connections while it writes them.
+    let value = vec![b'v'; 1024];
+    for batch in 0..96 {
+        let mut pipeline = Vec::new();
+        for i in 0..1024 {
+            let key = format!("slow:{batch}:{i}").into_bytes();
+            pipeline.extend(request(&[b"SET", &key, &value]));
+        }
+        stream.write_all(&pipeline).unwrap();
+        expect(&mut stream, &b"+OK\r\n".repeat(1024));
+    }
+
+    let mut judged = 0;
+    for _ in 0..5 {
+        let mut pipeline = request(&[b"PING"]);
+        pipeline.extend(request(&[b"SAVE"]));
+        let sent = Instant::now();
+        stream.write_all(&pipeline).unwrap();
+        expect(&mut stream, b"+PONG\r\n");
+        let pong = sent.elapsed();
+        expect(&mut stream, b"+OK\r\n");
+        let saved = sent.elapsed();
+        // Replies are held back for a few milliseconds, or until the
+        // thread next gets round to its connections. Only a snapshot that
+        // takes much longer than that tells whether the first reply waited
+        // for the second.
+        if saved >= Duration::from_millis(60) {
+            judged += 1;
+            assert!(
+                pong <= saved / 2,
+                "the reply to PING took {pong:?}; the snapshot behind it took {saved:?}"
+            );
+        }
+    }
+    drop(stream);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+    if judged == 0 {
+        eprintln!("SKIPPED: snapshots are too fast here to tell whether a reply waited for one");
+    }
+}
+
 /// `DEBUG CORE` and `DEBUG SHARD` agree with where requests are executed:
 /// with one connection per thread, every key is local to exactly one of
 /// them.
@@ -171,22 +451,6 @@ fn debug_reports_threads_and_shards() {
     let Some(server) = Server::start(&["--threads", "4"]) else {
         return;
     };
-
-    fn integer(stream: &mut TcpStream, args: &[&[u8]]) -> usize {
-        stream.write_all(&request(args)).unwrap();
-        let mut reply = Vec::new();
-        let mut byte = [0];
-        while !reply.ends_with(b"\r\n") {
-            stream.read_exact(&mut byte).unwrap();
-            reply.push(byte[0]);
-        }
-        let text = std::str::from_utf8(&reply).unwrap();
-        text.strip_prefix(':')
-            .unwrap_or_else(|| panic!("not an integer: {text:?}"))
-            .trim_end()
-            .parse()
-            .unwrap()
-    }
 
     // The kernel spreads connections over the threads; keep connecting
     // until each thread has one.
