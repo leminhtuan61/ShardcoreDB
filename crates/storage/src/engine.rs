@@ -1,10 +1,10 @@
-//! [`Engine`]: the slab-and-segments implementation of [`ShardStore`].
+//! [`Engine`]: the log-and-segments implementation of [`ShardStore`].
 
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::index::{Cursor, Index, IndexConfig, Pos};
 use crate::item::{self, Item};
-use crate::slab::{ALLOC_OVERHEAD, DEFAULT_PAGE_SIZE, ItemRef, Slab};
+use crate::log::{ALLOC_OVERHEAD, DEFAULT_SEGMENT_SIZE, ItemRef, Log, LogStats, Target};
 use crate::snapshot::encode_record;
 use crate::{
     KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
@@ -14,10 +14,15 @@ use crate::{
 /// A scratch buffer larger than this is not kept between operations.
 const MAX_SCRATCH: usize = 64 * 1024;
 
+/// What looking at one log entry costs the cleaner at least, in the bytes of
+/// its budget: the work per entry (hashing the key, probing the index) does
+/// not shrink with the entry.
+const CLEAN_ENTRY_COST: usize = 64;
+
 /// The storage engine of one shard.
 ///
-/// Items live in a slab arena with size classes; a segmented hash index maps
-/// keys to them. See the [crate documentation](crate#the-engine) for the
+/// Items live in an append-only log; a segmented hash index maps keys to
+/// them. See the [crate documentation](crate#the-engine) for the
 /// design and the memory cost per key.
 ///
 /// ```
@@ -29,7 +34,7 @@ const MAX_SCRATCH: usize = 64 * 1024;
 /// ```
 pub struct Engine {
     index: Index,
-    slab: Slab,
+    log: Log,
     /// Where the next [`ShardStore::sweep`] continues.
     cursor: Cursor,
     /// Number of stored keys that have a deadline. While it is zero there is
@@ -58,6 +63,19 @@ struct Snapshot {
     records: u64,
 }
 
+/// What one [`Engine::clean`] call did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CleanStep {
+    /// Live items copied out of the segment being cleaned.
+    pub relocated: usize,
+    /// Expired keys the cleaner came across and removed instead of copying.
+    pub expired: usize,
+    /// Segments emptied and released.
+    pub segments_freed: usize,
+    /// The cleaner has more to do right away: call again soon.
+    pub pending: bool,
+}
+
 /// What one [`Engine::snapshot_step`] left to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotProgress {
@@ -76,10 +94,10 @@ pub enum SnapshotProgress {
 /// operating system.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryUsage {
-    /// Slab pages (all of them, including chunks that are currently free) and
-    /// the page table.
-    pub slab: usize,
-    /// Items too large for the slab, which are allocated individually.
+    /// The segments of the log (all of them, with their dead and unused
+    /// bytes, and the spare one) and the segment table.
+    pub log: usize,
+    /// Items too large for the log, which are allocated individually.
     pub large: usize,
     /// The hash index: directory and segments.
     pub index: usize,
@@ -92,21 +110,26 @@ pub struct MemoryUsage {
 impl MemoryUsage {
     /// Sum of all parts.
     pub const fn total(&self) -> usize {
-        self.slab + self.large + self.index + self.snapshot
+        self.log + self.large + self.index + self.snapshot
     }
 }
 
 /// Construction parameters; only tests use anything but the default.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Config {
-    pub(crate) page_size: usize,
+    /// Bytes of one log segment; a power of two.
+    pub(crate) segment_size: usize,
+    /// Segments the log may hold at a time. The default is what an item
+    /// reference can address.
+    pub(crate) max_segments: usize,
     pub(crate) index: IndexConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            page_size: DEFAULT_PAGE_SIZE,
+            segment_size: DEFAULT_SEGMENT_SIZE,
+            max_segments: usize::MAX,
             index: IndexConfig::default(),
         }
     }
@@ -133,7 +156,7 @@ fn hash_key(key: &[u8]) -> u64 {
 }
 
 impl Engine {
-    /// Creates an empty engine. It takes under 2 KiB; slab pages are only
+    /// Creates an empty engine. It takes under 2 KiB; log segments are only
     /// reserved by the first write.
     pub fn new() -> Self {
         Self::with_config(Config::default())
@@ -142,7 +165,7 @@ impl Engine {
     pub(crate) fn with_config(config: Config) -> Self {
         Self {
             index: Index::new(config.index),
-            slab: Slab::new(config.page_size),
+            log: Log::new(config.segment_size, config.max_segments),
             cursor: Cursor::default(),
             expiring: 0,
             scratch: Vec::new(),
@@ -154,13 +177,138 @@ impl Engine {
     /// Current memory footprint of the engine.
     pub fn memory_usage(&self) -> MemoryUsage {
         MemoryUsage {
-            slab: self.slab.page_bytes(),
-            large: self.slab.large_bytes(),
+            log: self.log.segment_bytes(),
+            large: self.log.large_bytes(),
             index: self.index.memory_bytes() + size_of::<Self>() + self.scratch.capacity(),
             snapshot: self.snapshot.as_ref().map_or(0, |snapshot| {
                 size_of::<Snapshot>() + snapshot.buffer.capacity() + 2 * ALLOC_OVERHEAD
             }),
         }
+    }
+
+    /// Live and dead bytes of the log, and the segments it holds.
+    ///
+    /// [`memory_usage`](Self::memory_usage) says how much memory the log
+    /// holds; this says how much of it is in use. The difference between the
+    /// two is what the cleaner has yet to give back, plus the unused part of
+    /// the open segments.
+    pub fn log_stats(&self) -> LogStats {
+        self.log.stats()
+    }
+
+    /// One step of the log cleaner: reclaims the memory of deleted,
+    /// replaced and expired items by copying what is still live out of a
+    /// segment and releasing the segment.
+    ///
+    /// A step looks at about `budget` bytes of log entries (an entry counts
+    /// for at least 64) and remembers where to continue, so one call does a
+    /// bounded amount of work whatever the size of the store. It may exceed
+    /// the budget by one item. Call it regularly, like
+    /// [`sweep`](ShardStore::sweep); [`CleanStep::pending`] and
+    /// [`clean_pending`](Self::clean_pending) tell whether there is work
+    /// left that is worth doing now.
+    ///
+    /// # What it does
+    ///
+    /// * **When.** The cleaner picks a segment when the dead bytes in
+    ///   closed segments exceed a fifth of the memory the log holds, and at
+    ///   least one segment's worth; below that it leaves the log alone,
+    ///   because a segment only gets cheaper to clean as more of it dies.
+    ///   It also runs, whatever the amount of garbage, when the log cannot
+    ///   open another segment.
+    /// * **Which segment.** The closed segment with the highest
+    ///   `(1 - u) * age / u`, where `u` is its live fraction and `age` the
+    ///   number of segments opened since it was: the cost-benefit policy of
+    ///   RAMCloud. A segment in which every item has expired at `now_ms`
+    ///   (each segment keeps the latest deadline written to it) goes first,
+    ///   whatever the amount of garbage: nothing has to be copied.
+    /// * **How.** The segment is walked entry by entry. An entry is live if
+    ///   the index points at it. A live entry is copied to the *survivor
+    ///   segment*, which is separate from the head of the log that new
+    ///   writes go to, and its index slot is pointed at the copy; a live
+    ///   entry whose deadline has passed is removed like the expiry sweep
+    ///   would. When the walk is through, the segment's memory is released.
+    ///
+    /// # Memory while it runs
+    ///
+    /// The live entries of one segment exist twice at most, for the
+    /// duration of that segment's cleaning: once it is released, the copy
+    /// is all there is. So the cleaner needs at most one segment more than
+    /// the log held when it started, and the log keeps the last segment it
+    /// may ever hold for exactly this.
+    ///
+    /// # Snapshots
+    ///
+    /// Moving an entry changes an index slot, and removing an expired one
+    /// removes a key, so both go through the same hook as every other
+    /// write: the index segment is serialized first if the snapshot in
+    /// progress has not done so. To keep the snapshot buffer bounded, a
+    /// step ends before it would cause a second index segment to be
+    /// serialized.
+    pub fn clean(&mut self, budget: usize, now_ms: u64) -> CleanStep {
+        let mut step = CleanStep::default();
+        let mut left = budget.max(1);
+        let mut serialized = false;
+        'step: while left > 0 {
+            if !self.log.cleaning() && !self.log.select(now_ms, self.expiring > 0, &mut left) {
+                break;
+            }
+            while left > 0 {
+                let Some(entry) = self.log.victim_entry() else {
+                    break;
+                };
+                let item = Item::parse(self.log.bytes(entry));
+                let size = item.size();
+                let deadline_ms = item.deadline_ms();
+                let hash = hash_key(item.key());
+                // The entry is live if the index points at it, and only then.
+                if let Some(pos) = self.index.find(hash, |candidate| candidate == entry) {
+                    if self.unserialized(pos.segment()) {
+                        if serialized {
+                            break 'step;
+                        }
+                        serialized = true;
+                    }
+                    if deadline_ms.is_some_and(|d| is_expired(d, now_ms)) {
+                        self.remove(pos, entry);
+                        step.expired += 1;
+                    } else {
+                        self.touch(pos.segment());
+                        let Ok(copy) = self.log.relocate(entry, size, deadline_ms) else {
+                            // No memory for a survivor segment: leave the
+                            // rest where it is and wait for something to be
+                            // freed.
+                            self.log.stall();
+                            break 'step;
+                        };
+                        self.index.set_item(pos, copy);
+                        self.log.free(entry, size);
+                        step.relocated += 1;
+                    }
+                }
+                self.log.victim_advance(size);
+                left = left.saturating_sub(size.max(CLEAN_ENTRY_COST));
+            }
+            if !self.log.finish_victim() {
+                break;
+            }
+            step.segments_freed += 1;
+        }
+        step.pending = self.log.pending();
+        step
+    }
+
+    /// `true` if the cleaner has work that is worth doing now: it is in the
+    /// middle of a segment or of a search for one, or there is enough
+    /// garbage to pick one. Cheap.
+    ///
+    /// Segments whose items have all expired are found by
+    /// [`clean`](Self::clean) when it goes over the segment table, which it
+    /// starts to do whenever it is called while keys with a deadline exist;
+    /// they do not make this `true` before the search has begun. So call
+    /// `clean` from time to time even while this is `false`.
+    pub fn clean_pending(&self) -> bool {
+        self.log.pending()
     }
 
     /// Starts a snapshot: a consistent image of every key that is live at
@@ -174,9 +322,9 @@ impl Engine {
     /// remembers the number of the last snapshot that serialized it, and
     /// before any operation changes a segment that this snapshot has not
     /// serialized yet (writing, overwriting or deleting a key, changing its
-    /// deadline, removing an expired key on a read or in a sweep, and with
-    /// them the growth, shrinking or split of the segment), the whole
-    /// segment is serialized first. Then the operation proceeds. So every
+    /// deadline, removing an expired key on a read or in a sweep, moving an
+    /// item in the log, and with them the growth, shrinking or split of the
+    /// segment), the whole segment is serialized first. Then the operation proceeds. So every
     /// segment is serialized exactly once, in the state it had when the
     /// snapshot began, and the stream holds **exactly the keys that were
     /// live at `now_ms`, each once, with the value and deadline it had at
@@ -249,7 +397,7 @@ impl Engine {
     pub fn snapshot_step(&mut self, budget: usize) -> SnapshotProgress {
         let Self {
             index,
-            slab,
+            log,
             snapshot,
             ..
         } = self;
@@ -263,7 +411,7 @@ impl Engine {
                 left -= 1;
             } else {
                 left = left.saturating_sub(index.segment_slots(segment));
-                serialize_segment(index, slab, snapshot, segment);
+                serialize_segment(index, log, snapshot, segment);
             }
             snapshot.next += 1;
         }
@@ -326,22 +474,37 @@ impl Engine {
         if let Some(snapshot) = &mut self.snapshot
             && self.index.segment_epoch(segment) != snapshot.epoch
         {
-            serialize_segment(&mut self.index, &self.slab, snapshot, segment);
+            serialize_segment(&mut self.index, &self.log, snapshot, segment);
         }
+    }
+
+    /// `true` if a snapshot is in progress and has not serialized `segment`
+    /// yet, so that changing it now costs its serialization.
+    #[inline]
+    fn unserialized(&self, segment: u32) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| self.index.segment_epoch(segment) != snapshot.epoch)
     }
 
     /// Removes the entry at `pos` and releases its item.
     fn remove(&mut self, pos: Pos, item_ref: ItemRef) {
         self.touch(pos.segment());
-        let item = Item::parse(self.slab.bytes(item_ref));
+        let item = Item::parse(self.log.bytes(item_ref));
         let size = item.size();
         self.expiring -= usize::from(item.deadline_ms().is_some());
         self.index.remove(pos);
-        self.slab.free(item_ref, size);
+        self.log.free(item_ref, size);
     }
 
-    /// Writes `key` and `value` over the item at `pos`, in its chunk if the
-    /// new item fits the same size class and in a new one otherwise.
+    /// Writes `key` and `value` over the item at `pos`: in place if the new
+    /// item has exactly the size of the old one, at the head of the log
+    /// otherwise, which leaves the old entry dead.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::OutOfMemory`] if the item has to be appended and the
+    /// log has no room. Nothing has changed in that case.
     fn rewrite(
         &mut self,
         pos: Pos,
@@ -349,36 +512,40 @@ impl Engine {
         key: &[u8],
         value: &[u8],
         deadline_ms: Option<u64>,
-    ) {
-        self.touch(pos.segment());
-        let old = Item::parse(self.slab.bytes(old_ref));
+    ) -> Result<(), StoreError> {
+        let old = Item::parse(self.log.bytes(old_ref));
         let old_size = old.size();
-        self.expiring -= usize::from(old.deadline_ms().is_some());
-        self.expiring += usize::from(deadline_ms.is_some());
+        let had_deadline = old.deadline_ms().is_some();
         let size = item::item_size(key.len(), value.len(), deadline_ms.is_some());
-        if Slab::fits_in_place(old_size, size) {
-            // Same size class: overwrite the chunk, the index entry stays as
-            // it is.
-            item::write(self.slab.bytes_mut(old_ref), key, value, deadline_ms);
+        if size == old_size {
+            // The entry is reused and the index slot stays as it is. An
+            // update that keeps its size, like a counter that keeps its
+            // number of digits, leaves no garbage behind.
+            self.touch(pos.segment());
+            self.log.write_in_place(old_ref, key, value, deadline_ms);
         } else {
-            // The new chunk is taken before the old one is released, so a
-            // page that holds nothing else is not given back in between.
-            let new_ref = self.slab.alloc(size);
-            item::write(self.slab.bytes_mut(new_ref), key, value, deadline_ms);
+            // The new entry is written before the old one is released, so
+            // that a failure leaves the old one in place, and a segment that
+            // holds nothing else is not given back in between.
+            let new_ref = self.log.append(Target::Head, key, value, deadline_ms)?;
+            self.touch(pos.segment());
             self.index.set_item(pos, new_ref);
-            self.slab.free(old_ref, old_size);
+            self.log.free(old_ref, old_size);
         }
+        self.expiring -= usize::from(had_deadline);
+        self.expiring += usize::from(deadline_ms.is_some());
+        Ok(())
     }
 
     /// Finds the live item stored under `key`. An expired item is removed on
     /// the way (lazy expiry) and reported as absent.
     fn lookup(&mut self, key: &[u8], hash: u64, now_ms: u64) -> Option<(Pos, ItemRef)> {
-        let slab = &self.slab;
+        let log = &self.log;
         let pos = self
             .index
-            .find(hash, |item| Item::parse(slab.bytes(item)).key() == key)?;
+            .find(hash, |item| Item::parse(log.bytes(item)).key() == key)?;
         let item_ref = self.index.item(pos);
-        let item = Item::parse(self.slab.bytes(item_ref));
+        let item = Item::parse(self.log.bytes(item_ref));
         if item.deadline_ms().is_some_and(|d| is_expired(d, now_ms)) {
             self.remove(pos, item_ref);
             return None;
@@ -390,7 +557,7 @@ impl Engine {
 impl ShardStore for Engine {
     fn get(&mut self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
         let (_, item_ref) = self.lookup(key, hash_key(key), now_ms)?;
-        Some(Item::parse(self.slab.bytes(item_ref)).value())
+        Some(Item::parse(self.log.bytes(item_ref)).value())
     }
 
     fn set(
@@ -417,23 +584,21 @@ impl ShardStore for Engine {
             (SetExpiry::Never, _) | (SetExpiry::Keep, None) => None,
             (SetExpiry::At(deadline_ms), _) => Some(deadline_ms),
             (SetExpiry::Keep, Some((_, old_ref))) => {
-                Item::parse(self.slab.bytes(old_ref)).deadline_ms()
+                Item::parse(self.log.bytes(old_ref)).deadline_ms()
             }
         };
 
         match existing {
-            Some((pos, old_ref)) => self.rewrite(pos, old_ref, key, value, deadline_ms),
+            Some((pos, old_ref)) => self.rewrite(pos, old_ref, key, value, deadline_ms)?,
             None => {
-                let size = item::item_size(key.len(), value.len(), deadline_ms.is_some());
-                let new_ref = self.slab.alloc(size);
-                item::write(self.slab.bytes_mut(new_ref), key, value, deadline_ms);
+                let new_ref = self.log.append(Target::Head, key, value, deadline_ms)?;
                 self.expiring += usize::from(deadline_ms.is_some());
                 // The new item is not in the index yet, so a snapshot that
                 // serializes the segment now does not see it.
                 self.touch(self.index.segment_for(hash));
-                let slab = &self.slab;
+                let log = &self.log;
                 self.index.insert(hash, new_ref, |item| {
-                    hash_key(Item::parse(slab.bytes(item)).key())
+                    hash_key(Item::parse(log.bytes(item)).key())
                 });
             }
         }
@@ -448,37 +613,44 @@ impl ShardStore for Engine {
         true
     }
 
-    fn set_expiry(&mut self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> bool {
+    fn set_expiry(
+        &mut self,
+        key: &[u8],
+        expiry: SetExpiry,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
         let Some((pos, item_ref)) = self.lookup(key, hash_key(key), now_ms) else {
-            return false;
+            return Ok(false);
         };
-        let item = Item::parse(self.slab.bytes(item_ref));
+        let item = Item::parse(self.log.bytes(item_ref));
         let deadline_ms = match expiry {
-            SetExpiry::Keep => return true,
+            SetExpiry::Keep => return Ok(true),
             SetExpiry::Never => None,
             SetExpiry::At(deadline_ms) => Some(deadline_ms),
         };
         match (item.deadline_ms(), deadline_ms) {
             (None, None) => {}
             (Some(_), Some(deadline_ms)) => {
+                // The field is there already: only its eight bytes change.
                 self.touch(pos.segment());
-                item::set_deadline(self.slab.bytes_mut(item_ref), deadline_ms);
+                self.log.set_deadline(item_ref, deadline_ms);
             }
             _ => {
-                // The deadline field appears or goes away, which moves the
-                // key and the value: write the item anew from a copy.
+                // The deadline field appears or goes away, which changes the
+                // size of the item: write it anew from a copy.
                 let mut scratch = std::mem::take(&mut self.scratch);
                 scratch.clear();
                 scratch.extend_from_slice(item.key());
                 scratch.extend_from_slice(item.value());
                 let (key, value) = scratch.split_at(item.key().len());
-                self.rewrite(pos, item_ref, key, value, deadline_ms);
+                let result = self.rewrite(pos, item_ref, key, value, deadline_ms);
                 if scratch.capacity() <= MAX_SCRATCH {
                     self.scratch = scratch;
                 }
+                result?;
             }
         }
-        true
+        Ok(true)
     }
 
     fn sweep(&mut self, budget: usize, now_ms: u64) -> Sweep {
@@ -501,17 +673,17 @@ impl ShardStore for Engine {
             }
             let Self {
                 index,
-                slab,
+                log,
                 cursor,
                 expiring,
                 ..
             } = self;
             let step = index.sweep(cursor, left, by_segment, |item_ref| {
-                let item = Item::parse(slab.bytes(item_ref));
+                let item = Item::parse(log.bytes(item_ref));
                 let expired = item.deadline_ms().is_some_and(|d| is_expired(d, now_ms));
                 if expired {
                     let size = item.size();
-                    slab.free(item_ref, size);
+                    log.free(item_ref, size);
                     *expiring -= 1;
                 }
                 expired
@@ -535,7 +707,7 @@ impl ShardStore for Engine {
         let Some((_, item_ref)) = self.lookup(key, hash_key(key), now_ms) else {
             return KeyExpiry::Missing;
         };
-        match Item::parse(self.slab.bytes(item_ref)).deadline_ms() {
+        match Item::parse(self.log.bytes(item_ref)).deadline_ms() {
             None => KeyExpiry::Never,
             Some(deadline_ms) => KeyExpiry::At(deadline_ms),
         }
@@ -548,9 +720,9 @@ impl ShardStore for Engine {
 
 /// Appends the keys of `segment` that are live at the snapshot's start to
 /// its buffer and marks the segment as serialized.
-fn serialize_segment(index: &mut Index, slab: &Slab, snapshot: &mut Snapshot, segment: u32) {
+fn serialize_segment(index: &mut Index, log: &Log, snapshot: &mut Snapshot, segment: u32) {
     for item_ref in index.segment_items(segment) {
-        let item = Item::parse(slab.bytes(item_ref));
+        let item = Item::parse(log.bytes(item_ref));
         let deadline_ms = item.deadline_ms();
         if deadline_ms.is_some_and(|d| is_expired(d, snapshot.start_ms)) {
             continue;
@@ -570,24 +742,56 @@ impl Engine {
         self.epoch = epoch;
     }
 
-    /// Verifies the invariants that tie the index and the slab together, on
-    /// top of the index's own.
+    /// Verifies the invariants that tie the index and the log together, on
+    /// top of the index's own: every index entry points at a well-formed
+    /// entry of the log, no two at the same one, and the live bytes counted
+    /// per log segment equal a recount from the index.
     pub(crate) fn check_invariants(&self) {
-        let slab = &self.slab;
+        let log = &self.log;
         let items = self
             .index
-            .check(|item| hash_key(Item::parse(slab.bytes(item)).key()));
-        // Every live allocation is referenced by exactly one index entry.
-        assert_eq!(items.len(), self.slab.live());
-        let mut refs: Vec<u64> = items.iter().map(|item| item.raw()).collect();
-        refs.sort_unstable();
-        refs.dedup();
-        assert_eq!(refs.len(), items.len(), "two entries share an item");
+            .check(|item| hash_key(Item::parse(log.bytes(item)).key()));
+        self.log.check(&items);
         let expiring = items
             .iter()
-            .filter(|&&item| Item::parse(slab.bytes(item)).deadline_ms().is_some())
+            .filter(|&&item| Item::parse(log.bytes(item)).deadline_ms().is_some())
             .count();
         assert_eq!(expiring, self.expiring, "count of keys with a deadline");
+    }
+
+    /// What `key` holds at `now_ms`, without removing it if it has expired
+    /// and without changing anything else: the value and the deadline.
+    pub(crate) fn peek(&self, key: &[u8], now_ms: u64) -> Option<(&[u8], Option<u64>)> {
+        let log = &self.log;
+        let pos = self.index.find(hash_key(key), |item| {
+            Item::parse(log.bytes(item)).key() == key
+        })?;
+        let item = Item::parse(self.log.bytes(self.index.item(pos)));
+        let deadline_ms = item.deadline_ms();
+        if deadline_ms.is_some_and(|d| is_expired(d, now_ms)) {
+            return None;
+        }
+        Some((item.value(), deadline_ms))
+    }
+
+    /// Runs the cleaner until it has nothing left that is worth doing.
+    /// Returns the sum of what the steps did.
+    pub(crate) fn clean_to_quiescence(&mut self, budget: usize, now_ms: u64) -> CleanStep {
+        let mut total = CleanStep::default();
+        loop {
+            let step = self.clean(budget, now_ms);
+            total.relocated += step.relocated;
+            total.expired += step.expired;
+            total.segments_freed += step.segments_freed;
+            if !step.pending {
+                return total;
+            }
+        }
+    }
+
+    /// Segments the log holds, not counting the spare one.
+    pub(crate) fn log_segments(&self) -> usize {
+        self.log.held_segments()
     }
 
     pub(crate) fn segment_count(&self) -> usize {
@@ -598,14 +802,15 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slab::MAX_CHUNK;
 
     crate::conformance::conformance_tests!(Engine::new());
 
-    /// Small pages and tiny segments, so a few hundred keys exercise page
-    /// turnover, splits, rebases and the depth limit.
+    /// Small log segments (4 KiB, so items over 512 bytes are large items)
+    /// and tiny index segments, so a few hundred keys exercise segment
+    /// turnover, the cleaner, splits, rebases and the depth limit.
     pub(crate) const TINY: Config = Config {
-        page_size: MAX_CHUNK,
+        segment_size: 4096,
+        max_segments: usize::MAX,
         index: IndexConfig {
             min_groups: 1,
             max_groups: 2,
@@ -660,13 +865,21 @@ mod tests {
     }
 
     #[test]
-    fn overwrite_in_place_and_across_classes() {
-        let mut engine = Engine::with_config(TINY);
+    fn overwrite_with_values_of_every_kind_of_size() {
+        for config in [Config::default(), TINY] {
+            overwrite_with_sizes(config);
+        }
+    }
+
+    fn overwrite_with_sizes(config: Config) {
+        let mut engine = Engine::with_config(config);
         let mut expected = Vec::new();
-        // Value sizes chosen to stay in a class, cross classes, become large,
-        // become wide, and come back.
+        // Value sizes chosen to repeat, to change, to cross into large items
+        // (over 512 bytes with tiny segments, over 4096 by default), to
+        // become wide, and to come back.
         let sizes = [
-            0usize, 1, 8, 9, 40, 41, 3_000, 4_070, 4_090, 5_000, 70_000, 5_000, 2, 0,
+            0usize, 1, 1, 8, 9, 9, 40, 41, 490, 500, 520, 520, 3_000, 4_070, 4_090, 5_000, 70_000,
+            70_000, 5_000, 2, 0,
         ];
         for round in 0..3 {
             for (i, &size) in sizes.iter().enumerate() {
@@ -727,12 +940,14 @@ mod tests {
         assert!(engine.is_empty());
         assert_eq!(engine.expiring(), 0);
         let empty = engine.memory_usage();
-        // All pages but the spare one went back to the allocator. What is
-        // left of the slab is that page and the (empty) page table.
+        // Every segment went back to the allocator but the spare one. What
+        // else is left of the log is the (vacant) segment table.
         assert!(
-            empty.slab <= baseline.slab + TINY.page_size + full.slab / 50 + 256,
+            empty.log <= baseline.log + TINY.segment_size + full.log / 25 + 256,
             "{empty:?} after {full:?}"
         );
+        assert_eq!(engine.log_stats().live_bytes, 0);
+        assert_eq!(engine.log_stats().dead_bytes, 0);
         // (With the handful of keys Miri gets, the segments are already minimal.)
         if !cfg!(miri) {
             assert!(empty.index < full.index / 4, "segments shrink when emptied");
@@ -746,7 +961,7 @@ mod tests {
                 .unwrap();
         }
         let again = engine.memory_usage();
-        assert!(again.slab <= full.slab + full.slab / 50, "{again:?}");
+        assert!(again.log <= full.log + full.log / 50, "{again:?}");
         engine.check_invariants();
     }
 
@@ -754,22 +969,22 @@ mod tests {
     fn keep_and_set_expiry() {
         for config in [Config::default(), TINY] {
             let mut engine = Engine::with_config(config);
-            // Values around the 64-byte class boundary, where adding or
-            // dropping the 8-byte deadline changes the size class, and one
-            // large and one wide item.
+            // Small values, values around the largest item the log stores
+            // (where adding or dropping the 8-byte deadline moves an item
+            // into or out of the log), and one large and one wide item.
             for len in [
-                0usize, 1, 31, 32, 33, 39, 40, 41, 4_070, 4_080, 5_000, 70_000,
+                0usize, 1, 31, 32, 33, 39, 40, 41, 480, 490, 500, 4_070, 4_080, 5_000, 70_000,
             ] {
                 let value = vec![len as u8; len];
                 let k = format!("k{len}");
                 let k = k.as_bytes();
                 engine.set(k, &value, SetOptions::new(), 0).unwrap();
-                assert!(engine.set_expiry(k, SetExpiry::At(100), 0));
+                assert_eq!(engine.set_expiry(k, SetExpiry::At(100), 0), Ok(true));
                 assert_eq!(engine.expiry(k, 0), KeyExpiry::At(100));
                 assert_eq!(engine.get(k, 0), Some(&value[..]));
-                assert!(engine.set_expiry(k, SetExpiry::At(200), 0));
+                assert_eq!(engine.set_expiry(k, SetExpiry::At(200), 0), Ok(true));
                 assert_eq!(engine.expiry(k, 0), KeyExpiry::At(200));
-                assert!(engine.set_expiry(k, SetExpiry::Keep, 0));
+                assert_eq!(engine.set_expiry(k, SetExpiry::Keep, 0), Ok(true));
                 assert_eq!(engine.expiry(k, 0), KeyExpiry::At(200));
                 engine.check_invariants();
 
@@ -784,7 +999,7 @@ mod tests {
                 assert_eq!(engine.expiry(k, 0), KeyExpiry::At(200));
                 assert_eq!(engine.get(k, 200), Some(&value[..]));
 
-                assert!(engine.set_expiry(k, SetExpiry::Never, 0));
+                assert_eq!(engine.set_expiry(k, SetExpiry::Never, 0), Ok(true));
                 assert_eq!(engine.expiry(k, u64::MAX), KeyExpiry::Never);
                 assert_eq!(engine.get(k, u64::MAX), Some(&value[..]));
                 engine.set(k, &value, keep, 0).unwrap();
@@ -792,7 +1007,10 @@ mod tests {
                 engine.check_invariants();
             }
             assert_eq!(engine.expiring(), 0);
-            assert!(!engine.set_expiry(b"missing", SetExpiry::At(1), 0));
+            assert_eq!(
+                engine.set_expiry(b"missing", SetExpiry::At(1), 0),
+                Ok(false)
+            );
         }
     }
 
@@ -879,7 +1097,7 @@ mod tests {
         let engine = Engine::new();
         let usage = engine.memory_usage();
         assert_eq!(usage.large, 0);
-        assert!(usage.slab < 64, "{usage:?}");
+        assert!(usage.log < 64, "{usage:?}");
         assert!(usage.total() < 2048, "{usage:?}");
     }
 }

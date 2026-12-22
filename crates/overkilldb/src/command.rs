@@ -32,10 +32,20 @@
 
 use overkilldb_resp::{Request, encode};
 use overkilldb_storage::{
-    KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, Sweep,
+    KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
 };
 
 const SYNTAX: &str = "ERR syntax error";
+
+/// The error reply for a write the store refused.
+fn store_error(out: &mut Vec<u8>, error: StoreError) {
+    match error {
+        // The prefix Redis uses when it is out of memory, which clients
+        // recognise.
+        StoreError::OutOfMemory => encode::error(out, &format!("OOM {error}")),
+        _ => encode::error(out, &format!("ERR {error}")),
+    }
+}
 const NOT_AN_INTEGER: &str = "ERR value is not an integer or out of range";
 
 /// The commands the server knows by name.
@@ -280,10 +290,13 @@ impl<S: ShardStore> Engine<S> {
             Command::Ttl => self.ttl(arg(1), 1000, out),
             Command::Pttl => self.ttl(arg(1), 1, out),
             Command::Persist => {
-                let had_deadline =
-                    matches!(self.store.expiry(arg(1), self.now_ms), KeyExpiry::At(_))
-                        && self.store.set_expiry(arg(1), SetExpiry::Never, self.now_ms);
-                encode::integer(out, i64::from(had_deadline));
+                if !matches!(self.store.expiry(arg(1), self.now_ms), KeyExpiry::At(_)) {
+                    return encode::integer(out, 0);
+                }
+                match self.store.set_expiry(arg(1), SetExpiry::Never, self.now_ms) {
+                    Ok(had_deadline) => encode::integer(out, i64::from(had_deadline)),
+                    Err(error) => store_error(out, error),
+                }
             }
             Command::Ping => match request.get(1) {
                 None => encode::simple_string(out, "PONG"),
@@ -311,7 +324,7 @@ impl<S: ShardStore> Engine<S> {
         match self.store.set(key, value, options, self.now_ms) {
             Ok(SetOutcome::Stored) => encode::simple_string(out, "OK"),
             Ok(SetOutcome::ConditionNotMet) => encode::null(out),
-            Err(error) => encode::error(out, &format!("ERR {error}")),
+            Err(error) => store_error(out, error),
         }
     }
 
@@ -447,7 +460,7 @@ impl<S: ShardStore> Engine<S> {
             .set(key, sum.to_string().as_bytes(), keep, self.now_ms)
         {
             Ok(_) => encode::integer(out, sum),
-            Err(error) => encode::error(out, &format!("ERR {error}")),
+            Err(error) => store_error(out, error),
         }
     }
 
@@ -521,8 +534,12 @@ impl<S: ShardStore> Engine<S> {
         }
         match u64::try_from(when) {
             Ok(deadline) if when > self.now() => {
-                self.store
-                    .set_expiry(key, SetExpiry::At(deadline), self.now_ms);
+                if let Err(error) = self
+                    .store
+                    .set_expiry(key, SetExpiry::At(deadline), self.now_ms)
+                {
+                    return store_error(out, error);
+                }
             }
             // The time is up already: the key is deleted here and now.
             _ => {

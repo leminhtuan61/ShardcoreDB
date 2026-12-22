@@ -38,7 +38,7 @@
 //!    halves are sized to their contents.
 //!
 //! Both operations redistribute entries using the stored window, without
-//! reading the keys: no cache misses into the slab. The window covers hash
+//! reading the keys: no cache misses into the log. The window covers hash
 //! bits `[base, base + 24)`. The first `depth - base` of them are the part of
 //! the segment's prefix that the window overlaps, the rest position the entry
 //! inside the segment. Each split consumes one bit, so after
@@ -71,7 +71,7 @@
 //! first change made to it while a snapshot is running. The field fits in
 //! the padding of the segment header, so it costs no memory.
 
-use crate::slab::{ALLOC_OVERHEAD, ItemRef};
+use crate::log::{ALLOC_OVERHEAD, ItemRef};
 
 /// Slots per group: one control byte each, matched as one `u64`.
 const GROUP: usize = 8;
@@ -1145,8 +1145,8 @@ mod tests {
         for id in 0..100u64 {
             index.insert(mix(id), ItemRef::from_raw(id), |item| mix(item.raw()));
         }
-        // Move every item to a new reference (as an overwrite that changes
-        // size class does).
+        // Move every item to a new reference (as an overwrite of another
+        // size, or the log cleaner, does).
         for id in 0..100u64 {
             let pos = index.find(mix(id), |item| item.raw() == id).unwrap();
             index.set_item(pos, ItemRef::from_raw(id + 1_000));

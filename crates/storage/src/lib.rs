@@ -83,21 +83,39 @@
 //! [`Engine`] is two structures, both owned by one shard and free of locks:
 //!
 //! ```text
-//!   hash index                               slab arena
-//!   directory ─► segments (Swiss tables)     1 MiB pages, one size class each
-//!                 slot = 1 B tag             ┌──────┬──────┬──────┬────
-//!                      + 8 B (window, ref) ─►│ item │ item │ free │ …
-//!                                            └──────┴──────┴──────┴────
+//!   hash index                               log
+//!   directory ─► segments (Swiss tables)     1 MiB segments, filled front to back
+//!                 slot = 1 B tag             ┌──────┬──────┬──────┬─────────
+//!                      + 8 B (window, ref) ─►│ item │ item │ dead │ …
+//!                                            └──────┴──────┴──────┴─────────
 //! ```
 //!
-//! **Slab.** Items are stored in chunks of fixed size classes: every multiple
-//! of 8 from 16 to 64 bytes, then four classes per power of two up to 4096
-//! (80, 96, 112, 128, 160, …). A page belongs to one class; freed chunks are
-//! reused through a per-page free list threaded through the chunks, so a
-//! chunk has no header of its own. A page whose chunks are all free is given
-//! back to the allocator (one is kept as a spare), so memory goes down again
-//! after many keys are deleted or expire. Items above 4096 bytes are
-//! allocated individually.
+//! **Log.** Items are stored one after the other in segments of 1 MiB. A
+//! new item is appended at the head of the log with a bump pointer; there
+//! are no size classes and no alignment padding, so an item takes exactly
+//! its own size (items are only ever read as byte slices, and the crate
+//! contains no `unsafe` code that could care about alignment). Items above
+//! 4096 bytes are allocated individually.
+//!
+//! The index is the source of truth: a log entry is live if and only if the
+//! index points at it. Deleting a key, replacing its value with one of
+//! another size, and expiry leave the old entry behind as dead bytes; each
+//! segment counts its live bytes, and a segment that reaches zero goes back
+//! to the allocator at once (one is kept as a spare).
+//!
+//! **In-place updates.** A write whose encoded item has exactly the size of
+//! the one it replaces is written over it: a counter that keeps its number
+//! of digits, a `SET` of a value of the same length, a new deadline for a
+//! key that already has one. Such writes leave no garbage and do not touch
+//! the index. Everything else is appended at the head.
+//!
+//! **Cleaner.** [`Engine::clean`] reclaims dead bytes a bounded step at a
+//! time. It starts when the dead bytes in closed segments exceed a fifth of
+//! what the log holds (and one segment's worth), picks the segment with the
+//! best ratio of benefit to cost, copies its live items to a survivor
+//! segment, points the index at the copies and releases the segment. A
+//! segment in which every item has expired is dropped first, without
+//! copying. See [`Engine::clean`] for the policy and its bounds.
 //!
 //! **Index.** A directory, indexed by the top bits of the key's hash, points
 //! to segments; each segment is a small Swiss table of at most 4096 slots.
@@ -115,7 +133,41 @@
 //!
 //! The header is 8 bytes, plus 8 for the deadline when the key has one. Keys
 //! over 255 bytes or values over 65 535 bytes use a variant with 32-bit
-//! lengths (8 more bytes).
+//! lengths (8 more bytes). The header gives the size of the item, which is
+//! what lets the cleaner walk a segment entry by entry; a log entry has no
+//! header of its own on top of it.
+//!
+//! ## Prior art
+//!
+//! The design follows three papers, each for a different part:
+//!
+//! * Rumble, Kejriwal and Ousterhout, *Log-structured Memory for DRAM-based
+//!   Storage* (FAST '14), on RAMCloud: memory as a log of fixed-size
+//!   segments; a cleaner that decides liveness by asking the hash table
+//!   whether it points at the entry, copies live entries to survivor
+//!   segments apart from the head, and works a few segments at a time; the
+//!   cost-benefit formula `(1 - u) * age / u` with the age of the segment;
+//!   memory kept back so that the cleaner can always proceed; and the
+//!   observation that cleaning gets expensive as the share of live data
+//!   approaches 100%, which is why the cleaner here tolerates a fifth of
+//!   dead bytes. Not taken: tombstones and the two-level cleaning with
+//!   seglets, which exist there for the copy of the log on disk, and
+//!   cleaner threads.
+//! * Lim, Han, Andersen and Kaminsky, *MICA: A Holistic Approach to Fast
+//!   In-Memory Key-Value Storage* (NSDI '14): one log per partition owned
+//!   by one core, and updating an item in place when the new one fits. Its
+//!   circular log needs no cleaner because, in cache mode, it evicts the
+//!   oldest items to make room, live or not; a store may not lose keys, so
+//!   that is not taken. For its store mode MICA does not use a log at all
+//!   but an allocator with segregated free lists.
+//! * Chandramouli, Prasaad, Kossmann, Levandoski, Hunter and Barnett,
+//!   *FASTER: A Concurrent Key-Value Store with In-Place Updates*
+//!   (SIGMOD '18): its hybrid log updates records in place in the mutable
+//!   region at the tail and appends a copy only for records in the
+//!   read-only region, because an append-only log "grows fast" under
+//!   update-intensive workloads. Here nothing is written to disk from the
+//!   log, so there is no read-only region: every entry is mutable wherever
+//!   it is, on the condition that its size stays the same.
 //!
 //! ## Expiry deadlines
 //!
@@ -134,12 +186,12 @@
 //! ## Memory per key
 //!
 //! For a 16-byte key and a 32-byte value with a deadline, the item is
-//! `8 + 8 + 16 + 32 = 64` bytes and fills a 64-byte chunk exactly. The index
-//! adds 9 bytes per slot at a load factor between 0.75 and 0.875, about 11
-//! bytes per key. Computed from the engine's own structures
+//! `8 + 8 + 16 + 32 = 64` bytes, and that is what it takes in the log. The
+//! index adds 9 bytes per slot at a load factor between 0.75 and 0.875,
+//! about 11 bytes per key. Computed from the engine's own structures
 //! ([`Engine::memory_usage`]), not from process memory:
 //!
-//! | Keys | Bytes per key | of which slab | of which index |
+//! | Keys | Bytes per key | of which log | of which index |
 //! |---:|---:|---:|---:|
 //! | 1M | 76.14 | 65.02 | 11.12 |
 //! | 4M | 75.34 | 64.23 | 11.11 |
@@ -147,11 +199,28 @@
 //! | 16M | 75.14 | 64.03 | 11.11 |
 //!
 //! Sampled every 250K keys from 1M to 16M, the cost stays between 74.56 and
-//! 76.14 bytes per key. It does not swing with the key count the way a table
-//! that doubles does, because segments grow in small steps and independently
-//! of each other. The slab column includes the one partly used page, which is
+//! 76.14 bytes per key; a test asserts that it stays under 78. It does not
+//! swing with the key count the way a table that doubles does, because
+//! index segments grow in small steps and independently of each other. The
+//! log column includes the one partly used segment at the head, which is
 //! why it approaches 64 as the key count grows. The same key without a
 //! deadline costs 8 bytes less.
+//!
+//! Items of other sizes cost their own size plus the same index, with
+//! nothing lost to rounding (500K keys, 16-byte key):
+//!
+//! | Value | Deadline | Item bytes | Bytes per key | of which log |
+//! |---:|---|---:|---:|---:|
+//! | 40 | yes | 72 | 84.50 | 73.41 |
+//! | 100 | yes | 132 | 143.22 | 132.13 |
+//! | 100 | no | 124 | 136.93 | 125.84 |
+//! | 180 | yes | 212 | 225.02 | 213.93 |
+//!
+//! These figures are for a log without dead bytes. Under a workload that
+//! deletes or replaces items with ones of other sizes, the log holds up to
+//! a quarter more than the live items (dead bytes up to a fifth of the
+//! log) before the cleaner steps in; [`Engine::log_stats`] reports how much
+//! is live and how much is dead.
 //!
 //! ## Snapshots
 //!
@@ -167,12 +236,14 @@
 //!
 //! ## Not implemented yet
 //!
-//! * Items are never moved between slab pages. A page is only given back
-//!   once its last item is gone, so after deleting a random subset of the
-//!   keys the pages stay, partly used, until new items of the same size
-//!   class fill them again.
-//! * Emptied segments shrink in place but are not merged, and the directory
-//!   does not shrink.
+//! * There is no limit on the memory of a shard other than what an item
+//!   reference can address (512 GiB of log), and no eviction. A write that
+//!   finds no memory fails with [`StoreError::OutOfMemory`].
+//! * The cleaner's step is fixed by its caller; nothing slows writers down
+//!   when they produce garbage faster than the steps collect it.
+//! * An item that shrinks or grows is appended, even by a single byte.
+//! * Emptied index segments shrink in place but are not merged, and the
+//!   directory does not shrink.
 //! * The `version` field of the item header is reserved and always zero.
 //!   Snapshots keep track of what they have serialized per segment, not per
 //!   item.
@@ -183,10 +254,12 @@
 mod engine;
 mod index;
 mod item;
+mod log;
 mod model;
-mod slab;
 pub mod snapshot;
 
+#[cfg(test)]
+mod cleaner_tests;
 #[cfg(test)]
 pub(crate) mod conformance;
 #[cfg(test)]
@@ -196,7 +269,8 @@ mod proptests;
 #[cfg(test)]
 mod snapshot_tests;
 
-pub use engine::{Engine, MemoryUsage, SnapshotProgress};
+pub use engine::{CleanStep, Engine, MemoryUsage, SnapshotProgress};
+pub use log::LogStats;
 pub use model::HashMapStore;
 
 /// Longest accepted key, in bytes (512 MiB, the Redis limit for a bulk string).
@@ -231,8 +305,9 @@ pub trait ShardStore {
     /// # Errors
     ///
     /// [`StoreError::KeyTooLong`] or [`StoreError::ValueTooLong`] if a length
-    /// limit is exceeded. Nothing is modified in that case. The limits are
-    /// checked before the condition.
+    /// limit is exceeded, and [`StoreError::OutOfMemory`] if the store has
+    /// no room for the value. Nothing is modified in either case. The
+    /// limits are checked before the condition.
     fn set(
         &mut self,
         key: &[u8],
@@ -248,14 +323,25 @@ pub trait ShardStore {
     /// Reports whether `key` exists and, if so, when it expires.
     fn expiry(&mut self, key: &[u8], now_ms: u64) -> KeyExpiry;
 
-    /// Changes when `key` expires and leaves its value alone. Returns `false`
-    /// if the key is missing or expired; nothing is created in that case.
+    /// Changes when `key` expires and leaves its value alone. Returns
+    /// `Ok(false)` if the key is missing or expired; nothing is created in
+    /// that case.
     ///
     /// [`SetExpiry::Never`] removes the deadline, [`SetExpiry::At`] sets or
     /// replaces it, and [`SetExpiry::Keep`] changes nothing. As with
     /// [`set`](Self::set), a deadline in the past is accepted and makes the
     /// key expired from the next operation on.
-    fn set_expiry(&mut self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> bool;
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::OutOfMemory`] if the store has no room to add or drop
+    /// the deadline. Nothing is modified in that case.
+    fn set_expiry(
+        &mut self,
+        key: &[u8],
+        expiry: SetExpiry,
+        now_ms: u64,
+    ) -> Result<bool, StoreError>;
 
     /// Removes expired keys, looking at no more than about `budget` slots of
     /// the store, and remembers where to continue.
@@ -383,13 +469,17 @@ pub enum KeyExpiry {
     At(u64),
 }
 
-/// Why a [`ShardStore::set`] was rejected.
+/// Why a [`ShardStore::set`] or [`ShardStore::set_expiry`] was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreError {
     /// The key is longer than [`MAX_KEY_LEN`].
     KeyTooLong,
     /// The value is longer than [`MAX_VALUE_LEN`].
     ValueTooLong,
+    /// The store has no room for the item: it holds as much as it can
+    /// address, or the allocator has no memory to give. Deleting keys makes
+    /// room; so does waiting for the cleaner if there is garbage to collect.
+    OutOfMemory,
 }
 
 impl std::fmt::Display for StoreError {
@@ -397,6 +487,7 @@ impl std::fmt::Display for StoreError {
         match self {
             Self::KeyTooLong => write!(f, "key is longer than {MAX_KEY_LEN} bytes"),
             Self::ValueTooLong => write!(f, "value is longer than {MAX_VALUE_LEN} bytes"),
+            Self::OutOfMemory => write!(f, "the shard is out of memory"),
         }
     }
 }

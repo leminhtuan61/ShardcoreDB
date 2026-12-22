@@ -27,9 +27,11 @@ One server process, built around three decisions:
   and exactly one shard of the keys. The data path has no locks and no
   atomics; a request for a key on another shard travels there as a
   batched message over a lock-free ring.
-- **A storage engine of its own.** Each shard keeps its items in a slab
-  allocator and finds them through a segmented Swiss-table index that
-  grows one small segment at a time — no whole-table rehash, no
+- **A storage engine of its own.** Each shard keeps its items in an
+  append-only log, packed one after the other without size classes,
+  and an incremental cleaner gives the memory of deleted and expired
+  items back. Items are found through a segmented Swiss-table index
+  that grows one small segment at a time — no whole-table rehash, no
   doubling of memory during growth. A key without a time limit does not
   pay for the deadline field.
 - **Snapshots without `fork`.** Each thread writes its own shard to
@@ -147,7 +149,15 @@ in [docs/commands.md](docs/commands.md#usage-patterns).
 
 A preliminary run inside the Docker Desktop Linux VM on an Apple M1 Pro
 laptop. **It is not a result on real Linux hardware and will be
-replaced by one.** Each server had 2 cores of the VM; memtier ran in
+replaced by one.**
+
+**These numbers were measured on the previous storage engine, which
+kept items in a slab allocator (build `eb651a2`). The storage engine
+has since been replaced by a log-structured one, and the measurements
+have not been repeated on it:** nothing below says how the current
+engine performs or how much memory it uses.
+
+Each server had 2 cores of the VM; memtier ran in
 the same VM on 6 other cores and talked to the server over loopback.
 The workload is 1,000,000 keys loaded first (16-byte keys, 32-byte
 values, every key with a TTL), then 150 connections; every number is
@@ -198,9 +208,10 @@ Read these numbers with their limits:
   and other processes compete for the same cores.
 - **Only 2 server cores were measured**, so nothing here says how any
   of the three scales.
-- **The build measured is older than `main`** (`eb651a2`). It predates
-  snapshots, `DBSIZE`, `INFO` and the output buffer limits; `main` has
-  not been measured again.
+- **The build measured is older than `main`** (`eb651a2`). It has the
+  previous, slab-based storage engine, and predates the log-structured
+  one, snapshots, `DBSIZE`, `INFO` and the output buffer limits; `main`
+  has not been measured again.
 
 The remaining caveats — the key pattern, the `setnx` mix at pipeline
 16, the unexplained gap between measured and computed memory, the
@@ -252,7 +263,7 @@ flowchart LR
   subgraph T0["Core 0 (pinned thread)"]
     direction TB
     IO0["io_uring loop<br/>accept, recv, send"] --> P0["RESP parser<br/>zero-copy"] --> D0["Dispatcher<br/>shard = hash(key) % N"]
-    D0 --> S0[("Shard 0<br/>slab + segmented index")]
+    D0 --> S0[("Shard 0<br/>log + segmented index")]
     D0 --> R0["Reply slots<br/>per connection"]
     S0 --> R0
     R0 --> IO0
@@ -368,8 +379,8 @@ against Redis, is in [docs/testing.md](docs/testing.md).
 Nothing is stable yet: there is no released version, and interfaces,
 the snapshot format and the command set can all change. Designed for the
 first release but not started are, among others, automatic snapshots,
-a configuration file, graceful shutdown, slab compaction and merging
-of emptied index segments. Directions after that — a write-ahead log, replication,
+a configuration file, graceful shutdown and merging of emptied index
+segments. Directions after that — a write-ahead log, replication,
 cluster mode, eviction, more data types, transactions, RESP3, TLS and
 ACLs, tiering — are designs, not commitments, and none of them is
 started. [docs/roadmap.md](docs/roadmap.md) has the status of every

@@ -33,9 +33,20 @@ of the code on `main`.
   `INFO` counts these waits.
 - `DBSIZE` can count expired keys that have not been removed yet.
 - `SET ... GET` and the `IFEQ` family of `SET` options are not supported.
-- A slab page is returned to the operating system only when it is completely empty; nothing
-  is compacted, so a page with one live item stays allocated until items of the same size
-  class fill it again.
+- Deleted, replaced and expired items leave dead bytes in a shard's log until the cleaner
+  has collected them. The cleaner starts only when dead bytes exceed a fifth of the memory
+  the log holds, so a shard can hold up to a quarter more than its live items, plus four
+  1 MiB segments (two that are being filled, a spare one, and the one segment's worth of
+  garbage below which the cleaner does not start). `INFO` reports live and dead
+  bytes.
+- The cleaner does a fixed amount of work per iteration of the event loop. Nothing slows
+  clients down when they produce garbage faster than that: the log then grows until the
+  load drops. There is no memory limit and no eviction.
+- A value that changes its length, even by one byte, is written to a new place in the log;
+  only a value of exactly the same encoded size is updated in place.
+- A shard's log addresses at most 512 GiB. A write that finds no memory (that limit, or the
+  allocator refusing) is answered with an `-OOM` error and changes nothing; the server does
+  not otherwise handle running out of memory.
 - A single reply larger than `--output-buffer-hard-limit` (64 MiB by default) closes the
   connection; raise the limit to read values or `MGET` results of that size.
 - The size of a result produced by another thread is only known when it arrives, so a

@@ -120,7 +120,7 @@ fn clients_that_never_read_are_paused_and_later_get_every_reply_in_order() {
     const BUFFER_BOUND: u64 = 32 * MIB;
     // What the store may grow by: the keys of the bystanders below and of
     // the few rounds the paused clients got through. (It grows by whole
-    // pages per size class and shard.)
+    // log segments per shard.)
     const STORE_BOUND: u64 = 32 * MIB;
 
     let Some(server) = Server::start(&[&["--threads", "4"], &SMALL_RING[..]].concat()) else {

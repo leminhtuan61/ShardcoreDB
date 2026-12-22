@@ -1,7 +1,7 @@
 //! The byte layout of one stored item.
 //!
 //! An item is a header followed by the key bytes and the value bytes, stored
-//! in one slab chunk (or one heap block for large items):
+//! as one entry of the log (or one heap block for large items):
 //!
 //! ```text
 //! offset  size  field
@@ -23,8 +23,11 @@
 //!   do not fit the compact fields, where 8 more bytes are noise.
 //!
 //! All multi-byte fields are little-endian and are read with safe, unaligned
-//! byte copies; since chunks are 8-byte aligned the fields happen to be
-//! naturally aligned anyway.
+//! byte copies, so an item can start at any byte offset: log entries are
+//! packed one after the other without padding.
+//!
+//! An item is self-describing: its header gives its total size, so a log
+//! segment can be walked entry by entry from its first byte.
 
 const FLAG_DEADLINE: u8 = 1 << 0;
 const FLAG_WIDE: u8 = 1 << 1;
@@ -52,10 +55,12 @@ pub(crate) const fn item_size(klen: usize, vlen: usize, has_deadline: bool) -> u
     size
 }
 
-/// Writes an item at the start of `buf`, which must hold at least
-/// [`item_size`] bytes.
-pub(crate) fn write(buf: &mut [u8], key: &[u8], value: &[u8], deadline_ms: Option<u64>) {
-    let wide = is_wide(key.len(), value.len());
+/// The longest header: base, deadline and wide lengths.
+const MAX_HEADER: usize = BASE_HEADER + DEADLINE_LEN + WIDE_LEN;
+
+/// The header of an item with these parts, and its length.
+fn header(klen: usize, vlen: usize, deadline_ms: Option<u64>) -> ([u8; MAX_HEADER], usize) {
+    let wide = is_wide(klen, vlen);
     let mut flags = 0;
     if deadline_ms.is_some() {
         flags |= FLAG_DEADLINE;
@@ -64,16 +69,13 @@ pub(crate) fn write(buf: &mut [u8], key: &[u8], value: &[u8], deadline_ms: Optio
         flags |= FLAG_WIDE;
     }
 
+    // The version (bytes 4..8) is reserved and always 0 for now.
+    let mut buf = [0u8; MAX_HEADER];
     buf[0] = flags;
-    if wide {
-        buf[1..4].fill(0);
-    } else {
-        buf[1] = key.len() as u8;
-        buf[2..4].copy_from_slice(&(value.len() as u16).to_le_bytes());
+    if !wide {
+        buf[1] = klen as u8;
+        buf[2..4].copy_from_slice(&(vlen as u16).to_le_bytes());
     }
-    // Version: reserved, always 0 for now.
-    buf[4..8].fill(0);
-
     let mut at = BASE_HEADER;
     if let Some(deadline_ms) = deadline_ms {
         buf[at..at + DEADLINE_LEN].copy_from_slice(&deadline_ms.to_le_bytes());
@@ -81,13 +83,29 @@ pub(crate) fn write(buf: &mut [u8], key: &[u8], value: &[u8], deadline_ms: Optio
     }
     if wide {
         // Lengths are bounded by MAX_KEY_LEN / MAX_VALUE_LEN, far below u32::MAX.
-        buf[at..at + 4].copy_from_slice(&(key.len() as u32).to_le_bytes());
-        buf[at + 4..at + 8].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        buf[at..at + 4].copy_from_slice(&(klen as u32).to_le_bytes());
+        buf[at + 4..at + 8].copy_from_slice(&(vlen as u32).to_le_bytes());
         at += WIDE_LEN;
     }
+    (buf, at)
+}
+
+/// Writes an item at the start of `buf`, which must hold at least
+/// [`item_size`] bytes.
+pub(crate) fn write(buf: &mut [u8], key: &[u8], value: &[u8], deadline_ms: Option<u64>) {
+    let (header, mut at) = header(key.len(), value.len(), deadline_ms);
+    buf[..at].copy_from_slice(&header[..at]);
     buf[at..at + key.len()].copy_from_slice(key);
     at += key.len();
     buf[at..at + value.len()].copy_from_slice(value);
+}
+
+/// Appends an item to `buf`: exactly [`item_size`] bytes.
+pub(crate) fn append(buf: &mut Vec<u8>, key: &[u8], value: &[u8], deadline_ms: Option<u64>) {
+    let (header, len) = header(key.len(), value.len(), deadline_ms);
+    buf.extend_from_slice(&header[..len]);
+    buf.extend_from_slice(key);
+    buf.extend_from_slice(value);
 }
 
 /// Replaces the deadline of the item at the start of `buf`, which must
@@ -184,6 +202,10 @@ mod tests {
             buf[size..].iter().all(|&b| b == 0xAA),
             "wrote past the item"
         );
+        // Appending produces the same bytes as writing in place.
+        let mut appended = vec![0x55; 3];
+        append(&mut appended, key, value, deadline_ms);
+        assert_eq!(&appended[3..], &buf[..size]);
         size
     }
 

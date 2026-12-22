@@ -34,6 +34,12 @@ pub struct ShardStats {
     pub expiring: u64,
     /// Bytes of memory the store uses, by its own accounting.
     pub memory: u64,
+    /// Bytes of the items in the log that are in use.
+    pub log_live: u64,
+    /// Bytes of the log that hold nothing in use and wait for the cleaner.
+    pub log_dead: u64,
+    /// Log segments that hold memory.
+    pub log_segments: u64,
     /// How often the thread has waited for a snapshot write to complete
     /// before it went on with an operation, since the server started.
     pub snapshot_waits: u64,
@@ -44,6 +50,9 @@ impl ShardStats {
         self.keys += other.keys;
         self.expiring += other.expiring;
         self.memory += other.memory;
+        self.log_live += other.log_live;
+        self.log_dead += other.log_dead;
+        self.log_segments += other.log_segments;
         self.snapshot_waits += other.snapshot_waits;
     }
 }
@@ -389,9 +398,13 @@ impl StatsReply {
                 Section::Memory => {
                     let _ = write!(
                         text,
-                        "# Memory\r\nused_memory:{}\r\nused_memory_human:{}\r\n",
+                        "# Memory\r\nused_memory:{}\r\nused_memory_human:{}\r\n\
+                         log_live_bytes:{}\r\nlog_dead_bytes:{}\r\nlog_segments:{}\r\n",
                         total.memory,
-                        human(total.memory)
+                        human(total.memory),
+                        total.log_live,
+                        total.log_dead,
+                        total.log_segments
                     );
                 }
                 Section::Keyspace => {
@@ -443,6 +456,9 @@ mod tests {
         keys: 1_500,
         expiring: 20,
         memory: 3 << 20,
+        log_live: 2_000_000,
+        log_dead: 500_000,
+        log_segments: 3,
         snapshot_waits: 9,
     };
 
@@ -480,6 +496,9 @@ mod tests {
             "# Memory",
             "used_memory:3145728",
             "used_memory_human:3.00M",
+            "log_live_bytes:2000000",
+            "log_dead_bytes:500000",
+            "log_segments:3",
             "# Persistence",
             "rdb_bgsave_in_progress:0",
             "rdb_last_bgsave_status:ok",
