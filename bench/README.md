@@ -203,7 +203,7 @@ for a run.
 | `PERF` / `PERF_EVENTS` | `auto` / `cycles,instructions,cache-misses,dTLB-load-misses,context-switches` | perf counters: `auto` = when perf is usable and the host has hardware counters, `1` = required, `0` = off / the events |
 | `SERVER_SSH` / `SERVER_ADDR` | empty / `127.0.0.1` | two-host mode: SSH destination of the server host / its address as the client reaches it |
 | `STRICT` | `0` | `1` = a preflight warning ends the invocation |
-| `PREFLIGHT_CLEAN` / `PREFLIGHT_MAX_LOAD` | `1` / `1` | `0` = list leftover containers without removing them / 1-minute load average above which the preflight warns |
+| `PREFLIGHT_CLEAN` / `PREFLIGHT_MAX_LOAD` | `1` / `1` | `0` = list the harness's own leftover containers without removing them / 1-minute load average above which the preflight warns |
 | `PREFLIGHT_WAIT` | `0` (`300` with `PROFILE=hw` and in a sweep) | seconds the preflight waits, at most, for the load average to come down to that value |
 | `DURATION` / `WARMUP` | `30` / `5` | seconds |
 | `KEYS` | `1000000` | keyspace size |
@@ -372,7 +372,7 @@ mode, and writes what it finds to `preflight.txt`, to `env.txt` and to the termi
 
 | Check | Warning when |
 |---|---|
-| containers | any container that is not part of this harness is running. It is listed and never touched. Containers named `okbench-*` or `okdb-*` are leftovers of this harness: they are stopped and removed, and the report says so (`PREFLIGHT_CLEAN=0` lists them instead) |
+| containers | any container that is not part of this harness is running. It is listed and never touched. The only containers the preflight removes are leftovers of the harness itself, matched by exact name: the `container_name` values in [`docker-compose.yml`](docker-compose.yml) and `okbench-perf`. The report names each one it removed (`PREFLIGHT_CLEAN=0` lists them instead, with a warning). A container with any other name is someone else's, also when the name starts with `okbench-` or with the project's `okdb-` prefix |
 | load average | the 1-minute value is above `PREFLIGHT_MAX_LOAD` (1), after waiting up to `PREFLIGHT_WAIT` seconds for it to come down. The wait is for runs that follow each other, as in a sweep: the run before leaves a load average behind that takes a few minutes to decay |
 | swap | any swap is in use |
 | CPU frequency governor | it is not `performance` on every CPU (no warning where the host has no cpufreq, as in a virtual machine; the report says so) |

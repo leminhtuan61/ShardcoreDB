@@ -6,8 +6,10 @@
 # run.sh and memory.sh call it at the start of every invocation; it can also be
 # run by hand. In two-host mode (SERVER_SSH set, see bench/README.md) it looks
 # at both hosts. It
-#   - removes leftover containers of this harness (names okbench-* and okdb-*),
-#     and lists every other container without touching it;
+#   - removes leftover containers of this harness, which are the ones with a
+#     container name from bench/docker-compose.yml plus the perf container of
+#     run.sh, and no others. Every other container is listed, never touched,
+#     and gives a warning when it is running, whatever its name;
 #   - records load average, swap, frequency governor, SMT, NUMA layout, kernel
 #     and, in two-host mode, the network interface between the hosts. With
 #     PREFLIGHT_WAIT=<seconds> it first waits that long, at most, for the
@@ -27,7 +29,7 @@ OUT_DIR="${1:?usage: preflight.sh <output-dir>}"
 SERVER_SSH="${SERVER_SSH:-}"
 SERVER_ADDR="${SERVER_ADDR:-127.0.0.1}"
 STRICT="${STRICT:-0}"
-PREFLIGHT_CLEAN="${PREFLIGHT_CLEAN:-1}"        # 0 = list leftover containers, do not remove them
+PREFLIGHT_CLEAN="${PREFLIGHT_CLEAN:-1}"        # 0 = list the harness's leftover containers, do not remove them
 PREFLIGHT_MAX_LOAD="${PREFLIGHT_MAX_LOAD:-1}"  # 1-minute load average above this is a warning
 PREFLIGHT_WAIT="${PREFLIGHT_WAIT:-0}"          # seconds to wait for the load average to get there
 : "${SERVER_CPUS:?SERVER_CPUS not set}" "${CLIENT_CPUS:?CLIENT_CPUS not set}"
@@ -45,13 +47,18 @@ HOSTS=client
 [ -z "$SERVER_SSH" ] || HOSTS="client server"
 mkdir -p "$OUT_DIR/preflight"
 
+# The exact names of the containers this harness creates. Nothing else is
+# ever removed: a name that merely looks similar belongs to someone else.
+HARNESS_CONTAINERS="$(python3 "$BENCH_DIR/preflight.py" --container-names "$COMPOSE_FILE" | tr '\n' ' ')"
+[ -n "$HARNESS_CONTAINERS" ] || { echo "error: no container names found in $COMPOSE_FILE" >&2; exit 1; }
+
 for host in $HOSTS; do
   # Containers on the host: leftovers of this harness go, the rest is listed.
   : > "$OUT_DIR/preflight/$host.containers"
   docker_on "$host" ps -a --format '{{.Names}} {{.Image}} {{.State}}' \
     | while read -r name image state; do
-        case "$name" in
-          okbench-*|okdb-*)
+        case " $HARNESS_CONTAINERS " in
+          *" $name "*)
             if [ "$PREFLIGHT_CLEAN" = 1 ]; then
               # stdin from /dev/null: over SSH docker would read the list.
               docker_on "$host" rm -f "$name" </dev/null >/dev/null 2>&1 || true

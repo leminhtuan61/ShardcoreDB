@@ -3,6 +3,7 @@
 Run with: python3 -m unittest discover -s bench/tests
 """
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -146,9 +147,85 @@ class SingleHostTest(unittest.TestCase):
         self.assertIn("container db (postgres:17, running): not part of this harness, not touched", text)
         self.assertIn("WARNING host: another container is running: db (postgres:17)", text)
         self.assertNotIn("another container is running: old", text)
-        text, count = check("0-1", "2-7", containers="leftover okdb-x img running\n")
-        self.assertIn("leftover container okdb-x was not removed", text)
+        text, count = check("0-1", "2-7", containers="leftover okbench-redis img running\n")
+        self.assertIn("leftover container okbench-redis was not removed", text)
         self.assertEqual(count, 1)
+
+    def test_container_with_the_project_prefix_is_another_container(self):
+        text, count = check("0-1", "2-7", containers="other okdb-dev overkilldb-dev running\n")
+        self.assertIn("container okdb-dev (overkilldb-dev, running): not part of this harness, not touched", text)
+        self.assertIn("WARNING host: another container is running: okdb-dev (overkilldb-dev)", text)
+        self.assertEqual(count, 1)
+
+    def test_harness_container_names(self):
+        compose = ("services:\n"
+                   "  a:\n"
+                   "    container_name: okbench-a\n"
+                   "  b:\n"
+                   '    container_name: "okbench-b"  # quoted\n'
+                   "  c:\n"
+                   "    image: okbench-c:local\n"
+                   "    # container_name: okbench-commented\n")  # fmt: skip
+        self.assertEqual(preflight.harness_container_names(compose), ["okbench-a", "okbench-b", "okbench-perf"])
+
+    def test_harness_container_names_of_the_compose_file(self):
+        names = preflight.harness_container_names((BENCH / "docker-compose.yml").read_text())
+        for name in ("okbench-overkilldb", "okbench-valkey", "okbench-valkey-cluster", "okbench-dragonfly",
+                     "okbench-client", "okbench-tools", "okbench-perf"):  # fmt: skip
+            self.assertIn(name, names)
+        for name in names:
+            self.assertTrue(name.startswith("okbench-"), name)
+
+
+# A stand-in for the docker client: lists four containers, records every call
+# and fails everything else, so preflight.sh runs without a docker daemon.
+FAKE_DOCKER = """#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+case "$1" in
+  ps) printf '%s\\n' 'okbench-valkey valkey/valkey:9.2.2 exited' 'okbench-perf okbench-tools:local running' \\
+        'okdb-dev overkilldb-dev running' 'okbench-mine busybox running' 'db postgres:17 running' ;;
+  rm) ;;
+  *) exit 1 ;;
+esac
+"""
+
+
+class PreflightScript(unittest.TestCase):
+    """bench/preflight.sh removes the harness's own containers and no others."""
+
+    def run_script(self, clean):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            (tmp / "bin").mkdir()
+            fake = tmp / "bin" / "docker"
+            fake.write_text(FAKE_DOCKER)
+            fake.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                       FAKE_DOCKER_LOG=str(tmp / "calls"), SERVER_CPUS="0-1", CLIENT_CPUS="2-3",
+                       PREFLIGHT_CLEAN=clean, PREFLIGHT_WAIT="0", STRICT="0")  # fmt: skip
+            env.pop("SERVER_SSH", None)
+            done = subprocess.run(["bash", str(BENCH / "preflight.sh"), str(tmp / "out")], env=env,
+                                  capture_output=True, text=True, check=False)  # fmt: skip
+            self.assertEqual(done.returncode, 0, done.stderr)
+            calls = (tmp / "calls").read_text().splitlines()
+            listed = (tmp / "out" / "preflight" / "client.containers").read_text().splitlines()
+            return [c for c in calls if c.split()[0] in ("rm", "stop", "kill")], listed
+
+    def test_removes_only_its_own_containers(self):
+        removals, listed = self.run_script("1")
+        self.assertEqual(removals, ["rm -f okbench-valkey", "rm -f okbench-perf"])
+        self.assertEqual(listed, ["removed okbench-valkey valkey/valkey:9.2.2 exited",
+                                  "removed okbench-perf okbench-tools:local running",
+                                  "other okdb-dev overkilldb-dev running",
+                                  "other okbench-mine busybox running",
+                                  "other db postgres:17 running"])  # fmt: skip
+
+    def test_clean_switch_off_removes_nothing(self):
+        removals, listed = self.run_script("0")
+        self.assertEqual(removals, [])
+        self.assertEqual(listed[:3], ["leftover okbench-valkey valkey/valkey:9.2.2 exited",
+                                      "leftover okbench-perf okbench-tools:local running",
+                                      "other okdb-dev overkilldb-dev running"])  # fmt: skip
 
     def test_missing_host_information_is_a_warning(self):
         with tempfile.TemporaryDirectory() as d:

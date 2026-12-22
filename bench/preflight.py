@@ -3,6 +3,10 @@
 
 Usage: preflight.py --dir <preflight-dir> --server-cpus SET --client-cpus SET
                     [--two-host] [--max-load N]
+       preflight.py --container-names <compose-file>
+
+The second form prints the names of the containers the harness creates, one per
+line: the only containers bench/preflight.sh may remove.
 
 Reads what bench/preflight.sh collected in <preflight-dir>:
   <host>.hostinfo    output of bench/hostinfo.sh on that host
@@ -16,11 +20,16 @@ only.
 """
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
 # A link slower than this can limit a run before the server does.
 MIN_NIC_MBPS = 10000
+
+# Containers the harness starts with `docker run` instead of compose: the perf
+# container of run.sh.
+EXTRA_CONTAINERS = ("okbench-perf",)
 
 
 def parse_cpuset(text):
@@ -68,6 +77,19 @@ def parse_hostinfo(text):
         else:
             info[key] = value.strip()
     return info
+
+
+def harness_container_names(compose_text):
+    """The exact names of the containers the harness creates.
+
+    They are the `container_name` values of the compose file plus
+    EXTRA_CONTAINERS. A leftover with one of these names is the harness's own
+    and may be removed; any other container is somebody else's, however
+    similar its name.
+    """
+    names = re.findall(r"^\s*container_name:\s*[\"']?([A-Za-z0-9][A-Za-z0-9_.-]*)[\"']?\s*(?:#.*)?$",
+                       compose_text, re.MULTILINE)  # fmt: skip
+    return sorted(set(names) | set(EXTRA_CONTAINERS))
 
 
 def parse_containers(text):
@@ -239,12 +261,18 @@ def run(directory, server_cpus, client_cpus, two_host, max_load):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--dir", required=True)
-    parser.add_argument("--server-cpus", required=True)
-    parser.add_argument("--client-cpus", required=True)
+    parser.add_argument("--container-names", metavar="COMPOSE_FILE")
+    parser.add_argument("--dir")
+    parser.add_argument("--server-cpus")
+    parser.add_argument("--client-cpus")
     parser.add_argument("--two-host", action="store_true")
     parser.add_argument("--max-load", type=float, default=1.0)
     args = parser.parse_args()
+    if args.container_names:
+        print("\n".join(harness_container_names(Path(args.container_names).read_text())))
+        return
+    if not (args.dir and args.server_cpus and args.client_cpus):
+        parser.error("--dir, --server-cpus and --client-cpus are required")
     try:
         server_cpus, client_cpus = parse_cpuset(args.server_cpus), parse_cpuset(args.client_cpus)
     except ValueError as e:
