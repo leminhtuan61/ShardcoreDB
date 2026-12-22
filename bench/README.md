@@ -17,7 +17,7 @@ checkout and kevy from crates.io, each in its own image, the first time they are
 | `results.csv` | one row per (run, target, test): ops/s, p50/p99/p99.9, RSS, server CPU, client CPU |
 | `summary.md` | the table printed on screen (median over runs + run-to-run spread + warnings + tests that were skipped) |
 | `env.txt` | kernel, Docker, CPU count, THP, image digests, workload parameters, source commit, and the load average and per-container CPU of the machine at the start and the end |
-| `run<N>/<target>/<test>/` | raw: `memtier.json`, `memtier.log`, `/proc` snapshots of the server, client CPU time |
+| `run<N>/<target>/<test>/` | raw: `memtier.json`, `memtier.log`, `/proc` snapshots of the server, client CPU time, and the server's `INFO memory` before and after the step (`info_memory.before`, `info_memory.after`) |
 | `run<N>/<target>/info_end.txt`, `server.log` | full `INFO` and server log at the end of the target |
 | `run<N>/<target>/<test>.skipped` | the server's error reply, when a test was skipped because the server does not implement its command |
 
@@ -47,6 +47,7 @@ container):
    | `mixed` | `set` and `get`, 1:10 | the loaded keys |
    | `incr` | `INCR key` | `INCR_KEYS` (1,000) counters of its own: a small, hot key set, as in rate limiting |
    | `setnx` | `SET key value NX PX 60000` | `SETNX_KEYS` (10,000,000) keys of its own, each connection writing new keys, as with idempotency keys |
+   | `overwrite` (not in the default `TESTS`) | `SET key value EX 3600`, the value size changing from one write of a key to the next | the loaded keys |
 
 5. Before and after each step read the server's `/proc/<pid>/status` and `stat`: RSS, peak RSS
    and CPU time consumed.
@@ -68,6 +69,22 @@ Notes on the tests:
   commands the server completed. The test adds up to `SETNX_KEYS` keys to the server; it
   runs last, and RSS in its row includes them. Nothing expires during the test, so this is
   not a steady state with keys expiring at the rate they are created.
+- `overwrite` replaces the values of the loaded keys by values of other sizes, over and over.
+  The sizes come from `OVERWRITE_SIZES`, a memtier `--data-size-list`; the default is the
+  mixed cell of the [memory suite](#static-matrix): 20 to 430 bytes, mean 112.5, a cycle of
+  20 values, none of them `VALUE_BYTES` long. It uses key pattern `P`: each connection walks
+  its own slice of the loaded keys (`KEYS` / connections, 6,666 by default) again and
+  again, and because the slice is not a multiple of the cycle, a key meets another position
+  of the cycle on each pass. With the defaults the cycle moves on by 6 or 7 positions per
+  pass and no size takes up more than 4 positions in a row, so every rewrite of a key
+  changes its size; the harness refuses to run the test when the slice is a multiple of the
+  cycle. A
+  server that reuses the memory of a value only when the new one has the same size has to
+  allocate on nearly every write of this test; for OverkillDB every such write appends to the log and leaves
+  the old entry behind, which is the work of its cleaner. `INFO memory` before and after the
+  step shows what the server held (`log_live_bytes`, `log_dead_bytes` and `log_segments`
+  for OverkillDB). The test leaves the loaded keys with values of other sizes: run it in
+  an invocation of its own (`TESTS=overwrite`) or after `get`, `set` and `mixed`.
 - Random keys are less random than they look: with `--command` and key pattern `R`, every
   memtier connection draws the same key sequence (`--randomize` does not change that). This
   was seen with `setnx` when it still used `R`: only about one command in 150, the number of
@@ -122,10 +139,11 @@ for a run.
 |---|---|---|
 | `TARGETS` | `overkilldb redis-1t redis valkey dragonfly kevy` | which targets to run |
 | `RUNS` | `2` | full repetitions; ≥ 2 is needed for a spread |
-| `TESTS` | `get set mixed incr setnx` | `none` = load only |
+| `TESTS` | `get set mixed incr setnx` | `none` = load only; `overwrite` is available and not in the default |
 | `TTL_SECONDS` | `3600` | TTL of every key written by the load, `set` and `mixed` |
 | `INCR_KEYS` | `1000` | number of counters `incr` spreads over |
 | `SETNX_KEYS` / `SETNX_PX` | `10000000` / `60000` | key range `setnx` writes into / its TTL in ms |
+| `OVERWRITE_SIZES` | `20:4,45:4,70:3,110:3,150:2,210:2,300:1,430:1` | value sizes of `overwrite`, as a memtier `--data-size-list` |
 | `DURATION` / `WARMUP` | `30` / `5` | seconds |
 | `KEYS` | `1000000` | keyspace size |
 | `CLIENTS` / `THREADS` | `25` / number of client cores | connections per thread / memtier threads |
@@ -535,8 +553,10 @@ tested here. Treat "Valkey is 40% slower than Redis" as unconfirmed: it is speci
   `SERVER_CPUS`/`CLIENT_CPUS` by hand so the two do not share physical cores.
 - A committed comparison that includes OverkillDB and kevy. The tables in this file cover
   Redis, Valkey and Dragonfly only. A preliminary run of OverkillDB, Valkey and Dragonfly on 2
-  cores is in [`baselines/2026-12-21-docker-desktop-2c/`](baselines/2026-12-21-docker-desktop-2c/)
-  and summarised in the [top-level README](../README.md#preliminary-results-2026-12-21).
+  cores is in [`baselines/2026-12-22-docker-desktop-2c/`](baselines/2026-12-22-docker-desktop-2c/)
+  and summarised in the [top-level README](../README.md#preliminary-results-2026-12-22); an
+  earlier one, on the previous storage engine, is in
+  [`baselines/2026-12-21-docker-desktop-2c/`](baselines/2026-12-21-docker-desktop-2c/).
 - A steady-state `setnx` test, long enough for keys to expire at the rate they are created.
 
 ## Developing the io_uring server from macOS
