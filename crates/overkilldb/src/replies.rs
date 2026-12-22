@@ -28,6 +28,10 @@
 //!   picture above, a second local request after `PING` would be appended to
 //!   slot 9).
 //!
+//! - A reply that has to wait in its slot is written into a buffer that an
+//!   earlier slot of the same connection has used, so replies that keep
+//!   arriving out of order do not allocate.
+//!
 //! A multi-key command occupies a single slot that collects one part per key
 //! and completes when the last part arrives. So does a command about the
 //! whole server (`DBSIZE`, `INFO`), with one part per shard.
@@ -89,6 +93,11 @@ enum Slot {
     },
 }
 
+/// Emptied slot buffers a queue keeps for reuse; see [`ReplyQueue::recycle`].
+const MAX_SPARE_BUFFERS: usize = 16;
+/// A slot buffer larger than this is freed instead of being kept for reuse.
+const MAX_SPARE_CAPACITY: usize = 512;
+
 /// The least a result still outstanding on another thread counts for in
 /// [`ReplyQueue::pending_output`]: roughly what the operation and its result
 /// occupy in the batches that carry them, whatever the size of the reply.
@@ -112,6 +121,10 @@ pub struct ReplyQueue {
     estimate: usize,
     /// The replies are not wanted any more; see [`abandon`](Self::abandon).
     abandoned: bool,
+    /// Emptied buffers of `Ready` slots. A reply that has to wait in a slot
+    /// takes its buffer from here, so that a connection whose replies keep
+    /// arriving out of order does not allocate one per reply.
+    spare: Vec<Vec<u8>>,
 }
 
 impl Default for ReplyQueue {
@@ -124,6 +137,7 @@ impl Default for ReplyQueue {
             outstanding: 0,
             estimate: MIN_RESULT_ESTIMATE,
             abandoned: false,
+            spare: Vec::new(),
         }
     }
 }
@@ -190,6 +204,7 @@ impl ReplyQueue {
     pub fn abandon(&mut self) {
         self.abandoned = true;
         self.ready = Vec::new();
+        self.spare = Vec::new();
         for slot in &mut self.slots {
             match slot {
                 Slot::Ready(reply) => *reply = Vec::new(),
@@ -215,7 +230,8 @@ impl ReplyQueue {
             return &mut self.ready;
         }
         if !matches!(self.slots.back(), Some(Slot::Ready(_))) {
-            self.slots.push_back(Slot::Ready(Vec::new()));
+            let buffer = self.spare.pop().unwrap_or_default();
+            self.slots.push_back(Slot::Ready(buffer));
         }
         match self.slots.back_mut() {
             Some(Slot::Ready(buf)) => buf,
@@ -290,7 +306,11 @@ impl ReplyQueue {
 
         // The reply of the slot at the front goes straight to the ready
         // buffer; a later one has to wait in its slot.
-        let mut parked = Vec::new();
+        let mut parked = if index == 0 {
+            Vec::new()
+        } else {
+            self.spare.pop().unwrap_or_default()
+        };
         let out = if index == 0 {
             &mut self.ready
         } else {
@@ -366,6 +386,7 @@ impl ReplyQueue {
             .max(self.estimate - self.estimate / 8)
             .max(MIN_RESULT_ESTIMATE);
         if !finished {
+            self.recycle(parked);
             return;
         }
 
@@ -384,9 +405,32 @@ impl ReplyQueue {
             if self.slots.len() > 1 {
                 self.held -= reply.len();
             }
-            self.slots.pop_front();
+            if let Some(Slot::Ready(buffer)) = self.slots.pop_front() {
+                self.recycle(buffer);
+            }
             self.first += 1;
         }
+    }
+
+    /// Keeps the buffer of a slot that has been emptied for the next reply
+    /// that has to wait in one, unless enough are kept already or it is
+    /// larger than a small reply needs.
+    fn recycle(&mut self, mut buffer: Vec<u8>) {
+        let capacity = buffer.capacity();
+        if capacity > 0
+            && capacity <= MAX_SPARE_CAPACITY
+            && self.spare.len() < MAX_SPARE_BUFFERS
+            && !self.abandoned
+        {
+            buffer.clear();
+            self.spare.push(buffer);
+        }
+    }
+
+    /// Number of emptied slot buffers kept for reuse. For tests.
+    #[doc(hidden)]
+    pub fn spare_buffers(&self) -> usize {
+        self.spare.len()
     }
 
     /// The bytes held in slots and the number of outstanding results,
@@ -560,6 +604,100 @@ mod tests {
         queue.local().extend_from_slice(b"+7\r\n");
         assert!(queue.is_settled());
         assert_eq!(ready(&mut queue), "+7\r\n");
+    }
+
+    /// One pipeline of `replies` requests, each answered by `len` bytes,
+    /// whose results come back in reverse order, so that every reply but
+    /// the first one requested has to wait in its slot. Returns the output.
+    fn out_of_order_round(queue: &mut ReplyQueue, replies: usize, len: usize) -> Vec<u8> {
+        let slots: Vec<u64> = (0..replies).map(|_| queue.pending()).collect();
+        let reply = |index: usize| vec![b'a' + (index % 26) as u8; len];
+        for (index, &slot) in slots.iter().enumerate().rev() {
+            assert_eq!(queue.recount(), (queue.buffered(), queue.outstanding()));
+            queue.complete(slot, 0, Body::Bytes(&reply(index)));
+        }
+        assert!(queue.is_settled());
+        assert_eq!(queue.recount(), (0, 0));
+        let expected: Vec<u8> = (0..replies).flat_map(reply).collect();
+        assert_eq!(*queue.ready_mut(), expected);
+        std::mem::take(queue.ready_mut())
+    }
+
+    #[test]
+    fn buffers_of_waiting_replies_are_reused() {
+        let mut queue = ReplyQueue::new();
+        assert_eq!(queue.spare_buffers(), 0);
+        out_of_order_round(&mut queue, 8, 70);
+        // Seven replies waited in their slots; their buffers are kept.
+        assert_eq!(queue.spare_buffers(), 7);
+        // The next rounds take their buffers from there and give them back.
+        for _ in 0..10 {
+            out_of_order_round(&mut queue, 8, 70);
+            assert_eq!(queue.spare_buffers(), 7);
+        }
+        // A slot of local replies behind an outstanding one is filled into
+        // such a buffer too.
+        let slot = queue.pending();
+        queue.local().extend_from_slice(b"+local\r\n");
+        assert_eq!(queue.spare_buffers(), 6);
+        queue.complete(slot, 0, Body::Bytes(b"+remote\r\n"));
+        assert_eq!(ready(&mut queue), "+remote\r\n+local\r\n");
+        assert_eq!(queue.spare_buffers(), 7);
+    }
+
+    #[test]
+    fn the_buffers_kept_for_reuse_are_bounded_in_number_and_size() {
+        let mut queue = ReplyQueue::new();
+        out_of_order_round(&mut queue, 4 * MAX_SPARE_BUFFERS, 70);
+        assert_eq!(queue.spare_buffers(), MAX_SPARE_BUFFERS);
+
+        // Buffers that held large replies are freed, not kept.
+        let mut queue = ReplyQueue::new();
+        out_of_order_round(&mut queue, 8, MAX_SPARE_CAPACITY + 1);
+        assert_eq!(queue.spare_buffers(), 0);
+        // A kept buffer that a large reply made grow is freed afterwards.
+        out_of_order_round(&mut queue, 3, 70);
+        assert_eq!(queue.spare_buffers(), 2);
+        out_of_order_round(&mut queue, 3, 4 * MAX_SPARE_CAPACITY);
+        assert_eq!(queue.spare_buffers(), 0);
+    }
+
+    #[test]
+    fn a_reused_buffer_never_leaks_an_earlier_reply() {
+        let mut queue = ReplyQueue::new();
+        // Long replies first, then shorter ones through the same buffers,
+        // then parts of gathered replies.
+        out_of_order_round(&mut queue, 6, 200);
+        out_of_order_round(&mut queue, 6, 3);
+        let blocker = queue.pending();
+        let mget = queue.mget(2);
+        let count = queue.count(2);
+        queue.complete(count, 1, Body::Counted(true));
+        queue.complete(mget, 1, Body::Bytes(b"$1\r\nb\r\n"));
+        queue.complete(count, 0, Body::Counted(true));
+        queue.complete(mget, 0, Body::Bytes(b"$1\r\na\r\n"));
+        assert_eq!(queue.recount(), (queue.buffered(), queue.outstanding()));
+        queue.complete(blocker, 0, Body::Bytes(b"+x\r\n"));
+        assert_eq!(
+            ready(&mut queue),
+            "+x\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n:2\r\n"
+        );
+        assert_eq!(queue.recount(), (0, 0));
+    }
+
+    #[test]
+    fn an_abandoned_queue_keeps_no_buffers() {
+        let mut queue = ReplyQueue::new();
+        out_of_order_round(&mut queue, 8, 70);
+        let slots = [queue.pending(), queue.pending(), queue.pending()];
+        queue.complete(slots[2], 0, Body::Bytes(b"+c\r\n"));
+        queue.abandon();
+        assert_eq!(queue.spare_buffers(), 0);
+        queue.complete(slots[1], 0, Body::Bytes(b"+b\r\n"));
+        queue.complete(slots[0], 0, Body::Bytes(b"+a\r\n"));
+        assert!(queue.is_settled());
+        assert_eq!(queue.buffered(), 0);
+        assert_eq!(queue.spare_buffers(), 0);
     }
 
     #[test]

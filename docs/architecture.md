@@ -266,6 +266,8 @@ flowchart LR
   that are known immediately share one slot.
 - A connection's entry in the server is not released while results for it are outstanding on
   other threads, so a late result can never reach a reused connection.
+- A reply that has to wait in its slot is written into a buffer an earlier slot of the same
+  connection has used, so replies that arrive out of order do not allocate.
 
 ## Multi-key commands
 
