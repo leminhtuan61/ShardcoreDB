@@ -3,6 +3,7 @@
 #
 #   ./bench/run.sh                       # all targets, RUNS=2
 #   TARGETS=valkey RUNS=1 DURATION=10 ./bench/run.sh
+#   PROFILE=hw SERVER_SSH=bench@server SERVER_ADDR=10.0.0.2 ./bench/run.sh
 #
 # For every run and every target (one server at a time):
 #   start server pinned to SERVER_CPUS -> load KEYS keys (with TTL) -> warm up
@@ -12,6 +13,11 @@
 # Raw artifacts land in bench/results/<run-id>/; bench/report.py turns them into
 # results.csv + summary.md and prints the table.
 #
+# By default everything runs on one docker host. With SERVER_SSH set the servers
+# run on a second host, reached with docker over SSH, and memtier runs on the
+# host of this script (two-host mode, see "Running on real hardware" in
+# bench/README.md). bench/sweep.sh runs this script once per server core count.
+#
 # Requires: docker (with compose v2), python3. Works unchanged on Linux and on
 # Docker Desktop (where "the host" is the Linux VM). Written for bash 3.2+.
 set -euo pipefail
@@ -19,14 +25,38 @@ set -euo pipefail
 BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="$BENCH_DIR/docker-compose.yml"
 
+# ---- profiles ----------------------------------------------------------------
+# A profile only changes defaults; every knob can still be set by hand.
+#   hw   a measurement on real hardware: 5 runs of 60 s, the targets of the
+#        published comparison (Valkey also as a cluster), the skewed and the
+#        random-overwrite tests next to the standard ones, latency at a fixed
+#        rate, and a random key sequence of its own for every connection.
+PROFILE="${PROFILE:-}"
+case "$PROFILE" in
+  "") ;;
+  hw)
+    : "${TARGETS:=overkilldb valkey valkey-cluster dragonfly}"
+    : "${RUNS:=5}" "${DURATION:=60}" "${WARMUP:=10}"
+    : "${TESTS:=get set mixed get-zipf mixed-zipf incr overwrite-random setnx}"
+    : "${FIXED_RATE:=1}" "${DISTINCT_CLIENT_SEED:=1}"
+    ;;
+  *) echo "error: unknown PROFILE '$PROFILE' (known: hw)" >&2; exit 1 ;;
+esac
+
 # ---- knobs (override via environment) ---------------------------------------
 TARGETS="${TARGETS:-overkilldb redis-1t redis valkey dragonfly kevy}"
 RUNS="${RUNS:-2}"                 # full repetitions; >=2 to report run-to-run spread
 # get = 0:1, set = 1:0 (with TTL), mixed = 1:10, incr = INCR on a small hot key
 # set, setnx = SET NX PX on new keys in a keyspace of its own. setnx adds keys, so it is last.
-# Not in the default list: overwrite = SET on the loaded keys with values whose
-# size changes from one write of a key to the next. It leaves the loaded keys
-# with values of other sizes, so list it after get, set and mixed.
+# Not in the default list:
+#   get-zipf, set-zipf, mixed-zipf = get, set and mixed with keys drawn from a
+#     Zipf distribution instead of a uniform one, on a second key set that is
+#     loaded before the first of them.
+#   overwrite = SET on the loaded keys, in the order they were loaded in, with
+#     values whose size changes from one write of a key to the next.
+#   overwrite-random = the same in random key order.
+# Both overwrite tests leave the loaded keys with values of other sizes, so
+# list them after get, set and mixed.
 TESTS="${TESTS:-get set mixed incr setnx}"
 DURATION="${DURATION:-30}"        # seconds per measured test
 WARMUP="${WARMUP:-5}"             # seconds of unrecorded mixed traffic before tests
@@ -38,10 +68,37 @@ TTL_SECONDS="${TTL_SECONDS:-3600}" # every SET carries a TTL (the workload of in
 INCR_KEYS="${INCR_KEYS:-1000}"          # incr: number of counters, all hot
 SETNX_KEYS="${SETNX_KEYS:-10000000}"    # setnx: key range written into; bounds what the test can add
 SETNX_PX="${SETNX_PX:-60000}"           # setnx: TTL in ms, longer than the test
-# overwrite: value sizes as a memtier --data-size-list (size:weight,...). Every
-# connection walks the list in a fixed cycle of 20 values. None of the sizes is
-# VALUE_BYTES, so the first write of a key changes its size as well.
+# overwrite, overwrite-random: value sizes as a memtier --data-size-list
+# (size:weight,...). Every connection walks the list in a fixed cycle of 20
+# values. None of the sizes is VALUE_BYTES, so the first write of a key changes
+# its size as well.
 OVERWRITE_SIZES="${OVERWRITE_SIZES:-20:4,45:4,70:3,110:3,150:2,210:2,300:1,430:1}"
+ZIPF_EXP="${ZIPF_EXP:-1}"         # *-zipf: exponent of the distribution (memtier --key-zipf-exp)
+# 1 = every memtier connection draws a random key sequence of its own
+# (--distinct-client-seed). 0 = all connections draw the same sequence, which
+# is what memtier does by default. The *-zipf and overwrite-random tests
+# always use 1.
+DISTINCT_CLIENT_SEED="${DISTINCT_CLIENT_SEED:-0}"
+# Latency at a fixed rate: after the closed-loop measurement of a test, which
+# gives its peak, the test runs again at each of RATE_FRACTIONS percent of that
+# peak (memtier --rate-limiting), DURATION seconds each.
+FIXED_RATE="${FIXED_RATE:-0}"
+RATE_FRACTIONS="${RATE_FRACTIONS:-50 80}"
+RATE_TESTS="${RATE_TESTS:-get set mixed}"   # the tests that get fixed-rate steps
+# Valkey io-threads sweep: a list such as "1 2 4", or "auto" for a list derived
+# from the core count. The `valkey` target is then measured once per value, as
+# valkey-io<N>. Empty = one `valkey` target with VALKEY_IO_THREADS.
+VALKEY_IO_SWEEP="${VALKEY_IO_SWEEP:-}"
+# perf stat counters of the server during every measured step: auto = when perf
+# can be used on the server host, 1 = required, 0 = off.
+PERF="${PERF:-auto}"
+PERF_EVENTS="${PERF_EVENTS:-cycles,instructions,cache-misses,dTLB-load-misses,context-switches}"
+# Two-host mode: SERVER_SSH is the SSH destination of the server host
+# (user@host), SERVER_ADDR the address of that host which this host reaches and
+# which the servers bind to. Without SERVER_SSH everything runs on one docker
+# host over loopback.
+SERVER_SSH="${SERVER_SSH:-}"
+STRICT="${STRICT:-0}"             # 1 = a preflight warning ends the invocation
 RUN_ID="${RUN_ID:-$(date +%Y%m%d-%H%M%S)}"
 
 # Keys are a 4-byte prefix + 12 digits = exactly 16 bytes. `incr` and `setnx`
@@ -51,22 +108,49 @@ KEY_PREFIX="key:"
 KEY_MIN=100000000000
 KEY_MAX=$((KEY_MIN + KEYS - 1))
 KEY_BYTES=16
+# The *-zipf tests have a key set of their own: this prefix + a number from 1
+# to KEYS, without padding. memtier's Zipf distribution is one over the key
+# number itself (number n is drawn with a weight of 1 / n^exponent), so it is
+# only skewed when the numbers start at 1: on the range above, which starts at
+# 100000000000, every key is equally likely.
+ZIPF_PREFIX="zipf:key:"
+ZIPF_KEY_BYTES="$((${#ZIPF_PREFIX} + 1))-$((${#ZIPF_PREFIX} + ${#KEYS}))"
 
 # Writes are sent as `SET key value EX seconds`, spelled out as a memtier
 # arbitrary command. memtier's own --expiry-range sends SETEX instead, which not
 # every target implements, and every target must get the same bytes.
 SET_CMD="SET __key__ __data__ EX $TTL_SECONDS"
 # Value size argument of memtier and what `meta` records for it; the overwrite
-# test replaces both for its step.
+# tests replace both for their steps.
 SIZE_ARG="--data-size=$VALUE_BYTES"
 VALUE_DESC="$VALUE_BYTES"
 
 die() { echo "error: $*" >&2; exit 1; }
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 
+if [ -n "$SERVER_SSH" ]; then
+  [ -n "${SERVER_ADDR:-}" ] || die "SERVER_SSH needs SERVER_ADDR, the address of the server host that this host reaches"
+  MODE=two-host
+else
+  SERVER_ADDR="${SERVER_ADDR:-127.0.0.1}"
+  MODE=single-host
+fi
+export SERVER_SSH SERVER_ADDR STRICT
+
 command -v docker >/dev/null || die "docker not found"
 command -v python3 >/dev/null || die "python3 not found"
 docker info >/dev/null 2>&1 || die "docker daemon not reachable"
+
+# docker on the server host. In two-host mode that is the docker daemon of
+# SERVER_SSH, which the docker client reaches over SSH; the server host needs
+# docker and an SSH login, nothing else. On one host it is plain docker.
+sdocker() {
+  if [ -n "$SERVER_SSH" ]; then DOCKER_HOST="ssh://$SERVER_SSH" docker "$@"; else docker "$@"; fi
+}
+if [ -n "$SERVER_SSH" ]; then
+  sdocker info >/dev/null 2>&1 \
+    || die "docker on the server host is not reachable (tried: DOCKER_HOST=ssh://$SERVER_SSH docker info)"
+fi
 
 # Number of CPUs in a cpuset string such as "0-3,6".
 cpuset_count() {
@@ -79,17 +163,37 @@ cpuset_count() {
   echo "$n"
 }
 
+# The CPUs of a cpuset string one by one: "0-2,6" -> "0 1 2 6".
+cpuset_list() {
+  local out="" part lo hi c
+  local IFS=','
+  for part in $1; do
+    lo="${part%-*}"; hi="${part#*-}"
+    c="$lo"
+    while [ "$c" -le "$hi" ]; do out="$out $c"; c=$((c + 1)); done
+  done
+  echo "${out# }"
+}
+
 # ---- core split --------------------------------------------------------------
-# Server gets the first quarter of the CPUs docker sees, memtier the rest.
-# memtier burns more CPU per request than the servers do, so an even split
-# leaves the client as the bottleneck (measured with 4+4 on 8 CPUs: 70-80%
+# On one host the server gets the first quarter of the CPUs docker sees, memtier
+# the rest. memtier burns more CPU per request than the servers do, so an even
+# split leaves the client as the bottleneck (measured with 4+4 on 8 CPUs: 70-80%
 # client CPU and every target flat-lining near the same QPS). See bench/README.md.
+# In two-host mode each side gets every CPU of its host unless told otherwise.
 NCPU="$(docker info --format '{{.NCPU}}')"
-[ "$NCPU" -ge 2 ] || die "need at least 2 CPUs to separate server and client"
-QUARTER=$((NCPU / 4))
-[ "$QUARTER" -ge 1 ] || QUARTER=1
-SERVER_CPUS="${SERVER_CPUS:-0-$((QUARTER - 1))}"
-CLIENT_CPUS="${CLIENT_CPUS:-$QUARTER-$((NCPU - 1))}"
+if [ -n "$SERVER_SSH" ]; then
+  SERVER_HOST_NCPU="$(sdocker info --format '{{.NCPU}}')"
+  SERVER_CPUS="${SERVER_CPUS:-0-$((SERVER_HOST_NCPU - 1))}"
+  CLIENT_CPUS="${CLIENT_CPUS:-0-$((NCPU - 1))}"
+else
+  SERVER_HOST_NCPU="$NCPU"
+  [ "$NCPU" -ge 2 ] || die "need at least 2 CPUs to separate server and client"
+  QUARTER=$((NCPU / 4))
+  [ "$QUARTER" -ge 1 ] || QUARTER=1
+  SERVER_CPUS="${SERVER_CPUS:-0-$((QUARTER - 1))}"
+  CLIENT_CPUS="${CLIENT_CPUS:-$QUARTER-$((NCPU - 1))}"
+fi
 SERVER_NCPU="$(cpuset_count "$SERVER_CPUS")"
 CLIENT_NCPU="$(cpuset_count "$CLIENT_CPUS")"
 THREADS="${THREADS:-$CLIENT_NCPU}"                 # memtier threads = client cores
@@ -100,6 +204,8 @@ CONNS=$((THREADS * CLIENTS))
 #   dragonfly: one proactor per core.
 #   valkey:    io-threads = cores (the count includes the main thread; its I/O
 #              threads busy-poll, so one more than cores halves throughput).
+#   valkey-io<N>: the valkey target with io-threads N (see VALKEY_IO_SWEEP).
+#   valkey-cluster: one single-threaded valkey-server per core.
 #   redis:     io-threads = cores + 1 (with io-threads = cores it stayed at
 #              ~1.1 busy cores; +1 is what actually fills them).
 #   redis-1t:  stock Redis, io-threads 1, pinned to the first server core only.
@@ -111,6 +217,36 @@ export VALKEY_IO_THREADS="${VALKEY_IO_THREADS:-$SERVER_NCPU}"
 export DRAGONFLY_THREADS="${DRAGONFLY_THREADS:-$SERVER_NCPU}"
 export OVERKILLDB_THREADS="${OVERKILLDB_THREADS:-$SERVER_NCPU}"
 export KEVY_THREADS="${KEVY_THREADS:-$SERVER_NCPU}"
+VALKEY_CLUSTER_CPUS="$(cpuset_list "$SERVER_CPUS")"   # one node per CPU
+export VALKEY_CLUSTER_CPUS
+VALKEY_CLUSTER_PORT=7400                               # first node; node i listens on this + i
+
+# The io-threads values to try for Valkey on `$1` cores: 1 (no I/O threads),
+# half and three quarters of the cores, and one below, at and above the core
+# count. The value counts the main thread.
+valkey_io_auto() {
+  local n="$1" v out=""
+  for v in 1 $(((n + 1) / 2)) $((n * 3 / 4)) $((n - 1)) "$n" $((n + 1)); do
+    [ "$v" -ge 1 ] || continue
+    case " $out " in *" $v "*) ;; *) out="$out $v" ;; esac
+  done
+  # shellcheck disable=SC2086
+  printf '%s\n' $out | sort -n | tr '\n' ' ' | sed 's/ $//'
+}
+
+# With VALKEY_IO_SWEEP the `valkey` target becomes one target per value.
+if [ -n "$VALKEY_IO_SWEEP" ]; then
+  [ "$VALKEY_IO_SWEEP" != auto ] || VALKEY_IO_SWEEP="$(valkey_io_auto "$SERVER_NCPU")"
+  expanded=""
+  for target in $TARGETS; do
+    if [ "$target" = valkey ]; then
+      for v in $VALKEY_IO_SWEEP; do expanded="$expanded valkey-io$v"; done
+    else
+      expanded="$expanded $target"
+    fi
+  done
+  TARGETS="${expanded# }"
+fi
 
 # overwrite: keys in the slice of one connection, and the number of values in
 # one cycle of OVERWRITE_SIZES (the sum of its weights).
@@ -124,18 +260,43 @@ RESULTS_DIR="$BENCH_DIR/results/$RUN_ID"
 export RESULTS_DIR
 mkdir -p "$RESULTS_DIR"
 
+# compose on the host of this script (the client) and on the server host.
 compose() { docker compose -f "$COMPOSE_FILE" -p okbench "$@"; }
+scompose() { sdocker compose -f "$COMPOSE_FILE" -p okbench "$@"; }
 
-port_of() {
+# The compose service a target runs as.
+service_of() {
   case "$1" in
+    valkey-io[0-9]*) echo valkey ;;
+    *) echo "$1" ;;
+  esac
+}
+
+is_cluster() { [ "$1" = valkey-cluster ]; }
+
+# The port memtier connects to; for a cluster, that of its first node.
+port_of() {
+  case "$(service_of "$1")" in
     redis) echo 7379 ;;
     valkey) echo 7380 ;;
     dragonfly) echo 7381 ;;
     redis-1t) echo 7382 ;;
     overkilldb) echo 7383 ;;
     kevy) echo 7384 ;;
+    valkey-cluster) echo "$VALKEY_CLUSTER_PORT" ;;
     *) die "unknown target '$1' (add it to docker-compose.yml and port_of)" ;;
   esac
+}
+
+# Every port a target listens on: one, or one per node of a cluster.
+ports_of() {
+  local i=0 out=""
+  if is_cluster "$1"; then
+    while [ "$i" -lt "$SERVER_NCPU" ]; do out="$out $((VALKEY_CLUSTER_PORT + i))"; i=$((i + 1)); done
+    echo "${out# }"
+  else
+    port_of "$1"
+  fi
 }
 
 # cpuset a target's server is pinned to.
@@ -151,32 +312,93 @@ threads_of() {
     redis-1t) echo 1 ;;
     redis) echo "$REDIS_IO_THREADS" ;;
     valkey) echo "$VALKEY_IO_THREADS" ;;
+    valkey-io[0-9]*) echo "${1#valkey-io}" ;;
+    valkey-cluster) echo "$SERVER_NCPU" ;;
     dragonfly) echo "$DRAGONFLY_THREADS" ;;
     overkilldb) echo "$OVERKILLDB_THREADS" ;;
     kevy) echo "$KEVY_THREADS" ;;
   esac
 }
 
+# Connections memtier opens to a target. In cluster mode every memtier client
+# holds one connection to every node.
+conns_of() {
+  if is_cluster "$1"; then echo $((CONNS * SERVER_NCPU)); else echo "$CONNS"; fi
+}
+
+for target in $TARGETS; do port_of "$target" >/dev/null; done
+
 cleanup() {
+  sdocker rm -f okbench-perf >/dev/null 2>&1 || true
   compose down --remove-orphans --timeout 2 >/dev/null 2>&1 || true
+  if [ -n "$SERVER_SSH" ]; then
+    scompose down --remove-orphans --timeout 2 >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 # Send one inline RESP command from the client container, print the raw reply.
-# Uses bash /dev/tcp so no target-specific CLI is needed.
+# Uses bash /dev/tcp so no target-specific CLI is needed. A PING is sent behind
+# the command and the reply is read up to its +PONG, so the reply is complete
+# and nothing waits for a timeout to pass (at most 5 s for a server that does
+# not answer).
 resp() {
   local port="$1" cmd="$2"
   docker exec okbench-client bash -c '
-    exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 1
-    printf "%s\r\n" "$2" >&3
-    timeout 1 cat <&3 || true' _ "$port" "$cmd" 2>/dev/null | tr -d '\r'
+    exec 3<>"/dev/tcp/$3/$1" || exit 1
+    printf "%s\r\nPING\r\n" "$2" >&3
+    timeout 5 sed "/^+PONG/q" <&3' _ "$port" "$cmd" "$SERVER_ADDR" 2>/dev/null | tr -d '\r' | sed '$d'
+}
+
+# One command sent to every port of a target. For a cluster each reply is
+# preceded by a line that names the node.
+resp_all() {
+  local target="$1" cmd="$2" port
+  for port in $(ports_of "$target"); do
+    if is_cluster "$target"; then echo "# node $port"; fi
+    resp "$port" "$cmd"
+  done
+}
+
+# DBSIZE of a target as one reply line; for a cluster the sum over its nodes.
+dbsize_of() {
+  local target="$1" port reply sum=0
+  for port in $(ports_of "$target"); do
+    reply="$(resp "$port" DBSIZE | head -n 1)"
+    case "$reply" in
+      :[0-9]*) sum=$((sum + ${reply#:})) ;;
+      *) echo "$reply"; return 0 ;;
+    esac
+  done
+  echo ":$sum"
 }
 
 wait_ready() {
-  local port="$1"
+  local port="$1" reply
   for _ in $(seq 1 100); do
-    if [ "$(resp "$port" PING | head -n 1)" = "+PONG" ]; then return 0; fi
+    reply="$(docker exec okbench-client bash -c '
+        exec 3<>"/dev/tcp/$2/$1" || exit 1
+        printf "PING\r\n" >&3
+        timeout 2 head -c 5 <&3' _ "$port" "$SERVER_ADDR" 2>/dev/null || true)"
+    if [ "$reply" = "+PONG" ]; then return 0; fi
+    sleep 0.2
+  done
+  return 1
+}
+
+# A cluster is ready when every node holds the whole slot map and knows every
+# other node.
+wait_cluster() {
+  local target="$1" port info ok
+  for _ in $(seq 1 100); do
+    ok=1
+    for port in $(ports_of "$target"); do
+      info="$(resp "$port" "CLUSTER INFO")"
+      echo "$info" | grep -q '^cluster_state:ok$' || ok=0
+      echo "$info" | grep -q "^cluster_known_nodes:$SERVER_NCPU\$" || ok=0
+    done
+    if [ "$ok" = 1 ]; then return 0; fi
     sleep 0.2
   done
   return 1
@@ -184,20 +406,68 @@ wait_ready() {
 
 # RSS + CPU ticks of the server process, read from /proc inside its container.
 # Summed over every process whose comm matches, so wrappers (tini) don't matter.
+# Then one THREAD line per server thread, from /proc/<pid>/task/<tid>/: user and
+# system CPU ticks, voluntary and involuntary context switches, the CPU it last
+# ran on, and its name. The difference between two snapshots is what a thread
+# did in between (report.py writes it to threads.csv).
 server_snapshot() {
   local target="$1" out="$2"
-  docker exec "okbench-$target" sh -c '
+  # shellcheck disable=SC2016  # the script is for the shell in the container
+  sdocker exec "okbench-$(service_of "$target")" sh -c '
     for d in /proc/[0-9]*; do
       read -r comm < "$d/comm" 2>/dev/null || continue
       case "$comm" in
         redis-server|valkey-server|dragonfly|overkilldb|kevy)
           grep -E "^Vm(RSS|HWM):" "$d/status"
           echo "TICKS $(cut -d" " -f14,15 "$d/stat")"
+          for t in "$d"/task/[0-9]*; do
+            read -r stat < "$t/stat" 2>/dev/null || continue
+            read -r tcomm < "$t/comm" 2>/dev/null || continue
+            # The fields after the name, which may hold spaces and brackets:
+            # utime is the 12th, stime the 13th, the last CPU the 37th.
+            set -- ${stat##*) }
+            vol=$(sed -n "s/^voluntary_ctxt_switches:[[:space:]]*//p" "$t/status" 2>/dev/null)
+            invol=$(sed -n "s/^nonvoluntary_ctxt_switches:[[:space:]]*//p" "$t/status" 2>/dev/null)
+            echo "THREAD ${d#/proc/} ${t##*/} ${12} ${13} ${vol:-0} ${invol:-0} ${37} $tcomm"
+          done
           ;;
       esac
     done
     echo "TS $(date +%s.%N)"' > "$out"
   grep -q '^VmRSS:' "$out" || die "could not read server RSS for $target"
+}
+
+# perf stat on the server processes for the length of one step. perf runs in
+# the tools container, inside the PID namespace of the server container, and
+# counts until perf_stop interrupts it; what it prints is the step's perf.txt.
+PERF_ON=0
+perf_start() {
+  local target="$1"
+  [ "$PERF_ON" = 1 ] || return 0
+  sdocker rm -f okbench-perf >/dev/null 2>&1 || true
+  # shellcheck disable=SC2016  # the script is for the shell in the container
+  sdocker run -d --name okbench-perf --privileged \
+    --pid "container:okbench-$(service_of "$target")" okbench-tools:local sh -c '
+      pids=""
+      for d in /proc/[0-9]*; do
+        read -r comm < "$d/comm" 2>/dev/null || continue
+        case "$comm" in
+          redis-server|valkey-server|dragonfly|overkilldb|kevy) pids="$pids${pids:+,}${d#/proc/}" ;;
+        esac
+      done
+      [ -n "$pids" ] || { echo "no server process found" >&2; exit 1; }
+      exec perf stat -x, -e "$1" -p "$pids"' _ "$PERF_EVENTS" >/dev/null 2>&1 \
+    || log "perf: could not start for $target"
+  sleep 0.3   # let perf attach before the load starts
+}
+
+perf_stop() {
+  local out="$1"
+  [ "$PERF_ON" = 1 ] || return 0
+  sdocker kill -s INT okbench-perf >/dev/null 2>&1 || true
+  sdocker wait okbench-perf >/dev/null 2>&1 || true
+  sdocker logs okbench-perf > "$out" 2>&1 || true
+  sdocker rm -f okbench-perf >/dev/null 2>&1 || true
 }
 
 # Run memtier inside the pinned client container. Records its own user+sys CPU
@@ -215,17 +485,20 @@ memtier() {
 }
 
 # One measured (or load) step: snapshot server, run memtier, snapshot again.
+# `$3` names the step's directory: the test, or <test>@<percent> for a step at
+# a fixed rate. STEP_META holds extra lines for the step's meta file.
+MODE_ARGS=()
 step() {
-  local run="$1" target="$2" test="$3"; shift 3
-  local rel="run$run/$target/$test" port
+  local run="$1" target="$2" name="$3"; shift 3
+  local rel="run$run/$target/$name" port
   port="$(port_of "$target")"
   mkdir -p "$RESULTS_DIR/$rel"
   cat > "$RESULTS_DIR/$rel/meta" <<EOF
 run_id=$RUN_ID
 run=$run
 target=$target
-image=$(docker inspect --format '{{.Config.Image}}' "okbench-$target")
-test=$test
+image=$(sdocker inspect --format '{{.Config.Image}}' "okbench-$(service_of "$target")")
+test=${name%%@*}
 server_cpus=$(cpus_of "$target")
 server_ncpu=$(cpuset_count "$(cpus_of "$target")")
 server_threads=$(threads_of "$target")
@@ -233,31 +506,37 @@ client_cpus=$CLIENT_CPUS
 client_ncpu=$CLIENT_NCPU
 threads=$THREADS
 clients=$CLIENTS
-conns=$CONNS
+conns=$(conns_of "$target")
 pipeline=$PIPELINE
-key_bytes=$KEY_BYTES
+key_bytes=${KEY_DESC:-$KEY_BYTES}
 value_bytes=$VALUE_DESC
 keys=$KEYS
+mode=$MODE
+memtier_mode=$(is_cluster "$target" && echo cluster || echo standalone)
 EOF
+  if [ -n "${STEP_META:-}" ]; then echo "$STEP_META" >> "$RESULTS_DIR/$rel/meta"; fi
   # INFO memory before and after the step, outside the window the /proc
   # snapshots measure. For OverkillDB it holds the counters of the log.
-  resp "$port" "INFO memory" > "$RESULTS_DIR/$rel/info_memory.before" || true
+  resp_all "$target" "INFO memory" > "$RESULTS_DIR/$rel/info_memory.before" || true
+  perf_start "$target"
   server_snapshot "$target" "$RESULTS_DIR/$rel/server.before"
   if ! memtier "$rel" \
-    --server=127.0.0.1 --port="$port" --protocol=redis \
+    --server="$SERVER_ADDR" --port="$port" --protocol=redis \
     --threads="$THREADS" --clients="$CLIENTS" --pipeline="$PIPELINE" \
     "$SIZE_ARG" \
     --key-prefix="$KEY_PREFIX" --key-minimum="$KEY_MIN" --key-maximum="$KEY_MAX" \
     --print-percentiles=50,99,99.9 --hide-histogram \
     --json-out-file="/out/$rel/memtier.json" \
+    ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
     "$@"; then
     tail -n 20 "$RESULTS_DIR/$rel/memtier.log" >&2 || true
     die "memtier failed: $rel"
   fi
   server_snapshot "$target" "$RESULTS_DIR/$rel/server.after"
-  resp "$port" "INFO memory" > "$RESULTS_DIR/$rel/info_memory.after" || true
+  perf_stop "$RESULTS_DIR/$rel/perf.txt"
+  resp_all "$target" "INFO memory" > "$RESULTS_DIR/$rel/info_memory.after" || true
   # Key count after the step, where the server can report it.
-  resp "$port" DBSIZE | head -n 1 > "$RESULTS_DIR/$rel/dbsize.after" || true
+  dbsize_of "$target" > "$RESULTS_DIR/$rel/dbsize.after" || true
 }
 
 # Does the server implement the command a test is made of? Sends it once on a
@@ -268,22 +547,150 @@ supports() {
   reply="$(resp "$port" "$cmd" | head -n 1)"
   resp "$port" "DEL okbench:probe" >/dev/null || true
   case "$reply" in
+    # A cluster node that does not own the slot of the probe key answers with a
+    # redirect. It does so after looking up the command, so the command exists.
+    -MOVED*) ;;
     -*|"") SKIP_REASON="$reply"; return 1 ;;
   esac
 }
 
-# A test built from one arbitrary command, on its own key prefix and range.
-# Skipped, with the server's reply on record, if the command is not supported.
-command_step() {
-  local run="$1" target="$2" test="$3" prefix="$4" nkeys="$5" pattern="$6" probe="$7" cmd="$8" port
+# What a test sends. Sets, for the test `$1`:
+#   T_ARGS      the memtier arguments that make the test
+#   T_PREFIX    its key prefix, T_KEY_MIN the first key number, T_NKEYS the
+#               size of its key range, T_KEY_BYTES the length of a key
+#   T_SIZE      memtier's value size argument, T_VALUE what `meta` records for it
+#   T_PROBE     a command to send once first: an error reply skips the test
+#   T_DISTINCT  1 = every connection draws a random sequence of its own
+test_spec() {
+  T_ARGS=()
+  T_PREFIX="$KEY_PREFIX"
+  T_KEY_MIN="$KEY_MIN"
+  T_KEY_BYTES="$KEY_BYTES"
+  T_NKEYS="$KEYS"
+  T_SIZE="--data-size=$VALUE_BYTES"
+  T_VALUE="$VALUE_BYTES"
+  T_PROBE=""
+  T_ZIPF=0
+  T_DISTINCT="$DISTINCT_CLIENT_SEED"
+  case "$1" in
+    get)   T_ARGS=(--ratio=0:1 --key-pattern=R:R) ;;
+    set)   T_ARGS=(--command="$SET_CMD" --command-key-pattern=R) ;;
+    mixed) T_ARGS=(--command="$SET_CMD" --command-ratio=1 --command-key-pattern=R
+                   --command="GET __key__" --command-ratio=10 --command-key-pattern=R) ;;
+    # The same three with keys from a Zipf distribution, on the key set of
+    # ZIPF_PREFIX: a few keys take most of the requests. Every connection
+    # draws a sequence of its own; with one shared sequence all connections
+    # would ask for the same key at the same moment.
+    get-zipf)   zipf_spec
+                T_ARGS=(--ratio=0:1 --key-pattern=Z:Z --key-zipf-exp="$ZIPF_EXP") ;;
+    set-zipf)   zipf_spec
+                T_ARGS=(--command="$SET_CMD" --command-key-pattern=Z --key-zipf-exp="$ZIPF_EXP") ;;
+    mixed-zipf) zipf_spec
+                T_ARGS=(--command="$SET_CMD" --command-ratio=1 --command-key-pattern=Z
+                        --command="GET __key__" --command-ratio=10 --command-key-pattern=Z
+                        --key-zipf-exp="$ZIPF_EXP") ;;
+    incr)  T_PREFIX="ctr:"; T_NKEYS="$INCR_KEYS"; T_PROBE="INCR okbench:probe"
+           T_ARGS=(--command="INCR __key__" --command-key-pattern=R) ;;
+    # Pattern P, not R: every memtier connection draws the same random key
+    # sequence unless it is given a seed of its own, so with R all connections
+    # but one would find each key already set. With P each connection walks
+    # its own slice of the range and every command creates a key until the
+    # slice is used up.
+    setnx) T_PREFIX="idm:"; T_NKEYS="$SETNX_KEYS"; T_PROBE="SET okbench:probe x NX PX 1"
+           T_ARGS=(--command="SET __key__ __data__ NX PX $SETNX_PX" --command-key-pattern=P) ;;
+    # Pattern P, for another reason than in setnx: with R and one shared key
+    # sequence every connection would send the same key with the same size at
+    # nearly the same time, and all but the first of those writes would
+    # replace a value by one of equal size. With P a connection walks its own
+    # slice of the loaded keys again and again, and the size cycle shifts
+    # against the slice from one pass to the next, unless the slice is a
+    # multiple of the cycle.
+    overwrite)
+      [ $((OVERWRITE_SLICE % OVERWRITE_PERIOD)) -ne 0 ] \
+        || die "overwrite: $OVERWRITE_SLICE keys per connection is a multiple of the $OVERWRITE_PERIOD values of OVERWRITE_SIZES, so a key would get the same size on every pass; change KEYS, CLIENTS or THREADS"
+      T_SIZE="--data-size-list=$OVERWRITE_SIZES"; T_VALUE="$OVERWRITE_SIZES"
+      T_ARGS=(--command="$SET_CMD" --command-key-pattern=P) ;;
+    # The same sizes, written to the loaded keys in random order, every
+    # connection with a key sequence of its own. `overwrite` rewrites the keys
+    # in the order they were loaded in, so a server that stores values in
+    # order of arrival sees whole stretches of old values die together. Here
+    # the next key to be replaced is anywhere, and the values that die are
+    # spread evenly over everything written before.
+    overwrite-random)
+      T_DISTINCT=1
+      T_SIZE="--data-size-list=$OVERWRITE_SIZES"; T_VALUE="$OVERWRITE_SIZES"
+      T_ARGS=(--command="$SET_CMD" --command-key-pattern=R) ;;
+    *) die "unknown test '$1'" ;;
+  esac
+  if [ "$T_DISTINCT" = 1 ]; then T_ARGS+=(--distinct-client-seed); fi
+}
+
+zipf_spec() {
+  T_DISTINCT=1; T_ZIPF=1
+  T_PREFIX="$ZIPF_PREFIX"; T_KEY_MIN=1; T_KEY_BYTES="$ZIPF_KEY_BYTES"
+}
+
+# The key set of the *-zipf tests, loaded once per server before the first of
+# them, the way the main key set is loaded. It stays in the server: RSS in the
+# rows of every later test includes it.
+ZIPF_LOADED=""
+load_zipf_keys() {
+  local run="$1" target="$2" before after
+  [ "$ZIPF_LOADED" != "$run/$target" ] || return 0
+  log "run $run/$RUNS  $target: load $KEYS keys for the zipf tests"
+  before="$(dbsize_of "$target")"
+  KEY_PREFIX="$ZIPF_PREFIX" KEY_MIN=1 KEY_MAX="$KEYS" KEY_DESC="$ZIPF_KEY_BYTES" STEP_META="" \
+    step "$run" "$target" load-zipf --command="$SET_CMD" --command-key-pattern=P \
+    --requests=$(((KEYS + CONNS - 1) / CONNS))
+  after="$(dbsize_of "$target")"
+  case "$before$after" in
+    *-*) log "run $run/$RUNS  $target: no DBSIZE, key count of the zipf key set not verified" ;;
+    *) [ $((${after#:} - ${before#:})) -eq "$KEYS" ] \
+         || die "$target: expected $KEYS more keys after loading the zipf key set, DBSIZE went from '$before' to '$after'" ;;
+  esac
+  ZIPF_LOADED="$run/$target"
+}
+
+# One test of a target: the closed-loop measurement, which gives the peak, and
+# after it, for the tests in RATE_TESTS when FIXED_RATE=1, the same test at
+# fixed fractions of that peak. A test whose command the server does not
+# implement is skipped, with the server's reply on record.
+run_test() {
+  local run="$1" target="$2" test="$3" port pct rate per_conn peak
   port="$(port_of "$target")"
-  if ! supports "$port" "$probe"; then
-    log "run $run/$RUNS  $target: $test SKIPPED, server replied '${SKIP_REASON:-nothing}' to '$probe'"
+  test_spec "$test"
+  if [ -n "$T_PROBE" ] && ! supports "$port" "$T_PROBE"; then
+    log "run $run/$RUNS  $target: $test SKIPPED, server replied '${SKIP_REASON:-nothing}' to '$T_PROBE'"
     echo "${SKIP_REASON:-no reply}" > "$RESULTS_DIR/run$run/$target/$test.skipped"
     return 0
   fi
-  KEY_PREFIX="$prefix" KEY_MAX=$((KEY_MIN + nkeys - 1)) \
-    step "$run" "$target" "$test" --command="$cmd" --command-key-pattern="$pattern" --test-time="$DURATION"
+  if [ "$T_ZIPF" = 1 ]; then
+    load_zipf_keys "$run" "$target"
+  fi
+  log "run $run/$RUNS  $target: $test (${DURATION}s)"
+  KEY_PREFIX="$T_PREFIX" KEY_MIN="$T_KEY_MIN" KEY_MAX=$((T_KEY_MIN + T_NKEYS - 1)) KEY_DESC="$T_KEY_BYTES" \
+    SIZE_ARG="$T_SIZE" VALUE_DESC="$T_VALUE" \
+    STEP_META="distinct_client_seed=$T_DISTINCT" \
+    step "$run" "$target" "$test" "${T_ARGS[@]}" --test-time="$DURATION"
+
+  [ "$FIXED_RATE" = 1 ] || return 0
+  case " $RATE_TESTS " in *" $test "*) ;; *) return 0 ;; esac
+  for pct in $RATE_FRACTIONS; do
+    # memtier limits the rate of each connection, in whole requests per
+    # second. report.py prints "<requests per connection> <peak ops/s>".
+    rate="$(python3 "$BENCH_DIR/report.py" --rate-per-conn \
+      "$RESULTS_DIR/run$run/$target/$test/memtier.json" "$pct" "$(conns_of "$target")")"
+    per_conn="${rate%% *}"; peak="${rate##* }"
+    log "run $run/$RUNS  $target: $test at $pct% of $peak ops/s ($per_conn/s on each of $(conns_of "$target") connections, ${DURATION}s)"
+    KEY_PREFIX="$T_PREFIX" KEY_MIN="$T_KEY_MIN" KEY_MAX=$((T_KEY_MIN + T_NKEYS - 1)) KEY_DESC="$T_KEY_BYTES" \
+      SIZE_ARG="$T_SIZE" VALUE_DESC="$T_VALUE" \
+      STEP_META="distinct_client_seed=$T_DISTINCT
+rate_pct=$pct
+rate_per_conn=$per_conn
+rate_target_ops_sec=$((per_conn * $(conns_of "$target")))
+peak_ops_sec=$peak" \
+      step "$run" "$target" "$test@$pct" "${T_ARGS[@]}" --test-time="$DURATION" --rate-limiting="$per_conn"
+  done
 }
 
 # What else the machine was doing: host load average and the CPU use of every
@@ -293,6 +700,10 @@ machine_state() {
   echo "  load_average=$(uptime | sed 's/.*load average[s]*: *//')"
   docker stats --no-stream --format 'container {{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}}' 2>/dev/null \
     | sed 's/^/  /' || true
+  if [ -n "$SERVER_SSH" ]; then
+    sdocker stats --no-stream --format 'server-host container {{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}}' 2>/dev/null \
+      | sed 's/^/  /' || true
+  fi
 }
 
 write_env() {
@@ -306,19 +717,32 @@ write_env() {
     echo "docker_ncpu=$NCPU"
     echo "docker_mem_bytes=$(docker info --format '{{.MemTotal}}')"
     echo "host_cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- || echo unknown)"
+    echo "mode=$MODE server_addr=$SERVER_ADDR"
+    if [ -n "$SERVER_SSH" ]; then
+      echo "server_host: docker_server=$(sdocker version --format '{{.Server.Version}}') docker_os=$(sdocker info --format '{{.OperatingSystem}}') docker_kernel=$(sdocker info --format '{{.KernelVersion}}') docker_ncpu=$SERVER_HOST_NCPU docker_mem_bytes=$(sdocker info --format '{{.MemTotal}}')"
+    fi
     echo "thp=$(docker exec okbench-client cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo unknown)"
     echo "memtier=$(docker exec okbench-client memtier_benchmark --version | head -n 1)"
     echo "server_cpus=$SERVER_CPUS client_cpus=$CLIENT_CPUS single_cpu(redis-1t)=$SINGLE_CPU"
-    echo "threads: redis-1t_io=1 redis_io=$REDIS_IO_THREADS valkey_io=$VALKEY_IO_THREADS dragonfly=$DRAGONFLY_THREADS overkilldb=$OVERKILLDB_THREADS kevy=$KEVY_THREADS memtier=$THREADS"
-    echo "workload: keys=$KEYS key_bytes=$KEY_BYTES value_bytes=$VALUE_BYTES ttl_seconds=$TTL_SECONDS conns=$CONNS pipeline=$PIPELINE duration=$DURATION warmup=$WARMUP runs=$RUNS"
-    echo "tests: $TESTS (incr_keys=$INCR_KEYS setnx_keys=$SETNX_KEYS setnx_px=$SETNX_PX overwrite_sizes=$OVERWRITE_SIZES)"
+    echo "threads: redis-1t_io=1 redis_io=$REDIS_IO_THREADS valkey_io=$VALKEY_IO_THREADS valkey_io_sweep=${VALKEY_IO_SWEEP:-off} valkey-cluster_nodes=$SERVER_NCPU dragonfly=$DRAGONFLY_THREADS overkilldb=$OVERKILLDB_THREADS kevy=$KEVY_THREADS memtier=$THREADS"
+    echo "workload: keys=$KEYS key_bytes=$KEY_BYTES value_bytes=$VALUE_BYTES ttl_seconds=$TTL_SECONDS conns=$CONNS pipeline=$PIPELINE duration=$DURATION warmup=$WARMUP runs=$RUNS profile=${PROFILE:-none}"
+    echo "tests: $TESTS (incr_keys=$INCR_KEYS setnx_keys=$SETNX_KEYS setnx_px=$SETNX_PX overwrite_sizes=$OVERWRITE_SIZES zipf_exp=$ZIPF_EXP distinct_client_seed=$DISTINCT_CLIENT_SEED)"
+    if [ "$FIXED_RATE" = 1 ]; then
+      echo "fixed rate: $RATE_FRACTIONS percent of the peak, tests: $RATE_TESTS"
+    else
+      echo "fixed rate: off"
+    fi
+    echo "perf: $PERF_NOTE"
     echo "targets: $TARGETS"
     echo "source: $(git -C "$BENCH_DIR" rev-parse HEAD 2>/dev/null || echo unknown)$(git -C "$BENCH_DIR" diff --quiet HEAD -- ../crates ../Cargo.toml ../Cargo.lock 2>/dev/null || echo ' +local changes')"
     echo "images:"
     # Pulled images are identified by their repo digest, locally built ones
-    # (no digest) by their image id.
+    # (no digest) by their image id. The client image is on this host, every
+    # other image on the server host.
     compose config --images | sort | while read -r img; do
-      id="$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}' "$img" 2>/dev/null)" || id="not pulled"
+      id="$(sdocker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}' "$img" 2>/dev/null </dev/null)" \
+        || id="$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}' "$img" 2>/dev/null)" \
+        || id="not pulled"
       echo "  $img $id"
     done
     echo "machine state at start:"
@@ -327,15 +751,31 @@ write_env() {
       echo "machine state at end:"
       echo "$STATE_AT_END"
     fi
+    echo "preflight:"
+    sed 's/^/  /' "$RESULTS_DIR/preflight.txt" 2>/dev/null || echo "  not run"
   } > "$RESULTS_DIR/env.txt"
 }
 
+# Start a target's server on the server host.
+start_target() {
+  case "$1" in
+    valkey-io[0-9]*) VALKEY_IO_THREADS="${1#valkey-io}" scompose up -d valkey ;;
+    *) scompose up -d "$1" ;;
+  esac
+}
+
 bench_target() {
-  local run="$1" target="$2" port test dbsize
+  local run="$1" target="$2" service port test dbsize
+  service="$(service_of "$target")"
   port="$(port_of "$target")"
   log "run $run/$RUNS  $target: start (cpus $(cpus_of "$target"), threads $(threads_of "$target"))"
-  compose up -d "$target" >/dev/null 2>&1 || die "failed to start $target"
-  wait_ready "$port" || { docker logs "okbench-$target" 2>&1 | tail -n 20 >&2; die "$target not ready"; }
+  start_target "$target" >/dev/null 2>&1 || die "failed to start $target"
+  wait_ready "$port" || { sdocker logs "okbench-$service" 2>&1 | tail -n 20 >&2; die "$target not ready"; }
+  MODE_ARGS=()
+  if is_cluster "$target"; then
+    wait_cluster "$target" || { sdocker logs "okbench-$service" 2>&1 | tail -n 20 >&2; die "$target: the cluster did not form"; }
+    MODE_ARGS=(--cluster-mode)
+  fi
   mkdir -p "$RESULTS_DIR/run$run/$target"
   server_snapshot "$target" "$RESULTS_DIR/run$run/$target/server.empty"
 
@@ -345,9 +785,9 @@ bench_target() {
   # them twice when the division is not exact). `--requests=allkeys` cannot be
   # used here: with an arbitrary command it makes every connection walk the
   # whole range.
-  step "$run" "$target" load --command="$SET_CMD" --command-key-pattern=P \
+  STEP_META="" step "$run" "$target" load --command="$SET_CMD" --command-key-pattern=P \
     --requests=$(((KEYS + CONNS - 1) / CONNS))
-  dbsize="$(resp "$port" DBSIZE | head -n 1)"
+  dbsize="$(dbsize_of "$target")"
   case "$dbsize" in
     ":$KEYS") ;;
     # No DBSIZE: the load cannot be checked here. A partial load still shows,
@@ -355,66 +795,73 @@ bench_target() {
     -*) log "run $run/$RUNS  $target: no DBSIZE ('$dbsize'), key count after load not verified" ;;
     *) die "$target: expected $KEYS keys after load, DBSIZE says '$dbsize'" ;;
   esac
-  resp "$port" "INFO memory" > "$RESULTS_DIR/run$run/$target/info_memory.txt" || true
+  resp_all "$target" "INFO memory" > "$RESULTS_DIR/run$run/$target/info_memory.txt" || true
 
   if [ "$WARMUP" -gt 0 ]; then
     mkdir -p "$RESULTS_DIR/run$run/$target/warmup"
-    memtier "run$run/$target/warmup" --server=127.0.0.1 --port="$port" \
+    memtier "run$run/$target/warmup" --server="$SERVER_ADDR" --port="$port" \
       --threads="$THREADS" --clients="$CLIENTS" --pipeline="$PIPELINE" --data-size="$VALUE_BYTES" \
       --key-prefix="$KEY_PREFIX" --key-minimum="$KEY_MIN" --key-maximum="$KEY_MAX" \
       --command="$SET_CMD" --command-ratio=1 --command-key-pattern=R \
       --command="GET __key__" --command-ratio=10 --command-key-pattern=R \
       --test-time="$WARMUP" --hide-histogram \
+      ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
       || die "warmup failed for $target"
   fi
 
   for test in $TESTS; do
-    [ "$test" = none ] || log "run $run/$RUNS  $target: $test (${DURATION}s)"
-    case "$test" in
-      get)   step "$run" "$target" get   --ratio=0:1  --key-pattern=R:R --test-time="$DURATION" ;;
-      set)   step "$run" "$target" set   --command="$SET_CMD" --command-key-pattern=R --test-time="$DURATION" ;;
-      mixed) step "$run" "$target" mixed --command="$SET_CMD" --command-ratio=1 --command-key-pattern=R \
-               --command="GET __key__" --command-ratio=10 --command-key-pattern=R --test-time="$DURATION" ;;
-      incr)  command_step "$run" "$target" incr "ctr:" "$INCR_KEYS" R \
-               "INCR okbench:probe" "INCR __key__" ;;
-      # Pattern P, not R: every memtier connection draws the same random key
-      # sequence (with or without --randomize), so with R all connections but
-      # one would find each key already set. With P each connection walks its
-      # own slice of the range and every command creates a key until the slice
-      # is used up.
-      setnx) command_step "$run" "$target" setnx "idm:" "$SETNX_KEYS" P \
-               "SET okbench:probe x NX PX 1" "SET __key__ __data__ NX PX $SETNX_PX" ;;
-      # Pattern P, for another reason than in setnx: with R every connection
-      # would send the same key with the same size at nearly the same time, and
-      # all but the first of those writes would replace a value by one of equal
-      # size. With P a connection walks its own slice of the loaded keys again
-      # and again, and the size cycle shifts against the slice from one pass to
-      # the next, unless the slice is a multiple of the cycle.
-      overwrite)
-        [ $((OVERWRITE_SLICE % OVERWRITE_PERIOD)) -ne 0 ] \
-          || die "overwrite: $OVERWRITE_SLICE keys per connection is a multiple of the $OVERWRITE_PERIOD values of OVERWRITE_SIZES, so a key would get the same size on every pass; change KEYS, CLIENTS or THREADS"
-        SIZE_ARG="--data-size-list=$OVERWRITE_SIZES" VALUE_DESC="$OVERWRITE_SIZES" \
-          step "$run" "$target" overwrite --command="$SET_CMD" --command-key-pattern=P --test-time="$DURATION" ;;
-      none)  ;; # load only, e.g. to measure memory at a larger KEYS
-      *) die "unknown test '$test'" ;;
-    esac
+    # none = load only, e.g. to measure memory at a larger KEYS
+    [ "$test" = none ] || run_test "$run" "$target" "$test"
   done
 
   # Full INFO at the end: raw evidence for questions the CSV cannot answer
   # (e.g. Valkey's io_threaded_* counters show whether I/O threads did any work).
-  resp "$port" INFO > "$RESULTS_DIR/run$run/$target/info_end.txt" || true
-  docker logs "okbench-$target" > "$RESULTS_DIR/run$run/$target/server.log" 2>&1 || true
-  compose rm -sf "$target" >/dev/null 2>&1 || true
+  resp_all "$target" INFO > "$RESULTS_DIR/run$run/$target/info_end.txt" || true
+  sdocker logs "okbench-$service" > "$RESULTS_DIR/run$run/$target/server.log" 2>&1 || true
+  scompose rm -sf "$service" >/dev/null 2>&1 || true
 }
 
+# An unknown test ends the invocation here, not in the middle of it.
+for test in $TESTS; do
+  [ "$test" = none ] || test_spec "$test"
+done
+
 log "results -> $RESULTS_DIR"
-log "server cpus $SERVER_CPUS ($SERVER_NCPU), client cpus $CLIENT_CPUS ($CLIENT_NCPU), $CONNS connections, pipeline $PIPELINE"
+log "$MODE: server cpus $SERVER_CPUS ($SERVER_NCPU), client cpus $CLIENT_CPUS ($CLIENT_NCPU), $CONNS connections, pipeline $PIPELINE"
 cleanup
-# Targets with a Dockerfile (overkilldb, kevy) are built here, outside any
-# measurement; for the others this does nothing.
+# The state of the host(s) before anything of this invocation runs. preflight.sh
+# also removes containers that an earlier invocation left behind and builds the
+# tools image. Its findings are warnings: they are recorded and the run goes
+# on, unless STRICT=1.
+"$BENCH_DIR/preflight.sh" "$RESULTS_DIR" || die "preflight failed"
+# Targets with a Dockerfile (overkilldb, kevy, valkey-cluster) are built here,
+# on the host they run on and outside any measurement; for the others this
+# does nothing.
+SERVICES=""
+for target in $TARGETS; do
+  case " $SERVICES " in
+    *" $(service_of "$target") "*) ;;
+    *) SERVICES="$SERVICES $(service_of "$target")" ;;
+  esac
+done
 # shellcheck disable=SC2086
-compose build $TARGETS >&2 || die "failed to build target images"
+scompose build $SERVICES >&2 || die "failed to build target images"
 compose up -d client >/dev/null 2>&1 || die "failed to start client container"
+
+# Can perf count on the server host? Tried once, with the events of the run.
+PERF_NOTE="off (PERF=0)"
+if [ "$PERF" != 0 ]; then
+  if perf_probe="$(sdocker run --rm --privileged okbench-tools:local perf stat -x, -e "$PERF_EVENTS" -- true 2>&1)"; then
+    PERF_ON=1
+    PERF_NOTE="on, events $PERF_EVENTS"
+    unsupported="$(echo "$perf_probe" | awk -F, '$1 ~ /^<not/ { printf "%s%s", (n++ ? " " : ""), $3 }')"
+    [ -z "$unsupported" ] || PERF_NOTE="$PERF_NOTE; not counted on this host: $unsupported"
+  else
+    PERF_NOTE="skipped, perf cannot be used on the server host: $(echo "$perf_probe" | tr '\n' ' ' | cut -c 1-200)"
+    [ "$PERF" != 1 ] || die "PERF=1, but perf was $PERF_NOTE"
+  fi
+  log "perf: $PERF_NOTE"
+fi
 STATE_AT_START="$(machine_state)"
 write_env
 

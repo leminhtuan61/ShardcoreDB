@@ -2,15 +2,21 @@
 #
 # Driven by bench/run.sh, which exports the variables below. Servers are started
 # ONE AT A TIME (never concurrently), each pinned to SERVER_CPUS; the memtier
-# client is pinned to the disjoint CLIENT_CPUS.
+# client is pinned to the disjoint CLIENT_CPUS. In two-host mode the servers
+# run on the server host and the client on the host of the harness; the cpusets
+# then refer to different machines.
 #
 # Shared choices (apply to every service):
 #   network_mode: host  - no docker bridge/NAT/veth in the data path, so the
 #                         numbers measure the server, not docker networking.
 #                         On Docker Desktop "host" is the Linux VM, which is
 #                         fine: client and server both live there.
-#   bind 127.0.0.1      - host networking would otherwise expose an
-#                         unauthenticated server on every interface.
+#   bind SERVER_ADDR    - 127.0.0.1 unless run.sh runs in two-host mode, where it
+#                         is the address of the server host that the client
+#                         host reaches. Host networking would otherwise expose
+#                         an unauthenticated server on every interface; in
+#                         two-host mode it is exposed on that one address, so
+#                         use a private network.
 #   cpuset              - hard core pinning via cgroup cpuset (same mechanism on
 #                         bare-metal Linux and inside the Docker Desktop VM).
 #   persistence off     - this baseline measures the in-memory path only;
@@ -44,7 +50,7 @@ services:
       - --port
       - "7383"
       - --bind
-      - 127.0.0.1
+      - "${SERVER_ADDR:-127.0.0.1}"
       # One thread, and so one shard, per pinned core. The server pins each
       # thread to one core of its cpuset.
       - --threads
@@ -62,7 +68,7 @@ services:
       - --port
       - "7379"
       - --bind
-      - 127.0.0.1
+      - "${SERVER_ADDR:-127.0.0.1}"
       # RDB snapshots off: a BGSAVE fork mid-run would add latency spikes and RSS.
       - --save
       - ""
@@ -82,6 +88,10 @@ services:
       # Dragonfly ships with them off; turn off so nobody pays for bookkeeping.
       - --latency-tracking
       - "no"
+      # Protected mode refuses clients from other hosts when no password is
+      # set. It only matters when SERVER_ADDR is not loopback.
+      - --protected-mode
+      - "no"
 
   # Stock single-threaded Redis on ONE core: the single-core reference for a
   # server measured on one core. Same flags as `redis` except
@@ -96,7 +106,7 @@ services:
       - --port
       - "7382"
       - --bind
-      - 127.0.0.1
+      - "${SERVER_ADDR:-127.0.0.1}"
       - --save
       - ""
       - --appendonly
@@ -104,6 +114,10 @@ services:
       - --io-threads
       - "1"
       - --latency-tracking
+      - "no"
+      # Protected mode refuses clients from other hosts when no password is
+      # set. It only matters when SERVER_ADDR is not loopback.
+      - --protected-mode
       - "no"
 
   valkey:
@@ -115,7 +129,7 @@ services:
       - --port
       - "7380"
       - --bind
-      - 127.0.0.1
+      - "${SERVER_ADDR:-127.0.0.1}"
       - --save
       - ""
       - --appendonly
@@ -129,6 +143,10 @@ services:
       - "${VALKEY_IO_THREADS:-2}"
       - --latency-tracking
       - "no"
+      # Protected mode refuses clients from other hosts when no password is
+      # set. It only matters when SERVER_ADDR is not loopback.
+      - --protected-mode
+      - "no"
 
   dragonfly:
     <<: *server
@@ -138,7 +156,7 @@ services:
       - dragonfly
       - --logtostderr
       - --port=7381
-      - --bind=127.0.0.1
+      - --bind=${SERVER_ADDR:-127.0.0.1}
       # One proactor (shard) thread per pinned core. Left at the default (0)
       # Dragonfly sizes itself from the CPUs it sees; set it explicitly so the
       # thread count is recorded and equals the number of pinned cores.
@@ -147,6 +165,26 @@ services:
       - --dbfilename=
       # No phone-home during a benchmark.
       - --version_check=false
+
+  # Valkey as a cluster: one single-threaded valkey-server per pinned core, in
+  # one container, each process pinned to its own core. This is how Valkey is
+  # deployed on a machine with many cores. valkey-cluster.sh starts the
+  # processes on ports 7400, 7401, ... and hands out the slots; run.sh drives
+  # it with memtier's cluster mode.
+  valkey-cluster:
+    <<: *server
+    build:
+      context: .
+      dockerfile: valkey-cluster.Dockerfile
+      args:
+        VALKEY_VERSION: "9.2.2"
+    image: okbench-valkey-cluster:9.2.2
+    container_name: okbench-valkey-cluster
+    environment:
+      # The CPUs of the server cpuset, one process each.
+      CLUSTER_CPUS: "${VALKEY_CLUSTER_CPUS:-0 1}"
+      CLUSTER_ADDR: "${SERVER_ADDR:-127.0.0.1}"
+      CLUSTER_BASE_PORT: "7400"
 
   # kevy: thread-per-core, shared-nothing, io_uring. Built from crates.io at a
   # pinned version (kevy.Dockerfile).
@@ -165,7 +203,7 @@ services:
       - --port
       - "7384"
       - --bind
-      - 127.0.0.1
+      - "${SERVER_ADDR:-127.0.0.1}"
       # One shard thread per pinned core.
       - --threads
       - "${KEVY_THREADS:-2}"
@@ -188,3 +226,15 @@ services:
       nofile: 65535
     volumes:
       - "${RESULTS_DIR:-./results}:/out"
+
+  # Host inspection and perf(1). Never started as a service: preflight.sh and
+  # run.sh run it with `docker run` on the host they want to look at.
+  tools:
+    build:
+      context: .
+      dockerfile: tools.Dockerfile
+    image: okbench-tools:local
+    container_name: okbench-tools
+    network_mode: host
+    entrypoint: ["sleep", "infinity"]
+    stop_grace_period: 1s

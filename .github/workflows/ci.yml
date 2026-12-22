@@ -30,6 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck bench/run.sh
-      - run: python3 -m py_compile bench/report.py
+      - run: shellcheck bench/run.sh bench/sweep.sh bench/preflight.sh bench/memory.sh bench/hostinfo.sh bench/valkey-cluster.sh
+      - run: python3 -m py_compile bench/report.py bench/preflight.py bench/keystream.py
+      - run: python3 -m unittest discover -s bench/tests -v
       - run: docker compose -f bench/docker-compose.yml config --quiet

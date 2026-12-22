@@ -14,10 +14,13 @@ checkout and kevy from crates.io, each in its own image, the first time they are
 
 | File | Content |
 |---|---|
-| `results.csv` | one row per (run, target, test): ops/s, p50/p99/p99.9, RSS, server CPU, client CPU |
+| `results.csv` | one row per (run, target, test): ops/s, p50/p99/p99.9, RSS, server CPU, client CPU, context switches and perf counters; one more row per [fixed-rate step](#latency-at-a-fixed-rate) |
 | `summary.md` | the table printed on screen (median over runs + run-to-run spread + warnings + tests that were skipped) |
-| `env.txt` | kernel, Docker, CPU count, THP, image digests, workload parameters, source commit, and the load average and per-container CPU of the machine at the start and the end |
-| `run<N>/<target>/<test>/` | raw: `memtier.json`, `memtier.log`, `/proc` snapshots of the server, client CPU time, and the server's `INFO memory` before and after the step (`info_memory.before`, `info_memory.after`) |
+| `threads.csv` | one row per server thread and step: user and system CPU time, voluntary and involuntary context switches (see [Diagnostics](#diagnostics)) |
+| `env.txt` | kernel, Docker, CPU count, THP, image digests, workload parameters, source commit, the load average and per-container CPU of the machine at the start and the end, and the preflight report |
+| `preflight.txt`, `preflight/` | the state of the host(s) before the run and the warnings it gave (see [Preflight](#preflight)) |
+| `run<N>/<target>/<test>/` | raw: `memtier.json`, `memtier.log`, `/proc` snapshots of the server and its threads, client CPU time, `perf.txt` when perf ran, and the server's `INFO memory` before and after the step (`info_memory.before`, `info_memory.after`) |
+| `run<N>/<target>/<test>@<percent>/` | the same for a step at a fixed rate |
 | `run<N>/<target>/info_end.txt`, `server.log` | full `INFO` and server log at the end of the target |
 | `run<N>/<target>/<test>.skipped` | the server's error reply, when a test was skipped because the server does not implement its command |
 
@@ -27,7 +30,11 @@ To combine several invocations into one table: `python3 bench/report.py <dir> <d
 
 A second script, `memory.sh`, measures memory instead of throughput: bytes per key over a
 matrix of value sizes, and what is held after most keys are deleted. See
-[Memory suite](#memory-suite).
+[Memory suite](#memory-suite). A third, `sweep.sh`, runs `run.sh` once per server core count
+and prints one table; see [Core sweep](#core-sweep).
+
+By default everything runs on one docker host. For a measurement on real machines, with the
+load generator on a second host, see [Running on real hardware](#running-on-real-hardware).
 
 ## What is measured
 
@@ -47,10 +54,12 @@ container):
    | `mixed` | `set` and `get`, 1:10 | the loaded keys |
    | `incr` | `INCR key` | `INCR_KEYS` (1,000) counters of its own: a small, hot key set, as in rate limiting |
    | `setnx` | `SET key value NX PX 60000` | `SETNX_KEYS` (10,000,000) keys of its own, each connection writing new keys, as with idempotency keys |
-   | `overwrite` (not in the default `TESTS`) | `SET key value EX 3600`, the value size changing from one write of a key to the next | the loaded keys |
+   | `overwrite` (not in the default `TESTS`) | `SET key value EX 3600`, the value size changing from one write of a key to the next | the loaded keys, each connection walking its own slice in order |
+   | `overwrite-random` (not in the default `TESTS`) | the same command and sizes | the loaded keys in random order |
+   | `get-zipf`, `set-zipf`, `mixed-zipf` (not in the default `TESTS`) | as `get`, `set` and `mixed` | a second key set, `KEYS` keys, drawn from a Zipf distribution |
 
 5. Before and after each step read the server's `/proc/<pid>/status` and `stat`: RSS, peak RSS
-   and CPU time consumed.
+   and CPU time consumed, and the same per thread with its context switches.
 
 Notes on the tests:
 
@@ -85,12 +94,47 @@ Notes on the tests:
   step shows what the server held (`log_live_bytes`, `log_dead_bytes` and `log_segments`
   for OverkillDB). The test leaves the loaded keys with values of other sizes: run it in
   an invocation of its own (`TESTS=overwrite`) or after `get`, `set` and `mixed`.
-- Random keys are less random than they look: with `--command` and key pattern `R`, every
-  memtier connection draws the same key sequence (`--randomize` does not change that). This
+- `overwrite-random` sends the same command with the same sizes, but picks the key at random
+  (key pattern `R`), every connection with a random sequence of its own
+  (`--distinct-client-seed`). `overwrite` rewrites the keys in the order in which the load
+  wrote them. A server that stores values in order of arrival, as OverkillDB's log does, then
+  sees whole stretches of old values die one after the other, and a log segment that is
+  entirely dead can be dropped without copying anything. With random keys the next value to
+  die is anywhere, so the dead bytes are spread evenly over everything written before and
+  every segment that is cleaned still holds live values. The sizes still come from the cycle
+  of `OVERWRITE_SIZES`, each connection walking it on its own; as the key is random, a
+  rewrite meets a value of the same size as often as two draws from the list agree, about one
+  time in seven with the default list. Checked with `MONITOR` on Valkey while the harness
+  ran the test on 1,000 keys with 4 connections (about 61,000 writes): no two connections
+  sent the same key sequence; the next key was the previous one plus 1 in 0.1% of the writes
+  (99.6% for `overwrite`); every key was written, between 36 and 88 times (61 or 62 times for
+  `overwrite`); and 15% of the rewrites replaced a value by one of the same size (0% for
+  `overwrite`, and 85% when the connections share one sequence, which is why the seed
+  matters here).
+- The `*-zipf` tests use memtier's Zipf key pattern (`Z`, exponent `ZIPF_EXP`, default 1).
+  memtier draws the key *number* n with a weight of 1 / n^exponent, so the distribution is
+  only skewed when the key numbers start at 1. On the key range of the other tests, which
+  starts at 100000000000 so that every key is 16 bytes long, `Z` is as good as uniform
+  (checked with `MONITOR`: on 1,000 keys from 1 the hottest key took 13.4% of the requests
+  and the ten hottest 39%, as a Zipf distribution with exponent 1 should; on 1,000 keys from
+  1000 or from 100000000000 the hottest took 0.2%). The Zipf tests therefore have a key set
+  of their own: `zipf:key:` + a number from 1 to `KEYS`, unpadded, so these keys are 10 to
+  16 bytes long at the default `KEYS` and the hottest ones are the shortest. It is loaded
+  before the first Zipf test of a server (step `load-zipf`, checked with `DBSIZE`) and stays
+  there: RSS in the rows of every later test includes it. Every connection draws a sequence
+  of its own. The hot keys are the same ones for every target; how they fall on the shards
+  of a server is up to its hash function.
+- Random keys are less random than they look: with key pattern `R`, every memtier
+  connection draws the same key sequence, with `--command` and with `--ratio` alike
+  (`--randomize` does not change that). This
   was seen with `setnx` when it still used `R`: only about one command in 150, the number of
-  connections, created a key. `get`, `set`, `mixed` and `incr` still use `R`, so in those
+  connections, created a key. `get`, `set`, `mixed` and `incr` use `R`, so in those
   tests the connections ask for the same keys at nearly the same time, which is kinder to
   CPU caches than independent clients would be. It is the same for every target.
+  `DISTINCT_CLIENT_SEED=1` passes `--distinct-client-seed` to these tests as well, which
+  gives every connection a sequence of its own; the default stays as it was so that results
+  remain comparable with the committed ones, and the [`hw` profile](#running-on-real-hardware)
+  turns it on.
 - `mixed`, `set`, `incr` and `setnx` use memtier's arbitrary commands, for which it reports no
   hits and misses; only `get` has a miss count.
 
@@ -98,9 +142,12 @@ Identical for every target: **16B** keys (a 4-byte prefix + 12 digits), **32B** 
 of connections, the same pipeline depth, the same client. memtier runs in its own container
 pinned to `CLIENT_CPUS`, which never overlaps the server's cpuset.
 
-The `client CPU` column is the CPU memtier used divided by the cores it was given. At 85% or
-more `summary.md` prints a warning: the client is then the bottleneck and the row measures
-memtier, not the server.
+The `client CPU` column is the CPU memtier used divided by the cores it was given. At 70% or
+more `summary.md` prints a warning and a [sweep table](#core-sweep) marks the row: such a row
+measures memtier, not the server. The figure is an average over the memtier threads, so at
+70% some of them are already saturated, requests wait inside the client and a faster server
+would not show. (`CLIENT_BUSY_PCT` changes the mark when a report is written; it was 85 until
+the two-host mode was added, and summaries written before that warn from 85% on.)
 
 `results.csv` has no mean latency column on purpose. In about 1 run in 8 (32 of the 271
 rows in the committed CSVs under `baselines/`, load steps included) memtier 2.6.2 records a latency sample pinned at its histogram ceiling,
@@ -121,12 +168,15 @@ every flag is in [`docker-compose.yml`](docker-compose.yml). Defaults for an 8-C
 | `redis-1t` | `redis:8.12.2` | `0` (1 core) | `io-threads 1` (Redis default) | stock single-threaded Redis; the single-core reference |
 | `redis` | `redis:8.12.2` | `0-1` (2 cores) | `io-threads 3` (cores + 1) | Redis tuned for the same core budget as the others |
 | `valkey` | `valkey/valkey:9.2.2` | `0-1` (2 cores) | `io-threads 2` (= cores) | Valkey with its I/O threads enabled |
+| `valkey-io<N>` | the same | `0-1` (2 cores) | `io-threads N` | the `valkey` target with another `io-threads` value; made by `VALKEY_IO_SWEEP`, see [Core sweep](#core-sweep) |
+| `valkey-cluster` (not in the default `TARGETS`) | the same, with a start script ([`valkey-cluster.Dockerfile`](valkey-cluster.Dockerfile), [`valkey-cluster.sh`](valkey-cluster.sh)) | `0-1` (2 cores) | one `valkey-server` per core, `io-threads 1`, each pinned to its core | Valkey as it is deployed on a machine with many cores, see [Valkey as a cluster](#valkey-as-a-cluster) |
 | `dragonfly` | `dragonflydb/dragonfly:v2.2.1` | `0-1` (2 cores) | `--proactor_threads=2` (= cores) | one shard thread per core |
 | `kevy` | [kevy](https://crates.io/crates/kevy) 6.0.0, built from crates.io ([`kevy.Dockerfile`](kevy.Dockerfile), default features, `--locked`) | `0-1` (2 cores) | `--threads 2` (= cores), `--no-aof` | another thread-per-core, shared-nothing server on io_uring |
 | client | `redislabs/memtier_benchmark:2.6.2` | `2-7` (6 cores) | 6 threads × 25 connections = 150 | |
 
 In general: the server gets the first quarter of the CPUs docker reports, memtier the rest,
-and `redis-1t` the first server core only.
+and `redis-1t` the first server core only. In [two-host mode](#running-on-real-hardware)
+each side gets every CPU of its own host unless `SERVER_CPUS` or `CLIENT_CPUS` say otherwise.
 
 All server containers run with `seccomp=unconfined`, because recent Docker releases block the
 io_uring system calls in the default profile. OverkillDB, Dragonfly and kevy use io_uring;
@@ -139,11 +189,21 @@ for a run.
 |---|---|---|
 | `TARGETS` | `overkilldb redis-1t redis valkey dragonfly kevy` | which targets to run |
 | `RUNS` | `2` | full repetitions; ≥ 2 is needed for a spread |
-| `TESTS` | `get set mixed incr setnx` | `none` = load only; `overwrite` is available and not in the default |
+| `PROFILE` | none | `hw` = the defaults for a run on real hardware, see [Running on real hardware](#running-on-real-hardware) |
+| `TESTS` | `get set mixed incr setnx` | `none` = load only; `overwrite`, `overwrite-random`, `get-zipf`, `set-zipf` and `mixed-zipf` are available and not in the default |
 | `TTL_SECONDS` | `3600` | TTL of every key written by the load, `set` and `mixed` |
 | `INCR_KEYS` | `1000` | number of counters `incr` spreads over |
 | `SETNX_KEYS` / `SETNX_PX` | `10000000` / `60000` | key range `setnx` writes into / its TTL in ms |
-| `OVERWRITE_SIZES` | `20:4,45:4,70:3,110:3,150:2,210:2,300:1,430:1` | value sizes of `overwrite`, as a memtier `--data-size-list` |
+| `OVERWRITE_SIZES` | `20:4,45:4,70:3,110:3,150:2,210:2,300:1,430:1` | value sizes of `overwrite` and `overwrite-random`, as a memtier `--data-size-list` |
+| `ZIPF_EXP` | `1` | exponent of the Zipf distribution of the `*-zipf` tests |
+| `DISTINCT_CLIENT_SEED` | `0` | `1` = every connection draws a random key sequence of its own in every test |
+| `FIXED_RATE` | `0` | `1` = after each test in `RATE_TESTS`, measure latency at fixed fractions of its peak |
+| `RATE_FRACTIONS` / `RATE_TESTS` | `50 80` / `get set mixed` | the fractions, in percent of the peak / the tests that get them |
+| `VALKEY_IO_SWEEP` | empty | `io-threads` values to measure Valkey with, or `auto`; empty = `VALKEY_IO_THREADS` only |
+| `PERF` / `PERF_EVENTS` | `auto` / `cycles,instructions,cache-misses,dTLB-load-misses,context-switches` | perf counters: `auto` = when perf is usable, `1` = required, `0` = off / the events |
+| `SERVER_SSH` / `SERVER_ADDR` | empty / `127.0.0.1` | two-host mode: SSH destination of the server host / its address as the client reaches it |
+| `STRICT` | `0` | `1` = a preflight warning ends the invocation |
+| `PREFLIGHT_CLEAN` / `PREFLIGHT_MAX_LOAD` | `1` / `1` | `0` = list leftover containers without removing them / 1-minute load average above which the preflight warns |
 | `DURATION` / `WARMUP` | `30` / `5` | seconds |
 | `KEYS` | `1000000` | keyspace size |
 | `CLIENTS` / `THREADS` | `25` / number of client cores | connections per thread / memtier threads |
@@ -154,11 +214,338 @@ for a run.
 
 To add a target: add a service to `docker-compose.yml` (with a `build:` section if there is
 no published image), one line each to `port_of` and `threads_of` in `run.sh`, one to `cpus_of`
-if it does not use the full server cpuset, and its process name to `server_snapshot`.
+if it does not use the full server cpuset, and its process name to `server_snapshot` and
+`perf_start`.
 
 With two server cores and six client cores, a server that answers more than about 350K
-requests per second at pipeline 1 pushes memtier towards the 85% warning threshold. Such a
-row is a lower bound for the server; a higher `PIPELINE` moves the limit back to the server.
+requests per second at pipeline 1 pushes memtier to about 85% of its CPUs, well past the
+mark. Such a row is a lower bound for the server; a higher `PIPELINE` or more client cores
+move the limit back to the server.
+
+### Valkey as a cluster
+
+One Valkey process executes commands on one thread; `io-threads` adds threads for socket
+reads and writes only. On a machine with many cores Valkey is deployed as a cluster, one
+process per core, and that is what a multi-threaded server has to be compared with there.
+The `valkey-cluster` target is that deployment on the server cpuset:
+
+- one `valkey-server` per CPU of `SERVER_CPUS`, each pinned to its CPU with `taskset`, all in
+  one container, on ports 7400, 7401, ...; `io-threads 1`, persistence off, no replicas;
+- the 16384 slots split evenly between the nodes. The start script assigns them itself
+  (`CLUSTER ADDSLOTSRANGE`, `CLUSTER MEET`), because `valkey-cli --cluster create` refuses
+  fewer than three nodes and the target has to work on one or two cores too;
+- memtier runs with `--cluster-mode`: it reads the slot map and sends every key to the node
+  that owns it. Every memtier client then holds one connection to every node, so the target
+  is driven over `THREADS` x `CLIENTS` x nodes connections, not `THREADS` x `CLIENTS`; the
+  `conns` column of `results.csv` has the real number.
+
+RSS, CPU time and the per-thread figures are summed over the processes; `DBSIZE` is the sum
+over the nodes; the `INFO` files hold one section per node. The server has to answer the
+cluster commands for this to work, so the mode is used for this target only.
+
+## Latency at a fixed rate
+
+The tests above are closed-loop: every connection sends its next request when the reply to
+the last one is in, as fast as the server allows. That gives the peak throughput, and its
+latency is the latency of a saturated server, which mostly reflects how many connections
+are waiting. To see what a request costs when the server is not saturated, `FIXED_RATE=1`
+adds steps at a fixed rate:
+
+1. the closed-loop step of a test runs as always and gives the peak of this run;
+2. for every value in `RATE_FRACTIONS` (default 50 and 80 percent) the same test runs again
+   for `DURATION` seconds at that share of the peak, and p50, p99 and p99.9 are reported in
+   a table of their own, "latency at a fixed rate".
+
+The rate is set with memtier's `--rate-limiting`. What memtier 2.6.2 offers there, from its
+help text and from watching it with `MONITOR`:
+
+- The limit is **per connection** and a whole number of requests per second. The harness
+  divides the target by the number of connections and rounds, so the real target is a
+  multiple of the connection count (at least one request per second and connection); the
+  table shows it next to the rate that was reached. In cluster mode the limit applies to
+  every connection to every node.
+- With `PIPELINE` above 1 the limit still counts requests; a connection then sends them in
+  bursts of the pipeline depth.
+- memtier does not report whether the rate was reached. The summary does: it shows the
+  rate that was reached, also as a share of the peak ("share reached"), and a step that ends
+  more than 5% below its target is marked "not held" and listed under warnings. Its
+  latencies are those of a server that could not keep up, not those of the rate. In 20
+  steps of 5 s against one Valkey process the rate reached was 96 to 100% of the target.
+- **In cluster mode memtier stays below the rate it is asked for.** In 20 steps of 5 s
+  against a two-node Valkey cluster it reached 84 to 93% of the target, with the nodes far
+  from busy; the one step that was run against a one-node cluster reached 98%. Why was not
+  looked into (the limit is per connection, and which connection a request needs depends on
+  its key), and neither was how it develops with more nodes. For a
+  cluster the "not held" mark therefore starts at 20% below the target, and the latencies
+  of such a row belong to the share that was reached, not to the nominal 50 or 80%.
+- Latency is measured from the moment memtier sends a request, not from the moment the
+  request was due. When the server falls behind, the requests that are sent late do not
+  carry their waiting time, so high percentiles of a step that did not hold its rate are too
+  low (coordinated omission). At rates the server holds this does not arise.
+
+The peak is taken from the same run and target, so a server is measured at shares of its own
+peak: the rows of two servers at "50%" are at different absolute rates. `RATE_TESTS` names
+the tests that get these steps (default `get set mixed`). `setnx` is left out on purpose:
+every step starts memtier again, which starts every connection at the beginning of its key
+slice, so the second step would find the keys of the first already there.
+
+## Core sweep
+
+```sh
+CORES="1 2 4 8 16" ./bench/sweep.sh
+```
+
+runs `run.sh` once for every server core count in `CORES` and then prints one table per
+test: for every core count and target the ops/s, the server's CPU use in cores, the requests
+it served per second of CPU time it spent ("ops per server-CPU-second" = ops/s divided by
+server CPU), and the client's CPU use. A row in which the client used 70% or more of its
+CPUs is marked **client-bound**: it measures the client.
+
+For a count of n the servers are pinned to the first n CPUs of `SERVER_CPU_LIST` (default
+`0` to the largest count minus one) and configured for n cores: OverkillDB with n threads,
+Dragonfly with `--proactor_threads=n`, Valkey as a cluster of n processes, and Valkey as one
+process with every `io-threads` value of the sweep below. Thread settings left in the
+environment (`VALKEY_IO_THREADS` and the like) are ignored, so that every count gets its
+own. The client keeps the same CPUs at every count: on one host those after the largest
+server set unless `CLIENT_CPUS` is given, in two-host mode its whole host.
+
+Every count is an invocation of `run.sh` of its own, with its own preflight, `env.txt` and
+`summary.md`, in `bench/results/<sweep-id>/cores-<n>/`; `sweep.md` and `sweep.csv` are written
+next to these directories. Every knob of `run.sh` applies. To write the table again from
+the raw files: `python3 bench/report.py --sweep bench/results/<sweep-id>`.
+
+**Valkey's `io-threads`.** The best value depends on the core count and on the machine, so
+it is measured instead of assumed: `VALKEY_IO_SWEEP` replaces the `valkey` target by one
+target per value, `valkey-io<N>`, which are measured like any other target in every run.
+`sweep.sh` sets it to `auto`: 1 (no I/O threads), half and three quarters of the cores, and
+one below, at and above the core count (the value counts the main thread). A list such as
+`VALKEY_IO_SWEEP="2 4 6"` is used as it is at every count; the empty string measures only
+`io-threads` = cores. Every value is recorded in `results.csv` and in the last table of
+`sweep.md`; the `valkey` row of a test's table is the value with the highest median ops/s
+at that core count and test, named in the row. The best value is chosen per test, after the
+fact, from the same runs: with few runs that favours Valkey slightly, by the noise between
+its settings.
+
+On a host with SMT, `SERVER_CPU_LIST` should name one CPU per physical core (for example
+`0-15` on a machine where CPU n and n+16 share a core), so that n means n cores. The
+preflight report says how many physical cores a cpuset covers.
+
+## Diagnostics
+
+Written with every run, next to `results.csv`:
+
+- **Per server thread** (`threads.csv`): user and system CPU time, voluntary and involuntary
+  context switches over each step, the CPU the thread last ran on and its name. They come
+  from `/proc/<pid>/task/<tid>/stat` and `status` inside the server's container, read in the
+  same moment as the RSS and CPU snapshot before and after the step. A thread that was
+  created during a step is counted from zero; one that ended during it is missing.
+  `results.csv` carries the sums over the threads (`server_user_cores`, `server_sys_cores`,
+  `ctx_voluntary_sec`, `ctx_involuntary_sec`), and `summary.md` shows them in "server threads
+  and counters". An involuntary switch means the kernel took the CPU away from a thread that
+  wanted to go on: for a server with one thread per pinned core it should be rare, and when
+  it is not, something else runs on that core.
+- **perf counters** (`perf.txt` in the step's directory, and the `perf_*` columns): cycles,
+  instructions, cache misses, dTLB load misses and context switches of the server's
+  processes, from `perf stat`. The summary gives instructions per cycle and the counts per
+  request. perf runs in the tools container ([`tools.Dockerfile`](tools.Dockerfile)), in the
+  PID namespace of the server container and with `--privileged`; it starts just before a
+  step and is stopped just after it, so it counts slightly longer than the step lasts, and a
+  server that polls when idle collects cycles in that margin.
+
+  Whether perf can be used is tried once per invocation and written to `env.txt` (`perf:`).
+  With `PERF=auto` (the default) a host where it cannot (no access to performance counters,
+  the image cannot be built) gives a note and no counters; events the host does not have,
+  such as the hardware counters inside most virtual machines, are named in that line and
+  stay empty in the CSV. `PERF=1` makes an unusable perf an error, `PERF=0` turns it off.
+  Counting is cheap but not free: the kernel saves and restores the counters on every
+  context switch of a server thread. `PERF=0` gives a run without that.
+
+## Preflight
+
+Every invocation of `run.sh`, `memory.sh` and (through `run.sh`) `sweep.sh` starts with
+[`preflight.sh`](preflight.sh), which looks at the docker host, or at both hosts in two-host
+mode, and writes what it finds to `preflight.txt`, to `env.txt` and to the terminal:
+
+| Check | Warning when |
+|---|---|
+| containers | any container that is not part of this harness is running. It is listed and never touched. Containers named `okbench-*` or `okdb-*` are leftovers of this harness: they are stopped and removed, and the report says so (`PREFLIGHT_CLEAN=0` lists them instead) |
+| load average | the 1-minute value is above `PREFLIGHT_MAX_LOAD` (1) |
+| swap | any swap is in use |
+| CPU frequency governor | it is not `performance` on every CPU (no warning where the host has no cpufreq, as in a virtual machine; the report says so) |
+| SMT | a cpuset holds two hardware threads of one core, or client and server sets share a core through such siblings |
+| NUMA | the server cpuset spans more than one node |
+| cpusets | client and server sets overlap on one host, or name a CPU that is not online |
+| network interface (two-host mode) | the interface between the hosts cannot be found, reports no speed, or is slower than 10 Gb/s |
+
+Kernel version, CPU model, memory, THP, turbo and isolated CPUs are recorded without a
+check. The host is inspected from inside a container of the tools image with host
+networking ([`hostinfo.sh`](hostinfo.sh)); `/proc` and `/sys` there are those of the host.
+
+A warning does not stop the run: it is recorded with the results, so that whoever reads a
+table later can see what the machine was like. `STRICT=1` makes any warning fatal, which is
+the setting for a run that is meant to be published. `preflight.sh <dir>` can be run on its
+own, with `SERVER_CPUS` and `CLIENT_CPUS` set, to look at a machine before deciding on the
+cpusets.
+
+## Running on real hardware
+
+Everything above also works on one Linux machine. A comparison that is meant to be quoted
+needs more than that: a client that is not the limit, cores that are really separate, and
+no hypervisor in between. This is the setup the harness supports for it.
+
+### Two hosts
+
+```
+ client host                               server host
+ run.sh, report.py                         docker
+ docker: memtier (host network)   ---->    docker: one server at a time (host network)
+           |                 the network           ^
+           +---- docker over SSH (start, stop, /proc, perf, logs) ----+
+```
+
+- The harness runs on the **client host**. memtier runs there in a container with host
+  networking, pinned to `CLIENT_CPUS` (default: every CPU of that host).
+- The servers run on the **server host**, each in a container with host networking, pinned
+  to `SERVER_CPUS` (default: every CPU of that host), bound to `SERVER_ADDR`. There is no
+  docker bridge, NAT or port mapping between memtier and a server: the path is the two
+  network stacks and the link.
+- The harness controls the server host with the docker client over SSH
+  (`DOCKER_HOST=ssh://$SERVER_SSH`): starting and stopping servers, reading `/proc` inside
+  the server container, running perf and fetching logs all go that way. `INFO` and `DBSIZE`
+  are asked over the network, from the client container. Images are pulled or built on the
+  host they run on; the OverkillDB image is built on the server host from the checkout on
+  the client host, which is sent as build context.
+- Nothing is installed on the server host except docker, and nothing of this repository
+  has to be copied there.
+
+Requirements:
+
+- docker with compose v2 and `python3` on the client host, docker on the server host;
+- an SSH login from the client host to the server host that needs no password prompt and
+  whose user may use docker (`ssh <SERVER_SSH> docker info` must work);
+- an address of the server host that the client host reaches over the link to be measured
+  (`SERVER_ADDR`), ports 7379 to 7384 and 7400 upwards open between the two;
+- Linux 6.0 or later on the server host (OverkillDB's io_uring features).
+
+The servers listen on `SERVER_ADDR` without a password. Use a private network between the
+two hosts, and nothing else on it.
+
+Many short docker commands go over SSH. Connection sharing makes them faster, in
+`~/.ssh/config` on the client host:
+
+```
+Host <server host>
+  ControlMaster auto
+  ControlPath ~/.ssh/control-%C
+  ControlPersist 10m
+```
+
+The timestamps of the server's CPU snapshots are taken on the server host itself, so the
+time a command takes to get there does not enter the CPU figures; it only widens the window
+a little around each step.
+
+### Pinning
+
+- **Cores, not hardware threads.** With SMT on, two CPU numbers can be one core. Give the
+  server one CPU per physical core (`SERVER_CPUS`, or `SERVER_CPU_LIST` for a sweep) and
+  leave the siblings idle, or turn SMT off. `lscpu -e` shows the layout; the preflight
+  report counts the physical cores behind every cpuset and warns when a set holds siblings.
+- **One NUMA node for the server.** A server whose threads sit on one node and whose memory
+  on another measures the interconnect. The preflight warns when the server cpuset spans
+  nodes. Prefer the node the network card is attached to
+  (`cat /sys/class/net/<nic>/device/numa_node`).
+- **Interrupts.** The network card's interrupts and the kernel's network processing need
+  CPU too. If they land on the server's cores they take time from the server and show up as
+  involuntary context switches and system time in `threads.csv`; if they land elsewhere, the
+  server uses more of the machine than its cpuset says. Decide which it is, keep it the same
+  for every target, and write it down with the results. The harness does not change IRQ
+  affinity.
+- **The client must not be the limit.** Give memtier a whole machine with at least as many
+  cores as the largest server set, and more if rows come out client-bound. memtier needs
+  more CPU per request than the servers do.
+- **Frequency.** Set the governor to `performance` on both hosts (`cpupower frequency-set -g
+  performance`) and note whether turbo is on; the preflight records both.
+- On a single machine the same rules apply with one addition: client and server cpusets
+  must not overlap and must not share cores through SMT siblings.
+
+### The `hw` profile
+
+`PROFILE=hw` sets the defaults for a measurement that is meant to be quoted. Each of them
+can still be overridden:
+
+| Setting | Value | Why |
+|---|---|---|
+| `RUNS` / `DURATION` / `WARMUP` | `5` / `60` / `10` | five runs of 60 s per test, for a median and a spread at p99.9 |
+| `TARGETS` | `overkilldb valkey valkey-cluster dragonfly` | the servers of the comparison, Valkey in both of its deployments |
+| `TESTS` | `get set mixed get-zipf mixed-zipf incr overwrite-random setnx` | uniform and skewed keys, counters, overwrites in random order, new keys |
+| `FIXED_RATE` | `1` | latency at 50% and 80% of the peak |
+| `DISTINCT_CLIENT_SEED` | `1` | independent clients: every connection has a key sequence of its own |
+
+The servers are interleaved inside every run: run 1 measures every target in turn, each in a
+fresh server, then run 2 does, and so on. Whatever drifts over the hours of a session
+(temperature, a neighbour on the network, a background job) then falls on all targets alike
+and shows as run-to-run spread, instead of favouring the target that happened to be measured
+in a quiet hour. A full invocation takes long: every test costs `DURATION` once, plus once
+per fixed-rate step, for every target and run, and a sweep repeats that for every core
+count and every `io-threads` value. Reduce `TESTS`, `RATE_TESTS` or `CORES` rather than
+`RUNS` or `DURATION`.
+
+### Commands
+
+On the client host, with `bench@server` standing for the SSH destination and `10.0.0.2` for
+the server's address on the private link:
+
+```sh
+export SERVER_SSH=bench@server SERVER_ADDR=10.0.0.2
+
+# 1. Look at both machines first. Nothing is measured.
+SERVER_CPUS=0-15 CLIENT_CPUS=0-31 ./bench/preflight.sh /tmp/preflight
+
+# 2. A short pass over everything, to see that it runs and that the client keeps up.
+PROFILE=hw RUNS=1 DURATION=10 SERVER_CPUS=0-3 RUN_ID=trial ./bench/run.sh
+
+# 3. The measurement at one core count.
+PROFILE=hw STRICT=1 SERVER_CPUS=0-7 RUN_ID=hw-8c ./bench/run.sh
+
+# 4. The core sweep.
+PROFILE=hw STRICT=1 CORES="1 2 4 8 16" SERVER_CPU_LIST=0-15 SWEEP_ID=hw-sweep ./bench/sweep.sh
+```
+
+The same commands without `SERVER_SSH` and `SERVER_ADDR`, and with `CLIENT_CPUS` set, run on
+one machine.
+
+### Before trusting a row
+
+- **Preflight**: no warning in `preflight.txt`, or every warning understood and written down
+  with the result.
+- **Client CPU** below 70%, and no "client-bound" mark. Otherwise the row is a lower bound:
+  add client cores or raise `PIPELINE`, and measure again.
+- **Server CPU** close to the number of cores the server was given. A server that leaves
+  cores idle at its peak is limited by something else: the client, the network, or its own
+  configuration. Look at `threads.csv` to see which threads were busy.
+- **The link**: `ops/s` x bytes per request and reply well below the speed of the interface
+  that the preflight reports.
+- **Spread**: the ops/s of the runs within a few percent of each other (the "spread"
+  columns). Two targets differ only if their ranges over the runs do not overlap.
+- **Fixed-rate rows**: not marked "not held".
+- **Involuntary context switches** of the server's threads near zero. If they are not,
+  something shares the server's cores.
+- **`get` misses**: none (the summary warns), and no test skipped for a target that is in
+  the comparison.
+- **`max_ms`**: a latency sample at 603,979.775 ms is an artifact of memtier's histogram
+  (see above); percentiles are not affected, a mean would be.
+- **The same conditions for every target**: same cpusets, same client, same link, same
+  day; `env.txt` of every invocation records them, with the image digests and the commit of
+  the source.
+
+### What has been tried
+
+The two-host mode was developed without two machines. What was exercised: the whole harness
+on one docker host, and the two-host code path against one docker daemon that was reached
+over SSH and bound to a non-loopback address. What has not been exercised: two separate
+hosts, a real network link, perf with hardware counters, SMT and NUMA layouts other than
+those of the test fixtures in [`tests/`](tests/). Expect to adjust details on the first run
+on real machines.
 
 ## Local baseline, 2026-12-20
 
@@ -275,7 +662,8 @@ back when keys go away.
 ```
 
 It uses the same containers, images, core pinning and thread settings as `run.sh`, starts one
-server at a time, and writes to `bench/results/<run-id>/`: `results.csv` (one row per cell,
+server at a time on one docker host (it has no two-host mode), runs the same
+[preflight](#preflight), and writes to `bench/results/<run-id>/`: `results.csv` (one row per cell,
 target, repeat and phase, with every figure defined below), `summary.md` (medians over the
 repeats, printed at the end), `env.txt` and the raw files under `mem/`. `summary.md` names
 the value content and the baseline at its top, then gives one short table of memory
@@ -514,7 +902,8 @@ Redis with `io-threads` equal to the core count barely uses a second core; it ta
 to fill them. Valkey is the opposite: one thread more than the cores halves its throughput.
 Dragonfly gets `proactor_threads` equal to the cores. This was found on 2 cores in a VM and
 **must be swept again on the real benchmark machine**
-(`REDIS_IO_THREADS=… TARGETS=redis RUNS=1 ./bench/run.sh`).
+(`REDIS_IO_THREADS=… TARGETS=redis RUNS=1 ./bench/run.sh`). For Valkey the
+[core sweep](#core-sweep) does that at every core count (`VALKEY_IO_SWEEP`).
 
 ### Why Valkey is ~40% below Redis here
 
@@ -546,11 +935,13 @@ tested here. Treat "Valkey is 40% slower than Redis" as unconfirmed: it is speci
 
 - **Redis Cluster with N shards** — how Redis uses several cores for command execution. With
   one instance, execution stays single-threaded, so the `redis` row gets less fair as cores
-  are added.
-- **Client and server on separate machines** — `run.sh` assumes one docker host.
-- **A run on bare-metal Linux.** The harness uses nothing macOS-specific (docker, cgroup
-  cpusets, `/proc`), but it has only ever been run on Docker Desktop. On a host with SMT, set
-  `SERVER_CPUS`/`CLIENT_CPUS` by hand so the two do not share physical cores.
+  are added. Valkey has such a target (`valkey-cluster`); Redis does not.
+- **A run on real hardware.** The harness can drive a server on a second machine (see
+  [Running on real hardware](#running-on-real-hardware)), but it has only ever been run on
+  Docker Desktop, and the two-host mode only against one machine. Every figure in this
+  repository so far comes from a laptop VM.
+- **More than one client machine.** One memtier host drives the server; if it turns out to
+  be the limit at high core counts, the harness has no way to add a second one.
 - A committed comparison that includes OverkillDB and kevy. The tables in this file cover
   Redis, Valkey and Dragonfly only. A preliminary run of OverkillDB, Valkey and Dragonfly on 2
   cores is in [`baselines/2026-12-22-docker-desktop-2c/`](baselines/2026-12-22-docker-desktop-2c/)

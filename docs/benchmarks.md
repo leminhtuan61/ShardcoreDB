@@ -423,8 +423,9 @@ by median, and the highest single run. The figure per test is in the full tables
 - **Three runs per cell.** A median of three says little about a distribution; the spread
   columns show how far the three were apart, not a confidence interval.
 - **The `overkilldb` and `overkilldb-previous` rows may be limited by the client.** No row
-  reached the 85% of client CPU at which the harness warns that the client is the
-  bottleneck (table under [Client CPU](#client-cpu)). The two OverkillDB rows at pipeline 1
+  reached the 85% of client CPU at which the harness warned, when this was measured, that
+  the client is the bottleneck (table under [Client CPU](#client-cpu)); the harness has
+  since lowered that mark to 70%. The two OverkillDB rows at pipeline 1
   are the closest, at 68 to 76% (highest run 77%), and at pipeline 16 they reach 51 to 68%
   (highest run 70%). If the client was the limit there,
   those rows measure memtier as much as the server, the ratios to the other two servers
@@ -553,7 +554,8 @@ OverkillDB runs range from 1.527 to 1.903 ms.
   [How noisy this is](../bench/README.md#how-noisy-this-is).
 - **The `overkilldb` rows may be limited by the client.** On those rows memtier used 73–80%
   of its CPU at pipeline 1 and 55–73% at pipeline 16 (medians per test), close to the 85% at
-  which the harness warns that the client is the bottleneck. On the other two servers it used
+  which the harness warned at the time that the client is the bottleneck, and above the 70%
+  at which it marks a row now. On the other two servers it used
   20–55%. If the client was the limit, those rows measure memtier as much as the server, and
   the ratios are not a clean comparison of the servers.
 - **Only 2 server cores were measured.** There is no 4-core or larger configuration, so

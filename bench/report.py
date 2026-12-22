@@ -3,10 +3,17 @@
 
 Usage: report.py <results-dir>                  write results.csv + summary.md, print the table
        report.py <results-dir> <results-dir>... print one combined table across invocations
+       report.py --sweep <sweep-dir>            write sweep.csv + sweep.md for the invocations
+                                                of bench/sweep.sh, one per server core count
+       report.py --rate-per-conn <memtier.json> <percent> <connections>
+                                                print "<requests per second and connection>
+                                                <peak ops/s>" for a fixed-rate step of run.sh
 
-One CSV row per (run, target, test). The summary shows the median across runs
-and the run-to-run spread, (max - min) / mean, so instability is visible rather
-than averaged away. Standard library only.
+One CSV row per (run, target, test), and one more per fixed-rate step of a test
+(`rate_pct` set). The summary shows the median across runs and the run-to-run
+spread, (max - min) / mean, so instability is visible rather than averaged
+away. threads.csv, next to results.csv, has one row per server thread and step:
+CPU time and context switches over the step. Standard library only.
 
 A directory written by bench/memory.sh is recognised by its mem/ subdirectory
 and gets the memory tables instead: one CSV row per (cell, target, repeat,
@@ -19,14 +26,36 @@ memory.sh recorded, else the first target of the run.
 import csv
 import json
 import os
+import re
 import sys
 from collections import defaultdict
 from statistics import median
 from pathlib import Path
 
 CLK_TCK = 100  # Linux USER_HZ; /proc/<pid>/stat utime/stime are in these ticks
-CLIENT_SATURATION_PCT = 85.0
-TEST_ORDER = ["get", "set", "mixed", "incr", "setnx", "overwrite"]
+# A row in which memtier used this share of its CPUs or more measures the
+# client, not the server: its threads are then busy or close to it, requests
+# wait in the client, and a faster server would not show.
+CLIENT_SATURATION_PCT = float(os.environ.get("CLIENT_BUSY_PCT", "70"))
+# A fixed-rate step that ends this far below its target did not hold the rate.
+# In cluster mode memtier itself stays below the rate it is asked for (7 to 16%
+# below in 20 steps against a two-node cluster whose nodes were far from busy),
+# so the limit is wider there.
+RATE_SHORTFALL_PCT = 5.0
+RATE_SHORTFALL_CLUSTER_PCT = 20.0
+TEST_ORDER = ["get", "set", "mixed", "get-zipf", "set-zipf", "mixed-zipf", "incr", "setnx",
+              "overwrite", "overwrite-random"]  # fmt: skip
+# Steps that fill the server and are not tests: the main key set and the key
+# set of the zipf tests.
+LOAD_STEPS = {"load", "load-zipf"}
+# perf stat event -> CSV column.
+PERF_COLUMNS = {
+    "cycles": "perf_cycles",
+    "instructions": "perf_instructions",
+    "cache-misses": "perf_cache_misses",
+    "dTLB-load-misses": "perf_dtlb_load_misses",
+    "context-switches": "perf_context_switches",
+}
 # memtier clamps latency samples to its HDR histogram ceiling. A max pinned at
 # this value is longer than a whole test, so it is a measurement artifact, not a
 # response time. Seen in ~1 run in 10 inside the Docker Desktop VM; cause unknown.
@@ -39,6 +68,17 @@ FIELDS = [
     "server_cpu_cores", "client_cpu_cores", "client_cpu_pct",
     "duration_s", "server_cpus", "server_ncpu", "server_threads", "client_cpus",
     "threads", "clients", "conns", "pipeline", "key_bytes", "value_bytes", "keys",
+    "mode", "memtier_mode", "distinct_client_seed",
+    "rate_pct", "rate_per_conn", "rate_target_ops_sec", "peak_ops_sec",
+    "total_ops", "server_user_cores", "server_sys_cores",
+    "ctx_voluntary_sec", "ctx_involuntary_sec",
+    *PERF_COLUMNS.values(),
+]  # fmt: skip
+
+THREAD_FIELDS = [
+    "run_id", "run", "target", "test", "rate_pct", "pid", "tid", "comm", "last_cpu",
+    "wall_s", "user_s", "sys_s", "cpu_pct",
+    "voluntary_cs", "involuntary_cs", "voluntary_cs_sec", "involuntary_cs_sec",
 ]  # fmt: skip
 
 
@@ -47,8 +87,12 @@ def read_meta(path):
 
 
 def read_snapshot(path):
-    """Sum RSS/HWM (kB) and CPU ticks over the server's processes."""
-    snap = {"rss_kb": 0, "hwm_kb": 0, "ticks": 0, "ts": 0.0}
+    """Sum RSS/HWM (kB) and CPU ticks over the server's processes.
+
+    `threads` maps (pid, tid) to the counters of one server thread; it is empty
+    for snapshots written before run.sh recorded threads.
+    """
+    snap = {"rss_kb": 0, "hwm_kb": 0, "ticks": 0, "ts": 0.0, "threads": {}}
     for line in path.read_text().splitlines():
         parts = line.split()
         if not parts:
@@ -61,7 +105,81 @@ def read_snapshot(path):
             snap["ticks"] += int(parts[1]) + int(parts[2])
         elif parts[0] == "TS":
             snap["ts"] = float(parts[1])
+        elif parts[0] == "THREAD" and len(parts) >= 8:
+            # THREAD pid tid utime stime voluntary involuntary last_cpu name...
+            try:
+                numbers = [int(x) for x in parts[1:8]]
+            except ValueError:
+                continue
+            pid, tid, utime, stime, voluntary, involuntary, cpu = numbers
+            snap["threads"][(pid, tid)] = {
+                "utime": utime, "stime": stime, "voluntary": voluntary,
+                "involuntary": involuntary, "last_cpu": cpu, "comm": " ".join(parts[8:]),
+            }  # fmt: skip
     return snap
+
+
+def thread_deltas(before, after):
+    """What every server thread did between two snapshots, one dict per thread.
+
+    A thread that only the second snapshot has was created in between: all of
+    its counters fall into the interval. A thread that ended in between is not
+    in the second snapshot and is left out.
+    """
+    wall = after["ts"] - before["ts"]
+    zero = {"utime": 0, "stime": 0, "voluntary": 0, "involuntary": 0}
+    out = []
+    for (pid, tid), now in sorted(after["threads"].items()):
+        was = before["threads"].get((pid, tid), zero)
+        user = (now["utime"] - was["utime"]) / CLK_TCK
+        system = (now["stime"] - was["stime"]) / CLK_TCK
+        voluntary = now["voluntary"] - was["voluntary"]
+        involuntary = now["involuntary"] - was["involuntary"]
+        out.append({
+            "pid": pid, "tid": tid, "comm": now["comm"], "last_cpu": now["last_cpu"],
+            "wall_s": round(wall, 3), "user_s": round(user, 2), "sys_s": round(system, 2),
+            "cpu_pct": round(100 * (user + system) / wall, 1) if wall > 0 else None,
+            "voluntary_cs": voluntary, "involuntary_cs": involuntary,
+            "voluntary_cs_sec": round(voluntary / wall, 1) if wall > 0 else None,
+            "involuntary_cs_sec": round(involuntary / wall, 1) if wall > 0 else None,
+        })  # fmt: skip
+    return out
+
+
+def read_perf(path):
+    """Counts from the output of `perf stat -x,`: {event: count or None}.
+
+    None means perf could not count the event (`<not supported>`, `<not
+    counted>`). On a CPU with two kinds of cores perf reports an event once per
+    kind, as `cpu_core/cycles/` and `cpu_atom/cycles/`; those are added up.
+    """
+    counts = {}
+    if not path.exists():
+        return counts
+    for line in path.read_text().splitlines():
+        fields = line.split(",")
+        if len(fields) < 3 or not fields[2]:
+            continue
+        event = fields[2].strip()
+        if "/" in event:
+            event = event.split("/")[1]
+        event = event.split(":")[0]
+        if event not in PERF_COLUMNS:
+            continue
+        try:
+            value = int(float(fields[0]))
+        except ValueError:
+            counts.setdefault(event, None)
+            continue
+        counts[event] = (counts.get(event) or 0) + value
+    return counts
+
+
+def rate_per_connection(peak_ops_sec, pct, conns):
+    """Requests per second for each connection so that all of them together send
+    `pct` percent of the peak. memtier takes a whole number per connection, so
+    the total is a multiple of the connection count; at least 1 each."""
+    return max(1, round(peak_ops_sec * pct / 100 / conns))
 
 
 def parse_time(text):
@@ -79,7 +197,9 @@ def read_client_times(path):
     return cpu, float(wall[2]) - float(wall[1])
 
 
-def collect(results_dir):
+def collect(results_dir, thread_rows=None):
+    """One row per step. With `thread_rows` (a list), the per-thread rows of
+    every step are appended to it."""
     rows = []
     for meta_path in sorted(results_dir.glob("run*/*/*/meta")):
         step = meta_path.parent
@@ -92,6 +212,20 @@ def collect(results_dir):
         client_cpu, client_wall = read_client_times(step / "client.times")
         server_wall = after["ts"] - before["ts"]
         client_cores = client_cpu / client_wall
+        diagnostics = {}
+        threads = thread_deltas(before, after)
+        if threads:
+            diagnostics = {
+                "server_user_cores": round(sum(t["user_s"] for t in threads) / server_wall, 2),
+                "server_sys_cores": round(sum(t["sys_s"] for t in threads) / server_wall, 2),
+                "ctx_voluntary_sec": round(sum(t["voluntary_cs"] for t in threads) / server_wall, 1),
+                "ctx_involuntary_sec": round(sum(t["involuntary_cs"] for t in threads) / server_wall, 1),
+            }  # fmt: skip
+            if thread_rows is not None:
+                ident = {k: meta.get(k, "") for k in ("run_id", "run", "target", "test", "rate_pct")}
+                thread_rows += [{**ident, **t} for t in threads]
+        for event, count in read_perf(step / "perf.txt").items():
+            diagnostics[PERF_COLUMNS[event]] = count
         rows.append({
             **{k: meta[k] for k in FIELDS if k in meta},
             "ops_sec": round(totals["Ops/sec"], 1),
@@ -109,8 +243,29 @@ def collect(results_dir):
             "client_cpu_cores": round(client_cores, 2),
             "client_cpu_pct": round(100 * client_cores / int(meta["client_ncpu"]), 1),
             "duration_s": round(client_wall, 1),
+            # Requests answered in the step. Older memtier results carry no
+            # count; rate x time is the same number to within rounding.
+            "total_ops": int(totals.get("Count") or round(totals["Ops/sec"] * client_wall)),
+            **diagnostics,
         })  # fmt: skip
     return rows
+
+
+def is_rate_row(row):
+    """A step at a fixed rate, as opposed to the closed-loop measurement."""
+    return row.get("rate_pct") not in (None, "")
+
+
+def rate_result(rows):
+    """Of the fixed-rate steps of one test, target and share: the median target
+    rate, the median rate reached, that rate as a percentage of the peak, and
+    whether the rate counts as held."""
+    goal = median([float(r["rate_target_ops_sec"]) for r in rows])
+    ops = median([r["ops_sec"] for r in rows])
+    peak = median([float(r["peak_ops_sec"]) for r in rows])
+    cluster = rows[0].get("memtier_mode") == "cluster"
+    limit = RATE_SHORTFALL_CLUSTER_PCT if cluster else RATE_SHORTFALL_PCT
+    return goal, ops, 100 * ops / peak if peak else 0.0, ops >= goal * (1 - limit / 100)
 
 
 def collect_skipped(results_dir):
@@ -317,12 +472,115 @@ def table(headers, body):
     return "\n".join(out)
 
 
+def per_op(rows, column):
+    """Median over rows of a perf count divided by the requests of its step."""
+    values = [r[column] / r["total_ops"] for r in rows if r.get(column) is not None and r.get("total_ops")]
+    return median(values) if values else None
+
+
+def diagnostics_table(tests, targets, groups):
+    """Per test and target: where the server's CPU time went, how often its
+    threads were switched out, and the perf counters per request. Empty when
+    the results carry no per-thread data."""
+    body, any_perf = [], False
+    for test in tests:
+        for target in targets:
+            g = [r for r in groups.get((test, target), []) if r.get("server_user_cores") is not None]
+            if not g:
+                continue
+            ipc = [r["perf_instructions"] / r["perf_cycles"] for r in g
+                   if r.get("perf_instructions") is not None and r.get("perf_cycles")]  # fmt: skip
+            perf = [
+                num(median(ipc), 2) if ipc else "n/a",
+                num(per_op(g, "perf_cycles")),
+                num(per_op(g, "perf_instructions")),
+                num(per_op(g, "perf_cache_misses"), 2),
+                num(per_op(g, "perf_dtlb_load_misses"), 3),
+            ]
+            any_perf = any_perf or any(cell != "n/a" for cell in perf)
+            body.append([
+                test, target,
+                f"{med(g, 'server_user_cores'):.2f}",
+                f"{med(g, 'server_sys_cores'):.2f}",
+                num(med(g, "ctx_voluntary_sec")),
+                num(med(g, "ctx_involuntary_sec")),
+                *perf,
+            ])  # fmt: skip
+    if not body:
+        return []
+    headers = ["test", "target", "user CPU (cores)", "system CPU (cores)",
+               "voluntary switches/s", "involuntary switches/s"]  # fmt: skip
+    if any_perf:
+        headers += ["instructions per cycle", "cycles/request", "instructions/request",
+                    "cache misses/request", "dTLB load misses/request"]  # fmt: skip
+    else:
+        body = [line[: len(headers)] for line in body]
+    out = ["", "## server threads and counters", "", table(headers, body), "",
+           "CPU time and context switches are summed over the server's threads, from "
+           "`/proc/<pid>/task/` before and after the step; `threads.csv` has them per "
+           "thread. An involuntary switch is the kernel taking the CPU away from a thread "
+           "that wanted to go on."]  # fmt: skip
+    if any_perf:
+        out[-1] += (" The perf counters cover the server's processes from just before the "
+                    "step to just after it, which is slightly longer than the step.")
+    return out
+
+
+def rate_table(tests, targets, rate_groups, warnings):
+    """Latency of the steps at a fixed rate."""
+    body = []
+    for test in tests:
+        for target in targets:
+            for pct in sorted({p for (t, tg, p) in rate_groups if (t, tg) == (test, target)}, key=float):
+                g = rate_groups[(test, target, pct)]
+                goal, ops, reached, held = rate_result(g)
+                if not held:
+                    warnings.append(
+                        f"{target}/{test} at {pct}%: {ops:,.0f} ops/s against a target of "
+                        f"{goal:,.0f} - the rate was not held, so the latencies are not those "
+                        "of that rate."
+                    )
+                body.append([
+                    test, target, g[0]["server_cpus"], f"{pct}%",
+                    f"{median([float(r['peak_ops_sec']) for r in g]):,.0f}",
+                    f"{goal:,.0f}",
+                    f"{ops:,.0f}" + ("" if held else " (not held)"),
+                    f"{reached:.0f}%",
+                    f"{median([r['p50_ms'] for r in g]):.3f}",
+                    f"{median([r['p99_ms'] for r in g]):.3f}",
+                    f"{median([r['p999_ms'] for r in g]):.3f}",
+                    fmt_spread([r["p999_ms"] for r in g]),
+                    f"{median([r['server_cpu_cores'] for r in g]):.2f}",
+                    f"{median([r['client_cpu_pct'] for r in g]):.0f}%",
+                ])  # fmt: skip
+    if not body:
+        return []
+    return ["", "## latency at a fixed rate", "", table(
+        ["test", "target", "cpus", "share of peak", "peak ops/s", "target ops/s", "ops/s",
+         "share reached", "p50 ms", "p99 ms", "p99.9 ms", "p99.9 spread", "server CPU (cores)",
+         "client CPU"],
+        body), "",
+        "The peak is the closed-loop result of the same test in the same run. The rate is "
+        "set per connection in whole requests per second (memtier `--rate-limiting`), so "
+        "the target is a multiple of the connection count. \"share reached\" is the rate "
+        "that was reached as a share of the peak: the latencies belong to that rate. \"not "
+        f"held\" = more than {RATE_SHORTFALL_PCT:.0f}% below the target "
+        f"({RATE_SHORTFALL_CLUSTER_PCT:.0f}% in cluster mode, where memtier itself stays below "
+        "the rate it is asked for). Latency is measured from the moment a request is sent, "
+        "not from the moment it was due.",
+    ]  # fmt: skip
+
+
 def summarize(rows, env_text, skipped=()):
     groups = defaultdict(list)
+    rate_groups = defaultdict(list)
     for row in rows:
-        groups[(row["test"], row["target"])].append(row)
+        if is_rate_row(row):
+            rate_groups[(row["test"], row["target"], row["rate_pct"])].append(row)
+        else:
+            groups[(row["test"], row["target"])].append(row)
     targets = list(dict.fromkeys(r["target"] for r in rows))
-    seen = {r["test"] for r in rows} - {"load"}
+    seen = {r["test"] for r in rows} - LOAD_STEPS
     tests = [t for t in TEST_ORDER if t in seen] + sorted(seen - set(TEST_ORDER))
     runs = len({(r["run_id"], r["run"]) for r in rows})
     first = rows[0]
@@ -356,8 +614,8 @@ def summarize(rows, env_text, skipped=()):
             client_pct = max(r["client_cpu_pct"] for r in g)
             if client_pct >= CLIENT_SATURATION_PCT:
                 warnings.append(
-                    f"{target}/{test}: memtier used {client_pct:.0f}% of its cores - the "
-                    "client is the bottleneck, this row understates the server."
+                    f"{target}/{test}: memtier used {client_pct:.0f}% of its cores - the row "
+                    "measures the client, not the server."
                 )
             bogus = sum(1 for r in g if r["max_ms"] >= MEMTIER_HDR_CEILING_MS)
             if bogus:
@@ -413,9 +671,160 @@ def summarize(rows, env_text, skipped=()):
             "slack and per-thread preallocation, so treat it as an upper bound.",
         ]  # fmt: skip
 
+    out += rate_table(tests, targets, rate_groups, warnings)
+    out += diagnostics_table(tests, targets, groups)
+
     if warnings:
         out += ["", "## warnings", ""] + [f"- {w}" for w in dict.fromkeys(warnings)]
     out += ["", "## environment", "", "```", env_text.rstrip(), "```", ""]
+    return "\n".join(out)
+
+
+VARIANT = re.compile(r"^(valkey)-io(\d+)$")
+
+
+def family_of(target):
+    """('valkey', 4) for the io-threads variant 'valkey-io4', (target, None) otherwise."""
+    m = VARIANT.match(target)
+    return (m.group(1), int(m.group(2))) if m else (target, None)
+
+
+def collect_sweep(sweep_dir):
+    """Rows of every invocation of a core sweep, each with its core count."""
+    rows = []
+    dirs = [d for d in sweep_dir.glob("cores-*") if d.name[len("cores-") :].isdigit()]
+    for d in sorted(dirs, key=lambda d: int(d.name[len("cores-") :])):
+        for row in collect(d):
+            rows.append({"cores": int(d.name[len("cores-") :]), **row})
+    return rows
+
+
+def best_variant(groups, cores, test, family, targets):
+    """The target of a family with the highest median ops/s at one core count
+    and test, or None if the family was not measured there."""
+    candidates = [t for t in targets if family_of(t)[0] == family and groups.get((cores, test, t))]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda t: median([r["ops_sec"] for r in groups[(cores, test, t)]]))
+
+
+def summarize_sweep(rows):
+    """One table per test: every core count and target, with the server's CPU
+    use, the requests it served per CPU-second, and the client's CPU use."""
+    groups = defaultdict(list)
+    rate_groups = defaultdict(list)
+    for row in rows:
+        if is_rate_row(row):
+            rate_groups[(row["cores"], row["test"], row["target"], row["rate_pct"])].append(row)
+        else:
+            groups[(row["cores"], row["test"], row["target"])].append(row)
+    targets = list(dict.fromkeys(r["target"] for r in rows))
+    # The server of this repository first, then the others by name.
+    families = sorted(dict.fromkeys(family_of(t)[0] for t in targets),
+                      key=lambda f: (f != "overkilldb", f))  # fmt: skip
+    core_counts = sorted({r["cores"] for r in rows})
+    seen = {r["test"] for r in rows} - LOAD_STEPS
+    tests = [t for t in TEST_ORDER if t in seen] + sorted(seen - set(TEST_ORDER))
+    runs = max(len(g) for g in groups.values())
+    mark = f"memtier used {CLIENT_SATURATION_PCT:.0f}% or more of its CPUs"
+
+    def label(target):
+        family, io = family_of(target)
+        return target if io is None else f"{family} (io-threads {io})"
+
+    out = [
+        "# Core sweep " + " + ".join(dict.fromkeys(r["run_id"].split("/")[0] for r in rows)),
+        "",
+        f"Server core counts: {', '.join(map(str, core_counts))}; up to {runs} run(s) per row, "
+        "values are the median over runs. Every server is configured for the cores it is "
+        "pinned to.",
+        "",
+        "- server CPU = CPU time the server used, in cores (1.00 = one core busy all the time).",
+        "- ops per server-CPU-second = ops/s divided by server CPU: the requests served per "
+        "second of CPU time the server spent. A server that polls instead of sleeping "
+        "spends CPU time without requests, which lowers this figure at low load.",
+        "- client CPU = CPU time of memtier divided by the CPUs it was given.",
+        f"- A row marked **client-bound** is one where {mark}. Such a row measures the "
+        "client: the server could have done more.",
+    ]
+    if any(family_of(t)[1] is not None for t in targets):
+        out.append("- The `valkey` row is the io-threads setting with the highest ops/s at that "
+                   "core count and test; every setting that was measured is in the last table.")  # fmt: skip
+
+    for test in tests:
+        body = []
+        for cores in core_counts:
+            for family in families:
+                target = best_variant(groups, cores, test, family, targets)
+                if target is None:
+                    continue
+                g = groups[(cores, test, target)]
+                ops = median([r["ops_sec"] for r in g])
+                cpu = median([r["server_cpu_cores"] for r in g])
+                client = max(r["client_cpu_pct"] for r in g)
+                body.append([
+                    cores, label(target), g[0]["server_cpus"], g[0]["server_threads"],
+                    f"{ops:,.0f}", fmt_spread([r["ops_sec"] for r in g]),
+                    f"{cpu:.2f}",
+                    f"{ops / cpu:,.0f}" if cpu > 0 else "n/a",
+                    f"{client:.0f}%",
+                    "**client-bound**" if client >= CLIENT_SATURATION_PCT else "",
+                ])  # fmt: skip
+        out += ["", f"## {test}", "", table(
+            ["cores", "target", "cpus", "threads", "ops/s", "ops/s spread", "server CPU (cores)",
+             "ops per server-CPU-second", "client CPU", ""],
+            body)]  # fmt: skip
+
+    body = []
+    for test in tests:
+        for cores in core_counts:
+            for family in families:
+                target = best_variant(groups, cores, test, family, targets)
+                for pct in sorted({p for (c, t, tg, p) in rate_groups if (c, t, tg) == (cores, test, target)},
+                                  key=float):  # fmt: skip
+                    g = rate_groups[(cores, test, target, pct)]
+                    goal, ops, reached, held = rate_result(g)
+                    body.append([
+                        test, cores, label(target), f"{pct}%", f"{goal:,.0f}",
+                        f"{ops:,.0f}" + ("" if held else " (not held)"),
+                        f"{reached:.0f}%",
+                        f"{median([r['p50_ms'] for r in g]):.3f}",
+                        f"{median([r['p99_ms'] for r in g]):.3f}",
+                        f"{median([r['p999_ms'] for r in g]):.3f}",
+                    ])  # fmt: skip
+    if body:
+        out += ["", "## latency at a fixed rate", "", table(
+            ["test", "cores", "target", "share of peak", "target ops/s", "ops/s",
+             "share reached", "p50 ms", "p99 ms", "p99.9 ms"],
+            body), "",
+            "The peak is the closed-loop result of the same test, target and run; \"share "
+            "reached\" is the rate that was reached as a share of it. \"not held\" = the "
+            f"step ended more than {RATE_SHORTFALL_PCT:.0f}% below its target rate "
+            f"({RATE_SHORTFALL_CLUSTER_PCT:.0f}% in cluster mode, where memtier itself stays "
+            "below the rate it is asked for)."]  # fmt: skip
+
+    variants = [t for t in targets if family_of(t)[1] is not None]
+    if variants:
+        body = []
+        for cores in core_counts:
+            for target in sorted(variants, key=lambda t: family_of(t)[1]):
+                line = [cores, family_of(target)[1]]
+                measured = False
+                for test in tests:
+                    g = groups.get((cores, test, target))
+                    if not g:
+                        line.append("-")
+                        continue
+                    measured = True
+                    best = best_variant(groups, cores, test, family_of(target)[0], targets) == target
+                    line.append(f"{median([r['ops_sec'] for r in g]):,.0f}" + (" (best)" if best else ""))
+                if measured:
+                    body.append(line)
+        out += ["", "## valkey: io-threads", "",
+                "ops/s of every `io-threads` setting that was measured (the value counts the "
+                "main thread).", "",
+                table(["cores", "io-threads"] + tests, body)]  # fmt: skip
+    out.append("")
     return "\n".join(out)
 
 
@@ -705,6 +1114,28 @@ def summarize_memory(rows, env_text, baseline, baseline_source, skipped=()):
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
+    if sys.argv[1] == "--rate-per-conn":
+        if len(sys.argv) != 5:
+            sys.exit(__doc__)
+        peak = json.loads(Path(sys.argv[2]).read_text())["ALL STATS"]["Totals"]["Ops/sec"]
+        print(rate_per_connection(peak, float(sys.argv[3]), int(sys.argv[4])), round(peak))
+        return
+    if sys.argv[1] == "--sweep":
+        if len(sys.argv) != 3:
+            sys.exit(__doc__)
+        sweep_dir = Path(sys.argv[2])
+        rows = collect_sweep(sweep_dir)
+        if not rows:
+            sys.exit(f"no results found under {sweep_dir}/cores-*")
+        with (sweep_dir / "sweep.csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=["cores"] + FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+        summary = summarize_sweep(rows)
+        (sweep_dir / "sweep.md").write_text(summary)
+        print(summary)
+        print(f"raw CSV: {sweep_dir / 'sweep.csv'}")
+        return
     if len(sys.argv) > 2:
         # Several invocations: print one combined summary (spread then covers
         # every run of every invocation); the per-invocation files stay as they are.
@@ -741,13 +1172,19 @@ def main():
         print(summary)
         print(f"raw CSV: {results_dir / 'results.csv'}")
         return
-    rows = collect(results_dir)
+    thread_rows = []
+    rows = collect(results_dir, thread_rows)
     if not rows:
         sys.exit(f"no results found under {results_dir}")
     with (results_dir / "results.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=FIELDS)
         writer.writeheader()
         writer.writerows(rows)
+    if thread_rows:
+        with (results_dir / "threads.csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=THREAD_FIELDS)
+            writer.writeheader()
+            writer.writerows(thread_rows)
     summary = summarize(rows, env_text, collect_skipped(results_dir))
     (results_dir / "summary.md").write_text(summary)
     print(summary)
