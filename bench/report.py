@@ -26,7 +26,7 @@ from pathlib import Path
 
 CLK_TCK = 100  # Linux USER_HZ; /proc/<pid>/stat utime/stime are in these ticks
 CLIENT_SATURATION_PCT = 85.0
-TEST_ORDER = ["get", "set", "mixed", "incr", "setnx"]
+TEST_ORDER = ["get", "set", "mixed", "incr", "setnx", "overwrite"]
 # memtier clamps latency samples to its HDR histogram ceiling. A max pinned at
 # this value is longer than a whole test, so it is a measurement artifact, not a
 # response time. Seen in ~1 run in 10 inside the Docker Desktop VM; cause unknown.
