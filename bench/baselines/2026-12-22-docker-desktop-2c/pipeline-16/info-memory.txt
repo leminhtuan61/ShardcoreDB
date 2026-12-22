@@ -1,0 +1,144 @@
+p16-get-r1-log get before used_memory:76153192 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-get-r1-log get after used_memory:76153192 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-get-r1-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-get-r1-log load after used_memory:76153192 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-get-r1-slab get before used_memory:76144000
+p16-get-r1-slab get after used_memory:76144000
+p16-get-r1-slab load before used_memory:2520
+p16-get-r1-slab load after used_memory:76144000
+p16-get-r2-log get before used_memory:76146352 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-get-r2-log get after used_memory:76146352 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-get-r2-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-get-r2-log load after used_memory:76146352 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-get-r2-slab get before used_memory:76141984
+p16-get-r2-slab get after used_memory:76141984
+p16-get-r2-slab load before used_memory:2520
+p16-get-r2-slab load after used_memory:76141984
+p16-get-r3-log get before used_memory:76142464 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-get-r3-log get after used_memory:76142464 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-get-r3-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-get-r3-log load after used_memory:76142464 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-get-r3-slab get before used_memory:76145872
+p16-get-r3-slab get after used_memory:76145872
+p16-get-r3-slab load before used_memory:2520
+p16-get-r3-slab load after used_memory:76145872
+p16-set-r1-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-set-r1-log load after used_memory:76146064 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-set-r1-log set before used_memory:76146064 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-set-r1-log set after used_memory:76146064 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-set-r1-slab load before used_memory:2520
+p16-set-r1-slab load after used_memory:76135072
+p16-set-r1-slab set before used_memory:76135072
+p16-set-r1-slab set after used_memory:76135072
+p16-set-r2-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-set-r2-log load after used_memory:76149232 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-set-r2-log set before used_memory:76149232 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-set-r2-log set after used_memory:76149232 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-set-r2-slab load before used_memory:2520
+p16-set-r2-slab load after used_memory:76165456
+p16-set-r2-slab set before used_memory:76165456
+p16-set-r2-slab set after used_memory:76165456
+p16-set-r3-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-set-r3-log load after used_memory:76160104 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-set-r3-log set before used_memory:76160104 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-set-r3-log set after used_memory:76160104 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-set-r3-slab load before used_memory:2520
+p16-set-r3-slab load after used_memory:76149328
+p16-set-r3-slab set before used_memory:76149328
+p16-set-r3-slab set after used_memory:76149328
+p16-mixed-r1-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-mixed-r1-log load after used_memory:76146496 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-mixed-r1-log mixed before used_memory:76146496 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-mixed-r1-log mixed after used_memory:76146496 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-mixed-r1-slab load before used_memory:2520
+p16-mixed-r1-slab load after used_memory:76154512
+p16-mixed-r1-slab mixed before used_memory:76154512
+p16-mixed-r1-slab mixed after used_memory:76154512
+p16-mixed-r2-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-mixed-r2-log load after used_memory:76148656 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-mixed-r2-log mixed before used_memory:76148656 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-mixed-r2-log mixed after used_memory:76148656 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-mixed-r2-slab load before used_memory:2520
+p16-mixed-r2-slab load after used_memory:76128088
+p16-mixed-r2-slab mixed before used_memory:76128088
+p16-mixed-r2-slab mixed after used_memory:76128088
+p16-mixed-r3-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-mixed-r3-log load after used_memory:76145992 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-mixed-r3-log mixed before used_memory:76145992 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-mixed-r3-log mixed after used_memory:76145992 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-mixed-r3-slab load before used_memory:2520
+p16-mixed-r3-slab load after used_memory:76134784
+p16-mixed-r3-slab mixed before used_memory:76134784
+p16-mixed-r3-slab mixed after used_memory:76134784
+p16-incr-r1-log incr before used_memory:76146856 log_live_bytes:64000000 log_dead_bytes:22 log_segments:62
+p16-incr-r1-log incr after used_memory:76181416 log_live_bytes:64029000 log_dead_bytes:106022 log_segments:62
+p16-incr-r1-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-incr-r1-log load after used_memory:76146856 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-incr-r1-slab incr before used_memory:77178656
+p16-incr-r1-slab incr after used_memory:78256512
+p16-incr-r1-slab load before used_memory:2520
+p16-incr-r1-slab load after used_memory:76130032
+p16-incr-r2-log incr before used_memory:76148584 log_live_bytes:64000000 log_dead_bytes:22 log_segments:62
+p16-incr-r2-log incr after used_memory:76187896 log_live_bytes:64029000 log_dead_bytes:106022 log_segments:62
+p16-incr-r2-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-incr-r2-log load after used_memory:76148584 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-incr-r2-slab incr before used_memory:77199536
+p16-incr-r2-slab incr after used_memory:78272640
+p16-incr-r2-slab load before used_memory:2520
+p16-incr-r2-slab load after used_memory:76150912
+p16-incr-r3-log incr before used_memory:76136128 log_live_bytes:64000000 log_dead_bytes:22 log_segments:62
+p16-incr-r3-log incr after used_memory:76162912 log_live_bytes:64029000 log_dead_bytes:106022 log_segments:62
+p16-incr-r3-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-incr-r3-log load after used_memory:76136128 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-incr-r3-slab incr before used_memory:77203280
+p16-incr-r3-slab incr after used_memory:78279120
+p16-incr-r3-slab load before used_memory:2520
+p16-incr-r3-slab load after used_memory:76154656
+p16-setnx-r1-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-setnx-r1-log load after used_memory:76134688 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-setnx-r1-log setnx before used_memory:76134688 log_live_bytes:64000000 log_dead_bytes:30 log_segments:62
+p16-setnx-r1-log setnx after used_memory:821954240 log_live_bytes:704000000 log_dead_bytes:64 log_segments:672
+p16-setnx-r1-slab load before used_memory:2520
+p16-setnx-r1-slab load after used_memory:76138024
+p16-setnx-r1-slab setnx before used_memory:77186648
+p16-setnx-r1-slab setnx after used_memory:822017680
+p16-setnx-r2-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-setnx-r2-log load after used_memory:76152760 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-setnx-r2-log setnx before used_memory:76152760 log_live_bytes:64000000 log_dead_bytes:30 log_segments:62
+p16-setnx-r2-log setnx after used_memory:821995784 log_live_bytes:704000000 log_dead_bytes:64 log_segments:672
+p16-setnx-r2-slab load before used_memory:2520
+p16-setnx-r2-slab load after used_memory:76148896
+p16-setnx-r2-slab setnx before used_memory:77197520
+p16-setnx-r2-slab setnx after used_memory:821954176
+p16-setnx-r3-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-setnx-r3-log load after used_memory:76140376 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-setnx-r3-log setnx before used_memory:76140376 log_live_bytes:64000000 log_dead_bytes:30 log_segments:62
+p16-setnx-r3-log setnx after used_memory:821988296 log_live_bytes:704000000 log_dead_bytes:64 log_segments:672
+p16-setnx-r3-slab load before used_memory:2520
+p16-setnx-r3-slab load after used_memory:76149544
+p16-setnx-r3-slab setnx before used_memory:77198168
+p16-setnx-r3-slab setnx after used_memory:821952952
+p16-overwrite-r1-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-overwrite-r1-log load after used_memory:76141744 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-overwrite-r1-log overwrite before used_memory:76141744 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-overwrite-r1-log overwrite after used_memory:195690480 log_live_bytes:144503780 log_dead_bytes:35880000 log_segments:176
+p16-overwrite-r1-slab load before used_memory:2520
+p16-overwrite-r1-slab load after used_memory:76148104
+p16-overwrite-r1-slab overwrite before used_memory:76148104
+p16-overwrite-r1-slab overwrite after used_memory:181015784
+p16-overwrite-r2-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-overwrite-r2-log load after used_memory:76149304 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-overwrite-r2-log overwrite before used_memory:76149304 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-overwrite-r2-log overwrite after used_memory:196746632 log_live_bytes:144493755 log_dead_bytes:37206126 log_segments:177
+p16-overwrite-r2-slab load before used_memory:2520
+p16-overwrite-r2-slab load after used_memory:76142560
+p16-overwrite-r2-slab overwrite before used_memory:76142560
+p16-overwrite-r2-slab overwrite after used_memory:181010464
+p16-overwrite-r3-log load before used_memory:1224 log_live_bytes:0 log_dead_bytes:0 log_segments:0
+p16-overwrite-r3-log load after used_memory:76144696 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-overwrite-r3-log overwrite before used_memory:76144696 log_live_bytes:64000000 log_dead_bytes:0 log_segments:62
+p16-overwrite-r3-log overwrite after used_memory:196742024 log_live_bytes:144496330 log_dead_bytes:37152226 log_segments:177
+p16-overwrite-r3-slab load before used_memory:2520
+p16-overwrite-r3-slab load after used_memory:76138240
+p16-overwrite-r3-slab overwrite before used_memory:76138240
+p16-overwrite-r3-slab overwrite after used_memory:181006160
