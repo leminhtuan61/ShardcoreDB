@@ -149,85 +149,84 @@ Throughput, latency and memory have been measured on the current,
 log-structured storage engine. All of it comes from a laptop VM, not
 from real Linux hardware.
 
-### Preliminary results, 2026-12-22
+### Local results, 2026-12-23
 
-A preliminary run inside the Docker Desktop Linux VM on an Apple M1 Pro
-laptop, with 2 cores of the VM per server. **It is a virtual machine on
-a laptop that was in use during the run, not a result on real Linux
-hardware, and it will be replaced by one.**
+OverkillDB against Valkey 9.2.2 on 1, 2 and 4 server cores, inside
+the Docker Desktop Linux VM on an Apple M1 Pro laptop (8 vCPUs).
+**These are laptop VM figures. The load generator (memtier) runs in
+the same VM, on the vCPUs the server does not have, and the figures
+say nothing about more than 4 cores or about real Linux hardware.**
 
-memtier ran in the same VM on 6 other cores and talked to the server
-over loopback. The workload is 1,000,000 keys loaded first (16-byte
-keys, 32-byte values, every key with a TTL), then 150 connections.
-`overwrite` replaces the values by values of 20 to 430 bytes, another
-size on every write of a key. Every number is the median of 3 runs.
-Versions, thread settings, latency, the spread of every figure and every
-caveat are in
-[docs/benchmarks.md](docs/benchmarks.md#preliminary-results-2026-12-22);
-the raw data is in
-[`bench/baselines/2026-12-22-docker-desktop-2c/`](bench/baselines/2026-12-22-docker-desktop-2c/).
+Valkey runs as one process at the `io-threads` value that was fastest
+for the core count in a screening run (1, 2 and 3 on 1, 2 and 4
+cores); a Valkey cluster was not part of this comparison. OverkillDB
+runs one thread per core. 1,000,000 keys are loaded first (16-byte
+keys, 32-byte values, every key with a TTL), then 150 connections
+send `get`, `set`, `mixed` (1:10) or `overwrite-random` (values of 20
+to 430 bytes, another size on every write of a key). Every number is
+the median of 5 runs of 60 s, with the targets interleaved (the
+lowest and highest run of every figure are in the docs); † marks a row in which memtier used
+70% or more of its vCPUs (**client-bound**: a lower bound for that
+server, not a measure of it).
 
-Pipeline 1, ops/s (3 runs of 30 s per test):
+Pipeline 1, ops/s:
 
-| | get | set | mixed | incr | setnx | overwrite |
-|---|---:|---:|---:|---:|---:|---:|
-| `overkilldb` | 338,831 | 316,048 | 338,015 | 347,289 | 293,070 | 315,397 |
-| `valkey` 9.2.2 | 145,709 | 140,742 | 148,148 | 151,106 | 144,074 | 141,204 |
-| `dragonfly` v2.2.1 | 243,369 | 208,501 | 239,187 | 241,823 | 197,495 | 208,955 |
-| `overkilldb` / `valkey` | 2.33 | 2.25 | 2.28 | 2.30 | 2.03 | 2.23 |
-| `overkilldb` / `dragonfly` | 1.39 | 1.52 | 1.41 | 1.44 | 1.48 | 1.51 |
+| cores | test | `overkilldb` | `valkey` | `overkilldb` / `valkey` |
+|---:|---|---:|---:|---:|
+| 1 | get | 177,686 | 133,446 | 1.33 |
+| 1 | set | 177,619 | 123,996 | 1.43 |
+| 1 | mixed | 179,509 | 130,767 | 1.37 |
+| 1 | overwrite-random | 150,747 | 116,710 | 1.29 |
+| 2 | get | 336,846 † | 152,941 | 2.20 |
+| 2 | set | 331,150 † | 150,162 | 2.21 |
+| 2 | mixed | 313,972 † | 146,977 | 2.14 |
+| 2 | overwrite-random | 287,995 | 138,336 | 2.08 |
+| 4 | get | 314,761 † | 276,617 † | 1.14 |
+| 4 | set | 333,219 † | 268,165 † | 1.24 |
+| 4 | mixed | 334,238 † | 262,500 † | 1.27 |
+| 4 | overwrite-random | 323,940 † | 248,413 † | 1.30 |
 
-Pipeline 16, ops/s (3 runs of 15 s per test):
+Pipeline 16, ops/s (1 core was not measured at this depth):
 
-| | get | set | mixed | incr | setnx | overwrite |
-|---|---:|---:|---:|---:|---:|---:|
-| `overkilldb` | 2,082,159 | 1,789,393 | 1,915,952 | 2,179,357 | 1,524,650 | 1,617,979 |
-| `valkey` 9.2.2 | 1,719,962 | 1,423,955 | 1,711,424 | 1,772,472 | 785,798 | 1,194,318 |
-| `dragonfly` v2.2.1 | 1,322,327 | 1,083,019 | 1,344,958 | 1,489,084 | 833,317 | 916,126 |
-| `overkilldb` / `valkey` | 1.21 | 1.26 | 1.12 | 1.23 | 1.94 | 1.35 |
-| `overkilldb` / `dragonfly` | 1.57 | 1.65 | 1.42 | 1.46 | 1.83 | 1.77 |
+| cores | test | `overkilldb` | `valkey` | `overkilldb` / `valkey` |
+|---:|---|---:|---:|---:|
+| 2 | get | 1,912,449 | 1,744,068 | 1.10 |
+| 2 | set | 1,798,274 | 1,287,933 | 1.40 |
+| 4 | get | 2,375,458 † | 2,347,888 † | 1.01 (overlap) |
+| 4 | set | 2,178,304 † | 1,223,767 | 1.78 |
 
 Read these numbers with their limits:
 
-- **The spread between runs is large.** The host's load average was 4.6
-  to 19.4 during the run, and the three runs of a cell differ by up to
-  24% for `overkilldb` in `get`, `set` and `mixed` and by 47% in
-  `overwrite` at pipeline 16.
-- **Where the servers can be ranked.** `overkilldb` has the highest
-  median in all 12 cells, and in 10 of them its slowest run is above the
-  fastest run of both others. In `get` and `overwrite` at pipeline 16
-  its runs overlap with those of `valkey`, and it cannot be ranked
-  against `valkey` there.
-- **Tail latency cannot be ranked.** The p99.9 runs of the servers
-  overlap in 8 of the 12 cells, and in 3 of the 12 `overkilldb` does
-  not have the lowest median p99.9.
-- **The `overkilldb` rows may be limited by the client.** memtier used
-  68 to 76% of its CPU on those rows at pipeline 1 and 51 to 65% at
-  pipeline 16, close to the 85% at which the harness warned at the
-  time (it now marks a row from 70%); on the other two servers it
-  used 19 to 55%.
-- **Only 2 server cores were measured**, so nothing here says how any
-  of the three scales.
+- **1 core is the clean comparison**: both servers keep their core
+  busy, memtier stays under 30%, and OverkillDB is 1.29 to 1.43 times
+  faster in all four tests, with no overlap between the runs.
+- **At 2 cores OverkillDB is ahead in every cell without overlap**:
+  2.08 to 2.21 times at pipeline 1, where three of its four rows are
+  client-bound (so the ratio may be larger), and 1.10 (`get`) and 1.40
+  (`set`) at pipeline 16, where no row is.
+- **At 4 cores the load generator is the limit.** With 4 vCPUs left
+  for memtier every row at pipeline 1 is client-bound for both
+  servers, so those rows rank nothing. At pipeline 16 `get` cannot be
+  ranked (the runs overlap); in `set` Valkey was the limit and
+  OverkillDB was 1.78 times faster.
+- **Latency at the same load does not separate them.** At 50% and
+  80% of Valkey's peak (`get`, pipeline 1, 2 and 4 cores) both servers
+  held the rate and their p99 and p99.9 overlap across runs in every
+  cell; OverkillDB used about half of Valkey's CPU at 2 cores for the
+  same rate.
+- **Memory**: after the load OverkillDB used 80 to 94 MB of RSS and
+  Valkey 130 to 131 MB; after `overwrite-random`, 193 to 213 MB against
+  218 to 287 MB.
+- **It is not a like-for-like product comparison.** OverkillDB
+  implements strings, expiry and counters only.
 
-**Against the previous storage engine.** The last build with the
-slab-based engine was measured in the same run, alternating with the
-current one. In 11 of the 12 cells the runs of the two overlap, so the
-difference is inside the run-to-run spread. In `incr` at pipeline 16
-the current engine is 1.7% slower and the runs do not overlap. Its
-median is lower in 9 of the 12 cells, by 0.2 to 9.4%, and higher in 3.
-In `overwrite`, the test that makes the log cleaner work, it did
-315,397 against 320,870 ops/s at pipeline 1 and 1,617,979 against
-1,511,076 at pipeline 16, both inside the spread, and held 8 to 11%
-more memory. The table per test is under
-[Current engine against previous engine](docs/benchmarks.md#current-engine-against-previous-engine).
-
-The remaining caveats are under
-[How to read these results](docs/benchmarks.md#how-to-read-these-results),
-and the commands to repeat the run under
-[Reproducing this run](docs/benchmarks.md#reproducing-this-run). The
-earlier run of 2026-12-21, on the previous engine and a quieter machine,
-is kept under
-[Previous engine](docs/benchmarks.md#previous-engine-preliminary-results-2026-12-21).
+Latency, CPU, the `io-threads` screening, the full method and the
+commands to repeat every invocation are in
+[docs/benchmarks.md](docs/benchmarks.md#local-results-2026-12-23); the
+raw data is in
+[`bench/baselines/2026-12-23-docker-desktop-1c/`](bench/baselines/2026-12-23-docker-desktop-1c/),
+[`-2c/`](bench/baselines/2026-12-23-docker-desktop-2c/) and
+[`-4c/`](bench/baselines/2026-12-23-docker-desktop-4c/).
 
 ### Memory, 2026-12-21
 

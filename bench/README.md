@@ -199,6 +199,8 @@ for a run.
 | `DISTINCT_CLIENT_SEED` | `0` | `1` = every connection draws a random key sequence of its own in every test |
 | `FIXED_RATE` | `0` | `1` = after each test in `RATE_TESTS`, measure latency at fixed fractions of its peak |
 | `RATE_FRACTIONS` / `RATE_TESTS` | `50 80` / `get set mixed` | the fractions, in percent of the peak / the tests that get them |
+| `RATE_PEAKS` | empty | the peak per test the fractions are taken of, as `get=150000 set=140000`, instead of each run's own; see [Latency at a fixed rate](#latency-at-a-fixed-rate) |
+| `CLOSED_LOOP` | `1` | `0` = run only the fixed-rate steps of each test (needs `FIXED_RATE=1` and a peak in `RATE_PEAKS` for every test) |
 | `VALKEY_IO_SWEEP` | empty | `io-threads` values to measure Valkey with, or `auto`; empty = `VALKEY_IO_THREADS` only |
 | `PERF` / `PERF_EVENTS` | `auto` / `cycles,instructions,cache-misses,dTLB-load-misses,context-switches` | perf counters: `auto` = when perf is usable and the host has hardware counters, `1` = required, `0` = off / the events |
 | `SERVER_SSH` / `SERVER_ADDR` | empty / `127.0.0.1` | two-host mode: SSH destination of the server host / its address as the client reaches it |
@@ -285,7 +287,13 @@ help text and from watching it with `MONITOR`:
   low (coordinated omission). At rates the server holds this does not arise.
 
 The peak is taken from the same run and target, so a server is measured at shares of its own
-peak: the rows of two servers at "50%" are at different absolute rates. `RATE_TESTS` names
+peak: the rows of two servers at "50%" are at different absolute rates. To compare servers at
+the same rates, give the peaks: `RATE_PEAKS="get=150000 set=140000"` takes the fractions of
+those values for every target and run (for example of the median peak of the slowest target,
+measured before), and `CLOSED_LOOP=0` leaves out the closed-loop step, so that an invocation
+measures only the fixed-rate steps. Every row records where its peak came from
+(`peak_source` in `results.csv`: `run` or `given`), and "share reached" is then a share of the
+given peak. `RATE_TESTS` names
 the tests that get these steps (default `get set mixed`). `setnx` is left out on purpose:
 every step starts memtier again, which starts every connection at the beginning of its key
 slice, so the second step would find the keys of the first already there.
@@ -374,7 +382,7 @@ mode, and writes what it finds to `preflight.txt`, to `env.txt` and to the termi
 |---|---|
 | containers | any container that is not part of this harness is running. It is listed and never touched. The only containers the preflight removes are leftovers of the harness itself, matched by exact name: the `container_name` values in [`docker-compose.yml`](docker-compose.yml) and `okbench-perf`. The report names each one it removed (`PREFLIGHT_CLEAN=0` lists them instead, with a warning). A container with any other name is someone else's, also when the name starts with `okbench-` or with the project's `okdb-` prefix |
 | load average | the 1-minute value is above `PREFLIGHT_MAX_LOAD` (1), after waiting up to `PREFLIGHT_WAIT` seconds for it to come down. The wait is for runs that follow each other, as in a sweep: the run before leaves a load average behind that takes a few minutes to decay |
-| swap | any swap is in use |
+| swap | the host pages in or out of swap during a 2 s sample. Swap that is merely in use is recorded without a warning: every server starts after the preflight in a fresh container, so none of its memory is in there, and a VM that once ran short of memory (Docker Desktop) keeps such pages for a long time. Where the sample cannot be taken, any swap in use is a warning |
 | CPU frequency governor | it is not `performance` on every CPU (no warning where the host has no cpufreq, as in a virtual machine; the report says so) |
 | SMT | a cpuset holds two hardware threads of one core, or client and server sets share a core through such siblings |
 | NUMA | the server cpuset spans more than one node |
@@ -946,11 +954,12 @@ tested here. Treat "Valkey is 40% slower than Redis" as unconfirmed: it is speci
   repository so far comes from a laptop VM.
 - **More than one client machine.** One memtier host drives the server; if it turns out to
   be the limit at high core counts, the harness has no way to add a second one.
-- A committed comparison that includes OverkillDB and kevy. The tables in this file cover
-  Redis, Valkey and Dragonfly only. A preliminary run of OverkillDB, Valkey and Dragonfly on 2
-  cores is in [`baselines/2026-12-22-docker-desktop-2c/`](baselines/2026-12-22-docker-desktop-2c/)
-  and summarised in the [top-level README](../README.md#preliminary-results-2026-12-22); an
-  earlier one, on the previous storage engine, is in
+- A committed comparison that includes kevy. The tables in this file cover Redis, Valkey
+  and Dragonfly only. OverkillDB against Valkey on 1, 2 and 4 cores is in
+  [`baselines/2026-12-23-docker-desktop-1c/`](baselines/2026-12-23-docker-desktop-1c/), `-2c/`
+  and `-4c/`, and summarised in the [top-level README](../README.md#local-results-2026-12-23);
+  earlier runs with Dragonfly on 2 cores are in
+  [`baselines/2026-12-22-docker-desktop-2c/`](baselines/2026-12-22-docker-desktop-2c/) and
   [`baselines/2026-12-21-docker-desktop-2c/`](baselines/2026-12-21-docker-desktop-2c/).
 - A steady-state `setnx` test, long enough for keys to expire at the rate they are created.
 

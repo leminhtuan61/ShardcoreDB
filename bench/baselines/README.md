@@ -6,6 +6,20 @@ Every number quoted in the READMEs traces back to a file here. Each directory ho
 The per-step raw files (`memtier.json`, logs, `/proc` snapshots) are not committed; rerun the
 harness to regenerate them.
 
+## 2026-12-23-docker-desktop-1c, -2c, -4c
+
+OverkillDB against Valkey 9.2.2 on 1, 2 and 4 server cores, with the `hw` profile (5 runs of
+60 s per test, targets interleaved) inside the Docker Desktop Linux VM on an Apple M1 Pro
+laptop: the source of the tables in [`docs/benchmarks.md`](../../docs/benchmarks.md#local-results-2026-12-23)
+and in the top-level README. One directory per server core count, one subdirectory per
+invocation of `run.sh`, each with its `results.csv`, `summary.md`, `env.txt`, preflight report,
+`threads.csv` and `INFO memory` replies; the README of each directory gives the command of
+every invocation. `2026-12-23-docker-desktop-2c/tables.py` prints every published table from
+the files of all three.
+
+These replace the throughput figures of the earlier directories below, which were taken
+with an older harness and older builds of the server.
+
 ## 2026-12-20-m1pro-docker-desktop
 
 Local baseline on a MacBook (Apple M1 Pro) inside the Docker Desktop Linux VM. Noisy by

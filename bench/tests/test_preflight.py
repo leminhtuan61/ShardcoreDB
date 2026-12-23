@@ -27,6 +27,8 @@ HOST = {
     "MemAvailable_kb": "60000000",
     "SwapTotal_kb": "8000000",
     "SwapFree_kb": "8000000",
+    "swap_pages_in_sample": "0",
+    "swap_sample_s": "2",
     "thp": "always [madvise] never",
     "governor": "performance:16",
     "smt_active": "1",
@@ -118,14 +120,31 @@ class SingleHostTest(unittest.TestCase):
 
     def test_load_swap_and_governor(self):
         text, count = check("0-1", "2-7", client_info=hostinfo(
-            loadavg="3.20 1.00 0.50 2/300 99", SwapFree_kb="7000000", governor="performance:8 powersave:8"))  # fmt: skip
+            loadavg="3.20 1.00 0.50 2/300 99", swap_pages_in_sample="37", governor="performance:8 powersave:8"))  # fmt: skip
         self.assertEqual(count, 3, text)
         self.assertIn("1-minute load average is 3.20 (limit 1)", text)
-        self.assertIn("1000000 kB of swap in use", text)
+        self.assertIn("the host paged 37 pages in or out of swap in 2 s", text)
         self.assertIn("governor is not `performance` on every CPU (performance:8 powersave:8)", text)
         # The limit is a knob.
         _, count = check("0-1", "2-7", max_load=4, client_info=hostinfo(loadavg="3.20 1.00 0.50 2/300 99"))
         self.assertEqual(count, 0)
+
+    def test_swap_in_use_without_paging_is_not_a_warning(self):
+        # Pages swapped out long ago (Docker Desktop's VM keeps them) do not
+        # belong to a server that starts after the preflight.
+        text, count = check("0-1", "2-7", client_info=hostinfo(SwapFree_kb="7000000"))
+        self.assertEqual(count, 0, text)
+        self.assertIn("swap_used_kb=1000000 swap_pages_in_sample=0 (2 s)", text)
+        self.assertIn("1000000 kB in swap from earlier, nothing paged during the sample", text)
+
+    def test_swap_in_use_without_a_sample_is_a_warning(self):
+        # A hostinfo without the sample cannot tell old pages from paging now.
+        text, count = check("0-1", "2-7", client_info=hostinfo(
+            SwapFree_kb="7000000", swap_pages_in_sample=None, swap_sample_s=None))  # fmt: skip
+        self.assertEqual(count, 1, text)
+        self.assertIn("1000000 kB of swap in use", text)
+        text, count = check("0-1", "2-7", client_info=hostinfo(swap_pages_in_sample="unknown"))
+        self.assertEqual(count, 0, text)
 
     def test_no_cpufreq_is_reported_and_not_a_warning(self):
         text, count = check("0-1", "2-7", client_info=hostinfo(governor="unknown"))
@@ -287,8 +306,8 @@ class HostinfoScriptTest(unittest.TestCase):
         out = subprocess.run(["sh", str(BENCH / "hostinfo.sh"), "127.0.0.1"],
                              capture_output=True, text=True, check=True).stdout  # fmt: skip
         info = preflight.parse_hostinfo(out)
-        for key in ("kernel", "cpus_online", "loadavg", "MemTotal_kb", "SwapTotal_kb", "governor",
-                    "smt_active", "numa_nodes", "nic", "peer"):  # fmt: skip
+        for key in ("kernel", "cpu_model", "cpus_online", "loadavg", "MemTotal_kb", "SwapTotal_kb",
+                    "swap_pages_in_sample", "governor", "smt_active", "numa_nodes", "nic", "peer"):  # fmt: skip
             self.assertIn(key, info, out)
         online = preflight.parse_cpuset(info["cpus_online"])
         self.assertTrue(online)

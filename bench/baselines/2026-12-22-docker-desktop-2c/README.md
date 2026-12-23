@@ -2,10 +2,11 @@
 
 Preliminary run of OverkillDB with the log-structured storage engine, of the last build
 with the previous, slab-based engine, and of Valkey and Dragonfly, on 2 server cores, on a
-MacBook (Apple M1 Pro) inside the Docker Desktop Linux VM. It is the source of the tables
-in [`docs/benchmarks.md`](../../../docs/benchmarks.md#preliminary-results-2026-12-22) and in
-the [top-level README](../../../README.md#preliminary-results-2026-12-22), which also list
-what the numbers do and do not show.
+MacBook (Apple M1 Pro) inside the Docker Desktop Linux VM. It was the source of the tables
+under "Preliminary results, 2026-12-22" in `docs/benchmarks.md` and in the top-level README,
+which also listed what the numbers do and do not show; the
+[results of 2026-12-23](../../../docs/benchmarks.md#local-results-2026-12-23) replaced them,
+and `git show 6a1ebfd:docs/benchmarks.md` prints that earlier text.
 
 | Target in `results.csv` | What it is |
 |---|---|

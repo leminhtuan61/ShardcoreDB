@@ -16,11 +16,30 @@ first_line() { head -n 1 "$1" 2>/dev/null || echo unknown; }
 
 echo "kernel=$(uname -r)"
 echo "arch=$(uname -m)"
-echo "cpu_model=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1)"
+# x86 names the CPU in /proc/cpuinfo; arm64 does not, and lscpu then gives at
+# least the vendor (inside a virtual machine often nothing more).
+cpu_model="$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1)"
+if [ -z "$cpu_model" ] && command -v lscpu >/dev/null 2>&1; then
+  cpu_model="$(lscpu 2>/dev/null | awk -F: '
+    /^(Vendor ID|Model name):/ { v = $2; gsub(/^[ \t]+|[ \t]+$/, "", v); if (v != "" && v != "-") out = out (out ? " " : "") v }
+    END { print out }')"
+fi
+echo "cpu_model=$cpu_model"
 echo "cpus_online=$(first_line "$cpu"/online)"
 echo "cpus_isolated=$(first_line "$cpu"/isolated)"
 echo "loadavg=$(first_line /proc/loadavg)"
 awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ { sub(":", "", $1); print $1 "_kb=" $2 }' /proc/meminfo
+# Paging now, as opposed to pages that were swapped out at some time and are
+# still there: pages swapped in and out during a short sample.
+swap_sample_s=2
+swapped() { awk '$1 == "pswpin" || $1 == "pswpout" { n += $2 } END { print n + 0 }' /proc/vmstat 2>/dev/null; }
+if [ -r /proc/vmstat ]; then
+  s1="$(swapped)"; sleep "$swap_sample_s"; s2="$(swapped)"
+  echo "swap_pages_in_sample=$((s2 - s1))"
+else
+  echo "swap_pages_in_sample=unknown"
+fi
+echo "swap_sample_s=$swap_sample_s"
 echo "thp=$(first_line /sys/kernel/mm/transparent_hugepage/enabled)"
 
 # Frequency governor of every CPU, as "<governor>:<number of CPUs>" pairs.
