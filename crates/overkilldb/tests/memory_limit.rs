@@ -222,6 +222,64 @@ fn a_full_server_refuses_writes_until_keys_are_deleted() {
     roundtrip(&mut c, &[b"GET", b"again:000000"], &bulk(&value));
 }
 
+/// The garbage a full server keeps: a segment is only cleaned when at least
+/// one item's worth (the largest the log stores, 4096 bytes) of it is dead
+/// or unused, so writes are refused while every segment holds less than
+/// that. One more deleted key in one segment, and they are not.
+#[test]
+fn less_than_4096_bytes_of_garbage_per_segment_is_kept() {
+    const LIMIT: usize = 8 * MIB;
+    const VALUE: usize = 1_000;
+    let limit = LIMIT.to_string();
+    let Some(server) = Server::start(&["--threads", "1", "--max-memory", &limit]) else {
+        return;
+    };
+    let mut c = server.connect();
+
+    // One shard, so the keys go into the log in the order they are
+    // written: key i is in segment i / per_segment.
+    let stored = fill(&mut c, "gc", VALUE);
+    let item = 8 + "gc:000000".len() + VALUE;
+    let per_segment = MIB / item;
+    let tail = MIB - per_segment * item;
+    let segments = stored / per_segment;
+    assert_eq!(
+        stored,
+        segments * per_segment,
+        "{stored} items of {item} bytes"
+    );
+    assert_eq!(segments, LIMIT / MIB - 1);
+
+    // Three keys of every segment go: 3 * 1017 + 49 bytes of every
+    // segment are then not live, less than 4096.
+    let mut requests = Vec::new();
+    for segment in 0..segments {
+        for i in 0..3 {
+            let key = format!("gc:{:06}", segment * per_segment + i);
+            requests.extend(request(&[b"DEL", key.as_bytes()]));
+        }
+    }
+    let replies = exchange(&mut c, &requests, 3 * segments);
+    assert!(replies.iter().all(|reply| reply == ":1"));
+    let new = request(&[b"SET", b"new", &vec![b'n'; VALUE]]);
+    let reply = exchange(&mut c, &new, 1);
+    assert!(reply[0].starts_with("-OOM "), "{reply:?}");
+    assert_eq!(
+        count(&mut c, "memory", "log_dead_bytes"),
+        segments * (3 * item + tail)
+    );
+    assert_eq!(
+        count(&mut c, "memory", "log_live_bytes"),
+        (stored - 3 * segments) * item
+    );
+    assert_eq!(count(&mut c, "stats", "log_cleaner_segments"), 0);
+
+    // A fourth key of the first segment: 4117 bytes there.
+    roundtrip(&mut c, &[b"DEL", b"gc:000003"], b":1\r\n");
+    roundtrip(&mut c, &[b"SET", b"new", &vec![b'n'; VALUE]], b"+OK\r\n");
+    assert_eq!(count(&mut c, "stats", "log_cleaner_segments"), 1);
+}
+
 /// Values too large for the log have memory of their own, which counts
 /// towards the limit like the log does.
 #[test]

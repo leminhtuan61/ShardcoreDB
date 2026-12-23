@@ -263,6 +263,8 @@ mod cleaner_tests;
 #[cfg(test)]
 pub(crate) mod conformance;
 #[cfg(test)]
+mod full_tests;
+#[cfg(test)]
 mod memory_tests;
 #[cfg(test)]
 mod proptests;

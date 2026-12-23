@@ -265,7 +265,8 @@ impl Engine {
     ///   It also runs, whatever the amount of garbage, when the log cannot
     ///   open another segment or has refused a write since it last took
     ///   one: a caller that gets [`StoreError::OutOfMemory`] can run the
-    ///   cleaner until a segment is released and try again.
+    ///   cleaner until a segment is released and try again, for as long as
+    ///   [`room_pending`](Self::room_pending) holds.
     /// * **Which segment.** The closed segment with the highest
     ///   `(1 - u) * age / u`, where `u` is its live fraction and `age` the
     ///   number of segments opened since it was: the cost-benefit policy of
@@ -364,6 +365,32 @@ impl Engine {
     /// `clean` from time to time even while this is `false`.
     pub fn clean_pending(&self) -> bool {
         self.log.pending()
+    }
+
+    /// `true` if the cleaner can still make room for a write that has just
+    /// failed with [`StoreError::OutOfMemory`] at `now_ms`: it has work
+    /// ([`clean_pending`](Self::clean_pending)), or a segment of the log
+    /// holds nothing but expired items, which [`clean`](Self::clean) drops
+    /// when its search comes to it. Looks at every segment of the log if
+    /// keys with a deadline exist, so it is for the write that was refused,
+    /// not for every write.
+    ///
+    /// The caller of a refused write runs `clean` while this is `true` and
+    /// until a step has released a segment, and then tries the write again;
+    /// when this is `false`, the write is refused for good. What is left in
+    /// the log then that is not live data:
+    ///
+    /// * less than one item's worth (the largest the log stores, 4096
+    ///   bytes) in every segment: a segment with less is not worth
+    ///   cleaning, since moving its live items can lose as much at the end
+    ///   of a survivor segment;
+    /// * expired items that share their segment with items that have not
+    ///   expired, until a read or the sweep removes them;
+    /// * if the write was of an item too large for the log: whatever is
+    ///   dead or unwritten in the two open segments, which is no room for
+    ///   such an item.
+    pub fn room_pending(&self, now_ms: u64) -> bool {
+        self.log.pending() || (self.expiring > 0 && self.log.has_expired_segment(now_ms))
     }
 
     /// Starts a snapshot: a consistent image of every key that is live at
@@ -848,6 +875,11 @@ impl Engine {
     /// Segments the log holds, not counting the spare one.
     pub(crate) fn log_segments(&self) -> usize {
         self.log.held_segments()
+    }
+
+    /// The live bytes of every segment the log holds.
+    pub(crate) fn log_live_per_segment(&self) -> Vec<usize> {
+        self.log.live_per_segment()
     }
 
     pub(crate) fn segment_count(&self) -> usize {

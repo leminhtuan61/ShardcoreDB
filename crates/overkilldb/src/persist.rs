@@ -544,28 +544,66 @@ impl Shard {
     /// cleaner has not got to yet, there is room after all: runs the
     /// cleaner, here and now, until it has released a segment. Returns
     /// `true` if it has, and the write is worth trying again; `false` if
-    /// there is nothing left to reclaim, and the shard is really full.
+    /// there is nothing left to reclaim, and the shard is full (of what
+    /// exactly, see [`Engine::room_pending`]).
     ///
     /// The cleaner otherwise does one small step per iteration of the event
     /// loop, which a burst of writes can outrun. Without this such a burst
     /// is refused while most of the log is garbage; with it the writes that
     /// find the log full pay for the cleaning, which also slows them down
     /// to the pace of the cleaner.
+    ///
+    /// # Termination
+    ///
+    /// Nothing but the cleaner runs between the steps of this loop, and a
+    /// step that does not release a segment does one of three things, each
+    /// of which can only happen a bounded number of times in a row:
+    ///
+    /// * It gets further in the segment being cleaned, by at least one
+    ///   entry: a step that stops early for a snapshot stops before the
+    ///   second index segment it would serialize, after the first. A
+    ///   segment has a bounded number of entries, and when the walk is
+    ///   through, the segment is released; if the cleaner cannot get memory
+    ///   to move an entry, it gives the segment up and marks itself as
+    ///   having nothing to do.
+    /// * It gets further in the search of the segment table, by at least
+    ///   one segment. A search that reaches the end either takes a
+    ///   segment, or marks the cleaner as having nothing to do, or (its
+    ///   candidate, chosen before this loop began, has been released
+    ///   meanwhile) starts once more from the beginning, and nothing
+    ///   changes under that second search. A segment of expired items,
+    ///   which keeps `room_pending` true by itself, is taken as soon as the
+    ///   search comes to it, and walking it only removes keys.
+    /// * It finds the cleaner marked as having nothing to do, and no
+    ///   segment of expired items: then `room_pending` is false.
+    ///
+    /// The write that called this tries again after every `true`, so the
+    /// number of segments the cleaner releases for one write must be
+    /// bounded as well. It is. A segment of expired items is simply gone.
+    /// Any other segment is only cleaned when at least one item's worth
+    /// (the largest the log stores) of it is dead or unused, and moving its
+    /// live entries leaves less than one item's worth unused at the end of
+    /// at most one survivor segment: every such segment leaves the log
+    /// with fewer bytes in dead entries and unused ends of closed segments.
+    /// The write itself adds to them only by closing the head and the
+    /// survivor segment, each at most once. (An item that fits in the log
+    /// does not get that far: it has room as soon as a segment has been
+    /// released and none is being cleaned.)
+    ///
+    /// With a snapshot in progress a step can wait for the disk
+    /// ([`wait_for_room`](Self::wait_for_room)), which returns when the
+    /// write in flight completes or fails.
     #[cold]
     fn make_room(&mut self, now_ms: u64) -> bool {
         loop {
-            if !self.engine.clean_pending() {
+            if !self.engine.room_pending(now_ms) {
                 return false;
             }
             // A step can add an index segment's worth of records to the
             // buffer of a snapshot in progress.
             self.relieve();
-            let step = self.engine.clean(ROOM_STEP_BYTES, now_ms);
-            if step.segments_freed > 0 {
+            if self.engine.clean(ROOM_STEP_BYTES, now_ms).segments_freed > 0 {
                 return true;
-            }
-            if !step.pending {
-                return false;
             }
         }
     }

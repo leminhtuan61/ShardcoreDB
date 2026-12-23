@@ -42,7 +42,11 @@
 //! cleaning, and are likely to stay, from fresh ones, of which many are
 //! short-lived; a segment of survivors then stays nearly full and seldom
 //! needs cleaning again. An open segment that cannot take the next entry is
-//! closed and stays as it is until it is released.
+//! closed and stays as it is until it is released. When the log has no
+//! segment left for the head, the append that finds that out closes the
+//! head, and the survivor segment as well if it has no room for the entry
+//! and enough dead bytes to be cleaned: the cleaner only takes closed
+//! segments, and then it can take these.
 //!
 //! A segment is a `Vec<u8>` with the capacity of a segment; its length is
 //! the bump pointer. The part that has not been written is never read and,
@@ -432,8 +436,21 @@ impl Log {
                 // segment, unless it is in the middle of a segment: then the
                 // room is spoken for.
                 let survivor = self.open[Target::Survivor as usize];
-                if self.victim == NONE && survivor != NONE && self.fits(survivor, size) {
-                    return Ok(survivor);
+                if self.victim == NONE && survivor != NONE {
+                    if self.fits(survivor, size) {
+                        return Ok(survivor);
+                    }
+                    // No room there either. Entries that have died in the
+                    // survivor segment are as far out of the cleaner's
+                    // reach as those in the head were, so close it too if
+                    // that makes it a segment the cleaner takes (see
+                    // `score`). What a refused append leaves behind is then
+                    // only what no segment has enough of to be cleaned.
+                    let live = self.segments[survivor as usize].live as usize;
+                    if self.segment_size - live >= self.max_item {
+                        self.close(survivor);
+                        self.open[Target::Survivor as usize] = NONE;
+                    }
                 }
                 Err(error)
             }
@@ -691,6 +708,16 @@ impl Log {
         self.victim != NONE || self.scan_next != 0 || (!self.futile && self.over_threshold())
     }
 
+    /// `true` if a closed segment holds nothing but entries that have
+    /// expired at `now_ms`: [`select`](Self::select) takes it whatever the
+    /// amount of garbage, once its search gets there. Looks at the whole
+    /// segment table.
+    pub(crate) fn has_expired_segment(&self, now_ms: u64) -> bool {
+        self.segments
+            .iter()
+            .any(|segment| segment.state == State::Closed && segment.max_deadline < now_ms)
+    }
+
     /// Looks for a segment to clean and makes it the one being cleaned.
     ///
     /// Examines entries of the segment table, charging `budget` for each,
@@ -875,6 +902,15 @@ impl Log {
     /// Segments that hold memory, not counting the spare one.
     pub(crate) fn held_segments(&self) -> usize {
         self.held
+    }
+
+    /// The live bytes of every segment that holds memory.
+    pub(crate) fn live_per_segment(&self) -> Vec<usize> {
+        self.segments
+            .iter()
+            .filter(|segment| segment.state != State::Vacant)
+            .map(|segment| segment.live as usize)
+            .collect()
     }
 
     /// Verifies the log against the complete list of references the index
