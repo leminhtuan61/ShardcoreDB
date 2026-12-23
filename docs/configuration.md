@@ -18,7 +18,7 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | Option | Meaning |
 |---|---|
 | `--bind ADDR`, `--port PORT` | Address and port to listen on (default `127.0.0.1`, `6379`; port `0` picks a free port) |
-| `--threads N` | Number of threads, each owning one shard (default: one per available core) |
+| `--threads N` | Number of threads, each owning one shard: 1 to 256 (default: one per available core). See [Number of threads](#number-of-threads) |
 | `--no-pin` | Do not pin threads to cores |
 | `--snapshot-dir DIR` | Directory for [snapshots](snapshots.md): `BGSAVE` and `SAVE` write there, and the server loads from there when it starts (default: none, no snapshots) |
 | `--recv-buffers N`, `--recv-buffer-size BYTES` | Receive buffers per thread (default 1024 × 16 KiB) |
@@ -26,9 +26,62 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | `--spin-us MICROS` | How long a thread waiting for results from other threads polls before it sleeps (default 0). The poll ends early when the thread has I/O to handle |
 | `--output-buffer-limit BYTES` | Replies a connection may have waiting to be read by its client before the server stops taking requests from it; it resumes at half of this (default 1048576; 0 disables) |
 | `--output-buffer-hard-limit BYTES` | Replies waiting to be read above which a connection is closed (default 67108864; 0 disables; must not be below `--output-buffer-limit`). A single reply larger than this cannot be delivered |
+| `--max-memory BYTES` | Most memory the stored items may take up, divided evenly between the threads (default 0: no limit). See [Memory limit](#memory-limit) |
 | `--exact-queue-size` | Fail to start instead of running with smaller io_uring queues when the kernel cannot allocate the preferred size; use it when measuring |
 
 `overkilldb --help` prints the same list.
+
+## Number of threads
+
+`--threads` takes 1 to 256; a larger number is a startup error. The intended setting is the
+default, one thread per core the process may use.
+
+- **More threads than cores.** The server starts and works: thread `i` is pinned to core
+  `i` modulo the number of available cores, so several threads share a core, and a line on
+  standard error says so. Nothing is gained by it, since threads on one core take turns,
+  and a thread that polls (`--spin-us`) then keeps another from running. With `--no-pin`
+  the scheduler places the threads and nothing is printed. The tests run 16 threads on
+  fewer cores, pinned and not; 32 and 64 threads on 8 cores have been run with the same
+  tests.
+- **What a thread costs.** Three file descriptors (a listening socket, an io_uring and an
+  eventfd); the receive buffers, 16 MiB by default, which take memory only as they are
+  used; one spare log segment of 1 MiB, counted in `used_memory` from the start; and about
+  84 MiB of address space.
+- **What a pair of threads costs.** Every thread has a ring to every other thread, of
+  `--ring-capacity` slots of 96 bytes: about 6 KiB per ordered pair with the default
+  capacity, so `N × (N − 1) × 6 KiB` in total. That is 1.5 MiB with 16 threads, 6 MiB
+  with 32, 24 MiB with 64 and over 300 MiB with 256, and it is most of what an idle server
+  with many threads holds. A smaller `--ring-capacity` reduces it.
+- **Limits.** The limit on open files is the first one reached: the server holds
+  `3 × N + 3` descriptors before the first client connects (771 with 256 threads), and
+  every connection takes one more, so raise `ulimit -n` accordingly. A server that cannot
+  open its descriptors does not start. No locked memory is needed (`ulimit -l` does not
+  matter on the kernels the server supports).
+
+## Memory limit
+
+`--max-memory BYTES` limits what the stored items take up. Every thread's shard gets an
+equal share, rounded down to whole megabytes, and at least 4 MiB per thread is required
+(the server refuses to start with less).
+
+- **What counts.** The segments of a shard's log, 1 MiB each, with whatever they hold:
+  live items, items that were deleted or replaced and not yet collected, and unused space.
+  Also the items too large for the log (over 4096 bytes). One segment of every share is
+  kept for the log cleaner, so a shard takes one megabyte less than its share.
+- **What does not.** The index (about 12 bytes per key), the buffers of connections and of
+  a snapshot in progress, and the rest of the process. Leave room for them: the limit is
+  not a limit on the resident memory of the process.
+- **When a shard is full.** A write that needs room first makes the log cleaner reclaim
+  what deleted and replaced items have left behind. If there is nothing to reclaim, the
+  write is answered with `-OOM` and changes nothing. Reads, deletes and writes that do not
+  grow a value go on working. Nothing is evicted (`maxmemory_policy` is always
+  `noeviction`).
+- **Shares are per shard.** Keys are spread over the shards by hash, so the shares fill
+  evenly when there are many keys; a single shard can still be full, and refuse writes to
+  its keys, while others have room.
+
+`INFO` reports the limit as `maxmemory` and what is used as `used_memory` and the `log_*`
+fields ([INFO fields](commands.md#info-fields)).
 
 ## Running on macOS or an older kernel
 

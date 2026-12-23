@@ -34,6 +34,40 @@ reply for a key that could expire in the middle of a pipeline is counted as a ra
 of compared. CI runs it with a fresh seed on every run. Details are in
 [`docker/dev/`](../docker/dev/README.md).
 
+The summary at the end counts the commands by name, and the replies that were not compared
+by command and by what kind of reply each server gave, so that a run shows what it covered
+and where the races were. The first table follows from the seed; the rest depends on timing.
+
+## Soak test of the log cleaner
+
+`tests/soak.rs` runs a real server with a small memory limit and produces garbage through
+client connections for a set time, with the live data far below the limit: overwrites with
+changing sizes, deletes, keys that expire, `SETNX`, counters, on evenly and unevenly chosen
+keys; a phase in which nearly every key of whole segments dies, one in which every segment
+keeps a few live keys, and one of long pipelines of overwrites, which produce garbage faster
+than the cleaner's regular step collects it. Every reply is compared with a model, no write
+may be refused, and `INFO` is sampled throughout and must add up. The header of the file
+says what is asserted and with what margins.
+
+```sh
+cargo test -p overkilldb --release --test soak                 # about 20 seconds
+OVERKILLDB_SOAK_SECONDS=1800 OVERKILLDB_SOAK_THREADS=4 \
+    cargo test -p overkilldb --release --test soak -- --nocapture
+```
+
+`OVERKILLDB_SOAK_SEED`, `OVERKILLDB_SOAK_LIMIT_MIB` (per thread) and
+`OVERKILLDB_SOAK_CLIENTS` (per thread) set the rest. CI runs the short version.
+
+## More threads than cores
+
+The integration tests that start servers with several thread counts also run with the
+counts in `OVERKILLDB_TEST_THREADS` (a comma-separated list, default `16`):
+
+```sh
+OVERKILLDB_TEST_THREADS=16,32,64 cargo test -p overkilldb --release \
+    --test multicore --test snapshot --test simulation
+```
+
 ## What is tested
 
 Each layer of the server has its own kind of test. Status labels are defined in
@@ -45,9 +79,10 @@ Each layer of the server has its own kind of test. Status labels are defined in
 | Server I/O | Integration tests against the real binary: pipelining, partial reads, tiny receive buffers, large values with a slow reader, disconnects; clients that never read or read late, with the server's memory checked against a bound; the hard limit; Miri on the buffer ring; `redis-cli` and go-redis client checks | Implemented |
 | Storage interface | Behavioural conformance tests written against the trait and instantiated per implementation | Implemented |
 | Storage engine | The same conformance tests; property tests of random set/get/del/expiry/time-advance sequences, with sweep and cleaner steps, against `HashMapStore`; the test suite under Miri; a bytes-per-key test with an upper bound | Implemented |
-| Log and cleaner | Model tests: random sets, overwrites of the same and of another size, deletes, deadline changes, sweep steps, cleaner steps and snapshot steps interleaved over many seeds; after every step every key reads back as the model says, every index entry points at a well-formed log entry, and the live bytes counted per log segment equal a recount. Overwrites of the same size must leave the log byte for byte as it was. A log limited to a few segments refuses writes with an error and recovers. Memory, by the engine's accounting: after a random 90% of the keys are deleted or expire the log shrinks to the live data plus a stated slack; a hot-counter workload does not grow the log; an overwrite-heavy workload with changing sizes reaches a steady state. A step of the cleaner is bounded by its budget, moving an entry during a snapshot serializes its index segment first, and a step serializes at most one. The model test also runs under two thousand seeds in release mode in CI. A server test deletes most keys and checks through `INFO` that the idle server gives the segments back | Implemented |
-| Multi-core | A deterministic simulation of several dispatchers with a seeded scheduler, and tests against the real server: random pipelines mixing local, cross-shard and multi-key commands from concurrent connections, compared reply by reply with a model, over many seeds and thread counts (including more threads than cores); clients disconnecting with results pending; signals; the SPSC ring under Miri with several schedules | Implemented |
+| Log and cleaner | Model tests: random sets, overwrites of the same and of another size, deletes, deadline changes, sweep steps, cleaner steps and snapshot steps interleaved over many seeds; after every step every key reads back as the model says, every index entry points at a well-formed log entry, and the live bytes counted per log segment equal a recount. Overwrites of the same size must leave the log byte for byte as it was. A log limited to a few segments refuses writes with an error and recovers. Memory, by the engine's accounting: after a random 90% of the keys are deleted or expire the log shrinks to the live data plus a stated slack; a hot-counter workload does not grow the log; an overwrite-heavy workload with changing sizes reaches a steady state. A step of the cleaner is bounded by its budget, moving an entry during a snapshot serializes its index segment first, and a step serializes at most one. The model test also runs under two thousand seeds in release mode in CI. A server test deletes most keys and checks through `INFO` that the idle server gives the segments back. The parts of the log's dead bytes that `INFO` reports are recounted from the segments after every step of the model test | Implemented |
+| Memory limit | Engine: a log with a limit refuses writes when it is full of live data and takes them again after deletes; large items count; a refused write succeeds once the cleaner has released a segment. Server: bursts of overwrites from several connections against a small limit must all succeed (the cleaner runs on demand); a server full of live data refuses writes with `-OOM`, keeps serving reads and takes writes again after deletes; a limit that is too small is a startup error | Implemented |
+| Multi-core | A deterministic simulation of several dispatchers with a seeded scheduler, and tests against the real server: random pipelines mixing local, cross-shard and multi-key commands from concurrent connections, compared reply by reply with a model, over many seeds and thread counts (including 16 threads, more than the cores of the CI machine, pinned and not); pipelines, multi-key commands, `DBSIZE`, `INFO` and a snapshot with a restart over 16 shards; clients disconnecting with results pending; signals; the SPSC ring under Miri with several schedules | Implemented |
 | Semantics | Differential test: the same seeded random command stream on a pinned Redis and on OverkillDB with 4 threads, every reply compared; run in CI with a fresh seed each time | Implemented |
 | Snapshot | Engine: random writes, deletes, expiry changes, sweeps, cleaner steps and snapshot steps interleaved over many seeds, the loaded snapshot compared with the model as it was when the snapshot began; a bound on the engine's extra memory during a snapshot. Server: connections writing during `BGSAVE` on several thread counts, restart (also with a different thread count), comparison with a model per connection; the server killed in the middle of a snapshot; heavy writes during a snapshot. Files: truncation at every length and a flipped bit at every position are detected; wrong version and missing files are startup errors | Implemented |
 | Mass expiry | An engine test expires a large number of keys that nobody reads and checks that the engine's accounted memory comes back down; another checks that log segments in which everything has expired are dropped by the cleaner without a sweep; a server test checks that expired keys are swept while the server is idle | Implemented |
-| Soak | Long mixed workload with mass expiry on a running server; process memory must come back down | Planned |
+| Soak | A running server with a memory limit under continuous garbage for a set time ([above](#soak-test-of-the-log-cleaner)): every reply against a model, no refused write, `INFO` self-consistent, a bound on the share of reclaimable dead bytes, process memory within a bound and, in a long run, compared between the middle and the end. A short run in CI | Implemented |
