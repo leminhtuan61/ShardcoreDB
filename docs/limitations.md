@@ -43,9 +43,21 @@ of the code on `main`.
   memory limit nothing slows clients down when they produce garbage faster than that (a
   long pipeline of overwrites does): the log then grows until the load drops. With
   `--max-memory` the log grows to the limit and the writes that find it full wait for the
-  cleaner instead; such a write can take milliseconds.
+  cleaner instead. How long such a write is held up grows with the share of the log that
+  is live, since a fuller log takes more copying per segment released: measured on the
+  storage engine alone (release build, 1 MiB segments, a laptop with an Apple M1 Pro), the
+  median was 0.1 ms with an eighth of the log live, 0.5 ms with three quarters, 1.1 ms with
+  seven eighths and 2.5 ms with fifteen sixteenths; the slowest single writes took up to
+  17 ms, and one 0.2 s, on a machine that was busy with other work.
 - There is no eviction. The memory limit refuses writes with `-OOM` when a shard is full
-  of live data. It covers the log and the large items, not the index, the connections or
+  of live data, which means: every 1 MiB segment of its share but the one kept for the
+  cleaner is held, and each has less than 4096 bytes that are dead or unused (a segment
+  with less is not worth cleaning). At a refusal up to one segment plus 0.4% of the rest
+  of a shard's share is therefore not live data: 25.3% of the smallest share of 4 MiB,
+  1.4% of a 100 MiB share. Expired keys count as live until a read or the background sweep
+  removes them, unless all the keys in their segment have expired. A value over 4096 bytes
+  can also be refused while up to the two segments being filled (2 MiB) are dead or not yet
+  written. It covers the log and the large items, not the index, the connections or
   the process as a whole, and every shard has a fixed, equal share of it: one shard can be
   full while others are not.
 - A value that changes its length, even by one byte, is written to a new place in the log;
