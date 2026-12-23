@@ -224,7 +224,21 @@ impl Server {
             threads => threads,
         };
         if threads > MAX_THREADS {
-            return Err(StartError::InvalidConfig("too many threads"));
+            return Err(StartError::InvalidConfig(
+                "the number of threads must be at most 256",
+            ));
+        }
+        if config.pin && !cores.is_empty() && threads > cores.len() {
+            // Not an error: the server is correct with threads that share
+            // cores, and tests rely on that. It is not what anyone wants
+            // from a server under load, so say it.
+            eprintln!(
+                "overkilldb: {threads} threads on {} available core{}: the threads share cores \
+                 (thread i is pinned to core i modulo {})",
+                cores.len(),
+                if cores.len() == 1 { "" } else { "s" },
+                cores.len(),
+            );
         }
         if config.ring_capacity == 0 || config.ring_capacity > 1 << 20 {
             return Err(StartError::InvalidConfig(
