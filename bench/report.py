@@ -5,7 +5,7 @@ Usage: report.py <results-dir>                  write results.csv + summary.md, 
        report.py <results-dir> <results-dir>... print one combined table across invocations
        report.py --sweep <sweep-dir>            write sweep.csv + sweep.md for the invocations
                                                 of bench/sweep.sh, one per server core count
-       report.py --rate-per-conn <memtier.json> <percent> <connections>
+       report.py --rate-per-conn <memtier.json|peak ops/s> <percent> <connections>
                                                 print "<requests per second and connection>
                                                 <peak ops/s>" for a fixed-rate step of run.sh
 
@@ -69,7 +69,7 @@ FIELDS = [
     "duration_s", "server_cpus", "server_ncpu", "server_threads", "client_cpus",
     "threads", "clients", "conns", "pipeline", "key_bytes", "value_bytes", "keys",
     "mode", "memtier_mode", "distinct_client_seed",
-    "rate_pct", "rate_per_conn", "rate_target_ops_sec", "peak_ops_sec",
+    "rate_pct", "rate_per_conn", "rate_target_ops_sec", "peak_ops_sec", "peak_source",
     "total_ops", "server_user_cores", "server_sys_cores",
     "ctx_voluntary_sec", "ctx_involuntary_sec",
     *PERF_COLUMNS.values(),
@@ -555,12 +555,18 @@ def rate_table(tests, targets, rate_groups, warnings):
                 ])  # fmt: skip
     if not body:
         return []
+    given = sorted({f"{r['test']}={float(r['peak_ops_sec']):,.0f}" for g in rate_groups.values()
+                    for r in g if r.get("peak_source") == "given"})  # fmt: skip
+    peak = ("The peak is the closed-loop result of the same test in the same run, except "
+            f"where it was given (RATE_PEAKS: {', '.join(given)}): every target is then "
+            "measured at the same rates. " if given else
+            "The peak is the closed-loop result of the same test in the same run. ")  # fmt: skip
     return ["", "## latency at a fixed rate", "", table(
         ["test", "target", "cpus", "share of peak", "peak ops/s", "target ops/s", "ops/s",
          "share reached", "p50 ms", "p99 ms", "p99.9 ms", "p99.9 spread", "server CPU (cores)",
          "client CPU"],
         body), "",
-        "The peak is the closed-loop result of the same test in the same run. The rate is "
+        peak + "The rate is "
         "set per connection in whole requests per second (memtier `--rate-limiting`), so "
         "the target is a multiple of the connection count. \"share reached\" is the rate "
         "that was reached as a share of the peak: the latencies belong to that rate. \"not "
@@ -643,6 +649,8 @@ def summarize(rows, env_text, skipped=()):
                 f"{median([r['server_cpu_cores'] for r in g]):.2f}",
                 f"{median([r['client_cpu_pct'] for r in g]):.0f}%",
             ])  # fmt: skip
+        if not body:
+            continue  # a test with fixed-rate steps only (CLOSED_LOOP=0)
         out += ["", f"## {test}", "", table(
             ["target", "cpus", "threads", "ops/s", "ops/s per core", "ops/s spread", "p50 ms", "p99 ms", "p99.9 ms",
              "p99.9 spread", "RSS MB", "server CPU (cores)", "client CPU"],
@@ -1118,7 +1126,11 @@ def main():
     if sys.argv[1] == "--rate-per-conn":
         if len(sys.argv) != 5:
             sys.exit(__doc__)
-        peak = json.loads(Path(sys.argv[2]).read_text())["ALL STATS"]["Totals"]["Ops/sec"]
+        # The peak itself in ops/s, or the memtier.json of the step that gave it.
+        try:
+            peak = float(sys.argv[2])
+        except ValueError:
+            peak = json.loads(Path(sys.argv[2]).read_text())["ALL STATS"]["Totals"]["Ops/sec"]
         print(rate_per_connection(peak, float(sys.argv[3]), int(sys.argv[4])), round(peak))
         return
     if sys.argv[1] == "--sweep":

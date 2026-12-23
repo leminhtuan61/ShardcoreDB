@@ -88,6 +88,15 @@ DISTINCT_CLIENT_SEED="${DISTINCT_CLIENT_SEED:-0}"
 FIXED_RATE="${FIXED_RATE:-0}"
 RATE_FRACTIONS="${RATE_FRACTIONS:-50 80}"
 RATE_TESTS="${RATE_TESTS:-get set mixed}"   # the tests that get fixed-rate steps
+# The peak the fractions are taken of, per test, in ops/s, instead of the
+# closed-loop result of the same run: "get=150000 set=140000". Every target is
+# then measured at the same rates, for example at shares of the peak of the
+# slowest target measured before. Tests not named use the run's own peak.
+RATE_PEAKS="${RATE_PEAKS:-}"
+# 0 = leave out the closed-loop step of every test, so that only its
+# fixed-rate steps run. Needs FIXED_RATE=1 and, for every test of TESTS, a
+# place in RATE_TESTS and a peak in RATE_PEAKS.
+CLOSED_LOOP="${CLOSED_LOOP:-1}"
 # Valkey io-threads sweep: a list such as "1 2 4", or "auto" for a list derived
 # from the core count. The `valkey` target is then measured once per value, as
 # valkey-io<N>. Empty = one `valkey` target with VALKEY_IO_THREADS.
@@ -655,12 +664,21 @@ load_zipf_keys() {
   ZIPF_LOADED="$run/$target"
 }
 
+# The peak RATE_PEAKS gives for a test, or nothing.
+rate_peak_of() {
+  local entry
+  for entry in $RATE_PEAKS; do
+    if [ "${entry%%=*}" = "$1" ]; then echo "${entry#*=}"; return 0; fi
+  done
+}
+
 # One test of a target: the closed-loop measurement, which gives the peak, and
 # after it, for the tests in RATE_TESTS when FIXED_RATE=1, the same test at
-# fixed fractions of that peak. A test whose command the server does not
-# implement is skipped, with the server's reply on record.
+# fixed fractions of that peak, or of the peak RATE_PEAKS gives for it. With
+# CLOSED_LOOP=0 only the fixed-rate steps run. A test whose command the server
+# does not implement is skipped, with the server's reply on record.
 run_test() {
-  local run="$1" target="$2" test="$3" port pct rate per_conn peak
+  local run="$1" target="$2" test="$3" port pct rate per_conn peak given source
   port="$(port_of "$target")"
   test_spec "$test"
   if [ -n "$T_PROBE" ] && ! supports "$port" "$T_PROBE"; then
@@ -671,19 +689,27 @@ run_test() {
   if [ "$T_ZIPF" = 1 ]; then
     load_zipf_keys "$run" "$target"
   fi
-  log "run $run/$RUNS  $target: $test (${DURATION}s)"
-  KEY_PREFIX="$T_PREFIX" KEY_MIN="$T_KEY_MIN" KEY_MAX=$((T_KEY_MIN + T_NKEYS - 1)) KEY_DESC="$T_KEY_BYTES" \
-    SIZE_ARG="$T_SIZE" VALUE_DESC="$T_VALUE" \
-    STEP_META="distinct_client_seed=$T_DISTINCT" \
-    step "$run" "$target" "$test" "${T_ARGS[@]}" --test-time="$DURATION"
+  if [ "$CLOSED_LOOP" = 1 ]; then
+    log "run $run/$RUNS  $target: $test (${DURATION}s)"
+    KEY_PREFIX="$T_PREFIX" KEY_MIN="$T_KEY_MIN" KEY_MAX=$((T_KEY_MIN + T_NKEYS - 1)) KEY_DESC="$T_KEY_BYTES" \
+      SIZE_ARG="$T_SIZE" VALUE_DESC="$T_VALUE" \
+      STEP_META="distinct_client_seed=$T_DISTINCT" \
+      step "$run" "$target" "$test" "${T_ARGS[@]}" --test-time="$DURATION"
+  fi
 
   [ "$FIXED_RATE" = 1 ] || return 0
   case " $RATE_TESTS " in *" $test "*) ;; *) return 0 ;; esac
+  given="$(rate_peak_of "$test")"
+  if [ -n "$given" ]; then
+    source=given
+  else
+    source="$RESULTS_DIR/run$run/$target/$test/memtier.json"
+  fi
   for pct in $RATE_FRACTIONS; do
     # memtier limits the rate of each connection, in whole requests per
     # second. report.py prints "<requests per connection> <peak ops/s>".
     rate="$(python3 "$BENCH_DIR/report.py" --rate-per-conn \
-      "$RESULTS_DIR/run$run/$target/$test/memtier.json" "$pct" "$(conns_of "$target")")"
+      "${given:-$source}" "$pct" "$(conns_of "$target")")"
     per_conn="${rate%% *}"; peak="${rate##* }"
     log "run $run/$RUNS  $target: $test at $pct% of $peak ops/s ($per_conn/s on each of $(conns_of "$target") connections, ${DURATION}s)"
     KEY_PREFIX="$T_PREFIX" KEY_MIN="$T_KEY_MIN" KEY_MAX=$((T_KEY_MIN + T_NKEYS - 1)) KEY_DESC="$T_KEY_BYTES" \
@@ -692,7 +718,8 @@ run_test() {
 rate_pct=$pct
 rate_per_conn=$per_conn
 rate_target_ops_sec=$((per_conn * $(conns_of "$target")))
-peak_ops_sec=$peak" \
+peak_ops_sec=$peak
+peak_source=$([ "$source" = given ] && echo given || echo run)" \
       step "$run" "$target" "$test@$pct" "${T_ARGS[@]}" --test-time="$DURATION" --rate-limiting="$per_conn"
   done
 }
@@ -732,7 +759,7 @@ write_env() {
     echo "workload: keys=$KEYS key_bytes=$KEY_BYTES value_bytes=$VALUE_BYTES ttl_seconds=$TTL_SECONDS conns=$CONNS pipeline=$PIPELINE duration=$DURATION warmup=$WARMUP runs=$RUNS profile=${PROFILE:-none}"
     echo "tests: $TESTS (incr_keys=$INCR_KEYS setnx_keys=$SETNX_KEYS setnx_px=$SETNX_PX overwrite_sizes=$OVERWRITE_SIZES zipf_exp=$ZIPF_EXP distinct_client_seed=$DISTINCT_CLIENT_SEED)"
     if [ "$FIXED_RATE" = 1 ]; then
-      echo "fixed rate: $RATE_FRACTIONS percent of the peak, tests: $RATE_TESTS"
+      echo "fixed rate: $RATE_FRACTIONS percent of the peak, tests: $RATE_TESTS, peaks: ${RATE_PEAKS:-of each run}, closed loop: $([ "$CLOSED_LOOP" = 1 ] && echo on || echo off)"
     else
       echo "fixed rate: off"
     fi
@@ -829,6 +856,29 @@ bench_target() {
 for test in $TESTS; do
   [ "$test" = none ] || test_spec "$test"
 done
+# So does a RATE_PEAKS entry that is not "<known test>=<ops/s>".
+for entry in $RATE_PEAKS; do
+  case "$entry" in
+    *=*) ;;
+    *) die "RATE_PEAKS: '$entry' is not <test>=<ops/s>" ;;
+  esac
+  case "${entry#*=}" in
+    ""|*[!0-9]*|0) die "RATE_PEAKS: the peak of '${entry%%=*}' must be a positive whole number of ops/s, got '${entry#*=}'" ;;
+  esac
+  test_spec "${entry%%=*}"
+done
+# ... and a test that would have nothing to run without its closed-loop step.
+case "$CLOSED_LOOP" in
+  1) ;;
+  0)
+    [ "$FIXED_RATE" = 1 ] || die "CLOSED_LOOP=0 needs FIXED_RATE=1: there would be nothing to measure"
+    for test in $TESTS; do
+      [ "$test" != none ] || continue
+      case " $RATE_TESTS " in *" $test "*) ;; *) die "CLOSED_LOOP=0: test '$test' is not in RATE_TESTS ($RATE_TESTS)" ;; esac
+      [ -n "$(rate_peak_of "$test")" ] || die "CLOSED_LOOP=0: test '$test' has no peak in RATE_PEAKS"
+    done ;;
+  *) die "CLOSED_LOOP must be 0 or 1, got '$CLOSED_LOOP'" ;;
+esac
 
 log "results -> $RESULTS_DIR"
 log "$MODE: server cpus $SERVER_CPUS ($SERVER_NCPU), client cpus $CLIENT_CPUS ($CLIENT_NCPU), $CONNS connections, pipeline $PIPELINE"

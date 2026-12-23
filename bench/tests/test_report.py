@@ -158,6 +158,14 @@ class RatePerConnectionTest(unittest.TestCase):
                 report.main()
         self.assertEqual(out.getvalue().split(), ["1600", "300000"])
 
+    def test_command_line_with_a_given_peak(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), unittest.mock.patch.object(
+            sys, "argv", ["report.py", "--rate-per-conn", "150000", "50", "300"]
+        ):
+            report.main()
+        self.assertEqual(out.getvalue().split(), ["250", "150000"])
+
 
 class CollectTest(unittest.TestCase):
     def test_closed_loop_and_fixed_rate_rows(self):
@@ -227,6 +235,25 @@ class SummaryTest(unittest.TestCase):
         # Diagnostics: 4e9 cycles and 8e9 instructions over 2e6 requests.
         diag = text.split("## server threads and counters")[1].split("##")[0]
         self.assertIn("| get | valkey | 0.75 | 0.30 | 512 | 2 | 2.00 | 2,000 | 4,000 | 1.00 | n/a |", diag)
+
+    def test_given_peak_without_closed_loop_rows(self):
+        # CLOSED_LOOP=0 with RATE_PEAKS: fixed-rate steps only, at the same
+        # rates for every target.
+        def build(d):
+            for target, ops in (("a", 75000.0), ("b", 74000.0)):
+                write_step(d, 1, target, "get@50", ops, meta={
+                    "rate_pct": 50, "rate_per_conn": 500, "rate_target_ops_sec": 75000,
+                    "peak_ops_sec": 150000, "peak_source": "given"})  # fmt: skip
+
+        text = self.summary(build)
+        self.assertNotIn("## get", text)
+        table = text.split("## latency at a fixed rate")[1].split("##")[0]
+        self.assertIn("| get | a | 0-1 | 50% | 150,000 | 75,000 | 75,000 | 50% |", table)
+        self.assertIn("| get | b | 0-1 | 50% | 150,000 | 75,000 | 74,000 | 49% |", table)
+        self.assertIn("except where it was given (RATE_PEAKS: get=150,000)", table)
+        with tempfile.TemporaryDirectory() as d:
+            build(d)
+            self.assertEqual({r["peak_source"] for r in report.collect(Path(d))}, {"given"})
 
     def test_cluster_mode_has_a_wider_rate_limit(self):
         def build(d):
