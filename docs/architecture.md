@@ -485,12 +485,23 @@ are not counted. Without the option the limit is what an item reference can addr
 **Out of memory.** A write that needs a new segment when there is none (the shard holds
 what it may or can address, or the allocator refuses) first looks for room in the garbage:
 while the cleaner has something to collect, the write runs it, a step at a time, until a
-segment has been released, and tries again. Only when there is nothing left to reclaim
+segment has been released, and tries again. The write that finds no segment for a new
+head closes the full head, and the survivor segment as well if it has no room for the item
+and at least 4096 bytes of it are dead or unused, so that the cleaner, which only takes
+closed segments, can get at the dead entries in them; a segment that holds nothing but
+expired items counts as something to reclaim. Only when there is nothing left to reclaim
 does it fail, and then it changes nothing: `SET`, `INCR` and friends, and
 `EXPIRE`/`PERSIST` when they have to add or drop the deadline field. The client gets
 `-OOM`. Writes of the same size, deletes and reads go on working, and so does the cleaner,
 whose room is reserved. Nothing is evicted: only deleting keys, or their expiry, makes
-room in a shard that is full of live data. A write that had to clean first takes as long
+room in a shard that is full of live data. "Full" is exact up to what is not worth
+cleaning: a write of an item the log stores is refused only when the shard holds all the
+segments of its share but the cleaner's, and every one of them has less than 4096 bytes
+(the largest item of the log, which a copy can lose at the end of a survivor segment) that
+are dead or unused. Items that have expired count as live until a read or the sweep has
+removed them, unless everything in their segment has expired. An item too large for the
+log can also be refused while the two open segments are mostly dead or unwritten, since
+its memory comes from the share next to them. A write that had to clean first takes as long
 as the cleaning of one or more segments (about 1 MiB copied at most per segment); such
 writes are what keeps a burst of overwrites from being refused while most of the log is
 garbage.

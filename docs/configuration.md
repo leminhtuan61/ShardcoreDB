@@ -73,7 +73,9 @@ equal share, rounded down to whole megabytes, and at least 4 MiB per thread is r
   not a limit on the resident memory of the process.
 - **When a shard is full.** A write that needs room first makes the log cleaner reclaim
   what deleted and replaced items have left behind. If there is nothing to reclaim, the
-  write is answered with `-OOM` and changes nothing. Reads, deletes and writes that do not
+  write is answered with `-OOM` and changes nothing. A segment with less than 4096 dead or
+  unused bytes is not worth reclaiming, so a full shard can hold that much in every
+  segment (see [Limitations](limitations.md)). Reads, deletes and writes that do not
   grow a value go on working. Nothing is evicted (`maxmemory_policy` is always
   `noeviction`).
 - **Shares are per shard.** Keys are spread over the shards by hash, so the shares fill
