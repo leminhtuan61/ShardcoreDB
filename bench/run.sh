@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OverkillDB benchmark harness: one command -> comparison table + raw CSV.
+# ShardcoreDB benchmark harness: one command -> comparison table + raw CSV.
 #
 #   ./bench/run.sh                       # all targets, RUNS=2
 #   TARGETS=valkey RUNS=1 DURATION=10 ./bench/run.sh
@@ -35,7 +35,7 @@ PROFILE="${PROFILE:-}"
 case "$PROFILE" in
   "") ;;
   hw)
-    : "${TARGETS:=overkilldb valkey valkey-cluster dragonfly}"
+    : "${TARGETS:=shardcoredb valkey valkey-cluster dragonfly}"
     : "${RUNS:=5}" "${DURATION:=60}" "${WARMUP:=10}"
     : "${TESTS:=get set mixed get-zipf mixed-zipf incr overwrite-random setnx}"
     : "${FIXED_RATE:=1}" "${DISTINCT_CLIENT_SEED:=1}"
@@ -47,7 +47,7 @@ case "$PROFILE" in
 esac
 
 # ---- knobs (override via environment) ---------------------------------------
-TARGETS="${TARGETS:-overkilldb redis-1t redis valkey dragonfly kevy}"
+TARGETS="${TARGETS:-shardcoredb redis-1t redis valkey dragonfly kevy}"
 RUNS="${RUNS:-2}"                 # full repetitions; >=2 to report run-to-run spread
 # get = 0:1, set = 1:0 (with TTL), mixed = 1:10, incr = INCR on a small hot key
 # set, setnx = SET NX PX on new keys in a keyspace of its own. setnx adds keys, so it is last.
@@ -222,13 +222,13 @@ CONNS=$((THREADS * CLIENTS))
 #   redis:     io-threads = cores + 1 (with io-threads = cores it stayed at
 #              ~1.1 busy cores; +1 is what actually fills them).
 #   redis-1t:  stock Redis, io-threads 1, pinned to the first server core only.
-#   overkilldb, kevy: one shard thread per core.
+#   shardcoredb, kevy: one shard thread per core.
 SINGLE_CPU="${SERVER_CPUS%%[-,]*}"
 export SERVER_CPUS CLIENT_CPUS SINGLE_CPU
 export REDIS_IO_THREADS="${REDIS_IO_THREADS:-$((SERVER_NCPU + 1))}"
 export VALKEY_IO_THREADS="${VALKEY_IO_THREADS:-$SERVER_NCPU}"
 export DRAGONFLY_THREADS="${DRAGONFLY_THREADS:-$SERVER_NCPU}"
-export OVERKILLDB_THREADS="${OVERKILLDB_THREADS:-$SERVER_NCPU}"
+export SHARDCOREDB_THREADS="${SHARDCOREDB_THREADS:-$SERVER_NCPU}"
 export KEVY_THREADS="${KEVY_THREADS:-$SERVER_NCPU}"
 VALKEY_CLUSTER_CPUS="$(cpuset_list "$SERVER_CPUS")"   # one node per CPU
 export VALKEY_CLUSTER_CPUS
@@ -274,8 +274,8 @@ export RESULTS_DIR
 mkdir -p "$RESULTS_DIR"
 
 # compose on the host of this script (the client) and on the server host.
-compose() { docker compose -f "$COMPOSE_FILE" -p okbench "$@"; }
-scompose() { sdocker compose -f "$COMPOSE_FILE" -p okbench "$@"; }
+compose() { docker compose -f "$COMPOSE_FILE" -p scbench "$@"; }
+scompose() { sdocker compose -f "$COMPOSE_FILE" -p scbench "$@"; }
 
 # The compose service a target runs as.
 service_of() {
@@ -294,7 +294,7 @@ port_of() {
     valkey) echo 7380 ;;
     dragonfly) echo 7381 ;;
     redis-1t) echo 7382 ;;
-    overkilldb) echo 7383 ;;
+    shardcoredb) echo 7383 ;;
     kevy) echo 7384 ;;
     valkey-cluster) echo "$VALKEY_CLUSTER_PORT" ;;
     *) die "unknown target '$1' (add it to docker-compose.yml and port_of)" ;;
@@ -328,7 +328,7 @@ threads_of() {
     valkey-io[0-9]*) echo "${1#valkey-io}" ;;
     valkey-cluster) echo "$SERVER_NCPU" ;;
     dragonfly) echo "$DRAGONFLY_THREADS" ;;
-    overkilldb) echo "$OVERKILLDB_THREADS" ;;
+    shardcoredb) echo "$SHARDCOREDB_THREADS" ;;
     kevy) echo "$KEVY_THREADS" ;;
   esac
 }
@@ -342,7 +342,7 @@ conns_of() {
 for target in $TARGETS; do port_of "$target" >/dev/null; done
 
 cleanup() {
-  sdocker rm -f okbench-perf >/dev/null 2>&1 || true
+  sdocker rm -f scbench-perf >/dev/null 2>&1 || true
   compose down --remove-orphans --timeout 2 >/dev/null 2>&1 || true
   if [ -n "$SERVER_SSH" ]; then
     scompose down --remove-orphans --timeout 2 >/dev/null 2>&1 || true
@@ -358,7 +358,7 @@ trap 'exit 130' INT TERM
 # not answer).
 resp() {
   local port="$1" cmd="$2"
-  docker exec okbench-client bash -c '
+  docker exec scbench-client bash -c '
     exec 3<>"/dev/tcp/$3/$1" || exit 1
     printf "%s\r\nPING\r\n" "$2" >&3
     timeout 5 sed "/^+PONG/q" <&3' _ "$port" "$cmd" "$SERVER_ADDR" 2>/dev/null | tr -d '\r' | sed '$d'
@@ -390,7 +390,7 @@ dbsize_of() {
 wait_ready() {
   local port="$1" reply
   for _ in $(seq 1 100); do
-    reply="$(docker exec okbench-client bash -c '
+    reply="$(docker exec scbench-client bash -c '
         exec 3<>"/dev/tcp/$2/$1" || exit 1
         printf "PING\r\n" >&3
         timeout 2 head -c 5 <&3' _ "$port" "$SERVER_ADDR" 2>/dev/null || true)"
@@ -426,11 +426,11 @@ wait_cluster() {
 server_snapshot() {
   local target="$1" out="$2"
   # shellcheck disable=SC2016  # the script is for the shell in the container
-  sdocker exec "okbench-$(service_of "$target")" sh -c '
+  sdocker exec "scbench-$(service_of "$target")" sh -c '
     for d in /proc/[0-9]*; do
       read -r comm < "$d/comm" 2>/dev/null || continue
       case "$comm" in
-        redis-server|valkey-server|dragonfly|overkilldb|kevy)
+        redis-server|valkey-server|dragonfly|shardcoredb|kevy)
           grep -E "^Vm(RSS|HWM):" "$d/status"
           echo "TICKS $(cut -d" " -f14,15 "$d/stat")"
           for t in "$d"/task/[0-9]*; do
@@ -457,15 +457,15 @@ PERF_ON=0
 perf_start() {
   local target="$1"
   [ "$PERF_ON" = 1 ] || return 0
-  sdocker rm -f okbench-perf >/dev/null 2>&1 || true
+  sdocker rm -f scbench-perf >/dev/null 2>&1 || true
   # shellcheck disable=SC2016  # the script is for the shell in the container
-  sdocker run -d --name okbench-perf --privileged \
-    --pid "container:okbench-$(service_of "$target")" okbench-tools:local sh -c '
+  sdocker run -d --name scbench-perf --privileged \
+    --pid "container:scbench-$(service_of "$target")" scbench-tools:local sh -c '
       pids=""
       for d in /proc/[0-9]*; do
         read -r comm < "$d/comm" 2>/dev/null || continue
         case "$comm" in
-          redis-server|valkey-server|dragonfly|overkilldb|kevy) pids="$pids${pids:+,}${d#/proc/}" ;;
+          redis-server|valkey-server|dragonfly|shardcoredb|kevy) pids="$pids${pids:+,}${d#/proc/}" ;;
         esac
       done
       [ -n "$pids" ] || { echo "no server process found" >&2; exit 1; }
@@ -477,17 +477,17 @@ perf_start() {
 perf_stop() {
   local out="$1"
   [ "$PERF_ON" = 1 ] || return 0
-  sdocker kill -s INT okbench-perf >/dev/null 2>&1 || true
-  sdocker wait okbench-perf >/dev/null 2>&1 || true
-  sdocker logs okbench-perf > "$out" 2>&1 || true
-  sdocker rm -f okbench-perf >/dev/null 2>&1 || true
+  sdocker kill -s INT scbench-perf >/dev/null 2>&1 || true
+  sdocker wait scbench-perf >/dev/null 2>&1 || true
+  sdocker logs scbench-perf > "$out" 2>&1 || true
+  sdocker rm -f scbench-perf >/dev/null 2>&1 || true
 }
 
 # Run memtier inside the pinned client container. Records its own user+sys CPU
 # time (shell `times`) and wall time so client saturation is visible.
 memtier() {
   local rel="$1"; shift
-  docker exec --user "$(id -u):$(id -g)" okbench-client bash -c '
+  docker exec --user "$(id -u):$(id -g)" scbench-client bash -c '
     out="/out/$1"; shift
     start=$(date +%s.%N)
     memtier_benchmark "$@" > "$out/memtier.log" 2>&1
@@ -510,7 +510,7 @@ step() {
 run_id=$RUN_ID
 run=$run
 target=$target
-image=$(sdocker inspect --format '{{.Config.Image}}' "okbench-$(service_of "$target")")
+image=$(sdocker inspect --format '{{.Config.Image}}' "scbench-$(service_of "$target")")
 test=${name%%@*}
 server_cpus=$(cpus_of "$target")
 server_ncpu=$(cpuset_count "$(cpus_of "$target")")
@@ -529,7 +529,7 @@ memtier_mode=$(is_cluster "$target" && echo cluster || echo standalone)
 EOF
   if [ -n "${STEP_META:-}" ]; then echo "$STEP_META" >> "$RESULTS_DIR/$rel/meta"; fi
   # INFO memory before and after the step, outside the window the /proc
-  # snapshots measure. For OverkillDB it holds the counters of the log.
+  # snapshots measure. For ShardcoreDB it holds the counters of the log.
   resp_all "$target" "INFO memory" > "$RESULTS_DIR/$rel/info_memory.before" || true
   perf_start "$target"
   server_snapshot "$target" "$RESULTS_DIR/$rel/server.before"
@@ -558,7 +558,7 @@ EOF
 supports() {
   local port="$1" cmd="$2" reply
   reply="$(resp "$port" "$cmd" | head -n 1)"
-  resp "$port" "DEL okbench:probe" >/dev/null || true
+  resp "$port" "DEL scbench:probe" >/dev/null || true
   case "$reply" in
     # A cluster node that does not own the slot of the probe key answers with a
     # redirect. It does so after looking up the command, so the command exists.
@@ -602,14 +602,14 @@ test_spec() {
                 T_ARGS=(--command="$SET_CMD" --command-ratio=1 --command-key-pattern=Z
                         --command="GET __key__" --command-ratio=10 --command-key-pattern=Z
                         --key-zipf-exp="$ZIPF_EXP") ;;
-    incr)  T_PREFIX="ctr:"; T_NKEYS="$INCR_KEYS"; T_PROBE="INCR okbench:probe"
+    incr)  T_PREFIX="ctr:"; T_NKEYS="$INCR_KEYS"; T_PROBE="INCR scbench:probe"
            T_ARGS=(--command="INCR __key__" --command-key-pattern=R) ;;
     # Pattern P, not R: every memtier connection draws the same random key
     # sequence unless it is given a seed of its own, so with R all connections
     # but one would find each key already set. With P each connection walks
     # its own slice of the range and every command creates a key until the
     # slice is used up.
-    setnx) T_PREFIX="idm:"; T_NKEYS="$SETNX_KEYS"; T_PROBE="SET okbench:probe x NX PX 1"
+    setnx) T_PREFIX="idm:"; T_NKEYS="$SETNX_KEYS"; T_PROBE="SET scbench:probe x NX PX 1"
            T_ARGS=(--command="SET __key__ __data__ NX PX $SETNX_PX" --command-key-pattern=P) ;;
     # Pattern P, for another reason than in setnx: with R and one shared key
     # sequence every connection would send the same key with the same size at
@@ -752,10 +752,10 @@ write_env() {
     if [ -n "$SERVER_SSH" ]; then
       echo "server_host: docker_server=$(sdocker version --format '{{.Server.Version}}') docker_os=$(sdocker info --format '{{.OperatingSystem}}') docker_kernel=$(sdocker info --format '{{.KernelVersion}}') docker_ncpu=$SERVER_HOST_NCPU docker_mem_bytes=$(sdocker info --format '{{.MemTotal}}')"
     fi
-    echo "thp=$(docker exec okbench-client cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo unknown)"
-    echo "memtier=$(docker exec okbench-client memtier_benchmark --version | head -n 1)"
+    echo "thp=$(docker exec scbench-client cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo unknown)"
+    echo "memtier=$(docker exec scbench-client memtier_benchmark --version | head -n 1)"
     echo "server_cpus=$SERVER_CPUS client_cpus=$CLIENT_CPUS single_cpu(redis-1t)=$SINGLE_CPU"
-    echo "threads: redis-1t_io=1 redis_io=$REDIS_IO_THREADS valkey_io=$VALKEY_IO_THREADS valkey_io_sweep=${VALKEY_IO_SWEEP:-off} valkey-cluster_nodes=$SERVER_NCPU dragonfly=$DRAGONFLY_THREADS overkilldb=$OVERKILLDB_THREADS kevy=$KEVY_THREADS memtier=$THREADS"
+    echo "threads: redis-1t_io=1 redis_io=$REDIS_IO_THREADS valkey_io=$VALKEY_IO_THREADS valkey_io_sweep=${VALKEY_IO_SWEEP:-off} valkey-cluster_nodes=$SERVER_NCPU dragonfly=$DRAGONFLY_THREADS shardcoredb=$SHARDCOREDB_THREADS kevy=$KEVY_THREADS memtier=$THREADS"
     echo "workload: keys=$KEYS key_bytes=$KEY_BYTES value_bytes=$VALUE_BYTES ttl_seconds=$TTL_SECONDS conns=$CONNS pipeline=$PIPELINE duration=$DURATION warmup=$WARMUP runs=$RUNS profile=${PROFILE:-none}"
     echo "tests: $TESTS (incr_keys=$INCR_KEYS setnx_keys=$SETNX_KEYS setnx_px=$SETNX_PX overwrite_sizes=$OVERWRITE_SIZES zipf_exp=$ZIPF_EXP distinct_client_seed=$DISTINCT_CLIENT_SEED)"
     if [ "$FIXED_RATE" = 1 ]; then
@@ -801,10 +801,10 @@ bench_target() {
   port="$(port_of "$target")"
   log "run $run/$RUNS  $target: start (cpus $(cpus_of "$target"), threads $(threads_of "$target"))"
   start_target "$target" >/dev/null 2>&1 || die "failed to start $target"
-  wait_ready "$port" || { sdocker logs "okbench-$service" 2>&1 | tail -n 20 >&2; die "$target not ready"; }
+  wait_ready "$port" || { sdocker logs "scbench-$service" 2>&1 | tail -n 20 >&2; die "$target not ready"; }
   MODE_ARGS=()
   if is_cluster "$target"; then
-    wait_cluster "$target" || { sdocker logs "okbench-$service" 2>&1 | tail -n 20 >&2; die "$target: the cluster did not form"; }
+    wait_cluster "$target" || { sdocker logs "scbench-$service" 2>&1 | tail -n 20 >&2; die "$target: the cluster did not form"; }
     MODE_ARGS=(--cluster-mode)
   fi
   mkdir -p "$RESULTS_DIR/run$run/$target"
@@ -848,7 +848,7 @@ bench_target() {
   # Full INFO at the end: raw evidence for questions the CSV cannot answer
   # (e.g. Valkey's io_threaded_* counters show whether I/O threads did any work).
   resp_all "$target" INFO > "$RESULTS_DIR/run$run/$target/info_end.txt" || true
-  sdocker logs "okbench-$service" > "$RESULTS_DIR/run$run/$target/server.log" 2>&1 || true
+  sdocker logs "scbench-$service" > "$RESULTS_DIR/run$run/$target/server.log" 2>&1 || true
   scompose rm -sf "$service" >/dev/null 2>&1 || true
 }
 
@@ -888,7 +888,7 @@ cleanup
 # tools image. Its findings are warnings: they are recorded and the run goes
 # on, unless STRICT=1.
 "$BENCH_DIR/preflight.sh" "$RESULTS_DIR" || die "preflight failed"
-# Targets with a Dockerfile (overkilldb, kevy, valkey-cluster) are built here,
+# Targets with a Dockerfile (shardcoredb, kevy, valkey-cluster) are built here,
 # on the host they run on and outside any measurement; for the others this
 # does nothing.
 SERVICES=""
@@ -907,7 +907,7 @@ compose up -d client >/dev/null 2>&1 || die "failed to start client container"
 # context switches, which /proc gives as well: PERF=auto then leaves it off.
 PERF_NOTE="off (PERF=0)"
 if [ "$PERF" != 0 ]; then
-  if perf_probe="$(sdocker run --rm --privileged okbench-tools:local perf stat -x, -e "$PERF_EVENTS" -- true 2>&1)"; then
+  if perf_probe="$(sdocker run --rm --privileged scbench-tools:local perf stat -x, -e "$PERF_EVENTS" -- true 2>&1)"; then
     unsupported="$(echo "$perf_probe" | awk -F, '$1 ~ /^<not/ { printf "%s%s", (n++ ? " " : ""), $3 }')"
     case " $unsupported " in
       *" cycles "*) hardware=0 ;;

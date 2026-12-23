@@ -34,7 +34,7 @@ clock once per event-loop iteration, so expiry is accurate to about a millisecon
 
 ## INFO fields
 
-The fields that are OverkillDB's own or differ from what Redis reports under the same name.
+The fields that are ShardcoreDB's own or differ from what Redis reports under the same name.
 All figures are sums over the shards.
 
 `# Memory`:
@@ -117,4 +117,4 @@ DEL lock:{resource}
 matches) needs a compare-and-delete command, which is Future.
 
 Data is durable only up to the last [snapshot](snapshots.md), and snapshots are taken only on
-request. Do not use OverkillDB as a system of record.
+request. Do not use ShardcoreDB as a system of record.

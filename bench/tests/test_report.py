@@ -290,20 +290,20 @@ class SweepTest(unittest.TestCase):
         # 1 core: io-threads 1 is best. 2 cores: io2 wins get, io3 wins set.
         ops = {
             1: {"valkey-io1": {"get": 100.0, "set": 90.0}, "valkey-io2": {"get": 50.0, "set": 40.0},
-                "overkilldb": {"get": 300.0, "set": 250.0}},
+                "shardcoredb": {"get": 300.0, "set": 250.0}},
             2: {"valkey-io2": {"get": 220.0, "set": 150.0}, "valkey-io3": {"get": 200.0, "set": 180.0},
-                "overkilldb": {"get": 600.0, "set": 500.0}},
+                "shardcoredb": {"get": 600.0, "set": 500.0}},
         }  # fmt: skip
         for cores, targets in ops.items():
             root = Path(d) / f"cores-{cores}"
             for target, tests in targets.items():
                 for test, value in tests.items():
-                    # overkilldb at 2 cores drives the client to 75% of its CPUs.
-                    busy = target == "overkilldb" and cores == 2
+                    # shardcoredb at 2 cores drives the client to 75% of its CPUs.
+                    busy = target == "shardcoredb" and cores == 2
                     write_step(root, 1, target, test, value, server_ticks=500 * cores,
                                client_cpu_s=45.0 if busy else 12.0,
                                server_cpus="0" if cores == 1 else "0,1")  # fmt: skip
-            write_step(root, 1, "overkilldb", "get@50", 150.0 * cores, meta={
+            write_step(root, 1, "shardcoredb", "get@50", 150.0 * cores, meta={
                 "rate_pct": 50, "rate_per_conn": 1, "rate_target_ops_sec": 150 * cores,
                 "peak_ops_sec": 300 * cores})  # fmt: skip
         (Path(d) / "cores-x").mkdir()  # not a core count: ignored
@@ -323,8 +323,8 @@ class SweepTest(unittest.TestCase):
         # ops/s, server CPU in cores, ops per server-CPU-second, client CPU.
         self.assertIn("| 1 | valkey (io-threads 1) | 0 | 2 | 100 | n/a | 0.50 | 200 | 20% |  |", get)
         self.assertIn("| 2 | valkey (io-threads 2) | 0,1 | 2 | 220 | n/a | 1.00 | 220 | 20% |  |", get)
-        self.assertIn("| 1 | overkilldb | 0 | 2 | 300 | n/a | 0.50 | 600 | 20% |  |", get)
-        self.assertIn("| 2 | overkilldb | 0,1 | 2 | 600 | n/a | 1.00 | 600 | 75% | **client-bound** |", get)
+        self.assertIn("| 1 | shardcoredb | 0 | 2 | 300 | n/a | 0.50 | 600 | 20% |  |", get)
+        self.assertIn("| 2 | shardcoredb | 0,1 | 2 | 600 | n/a | 1.00 | 600 | 75% | **client-bound** |", get)
         self.assertNotIn("io-threads 3", get)
         self.assertIn("| 2 | valkey (io-threads 3) | 0,1 | 2 | 180 |", text.split("## set")[1].split("##")[0])
         io_table = text.split("## valkey: io-threads")[1]
@@ -334,7 +334,7 @@ class SweepTest(unittest.TestCase):
         self.assertIn("| 2 | 3 | 200 | 180 (best) |", io_table)
         self.assertNotIn("| 1 | 3 |", io_table)  # not measured at one core
         rate = text.split("## latency at a fixed rate")[1].split("##")[0]
-        self.assertIn("| get | 2 | overkilldb | 50% | 300 | 300 | 50% |", rate)
+        self.assertIn("| get | 2 | shardcoredb | 50% | 300 | 300 | 50% |", rate)
 
     def test_sweep_command_writes_files(self):
         with tempfile.TemporaryDirectory() as d:

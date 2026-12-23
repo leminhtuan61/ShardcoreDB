@@ -15,7 +15,7 @@ from statistics import median
 HERE = Path(__file__).resolve().parent
 PIPELINES = ["1", "16"]
 TESTS = ["get", "set", "mixed", "incr", "setnx", "overwrite"]
-CURRENT, PREVIOUS = "overkilldb", "overkilldb-previous"
+CURRENT, PREVIOUS = "shardcoredb", "shardcoredb-previous"
 TARGETS = [CURRENT, PREVIOUS, "valkey", "dragonfly"]
 SERVERS = [CURRENT, "valkey", "dragonfly"]  # the three servers; PREVIOUS is a second build of the first
 NUMERIC = ["ops_sec", "p50_ms", "p99_ms", "p999_ms", "max_ms", "rss_mb", "rss_peak_mb",
@@ -25,7 +25,13 @@ NUMERIC = ["ops_sec", "p50_ms", "p99_ms", "p999_ms", "max_ms", "rss_mb", "rss_pe
 def load(pipeline):
     with (HERE / f"pipeline-{pipeline}" / "results.csv").open(newline="") as f:
         rows = list(csv.DictReader(f))
+    # The runs predate the project's current name: the build whose name plus "-previous"
+    # is also a target is this server, under the name it had then.
+    names = {r["target"] for r in rows}
+    recorded = next(t for t in names if t + "-previous" in names)
+    renamed = {recorded: CURRENT, recorded + "-previous": PREVIOUS}
     for row in rows:
+        row["target"] = renamed.get(row["target"], row["target"])
         for field in NUMERIC:
             row[field] = float(row[field])
     return rows
@@ -155,7 +161,7 @@ def main():
     table(["", "pipeline 1, medians", "pipeline 1, highest run", "pipeline 16, medians",
            "pipeline 16, highest run"], body)  # fmt: skip
 
-    print("## overwrite: memory of the two OverkillDB builds\n")
+    print("## overwrite: memory of the two ShardcoreDB builds\n")
     body = []
     for p in PIPELINES:
         info = {}

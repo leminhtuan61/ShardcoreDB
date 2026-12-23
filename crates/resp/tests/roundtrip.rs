@@ -1,10 +1,10 @@
 //! Property tests: requests survive encoding, arbitrary fragmentation and parsing, and the
 //! parser's answer never depends on how the input was split into reads.
 
-use overkilldb_resp::{Limits, ParseError, Parsed, Parser, encode};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::Index;
+use shardcoredb_resp::{Limits, ParseError, Parsed, Parser, encode};
 
 type Command = Vec<Vec<u8>>;
 

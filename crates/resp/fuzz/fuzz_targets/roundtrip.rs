@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use overkilldb_resp::{Parsed, Parser, encode};
+use shardcoredb_resp::{Parsed, Parser, encode};
 
 fuzz_target!(|input: (Vec<Vec<Vec<u8>>>, Vec<u8>)| {
     let (commands, read_sizes) = input;

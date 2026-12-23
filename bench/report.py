@@ -730,7 +730,7 @@ def summarize_sweep(rows):
     targets = list(dict.fromkeys(r["target"] for r in rows))
     # The server of this repository first, then the others by name.
     families = sorted(dict.fromkeys(family_of(t)[0] for t in targets),
-                      key=lambda f: (f != "overkilldb", f))  # fmt: skip
+                      key=lambda f: (f != "shardcoredb", f))  # fmt: skip
     core_counts = sorted({r["cores"] for r in rows})
     seen = {r["test"] for r in rows} - LOAD_STEPS
     tests = [t for t in TEST_ORDER if t in seen] + sorted(seen - set(TEST_ORDER))

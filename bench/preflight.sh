@@ -73,7 +73,7 @@ for host in $HOSTS; do
   # The tools image is built here, on the host it runs on. Without it the
   # host cannot be inspected, which the report then says.
   rm -f "$OUT_DIR/preflight/$host.hostinfo"
-  docker_on "$host" compose -f "$COMPOSE_FILE" -p okbench build tools >"$OUT_DIR/preflight/$host.build.log" 2>&1 \
+  docker_on "$host" compose -f "$COMPOSE_FILE" -p scbench build tools >"$OUT_DIR/preflight/$host.build.log" 2>&1 \
     || log "preflight: the tools image could not be built on the $host host (see preflight/$host.build.log)"
 done
 
@@ -81,7 +81,7 @@ done
 inspect_hosts() {
   local host ok=0
   for host in $HOSTS; do
-    if docker_on "$host" run --rm -i --network host okbench-tools:local sh -s -- "$SERVER_ADDR" \
+    if docker_on "$host" run --rm -i --network host scbench-tools:local sh -s -- "$SERVER_ADDR" \
          < "$BENCH_DIR/hostinfo.sh" > "$OUT_DIR/preflight/$host.hostinfo.tmp" 2>>"$OUT_DIR/preflight/$host.build.log"; then
       mv "$OUT_DIR/preflight/$host.hostinfo.tmp" "$OUT_DIR/preflight/$host.hostinfo"
     else

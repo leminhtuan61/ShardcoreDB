@@ -17,18 +17,18 @@ the on-disk format and the command set can all change.
 | Component | Status | Where |
 |---|---|---|
 | RESP2 request parser, reply encoder, fuzz targets | Implemented | [`crates/resp`](../crates/resp/README.md) |
-| io_uring server: `PING`, `GET`, `MGET`, `SET` with options, `DEL`, handshake commands | Implemented | [`crates/overkilldb`](../crates/overkilldb) |
-| Multi-core: thread pinning, `SO_REUSEPORT`, cross-core rings, reply slots, `MGET` and `DEL` across shards | Implemented | [`crates/overkilldb`](../crates/overkilldb), [`crates/spsc`](../crates/spsc) |
+| io_uring server: `PING`, `GET`, `MGET`, `SET` with options, `DEL`, handshake commands | Implemented | [`crates/shardcoredb`](../crates/shardcoredb) |
+| Multi-core: thread pinning, `SO_REUSEPORT`, cross-core rings, reply slots, `MGET` and `DEL` across shards | Implemented | [`crates/shardcoredb`](../crates/shardcoredb), [`crates/spsc`](../crates/spsc) |
 | Per-shard storage interface (`ShardStore`) and the hash-map reference implementation (`HashMapStore`) | Implemented | [`crates/storage`](../crates/storage) |
 | Storage engine (`Engine`): log-structured item storage with in-place updates and an incremental cleaner, segmented Swiss-table index, lazy expiry | Implemented | [`crates/storage`](../crates/storage) |
-| Expiry and counter commands; incremental expiry sweep and log cleaner on the event loop; emptied log segments returned to the operating system | Implemented | [`crates/overkilldb`](../crates/overkilldb), [`crates/storage`](../crates/storage) |
+| Expiry and counter commands; incremental expiry sweep and log cleaner on the event loop; emptied log segments returned to the operating system | Implemented | [`crates/shardcoredb`](../crates/shardcoredb), [`crates/storage`](../crates/storage) |
 | Differential test against Redis | Implemented | [`docker/dev/redis-diff.sh`](../docker/dev/README.md) |
 | Benchmark harness for Redis-compatible servers | Implemented | [`bench/`](../bench/README.md) |
 | Linux development container | Implemented | [`docker/dev/`](../docker/dev/README.md) |
 | Merging emptied index segments | Planned | — |
-| Snapshots without `fork` (`BGSAVE`, `SAVE`, `LASTSAVE`) and loading at startup; `DBSIZE`, `INFO` | Implemented | [`crates/overkilldb`](../crates/overkilldb), [`crates/storage`](../crates/storage) |
-| Output buffer limits per connection: pausing clients that do not read, closing them at a hard limit | Implemented | [`crates/overkilldb`](../crates/overkilldb) |
-| Memory limit (`--max-memory`): a full shard refuses writes with `-OOM`; writes clean the log on demand before they are refused | Implemented | [`crates/overkilldb`](../crates/overkilldb), [`crates/storage`](../crates/storage) |
+| Snapshots without `fork` (`BGSAVE`, `SAVE`, `LASTSAVE`) and loading at startup; `DBSIZE`, `INFO` | Implemented | [`crates/shardcoredb`](../crates/shardcoredb), [`crates/storage`](../crates/storage) |
+| Output buffer limits per connection: pausing clients that do not read, closing them at a hard limit | Implemented | [`crates/shardcoredb`](../crates/shardcoredb) |
+| Memory limit (`--max-memory`): a full shard refuses writes with `-OOM`; writes clean the log on demand before they are refused | Implemented | [`crates/shardcoredb`](../crates/shardcoredb), [`crates/storage`](../crates/storage) |
 | Automatic snapshots, configuration file, graceful shutdown | Planned | — |
 | Write-ahead log, replication, cluster mode, eviction, more data types, transactions, RESP3, TLS and ACLs, tiering | Future | — |
 

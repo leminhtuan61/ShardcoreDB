@@ -19,12 +19,19 @@ HERE = Path(__file__).resolve().parent
 CORES = [1, 2, 4]
 TESTS = ["get", "set", "mixed", "overwrite-random"]
 CLIENT_BOUND_PCT = 70.0
+SERVER = "shardcoredb"
 NUMERIC = ["ops_sec", "p50_ms", "p99_ms", "p999_ms", "rss_mb", "server_cpu_cores",
            "client_cpu_pct", "rate_target_ops_sec"]  # fmt: skip
 
 
 def directory(cores):
     return HERE.parent / f"2026-12-23-docker-desktop-{cores}c"
+
+
+def current_name(target):
+    """The runs predate the project's current name: the target that is not Valkey is this
+    server, under the name it had then."""
+    return target if target.startswith("valkey") else SERVER
 
 
 def load(cores, kind, pipeline=None):
@@ -35,6 +42,7 @@ def load(cores, kind, pipeline=None):
         with path.open(newline="") as f:
             rows += list(csv.DictReader(f))
     for row in rows:
+        row["target"] = current_name(row["target"])
         for field in NUMERIC:
             row[field] = float(row[field]) if row.get(field) else None
     screening = [r for r in rows if r["run_id"].startswith("screen-")]
@@ -49,8 +57,8 @@ def load(cores, kind, pipeline=None):
 
 
 def order(target):
-    """OverkillDB first, then Valkey."""
-    return (target != "overkilldb", target)
+    """ShardcoreDB first, then Valkey."""
+    return (target != SERVER, target)
 
 
 def family(target):
@@ -102,7 +110,7 @@ def mark(g):
 def verdict(a, b):
     if overlap(ops(a), ops(b)):
         return "overlap"
-    return "OverkillDB" if min(ops(a)) > max(ops(b)) else "Valkey"
+    return "ShardcoreDB" if min(ops(a)) > max(ops(b)) else "Valkey"
 
 
 def throughput():
@@ -133,24 +141,24 @@ def throughput():
 
 
 def comparison():
-    print("# OverkillDB against Valkey\n")
+    print("# ShardcoreDB against Valkey\n")
     print("Ratios of medians. \"ranked\" names the faster server where the runs do not overlap.\n")
     body = []
     for pipeline in ("1", "16"):
         for cores in CORES:
             g = group(load(cores, "throughput", pipeline))
             for test in TESTS:
-                okdb = g.get((test, "overkilldb"))
-                if not okdb:
+                scdb = g.get((test, SERVER))
+                if not scdb:
                     continue
                 single = [t for (x, t) in g if x == test and family(t) == "valkey"]
                 if not single:
                     continue
                 vk = g[(test, single[0])]
-                body.append([pipeline, cores, test, rng(ops(okdb)) + mark(okdb),
+                body.append([pipeline, cores, test, rng(ops(scdb)) + mark(scdb),
                              rng(ops(vk)) + mark(vk), single[0][len("valkey-io"):],
-                             f"{median(ops(okdb)) / median(ops(vk)):.2f}", verdict(okdb, vk)])  # fmt: skip
-    table(["pipeline", "cores", "test", "overkilldb", "valkey", "io-threads", "ratio", "ranked"], body)
+                             f"{median(ops(scdb)) / median(ops(vk)):.2f}", verdict(scdb, vk)])  # fmt: skip
+    table(["pipeline", "cores", "test", SERVER, "valkey", "io-threads", "ratio", "ranked"], body)
 
 
 def latency():
@@ -184,6 +192,7 @@ def info_memory(cores, pipeline):
     for path in sorted(directory(cores).glob(f"main-*-p{pipeline}*/info-memory.txt")):
         for line in path.read_text().splitlines():
             run, target, step, when, _node, *fields = line.split()
+            target = current_name(target)
             values = dict(f.split(":", 1) for f in fields)
             per_run[(target, step, when, path.parent.name, run)] += int(values["used_memory"]) / 2**20
     out = defaultdict(list)

@@ -1,6 +1,6 @@
 [package]
-name = "overkilldb-storage"
-description = "Per-shard storage for OverkillDB: the store API and its implementations"
+name = "shardcoredb-storage"
+description = "Per-shard storage for ShardcoreDB: the store API and its implementations"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

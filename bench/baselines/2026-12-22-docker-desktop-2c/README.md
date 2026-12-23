@@ -1,6 +1,6 @@
 # 2026-12-22-docker-desktop-2c
 
-Preliminary run of OverkillDB with the log-structured storage engine, of the last build
+Preliminary run of ShardcoreDB with the log-structured storage engine, of the last build
 with the previous, slab-based engine, and of Valkey and Dragonfly, on 2 server cores, on a
 MacBook (Apple M1 Pro) inside the Docker Desktop Linux VM. It was the source of the tables
 under "Preliminary results, 2026-12-22" in `docs/benchmarks.md` and in the top-level README,
@@ -10,8 +10,8 @@ and `git show 6a1ebfd:docs/benchmarks.md` prints that earlier text.
 
 | Target in `results.csv` | What it is |
 |---|---|
-| `overkilldb` | OverkillDB with the log-structured storage engine: `crates/` of `main` at `602316cc`, unchanged since merge `ef1ab153` |
-| `overkilldb-previous` | OverkillDB with the previous, slab-based storage engine: `main` at `970aa877`, the last commit before that merge |
+| `shardcoredb` | ShardcoreDB with the log-structured storage engine: `crates/` of `main` at `602316cc`, unchanged since merge `ef1ab153` |
+| `shardcoredb-previous` | ShardcoreDB with the previous, slab-based storage engine: `main` at `970aa877`, the last commit before that merge |
 | `valkey` | Valkey 9.2.2 |
 | `dragonfly` | Dragonfly v2.2.1 |
 
@@ -22,7 +22,7 @@ and `git show 6a1ebfd:docs/benchmarks.md` prints that earlier text.
 | `<dir>/results.csv` | one row per invocation and step (the load and the test), in the format `report.py` writes |
 | `<dir>/summary.md` | the harness report over those rows: median over the runs and spread |
 | `<dir>/env.txt` | kernel, Docker, image digests and parameters once, then for every invocation its time, the harness commit, the load average and container CPU at its start and end, and the swap the host had in use |
-| `<dir>/info-memory.txt` | `INFO memory` of the two OverkillDB builds before and after every step: one line per reply, the fields as the server sent them, without `used_memory_human` |
+| `<dir>/info-memory.txt` | `INFO memory` of the two ShardcoreDB builds before and after every step: one line per reply, the fields as the server sent them, without `used_memory_human` |
 | `tables.py` | prints every published table from the files above |
 
 ## Reproducing the published numbers from these files
@@ -52,24 +52,24 @@ Three figures in the text are not printed by the script:
 
 ## How the two builds were made
 
-Both builds come from the same Dockerfile, [`bench/overkilldb.Dockerfile`](../../overkilldb.Dockerfile)
-(`cargo build --release --locked -p overkilldb` in `rust:1-bookworm`), which `run.sh` builds
+Both builds come from the same Dockerfile, [`bench/shardcoredb.Dockerfile`](../../shardcoredb.Dockerfile)
+(`cargo build --release --locked -p shardcoredb` in `rust:1-bookworm`), which `run.sh` builds
 from the checkout it is run in:
 
-- `overkilldb`: `run.sh` invoked in a checkout of the harness commit `5e7025c9`, which is
+- `shardcoredb`: `run.sh` invoked in a checkout of the harness commit `5e7025c9`, which is
   `main` at `602316cc` plus the `overwrite` test in `bench/`. Its `crates/`, `Cargo.toml` and
   `Cargo.lock` are those of `main`.
-- `overkilldb-previous`: `run.sh` invoked in a second checkout, a git worktree of `970aa877`
+- `shardcoredb-previous`: `run.sh` invoked in a second checkout, a git worktree of `970aa877`
   whose `bench/` directory was replaced by the one of `5e7025c9`. The server is built from
   the `crates/` of `970aa877`; the harness, the Dockerfile, the compose file and the client
   are the same files as for the other three rows.
 
 ```sh
-git worktree add --detach ../overkilldb-970aa877 970aa877
-rsync -a --delete --exclude results bench/ ../overkilldb-970aa877/bench/
+git worktree add --detach ../shardcoredb-970aa877 970aa877
+rsync -a --delete --exclude results bench/ ../shardcoredb-970aa877/bench/
 ```
 
-Both images are tagged `okbench-overkilldb:local` in turn. `env.txt` lists the image id of
+Both images are tagged `scbench-shardcoredb:local` in turn. `env.txt` lists the image id of
 each build, and the `source` line of every invocation is the commit of the checkout it ran
 in: `5e7025c9…` or `970aa877…`.
 
@@ -85,8 +85,8 @@ for pipeline in 1 16; do
     for run in 1 2 3; do
       for row in log slab valkey dragonfly; do
         case $row in
-          log)  dir=.;                      target=overkilldb ;;
-          slab) dir=../overkilldb-970aa877; target=overkilldb ;;
+          log)  dir=.;                      target=shardcoredb ;;
+          slab) dir=../shardcoredb-970aa877; target=shardcoredb ;;
           *)    dir=.;                      target=$row ;;
         esac
         (cd $dir && TARGETS=$target RUNS=1 TESTS=$test PIPELINE=$pipeline DURATION=$duration \
@@ -97,7 +97,7 @@ for pipeline in 1 16; do
 done
 ```
 
-So within a test the two OverkillDB builds alternate (log, slab, then the other two servers,
+So within a test the two ShardcoreDB builds alternate (log, slab, then the other two servers,
 then log again), about one minute apart, and a slow change of the machine reaches all four
 rows of a test alike. The whole sequence ran under `caffeinate -s -i`, from 14:20 to 16:32
 UTC, without waiting for an idle machine.
@@ -109,9 +109,9 @@ UTC, without waiting for an idle machine.
   `run_id` column names the invocation (`p16-set-r2-valkey` is run 2 of `set` on `valkey` at
   pipeline 16). The `run` column is 1 in every row, because every invocation had `RUNS=1`,
   and the line "72 run(s)" at the top of a `summary.md` counts invocations.
-- **The previous build is renamed.** Both builds ran under the target name `overkilldb`. So
+- **The previous build is renamed.** Both builds ran under the target name `shardcoredb`. So
   that one table can hold both, the rows of the invocations whose `run_id` ends in `-slab`
-  have the target `overkilldb-previous`. Nothing else was edited.
+  have the target `shardcoredb-previous`. Nothing else was edited.
 - `summary.md` was produced from those rows by `summarize()` in `report.py`. Its header
   gives the 32-byte value of the load; the `overwrite` test uses other sizes, which are in
   the `value_bytes` column. The sentence of the header about thread settings names only

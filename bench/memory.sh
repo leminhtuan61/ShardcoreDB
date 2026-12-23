@@ -22,7 +22,7 @@ BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="$BENCH_DIR/docker-compose.yml"
 
 # ---- knobs (override via environment) ---------------------------------------
-TARGETS="${TARGETS:-overkilldb valkey dragonfly}"
+TARGETS="${TARGETS:-shardcoredb valkey dragonfly}"
 PARTS="${PARTS:-static pipeline churn}"
 REPS="${REPS:-2}"                         # repeats of every cell; >=2 to report a spread
 KEY_COUNTS="${KEY_COUNTS:-1000000 4000000}"
@@ -114,14 +114,14 @@ export SERVER_CPUS CLIENT_CPUS SINGLE_CPU
 export REDIS_IO_THREADS="${REDIS_IO_THREADS:-$((SERVER_NCPU + 1))}"
 export VALKEY_IO_THREADS="${VALKEY_IO_THREADS:-$SERVER_NCPU}"
 export DRAGONFLY_THREADS="${DRAGONFLY_THREADS:-$SERVER_NCPU}"
-export OVERKILLDB_THREADS="${OVERKILLDB_THREADS:-$SERVER_NCPU}"
+export SHARDCOREDB_THREADS="${SHARDCOREDB_THREADS:-$SERVER_NCPU}"
 export KEVY_THREADS="${KEVY_THREADS:-$SERVER_NCPU}"
 
 RESULTS_DIR="$BENCH_DIR/results/$RUN_ID"
 export RESULTS_DIR
 mkdir -p "$RESULTS_DIR/mem"
 
-compose() { docker compose -f "$COMPOSE_FILE" -p okbench "$@"; }
+compose() { docker compose -f "$COMPOSE_FILE" -p scbench "$@"; }
 
 port_of() {
   case "$1" in
@@ -129,7 +129,7 @@ port_of() {
     valkey) echo 7380 ;;
     dragonfly) echo 7381 ;;
     redis-1t) echo 7382 ;;
-    overkilldb) echo 7383 ;;
+    shardcoredb) echo 7383 ;;
     kevy) echo 7384 ;;
     *) die "unknown target '$1' (add it to docker-compose.yml and port_of)" ;;
   esac
@@ -141,7 +141,7 @@ threads_of() {
     redis) echo "$REDIS_IO_THREADS" ;;
     valkey) echo "$VALKEY_IO_THREADS" ;;
     dragonfly) echo "$DRAGONFLY_THREADS" ;;
-    overkilldb) echo "$OVERKILLDB_THREADS" ;;
+    shardcoredb) echo "$SHARDCOREDB_THREADS" ;;
     kevy) echo "$KEVY_THREADS" ;;
   esac
 }
@@ -168,7 +168,7 @@ trap 'exit 130' INT TERM
 # waited for (at most $3 seconds, default 20) instead of being cut off.
 resp() {
   local port="$1" cmd="$2" wait="${3:-20}"
-  docker exec okbench-client bash -c '
+  docker exec scbench-client bash -c '
     exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 1
     printf "%s\r\nPING\r\n" "$2" >&3
     timeout "$3" sed "/^+PONG/q" <&3' _ "$port" "$cmd" "$wait" 2>/dev/null | tr -d '\r' | sed '$d'
@@ -177,7 +177,7 @@ resp() {
 wait_ready() {
   local port="$1" reply
   for _ in $(seq 1 100); do
-    reply="$(docker exec okbench-client bash -c '
+    reply="$(docker exec scbench-client bash -c '
         exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 1
         printf "PING\r\n" >&3
         timeout 2 head -c 5 <&3' _ "$port" 2>/dev/null || true)"
@@ -198,7 +198,7 @@ wait_ready() {
 WINDOW=16
 window_send() {
   local port="$1" stream="$2" reply_bytes="$3" replies="$4" batches="${5:-}"
-  docker exec -e LC_ALL=C --user "$(id -u):$(id -g)" okbench-client bash -c '
+  docker exec -e LC_ALL=C --user "$(id -u):$(id -g)" scbench-client bash -c '
     exec 3<>"/dev/tcp/127.0.0.1/$1" 4<"/out/$2" || exit 1
     if [ -n "$6" ]; then
       while read -r bytes count; do
@@ -221,7 +221,7 @@ window_send() {
 # floods the server, so it is only used where nothing is measured afterwards.
 flood_send() {
   local port="$1" stream="$2" replies="$3"
-  docker exec -e LC_ALL=C --user "$(id -u):$(id -g)" okbench-client bash -c '
+  docker exec -e LC_ALL=C --user "$(id -u):$(id -g)" scbench-client bash -c '
     exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 1
     { cat "/out/$2"; printf "PING\r\n"; } >&3 &
     timeout 900 sed "/^+PONG/q" <&3 > "/out/$3" || exit 1
@@ -229,13 +229,13 @@ flood_send() {
 }
 
 # Processes that count as "the server" inside a target's container.
-SERVER_COMMS='redis-server|valkey-server|dragonfly|overkilldb|kevy'
+SERVER_COMMS='redis-server|valkey-server|dragonfly|shardcoredb|kevy'
 
 # RSS (with its anonymous, file and shared parts) and peak RSS of the server,
 # from /proc inside its container.
 server_snapshot() {
   local target="$1" out="$2"
-  docker exec "okbench-$target" sh -c '
+  docker exec "scbench-$target" sh -c '
     for d in /proc/[0-9]*; do
       read -r comm < "$d/comm" 2>/dev/null || continue
       case "$comm" in
@@ -247,7 +247,7 @@ server_snapshot() {
 }
 
 rss_kb() {
-  docker exec "okbench-$1" sh -c '
+  docker exec "scbench-$1" sh -c '
     for d in /proc/[0-9]*; do
       read -r comm < "$d/comm" 2>/dev/null || continue
       case "$comm" in
@@ -257,7 +257,7 @@ rss_kb() {
 }
 
 vm_available_mb() {
-  docker exec okbench-client awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo
+  docker exec scbench-client awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo
 }
 
 # Mean value size of a cell's value spec, in bytes (exact for the mixed list).
@@ -316,8 +316,8 @@ write_env() {
     echo "docker_ncpu=$NCPU"
     echo "docker_mem_bytes=$(docker info --format '{{.MemTotal}}')"
     echo "host_cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- || echo unknown)"
-    echo "thp=$(docker exec okbench-client cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo unknown)"
-    echo "memtier=$(docker exec okbench-client memtier_benchmark --version | head -n 1)"
+    echo "thp=$(docker exec scbench-client cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo unknown)"
+    echo "memtier=$(docker exec scbench-client memtier_benchmark --version | head -n 1)"
     echo "server_cpus=$SERVER_CPUS client_cpus=$CLIENT_CPUS"
     echo "targets: $TARGETS"
     echo "parts: $PARTS (repeats=$REPS)"
@@ -366,8 +366,8 @@ start_server() {
   local server="$1" dir="$2" start_cmd="$3" port reply
   port="$(port_of "$server")"
   compose up -d "$server" >/dev/null 2>&1 || die "failed to start $server"
-  wait_ready "$port" || { docker logs "okbench-$server" 2>&1 | tail -n 20 >&2; die "$server not ready"; }
-  echo "$server: $(docker inspect --format '{{.Config.Image}} {{json .Config.Cmd}}' "okbench-$server")" \
+  wait_ready "$port" || { docker logs "scbench-$server" 2>&1 | tail -n 20 >&2; die "$server not ready"; }
+  echo "$server: $(docker inspect --format '{{.Config.Image}} {{json .Config.Cmd}}' "scbench-$server")" \
     >> "$RESULTS_DIR/mem/server-commands.txt"
   if [ -n "$start_cmd" ]; then
     reply="$(resp "$port" "$start_cmd" | head -n 1)"
@@ -379,7 +379,7 @@ start_server() {
 
 stop_server() {
   local server="$1" dir="$2"
-  docker logs "okbench-$server" > "$dir/server.log" 2>&1 || true
+  docker logs "scbench-$server" > "$dir/server.log" 2>&1 || true
   compose rm -sf "$server" >/dev/null 2>&1 || true
 }
 
@@ -412,7 +412,7 @@ load_keys() {
   if [ "$ttl" = ttl ]; then cmd="SET __key__ __data__ EX $TTL_SECONDS"; else cmd="SET __key__ __data__"; fi
   if [ "$VALUE_CONTENT" = random ]; then content_arg="--random-data"; fi
   mkdir -p "$RESULTS_DIR/$rel/$step"
-  if ! docker exec --user "$(id -u):$(id -g)" okbench-client bash -c '
+  if ! docker exec --user "$(id -u):$(id -g)" scbench-client bash -c '
       out="/out/$1"; shift
       memtier_benchmark "$@" --json-out-file="$out/memtier.json" > "$out/memtier.log" 2>&1' _ "$rel/$step" \
       --server=127.0.0.1 --port="$port" --protocol=redis \
@@ -461,7 +461,7 @@ part=$part
 cell=$cell
 target=$label
 server=$server
-image=$(docker inspect --format '{{.Config.Image}}' "okbench-$server")
+image=$(docker inspect --format '{{.Config.Image}}' "scbench-$server")
 rep=$rep
 keys=$keys
 key_bytes=$KEY_BYTES
@@ -479,7 +479,7 @@ EOF
 }
 
 note_cell() {
-  echo "$(date -u +%H:%M:%SZ) $1: $2; other containers: $(docker ps --format '{{.Names}}' | grep -v '^okbench-' | tr '\n' ' ')" \
+  echo "$(date -u +%H:%M:%SZ) $1: $2; other containers: $(docker ps --format '{{.Names}}' | grep -v '^scbench-' | tr '\n' ' ')" \
     >> "$RESULTS_DIR/mem/cells.txt"
 }
 
@@ -494,7 +494,7 @@ run_cell() {
   if ! (CELL_DIR="$dir"; "$@"); then
     [ -f "$dir/failed" ] || echo "interrupted" > "$dir/failed"
     log "FAILED: ${dir#"$RESULTS_DIR"/mem/}: $(cat "$dir/failed")"
-    docker logs "okbench-$server" > "$dir/server-at-failure.log" 2>&1 || true
+    docker logs "scbench-$server" > "$dir/server-at-failure.log" 2>&1 || true
     compose rm -sf "$server" >/dev/null 2>&1 || true
   fi
 }

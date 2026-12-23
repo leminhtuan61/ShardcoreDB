@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Differential test: runs the same random command stream on Redis and on
-# OverkillDB and compares every reply. See README.md in this directory.
+# ShardcoreDB and compares every reply. See README.md in this directory.
 #
 #   docker/dev/redis-diff.sh                               # 100000 commands, random seed
 #   COMMANDS=10000000 SEED=1 docker/dev/redis-diff.sh
@@ -14,13 +14,13 @@
 #   COMMANDS     number of commands [default: 100000]
 #   SEED         seed of the command stream [default: taken from the clock;
 #                the program prints the one it used]
-#   THREADS      threads of the OverkillDB server [default: 4]
-#   SERVER_ARGS  more options for the OverkillDB server, separated by blanks
+#   THREADS      threads of the ShardcoreDB server [default: 4]
+#   SERVER_ARGS  more options for the ShardcoreDB server, separated by blanks
 #                (optional), e.g. "--output-buffer-limit 64"
 #   REDIS_IMAGE  the Redis to compare with [default: the pinned one below]
 set -euo pipefail
 
-# The Redis version OverkillDB is compared with. Replies are compared byte
+# The Redis version ShardcoreDB is compared with. Replies are compared byte
 # for byte, error messages included, so this is pinned to an exact release.
 redis_image="${REDIS_IMAGE:-redis:8.12.2}"
 commands="${COMMANDS:-100000}"
@@ -30,7 +30,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here/../.."
 
 if [[ "${1:-}" != "--inner" ]]; then
-  container="overkilldb-redis-diff-$$"
+  container="shardcoredb-redis-diff-$$"
   cleanup() { docker rm --force "$container" >/dev/null 2>&1 || true; }
   trap cleanup EXIT
   redis=(redis-server --save "" --appendonly no)
@@ -51,12 +51,12 @@ fi
 # From here on: where the server can run, with Redis reachable at REDIS_ADDR.
 redis_addr="${REDIS_ADDR:-127.0.0.1:6379}"
 
-cargo build --release --package overkilldb --bin overkilldb --example redis_diff
+cargo build --release --package shardcoredb --bin shardcoredb --example redis_diff
 target_dir="$(cargo metadata --format-version 1 --no-deps | sed -E 's/.*"target_directory":"([^"]+)".*/\1/')"
 
 log="$(mktemp)"
 read -r -a server_args <<<"${SERVER_ARGS:-}"
-"$target_dir/release/overkilldb" --port 0 --threads "$threads" "${server_args[@]}" >"$log" &
+"$target_dir/release/shardcoredb" --port 0 --threads "$threads" "${server_args[@]}" >"$log" &
 server_pid=$!
 trap 'kill "$server_pid" 2>/dev/null || true; rm -f "$log"' EXIT
 
@@ -66,7 +66,7 @@ for _ in $(seq 100); do
   kill -0 "$server_pid" 2>/dev/null || { echo "the server failed to start" >&2; exit 1; }
   sleep 0.05
 done
-overkilldb_addr="$(awk '{print $NF; exit}' "$log")"
+shardcoredb_addr="$(awk '{print $NF; exit}' "$log")"
 
 # Redis may still be starting.
 for _ in $(seq 100); do
@@ -74,7 +74,7 @@ for _ in $(seq 100); do
   sleep 0.1
 done
 
-args=(--redis "$redis_addr" --overkilldb "$overkilldb_addr" --commands "$commands")
+args=(--redis "$redis_addr" --shardcoredb "$shardcoredb_addr" --commands "$commands")
 [[ -n "${SEED:-}" ]] && args+=(--seed "$SEED")
 [[ -n "${REDIS_VERSION:-}" ]] && args+=(--redis-version "$REDIS_VERSION")
 "$target_dir/release/examples/redis_diff" "${args[@]}"

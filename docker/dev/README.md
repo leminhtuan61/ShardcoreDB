@@ -9,10 +9,10 @@ with Miri, `redis-cli` and Go.
 
 ```sh
 docker/dev/run.sh                              # interactive shell in /work (the repository)
-docker/dev/run.sh cargo test -p overkilldb     # unit and integration tests
-docker/dev/run.sh cargo +nightly miri test -p overkilldb --lib bufring
-docker/dev/run.sh cargo +nightly miri test -p overkilldb-spsc --lib
-docker/dev/run.sh crates/overkilldb/tests/clients/run.sh   # redis-cli and go-redis checks
+docker/dev/run.sh cargo test -p shardcoredb     # unit and integration tests
+docker/dev/run.sh cargo +nightly miri test -p shardcoredb --lib bufring
+docker/dev/run.sh cargo +nightly miri test -p shardcoredb-spsc --lib
+docker/dev/run.sh crates/shardcoredb/tests/clients/run.sh   # redis-cli and go-redis checks
 docker/dev/redis-diff.sh                       # compare replies with Redis (run on the host)
 make check-linux                               # all checks of the workspace, from the host
 ```
@@ -21,7 +21,7 @@ To reach the server from the host, publish its port and listen on all interfaces
 container (the port is forwarded to `127.0.0.1` on the host only):
 
 ```sh
-PUBLISH=6379 docker/dev/run.sh cargo run --release -p overkilldb -- --bind 0.0.0.0
+PUBLISH=6379 docker/dev/run.sh cargo run --release -p shardcoredb -- --bind 0.0.0.0
 redis-cli -p 6379 ping        # on the host
 ```
 
@@ -29,14 +29,14 @@ To point another container at it, give the server's container a name and share i
 namespace:
 
 ```sh
-NAME=overkilldb-dev docker/dev/run.sh cargo run --release -p overkilldb
-docker run --rm --network container:overkilldb-dev redislabs/memtier_benchmark:2.6.2 \
+NAME=shardcoredb-dev docker/dev/run.sh cargo run --release -p shardcoredb
+docker run --rm --network container:shardcoredb-dev redislabs/memtier_benchmark:2.6.2 \
   --server 127.0.0.1 --port 6379 --protocol redis --test-time 10
 ```
 
 ## Comparing with Redis
 
-`redis-diff.sh` runs one random command stream on Redis and on OverkillDB and compares
+`redis-diff.sh` runs one random command stream on Redis and on ShardcoreDB and compares
 every reply: values, integers and error messages, byte for byte.
 
 ```sh
@@ -51,7 +51,7 @@ the test program are built and run on the host; on macOS they run in the develop
 container, which shares the network and the clock of the Redis container.
 
 The test program is
-[`examples/redis_diff.rs`](../../crates/overkilldb/examples/redis_diff.rs):
+[`examples/redis_diff.rs`](../../crates/shardcoredb/examples/redis_diff.rs):
 
 - The stream follows from the seed alone, and the program prints the seed it used. It covers
   `GET`, `MGET`, `SET` with all its options, `SETEX`, `PSETEX`, `DEL`, `EXISTS`, `INCR`,
@@ -59,7 +59,7 @@ The test program is
   `PERSIST` and `DBSIZE`, well-formed and malformed, on 32 keys, so that commands hit the
   same keys all the time.
 - Commands go out in pipelines of random length over several connections, one pipeline at a
-  time, so both servers execute the same sequence. OverkillDB runs with 4 threads: most
+  time, so both servers execute the same sequence. ShardcoreDB runs with 4 threads: most
   commands cross to another thread and multi-key commands are gathered from several.
 - Time limits are either far away, long gone, or a few milliseconds long. The short ones
   run out during the test: the program waits for a key's deadline to pass before it sends
@@ -82,8 +82,8 @@ After the totals the summary has three parts:
 - `replies not held against the servers`: the replies that were not compared, by command and
   by the kind of reply each server gave (`error`, `nil`, `status`, `value`, `integer < 0`,
   `integer 0`, `integer > 0`, `array`), with how many of them differed. A row
-  `SET  nil  status` means Redis answered nil where OverkillDB answered `+OK`: Redis saw the
-  key, OverkillDB saw it gone. Both directions of a race should show up; a row with one
+  `SET  nil  status` means Redis answered nil where ShardcoreDB answered `+OK`: Redis saw the
+  key, ShardcoreDB saw it gone. Both directions of a race should show up; a row with one
   direction only, on a long run, is worth a look.
 - `batch round trip`: how long a pipeline took from the first byte sent to the last reply
   read on both servers (p50, p99, max). It shows whether a run had stalls, and is not a
@@ -109,7 +109,7 @@ How it works:
 - The server runs with `THREADS` threads (default 2), pinned to the first cores it may use,
   and with `--exact-queue-size`, so that it never runs with smaller io_uring queues than
   intended. A fresh server is started for every run.
-- The load generator is [`examples/hop_cost.rs`](../../crates/overkilldb/examples/hop_cost.rs),
+- The load generator is [`examples/hop_cost.rs`](../../crates/shardcoredb/examples/hop_cost.rs),
   confined with `taskset` to the remaining cores. It asks the server which thread each
   connection landed on (`DEBUG CORE`) and which shard candidate keys belong to
   (`DEBUG SHARD key`), reconnects until every server thread has the same number of
@@ -140,8 +140,8 @@ Notes:
   profile of recent Docker releases blocks the io_uring system calls; without the option the
   server exits with "cannot set up io_uring: Operation not permitted" and the integration
   tests report themselves as skipped.
-- Build output goes to the `overkilldb-dev-target` volume (`/target` in the container), so
-  Linux artifacts never mix with the host's `target/`. Remove the `overkilldb-dev-*` volumes
+- Build output goes to the `shardcoredb-dev-target` volume (`/target` in the container), so
+  Linux artifacts never mix with the host's `target/`. Remove the `shardcoredb-dev-*` volumes
   to start from scratch.
 - The container is for correctness work. Timings measured inside a desktop VM say little
   about the server.

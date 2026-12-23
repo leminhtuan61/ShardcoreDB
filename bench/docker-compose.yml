@@ -1,4 +1,4 @@
-# Targets + load generator for the OverkillDB benchmark harness.
+# Targets + load generator for the ShardcoreDB benchmark harness.
 #
 # Driven by bench/run.sh, which exports the variables below. Servers are started
 # ONE AT A TIME (never concurrently), each pinned to SERVER_CPUS; the memtier
@@ -31,22 +31,22 @@ x-server: &server
     memlock: -1        # Dragonfly's io_uring needs locked memory; harmless for the others
   stop_grace_period: 5s
   # Recent Docker releases block the io_uring system calls in the default
-  # seccomp profile. OverkillDB cannot start without them, and Dragonfly and
+  # seccomp profile. ShardcoreDB cannot start without them, and Dragonfly and
   # kevy would silently fall back to epoll.
   security_opt:
     - seccomp=unconfined
 
 services:
-  # OverkillDB, built from this checkout (release profile).
-  overkilldb:
+  # ShardcoreDB, built from this checkout (release profile).
+  shardcoredb:
     <<: *server
     build:
       context: ..
-      dockerfile: bench/overkilldb.Dockerfile
-    image: okbench-overkilldb:local
-    container_name: okbench-overkilldb
+      dockerfile: bench/shardcoredb.Dockerfile
+    image: scbench-shardcoredb:local
+    container_name: scbench-shardcoredb
     command:
-      - overkilldb
+      - shardcoredb
       - --port
       - "7383"
       - --bind
@@ -54,7 +54,7 @@ services:
       # One thread, and so one shard, per pinned core. The server pins each
       # thread to one core of its cpuset.
       - --threads
-      - "${OVERKILLDB_THREADS:-2}"
+      - "${SHARDCOREDB_THREADS:-2}"
       # Refuse to start with smaller io_uring queues than preferred: that
       # would change batching between runs without anyone noticing.
       - --exact-queue-size
@@ -62,7 +62,7 @@ services:
   redis:
     <<: *server
     image: redis:8.12.2
-    container_name: okbench-redis
+    container_name: scbench-redis
     command:
       - redis-server
       - --port
@@ -99,7 +99,7 @@ services:
   redis-1t:
     <<: *server
     image: redis:8.12.2
-    container_name: okbench-redis-1t
+    container_name: scbench-redis-1t
     cpuset: "${SINGLE_CPU:-0}"
     command:
       - redis-server
@@ -123,7 +123,7 @@ services:
   valkey:
     <<: *server
     image: valkey/valkey:9.2.2
-    container_name: okbench-valkey
+    container_name: scbench-valkey
     command:
       - valkey-server
       - --port
@@ -151,7 +151,7 @@ services:
   dragonfly:
     <<: *server
     image: docker.dragonflydb.io/dragonflydb/dragonfly:v2.2.1
-    container_name: okbench-dragonfly
+    container_name: scbench-dragonfly
     command:
       - dragonfly
       - --logtostderr
@@ -178,8 +178,8 @@ services:
       dockerfile: valkey-cluster.Dockerfile
       args:
         VALKEY_VERSION: "9.2.2"
-    image: okbench-valkey-cluster:9.2.2
-    container_name: okbench-valkey-cluster
+    image: scbench-valkey-cluster:9.2.2
+    container_name: scbench-valkey-cluster
     environment:
       # The CPUs of the server cpuset, one process each.
       CLUSTER_CPUS: "${VALKEY_CLUSTER_CPUS:-0 1}"
@@ -195,8 +195,8 @@ services:
       dockerfile: kevy.Dockerfile
       args:
         KEVY_VERSION: "6.0.0"
-    image: okbench-kevy:6.0.0
-    container_name: okbench-kevy
+    image: scbench-kevy:6.0.0
+    container_name: scbench-kevy
     working_dir: /tmp
     command:
       - kevy
@@ -217,7 +217,7 @@ services:
   # landing inside a measurement.
   client:
     image: redislabs/memtier_benchmark:2.6.2
-    container_name: okbench-client
+    container_name: scbench-client
     network_mode: host
     cpuset: "${CLIENT_CPUS:-2-7}"
     entrypoint: ["sleep", "infinity"]
@@ -233,8 +233,8 @@ services:
     build:
       context: .
       dockerfile: tools.Dockerfile
-    image: okbench-tools:local
-    container_name: okbench-tools
+    image: scbench-tools:local
+    container_name: scbench-tools
     network_mode: host
     entrypoint: ["sleep", "infinity"]
     stop_grace_period: 1s

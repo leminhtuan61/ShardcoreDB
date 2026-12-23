@@ -7,7 +7,7 @@ there has been none). At startup the server loads the snapshot it finds in the d
 There is no automatic save: run `BGSAVE` when you want one. Only one snapshot runs at a time.
 
 ```sh
-cargo run --release -p overkilldb -- --snapshot-dir /var/lib/overkilldb
+cargo run --release -p shardcoredb -- --snapshot-dir /var/lib/shardcoredb
 redis-cli bgsave
 redis-cli info persistence
 ```
@@ -31,7 +31,7 @@ A snapshot is one file per thread plus `snapshot.manifest`. A new snapshot
 replaces the old one atomically, so a crash while saving leaves the previous snapshot in
 place. Files carry checksums; the server refuses to start on a damaged or incomplete
 snapshot rather than load part of it, and names the file in the error. A snapshot can be
-loaded by a server with a different `--threads`. The format is OverkillDB's own, not RDB.
+loaded by a server with a different `--threads`. The format is ShardcoreDB's own, not RDB.
 
 Differences from Redis and other limits are listed under [Limitations](limitations.md); the
 design is under [Architecture](architecture.md#snapshot-without-fork).

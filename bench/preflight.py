@@ -29,7 +29,7 @@ MIN_NIC_MBPS = 10000
 
 # Containers the harness starts with `docker run` instead of compose: the perf
 # container of run.sh.
-EXTRA_CONTAINERS = ("okbench-perf",)
+EXTRA_CONTAINERS = ("scbench-perf",)
 
 
 def parse_cpuset(text):

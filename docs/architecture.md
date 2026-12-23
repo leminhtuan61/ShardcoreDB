@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the **target design** of OverkillDB, component by component. Parts
+This document describes the **target design** of ShardcoreDB, component by component. Parts
 of it are not built yet: every component carries a status label, and designs that are still
 proposals are marked as planned designs. The labels are defined in
 [Status and roadmap](roadmap.md#status-labels).
@@ -158,7 +158,7 @@ system-call wrappers and the SPSC ring (tested under Miri).
 
 *Status: Implemented.*
 
-[`overkilldb-resp`](../crates/resp/README.md) is an incremental, stateless, zero-copy RESP2
+[`shardcoredb-resp`](../crates/resp/README.md) is an incremental, stateless, zero-copy RESP2
 request parser plus a reply encoder.
 
 - `parser.parse(&buf[pos..])` returns a complete `Request` whose arguments are slices of the
