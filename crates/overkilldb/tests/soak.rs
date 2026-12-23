@@ -50,9 +50,8 @@
 //!   the cleaner's counters never go down.
 //! - Once the cleaner has cleaned its first segment, the dead bytes it can
 //!   reclaim (`log_dead_closed_bytes`) stay below [`MAX_DEAD_SHARE`] of the
-//!   log in the first three phases, where the cleaner keeps up, and below
-//!   [`MAX_DEAD_SHARE_IN_BURSTS`] in the fourth, where it cannot and the
-//!   memory limit is what bounds the garbage.
+//!   log while the clients write; the highest share of every phase is
+//!   printed.
 //! - Between phases the clients pause (a checkpoint): `DBSIZE` and
 //!   `log_live_bytes` must then equal the model's number of keys and the
 //!   bytes of its items exactly, and the idle cleaner must bring the
@@ -122,17 +121,26 @@ const ITEM_HEADER: usize = 8;
 const CLOCK_SLACK_MS: u64 = 1_000;
 
 /// The most the reclaimable dead bytes (`log_dead_closed_bytes`) may be, as
-/// a share of the bytes the log holds, once the cleaner has started, in
-/// the phases without bursts. The cleaner starts at a fifth; the highest
-/// share seen in runs of 30 minutes on 2 and on 4 threads and of 10 minutes
-/// on 1 was 0.33.
-const MAX_DEAD_SHARE: f64 = 0.60;
-/// The same during bursts, when the log fills up to the limit with garbage
-/// and the writes wait for the cleaner: all of the limit but what is alive
-/// (a sixth of it, with these clients) can be dead then. The highest share
-/// seen in the same runs was 0.82, on 1 thread, where a whole burst is
-/// executed between two steps of the cleaner; 0.45 on 2 and 4 threads.
-const MAX_DEAD_SHARE_IN_BURSTS: f64 = 0.92;
+/// a share of the bytes the log holds, once the cleaner has started and
+/// while the clients are writing.
+///
+/// The cleaner starts at a fifth, but its regular step is fixed and the
+/// garbage the clients produce is not, so what bounds the garbage under
+/// load is the memory limit, at which writes wait for the cleaner: all of
+/// the limit but what is alive can be dead then. How close a run gets
+/// depends on the machine. In runs of 30 minutes on 2 and on 4 threads and
+/// of 10 minutes on 1, on 8 cores, the share stayed below 0.33 outside the
+/// bursts and reached 0.45 in them, and 0.82 on 1 thread, where a whole
+/// burst is executed between two steps of the cleaner; on a machine with
+/// 4 cores the single thread reached 0.67 outside the bursts as well.
+///
+/// The bound is what a log at the limit allows: of a shard's 30 or so
+/// segments, two are open and nearly three hold the live keys of the mixed
+/// phase, so at most 0.85 of it can be dead in closed segments. More than
+/// 0.90 means the figures are wrong or the limit does not hold. The bound
+/// that does not depend on the load is the one at rest: at every
+/// checkpoint the cleaner must get below its threshold.
+const MAX_DEAD_SHARE: f64 = 0.90;
 /// What the median resident memory of the last cycle of the phases may
 /// exceed that of the cycle in the middle of the run by, per server
 /// thread. In the long runs memory rose for the first 12 minutes at most
@@ -969,12 +977,8 @@ impl Monitor {
                 // cleaner finish; `phase` only changes after that.
                 let phase = shared.phase.load(Ordering::SeqCst);
                 seen.max_dead_share[phase] = seen.max_dead_share[phase].max(share);
-                let bound = match PHASES[phase] {
-                    Phase::Burst => MAX_DEAD_SHARE_IN_BURSTS,
-                    _ => MAX_DEAD_SHARE,
-                };
                 assert!(
-                    share <= bound,
+                    share <= MAX_DEAD_SHARE,
                     "{closed} reclaimable dead bytes in a log of {log} ({:.1}%) in phase {:?}",
                     share * 100.0,
                     PHASES[phase]
