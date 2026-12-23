@@ -47,10 +47,16 @@ jobs:
       - name: Unit and integration tests
         run: cargo test --package overkilldb --package overkilldb-spsc --locked
       - name: Integration tests (release build)
-        run: cargo test --package overkilldb --locked --release --test server --test multicore --test snapshot --test backpressure
+        run: cargo test --package overkilldb --locked --release --test server --test multicore --test snapshot --test backpressure --test memory_limit
         env:
           # More random pipelines per server configuration than the default.
           OVERKILLDB_ORDERING_SEEDS: "100"
+      # The log cleaner under continuous garbage on a server with a memory
+      # limit, on 2 threads and on 1; longer runs are done locally.
+      - name: Soak test of the log cleaner (short)
+        run: cargo test --package overkilldb --locked --release --test soak
+        env:
+          OVERKILLDB_SOAK_SECONDS: "24"
       - uses: actions/setup-go@v5
         with:
           go-version-file: crates/overkilldb/tests/clients/go-redis/go.mod
