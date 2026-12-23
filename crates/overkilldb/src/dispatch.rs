@@ -83,7 +83,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use overkilldb_resp::{Parsed, Parser, Request, encode};
-use overkilldb_storage::{HashMapStore, LogStats, ShardStore, Sweep};
+use overkilldb_storage::{CleanerStats, HashMapStore, LogStats, ShardStore, Sweep};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 use crate::command::{self, Command, Engine, Routing};
@@ -129,6 +129,12 @@ pub trait ServerStore: ShardStore {
         LogStats::default()
     }
 
+    /// What the store's log cleaner has done since the store was created;
+    /// all zero for a store without a log.
+    fn cleaner_stats(&self) -> CleanerStats {
+        CleanerStats::default()
+    }
+
     /// One step of the store's log cleaner, which looks at about `budget`
     /// bytes of the log at the time `now_ms`. Returns `true` if the cleaner
     /// has more to do right away.
@@ -157,6 +163,10 @@ impl ServerStore for overkilldb_storage::Engine {
 
     fn log_stats(&self) -> LogStats {
         overkilldb_storage::Engine::log_stats(self)
+    }
+
+    fn cleaner_stats(&self) -> CleanerStats {
+        overkilldb_storage::Engine::cleaner_stats(self)
     }
 
     fn clean(&mut self, budget: usize, now_ms: u64) -> bool {
@@ -231,14 +241,22 @@ impl ServerCommand {
 /// The figures of one shard.
 fn stats_of(store: &impl ServerStore) -> ShardStats {
     let log = store.log_stats();
+    let cleaner = store.cleaner_stats();
     ShardStats {
         keys: store.len() as u64,
         expiring: store.expiring() as u64,
         memory: store.used_memory() as u64,
         log_live: log.live_bytes as u64,
         log_dead: log.dead_bytes as u64,
+        log_dead_closed: log.dead_closed_bytes as u64,
+        log_dead_tail: log.dead_tail_bytes as u64,
+        log_dead_open: log.dead_open_bytes as u64,
         log_segments: log.segments as u64,
         snapshot_waits: store.snapshot_waits(),
+        cleaner_segments: cleaner.segments,
+        cleaner_copied_items: cleaner.copied_items,
+        cleaner_copied_bytes: cleaner.copied_bytes,
+        cleaner_expired_keys: cleaner.expired_keys,
     }
 }
 
@@ -286,8 +304,9 @@ enum Outcome {
     Bytes(Range<usize>),
     /// Whether the key counts towards the reply of a `DEL` or `EXISTS`.
     Counted(bool),
-    /// The figures of the shard.
-    Stats(ShardStats),
+    /// The figures of the shard. Boxed: they are rare and much larger
+    /// than the other outcomes, which every reply in a batch pays for.
+    Stats(Box<ShardStats>),
 }
 
 #[derive(Debug)]
@@ -763,7 +782,7 @@ impl<S: ServerStore> Dispatcher<S> {
             let body = match &reply.outcome {
                 Outcome::Bytes(bytes) => Body::Bytes(&batch.data[bytes.clone()]),
                 Outcome::Counted(counted) => Body::Counted(*counted),
-                Outcome::Stats(stats) => Body::Stats(*stats),
+                Outcome::Stats(stats) => Body::Stats(**stats),
             };
             deliver(reply.ticket, body);
         }
@@ -793,7 +812,7 @@ impl<S: ServerStore> Dispatcher<S> {
                 }
                 OpKind::DelKey => Outcome::Counted(self.engine.del_key(bytes)),
                 OpKind::ExistsKey => Outcome::Counted(self.engine.exists_key(bytes)),
-                OpKind::Stats => Outcome::Stats(stats_of(self.engine.store())),
+                OpKind::Stats => Outcome::Stats(Box::new(stats_of(self.engine.store()))),
                 OpKind::Snapshot => {
                     let generation = <[u8; 8]>::try_from(bytes).map(u64::from_le_bytes);
                     debug_assert!(generation.is_ok(), "malformed snapshot request");

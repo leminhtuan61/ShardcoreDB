@@ -64,8 +64,8 @@ use std::sync::Arc;
 
 use io_uring::{IoUring, opcode, squeue, types};
 use overkilldb_storage::{
-    Engine, KeyExpiry, LogStats, SetExpiry, SetOptions, SetOutcome, ShardStore, SnapshotProgress,
-    StoreError, Sweep,
+    CleanerStats, Engine, KeyExpiry, LogStats, SetExpiry, SetOptions, SetOutcome, ShardStore,
+    SnapshotProgress, StoreError, Sweep,
 };
 
 use crate::dispatch::{FinishedSave, SHARD_SEED, ServerStore, ShardOutcome};
@@ -799,6 +799,10 @@ impl ServerStore for Shard {
 
     fn log_stats(&self) -> LogStats {
         self.engine.log_stats()
+    }
+
+    fn cleaner_stats(&self) -> CleanerStats {
+        self.engine.cleaner_stats()
     }
 
     fn clean(&mut self, budget: usize, now_ms: u64) -> bool {

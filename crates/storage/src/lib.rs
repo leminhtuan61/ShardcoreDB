@@ -236,9 +236,9 @@
 //!
 //! ## Not implemented yet
 //!
-//! * There is no limit on the memory of a shard other than what an item
-//!   reference can address (512 GiB of log), and no eviction. A write that
-//!   finds no memory fails with [`StoreError::OutOfMemory`].
+//! * There is no eviction. A write that finds no memory (the limit given
+//!   to [`Engine::with_memory_limit`], or else what an item reference can
+//!   address, 512 GiB) fails with [`StoreError::OutOfMemory`].
 //! * The cleaner's step is fixed by its caller; nothing slows writers down
 //!   when they produce garbage faster than the steps collect it.
 //! * An item that shrinks or grows is appended, even by a single byte.
@@ -269,7 +269,7 @@ mod proptests;
 #[cfg(test)]
 mod snapshot_tests;
 
-pub use engine::{CleanStep, Engine, MemoryUsage, SnapshotProgress};
+pub use engine::{CleanStep, CleanerStats, Engine, MemoryUsage, SnapshotProgress};
 pub use log::LogStats;
 pub use model::HashMapStore;
 
@@ -476,8 +476,8 @@ pub enum StoreError {
     KeyTooLong,
     /// The value is longer than [`MAX_VALUE_LEN`].
     ValueTooLong,
-    /// The store has no room for the item: it holds as much as it can
-    /// address, or the allocator has no memory to give. Deleting keys makes
+    /// The store has no room for the item: it holds as much as it may or
+    /// can address, or the allocator has no memory to give. Deleting keys makes
     /// room; so does waiting for the cleaner if there is garbage to collect.
     OutOfMemory,
 }

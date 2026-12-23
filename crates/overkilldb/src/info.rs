@@ -36,13 +36,30 @@ pub struct ShardStats {
     pub memory: u64,
     /// Bytes of the items in the log that are in use.
     pub log_live: u64,
-    /// Bytes of the log that hold nothing in use and wait for the cleaner.
+    /// Bytes of the log that hold nothing in use: the sum of the three
+    /// figures that follow.
     pub log_dead: u64,
+    /// Bytes of dead entries in closed segments, which the cleaner
+    /// reclaims.
+    pub log_dead_closed: u64,
+    /// Bytes never written at the ends of closed segments.
+    pub log_dead_tail: u64,
+    /// Bytes of dead entries in the segments still being filled.
+    pub log_dead_open: u64,
     /// Log segments that hold memory.
     pub log_segments: u64,
     /// How often the thread has waited for a snapshot write to complete
     /// before it went on with an operation, since the server started.
     pub snapshot_waits: u64,
+    /// Log segments the cleaner has emptied and released, since the server
+    /// started.
+    pub cleaner_segments: u64,
+    /// Live items the cleaner has copied out of the segments it emptied,
+    /// and their bytes.
+    pub cleaner_copied_items: u64,
+    pub cleaner_copied_bytes: u64,
+    /// Expired keys the cleaner has removed instead of copying them.
+    pub cleaner_expired_keys: u64,
 }
 
 impl ShardStats {
@@ -52,8 +69,15 @@ impl ShardStats {
         self.memory += other.memory;
         self.log_live += other.log_live;
         self.log_dead += other.log_dead;
+        self.log_dead_closed += other.log_dead_closed;
+        self.log_dead_tail += other.log_dead_tail;
+        self.log_dead_open += other.log_dead_open;
         self.log_segments += other.log_segments;
         self.snapshot_waits += other.snapshot_waits;
+        self.cleaner_segments += other.cleaner_segments;
+        self.cleaner_copied_items += other.cleaner_copied_items;
+        self.cleaner_copied_bytes += other.cleaner_copied_bytes;
+        self.cleaner_expired_keys += other.cleaner_expired_keys;
     }
 }
 
@@ -67,6 +91,8 @@ pub struct ServerState {
     port: u16,
     /// Snapshots can be taken: the server has a snapshot directory.
     snapshots: bool,
+    /// The memory limit of the server in bytes, 0 if it has none.
+    max_memory: u64,
     /// A snapshot is being taken. Set by the thread that starts one, which
     /// from then on coordinates it, and cleared by that thread at the end.
     saving: AtomicBool,
@@ -109,6 +135,7 @@ impl ServerState {
             started_ms,
             port,
             snapshots,
+            max_memory: 0,
             saving: AtomicBool::new(false),
             save_started_ms: AtomicU64::new(0),
             generation: AtomicU64::new(generation),
@@ -122,6 +149,12 @@ impl ServerState {
             paused_clients: AtomicU64::new(0),
             overflow_closed: AtomicU64::new(0),
         }
+    }
+
+    /// Sets the memory limit that `INFO` reports; 0 means none.
+    pub fn with_max_memory(mut self, bytes: u64) -> Self {
+        self.max_memory = bytes;
+        self
     }
 
     /// Counts a connection that was accepted.
@@ -294,8 +327,12 @@ pub enum Section {
     /// `# Persistence`: text that was complete when the command was
     /// received, and a figure from the shards.
     Persistence(String),
-    /// `# Memory`, from the sum of the shards' figures.
-    Memory,
+    /// `# Memory`, from the sum of the shards' figures and the memory
+    /// limit of the server (0: none).
+    Memory(u64),
+    /// `# Stats`: text that was complete when the command was received,
+    /// and figures from the shards.
+    Stats(String),
     /// `# Keyspace`, from the sum of the shards' figures.
     Keyspace,
 }
@@ -357,7 +394,7 @@ impl StatsReply {
             sections.push(Section::Text(text));
         }
         if memory {
-            sections.push(Section::Memory);
+            sections.push(Section::Memory(state.max_memory));
         }
         if persistence {
             let mut text = String::new();
@@ -367,7 +404,7 @@ impl StatsReply {
         if stats {
             let mut text = String::new();
             state.stats_section(&mut text);
-            sections.push(Section::Text(text));
+            sections.push(Section::Stats(text));
         }
         if keyspace {
             sections.push(Section::Keyspace);
@@ -395,16 +432,44 @@ impl StatsReply {
                         total.snapshot_waits
                     );
                 }
-                Section::Memory => {
+                Section::Memory(max_memory) => {
                     let _ = write!(
                         text,
-                        "# Memory\r\nused_memory:{}\r\nused_memory_human:{}\r\n\
-                         log_live_bytes:{}\r\nlog_dead_bytes:{}\r\nlog_segments:{}\r\n",
+                        "# Memory\r\n\
+                         used_memory:{}\r\n\
+                         used_memory_human:{}\r\n\
+                         maxmemory:{max_memory}\r\n\
+                         maxmemory_human:{}\r\n\
+                         maxmemory_policy:noeviction\r\n\
+                         log_live_bytes:{}\r\n\
+                         log_dead_bytes:{}\r\n\
+                         log_dead_closed_bytes:{}\r\n\
+                         log_dead_tail_bytes:{}\r\n\
+                         log_dead_open_bytes:{}\r\n\
+                         log_segments:{}\r\n",
                         total.memory,
                         human(total.memory),
+                        human(*max_memory),
                         total.log_live,
                         total.log_dead,
+                        total.log_dead_closed,
+                        total.log_dead_tail,
+                        total.log_dead_open,
                         total.log_segments
+                    );
+                }
+                Section::Stats(section) => {
+                    let _ = write!(
+                        text,
+                        "{section}\
+                         log_cleaner_segments:{}\r\n\
+                         log_cleaner_copied_items:{}\r\n\
+                         log_cleaner_copied_bytes:{}\r\n\
+                         log_cleaner_expired_keys:{}\r\n",
+                        total.cleaner_segments,
+                        total.cleaner_copied_items,
+                        total.cleaner_copied_bytes,
+                        total.cleaner_expired_keys
                     );
                 }
                 Section::Keyspace => {
@@ -458,8 +523,15 @@ mod tests {
         memory: 3 << 20,
         log_live: 2_000_000,
         log_dead: 500_000,
+        log_dead_closed: 420_000,
+        log_dead_tail: 300,
+        log_dead_open: 79_700,
         log_segments: 3,
         snapshot_waits: 9,
+        cleaner_segments: 7,
+        cleaner_copied_items: 6_000,
+        cleaner_copied_bytes: 600_000,
+        cleaner_expired_keys: 12,
     };
 
     #[test]
@@ -471,7 +543,7 @@ mod tests {
 
     #[test]
     fn info_has_the_sections_clients_look_for() {
-        let state = ServerState::new(6379, true, Some((4, 2)));
+        let state = ServerState::new(6379, true, Some((4, 2))).with_max_memory(64 << 20);
         for _ in 0..3 {
             state.client_connected();
         }
@@ -497,7 +569,13 @@ mod tests {
             "used_memory:3145728",
             "used_memory_human:3.00M",
             "log_live_bytes:2000000",
+            "maxmemory:67108864",
+            "maxmemory_human:64.00M",
+            "maxmemory_policy:noeviction",
             "log_dead_bytes:500000",
+            "log_dead_closed_bytes:420000",
+            "log_dead_tail_bytes:300",
+            "log_dead_open_bytes:79700",
             "log_segments:3",
             "# Persistence",
             "rdb_bgsave_in_progress:0",
@@ -508,6 +586,10 @@ mod tests {
             "snapshot_backpressure_waits:9",
             "# Stats",
             "client_output_buffer_limit_disconnections:1",
+            "log_cleaner_segments:7",
+            "log_cleaner_copied_items:6000",
+            "log_cleaner_copied_bytes:600000",
+            "log_cleaner_expired_keys:12",
             "# Keyspace",
             "db0:keys=1500,expires=20,avg_ttl=0",
         ] {

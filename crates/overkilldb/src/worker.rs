@@ -482,7 +482,12 @@ impl Worker {
         }
 
         let threads = setup.outboxes.len();
-        let mut engine = Engine::new();
+        let mut engine = match config.max_memory {
+            0 => Engine::new(),
+            // Every shard gets the same share, whatever its share of the
+            // keys turns out to be.
+            max_memory => Engine::with_memory_limit(max_memory / threads),
+        };
         let mut loaded = Loaded::default();
         if let (Some(dir), Some(manifest)) = (&setup.snapshot_dir, &setup.manifest) {
             let now_ms = unix_time_ms();
