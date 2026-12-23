@@ -407,11 +407,12 @@ and leaves the old entry dead.
 
 | | |
 |---|---|
-| Starts | When the dead bytes in closed segments exceed a fifth of the memory the log holds, and at least one segment's worth. Also, whatever the amount of garbage, when the log cannot open another segment. |
+| Starts | When the dead bytes in closed segments exceed a fifth of the memory the log holds, and at least one segment's worth. Also, whatever the amount of garbage, when the log cannot open another segment or has just refused a write. |
 | Stops | When the dead bytes are back under that threshold. It always finishes the segment it has begun. |
 | Picks | The closed segment with the highest `(1 - u) * age / u`, where `u` is the live fraction of the segment and `age` the number of segments opened since it was. Before any of those: a segment in which every item has expired. |
 | Does | Walks the segment entry by entry. An entry the index points at is copied to the *survivor segment* and its index slot is pointed at the copy; if its deadline has passed it is removed instead. Then the segment's memory is released. |
 | One step | Looks at 64 KiB of log entries (an entry counts for at least 64 bytes), so at most 1024 index lookups and 64 KiB copied, plus one item. A thread whose cleaner has work does not go to sleep. |
+| On demand | A write that finds the shard full while there is garbage runs the cleaner itself, step after step, until a segment has been released, and then goes ahead. |
 
 - *Why cost-benefit and not the emptiest segment.* The formula is RAMCloud's: the cost of
   cleaning a segment is the live bytes to copy, the benefit is the space freed weighted by
@@ -453,8 +454,13 @@ and leaves the old entry dead.
   at most 1.25 times the live bytes plus that floor. A test deletes or expires a random
   90% of the keys and holds the engine to this bound.
 - *What is not bounded.* The step is fixed. If clients produce garbage faster than one step
-  per loop iteration collects it, dead bytes grow until the load drops; writers are not
-  slowed down (see [Limitations](limitations.md)).
+  per loop iteration collects it (a long pipeline of overwrites does: a thread executes
+  everything it has received before it cleans again), dead bytes grow. With a memory limit
+  (`--max-memory`) they grow until the shard is full; from then on every write that needs
+  room cleans until it has some, which paces the writers to the cleaner, and the dead
+  bytes can be nearly all of the limit that is not live data until the burst is over.
+  Without a limit nothing slows the writers down and the log grows until the load drops
+  (see [Limitations](limitations.md)).
 
 **Expiry.** Each log segment keeps the latest deadline of any item written to it. Once it
 has passed, everything live in the segment is expired, and the cleaner drops the segment by
@@ -470,11 +476,24 @@ before it would cause a second index segment to be serialized, which keeps the s
 buffer within its bound; while that buffer is over its limit the cleaner pauses instead of
 waiting for the disk.
 
-**Out of memory.** A write that needs a new segment when there is none (the log holds what
-it can address, or the allocator refuses) fails with an error and changes nothing:
-`SET`, `INCR` and friends, and `EXPIRE`/`PERSIST` when they have to add or drop the
-deadline field. The client gets `-OOM`. Writes of the same size, deletes and reads go on
-working, and so does the cleaner, whose room is reserved.
+**Memory limit.** `--max-memory` sets what the stored items may take up; every shard gets
+an equal share, in whole segments. A shard's share covers the segments of its log, with
+their dead and unused bytes, and the items too large for the log; one segment of it is
+kept for the cleaner. The index (about 12 bytes per key) and the buffers of connections
+are not counted. Without the option the limit is what an item reference can address.
+
+**Out of memory.** A write that needs a new segment when there is none (the shard holds
+what it may or can address, or the allocator refuses) first looks for room in the garbage:
+while the cleaner has something to collect, the write runs it, a step at a time, until a
+segment has been released, and tries again. Only when there is nothing left to reclaim
+does it fail, and then it changes nothing: `SET`, `INCR` and friends, and
+`EXPIRE`/`PERSIST` when they have to add or drop the deadline field. The client gets
+`-OOM`. Writes of the same size, deletes and reads go on working, and so does the cleaner,
+whose room is reserved. Nothing is evicted: only deleting keys, or their expiry, makes
+room in a shard that is full of live data. A write that had to clean first takes as long
+as the cleaning of one or more segments (about 1 MiB copied at most per segment); such
+writes are what keeps a burst of overwrites from being refused while most of the log is
+garbage.
 
 **Prior art.** The log follows three papers, each for a different part:
 
@@ -529,8 +548,8 @@ measures the engine's own structures, not process memory.
 
 ### Not implemented yet
 
-- No memory limit and no eviction, and nothing that slows writers down when they outrun
-  the cleaner (Future).
+- No eviction, and without a memory limit nothing that slows writers down when they
+  outrun the cleaner (Future).
 - An item that shrinks or grows is appended, even by one byte (in-place updates within the
   space of the old entry: Future).
 - Emptied segments shrink in place but are not merged, and the directory does not shrink
@@ -544,7 +563,7 @@ All Future:
 - Storing very small values in the slot itself, avoiding the lookup in the log.
 - Integer encoding for counters.
 - A cleaner budget that follows the rate at which garbage is produced.
-- Eviction under a memory limit: sampled LRU/LFU per segment, using spare flag bits.
+- Eviction under the memory limit: sampled LRU/LFU per segment, using spare flag bits.
 - Tiering cold values to SSD.
 
 ## TTL and expiry
@@ -639,7 +658,7 @@ Today the server takes its options from the command line (see
 
 | Feature | Detail | Status |
 |---|---|---|
-| `INFO`, `DBSIZE` | Totals over all shards: server description and uptime, connected clients, clients paused for output, connections closed for output overflow, memory by the engine's own accounting, live and dead bytes and segments of the item log, snapshot state (in progress, last result and duration, keys in the last snapshot, waits for the disk), number of keys and of keys with a time limit | Implemented |
+| `INFO`, `DBSIZE` | Totals over all shards: server description and uptime, connected clients, clients paused for output, connections closed for output overflow, memory by the engine's own accounting and the memory limit, live and dead bytes and segments of the item log (the dead bytes also by where they are: in closed segments, at the unused ends of closed segments, in open segments), what the log cleaner has done (segments cleaned, items and bytes copied, expired keys dropped), snapshot state (in progress, last result and duration, keys in the last snapshot, waits for the disk), number of keys and of keys with a time limit | Implemented |
 | `INFO`, per core | Operations, connections, share of requests that hop cores, ring depth and ring-full events, log utilisation and cleaner activity, index load factor, expired and swept keys | Planned |
 | Configuration | Threads, port, bind address, snapshot path and schedule, maximum clients; a configuration file; `CONFIG GET` (threads, port, bind address, snapshot directory and output buffer limits are command-line flags today) | Planned |
 | Prometheus endpoint | The same counters over HTTP on a separate port | Future |
@@ -661,5 +680,5 @@ Today the server takes its options from the command line (see
 | Output backpressure | The hard limit closes a connection at once, even one whose client is reading, when a single reply or a burst of large results from other threads exceeds it | **Open.** Alternatives: no hard limit by default, or closing only after a grace period over the limit |
 | io_uring in containers | Ring setup has been seen to fail with `ENOMEM` in a Docker Desktop VM (cause not established); recent Docker releases block io_uring in the default seccomp profile | Fallback to smaller queues with a warning; `--exact-queue-size` makes it an error; `docker/dev` runs with seccomp unconfined |
 | Differences from Redis | Stricter parsing, missing options | The differential test covers the supported commands; document every intentional difference |
-| Log cleaning | The cleaner's step per loop iteration is fixed, so writers can outrun it; and a step, like a sweep step, reads items that are probably not in the cache | **Open.** Not measured yet. A budget that follows the garbage produced, or slowing writers down, if it shows up in measurements |
+| Log cleaning | The cleaner's step per loop iteration is fixed, so writers can outrun it; and a step, like a sweep step, reads items that are probably not in the cache | **Open.** Under a memory limit a write that finds the shard full cleans on demand, so a burst is paced instead of refused; a soak test holds the server to that. Without a limit the log still grows during a burst. A budget that follows the garbage produced is the next step if it shows up in measurements |
 | Durability expectations | Users may expect no data loss, or `SAVE` to block as in Redis | Snapshots on request only, stated clearly; automatic snapshots are planned and a write-ahead log is on the roadmap |

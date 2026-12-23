@@ -75,7 +75,14 @@ pub struct Config {
     /// Buffered replies, in bytes, above which a connection is closed; 0
     /// means never.
     pub output_buffer_hard_limit: usize,
+    /// Most memory, in bytes, the stored items may take up over all shards;
+    /// 0 means no limit. Every shard gets an equal share. See
+    /// [`MIN_MEMORY_PER_THREAD`].
+    pub max_memory: usize,
 }
+
+/// The smallest share of [`Config::max_memory`] a shard can work with.
+pub const MIN_MEMORY_PER_THREAD: usize = overkilldb_storage::Engine::MIN_MEMORY_LIMIT;
 
 impl Default for Config {
     fn default() -> Self {
@@ -91,6 +98,7 @@ impl Default for Config {
             snapshot_dir: None,
             output_buffer_limit: OutputLimits::DEFAULT_SOFT,
             output_buffer_hard_limit: OutputLimits::DEFAULT_HARD,
+            max_memory: 0,
         }
     }
 }
@@ -216,7 +224,21 @@ impl Server {
             threads => threads,
         };
         if threads > MAX_THREADS {
-            return Err(StartError::InvalidConfig("too many threads"));
+            return Err(StartError::InvalidConfig(
+                "the number of threads must be at most 256",
+            ));
+        }
+        if config.pin && !cores.is_empty() && threads > cores.len() {
+            // Not an error: the server is correct with threads that share
+            // cores, and tests rely on that. It is not what anyone wants
+            // from a server under load, so say it.
+            eprintln!(
+                "overkilldb: {threads} threads on {} available core{}: the threads share cores \
+                 (thread i is pinned to core i modulo {})",
+                cores.len(),
+                if cores.len() == 1 { "" } else { "s" },
+                cores.len(),
+            );
         }
         if config.ring_capacity == 0 || config.ring_capacity > 1 << 20 {
             return Err(StartError::InvalidConfig(
@@ -228,6 +250,12 @@ impl Server {
         {
             return Err(StartError::InvalidConfig(
                 "the output buffer hard limit must not be below the output buffer limit",
+            ));
+        }
+
+        if config.max_memory != 0 && config.max_memory / threads < MIN_MEMORY_PER_THREAD {
+            return Err(StartError::InvalidConfig(
+                "the memory limit must be at least 4 MiB (4194304 bytes) per thread",
             ));
         }
 
@@ -249,13 +277,16 @@ impl Server {
 
         let listeners = bind(config.addr, threads).map_err(StartError::Bind)?;
         let addr = listeners[0].local_addr().map_err(StartError::Bind)?;
-        let state = Arc::new(ServerState::new(
-            addr.port(),
-            snapshot_dir.is_some(),
-            manifest
-                .as_ref()
-                .map(|manifest| (manifest.generation, manifest.shards())),
-        ));
+        let state = Arc::new(
+            ServerState::new(
+                addr.port(),
+                snapshot_dir.is_some(),
+                manifest
+                    .as_ref()
+                    .map(|manifest| (manifest.generation, manifest.shards())),
+            )
+            .with_max_memory(config.max_memory as u64),
+        );
 
         let wakers = (0..threads)
             .map(|_| Waker::new())

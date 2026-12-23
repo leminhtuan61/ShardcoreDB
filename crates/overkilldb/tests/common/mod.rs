@@ -11,3 +11,23 @@
 #[cfg(target_os = "linux")]
 pub mod process;
 pub mod script;
+
+/// Thread counts far above the handful most tests use, which the tests of
+/// the multi-threaded server run with as well: one ring per ordered pair of
+/// threads makes 240 rings at 16 threads and 4,032 at 64.
+///
+/// `OVERKILLDB_TEST_THREADS` is a comma-separated list of them, for example
+/// `16,32,64`; the default is 16. The machine need not have that many
+/// cores.
+pub fn many_threads() -> Vec<usize> {
+    let list = std::env::var("OVERKILLDB_TEST_THREADS").unwrap_or_else(|_| "16".to_owned());
+    list.split(',')
+        .filter(|count| !count.trim().is_empty())
+        .map(|count| {
+            count
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("OVERKILLDB_TEST_THREADS: {count:?} is not a number"))
+        })
+        .collect()
+}

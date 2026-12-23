@@ -28,6 +28,7 @@ the on-disk format and the command set can all change.
 | Merging emptied index segments | Planned | — |
 | Snapshots without `fork` (`BGSAVE`, `SAVE`, `LASTSAVE`) and loading at startup; `DBSIZE`, `INFO` | Implemented | [`crates/overkilldb`](../crates/overkilldb), [`crates/storage`](../crates/storage) |
 | Output buffer limits per connection: pausing clients that do not read, closing them at a hard limit | Implemented | [`crates/overkilldb`](../crates/overkilldb) |
+| Memory limit (`--max-memory`): a full shard refuses writes with `-OOM`; writes clean the log on demand before they are refused | Implemented | [`crates/overkilldb`](../crates/overkilldb), [`crates/storage`](../crates/storage) |
 | Automatic snapshots, configuration file, graceful shutdown | Planned | — |
 | Write-ahead log, replication, cluster mode, eviction, more data types, transactions, RESP3, TLS and ACLs, tiering | Future | — |
 
@@ -39,7 +40,7 @@ them is started.
 ```mermaid
 flowchart TB
   REL["First release<br/>strings, TTL, counters<br/>multi-core, snapshot"] --> D["Durability<br/>per-core write-ahead log via io_uring<br/>group commit, snapshot + log replay"]
-  REL --> E["Memory control<br/>memory limit, sampled LRU/LFU eviction<br/>pacing writers to the log cleaner"]
+  REL --> E["Memory control<br/>sampled LRU/LFU eviction<br/>a cleaner budget that follows the garbage"]
   D --> R["Replication<br/>snapshot streaming + log tailing<br/>asynchronous replicas, per-shard streams"]
   R --> CL["Cluster<br/>Redis Cluster slot compatibility<br/>MOVED/ASK, resharding by segment"]
   REL --> T["More types<br/>Hash, Set, Sorted Set, List"]

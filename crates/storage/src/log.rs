@@ -55,7 +55,9 @@
 //!
 //! The cleaner runs while the dead bytes in closed segments exceed a fifth
 //! of the memory the log holds (and at least one segment's worth), or while
-//! the log has no segment left to open. It picks the closed segment with the
+//! the log has no segment left to open or has just refused an append for
+//! want of room: then any garbage that makes room for an item is worth
+//! collecting. It picks the closed segment with the
 //! highest ratio of benefit to cost,
 //!
 //! ```text
@@ -193,10 +195,22 @@ pub struct LogStats {
     /// Bytes of the items in the log that the index points at. Items too
     /// large for the log are not included.
     pub live_bytes: usize,
-    /// Bytes of the log that hold no live item and that only the cleaner
-    /// gets back: entries that were deleted, replaced or expired, and the
-    /// unused ends of closed segments.
+    /// Bytes of the log that hold no live item: the sum of
+    /// [`dead_closed_bytes`](Self::dead_closed_bytes),
+    /// [`dead_tail_bytes`](Self::dead_tail_bytes) and
+    /// [`dead_open_bytes`](Self::dead_open_bytes).
     pub dead_bytes: usize,
+    /// Bytes of entries in closed segments that were deleted, replaced or
+    /// expired. This is what the cleaner is there to get back.
+    pub dead_closed_bytes: usize,
+    /// Bytes at the ends of closed segments that were never written,
+    /// because the next entry did not fit. Less than one item per segment;
+    /// they go when the segment does.
+    pub dead_tail_bytes: usize,
+    /// Bytes of dead entries in the open segments (the head and the
+    /// survivor segment). The cleaner does not touch a segment before it is
+    /// closed.
+    pub dead_open_bytes: usize,
     /// Segments that hold memory, the spare one included.
     pub segments: usize,
     /// Bytes of one segment.
@@ -207,8 +221,9 @@ pub(crate) struct Log {
     segment_size: usize,
     shift: u32,
     max_item: usize,
-    /// Segments the log may hold at a time. The last one is only ever opened
-    /// for the cleaner, so that it can always make room.
+    /// What the items of the shard may take up at a time, in segments: the
+    /// segments held and the large items together. The last segment's worth
+    /// is only ever used by the cleaner, so that it can always make room.
     max_segments: usize,
     /// The segment table. An [`ItemRef`] names a segment by its index here,
     /// so an entry keeps its index for as long as the segment holds memory.
@@ -225,6 +240,9 @@ pub(crate) struct Log {
     held: usize,
     /// Closed segments, including the one being cleaned.
     closed: usize,
+    /// Bytes written to the closed segments, live or dead: what lies below
+    /// their bump pointers.
+    closed_used: usize,
     /// Live bytes in all segments, and in the closed ones.
     live: usize,
     live_closed: usize,
@@ -241,6 +259,11 @@ pub(crate) struct Log {
     /// The last search found nothing to clean, or the cleaner could not get
     /// memory. Cleared when an entry dies or a segment is closed.
     futile: bool,
+    /// The last append was refused for lack of room. Until one succeeds,
+    /// the cleaner goes after whatever garbage there is, as it does when
+    /// the log is out of segments: a large item can be refused while the
+    /// log could still open a segment.
+    starved: bool,
 
     large: Vec<Option<Box<[u8]>>>,
     /// Indices of vacant entries in `large`.
@@ -270,6 +293,7 @@ impl Log {
             open: [NONE; 2],
             held: 0,
             closed: 0,
+            closed_used: 0,
             live: 0,
             live_closed: 0,
             opened: 0,
@@ -278,6 +302,7 @@ impl Log {
             scan_next: 0,
             best: None,
             futile: false,
+            starved: false,
             large: Vec::new(),
             large_vacant: Vec::new(),
             large_bytes: 0,
@@ -306,9 +331,22 @@ impl Log {
     /// # Errors
     ///
     /// [`StoreError::OutOfMemory`] if the item needs a new segment (or, for
-    /// a large item, a heap block) and there is none to be had. No entry has
-    /// been added or changed in that case.
+    /// a large item, a heap block) and there is none to be had: the log
+    /// holds what it may, or the allocator refuses. No entry has been added
+    /// or changed in that case.
     pub(crate) fn append(
+        &mut self,
+        target: Target,
+        key: &[u8],
+        value: &[u8],
+        deadline_ms: Option<u64>,
+    ) -> Result<ItemRef, StoreError> {
+        let result = self.append_to(target, key, value, deadline_ms);
+        self.starved = result.is_err();
+        result
+    }
+
+    fn append_to(
         &mut self,
         target: Target,
         key: &[u8],
@@ -407,14 +445,23 @@ impl Log {
         self.segments[id as usize].mem.len() + size <= self.segment_size
     }
 
+    /// `true` if the log may take `bytes` more and still leave `reserve`
+    /// segments' worth unused.
+    fn has_room(&self, bytes: usize, reserve: usize) -> bool {
+        let used = self.held * self.segment_size + self.large_bytes;
+        // `max_segments` is at most what a reference can address, so the
+        // product cannot overflow.
+        used + bytes + reserve * self.segment_size <= self.max_segments * self.segment_size
+    }
+
     fn open_segment(&mut self, target: Target) -> Result<u32, StoreError> {
         // The last segment is reserved for the cleaner: with it, the cleaner
         // can always empty one more segment, which gives the reserve back.
-        let limit = match target {
-            Target::Head => self.max_segments - 1,
-            Target::Survivor => self.max_segments,
+        let reserve = match target {
+            Target::Head => 1,
+            Target::Survivor => 0,
         };
-        if self.held >= limit {
+        if !self.has_room(self.segment_size, reserve) {
             return Err(StoreError::OutOfMemory);
         }
         let mem = match self.spare.take() {
@@ -456,6 +503,7 @@ impl Log {
         segment.state = State::Closed;
         let live = segment.live as usize;
         self.closed += 1;
+        self.closed_used += segment.mem.len();
         self.live_closed += live;
         self.futile = false;
         if live == 0 {
@@ -476,7 +524,10 @@ impl Log {
                     }
                 }
             }
-            State::Closed | State::Cleaning => self.closed -= 1,
+            State::Closed | State::Cleaning => {
+                self.closed -= 1;
+                self.closed_used -= segment.mem.len();
+            }
             State::Vacant => unreachable!("a vacant segment was released"),
         }
         segment.state = State::Vacant;
@@ -496,6 +547,11 @@ impl Log {
         value: &[u8],
         deadline_ms: Option<u64>,
     ) -> Result<ItemRef, StoreError> {
+        // Large items count towards what the log may hold like segments do,
+        // and leave the cleaner its segment.
+        if !self.has_room(size, 1) {
+            return Err(StoreError::OutOfMemory);
+        }
         let mut block = Vec::new();
         block
             .try_reserve_exact(size)
@@ -610,21 +666,22 @@ impl Log {
 
     // ---- The cleaner's side ----
 
-    /// Bytes in closed segments that hold no live entry.
+    /// Bytes in closed segments that hold no live entry, their unused ends
+    /// included.
     fn dead_closed(&self) -> usize {
         self.closed * self.segment_size - self.live_closed
     }
 
     /// `true` if the head cannot open another segment.
     fn out_of_segments(&self) -> bool {
-        self.held + 1 >= self.max_segments
+        !self.has_room(self.segment_size, 1)
     }
 
     /// `true` if there is enough garbage to be worth cleaning.
     fn over_threshold(&self) -> bool {
         let dead = self.dead_closed();
         dead > (self.held * self.segment_size / DEAD_FRACTION).max(self.segment_size)
-            || (self.out_of_segments() && dead >= self.max_item)
+            || ((self.out_of_segments() || self.starved) && dead >= self.max_item)
     }
 
     /// `true` if the cleaner has something to do right now: a segment it is
@@ -782,9 +839,15 @@ impl Log {
             .filter(|&&id| id != NONE)
             .map(|&id| self.segments[id as usize].mem.len())
             .sum();
+        let dead_closed_bytes = self.closed_used - self.live_closed;
+        let dead_tail_bytes = self.closed * self.segment_size - self.closed_used;
+        let dead_open_bytes = open_used - (self.live - self.live_closed);
         LogStats {
             live_bytes: self.live,
-            dead_bytes: self.closed * self.segment_size + open_used - self.live,
+            dead_bytes: dead_closed_bytes + dead_tail_bytes + dead_open_bytes,
+            dead_closed_bytes,
+            dead_tail_bytes,
+            dead_open_bytes,
             segments: self.held + usize::from(self.spare.is_some()),
             segment_size: self.segment_size,
         }
@@ -826,6 +889,7 @@ impl Log {
         let mut entries: HashMap<u64, usize> = HashMap::new();
         let mut held = 0;
         let mut closed = 0;
+        let mut closed_used = 0;
         for (id, segment) in self.segments.iter().enumerate() {
             if segment.state == State::Vacant {
                 assert!(segment.mem.is_empty() && segment.mem.capacity() == 0);
@@ -834,6 +898,9 @@ impl Log {
             }
             held += 1;
             closed += usize::from(segment.state != State::Open);
+            if segment.state != State::Open {
+                closed_used += segment.mem.len();
+            }
             assert_eq!(segment.mem.capacity(), self.segment_size);
             assert_eq!(
                 segment.state == State::Open,
@@ -859,8 +926,11 @@ impl Log {
         }
         assert_eq!(held, self.held);
         assert_eq!(closed, self.closed);
+        assert_eq!(closed_used, self.closed_used);
         assert_eq!(self.vacant.len() + held, self.segments.len());
-        assert!(held <= self.max_segments);
+        assert!(
+            held * self.segment_size + self.large_bytes <= self.max_segments * self.segment_size
+        );
 
         let mut live = vec![0usize; self.segments.len()];
         let mut seen = std::collections::HashSet::new();
@@ -906,6 +976,29 @@ impl Log {
         }
         assert_eq!(live.iter().sum::<usize>(), self.live);
         assert_eq!(live_closed, self.live_closed);
+
+        // The parts of the dead bytes, recounted segment by segment.
+        let (mut dead_closed, mut dead_tail, mut dead_open) = (0, 0, 0);
+        for (id, segment) in self.segments.iter().enumerate() {
+            match segment.state {
+                State::Vacant => {}
+                State::Open => dead_open += segment.mem.len() - live[id],
+                State::Closed | State::Cleaning => {
+                    dead_closed += segment.mem.len() - live[id];
+                    dead_tail += self.segment_size - segment.mem.len();
+                }
+            }
+        }
+        let stats = self.stats();
+        assert_eq!(
+            (
+                stats.dead_closed_bytes,
+                stats.dead_tail_bytes,
+                stats.dead_open_bytes
+            ),
+            (dead_closed, dead_tail, dead_open)
+        );
+        assert_eq!(stats.dead_bytes, dead_closed + dead_tail + dead_open);
     }
 }
 
@@ -1006,6 +1099,170 @@ mod tests {
             .collect();
         assert_eq!(log.segments.len(), table);
         log.check(&again);
+    }
+
+    /// The dead bytes are reported by where they are: entries in closed
+    /// segments, the unused ends of closed segments, and entries in the
+    /// open segments. The three add up to the total.
+    #[test]
+    fn dead_bytes_are_split_by_where_they_are() {
+        let mut log = Log::new(SEGMENT, usize::MAX);
+        // 40 items of 100 bytes fill a segment and leave 96 bytes unused.
+        let per_segment = SEGMENT / 100;
+        let tail = SEGMENT - per_segment * 100;
+        let parts = |log: &Log| {
+            let stats = log.stats();
+            assert_eq!(
+                stats.dead_bytes,
+                stats.dead_closed_bytes + stats.dead_tail_bytes + stats.dead_open_bytes
+            );
+            (
+                stats.dead_closed_bytes,
+                stats.dead_tail_bytes,
+                stats.dead_open_bytes,
+            )
+        };
+        assert_eq!(parts(&log), (0, 0, 0));
+
+        // Two full segments and ten items in a third, which is open.
+        let mut items: Vec<Option<ItemRef>> = (0..2 * per_segment + 10)
+            .map(|id| Some(put(&mut log, id as u32, 100)))
+            .collect();
+        let live = |items: &[Option<ItemRef>]| items.iter().flatten().copied().collect::<Vec<_>>();
+        // Nothing was freed: the only bytes without an item are the ends
+        // of the two closed segments. The unwritten rest of the open one is
+        // not counted at all.
+        assert_eq!(parts(&log), (0, 2 * tail, 0));
+        assert_eq!(log.stats().live_bytes, (2 * per_segment + 10) * 100);
+
+        // An entry of a closed segment dies.
+        log.free(items[3].take().unwrap(), 100);
+        assert_eq!(parts(&log), (100, 2 * tail, 0));
+        // Two entries of the open segment die.
+        for id in [2 * per_segment, 2 * per_segment + 4] {
+            log.free(items[id].take().unwrap(), 100);
+        }
+        assert_eq!(parts(&log), (100, 2 * tail, 200));
+        log.check(&live(&items));
+
+        // The open segment fills up and is closed: its dead entries are now
+        // within the cleaner's reach, and its end is one more tail.
+        for id in 0..per_segment - 10 + 1 {
+            items.push(Some(put(&mut log, 1_000 + id as u32, 100)));
+        }
+        assert_eq!(parts(&log), (300, 3 * tail, 0));
+        log.check(&live(&items));
+
+        // A closed segment that loses its last entry is released, and its
+        // dead entries and its tail go with it.
+        for item in &mut items[..per_segment] {
+            if let Some(item) = item.take() {
+                log.free(item, 100);
+            }
+        }
+        assert_eq!(parts(&log), (200, 2 * tail, 0));
+        log.check(&live(&items));
+
+        // The segment the cleaner is emptying still counts as closed: what
+        // has been moved out of it is dead there until it is released.
+        let mut budget = usize::MAX;
+        for item in &mut items[per_segment + 1..2 * per_segment] {
+            log.free(item.take().unwrap(), 100);
+        }
+        assert!(log.select(0, false, &mut budget), "nothing to clean");
+        let victim = log.victim_entry().unwrap();
+        assert_eq!(Some(victim), items[per_segment]);
+        let before = parts(&log);
+        let copy = log.relocate(victim, 100, None).unwrap();
+        log.free(victim, 100);
+        items[per_segment] = Some(copy);
+        assert_eq!(parts(&log), (before.0 + 100, before.1, 0));
+        log.victim_advance(SEGMENT);
+        assert!(log.finish_victim());
+        // The other closed segment (two dead entries) is left, and the copy
+        // sits in the survivor segment, which is open.
+        assert_eq!(parts(&log), (200, tail, 0));
+        log.check(&live(&items));
+    }
+
+    /// Large items count towards what the log may hold, and leave the
+    /// cleaner its segment like the head does.
+    #[test]
+    fn large_items_count_towards_the_limit() {
+        const MAX: usize = 6;
+        let mut log = Log::new(SEGMENT, MAX);
+        let large = |log: &mut Log, id: u32| {
+            let key = id.to_le_bytes();
+            let value = value(1_000 - item_size(key.len(), 0, false), id as u8);
+            log.append(Target::Head, &key, &value, None)
+        };
+        // 1000-byte items are large here; twenty of them fit under five
+        // segments' worth, the sixth being the cleaner's.
+        let mut items = Vec::new();
+        let refused = loop {
+            match large(&mut log, items.len() as u32) {
+                Ok(item) => items.push(item),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(refused, StoreError::OutOfMemory);
+        assert_eq!(items.len(), (MAX - 1) * SEGMENT / 1_000);
+        assert_eq!(log.held_segments(), 0);
+        // No room for a segment either.
+        let small = |log: &mut Log| log.append(Target::Head, b"small", b"value", None);
+        assert_eq!(small(&mut log), Err(StoreError::OutOfMemory));
+        log.check(&items);
+
+        // Freeing large items makes room for a segment...
+        for _ in 0..4 {
+            log.free(items.pop().unwrap(), 1_000);
+        }
+        let item = small(&mut log).unwrap();
+        assert_eq!(log.held_segments(), 1);
+        // ...and what the segment took cannot be taken by large items.
+        assert_eq!(large(&mut log, 100), Err(StoreError::OutOfMemory));
+        items.push(item);
+        log.check(&items);
+    }
+
+    /// An append that is refused sets the cleaner on whatever garbage
+    /// there is, also when the log is not out of segments: a large item
+    /// needs more room than one segment.
+    #[test]
+    fn a_refused_append_sets_the_cleaner_on_any_garbage() {
+        const MAX: usize = 9;
+        let mut log = Log::new(SEGMENT, MAX);
+        // Seven segments, six of them closed, with 12 of their 64 items
+        // dead: more than a segment's worth of garbage in all, but less
+        // than a fifth of the log, so the cleaner leaves it alone.
+        let mut live = sparse(&mut log, 7, 52);
+        assert_eq!(log.held_segments(), 7);
+        assert_eq!(log.stats().dead_closed_bytes, 6 * 12 * 64);
+        assert!(!log.pending());
+        // The log could open two more segments, but this item needs more
+        // than one segment's worth next to the cleaner's.
+        assert!(!log.out_of_segments());
+        let large = |log: &mut Log| log.append(Target::Head, b"large", &value(6_000, 1), None);
+        assert_eq!(large(&mut log), Err(StoreError::OutOfMemory));
+        assert!(log.pending(), "the cleaner does not go after the garbage");
+
+        let mut cleaned = 0;
+        while log.pending() {
+            let mut budget = usize::MAX;
+            if log.select(0, false, &mut budget) {
+                clean_victim(&mut log, &mut live);
+                cleaned += 1;
+            }
+        }
+        assert_eq!(cleaned, 6);
+        assert_eq!(log.held_segments(), 6);
+        assert_eq!(log.stats().dead_closed_bytes, 0);
+        // Now it fits, and with that the cleaner is back to its threshold.
+        let item = large(&mut log).unwrap();
+        assert!(!log.pending());
+        let mut refs: Vec<ItemRef> = live.iter().map(|&(item, _)| item).collect();
+        refs.push(item);
+        log.check(&refs);
     }
 
     #[test]

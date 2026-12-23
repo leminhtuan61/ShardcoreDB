@@ -47,6 +47,8 @@ pub struct Engine {
     /// Number of the last snapshot; segments carry the number of the last
     /// one that serialized them.
     epoch: u16,
+    /// What the cleaner has done since the engine was created.
+    cleaned: CleanerStats,
 }
 
 /// A snapshot in progress; see [`Engine::snapshot_begin`].
@@ -68,12 +70,31 @@ struct Snapshot {
 pub struct CleanStep {
     /// Live items copied out of the segment being cleaned.
     pub relocated: usize,
+    /// Bytes of those items.
+    pub relocated_bytes: usize,
     /// Expired keys the cleaner came across and removed instead of copying.
     pub expired: usize,
     /// Segments emptied and released.
     pub segments_freed: usize,
     /// The cleaner has more to do right away: call again soon.
     pub pending: bool,
+}
+
+/// What the cleaner of an [`Engine`] has done since the engine was created;
+/// see [`Engine::cleaner_stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CleanerStats {
+    /// Segments the cleaner has emptied and released. A segment that is
+    /// released because its last live item was deleted, replaced or swept
+    /// is not counted: that takes no cleaning.
+    pub segments: u64,
+    /// Live items the cleaner has copied to a survivor segment, and their
+    /// bytes. The bytes are what cleaning has cost.
+    pub copied_items: u64,
+    /// See [`copied_items`](Self::copied_items).
+    pub copied_bytes: u64,
+    /// Expired keys the cleaner has removed instead of copying them.
+    pub expired_keys: u64,
 }
 
 /// What one [`Engine::snapshot_step`] left to do.
@@ -119,8 +140,8 @@ impl MemoryUsage {
 pub(crate) struct Config {
     /// Bytes of one log segment; a power of two.
     pub(crate) segment_size: usize,
-    /// Segments the log may hold at a time. The default is what an item
-    /// reference can address.
+    /// What the items may take up at a time, in segments. The default is
+    /// what an item reference can address.
     pub(crate) max_segments: usize,
     pub(crate) index: IndexConfig,
 }
@@ -162,6 +183,27 @@ impl Engine {
         Self::with_config(Config::default())
     }
 
+    /// Creates an empty engine whose items may take up at most
+    /// `max_bytes`: the segments of the log, with their dead and unused
+    /// bytes, and the items too large for the log, together. A write that
+    /// would exceed it fails with [`StoreError::OutOfMemory`].
+    ///
+    /// The limit is rounded down to whole segments (1 MiB) and is at least
+    /// [`MIN_MEMORY_LIMIT`](Self::MIN_MEMORY_LIMIT). One segment of it is
+    /// kept for the cleaner, so writes are refused one segment earlier. The
+    /// index is not counted: it takes about 12 bytes per key on top.
+    pub fn with_memory_limit(max_bytes: usize) -> Self {
+        Self::with_config(Config {
+            max_segments: (max_bytes.max(Self::MIN_MEMORY_LIMIT)) / DEFAULT_SEGMENT_SIZE,
+            ..Config::default()
+        })
+    }
+
+    /// The smallest limit [`with_memory_limit`](Self::with_memory_limit)
+    /// applies: four segments, which are the two the log fills, one being
+    /// cleaned and the one kept for the cleaner.
+    pub const MIN_MEMORY_LIMIT: usize = 4 * DEFAULT_SEGMENT_SIZE;
+
     pub(crate) fn with_config(config: Config) -> Self {
         Self {
             index: Index::new(config.index),
@@ -171,7 +213,13 @@ impl Engine {
             scratch: Vec::new(),
             snapshot: None,
             epoch: 0,
+            cleaned: CleanerStats::default(),
         }
+    }
+
+    /// What the cleaner has done since the engine was created.
+    pub fn cleaner_stats(&self) -> CleanerStats {
+        self.cleaned
     }
 
     /// Current memory footprint of the engine.
@@ -215,7 +263,9 @@ impl Engine {
     ///   least one segment's worth; below that it leaves the log alone,
     ///   because a segment only gets cheaper to clean as more of it dies.
     ///   It also runs, whatever the amount of garbage, when the log cannot
-    ///   open another segment.
+    ///   open another segment or has refused a write since it last took
+    ///   one: a caller that gets [`StoreError::OutOfMemory`] can run the
+    ///   cleaner until a segment is released and try again.
     /// * **Which segment.** The closed segment with the highest
     ///   `(1 - u) * age / u`, where `u` is its live fraction and `age` the
     ///   number of segments opened since it was: the cost-benefit policy of
@@ -284,6 +334,7 @@ impl Engine {
                         self.index.set_item(pos, copy);
                         self.log.free(entry, size);
                         step.relocated += 1;
+                        step.relocated_bytes += size;
                     }
                 }
                 self.log.victim_advance(size);
@@ -295,6 +346,10 @@ impl Engine {
             step.segments_freed += 1;
         }
         step.pending = self.log.pending();
+        self.cleaned.segments += step.segments_freed as u64;
+        self.cleaned.copied_items += step.relocated as u64;
+        self.cleaned.copied_bytes += step.relocated_bytes as u64;
+        self.cleaned.expired_keys += step.expired as u64;
         step
     }
 
@@ -781,6 +836,7 @@ impl Engine {
         loop {
             let step = self.clean(budget, now_ms);
             total.relocated += step.relocated;
+            total.relocated_bytes += step.relocated_bytes;
             total.expired += step.expired;
             total.segments_freed += step.segments_freed;
             if !step.pending {

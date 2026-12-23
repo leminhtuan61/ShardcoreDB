@@ -64,8 +64,8 @@ use std::sync::Arc;
 
 use io_uring::{IoUring, opcode, squeue, types};
 use overkilldb_storage::{
-    Engine, KeyExpiry, LogStats, SetExpiry, SetOptions, SetOutcome, ShardStore, SnapshotProgress,
-    StoreError, Sweep,
+    CleanerStats, Engine, KeyExpiry, LogStats, SetExpiry, SetOptions, SetOutcome, ShardStore,
+    SnapshotProgress, StoreError, Sweep,
 };
 
 use crate::dispatch::{FinishedSave, SHARD_SEED, ServerStore, ShardOutcome};
@@ -91,6 +91,11 @@ const STEP_SLOTS: usize = 4096;
 /// The engine's buffer is not filled beyond this by the walk, and an
 /// operation that finds more than this in it waits for the disk first.
 const BUFFER_LIMIT: usize = 1 << 20;
+
+/// Bytes of the log one step of the cleaner looks at when a write has found
+/// the log full and waits for room (see `Shard::make_room`): the same as a
+/// step of the event loop.
+const ROOM_STEP_BYTES: usize = 64 * 1024;
 
 /// Most bytes passed to one write request; the kernel refuses more than
 /// `i32::MAX`.
@@ -535,6 +540,36 @@ impl Shard {
         }
     }
 
+    /// A write found no room in the log. If the log holds garbage that the
+    /// cleaner has not got to yet, there is room after all: runs the
+    /// cleaner, here and now, until it has released a segment. Returns
+    /// `true` if it has, and the write is worth trying again; `false` if
+    /// there is nothing left to reclaim, and the shard is really full.
+    ///
+    /// The cleaner otherwise does one small step per iteration of the event
+    /// loop, which a burst of writes can outrun. Without this such a burst
+    /// is refused while most of the log is garbage; with it the writes that
+    /// find the log full pay for the cleaning, which also slows them down
+    /// to the pace of the cleaner.
+    #[cold]
+    fn make_room(&mut self, now_ms: u64) -> bool {
+        loop {
+            if !self.engine.clean_pending() {
+                return false;
+            }
+            // A step can add an index segment's worth of records to the
+            // buffer of a snapshot in progress.
+            self.relieve();
+            let step = self.engine.clean(ROOM_STEP_BYTES, now_ms);
+            if step.segments_freed > 0 {
+                return true;
+            }
+            if !step.pending {
+                return false;
+            }
+        }
+    }
+
     /// Waits until the buffer can be handed to the kernel, and hands it
     /// over. See *Memory* in the module documentation.
     #[cold]
@@ -739,8 +774,13 @@ impl ShardStore for Shard {
         options: SetOptions,
         now_ms: u64,
     ) -> Result<SetOutcome, StoreError> {
-        self.relieve();
-        self.engine.set(key, value, options, now_ms)
+        loop {
+            self.relieve();
+            match self.engine.set(key, value, options, now_ms) {
+                Err(StoreError::OutOfMemory) if self.make_room(now_ms) => {}
+                result => return result,
+            }
+        }
     }
 
     fn del(&mut self, key: &[u8], now_ms: u64) -> bool {
@@ -759,8 +799,13 @@ impl ShardStore for Shard {
         expiry: SetExpiry,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        self.relieve();
-        self.engine.set_expiry(key, expiry, now_ms)
+        loop {
+            self.relieve();
+            match self.engine.set_expiry(key, expiry, now_ms) {
+                Err(StoreError::OutOfMemory) if self.make_room(now_ms) => {}
+                result => return result,
+            }
+        }
     }
 
     fn sweep(&mut self, budget: usize, now_ms: u64) -> Sweep {
@@ -799,6 +844,10 @@ impl ServerStore for Shard {
 
     fn log_stats(&self) -> LogStats {
         self.engine.log_stats()
+    }
+
+    fn cleaner_stats(&self) -> CleanerStats {
+        self.engine.cleaner_stats()
     }
 
     fn clean(&mut self, budget: usize, now_ms: u64) -> bool {

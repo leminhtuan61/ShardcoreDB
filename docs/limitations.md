@@ -39,14 +39,20 @@ of the code on `main`.
   1 MiB segments (two that are being filled, a spare one, and the one segment's worth of
   garbage below which the cleaner does not start). `INFO` reports live and dead
   bytes.
-- The cleaner does a fixed amount of work per iteration of the event loop. Nothing slows
-  clients down when they produce garbage faster than that: the log then grows until the
-  load drops. There is no memory limit and no eviction.
+- The cleaner does a fixed amount of work per iteration of the event loop. Without a
+  memory limit nothing slows clients down when they produce garbage faster than that (a
+  long pipeline of overwrites does): the log then grows until the load drops. With
+  `--max-memory` the log grows to the limit and the writes that find it full wait for the
+  cleaner instead; such a write can take milliseconds.
+- There is no eviction. The memory limit refuses writes with `-OOM` when a shard is full
+  of live data. It covers the log and the large items, not the index, the connections or
+  the process as a whole, and every shard has a fixed, equal share of it: one shard can be
+  full while others are not.
 - A value that changes its length, even by one byte, is written to a new place in the log;
   only a value of exactly the same encoded size is updated in place.
-- A shard's log addresses at most 512 GiB. A write that finds no memory (that limit, or the
-  allocator refusing) is answered with an `-OOM` error and changes nothing; the server does
-  not otherwise handle running out of memory.
+- A shard's log addresses at most 512 GiB. A write that finds no memory (that limit, the
+  memory limit, or the allocator refusing) is answered with an `-OOM` error and changes
+  nothing; the server does not otherwise handle running out of memory.
 - A single reply larger than `--output-buffer-hard-limit` (64 MiB by default) closes the
   connection; raise the limit to read values or `MGET` results of that size.
 - The size of a result produced by another thread is only known when it arrives, so a
@@ -59,4 +65,6 @@ of the code on `main`.
 - If the kernel cannot allocate io_uring queues of the preferred size, the server starts with
   smaller ones and prints a warning. This changes batching, so use `--exact-queue-size` for
   measurements.
-- At most 256 threads.
+- At most 256 threads. The rings between the threads grow with the square of their number
+  (see [Number of threads](configuration.md#number-of-threads)), and more threads than
+  cores share cores.

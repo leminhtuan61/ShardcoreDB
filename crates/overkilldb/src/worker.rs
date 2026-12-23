@@ -105,6 +105,12 @@
 //! is done. Otherwise a step runs at most once per millisecond, and all it
 //! does is look for segments in which every item has expired.
 //!
+//! The step is fixed, the amount of garbage an iteration produces is not:
+//! one iteration executes everything the receive buffers hold. With a
+//! memory limit the log can therefore fill up with garbage. A write that
+//! finds it full runs the cleaner itself until a segment is free
+//! ([`Shard::set`]) and is refused only if there is nothing to reclaim.
+//!
 //! # Snapshots
 //!
 //! While a snapshot is being taken, every iteration serializes a bounded
@@ -482,7 +488,12 @@ impl Worker {
         }
 
         let threads = setup.outboxes.len();
-        let mut engine = Engine::new();
+        let mut engine = match config.max_memory {
+            0 => Engine::new(),
+            // Every shard gets the same share, whatever its share of the
+            // keys turns out to be.
+            max_memory => Engine::with_memory_limit(max_memory / threads),
+        };
         let mut loaded = Loaded::default();
         if let (Some(dir), Some(manifest)) = (&setup.snapshot_dir, &setup.manifest) {
             let now_ms = unix_time_ms();

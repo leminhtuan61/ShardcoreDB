@@ -14,7 +14,8 @@ use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::process::{Server, drain_until_closed, expect, roundtrip, run_script};
+use common::many_threads;
+use common::process::{Server, drain_until_closed, expect, info, roundtrip, run_script};
 use common::script::{Rng, Script, bulk, request};
 
 /// Concurrent connections per seed.
@@ -34,10 +35,15 @@ fn seeds() -> u64 {
 /// Starts a server with `args` and checks it against the model with random
 /// pipelines from several concurrent connections, for a number of seeds.
 fn check_ordering(name: &str, args: &[&str]) {
+    check_ordering_seeds(name, args, 0..seeds());
+}
+
+/// [`check_ordering`] for the given seeds.
+fn check_ordering_seeds(name: &str, args: &[&str], seeds: impl Iterator<Item = u64>) {
     let Some(server) = Server::start(args) else {
         return;
     };
-    for seed in 0..seeds() {
+    for seed in seeds {
         let clients: Vec<_> = (0..CONNECTIONS)
             .map(|conn| {
                 let stream = server.connect();
@@ -89,6 +95,25 @@ fn ordering_with_more_threads_than_cores() {
     let cores = thread::available_parallelism().map_or(1, usize::from);
     let threads = (2 * cores + 1).to_string();
     check_ordering("more threads than cores", &["--threads", &threads]);
+}
+
+/// Far more threads than the machine has cores, and with them hundreds or
+/// thousands of rings between threads; see [`many_threads`]. With so many
+/// threads on few cores a seed takes several times as long, so this runs a
+/// quarter of the seeds, divided between a server with pinned threads,
+/// which share cores, and one without.
+#[test]
+fn ordering_with_many_threads() {
+    let seeds = (seeds() / 4).max(2);
+    for threads in many_threads() {
+        let threads = threads.to_string();
+        let name = format!("{threads} threads");
+        let even = (0..seeds).step_by(2);
+        check_ordering_seeds(&name, &["--threads", &threads], even);
+        let name = format!("{threads} threads, not pinned");
+        let odd = (1..seeds).step_by(2);
+        check_ordering_seeds(&name, &["--threads", &threads, "--no-pin"], odd);
+    }
 }
 
 /// A ring that holds one batch is full most of the time, so batches are
@@ -265,7 +290,7 @@ fn scattered_pipeline(
 /// one piece or in several with requests arriving while replies wait.
 #[test]
 fn pipelines_spread_over_all_shards_are_answered_in_order() {
-    for (threads, extra) in [
+    let mut configurations = vec![
         (2, &[][..]),
         (3, &[]),
         (4, &[]),
@@ -273,7 +298,10 @@ fn pipelines_spread_over_all_shards_are_answered_in_order() {
         (4, &["--ring-capacity", "1"]),
         // Requests split over many small reads.
         (3, &["--recv-buffers", "16", "--recv-buffer-size", "64"]),
-    ] {
+    ];
+    // A pipeline whose replies come back from dozens of threads.
+    configurations.extend(many_threads().into_iter().map(|threads| (threads, &[][..])));
+    for (threads, extra) in configurations {
         let threads_arg = threads.to_string();
         let mut args = vec!["--threads", threads_arg.as_str()];
         args.extend_from_slice(extra);
@@ -488,6 +516,67 @@ fn debug_reports_threads_and_shards() {
         used.iter().all(|&used| used),
         "64 keys did not reach every shard"
     );
+}
+
+/// Commands that involve every shard, on servers with few and with many
+/// threads: `MGET`, `EXISTS` and `DEL` with a key of every shard are split
+/// and gathered, and `DBSIZE` and `INFO` add up what every shard reports.
+#[test]
+fn multi_key_commands_and_totals_cover_every_shard() {
+    const PER_SHARD: usize = 3;
+    let mut counts = vec![2, 4];
+    counts.extend(many_threads());
+    for threads in counts {
+        let Some(server) = Server::start(&["--threads", &threads.to_string()]) else {
+            return;
+        };
+        let mut c = server.connect();
+        assert_eq!(info(&mut c, "server", "shards"), threads.to_string());
+        let keys = keys_by_shard(&mut c, &format!("total:{threads}"), threads, PER_SHARD);
+        let all: Vec<&[u8]> = keys.iter().flatten().map(Vec::as_slice).collect();
+        let total = threads * PER_SHARD;
+        assert_eq!(all.len(), total);
+
+        // One pipeline that stores every key, then the totals.
+        let mut input = Vec::new();
+        for key in &all {
+            input.extend(request(&[b"SET", key, key]));
+        }
+        c.write_all(&input).unwrap();
+        expect(&mut c, &b"+OK\r\n".repeat(total));
+        assert_eq!(integer(&mut c, &[b"DBSIZE"]), total);
+        assert_eq!(
+            info(&mut c, "keyspace", "db0").split(',').next(),
+            Some(format!("keys={total}").as_str())
+        );
+        // Every shard has opened a segment of its log for its keys.
+        let segments: usize = info(&mut c, "memory", "log_segments").parse().unwrap();
+        assert_eq!(segments, threads);
+        // And every thread counts the keys of its own shard only.
+        assert_eq!(integer(&mut c, &[b"DEBUG", b"KEYS"]), PER_SHARD);
+
+        // One command with a key of every shard, several times over, in
+        // an order that is not the shards'.
+        let mut mixed = all.clone();
+        mixed.reverse();
+        mixed.rotate_left(threads / 2);
+        let with = |name: &'static [u8]| {
+            let mut args = vec![name];
+            args.extend(mixed.iter().copied());
+            args
+        };
+        let mut values = format!("*{total}\r\n").into_bytes();
+        for key in &mixed {
+            values.extend(bulk(key));
+        }
+        c.write_all(&request(&with(b"MGET"))).unwrap();
+        expect(&mut c, &values);
+        assert_eq!(integer(&mut c, &with(b"EXISTS")), total);
+        assert_eq!(integer(&mut c, &with(b"DEL")), total);
+        assert_eq!(integer(&mut c, &with(b"EXISTS")), 0);
+        assert_eq!(integer(&mut c, &[b"DBSIZE"]), 0);
+        assert_eq!(integer(&mut c, &[b"DEBUG", b"KEYS"]), 0);
+    }
 }
 
 /// A pipeline of cross-shard work: multi-key reads of sizeable values, with

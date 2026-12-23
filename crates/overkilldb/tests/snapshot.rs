@@ -576,6 +576,16 @@ fn snapshot_while_writing_with_more_threads_than_cores() {
     snapshot_while_writing(2 * cores + 1, 2 * cores + 1, 4);
 }
 
+/// Dozens of shards, each writing a file of its own, loaded by as many
+/// threads and by a handful; see [`common::many_threads`].
+#[test]
+fn snapshot_while_writing_with_many_threads() {
+    for (index, threads) in common::many_threads().into_iter().enumerate() {
+        snapshot_while_writing(threads, threads, 20 + index as u64);
+        snapshot_while_writing(threads, 3, 40 + index as u64);
+    }
+}
+
 #[test]
 fn snapshot_is_loaded_by_a_server_with_fewer_threads() {
     snapshot_while_writing(4, 2, 5);

@@ -645,9 +645,10 @@ fn a_full_log_refuses_writes_and_recovers() {
     );
     verify(&engine, &model, &universe, 0, "after refused writes");
 
-    // What needs no room still works: reads, overwrites of the same size
-    // (also one that trades eight bytes of value for a deadline), and items
-    // too large for the log, which do not live in it.
+    // What needs no room still works: reads and overwrites of the same
+    // size (also one that trades eight bytes of value for a deadline). An
+    // item too large for the log does not live in it, but counts towards
+    // what the shard may hold all the same.
     assert_eq!(engine.get(&key(3), 0), Some(&value[..]));
     for (i, options, len) in [
         (4, SetOptions::new(), 40),
@@ -658,10 +659,10 @@ fn a_full_log_refuses_writes_and_recovers() {
     }
     assert_eq!(engine.set_expiry(&key(5), SetExpiry::At(950), 0), Ok(true));
     model.set_expiry(&key(5), SetExpiry::At(950), 0).unwrap();
-    engine
-        .set(b"large", &[1; 2_000], SetOptions::new(), 0)
-        .unwrap();
-    assert!(engine.del(b"large", 0));
+    assert_eq!(
+        engine.set(b"large", &[1; 2_000], SetOptions::new(), 0),
+        Err(StoreError::OutOfMemory)
+    );
     verify(&engine, &model, &universe, 0, "after writes in place");
 
     // Delete one key in eight: far less than the cleaner usually waits
@@ -714,4 +715,90 @@ fn a_full_log_refuses_writes_and_recovers() {
     );
     verify(&engine, &model, &universe, 0, "refilled");
     assert!(engine.log_segments() <= MAX_SEGMENTS);
+}
+
+/// What a caller does with a write that was refused while the log holds
+/// garbage: it runs the cleaner until a segment has been released and
+/// tries again. Every write then succeeds for as long as what is alive
+/// fits, however the garbage is spread.
+#[test]
+fn a_refused_write_succeeds_once_the_cleaner_has_released_a_segment() {
+    const MAX_SEGMENTS: usize = if cfg!(miri) { 5 } else { 8 };
+    let rounds = if cfg!(miri) { 8 } else { 40 };
+    let config = Config {
+        max_segments: MAX_SEGMENTS,
+        ..TINY
+    };
+    let mut engine = Engine::with_config(config);
+    let mut model = HashMapStore::new();
+    // A quarter of what the log may hold is alive, and is written over and
+    // over with values of changing size, without a cleaner step in
+    // between: garbage only goes when a write finds no room.
+    let keys = (MAX_SEGMENTS * 4096 / 4 / 64) as u32;
+    let universe: Vec<Vec<u8>> = (0..keys).map(|i| key(i).to_vec()).collect();
+    let mut rng = Rng(0x0dea);
+    let mut retried = 0;
+    for round in 0..rounds {
+        for _ in 0..keys {
+            let key = key(rng.below(u64::from(keys)) as u32);
+            let value = vec![round as u8; 24 + rng.below(32) as usize];
+            let mut attempts = 0;
+            loop {
+                match engine.set(&key, &value, SetOptions::new(), 0) {
+                    Ok(outcome) => {
+                        assert_eq!(outcome, SetOutcome::Stored);
+                        break;
+                    }
+                    Err(error) => assert_eq!(error, StoreError::OutOfMemory),
+                }
+                // Refused: there must be garbage to collect, and collecting
+                // it must release a segment.
+                assert!(engine.clean_pending(), "refused with nothing to clean");
+                let mut freed = 0;
+                while freed == 0 {
+                    let step = engine.clean(256, 0);
+                    freed += step.segments_freed;
+                    assert!(freed > 0 || step.pending, "the cleaner gave up");
+                }
+                attempts += 1;
+                assert!(attempts < 100, "the write never found room");
+            }
+            retried += usize::from(attempts > 0);
+            model.set(&key, &value, SetOptions::new(), 0).unwrap();
+            assert!(engine.log_segments() <= MAX_SEGMENTS);
+        }
+        verify(&engine, &model, &universe, 0, "after a round of overwrites");
+    }
+    assert!(retried > 0, "the log never filled up");
+    assert!(engine.cleaner_stats().segments > 0);
+    assert!(engine.cleaner_stats().copied_bytes > 0);
+}
+
+/// [`Engine::with_memory_limit`]: the limit is in bytes, rounded down to
+/// whole segments, of which one is kept for the cleaner.
+#[test]
+#[cfg_attr(miri, ignore = "stores megabytes")]
+fn the_memory_limit_is_what_the_items_may_take_up() {
+    const MIB: usize = 1 << 20;
+    for (limit, segments) in [(6 * MIB + 5, 6), (1, 4), (Engine::MIN_MEMORY_LIMIT, 4)] {
+        let mut engine = Engine::with_memory_limit(limit);
+        let value = [7u8; 1000];
+        let item = item_size(16, value.len(), false);
+        let mut stored = 0usize;
+        while engine
+            .set(&key(stored as u32), &value, SetOptions::new(), 0)
+            .is_ok()
+        {
+            stored += 1;
+            assert!(
+                stored < 100_000,
+                "the limit of {limit} bytes is not enforced"
+            );
+        }
+        // All segments but the cleaner's are full, up to the end of each
+        // that is too short for another item.
+        assert_eq!(stored, (segments - 1) * (MIB / item), "limit {limit}");
+        assert_eq!(engine.log_stats().segments, segments - 1);
+        assert!(engine.memory_usage().log <= segments * (MIB + 4096));
+    }
 }

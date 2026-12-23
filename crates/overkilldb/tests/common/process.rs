@@ -248,12 +248,15 @@ pub fn run_script(mut stream: TcpStream, script: &Script, rng: &mut Rng, context
     roundtrip(&mut stream, &[b"PING", b"end"], b"$3\r\nend\r\n");
 }
 
-/// One line of an `INFO` section, as `name:value`: the value.
+/// The text of an `INFO` reply for `section` (all sections if empty).
 #[track_caller]
-pub fn info(stream: &mut TcpStream, section: &str, name: &str) -> String {
-    stream
-        .write_all(&request(&[b"INFO", section.as_bytes()]))
-        .unwrap();
+pub fn info_text(stream: &mut TcpStream, section: &str) -> String {
+    let command: &[&[u8]] = if section.is_empty() {
+        &[b"INFO"]
+    } else {
+        &[b"INFO", section.as_bytes()]
+    };
+    stream.write_all(&request(command)).unwrap();
     // A bulk string: "$<len>\r\n<text>\r\n".
     let mut reader = BufReader::new(&mut *stream);
     let mut header = String::new();
@@ -266,7 +269,13 @@ pub fn info(stream: &mut TcpStream, section: &str, name: &str) -> String {
     let mut text = vec![0; len + 2];
     reader.read_exact(&mut text).expect("read the INFO reply");
     assert!(reader.buffer().is_empty(), "data after the INFO reply");
-    let text = String::from_utf8(text).unwrap();
+    String::from_utf8(text).unwrap()
+}
+
+/// One line of an `INFO` section, as `name:value`: the value.
+#[track_caller]
+pub fn info(stream: &mut TcpStream, section: &str, name: &str) -> String {
+    let text = info_text(stream, section);
     text.lines()
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
         .unwrap_or_else(|| panic!("no {name} in INFO {section}: {text:?}"))

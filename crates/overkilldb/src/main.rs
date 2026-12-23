@@ -40,6 +40,11 @@ Options:
                                  Replies waiting to be read above which a connection
                                  is closed; a single reply larger than this cannot be
                                  delivered. 0 disables the limit [default: 67108864]
+      --max-memory <BYTES>       Most memory the stored items may take up, divided
+                                 evenly between the threads; at least 4194304 per
+                                 thread. Writes that would exceed it are answered
+                                 with an OOM error; nothing is evicted. 0 means no
+                                 limit [default: 0]
       --exact-queue-size         Fail to start, instead of running with smaller io_uring
                                  queues, if the kernel cannot allocate the preferred
                                  size; use it when measuring performance
@@ -146,6 +151,7 @@ fn parse_args(
             "--output-buffer-hard-limit" => {
                 config.output_buffer_hard_limit = value(&option, args.next())?;
             }
+            "--max-memory" => config.max_memory = value(&option, args.next())?,
             "--exact-queue-size" => config.exact_queue_size = true,
             "--snapshot-dir" => {
                 config.snapshot_dir = Some(value::<std::path::PathBuf>(&option, args.next())?);

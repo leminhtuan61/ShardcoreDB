@@ -400,7 +400,9 @@ fn replies_match_the_model_under_random_interleavings() {
         .ok()
         .and_then(|seeds| seeds.parse().ok())
         .unwrap_or(150);
-    for threads in [1, 2, 3, 5, 8] {
+    let mut counts = vec![1, 2, 3, 5, 8];
+    counts.extend(common::many_threads());
+    for threads in counts {
         let held: usize = (0..seeds).map(|seed| run(seed, threads)).sum();
         // With one thread nothing is ever outstanding; with more, replies
         // do wait for the rest of their pipeline.

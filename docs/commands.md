@@ -22,7 +22,7 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 | `PERSIST key` | |
 | `INCR key`, `INCRBY key increment`, `DECR key`, `DECRBY key decrement` | 64-bit signed integers. The key keeps its time limit. |
 | `DBSIZE` | Keys on all shards, added up. Can include expired keys that have not been removed yet. |
-| `INFO [section ...]` | Sections `Server`, `Clients`, `Memory`, `Persistence`, `Stats` and `Keyspace`, added up over all shards. `Memory` has `used_memory` by the engine's own accounting and, of the item log, `log_live_bytes`, `log_dead_bytes` and `log_segments` (1 MiB each, including one kept as a spare). `log_dead_bytes` is every byte of the log that holds no live item: what deletes, overwrites and expiry left behind and the cleaner has not collected, and also the unused end of each full segment, where the next item did not fit. It is therefore not zero after a plain load, and it includes dead bytes in the segments still being filled, which the cleaner does not count towards its threshold. `redis_version` is reported for clients that choose their commands by it. |
+| `INFO [section ...]` | Sections `Server`, `Clients`, `Memory`, `Persistence`, `Stats` and `Keyspace`, added up over all shards; see [INFO fields](#info-fields). `redis_version` is reported for clients that choose their commands by it. |
 | `BGSAVE`, `SAVE`, `LASTSAVE` | See [Snapshots](snapshots.md). They need `--snapshot-dir`; without it `BGSAVE` and `SAVE` are answered with an error. |
 
 Replies, error messages and corner cases follow Redis; a
@@ -31,6 +31,39 @@ Replies, error messages and corner cases follow Redis; a
 An expired key is treated as missing and is removed when it is next touched; keys that
 nobody touches again are removed by a background sweep on each thread. The server reads its
 clock once per event-loop iteration, so expiry is accurate to about a millisecond under load.
+
+## INFO fields
+
+The fields that are OverkillDB's own or differ from what Redis reports under the same name.
+All figures are sums over the shards.
+
+`# Memory`:
+
+| Field | Meaning |
+|---|---|
+| `used_memory` | Memory of the storage engine by its own accounting: the log segments it holds (with their dead and unused bytes), the items too large for the log, the index, and the buffer of a snapshot in progress. Not process memory |
+| `maxmemory` | The memory limit (`--max-memory`), `0` if there is none. It limits the log segments and the large items; see [Server options](configuration.md) |
+| `maxmemory_policy` | Always `noeviction`: a write that finds no room is answered with `-OOM` |
+| `log_live_bytes` | Bytes of the items in the log that are in use. Items over 4096 bytes are not in the log and not counted here |
+| `log_dead_bytes` | Bytes of the log that hold no live item: the sum of the three fields that follow. Not zero after a plain load, because of the second of them |
+| `log_dead_closed_bytes` | Dead items in full (closed) segments: what deletes, overwrites of another size and expiry left behind. **This is what the cleaner reclaims**; it starts when this and the next field together exceed a fifth of the log (and one segment per shard) |
+| `log_dead_tail_bytes` | The unused ends of closed segments, where the next item did not fit: less than one item per segment. They go when their segment is cleaned or emptied, and are not worth cleaning for |
+| `log_dead_open_bytes` | Dead items in the segments still being filled (two per shard at most). The cleaner does not touch a segment before it is full |
+| `log_segments` | Segments the log holds, 1 MiB each, including one per shard kept as a spare |
+
+`log_live_bytes + log_dead_bytes` is at most `log_segments` × 1 MiB; the rest is the part of
+the open segments that has not been written yet, and the spare segments.
+
+`# Stats`:
+
+| Field | Meaning |
+|---|---|
+| `log_cleaner_segments` | Segments the cleaner has emptied and released since the server started. Segments that became empty by themselves (the last live item was deleted, replaced or expired) are not counted: they cost nothing |
+| `log_cleaner_copied_items`, `log_cleaner_copied_bytes` | Live items the cleaner has copied out of those segments, and their bytes: what cleaning has cost. Divided by `log_cleaner_segments` it is the live part of an average cleaned segment |
+| `log_cleaner_expired_keys` | Expired keys the cleaner came across and removed instead of copying |
+| `client_output_buffer_limit_disconnections` | Connections closed because their pending replies exceeded `--output-buffer-hard-limit` |
+
+`# Persistence` is described in [Snapshots](snapshots.md).
 
 ## Handshake commands
 

@@ -88,7 +88,8 @@ enum Slot {
     /// A `DBSIZE` or `INFO` adding up the figures of every shard.
     Stats {
         missing: usize,
-        total: ShardStats,
+        /// Boxed, so that the figures do not set the size of every slot.
+        total: Box<ShardStats>,
         reply: StatsReply,
     },
 }
@@ -317,7 +318,7 @@ impl ReplyQueue {
     pub fn stats(&mut self, shards: usize, reply: StatsReply) -> u64 {
         let slot = Slot::Stats {
             missing: shards,
-            total: ShardStats::default(),
+            total: Box::default(),
             reply,
         };
         self.open(slot, shards)
