@@ -1,0 +1,16 @@
+host:
+  kernel=6.4.16-linuxkit arch=aarch64 cpu=Apple
+  cpus_online=0-7 isolated=none
+  loadavg=0.92 3.00 2.91 1/622 20
+  swap_total_kb=1048572 swap_used_kb=295392 swap_pages_in_sample=0 (2 s)
+    (295392 kB in swap from earlier, nothing paged during the sample: no warning)
+  mem_total_kb=8039948 mem_available_kb=7073216 thp=always [madvise] never
+  governor=unknown turbo_disabled=unknown boost=unknown
+    (no cpufreq in sysfs: a virtual machine, or the firmware controls frequency)
+  smt_active=0 smt_control=notimplemented
+  server_cpus=0 (1 logical CPUs on 1 physical cores)
+  client_cpus=1-7 (7 logical CPUs on 7 physical cores)
+  numa: no node information (a single node, or not exposed)
+  containers: none
+warnings: 0
+waited 90s for the load average before this report

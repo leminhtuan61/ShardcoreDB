@@ -954,11 +954,12 @@ tested here. Treat "Valkey is 40% slower than Redis" as unconfirmed: it is speci
   repository so far comes from a laptop VM.
 - **More than one client machine.** One memtier host drives the server; if it turns out to
   be the limit at high core counts, the harness has no way to add a second one.
-- A committed comparison that includes OverkillDB and kevy. The tables in this file cover
-  Redis, Valkey and Dragonfly only. A preliminary run of OverkillDB, Valkey and Dragonfly on 2
-  cores is in [`baselines/2026-12-22-docker-desktop-2c/`](baselines/2026-12-22-docker-desktop-2c/)
-  and summarised in the [top-level README](../README.md#preliminary-results-2026-12-22); an
-  earlier one, on the previous storage engine, is in
+- A committed comparison that includes kevy. The tables in this file cover Redis, Valkey
+  and Dragonfly only. OverkillDB against Valkey on 1, 2 and 4 cores is in
+  [`baselines/2026-12-23-docker-desktop-1c/`](baselines/2026-12-23-docker-desktop-1c/), `-2c/`
+  and `-4c/`, and summarised in the [top-level README](../README.md#local-results-2026-12-23);
+  earlier runs with Dragonfly on 2 cores are in
+  [`baselines/2026-12-22-docker-desktop-2c/`](baselines/2026-12-22-docker-desktop-2c/) and
   [`baselines/2026-12-21-docker-desktop-2c/`](baselines/2026-12-21-docker-desktop-2c/).
 - A steady-state `setnx` test, long enough for keys to expire at the rate they are created.
 
