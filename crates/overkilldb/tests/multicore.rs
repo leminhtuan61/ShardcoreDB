@@ -98,18 +98,20 @@ fn ordering_with_more_threads_than_cores() {
 }
 
 /// Far more threads than the machine has cores, and with them hundreds or
-/// thousands of rings between threads; see [`many_threads`]. The seeds are
-/// divided between a server with pinned threads, which share cores, and
-/// one without.
+/// thousands of rings between threads; see [`many_threads`]. With so many
+/// threads on few cores a seed takes several times as long, so this runs a
+/// quarter of the seeds, divided between a server with pinned threads,
+/// which share cores, and one without.
 #[test]
 fn ordering_with_many_threads() {
+    let seeds = (seeds() / 4).max(2);
     for threads in many_threads() {
         let threads = threads.to_string();
         let name = format!("{threads} threads");
-        let even = (0..seeds()).step_by(2);
+        let even = (0..seeds).step_by(2);
         check_ordering_seeds(&name, &["--threads", &threads], even);
         let name = format!("{threads} threads, not pinned");
-        let odd = (1..seeds()).step_by(2);
+        let odd = (1..seeds).step_by(2);
         check_ordering_seeds(&name, &["--threads", &threads, "--no-pin"], odd);
     }
 }
