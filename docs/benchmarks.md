@@ -198,8 +198,9 @@ step is in the baseline directories (`info-memory.txt`).
 After `overwrite-random` (values of 20 to 430 bytes in place of 32), `used_memory` was close
 between the two servers (median 184 to 190 MiB for ShardcoreDB, 193 to 194 MiB for Valkey); in
 ShardcoreDB 137 MiB of it were live items and 34 MiB items replaced and not yet collected by
-the log cleaner. The difference in RSS at 1 and 2 cores is Valkey's allocator holding freed
-memory. These figures come from the throughput runs, not from [the memory suite](#memory).
+the log cleaner. With `used_memory` this close, the difference in RSS at 1 and 2 cores is most
+likely memory that Valkey's allocator kept after it was freed; this was not investigated. These
+figures come from the throughput runs, not from [the memory suite](#memory).
 
 
 ### Valkey `io-threads`
