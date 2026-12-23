@@ -145,9 +145,23 @@ def check_host(name, info, containers, cpus, max_load, role):
         warn("swap use could not be read")
     else:
         used = swap_total - swap_free
-        lines.append(f"swap_total_kb={swap_total} swap_used_kb={used}")
-        if used > 0:
-            warn(f"{used} kB of swap in use: resident memory understates, and paging adds latency")
+        paged = to_int(info.get("swap_pages_in_sample"))
+        sample = info.get("swap_sample_s", "?")
+        lines.append(f"swap_total_kb={swap_total} swap_used_kb={used} "
+                     f"swap_pages_in_sample={info.get('swap_pages_in_sample', 'unknown')} ({sample} s)")  # fmt: skip
+        if paged is None:
+            # Without a sample nothing tells old swapped-out pages from paging now.
+            if used > 0:
+                warn(f"{used} kB of swap in use: resident memory understates, and paging adds latency")
+        elif paged > 0:
+            warn(f"the host paged {paged} pages in or out of swap in {sample} s: it is short of "
+                 "memory, resident memory understates and paging adds latency")  # fmt: skip
+        elif used > 0:
+            # Pages of some earlier process that sit in swap and are not
+            # touched: every server starts after this in a fresh container, so
+            # none of its memory is among them. A VM that once ran short of
+            # memory (Docker Desktop) keeps such pages for a long time.
+            lines.append(f"  ({used} kB in swap from earlier, nothing paged during the sample: no warning)")
     lines.append(f"mem_total_kb={info.get('MemTotal_kb', 'unknown')} "
                  f"mem_available_kb={info.get('MemAvailable_kb', 'unknown')} "
                  f"thp={info.get('thp', 'unknown')}")  # fmt: skip
