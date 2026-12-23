@@ -65,9 +65,18 @@
 //! both servers, between batches, and the commands that follow see the
 //! expired key under case 1. All counts are printed at the end.
 //!
+//! # The summary
+//!
+//! Besides the totals, the summary counts the commands by name (a function
+//! of the seed, like the stream), the replies under case 2 or 3 by command
+//! and by the class of reply each server gave, and the time a batch took on
+//! both servers. The last two depend on timing. The counters only observe:
+//! they change neither what is sent nor how a reply is judged.
+//!
 //! The exit status is 0 if no reply diverged, 1 if one did, 2 on bad usage
 //! or a connection problem.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -787,6 +796,106 @@ struct Stats {
     /// Time spent waiting for keys to get past their deadlines.
     waited: Duration,
     batches: u64,
+    /// Commands of the stream by name: one count per entry of
+    /// [`COMMAND_NAMES`], and a last one for any other name.
+    by_name: [u64; COMMAND_NAMES.len() + 1],
+    /// The racy replies to commands of the stream, by command name (as in
+    /// `by_name`), class of the reply of Redis and class of the reply of
+    /// OverkillDB: how many there were, and how many of them differed.
+    racy_by: BTreeMap<(usize, ReplyClass, ReplyClass), (u64, u64)>,
+    /// How long each batch of the stream took, from before it was sent to
+    /// both servers until both had answered all of it, in microseconds.
+    batch_micros: Vec<u64>,
+}
+
+/// The commands the stream is made of, in the order the summary lists
+/// them.
+const COMMAND_NAMES: [&str; 21] = [
+    "GET",
+    "MGET",
+    "EXISTS",
+    "DBSIZE",
+    "SET",
+    "SETEX",
+    "PSETEX",
+    "DEL",
+    "INCR",
+    "DECR",
+    "INCRBY",
+    "DECRBY",
+    "EXPIRE",
+    "PEXPIRE",
+    "EXPIREAT",
+    "PEXPIREAT",
+    "TTL",
+    "PTTL",
+    "PERSIST",
+    "PING",
+    "NOSUCHCOMMAND",
+];
+
+/// Where `command` is counted in [`Stats::by_name`].
+fn name_index(command: &Command) -> usize {
+    let name = command.args.first().map_or(&[][..], Vec::as_slice);
+    COMMAND_NAMES
+        .iter()
+        .position(|known| name.eq_ignore_ascii_case(known.as_bytes()))
+        .unwrap_or(COMMAND_NAMES.len())
+}
+
+fn name_of(index: usize) -> &'static str {
+    COMMAND_NAMES.get(index).copied().unwrap_or("(other)")
+}
+
+/// What kind of reply a server gave, as far as it says which way two
+/// replies differ: one server found the key and the other did not, one
+/// counted it and the other did not, and so on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReplyClass {
+    Error,
+    Nil,
+    Status,
+    Bulk,
+    Negative,
+    Zero,
+    Positive,
+    Array,
+    Other,
+}
+
+impl ReplyClass {
+    fn of(reply: &[u8]) -> Self {
+        match reply.first() {
+            Some(b'-') => Self::Error,
+            Some(b'+') => Self::Status,
+            Some(b'$' | b'*') if reply.starts_with(b"$-1") || reply.starts_with(b"*-1") => {
+                Self::Nil
+            }
+            Some(b'$') => Self::Bulk,
+            Some(b'*') => Self::Array,
+            Some(b':') => match parse_integer(reply) {
+                Some(0) => Self::Zero,
+                Some(integer) if integer < 0 => Self::Negative,
+                Some(_) => Self::Positive,
+                None => Self::Other,
+            },
+            _ => Self::Other,
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Nil => "nil",
+            Self::Status => "status",
+            Self::Bulk => "value",
+            Self::Negative => "integer < 0",
+            Self::Zero => "integer 0",
+            Self::Positive => "integer > 0",
+            Self::Array => "array",
+            Self::Other => "other",
+        }
+    }
 }
 
 const OK: &[u8] = b"+OK\r\n";
@@ -1163,7 +1272,17 @@ impl Harness {
 
     /// Runs one batch on both servers and judges every reply. `Ok(false)`
     /// if a reply diverged; the report has been printed.
-    fn run_batch(&mut self, batch: &[Command], conn: usize, context: &str) -> io::Result<bool> {
+    ///
+    /// The first `resyncs` commands of the batch are the deletions that
+    /// bring keys back in line. They are not part of the stream: the judge
+    /// sees them like any command, but they are not counted.
+    fn run_batch(
+        &mut self,
+        batch: &[Command],
+        resyncs: usize,
+        conn: usize,
+        context: &str,
+    ) -> io::Result<bool> {
         self.wait_for_deadlines(batch);
         let mut requests = Vec::new();
         for command in batch {
@@ -1171,6 +1290,7 @@ impl Harness {
         }
 
         let a = now_ms();
+        let sent = Instant::now();
         // Both servers get the batch before either is waited for, so that
         // they execute it at nearly the same time.
         let (redis, overkilldb) = if requests.len() <= MAX_INLINE_WRITE {
@@ -1193,6 +1313,9 @@ impl Harness {
         // The clock is cut to milliseconds: the true time is below `b`.
         let b = now_ms() + 1;
         self.stats.batches += 1;
+        self.stats
+            .batch_micros
+            .push(sent.elapsed().as_micros() as u64);
 
         for (index, command) in batch.iter().enumerate() {
             let before = command
@@ -1200,6 +1323,7 @@ impl Harness {
                 .first()
                 .map(|&key| self.keys[key])
                 .unwrap_or_default();
+            let racy = (self.stats.racy, self.stats.racy_differed);
             let verdict = judge(
                 command,
                 &redis[index],
@@ -1209,6 +1333,18 @@ impl Harness {
                 &mut self.stats,
             );
             let Err(reason) = verdict else {
+                if index < resyncs {
+                    (self.stats.racy, self.stats.racy_differed) = racy;
+                } else if self.stats.racy != racy.0 {
+                    let classes = (
+                        name_index(command),
+                        ReplyClass::of(&redis[index]),
+                        ReplyClass::of(&overkilldb[index]),
+                    );
+                    let counts = self.stats.racy_by.entry(classes).or_default();
+                    counts.0 += 1;
+                    counts.1 += self.stats.racy_differed - racy.1;
+                }
                 continue;
             };
             println!("\nDIVERGENCE: {reason}");
@@ -1240,6 +1376,65 @@ impl Harness {
             })
             .collect()
     }
+}
+
+/// The part of the summary that breaks the totals down: the commands by
+/// name, the replies that were not held against the servers by command and
+/// by what each server replied, and how long the batches took.
+///
+/// The first table follows from the seed alone, so two runs with the same
+/// seed print the same lines; the rest depends on timing and is marked so.
+/// Rows are in a fixed order.
+fn print_breakdown(stats: &Stats) {
+    assert_eq!(stats.by_name.iter().sum::<u64>(), stats.commands);
+    println!("commands by name (follows from the seed):");
+    for (index, &count) in stats.by_name.iter().enumerate() {
+        // Every known command has a line, also with a count of zero.
+        if index < COMMAND_NAMES.len() || count > 0 {
+            println!("  {:<14} {count:>10}", name_of(index));
+        }
+    }
+
+    let racy: u64 = stats.racy_by.values().map(|&(count, _)| count).sum();
+    let differed: u64 = stats.racy_by.values().map(|&(_, differed)| differed).sum();
+    assert_eq!((racy, differed), (stats.racy, stats.racy_differed));
+    println!(
+        "replies not held against the servers, by command and by what each server replied \
+         (depends on timing):"
+    );
+    println!(
+        "  {:<14} {:<12} {:<12} {:>10} {:>10}",
+        "command", "Redis", "OverkillDB", "replies", "differed"
+    );
+    for (&(name, redis, overkilldb), &(count, differed)) in &stats.racy_by {
+        println!(
+            "  {:<14} {:<12} {:<12} {count:>10} {differed:>10}",
+            name_of(name),
+            redis.text(),
+            overkilldb.text()
+        );
+    }
+    println!(
+        "  {:<14} {:<12} {:<12} {racy:>10} {differed:>10}",
+        "total", "", ""
+    );
+
+    let mut micros = stats.batch_micros.clone();
+    micros.sort_unstable();
+    // The smallest duration that at least this share of the batches did
+    // not exceed.
+    let percentile = |share: f64| {
+        let rank = (micros.len() as f64 * share).ceil() as usize;
+        micros.get(rank.saturating_sub(1)).copied().unwrap_or(0) as f64 / 1000.0
+    };
+    println!(
+        "batch round trip on both servers, {} batches (depends on timing): p50 {:.3} ms, p99 \
+         {:.3} ms, max {:.3} ms",
+        micros.len(),
+        percentile(0.5),
+        percentile(0.99),
+        percentile(1.0)
+    );
 }
 
 fn connect_all(addr: &str, count: usize, what: &str) -> io::Result<Vec<Conn>> {
@@ -1299,7 +1494,7 @@ fn run(options: &Options) -> io::Result<bool> {
     // Both servers start without the keys of the test.
     let all_keys: Vec<usize> = (0..options.keys).collect();
     let clear = generator.simple("DEL", all_keys.clone(), Kind::Del);
-    if !harness.run_batch(&[clear], 0, "clearing the keys")? {
+    if !harness.run_batch(&[clear], 0, 0, "clearing the keys")? {
         return Ok(false);
     }
     harness.stats = Stats::default();
@@ -1316,22 +1511,22 @@ fn run(options: &Options) -> io::Result<bool> {
         let size = size.min(options.commands - done);
         let conn = generator.rng.below(options.connections as u64) as usize;
         let mut batch = harness.resync(&generator);
-        let resyncs = batch.len() as u64;
+        let resyncs = batch.len();
         batch.extend((0..size).map(|_| generator.next()));
+        for command in &batch[resyncs..] {
+            harness.stats.by_name[name_index(command)] += 1;
+        }
 
         let context = format!(
             "seed {}, commands {done}..{} of the stream",
             options.seed,
             done + size
         );
-        if !harness.run_batch(&batch, conn, &context)? {
+        if !harness.run_batch(&batch, resyncs, conn, &context)? {
             return Ok(false);
         }
         done += size;
         harness.stats.commands = done;
-        // The deletions that bring keys back in line are not part of the
-        // stream; they were counted as racy replies by the judge.
-        harness.stats.racy -= resyncs;
         if reported.elapsed() >= Duration::from_secs(10) {
             reported = Instant::now();
             println!(
@@ -1354,7 +1549,7 @@ fn run(options: &Options) -> io::Result<bool> {
     // that are left.
     last.push(generator.simple("DBSIZE", Vec::new(), Kind::Dbsize));
     let stats_before = std::mem::take(&mut harness.stats);
-    let agreed = harness.run_batch(&last, 0, "comparing the final state")?;
+    let agreed = harness.run_batch(&last, 0, 0, "comparing the final state")?;
     let last_stats = std::mem::replace(&mut harness.stats, stats_before);
     if !agreed {
         return Ok(false);
@@ -1386,6 +1581,7 @@ fn run(options: &Options) -> io::Result<bool> {
         "  {:>10} times a key was seen to have outlived its deadline (expired on both servers)",
         stats.expirations
     );
+    print_breakdown(stats);
     println!(
         "final state: {} replies identical, {} within bounds, {} racy",
         last_stats.exact, last_stats.bounded, last_stats.racy

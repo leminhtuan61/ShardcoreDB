@@ -75,6 +75,22 @@ The test program is
   The summary at the end says how many replies that were; a difference anywhere else stops
   the run with a report of the pipeline and both servers' replies.
 
+After the totals the summary has three parts:
+
+- `commands by name`: how many commands of each name were sent. It follows from the seed
+  and the number of commands, so two runs with the same arguments print the same table.
+- `replies not held against the servers`: the replies that were not compared, by command and
+  by the kind of reply each server gave (`error`, `nil`, `status`, `value`, `integer < 0`,
+  `integer 0`, `integer > 0`, `array`), with how many of them differed. A row
+  `SET  nil  status` means Redis answered nil where OverkillDB answered `+OK`: Redis saw the
+  key, OverkillDB saw it gone. Both directions of a race should show up; a row with one
+  direction only, on a long run, is worth a look.
+- `batch round trip`: how long a pipeline took from the first byte sent to the last reply
+  read on both servers (p50, p99, max). It shows whether a run had stalls, and is not a
+  measurement of either server.
+
+The last two depend on timing and differ from run to run.
+
 ## Measuring the cost of a cross-thread hop
 
 A request for a key owned by another thread than the one that owns the connection is handed
