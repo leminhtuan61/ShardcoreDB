@@ -8,7 +8,7 @@ make baseline          # = ./bench/run.sh, RUNS=2 by default
 ```
 
 Requirements: `docker` (with compose v2) and `python3`. Nothing else is installed on the host:
-memtier and every server run in containers at pinned versions. OverkillDB is built from this
+memtier and every server run in containers at pinned versions. ShardcoreDB is built from this
 checkout and kevy from crates.io, each in its own image, the first time they are needed. Results go to
 `bench/results/<run-id>/`:
 
@@ -89,15 +89,15 @@ Notes on the tests:
   changes its size; the harness refuses to run the test when the slice is a multiple of the
   cycle. A
   server that reuses the memory of a value only when the new one has the same size has to
-  allocate on nearly every write of this test; for OverkillDB every such write appends to the log and leaves
+  allocate on nearly every write of this test; for ShardcoreDB every such write appends to the log and leaves
   the old entry behind, which is the work of its cleaner. `INFO memory` before and after the
   step shows what the server held (`log_live_bytes`, `log_dead_bytes` and `log_segments`
-  for OverkillDB). The test leaves the loaded keys with values of other sizes: run it in
+  for ShardcoreDB). The test leaves the loaded keys with values of other sizes: run it in
   an invocation of its own (`TESTS=overwrite`) or after `get`, `set` and `mixed`.
 - `overwrite-random` sends the same command with the same sizes, but picks the key at random
   (key pattern `R`), every connection with a random sequence of its own
   (`--distinct-client-seed`). `overwrite` rewrites the keys in the order in which the load
-  wrote them. A server that stores values in order of arrival, as OverkillDB's log does, then
+  wrote them. A server that stores values in order of arrival, as ShardcoreDB's log does, then
   sees whole stretches of old values die one after the other, and a log segment that is
   entirely dead can be dropped without copying anything. With random keys the next value to
   die is anywhere, so the dead bytes are spread evenly over everything written before and
@@ -164,7 +164,7 @@ every flag is in [`docker-compose.yml`](docker-compose.yml). Defaults for an 8-C
 
 | Target | Image | Server cpuset | Thread setting | Why it is there |
 |---|---|---|---|---|
-| `overkilldb` | built from this checkout ([`overkilldb.Dockerfile`](overkilldb.Dockerfile), release profile) | `0-1` (2 cores) | `--threads 2` (= cores), `--exact-queue-size` | the server in this repository |
+| `shardcoredb` | built from this checkout ([`shardcoredb.Dockerfile`](shardcoredb.Dockerfile), release profile) | `0-1` (2 cores) | `--threads 2` (= cores), `--exact-queue-size` | the server in this repository |
 | `redis-1t` | `redis:8.12.2` | `0` (1 core) | `io-threads 1` (Redis default) | stock single-threaded Redis; the single-core reference |
 | `redis` | `redis:8.12.2` | `0-1` (2 cores) | `io-threads 3` (cores + 1) | Redis tuned for the same core budget as the others |
 | `valkey` | `valkey/valkey:9.2.2` | `0-1` (2 cores) | `io-threads 2` (= cores) | Valkey with its I/O threads enabled |
@@ -179,7 +179,7 @@ and `redis-1t` the first server core only. In [two-host mode](#running-on-real-h
 each side gets every CPU of its own host unless `SERVER_CPUS` or `CLIENT_CPUS` say otherwise.
 
 All server containers run with `seccomp=unconfined`, because recent Docker releases block the
-io_uring system calls in the default profile. OverkillDB, Dragonfly and kevy use io_uring;
+io_uring system calls in the default profile. ShardcoreDB, Dragonfly and kevy use io_uring;
 kevy's log line `reactor = io_uring` and Dragonfly's `IORing` line in `server.log` confirm it
 for a run.
 
@@ -187,7 +187,7 @@ for a run.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TARGETS` | `overkilldb redis-1t redis valkey dragonfly kevy` | which targets to run |
+| `TARGETS` | `shardcoredb redis-1t redis valkey dragonfly kevy` | which targets to run |
 | `RUNS` | `2` | full repetitions; ≥ 2 is needed for a spread |
 | `PROFILE` | none | `hw` = the defaults for a run on real hardware, see [Running on real hardware](#running-on-real-hardware) |
 | `TESTS` | `get set mixed incr setnx` | `none` = load only; `overwrite`, `overwrite-random`, `get-zipf`, `set-zipf` and `mixed-zipf` are available and not in the default |
@@ -213,7 +213,7 @@ for a run.
 | `PIPELINE` | `1` | |
 | `SERVER_CPUS` / `CLIENT_CPUS` | first quarter / the rest | cpusets, e.g. `0-1` and `2-7` |
 | `REDIS_IO_THREADS` / `VALKEY_IO_THREADS` / `DRAGONFLY_THREADS` | cores + 1 / cores / cores | see "Tuning the incumbents" |
-| `OVERKILLDB_THREADS` / `KEVY_THREADS` | cores / cores | one shard thread per core |
+| `SHARDCOREDB_THREADS` / `KEVY_THREADS` | cores / cores | one shard thread per core |
 
 To add a target: add a service to `docker-compose.yml` (with a `build:` section if there is
 no published image), one line each to `port_of` and `threads_of` in `run.sh`, one to `cpus_of`
@@ -311,7 +311,7 @@ server CPU), and the client's CPU use. A row in which the client used 70% or mor
 CPUs is marked **client-bound**: it measures the client.
 
 For a count of n the servers are pinned to the first n CPUs of `SERVER_CPU_LIST` (default
-`0` to the largest count minus one) and configured for n cores: OverkillDB with n threads,
+`0` to the largest count minus one) and configured for n cores: ShardcoreDB with n threads,
 Dragonfly with `--proactor_threads=n`, Valkey as a cluster of n processes, and Valkey as one
 process with every `io-threads` value of the sweep below. Thread settings left in the
 environment (`VALKEY_IO_THREADS` and the like) are ignored, so that every count gets its
@@ -380,7 +380,7 @@ mode, and writes what it finds to `preflight.txt`, to `env.txt` and to the termi
 
 | Check | Warning when |
 |---|---|
-| containers | any container that is not part of this harness is running. It is listed and never touched. The only containers the preflight removes are leftovers of the harness itself, matched by exact name: the `container_name` values in [`docker-compose.yml`](docker-compose.yml) and `okbench-perf`. The report names each one it removed (`PREFLIGHT_CLEAN=0` lists them instead, with a warning). A container with any other name is someone else's, also when the name starts with `okbench-` or with the project's `okdb-` prefix |
+| containers | any container that is not part of this harness is running. It is listed and never touched. The only containers the preflight removes are leftovers of the harness itself, matched by exact name: the `container_name` values in [`docker-compose.yml`](docker-compose.yml) and `scbench-perf`. The report names each one it removed (`PREFLIGHT_CLEAN=0` lists them instead, with a warning). A container with any other name is someone else's, also when the name starts with `scbench-` or with the project's `scdb-` prefix |
 | load average | the 1-minute value is above `PREFLIGHT_MAX_LOAD` (1), after waiting up to `PREFLIGHT_WAIT` seconds for it to come down. The wait is for runs that follow each other, as in a sweep: the run before leaves a load average behind that takes a few minutes to decay |
 | swap | the host pages in or out of swap during a 2 s sample. Swap that is merely in use is recorded without a warning: every server starts after the preflight in a fresh container, so none of its memory is in there, and a VM that once ran short of memory (Docker Desktop) keeps such pages for a long time. Where the sample cannot be taken, any swap in use is a warning |
 | CPU frequency governor | it is not `performance` on every CPU (no warning where the host has no cpufreq, as in a virtual machine; the report says so) |
@@ -425,7 +425,7 @@ no hypervisor in between. This is the setup the harness supports for it.
   (`DOCKER_HOST=ssh://$SERVER_SSH`): starting and stopping servers, reading `/proc` inside
   the server container, running perf and fetching logs all go that way. `INFO` and `DBSIZE`
   are asked over the network, from the client container. Images are pulled or built on the
-  host they run on; the OverkillDB image is built on the server host from the checkout on
+  host they run on; the ShardcoreDB image is built on the server host from the checkout on
   the client host, which is sent as build context.
 - Nothing is installed on the server host except docker, and nothing of this repository
   has to be copied there.
@@ -437,7 +437,7 @@ Requirements:
   whose user may use docker (`ssh <SERVER_SSH> docker info` must work);
 - an address of the server host that the client host reaches over the link to be measured
   (`SERVER_ADDR`), ports 7379 to 7384 and 7400 upwards open between the two;
-- Linux 6.0 or later on the server host (OverkillDB's io_uring features).
+- Linux 6.0 or later on the server host (ShardcoreDB's io_uring features).
 
 The servers listen on `SERVER_ADDR` without a password. Use a private network between the
 two hosts, and nothing else on it.
@@ -488,7 +488,7 @@ can still be overridden:
 | Setting | Value | Why |
 |---|---|---|
 | `RUNS` / `DURATION` / `WARMUP` | `5` / `60` / `10` | five runs of 60 s per test, for a median and a spread at p99.9 |
-| `TARGETS` | `overkilldb valkey valkey-cluster dragonfly` | the servers of the comparison, Valkey in both of its deployments |
+| `TARGETS` | `shardcoredb valkey valkey-cluster dragonfly` | the servers of the comparison, Valkey in both of its deployments |
 | `TESTS` | `get set mixed get-zipf mixed-zipf incr overwrite-random setnx` | uniform and skewed keys, counters, overwrites in random order, new keys |
 | `FIXED_RATE` | `1` | latency at 50% and 80% of the peak |
 | `DISTINCT_CLIENT_SEED` | `1` | independent clients: every connection has a key sequence of its own |
@@ -670,7 +670,7 @@ key-value pair cost, for a given key count and value size, and how much of that 
 back when keys go away.
 
 ```sh
-./bench/memory.sh      # overkilldb, valkey and dragonfly; every cell twice
+./bench/memory.sh      # shardcoredb, valkey and dragonfly; every cell twice
 ```
 
 It uses the same containers, images, core pinning and thread settings as `run.sh`, starts one
@@ -763,7 +763,7 @@ The mean value is 112.5 bytes and the mean payload 128.5 bytes. memtier walks th
 fixed cycle on every connection (four keys of 20 bytes, four of 45, three of 70 and so on),
 so the shares are exact and the sizes are interleaved in every part of the key range. None
 of the sizes is a multiple of 8 or a size class of a common allocator, so the cell is not
-laid out in favour of any server's classes. In OverkillDB's slab every one of these items
+laid out in favour of any server's classes. In ShardcoreDB's slab every one of these items
 falls between two classes: 52 to 462 bytes with a deadline and 44 to 454 without, against
 classes of 48, 56, 80, 96, 112, 160, 192, 256, 384 and 512 bytes.
 
@@ -861,7 +861,7 @@ about 1%; `summary.md` lists every cell whose repeats differ by more.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TARGETS` | `overkilldb valkey dragonfly` | which targets to run |
+| `TARGETS` | `shardcoredb valkey dragonfly` | which targets to run |
 | `PARTS` | `static pipeline churn` | which parts to run |
 | `REPS` | `2` | repeats of every cell |
 | `KEY_COUNTS` | `1000000 4000000` | key counts of the static matrix |
@@ -955,7 +955,7 @@ tested here. Treat "Valkey is 40% slower than Redis" as unconfirmed: it is speci
 - **More than one client machine.** One memtier host drives the server; if it turns out to
   be the limit at high core counts, the harness has no way to add a second one.
 - A committed comparison that includes kevy. The tables in this file cover Redis, Valkey
-  and Dragonfly only. OverkillDB against Valkey on 1, 2 and 4 cores is in
+  and Dragonfly only. ShardcoreDB against Valkey on 1, 2 and 4 cores is in
   [`baselines/2026-12-23-docker-desktop-1c/`](baselines/2026-12-23-docker-desktop-1c/), `-2c/`
   and `-4c/`, and summarised in the [top-level README](../README.md#local-results-2026-12-23);
   earlier runs with Dragonfly on 2 cores are in

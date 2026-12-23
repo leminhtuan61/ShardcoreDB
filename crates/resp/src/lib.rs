@@ -27,7 +27,7 @@
 //! can serve every connection of a thread.
 //!
 //! ```
-//! use overkilldb_resp::{Parsed, Parser};
+//! use shardcoredb_resp::{Parsed, Parser};
 //!
 //! let mut parser = Parser::new();
 //! // Two pipelined requests and the beginning of a third.
@@ -49,7 +49,7 @@
 //! }
 //! assert_eq!(names, [&b"PING"[..], &b"GET"[..]]);
 //! assert_eq!(&buf[pos..], b"*2\r\n$3\r\nGET");
-//! # Ok::<(), overkilldb_resp::ParseError>(())
+//! # Ok::<(), shardcoredb_resp::ParseError>(())
 //! ```
 //!
 //! # Encoding replies
@@ -57,7 +57,7 @@
 //! The functions in [`encode`] append RESP2 replies to a `Vec<u8>`.
 //!
 //! ```
-//! use overkilldb_resp::encode;
+//! use shardcoredb_resp::encode;
 //!
 //! let mut out = Vec::new();
 //! encode::simple_string(&mut out, "OK");

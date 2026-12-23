@@ -1,4 +1,4 @@
-# OverkillDB
+# ShardcoreDB
 
 ![Status: early development](https://img.shields.io/badge/status-early%20development-orange.svg)
 ![Platform: Linux kernel 6.0+](https://img.shields.io/badge/platform-Linux%20kernel%206.0%2B-blue.svg)
@@ -9,7 +9,7 @@ per core, io_uring underneath. It speaks a subset of the Redis protocol
 (RESP2), so `redis-cli` and existing Redis clients can talk to it.
 
 ```sh
-cargo run --release -p overkilldb -- --port 6379 &
+cargo run --release -p shardcoredb -- --port 6379 &
 redis-cli -p 6379 SET greeting hello
 redis-cli -p 6379 GET greeting
 ```
@@ -18,7 +18,7 @@ redis-cli -p 6379 GET greeting
 version, and what it does not do is listed under
 [Limitations](#limitations).
 
-## What OverkillDB is
+## What ShardcoreDB is
 
 One server process, built around three decisions:
 
@@ -68,19 +68,19 @@ command not listed. The status of each component is in
 | Idempotency keys or fixed-window rate limits | Yes: `SET ... NX PX`, and `INCR` with `PEXPIRE ... NX` ([patterns](docs/commands.md#usage-patterns)) |
 | Short locks | Partly: `SET ... NX PX` and `DEL` work; releasing a lock only if the token still matches needs a compare-and-delete command, which does not exist yet |
 | Hashes, lists, sets, sorted sets, streams, transactions or scripting | No: strings only |
-| Data that survives a crash | No: data is durable only up to the last snapshot, and snapshots are taken only on request. Do not use OverkillDB as a system of record |
+| Data that survives a crash | No: data is durable only up to the last snapshot, and snapshots are taken only on request. Do not use ShardcoreDB as a system of record |
 | Authentication, TLS, or a server on an untrusted network | No: neither exists. The server listens on `127.0.0.1` by default |
 | To run it on macOS or a kernel older than 6.0 | Only inside the [development container](docker/dev/README.md) |
 
 ## Install
 
-There are no packages and no pre-built binaries: OverkillDB is built
+There are no packages and no pre-built binaries: ShardcoreDB is built
 from a checkout of this repository. The server needs **Linux with
 kernel 6.0 or later** and a recent stable Rust toolchain.
 
 ```sh
-cargo build --release -p overkilldb
-./target/release/overkilldb --port 6379
+cargo build --release -p shardcoredb
+./target/release/shardcoredb --port 6379
 ```
 
 On macOS, or any host without a recent Linux kernel, the workspace
@@ -89,7 +89,7 @@ that it needs Linux. Run the server in the development container
 instead (Docker required; see [`docker/dev/`](docker/dev/README.md)):
 
 ```sh
-PUBLISH=6379 docker/dev/run.sh cargo run --release -p overkilldb -- --bind 0.0.0.0
+PUBLISH=6379 docker/dev/run.sh cargo run --release -p shardcoredb -- --bind 0.0.0.0
 redis-cli -p 6379 ping        # from the host
 ```
 
@@ -98,7 +98,7 @@ redis-cli -p 6379 ping        # from the host
 ### Server
 
 ```sh
-cargo run --release -p overkilldb -- --port 6379
+cargo run --release -p shardcoredb -- --port 6379
 redis-cli -p 6379 set greeting hello
 redis-cli -p 6379 get greeting
 ```
@@ -110,14 +110,14 @@ core. `--threads N` sets the number of threads, which is also the
 number of shards; `--no-pin` leaves them unpinned. `SIGINT` or
 `SIGTERM` stops the server.
 
-Configuration is command-line flags only. `overkilldb --help` prints
+Configuration is command-line flags only. `shardcoredb --help` prints
 them, and [docs/configuration.md](docs/configuration.md) explains each
 one, including the output buffer limits per connection.
 
 ### Snapshots
 
 ```sh
-cargo run --release -p overkilldb -- --snapshot-dir /var/lib/overkilldb
+cargo run --release -p shardcoredb -- --snapshot-dir /var/lib/shardcoredb
 redis-cli bgsave
 redis-cli info persistence
 ```
@@ -151,7 +151,7 @@ from real Linux hardware.
 
 ### Local results, 2026-12-23
 
-OverkillDB against Valkey 9.2.2 on 1, 2 and 4 server cores, inside
+ShardcoreDB against Valkey 9.2.2 on 1, 2 and 4 server cores, inside
 the Docker Desktop Linux VM on an Apple M1 Pro laptop (8 vCPUs).
 **These are laptop VM figures. The load generator (memtier) runs in
 the same VM, on the vCPUs the server does not have, and the figures
@@ -159,7 +159,7 @@ say nothing about more than 4 cores or about real Linux hardware.**
 
 Valkey runs as one process at the `io-threads` value that was fastest
 for the core count in a screening run (1, 2 and 3 on 1, 2 and 4
-cores); a Valkey cluster was not part of this comparison. OverkillDB
+cores); a Valkey cluster was not part of this comparison. ShardcoreDB
 runs one thread per core. 1,000,000 keys are loaded first (16-byte
 keys, 32-byte values, every key with a TTL), then 150 connections
 send `get`, `set`, `mixed` (1:10) or `overwrite-random` (values of 20
@@ -171,7 +171,7 @@ server, not a measure of it).
 
 Pipeline 1, ops/s:
 
-| cores | test | `overkilldb` | `valkey` | `overkilldb` / `valkey` |
+| cores | test | `shardcoredb` | `valkey` | `shardcoredb` / `valkey` |
 |---:|---|---:|---:|---:|
 | 1 | get | 177,686 | 133,446 | 1.33 |
 | 1 | set | 177,619 | 123,996 | 1.43 |
@@ -188,7 +188,7 @@ Pipeline 1, ops/s:
 
 Pipeline 16, ops/s (1 core was not measured at this depth):
 
-| cores | test | `overkilldb` | `valkey` | `overkilldb` / `valkey` |
+| cores | test | `shardcoredb` | `valkey` | `shardcoredb` / `valkey` |
 |---:|---|---:|---:|---:|
 | 2 | get | 1,912,449 | 1,744,068 | 1.10 |
 | 2 | set | 1,798,274 | 1,287,933 | 1.40 |
@@ -198,9 +198,9 @@ Pipeline 16, ops/s (1 core was not measured at this depth):
 Read these numbers with their limits:
 
 - **1 core is the clean comparison**: both servers keep their core
-  busy, memtier stays under 30%, and OverkillDB is 1.29 to 1.43 times
+  busy, memtier stays under 30%, and ShardcoreDB is 1.29 to 1.43 times
   faster in all four tests, with no overlap between the runs.
-- **At 2 cores OverkillDB is ahead in every cell without overlap**:
+- **At 2 cores ShardcoreDB is ahead in every cell without overlap**:
   2.08 to 2.21 times at pipeline 1, where three of its four rows are
   client-bound (so the ratio may be larger), and 1.10 (`get`) and 1.40
   (`set`) at pipeline 16, where no row is.
@@ -208,16 +208,16 @@ Read these numbers with their limits:
   for memtier every row at pipeline 1 is client-bound for both
   servers, so those rows rank nothing. At pipeline 16 `get` cannot be
   ranked (the runs overlap); in `set` Valkey was the limit and
-  OverkillDB was 1.78 times faster.
+  ShardcoreDB was 1.78 times faster.
 - **Latency at the same load does not separate them.** At 50% and
   80% of Valkey's peak (`get`, pipeline 1, 2 and 4 cores) both servers
   held the rate and their p99 and p99.9 overlap across runs in every
-  cell; OverkillDB used about half of Valkey's CPU at 2 cores for the
+  cell; ShardcoreDB used about half of Valkey's CPU at 2 cores for the
   same rate.
-- **Memory**: after the load OverkillDB used 80 to 94 MB of RSS and
+- **Memory**: after the load ShardcoreDB used 80 to 94 MB of RSS and
   Valkey 130 to 131 MB; after `overwrite-random`, 193 to 213 MB against
   218 to 287 MB.
-- **It is not a like-for-like product comparison.** OverkillDB
+- **It is not a like-for-like product comparison.** ShardcoreDB
   implements strings, expiry and counters only.
 
 Latency, CPU, the `io-threads` screening, the full method and the
@@ -246,7 +246,7 @@ Memory per key at 1,000,000 keys: bytes of RSS per key (RSS after the
 load minus RSS when empty, divided by the number of keys), and memory
 efficiency (key and value bytes / memory):
 
-| value size | `overkilldb` B/key | `valkey` B/key | `dragonfly` B/key | `overkilldb` efficiency | `valkey` efficiency | `dragonfly` efficiency |
+| value size | `shardcoredb` B/key | `valkey` B/key | `dragonfly` B/key | `shardcoredb` efficiency | `valkey` efficiency | `dragonfly` efficiency |
 |---|---:|---:|---:|---:|---:|---:|
 | 8 B | 62.8 | 92.1 | 99.9 | 38.2% | 26.1% | 24.0% |
 | 32 B | 87.4 | 123.7 | 132.0 | 54.9% | 38.8% | 36.4% |
@@ -261,28 +261,28 @@ on that is off by default:
 
 | | 32 B: loaded | after delete | after reload | mixed: loaded | after delete | after reload |
 |---|---:|---:|---:|---:|---:|---:|
-| `overkilldb` | 83.1 | 32.3 | 143.7 | 160.4 | 44.1 | 153.4 |
+| `shardcoredb` | 83.1 | 32.3 | 143.7 | 160.4 | 44.1 | 153.4 |
 | `valkey` | 118.0 | 85.8 | 256.3 | 200.3 | 174.2 | 316.7 |
 | `valkey` with `activedefrag` (opt-in) | 118.1 | 85.5 | 256.2 | 200.6 | 94.8 | 252.0 |
 | `dragonfly` | 125.8 | 125.9 | 208.8 | 207.1 | 207.2 | 290.0 |
 | `dragonfly` with `MEMORY DEFRAGMENT` (opt-in) | 125.9 | 126.5 | 209.2 | 207.1 | 108.0 | 190.4 |
 
-After the delete OverkillDB gave back 61.2% and 72.5% of its memory.
+After the delete ShardcoreDB gave back 61.2% and 72.5% of its memory.
 
 Read these numbers with their limits:
 
 - **Only 1,000,000 and 4,000,000 keys were measured**, and the
   4,000,000 × 1024 B cell for no server: it does not fit the host.
   In every cell at those two key counts the other two servers used
-  more memory than OverkillDB, by 4.0% to 78.2%.
-- **At 100,000 keys OverkillDB used more memory than both other
+  more memory than ShardcoreDB, by 4.0% to 78.2%.
+- **At 100,000 keys ShardcoreDB used more memory than both other
   servers**: 11.6 MiB against 10.4 and 10.4 with 32-byte values, and
   19.2 against 18.7 and 18.5 with mixed sizes. Its fixed memory is
   about as large as the data at that size.
 - **The values are random bytes.** With values of one repeated byte
   Dragonfly stores large values in less than their size, which changes
   the ranking for large values.
-- **It is not a like-for-like product comparison.** OverkillDB
+- **It is not a like-for-like product comparison.** ShardcoreDB
   implements strings, expiry and counters only; Valkey and Dragonfly
   are complete products with more machinery per key.
 - **Valkey with `activedefrag` differed by 7% between its two repeats**
@@ -307,7 +307,7 @@ The arguments of each command, the handshake stubs and the differences
 from Redis are in [docs/commands.md](docs/commands.md).
 
 Replies are checked against Redis: one seeded random command stream
-runs on a pinned Redis and on OverkillDB with 4 threads, and every
+runs on a pinned Redis and on ShardcoreDB with 4 threads, and every
 reply is compared — values, integers and error messages, byte for
 byte. CI runs it with a fresh seed each time. `redis-cli` and go-redis
 are also run against the server as client checks. See
@@ -374,7 +374,7 @@ design questions.
 
 | Crate | Role |
 |---|---|
-| [`crates/overkilldb`](crates/overkilldb) | The server: io_uring event loop and command execution |
+| [`crates/shardcoredb`](crates/shardcoredb) | The server: io_uring event loop and command execution |
 | [`crates/resp`](crates/resp/README.md) | RESP2 request parser and reply encoder, with fuzz targets |
 | [`crates/storage`](crates/storage) | Per-shard storage interface and implementations |
 | [`crates/spsc`](crates/spsc) | Bounded single-producer/single-consumer ring that connects each pair of server threads |
@@ -402,7 +402,7 @@ with the differential test against Redis.
 
 ## Limitations
 
-OverkillDB is early, and it is better to know the edges before you hit
+ShardcoreDB is early, and it is better to know the edges before you hit
 them. The ones that matter most:
 
 - **Durability stops at the last snapshot.** Without `--snapshot-dir`

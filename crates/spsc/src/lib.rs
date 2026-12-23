@@ -6,7 +6,7 @@
 //! than two counters.
 //!
 //! ```
-//! let (mut tx, mut rx) = overkilldb_spsc::channel::<u32>(4);
+//! let (mut tx, mut rx) = shardcoredb_spsc::channel::<u32>(4);
 //! tx.push(1).unwrap();
 //! tx.push(2).unwrap();
 //! assert_eq!(rx.pop(), None); // not published yet

@@ -5,7 +5,7 @@ The server is configured from the command line only; there is no configuration f
 The server needs Linux with kernel 6.0 or later.
 
 ```sh
-cargo run --release -p overkilldb -- --port 6379
+cargo run --release -p shardcoredb -- --port 6379
 ```
 
 The server listens on `127.0.0.1` unless `--bind` says otherwise; there is no
@@ -29,7 +29,7 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | `--max-memory BYTES` | Most memory the stored items may take up, divided evenly between the threads (default 0: no limit). See [Memory limit](#memory-limit) |
 | `--exact-queue-size` | Fail to start instead of running with smaller io_uring queues when the kernel cannot allocate the preferred size; use it when measuring |
 
-`overkilldb --help` prints the same list.
+`shardcoredb --help` prints the same list.
 
 ## Number of threads
 
@@ -91,6 +91,6 @@ On macOS, or any host without a recent Linux kernel, run it in the development c
 (Docker required; see [`docker/dev/`](../docker/dev/README.md)):
 
 ```sh
-PUBLISH=6379 docker/dev/run.sh cargo run --release -p overkilldb -- --bind 0.0.0.0
+PUBLISH=6379 docker/dev/run.sh cargo run --release -p shardcoredb -- --bind 0.0.0.0
 redis-cli -p 6379 ping        # from the host
 ```

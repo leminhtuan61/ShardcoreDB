@@ -157,7 +157,7 @@ fn an_item_takes_exactly_its_size_in_the_log() {
 /// minute in a debug build). CI runs it in release mode:
 ///
 /// ```sh
-/// cargo test -p overkilldb-storage --release -- --ignored --nocapture bytes_per_key
+/// cargo test -p shardcoredb-storage --release -- --ignored --nocapture bytes_per_key
 /// ```
 #[test]
 #[ignore = "loads 16M keys; run in release mode"]

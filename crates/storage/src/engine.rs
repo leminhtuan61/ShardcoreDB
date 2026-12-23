@@ -26,7 +26,7 @@ const CLEAN_ENTRY_COST: usize = 64;
 /// design and the memory cost per key.
 ///
 /// ```
-/// use overkilldb_storage::{Engine, SetOptions, SetOutcome, ShardStore};
+/// use shardcoredb_storage::{Engine, SetOptions, SetOutcome, ShardStore};
 ///
 /// let mut shard = Engine::new();
 /// assert_eq!(shard.set(b"k", b"v", SetOptions::new(), 0), Ok(SetOutcome::Stored));

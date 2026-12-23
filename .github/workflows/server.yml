@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
     paths:
-      - crates/overkilldb/**
+      - crates/shardcoredb/**
       - crates/resp/**
       - crates/spsc/**
       - crates/storage/**
@@ -14,7 +14,7 @@ on:
       - .github/workflows/server.yml
   pull_request:
     paths:
-      - crates/overkilldb/**
+      - crates/shardcoredb/**
       - crates/resp/**
       - crates/spsc/**
       - crates/storage/**
@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       # Fail, rather than skip, if io_uring turns out to be unavailable.
-      OVERKILLDB_REQUIRE_IO_URING: "1"
+      SHARDCOREDB_REQUIRE_IO_URING: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,28 +45,28 @@ jobs:
       - run: uname -r
       - run: nproc
       - name: Unit and integration tests
-        run: cargo test --package overkilldb --package overkilldb-spsc --locked
+        run: cargo test --package shardcoredb --package shardcoredb-spsc --locked
       - name: Integration tests (release build)
-        run: cargo test --package overkilldb --locked --release --test server --test multicore --test snapshot --test backpressure --test memory_limit
+        run: cargo test --package shardcoredb --locked --release --test server --test multicore --test snapshot --test backpressure --test memory_limit
         env:
           # More random pipelines per server configuration than the default.
-          OVERKILLDB_ORDERING_SEEDS: "100"
+          SHARDCOREDB_ORDERING_SEEDS: "100"
       # The log cleaner under continuous garbage on a server with a memory
       # limit, on 2 threads and on 1; longer runs are done locally.
       - name: Soak test of the log cleaner (short)
-        run: cargo test --package overkilldb --locked --release --test soak
+        run: cargo test --package shardcoredb --locked --release --test soak
         env:
-          OVERKILLDB_SOAK_SECONDS: "24"
+          SHARDCOREDB_SOAK_SECONDS: "24"
       - uses: actions/setup-go@v5
         with:
-          go-version-file: crates/overkilldb/tests/clients/go-redis/go.mod
-          cache-dependency-path: crates/overkilldb/tests/clients/go-redis/go.sum
+          go-version-file: crates/shardcoredb/tests/clients/go-redis/go.mod
+          cache-dependency-path: crates/shardcoredb/tests/clients/go-redis/go.sum
       - name: Install redis-cli
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends redis-tools
       - name: redis-cli and go-redis against the server
-        run: crates/overkilldb/tests/clients/run.sh target/release/overkilldb
+        run: crates/shardcoredb/tests/clients/run.sh target/release/shardcoredb
       - name: redis-cli and go-redis against a single-threaded server
-        run: crates/overkilldb/tests/clients/run.sh target/release/overkilldb --threads 1
+        run: crates/shardcoredb/tests/clients/run.sh target/release/shardcoredb --threads 1
       # The same random command stream on a pinned Redis (in a container) and
       # on the server, every reply compared. The seed is new on every run and
       # printed; longer runs are done locally.
@@ -96,7 +96,7 @@ jobs:
           components: miri
       - uses: Swatinem/rust-cache@v2
       - name: Ring between threads, under several thread schedules
-        run: cargo miri test --package overkilldb-spsc --locked --lib
+        run: cargo miri test --package shardcoredb-spsc --locked --lib
         env:
           MIRIFLAGS: -Zmiri-many-seeds=0..16
-      - run: cargo miri test --package overkilldb --locked --lib bufring
+      - run: cargo miri test --package shardcoredb --locked --lib bufring

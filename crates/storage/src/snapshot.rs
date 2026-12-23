@@ -16,7 +16,7 @@
 //! ```
 //!
 //! ```
-//! use overkilldb_storage::snapshot::{self, Record};
+//! use shardcoredb_storage::snapshot::{self, Record};
 //!
 //! let mut stream = Vec::new();
 //! snapshot::encode_record(&mut stream, b"k", b"v", Some(1_000));

@@ -332,7 +332,7 @@ fn log_and_cleaner_match_the_model_tiny_config() {
 /// in release mode:
 ///
 /// ```sh
-/// cargo test -p overkilldb-storage --release -- --ignored --nocapture many_seeds
+/// cargo test -p shardcoredb-storage --release -- --ignored --nocapture many_seeds
 /// ```
 #[test]
 #[ignore = "2000 seeds; run in release mode"]

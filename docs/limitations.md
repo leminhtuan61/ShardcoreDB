@@ -1,6 +1,6 @@
 # Limitations
 
-OverkillDB is in early development and is not ready for production. This page lists what it
+ShardcoreDB is in early development and is not ready for production. This page lists what it
 does not do: first what is deliberately left out of the first release, then the known limits
 of the code on `main`.
 

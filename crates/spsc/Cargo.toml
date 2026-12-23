@@ -1,6 +1,6 @@
 [package]
-name = "overkilldb-spsc"
-description = "Bounded single-producer/single-consumer ring with batched publication, for OverkillDB"
+name = "shardcoredb-spsc"
+description = "Bounded single-producer/single-consumer ring with batched publication, for ShardcoreDB"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

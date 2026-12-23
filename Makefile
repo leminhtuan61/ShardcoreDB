@@ -22,4 +22,4 @@ check:
 # its integration tests can run, followed by redis-cli and go-redis against the
 # server. Needs Docker; see docker/dev/README.md.
 check-linux:
-	docker/dev/run.sh sh -c 'make check && crates/overkilldb/tests/clients/run.sh'
+	docker/dev/run.sh sh -c 'make check && crates/shardcoredb/tests/clients/run.sh'

@@ -1,5 +1,5 @@
 [package]
-name = "overkilldb-resp-fuzz"
+name = "shardcoredb-resp-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-overkilldb-resp = { path = ".." }
+shardcoredb-resp = { path = ".." }
 
 [[bin]]
 name = "parse"

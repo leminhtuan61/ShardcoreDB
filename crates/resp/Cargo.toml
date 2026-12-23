@@ -1,6 +1,6 @@
 [package]
-name = "overkilldb-resp"
-description = "Zero-copy, incremental RESP2 request parser and reply encoder for OverkillDB"
+name = "shardcoredb-resp"
+description = "Zero-copy, incremental RESP2 request parser and reply encoder for ShardcoreDB"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

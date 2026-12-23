@@ -5,7 +5,7 @@
 #   CORES="1 2" SERVER_CPU_LIST=0-1 CLIENT_CPUS=2-7 TESTS="get set" ./bench/sweep.sh
 #
 # For every count n in CORES the servers are pinned to the first n CPUs of
-# SERVER_CPU_LIST and configured for n cores: OverkillDB and Dragonfly with n
+# SERVER_CPU_LIST and configured for n cores: ShardcoreDB and Dragonfly with n
 # threads, Valkey with every io-threads value of VALKEY_IO_SWEEP, and Valkey as
 # a cluster of n processes. Every count is an invocation of run.sh of its own,
 # with its own preflight, env.txt and summary, in
@@ -28,7 +28,7 @@ CORES="${CORES:?set CORES to the server core counts to measure, e.g. CORES=\"1 2
 SWEEP_ID="${SWEEP_ID:-sweep-$(date +%Y%m%d-%H%M%S)}"
 # The targets of the comparison, Valkey both as one process with I/O threads
 # and as a cluster.
-export TARGETS="${TARGETS:-overkilldb valkey valkey-cluster dragonfly}"
+export TARGETS="${TARGETS:-shardcoredb valkey valkey-cluster dragonfly}"
 # Valkey is measured with several io-threads values at every core count; the
 # table shows the best one and lists them all. Set to a list to choose the
 # values, or to the empty string for the single default (io-threads = cores).
@@ -78,7 +78,7 @@ if [ -z "${SERVER_SSH:-}" ] && [ -z "${CLIENT_CPUS:-}" ]; then
 fi
 
 # Thread counts follow the core count of each invocation, not the environment.
-unset SERVER_CPUS REDIS_IO_THREADS VALKEY_IO_THREADS DRAGONFLY_THREADS OVERKILLDB_THREADS KEVY_THREADS
+unset SERVER_CPUS REDIS_IO_THREADS VALKEY_IO_THREADS DRAGONFLY_THREADS SHARDCOREDB_THREADS KEVY_THREADS
 
 for n in $CORES; do
   cpus=""

@@ -6,9 +6,13 @@ Every number quoted in the READMEs traces back to a file here. Each directory ho
 The per-step raw files (`memtier.json`, logs, `/proc` snapshots) are not committed; rerun the
 harness to regenerate them.
 
+Runs recorded before the project was renamed to ShardcoreDB name the server `overkilldb` in
+their recorded files (target names, image names, directory names); the READMEs call it
+`shardcoredb`.
+
 ## 2026-12-23-docker-desktop-1c, -2c, -4c
 
-OverkillDB against Valkey 9.2.2 on 1, 2 and 4 server cores, with the `hw` profile (5 runs of
+ShardcoreDB against Valkey 9.2.2 on 1, 2 and 4 server cores, with the `hw` profile (5 runs of
 60 s per test, targets interleaved) inside the Docker Desktop Linux VM on an Apple M1 Pro
 laptop: the source of the tables in [`docs/benchmarks.md`](../../docs/benchmarks.md#local-results-2026-12-23)
 and in the top-level README. One directory per server core count, one subdirectory per

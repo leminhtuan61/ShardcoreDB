@@ -24,7 +24,7 @@ older build of the server) are replaced by the results below. Their files stay i
 
 ## Local results, 2026-12-23
 
-**What this is:** OverkillDB against Valkey 9.2.2 on 1, 2 and 4 server cores, measured with
+**What this is:** ShardcoreDB against Valkey 9.2.2 on 1, 2 and 4 server cores, measured with
 the harness's `hw` profile inside the Docker Desktop Linux VM on an Apple M1 Pro laptop.
 **These are laptop VM figures.** The load generator runs in the same VM as the server, on
 the vCPUs the server does not have, so with more server cores it has fewer vCPUs of its own,
@@ -35,7 +35,7 @@ Valkey runs as one process with I/O threads, at the `io-threads` value that was 
 that core count in a screening run (below): 1 on 1 core, 2 on 2 cores, 3 on 4 cores. A Valkey
 cluster was not part of this comparison.
 
-OverkillDB runs one thread per core (`--threads` = cores).
+ShardcoreDB runs one thread per core (`--threads` = cores).
 
 ### Setup
 
@@ -49,7 +49,7 @@ OverkillDB runs one thread per core (`--threads` = cores).
 | Tests | `get`, `set`, `mixed` (1 `set` : 10 `get`), `overwrite-random` (`SET` of the loaded keys in random order with values of 20 to 430 bytes, another size on every write of a key), every connection with a random key sequence of its own |
 | Runs | 5 runs of 60 s per test after a 10 s warm-up, targets interleaved: run 1 measures every target in turn, each in a fresh server with its own load, then run 2, and so on |
 | Preflight | `STRICT=1`: an invocation stops on any warning (another container running, the VM paging, a 1-minute load average above 1 after waiting up to 300 s, overlapping cpusets). No invocation that is published here had a warning |
-| Version | OverkillDB `main` at `6a1ebfd` (release build of [`bench/overkilldb.Dockerfile`](../bench/overkilldb.Dockerfile)); Valkey 9.2.2 (`valkey/valkey:9.2.2`) |
+| Version | ShardcoreDB `main` at `6a1ebfd` (release build of [`bench/shardcoredb.Dockerfile`](../bench/shardcoredb.Dockerfile)); Valkey 9.2.2 (`valkey/valkey:9.2.2`) |
 
 Every figure is the **median of the 5 runs, with the lowest and the highest run in
 brackets**. Two servers are ranked only where their runs do not overlap. A row marked **†
@@ -65,91 +65,91 @@ Closed loop: every connection sends its next request when the reply to the last 
 
 **Pipeline 1**, ops/s:
 
-| cores | test | `overkilldb` | `valkey` | `overkilldb` / `valkey` | ranked |
+| cores | test | `shardcoredb` | `valkey` | `shardcoredb` / `valkey` | ranked |
 |---:|---|---:|---:|---:|---|
-| 1 | get | 177,686 [169,110..178,642] | 133,446 [122,182..135,579] | 1.33 | `overkilldb` |
-| 1 | set | 177,619 [170,229..178,874] | 123,996 [112,571..124,948] | 1.43 | `overkilldb` |
-| 1 | mixed | 179,509 [174,428..180,454] | 130,767 [123,470..138,036] | 1.37 | `overkilldb` |
-| 1 | overwrite-random | 150,747 [148,367..162,416] | 116,710 [115,163..124,901] | 1.29 | `overkilldb` |
-| 2 | get | 336,846 [328,351..341,576] † | 152,941 [150,999..155,378] | 2.20 | `overkilldb` (one †) |
-| 2 | set | 331,150 [301,886..340,296] † | 150,162 [149,828..152,784] | 2.21 | `overkilldb` (one †) |
-| 2 | mixed | 313,972 [312,493..320,463] † | 146,977 [145,200..147,823] | 2.14 | `overkilldb` (one †) |
-| 2 | overwrite-random | 287,995 [279,690..291,610] | 138,336 [137,964..139,606] | 2.08 | `overkilldb` |
-| 4 | get | 314,761 [312,610..352,005] † | 276,617 [255,194..278,979] † | 1.14 | `overkilldb` (both †) |
-| 4 | set | 333,219 [313,481..344,557] † | 268,165 [245,720..275,475] † | 1.24 | `overkilldb` (both †) |
-| 4 | mixed | 334,238 [330,948..335,364] † | 262,500 [258,304..273,955] † | 1.27 | `overkilldb` (both †) |
-| 4 | overwrite-random | 323,940 [318,354..329,695] † | 248,413 [244,868..255,254] † | 1.30 | `overkilldb` (both †) |
+| 1 | get | 177,686 [169,110..178,642] | 133,446 [122,182..135,579] | 1.33 | `shardcoredb` |
+| 1 | set | 177,619 [170,229..178,874] | 123,996 [112,571..124,948] | 1.43 | `shardcoredb` |
+| 1 | mixed | 179,509 [174,428..180,454] | 130,767 [123,470..138,036] | 1.37 | `shardcoredb` |
+| 1 | overwrite-random | 150,747 [148,367..162,416] | 116,710 [115,163..124,901] | 1.29 | `shardcoredb` |
+| 2 | get | 336,846 [328,351..341,576] † | 152,941 [150,999..155,378] | 2.20 | `shardcoredb` (one †) |
+| 2 | set | 331,150 [301,886..340,296] † | 150,162 [149,828..152,784] | 2.21 | `shardcoredb` (one †) |
+| 2 | mixed | 313,972 [312,493..320,463] † | 146,977 [145,200..147,823] | 2.14 | `shardcoredb` (one †) |
+| 2 | overwrite-random | 287,995 [279,690..291,610] | 138,336 [137,964..139,606] | 2.08 | `shardcoredb` |
+| 4 | get | 314,761 [312,610..352,005] † | 276,617 [255,194..278,979] † | 1.14 | `shardcoredb` (both †) |
+| 4 | set | 333,219 [313,481..344,557] † | 268,165 [245,720..275,475] † | 1.24 | `shardcoredb` (both †) |
+| 4 | mixed | 334,238 [330,948..335,364] † | 262,500 [258,304..273,955] † | 1.27 | `shardcoredb` (both †) |
+| 4 | overwrite-random | 323,940 [318,354..329,695] † | 248,413 [244,868..255,254] † | 1.30 | `shardcoredb` (both †) |
 
 **Pipeline 16**, ops/s:
 
-| cores | test | `overkilldb` | `valkey` | `overkilldb` / `valkey` | ranked |
+| cores | test | `shardcoredb` | `valkey` | `shardcoredb` / `valkey` | ranked |
 |---:|---|---:|---:|---:|---|
-| 2 | get | 1,912,449 [1,848,873..1,929,982] | 1,744,068 [1,721,502..1,758,326] | 1.10 | `overkilldb` |
-| 2 | set | 1,798,274 [1,571,555..1,823,627] | 1,287,933 [1,244,004..1,298,703] | 1.40 | `overkilldb` |
+| 2 | get | 1,912,449 [1,848,873..1,929,982] | 1,744,068 [1,721,502..1,758,326] | 1.10 | `shardcoredb` |
+| 2 | set | 1,798,274 [1,571,555..1,823,627] | 1,287,933 [1,244,004..1,298,703] | 1.40 | `shardcoredb` |
 | 4 | get | 2,375,458 [2,234,564..2,481,620] † | 2,347,888 [2,197,679..2,503,953] † | 1.01 | no (runs overlap) |
-| 4 | set | 2,178,304 [2,050,572..2,229,830] † | 1,223,767 [1,193,584..1,237,505] | 1.78 | `overkilldb` (one †) |
+| 4 | set | 2,178,304 [2,050,572..2,229,830] † | 1,223,767 [1,193,584..1,237,505] | 1.78 | `shardcoredb` (one †) |
 
-- **1 core: OverkillDB is ahead in all four tests, 1.29 to 1.43 times, and these are the
+- **1 core: ShardcoreDB is ahead in all four tests, 1.29 to 1.43 times, and these are the
   cleanest rows of the round.** Both servers keep their core busy (0.98 cores), memtier uses
   at most 28% of its 7 vCPUs, and the runs do not overlap.
-- **2 cores, pipeline 1: OverkillDB is ahead by 2.08 to 2.21 times**, with no overlap. One
+- **2 cores, pipeline 1: ShardcoreDB is ahead by 2.08 to 2.21 times**, with no overlap. One
   Valkey process executes commands on one thread; its second core runs an I/O thread. Three of
-  the four OverkillDB rows are client-bound (memtier at 74 to 76% of its 6 vCPUs), so the
-  OverkillDB figures there are lower bounds: the order holds, the ratio may be larger.
-- **2 cores, pipeline 16: OverkillDB is ahead by 1.10 (`get`) and 1.40 (`set`)**, no overlap,
-  no row client-bound. OverkillDB used 1.68 to 1.70 of its 2 cores there, Valkey 1.99: neither
-  memtier nor OverkillDB's CPU was the limit of that row, and what was has not been looked
+  the four ShardcoreDB rows are client-bound (memtier at 74 to 76% of its 6 vCPUs), so the
+  ShardcoreDB figures there are lower bounds: the order holds, the ratio may be larger.
+- **2 cores, pipeline 16: ShardcoreDB is ahead by 1.10 (`get`) and 1.40 (`set`)**, no overlap,
+  no row client-bound. ShardcoreDB used 1.68 to 1.70 of its 2 cores there, Valkey 1.99: neither
+  memtier nor ShardcoreDB's CPU was the limit of that row, and what was has not been looked
   into.
 - **4 cores, pipeline 1: no server conclusion.** Every row of both servers is client-bound
   (memtier at 74 to 93% of its 4 vCPUs). The medians differ by 1.14 to 1.30 and the runs do
   not overlap, but that is the order in which memtier gets requests through, not a ranking.
-  OverkillDB at 4 cores is no faster than at 2 cores here for the same reason.
+  ShardcoreDB at 4 cores is no faster than at 2 cores here for the same reason.
 - **4 cores, pipeline 16:** `get` cannot be ranked (1.01, runs overlap, both client-bound).
-  In `set` Valkey was the limit (2.97 cores busy, memtier at 45%) and OverkillDB, itself
+  In `set` Valkey was the limit (2.97 cores busy, memtier at 45%) and ShardcoreDB, itself
   client-bound, was 1.78 times faster: the one 4-core cell with a ranking.
-- From `set` to `overwrite-random`, which replaces values with ones of other sizes, OverkillDB
+- From `set` to `overwrite-random`, which replaces values with ones of other sizes, ShardcoreDB
   lost 15% at 1 core (Valkey 6%); at 2 and 4 cores the client limit hides the difference.
 
 **Closed-loop latency** (ms, median of 5 runs), RSS and CPU:
 
 | pipeline | cores | test | server | p50 | p99 | p99.9 | RSS MB | server CPU (cores) | client CPU, median (max) |
 |---:|---:|---|---|---:|---:|---:|---:|---:|---:|
-| 1 | 1 | get | `overkilldb` | 0.815 | 1.799 | 4.159 | 80 | 0.98 | 27% (28%) |
+| 1 | 1 | get | `shardcoredb` | 0.815 | 1.799 | 4.159 | 80 | 0.98 | 27% (28%) |
 | 1 | 1 | get | `valkey` (1) | 1.063 | 2.319 | 4.671 | 128 | 0.98 | 22% (25%) |
-| 1 | 1 | set | `overkilldb` | 0.799 | 1.895 | 4.639 | 80 | 0.98 | 27% (28%) |
+| 1 | 1 | set | `shardcoredb` | 0.799 | 1.895 | 4.639 | 80 | 0.98 | 27% (28%) |
 | 1 | 1 | set | `valkey` (1) | 1.127 | 2.575 | 6.143 | 128 | 0.98 | 21% (22%) |
-| 1 | 1 | mixed | `overkilldb` | 0.791 | 1.823 | 4.351 | 80 | 0.98 | 27% (28%) |
+| 1 | 1 | mixed | `shardcoredb` | 0.791 | 1.823 | 4.351 | 80 | 0.98 | 27% (28%) |
 | 1 | 1 | mixed | `valkey` (1) | 1.063 | 2.303 | 4.639 | 128 | 0.98 | 23% (24%) |
-| 1 | 1 | overwrite-random | `overkilldb` | 0.903 | 2.023 | 10.303 | 193 | 0.99 | 25% (26%) |
+| 1 | 1 | overwrite-random | `shardcoredb` | 0.903 | 2.023 | 10.303 | 193 | 0.99 | 25% (26%) |
 | 1 | 1 | overwrite-random | `valkey` (1) | 1.159 | 2.559 | 6.239 | 282 | 0.98 | 20% (22%) |
-| 1 | 2 | get | `overkilldb` | 0.431 | 0.991 | 2.175 | 85 | 1.96 | 74% (76%) † |
+| 1 | 2 | get | `shardcoredb` | 0.431 | 0.991 | 2.175 | 85 | 1.96 | 74% (76%) † |
 | 1 | 2 | get | `valkey` (2) | 0.959 | 1.271 | 3.487 | 129 | 1.99 | 26% (27%) |
-| 1 | 2 | set | `overkilldb` | 0.439 | 1.031 | 2.207 | 85 | 1.96 | 74% (75%) † |
+| 1 | 2 | set | `shardcoredb` | 0.439 | 1.031 | 2.207 | 85 | 1.96 | 74% (75%) † |
 | 1 | 2 | set | `valkey` (2) | 0.983 | 1.319 | 3.519 | 129 | 1.99 | 27% (27%) |
-| 1 | 2 | mixed | `overkilldb` | 0.463 | 1.007 | 1.543 | 85 | 1.98 | 74% (74%) † |
+| 1 | 2 | mixed | `shardcoredb` | 0.463 | 1.007 | 1.543 | 85 | 1.98 | 74% (74%) † |
 | 1 | 2 | mixed | `valkey` (2) | 1.007 | 1.295 | 2.479 | 129 | 1.99 | 27% (27%) |
-| 1 | 2 | overwrite-random | `overkilldb` | 0.503 | 1.159 | 1.935 | 200 | 1.97 | 68% (69%) |
+| 1 | 2 | overwrite-random | `shardcoredb` | 0.503 | 1.159 | 1.935 | 200 | 1.97 | 68% (69%) |
 | 1 | 2 | overwrite-random | `valkey` (2) | 1.071 | 1.447 | 3.391 | 287 | 1.99 | 25% (26%) |
-| 1 | 4 | get | `overkilldb` | 0.375 | 1.903 | 4.511 | 94 | 3.08 | 88% (93%) † |
+| 1 | 4 | get | `shardcoredb` | 0.375 | 1.903 | 4.511 | 94 | 3.08 | 88% (93%) † |
 | 1 | 4 | get | `valkey` (3) | 0.519 | 1.431 | 4.543 | 129 | 2.98 | 77% (78%) † |
-| 1 | 4 | set | `overkilldb` | 0.359 | 1.663 | 3.567 | 94 | 3.10 | 92% (93%) † |
+| 1 | 4 | set | `shardcoredb` | 0.359 | 1.663 | 3.567 | 94 | 3.10 | 92% (93%) † |
 | 1 | 4 | set | `valkey` (3) | 0.527 | 1.431 | 5.951 | 129 | 2.98 | 77% (77%) † |
-| 1 | 4 | mixed | `overkilldb` | 0.359 | 1.687 | 3.295 | 94 | 3.31 | 93% (93%) † |
+| 1 | 4 | mixed | `shardcoredb` | 0.359 | 1.687 | 3.295 | 94 | 3.31 | 93% (93%) † |
 | 1 | 4 | mixed | `valkey` (3) | 0.559 | 1.007 | 4.159 | 129 | 2.99 | 75% (76%) † |
-| 1 | 4 | overwrite-random | `overkilldb` | 0.399 | 1.575 | 2.959 | 213 | 3.44 | 92% (93%) † |
+| 1 | 4 | overwrite-random | `shardcoredb` | 0.399 | 1.575 | 2.959 | 213 | 3.44 | 92% (93%) † |
 | 1 | 4 | overwrite-random | `valkey` (3) | 0.591 | 1.119 | 4.319 | 218 | 2.99 | 73% (74%) † |
-| 16 | 2 | get | `overkilldb` | 1.183 | 2.351 | 5.727 | 97 | 1.70 | 38% (40%) |
+| 16 | 2 | get | `shardcoredb` | 1.183 | 2.351 | 5.727 | 97 | 1.70 | 38% (40%) |
 | 16 | 2 | get | `valkey` (2) | 1.343 | 2.007 | 6.495 | 129 | 1.99 | 33% (35%) |
-| 16 | 2 | set | `overkilldb` | 1.263 | 2.447 | 4.383 | 98 | 1.68 | 40% (40%) |
+| 16 | 2 | set | `shardcoredb` | 1.263 | 2.447 | 4.383 | 98 | 1.68 | 40% (40%) |
 | 16 | 2 | set | `valkey` (2) | 1.839 | 2.655 | 6.975 | 129 | 1.99 | 26% (27%) |
-| 16 | 4 | get | `overkilldb` | 0.903 | 2.815 | 7.775 | 100 | 2.85 | 72% (73%) † |
+| 16 | 4 | get | `shardcoredb` | 0.903 | 2.815 | 7.775 | 100 | 2.85 | 72% (73%) † |
 | 16 | 4 | get | `valkey` (3) | 0.871 | 4.095 | 9.663 | 130 | 2.94 | 75% (77%) † |
-| 16 | 4 | set | `overkilldb` | 1.007 | 2.959 | 7.007 | 100 | 2.76 | 73% (74%) † |
+| 16 | 4 | set | `shardcoredb` | 1.007 | 2.959 | 7.007 | 100 | 2.76 | 73% (74%) † |
 | 16 | 4 | set | `valkey` (3) | 1.839 | 4.575 | 9.855 | 130 | 2.97 | 44% (45%) |
 
 Closed-loop latency is the latency of a saturated server and grows with its throughput, so
 it does not compare servers at the same load; the fixed-rate results below do. Valkey has the
-lower p99 in several rows where OverkillDB serves more requests (2 cores pipeline 16 `get`,
+lower p99 in several rows where ShardcoreDB serves more requests (2 cores pipeline 16 `get`,
 every 4-core row at pipeline 1).
 
 ### Latency at a fixed rate
@@ -164,16 +164,16 @@ both servers. Both servers held the rate to within 1.5%. Latency in ms; median o
 
 | cores | rate | server | target ops/s | reached ops/s | p50 ms | p99 ms | p99.9 ms | server CPU (cores) |
 |---:|---:|---|---:|---:|---:|---:|---:|---:|
-| 2 | 50% | `overkilldb` | 76,500 | 75,882 [75,809..75,886] | 0.247 [0.231..0.263] | 0.687 [0.599..0.711] | 1.183 [1.095..2.367] | 0.77 |
+| 2 | 50% | `shardcoredb` | 76,500 | 75,882 [75,809..75,886] | 0.247 [0.231..0.263] | 0.687 [0.599..0.711] | 1.183 [1.095..2.367] | 0.77 |
 | 2 | 50% | `valkey` (2) | 76,500 | 75,807 [75,527..75,850] | 0.295 [0.239..0.471] | 0.911 [0.663..1.167] | 1.911 [1.303..2.655] | 1.47 |
-| 2 | 80% | `overkilldb` | 122,400 | 122,325 [121,793..122,386] | 0.207 [0.199..0.287] | 0.647 [0.479..0.967] | 1.423 [0.919..2.015] | 0.92 |
+| 2 | 80% | `shardcoredb` | 122,400 | 122,325 [121,793..122,386] | 0.207 [0.199..0.287] | 0.647 [0.479..0.967] | 1.423 [0.919..2.015] | 0.92 |
 | 2 | 80% | `valkey` (2) | 122,400 | 122,200 [122,080..122,353] | 0.295 [0.279..0.391] | 0.935 [0.887..1.031] | 1.663 [1.287..2.023] | 1.75 |
-| 4 | 50% | `overkilldb` | 138,300 | 136,671 [136,624..136,774] | 0.223 [0.199..0.231] | 0.567 [0.495..0.727] | 1.759 [1.343..1.855] | 1.90 |
+| 4 | 50% | `shardcoredb` | 138,300 | 136,671 [136,624..136,774] | 0.223 [0.199..0.231] | 0.567 [0.495..0.727] | 1.759 [1.343..1.855] | 1.90 |
 | 4 | 50% | `valkey` (3) | 138,300 | 136,260 [135,940..136,421] | 0.231 [0.215..0.327] | 0.831 [0.687..0.951] | 2.527 [1.623..3.359] | 2.56 |
-| 4 | 80% | `overkilldb` | 221,250 | 219,293 [219,119..219,998] | 0.223 [0.215..0.239] | 0.791 [0.671..0.847] | 2.319 [1.911..3.039] | 2.60 |
+| 4 | 80% | `shardcoredb` | 221,250 | 219,293 [219,119..219,998] | 0.223 [0.215..0.239] | 0.791 [0.671..0.847] | 2.319 [1.911..3.039] | 2.60 |
 | 4 | 80% | `valkey` (3) | 221,250 | 219,880 [219,340..219,974] | 0.223 [0.215..0.247] | 0.695 [0.615..0.759] | 1.951 [1.519..2.303] | 2.91 |
 
-OverkillDB has the lower median p99 in three of the four cells and Valkey in the 4-core 80% cell,
+ShardcoreDB has the lower median p99 in three of the four cells and Valkey in the 4-core 80% cell,
 but the runs of the two servers overlap at p99 and p99.9 in every cell, so these runs do not rank
 the servers by latency at equal load. What differs clearly is the CPU the server used for the same
 rate: about half of Valkey's at 2 cores, and 74% to 89% of it at 4 cores. Latency on 1 core was not
@@ -188,16 +188,16 @@ step is in the baseline directories (`info-memory.txt`).
 
 | cores | server | RSS after load | after `get`/`set`/`mixed` | after `overwrite-random` |
 |---:|---|---:|---:|---:|
-| 1 | `overkilldb` | 80 | 80 | 193 |
+| 1 | `shardcoredb` | 80 | 80 | 193 |
 | 1 | `valkey` (1) | 130 | 128 | 282 |
-| 2 | `overkilldb` | 85 | 85 | 200 |
+| 2 | `shardcoredb` | 85 | 85 | 200 |
 | 2 | `valkey` (2) | 131 | 129 | 287 |
-| 4 | `overkilldb` | 94 | 94 | 213 |
+| 4 | `shardcoredb` | 94 | 94 | 213 |
 | 4 | `valkey` (3) | 131 | 129 | 218 |
 
 After `overwrite-random` (values of 20 to 430 bytes in place of 32), `used_memory` was close
-between the two servers (median 184 to 190 MiB for OverkillDB, 193 to 194 MiB for Valkey); in
-OverkillDB 137 MiB of it were live items and 34 MiB items replaced and not yet collected by
+between the two servers (median 184 to 190 MiB for ShardcoreDB, 193 to 194 MiB for Valkey); in
+ShardcoreDB 137 MiB of it were live items and 34 MiB items replaced and not yet collected by
 the log cleaner. The difference in RSS at 1 and 2 cores is Valkey's allocator holding freed
 memory. These figures come from the throughput runs, not from [the memory suite](#memory).
 
@@ -230,9 +230,9 @@ half of `io-threads 2` in the trial runs, so those were not screened again. At 4
 - **How the servers compare at 4 cores, pipeline 1.** Every row there is client-bound: 4
   vCPUs of memtier cannot load 4 server cores at one request in flight per connection. The
   only 4-core cell with a clear ranking is `set` at pipeline 16 against `valkey`, where
-  Valkey was the limit (memtier at 45%) and OverkillDB, client-bound, was still 1.78 times
+  Valkey was the limit (memtier at 45%) and ShardcoreDB, client-bound, was still 1.78 times
   faster.
-- **A product comparison.** OverkillDB implements strings, expiry and counters only; Valkey
+- **A product comparison.** ShardcoreDB implements strings, expiry and counters only; Valkey
   is a complete product with more data types and features.
 - **`1` core at pipeline 16, and latency at a fixed rate on 1 core**, were not measured in
   this round, to stay within the time of one session.
@@ -247,7 +247,7 @@ throughput at 2 cores and pipeline 1:
 
 ```sh
 PROFILE=hw STRICT=1 THREADS=6 CLIENTS=25 FIXED_RATE=0 SERVER_CPUS=0-1 CLIENT_CPUS=2-7 PIPELINE=1 \
-  TARGETS="overkilldb valkey-io2" TESTS="get set" ./bench/run.sh
+  TARGETS="shardcoredb valkey-io2" TESTS="get set" ./bench/run.sh
 ```
 
 and the latency at a fixed rate, at the `get` peak of the slower of the two
@@ -255,11 +255,11 @@ and the latency at a fixed rate, at the `get` peak of the slower of the two
 
 ```sh
 PROFILE=hw STRICT=1 THREADS=6 CLIENTS=25 FIXED_RATE=1 CLOSED_LOOP=0 SERVER_CPUS=0-1 CLIENT_CPUS=2-7 \
-  TARGETS="overkilldb valkey-io2" TESTS=get RATE_TESTS=get RATE_PEAKS=get=152941 \
+  TARGETS="shardcoredb valkey-io2" TESTS=get RATE_TESTS=get RATE_PEAKS=get=152941 \
   ./bench/run.sh
 ```
 
-`run.sh` builds OverkillDB from the checkout it is run in. Every table of this section is
+`run.sh` builds ShardcoreDB from the checkout it is run in. Every table of this section is
 computed again from the committed files by
 
 ```sh
@@ -289,15 +289,15 @@ Read the tables with these limits:
   speed of any server, or of the log-structured engine, follows from this run.**
 - **Only 1,000,000 and 4,000,000 keys were measured.** The 4,000,000 × 1024 B cell was not
   measured for any server: it does not fit this host, and the suite skipped it.
-- **OverkillDB is not the lowest at 100,000 keys.** In every cell of the tables at 1,000,000
+- **ShardcoreDB is not the lowest at 100,000 keys.** In every cell of the tables at 1,000,000
   and 4,000,000 keys it used the least memory of the three, but in the one place where the
   suite loads 100,000 keys it used more than both other servers; the figures are under
   [100,000 keys](#100000-keys).
 - **The values are random bytes.** With values of one repeated byte the ranking is not the
   same for large values; see [Value content](#value-content).
-- **This is not a like-for-like product comparison.** OverkillDB implements strings, expiry
+- **This is not a like-for-like product comparison.** ShardcoreDB implements strings, expiry
   and counters only. Valkey and Dragonfly are complete products with more data types and
-  more features, and part of what they spend per key serves machinery OverkillDB does not
+  more features, and part of what they spend per key serves machinery ShardcoreDB does not
   have.
 - **Two repeats per cell**, on one machine.
 
@@ -333,7 +333,7 @@ and its figure then depends on redundancy the test itself put there.
 
 | Server | Version | Command line |
 |---|---|---|
-| `overkilldb` | commit `09ef185c`, release build; `main` has the same `crates/` since merge `ef1ab153` | `overkilldb --threads 2 --exact-queue-size` |
+| `shardcoredb` | commit `09ef185c`, release build; `main` has the same `crates/` since merge `ef1ab153` | `shardcoredb --threads 2 --exact-queue-size` |
 | `valkey` | 9.2.2 | `valkey-server --save "" --appendonly no --io-threads 2 --latency-tracking no` |
 | `dragonfly` | v2.2.1 | `dragonfly --proactor_threads=2 --dbfilename= --version_check=false` |
 
@@ -345,7 +345,7 @@ exceptions are the two rows marked "opt-in" in the churn tables. The image diges
 
 Bytes per key by RSS, and payload / memory by RSS:
 
-| keys | value B | TTL | OverkillDB B/key | Valkey B/key | Dragonfly B/key | OverkillDB efficiency | Valkey efficiency | Dragonfly efficiency |
+| keys | value B | TTL | ShardcoreDB B/key | Valkey B/key | Dragonfly B/key | ShardcoreDB efficiency | Valkey efficiency | Dragonfly efficiency |
 |---|---|---|---:|---:|---:|---:|---:|---:|
 | 1,000,000 | 8 | yes | 62.8 | 92.1 | 99.9 | 38.2% | 26.1% | 24.0% |
 | 1,000,000 | 32 | yes | 87.4 | 123.7 | 132.0 | 54.9% | 38.8% | 36.4% |
@@ -367,12 +367,12 @@ Bytes per key by RSS, and payload / memory by RSS:
 
 The two repeats of a cell differ by at most 0.6% in every row of this table.
 
-### Cost relative to OverkillDB
+### Cost relative to ShardcoreDB
 
-Memory by RSS in MiB, and how much more the other two servers used than OverkillDB in the
+Memory by RSS in MiB, and how much more the other two servers used than ShardcoreDB in the
 same cell:
 
-| keys | value B | TTL | OverkillDB MiB | Valkey MiB | Valkey vs OverkillDB | Dragonfly MiB | Dragonfly vs OverkillDB |
+| keys | value B | TTL | ShardcoreDB MiB | Valkey MiB | Valkey vs ShardcoreDB | Dragonfly MiB | Dragonfly vs ShardcoreDB |
 |---|---|---|---:|---:|---:|---:|---:|
 | 1,000,000 | 8 | yes | 59.9 | 87.8 | +46.7% | 95.3 | +59.1% |
 | 1,000,000 | 32 | yes | 83.3 | 118.0 | +41.6% | 125.9 | +51.1% |
@@ -393,7 +393,7 @@ same cell:
 | 4,000,000 | mixed | no | 582.4 | 683.8 | +17.4% | 703.4 | +20.8% |
 
 The gap is widest for small values with a TTL and narrowest in two cells: 1,000,000 keys of
-1024 bytes, where Dragonfly used 4.0% more than OverkillDB, and 1,000,000 keys of 32 bytes
+1024 bytes, where Dragonfly used 4.0% more than ShardcoreDB, and 1,000,000 keys of 32 bytes
 without a TTL, where Valkey used 5.7% more.
 
 ### Churn: memory after deleting 90% of the keys
@@ -408,13 +408,13 @@ that was given back after the delete; 90% of the payload was deleted.
 Valkey and Dragonfly each have a feature that reclaims memory and is **off by default**.
 The rows marked **opt-in** are the same server with that feature switched on: for Valkey
 `CONFIG SET activedefrag yes` right after start, for Dragonfly one `MEMORY DEFRAGMENT`
-command after the delete. OverkillDB has no such switch; its cleaner always runs.
+command after the delete. ShardcoreDB has no such switch; its cleaner always runs.
 
 32-byte values:
 
 | | loaded MiB | after delete MiB | memory returned (RSS) | memory returned (`used_memory`) | after reload MiB | survivors alone MiB | held / survivors alone |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `overkilldb` | 83.1 | 32.3 | 61.2% | 79.5% | 143.7 | 11.6 | 2.79 |
+| `shardcoredb` | 83.1 | 32.3 | 61.2% | 79.5% | 143.7 | 11.6 | 2.79 |
 | `valkey` | 118.0 | 85.8 | 27.3% | 86.8% | 256.3 | 10.4 | 8.21 |
 | `valkey` with `activedefrag` (**opt-in**) | 118.1 | 85.5 | 27.6% | 86.8% | 256.2 | 10.4 | 8.23 |
 | `dragonfly` | 125.8 | 125.9 | -0.1% | 44.1% | 208.8 | 10.4 | 12.13 |
@@ -424,13 +424,13 @@ Mixed value sizes:
 
 | | loaded MiB | after delete MiB | memory returned (RSS) | memory returned (`used_memory`) | after reload MiB | survivors alone MiB | held / survivors alone |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `overkilldb` | 160.4 | 44.1 | 72.5% | 83.2% | 153.4 | 19.2 | 2.30 |
+| `shardcoredb` | 160.4 | 44.1 | 72.5% | 83.2% | 153.4 | 19.2 | 2.30 |
 | `valkey` | 200.3 | 174.2 | 13.1% | 88.1% | 316.7 | 18.7 | 9.30 |
 | `valkey` with `activedefrag` (**opt-in**) | 200.6 | 94.8 | 52.7% | 88.1% | 252.0 | 18.6 | 5.09 |
 | `dragonfly` | 207.1 | 207.2 | -0.1% | 62.1% | 290.0 | 18.5 | 11.20 |
 | `dragonfly` with `MEMORY DEFRAGMENT` (**opt-in**) | 207.1 | 108.0 | 47.8% | 62.1% | 190.4 | 18.4 | 5.88 |
 
-- **After the delete OverkillDB gave back 61.2% and 72.5% of its memory by RSS.** With
+- **After the delete ShardcoreDB gave back 61.2% and 72.5% of its memory by RSS.** With
   default settings Valkey gave back 27.3% and 13.1%, and Dragonfly's RSS did not go down.
 - **The opt-in rows change the mixed cell and not the 32-byte cell.** In the mixed cell
   Valkey with `activedefrag` gave back 52.7% and Dragonfly with `MEMORY DEFRAGMENT` 47.8%.
@@ -438,28 +438,28 @@ Mixed value sizes:
   91.6 and 98.0 MiB after the delete (54.3% and 51.1% returned), and 248.3 and 255.7 MiB
   after the reload. The table shows the medians, 94.8 and 252.0. In every other row the
   figures after the load, the delete and the reload repeated within 1.2%.
-- **By its own accounting Valkey frees more than OverkillDB**: its `used_memory` fell by
-  86.8% and 88.1%, OverkillDB's by 79.5% and 83.2%. What differs is how much of that
+- **By its own accounting Valkey frees more than ShardcoreDB**: its `used_memory` fell by
+  86.8% and 88.1%, ShardcoreDB's by 79.5% and 83.2%. What differs is how much of that
   reaches the operating system.
-- **After the reload OverkillDB held 143.7 and 153.4 MiB**, the other rows between 190.4
+- **After the reload ShardcoreDB held 143.7 and 153.4 MiB**, the other rows between 190.4
   and 316.7 MiB. The nearest is Dragonfly with `MEMORY DEFRAGMENT` in the mixed cell, 24.1%
-  above OverkillDB.
-- **OverkillDB did not give everything back.** After the delete it held 2.79 and 2.30 times
+  above ShardcoreDB.
+- **ShardcoreDB did not give everything back.** After the delete it held 2.79 and 2.30 times
   what the survivors cost in a fresh server. Part of the reason is in the
   [notes](#known-and-unexplained) below.
 
 ### 100,000 keys
 
 The "survivors alone" column above is the only measurement at 100,000 keys: a fresh server
-loaded with the surviving keys over one connection. There **OverkillDB used more memory
+loaded with the surviving keys over one connection. There **ShardcoreDB used more memory
 than both other servers**:
 
-| 100,000 keys | OverkillDB MiB | Valkey MiB | Dragonfly MiB |
+| 100,000 keys | ShardcoreDB MiB | Valkey MiB | Dragonfly MiB |
 |---|---:|---:|---:|
 | 32-byte values (4.6 MiB of payload) | 11.6 | 10.4 | 10.4 |
 | mixed value sizes (12.2 MiB of payload) | 19.2 | 18.7 | 18.5 |
 
-At this size the fixed part of OverkillDB's memory is about as large as the data. By its
+At this size the fixed part of ShardcoreDB's memory is about as large as the data. By its
 own accounting the engine holds 9.1 and 15.1 MiB there (whole 1 MiB log segments, not all
 of them full, and the index), and the RSS of the process is another 4 to 6 MiB above that
 figure. In the tables above, amounts of this kind are spread over ten or forty times as
@@ -472,9 +472,9 @@ known.
 Every figure above was taken with random values, and the result holds for such values
 only. Dragonfly stores compressible values in less than their size: in an earlier run of
 the same suite with values of one repeated byte it needed noticeably less memory for values
-of 64 bytes and more than it does here, and in the 1024-byte cell less than OverkillDB
+of 64 bytes and more than it does here, and in the 1024-byte cell less than ShardcoreDB
 needs here, which changes the ranking for large values. The raw data of that run is not in
-the repository, so no figure is given for it. OverkillDB stores a value as it is and takes
+the repository, so no figure is given for it. ShardcoreDB stores a value as it is and takes
 no saving from compressible values; the current engine was not measured with repeated-byte
 values. Real payloads lie between the two cases: text and
 JSON compress to some degree, compressed or encrypted data does not. To measure the other
@@ -489,11 +489,11 @@ RSS, both repeats:
 
 | | pipeline 1 | pipeline 16 |
 |---|---:|---:|
-| `overkilldb` | 87.2, 87.8 | 91.4, 93.5 |
+| `shardcoredb` | 87.2, 87.8 | 91.4, 93.5 |
 | `valkey` | 124.3, 124.4 | 124.4, 124.5 |
 | `dragonfly` | 131.9, 132.0 | 132.8, 133.0 |
 
-OverkillDB's figure rises by about 5 bytes per key at pipeline 16 (medians 87.5 and 92.4),
+ShardcoreDB's figure rises by about 5 bytes per key at pipeline 16 (medians 87.5 and 92.4),
 and its two repeats there differ by 2.3%; its `used_memory` is 76.1 bytes per key at both
 depths.
 
@@ -547,7 +547,7 @@ one after the other within each part of the suite, not interleaved.
 
 ### Known and unexplained
 
-- **OverkillDB's RSS exceeds its own accounting by about 7 MiB more after the delete than
+- **ShardcoreDB's RSS exceeds its own accounting by about 7 MiB more after the delete than
   before it.** For the whole process, RSS minus `used_memory` was 12.1 to 12.4 MiB after
   the load, 19.0 to 19.3 MiB after the delete and 10.8 to 11.2 MiB after the reload in the
   32-byte cell, and 13.5 to 13.6, 20.8 to 21.0 and 12.7 MiB in the mixed cell. The likely
@@ -578,7 +578,7 @@ one after the other within each part of the suite, not interleaved.
 
 ### Running it again
 
-From the repository root, with `docker` and `python3`. `memory.sh` builds OverkillDB from
+From the repository root, with `docker` and `python3`. `memory.sh` builds ShardcoreDB from
 the checkout it is run in, so a rerun measures the current code:
 
 ```sh
@@ -586,7 +586,7 @@ the checkout it is run in, so a rerun measures the current code:
 # cell on a docker host with 7.7 GB.
 for part in pipeline static churn; do
   VALUE_CONTENT=random HEADROOM_MB=2048 PARTS=$part RUN_ID=mem-$part \
-    TARGETS="overkilldb valkey dragonfly" ./bench/memory.sh
+    TARGETS="shardcoredb valkey dragonfly" ./bench/memory.sh
 done
 
 # One report from the three invocations.

@@ -37,9 +37,9 @@ if ((cores <= threads)); then
 fi
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-cargo build --release --package overkilldb --bin overkilldb --example hop_cost
+cargo build --release --package shardcoredb --bin shardcoredb --example hop_cost
 target_dir="$(cargo metadata --format-version 1 --no-deps | sed -E 's/.*"target_directory":"([^"]+)".*/\1/')"
-server_bin="$target_dir/release/overkilldb"
+server_bin="$target_dir/release/shardcoredb"
 client_bin="$target_dir/release/examples/hop_cost"
 
 server_pid=

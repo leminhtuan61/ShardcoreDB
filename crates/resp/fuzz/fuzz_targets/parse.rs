@@ -10,7 +10,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use overkilldb_resp::{Limits, ParseError, Parsed, Parser};
+use shardcoredb_resp::{Limits, ParseError, Parsed, Parser};
 
 /// Small enough for the fuzzer to reach every limit quickly.
 const SMALL_LIMITS: Limits = Limits {

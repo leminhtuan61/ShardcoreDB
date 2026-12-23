@@ -1,6 +1,6 @@
-//! Per-shard storage for OverkillDB.
+//! Per-shard storage for ShardcoreDB.
 //!
-//! OverkillDB is shared-nothing: every key belongs to exactly one shard and a
+//! ShardcoreDB is shared-nothing: every key belongs to exactly one shard and a
 //! shard is only ever touched by the thread that owns it. This crate is the
 //! storage of **one** shard. It is a pure library: no I/O, no threads, no
 //! locks and no clock.
@@ -19,7 +19,7 @@
 //! | [`ShardStore::sweep`] | none: called by the event loop to collect expired keys |
 //!
 //! ```
-//! use overkilldb_storage::{Engine, KeyExpiry, SetOptions, SetOutcome, ShardStore};
+//! use shardcoredb_storage::{Engine, KeyExpiry, SetOptions, SetOutcome, ShardStore};
 //!
 //! let mut shard = Engine::new();
 //! let now = 1_000; // milliseconds, read once per event-loop tick by the caller

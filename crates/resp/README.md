@@ -1,12 +1,12 @@
-# overkilldb-resp
+# shardcoredb-resp
 
 Zero-copy, incremental RESP2 request parser and a small reply encoder. The API and its
-contract are documented in the crate docs (`cargo doc -p overkilldb-resp --open`).
+contract are documented in the crate docs (`cargo doc -p shardcoredb-resp --open`).
 
 ## Testing
 
 ```sh
-cargo test -p overkilldb-resp
+cargo test -p shardcoredb-resp
 ```
 
 Unit tests cover every request form, pipelines, every split point of the input and malformed

@@ -229,39 +229,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "overkilldb"
-version = "0.0.0"
-dependencies = [
- "core_affinity",
- "io-uring",
- "libc",
- "overkilldb-resp",
- "overkilldb-spsc",
- "overkilldb-storage",
- "socket2",
- "xxhash-rust",
-]
-
-[[package]]
-name = "overkilldb-resp"
-version = "0.0.0"
-dependencies = [
- "proptest",
-]
-
-[[package]]
-name = "overkilldb-spsc"
-version = "0.0.0"
-
-[[package]]
-name = "overkilldb-storage"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "xxhash-rust",
-]
-
-[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -404,6 +371,39 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "shardcoredb"
+version = "0.0.0"
+dependencies = [
+ "core_affinity",
+ "io-uring",
+ "libc",
+ "shardcoredb-resp",
+ "shardcoredb-spsc",
+ "shardcoredb-storage",
+ "socket2",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "shardcoredb-resp"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
+name = "shardcoredb-spsc"
+version = "0.0.0"
+
+[[package]]
+name = "shardcoredb-storage"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "xxhash-rust",
 ]
 
 [[package]]

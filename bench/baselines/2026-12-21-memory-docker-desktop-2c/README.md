@@ -9,8 +9,8 @@ do and do not show.
 
 | Target | What it is |
 |---|---|
-| `overkilldb` | OverkillDB with the log-structured storage engine: commit `09ef185c`, whose `crates/` are the ones `main` has since merge `ef1ab153` |
-| `overkilldb-slab` | OverkillDB with the previous, slab-based storage engine: `main` at `970aa877` |
+| `shardcoredb` | ShardcoreDB with the log-structured storage engine: commit `09ef185c`, whose `crates/` are the ones `main` has since merge `ef1ab153` |
+| `shardcoredb-slab` | ShardcoreDB with the previous, slab-based storage engine: `main` at `970aa877` |
 | `valkey` | Valkey 9.2.2 |
 | `dragonfly` | Dragonfly v2.2.1 |
 | `valkey+activedefrag`, `dragonfly+defragment` | churn part only: the same server with an opt-in reclaim feature switched on |
@@ -18,8 +18,8 @@ do and do not show.
 | Path | What it is |
 |---|---|
 | `results.csv` | one row per cell, target, repeat and phase, written by `report.py` from the files under `mem/` |
-| `summary.md` | the report: medians over the two repeats, relative cost against `overkilldb` |
-| `summary-vs-slab.md` | the same report with `overkilldb-slab` as the baseline of the relative cost; the `overkilldb` column of its relative-cost table is the log engine against the slab engine |
+| `summary.md` | the report: medians over the two repeats, relative cost against `shardcoredb` |
+| `summary-vs-slab.md` | the same report with `shardcoredb-slab` as the baseline of the relative cost; the `shardcoredb` column of its relative-cost table is the log engine against the slab engine |
 | `env.txt` | kernel, Docker, image digests, parameters, and the machine state of every invocation |
 | `mem/<part>/<cell>/<target>/rep<N>/` | what the suite recorded for one repeat of one cell: `meta`, the `VmRSS` readings (`rss.*`), the `INFO memory` replies (`info.*`), the `DBSIZE` replies, and for the churn cells `settle.result` and `survivors/` |
 
@@ -47,11 +47,11 @@ Where each published table comes from:
 | Published table | Section of `summary.md` |
 |---|---|
 | bytes per key and memory efficiency | "memory: static cells" (bytes per key with one decimal) and "memory: efficiency" |
-| cost relative to OverkillDB | "memory: static cells, in percent" (memory in MB, `vs overkilldb`) |
+| cost relative to ShardcoreDB | "memory: static cells, in percent" (memory in MB, `vs shardcoredb`) |
 | pipeline depth of the load | "memory: pipeline depth of the load"; the two values per cell are the `bytes_per_key_rss` column of `results.csv` |
 | churn | "memory: churn", both tables; the values per repeat are the `after_delete` rows of `results.csv` (`memory_rss_mb`, `returned_rss_pct`) |
 | 100,000 keys | "memory: churn", column "survivors, fresh MB" |
-| storage engine change | `summary-vs-slab.md`, "memory: cost relative to overkilldb-slab", column `overkilldb`; bytes per key from "memory: static cells" |
+| storage engine change | `summary-vs-slab.md`, "memory: cost relative to shardcoredb-slab", column `shardcoredb`; bytes per key from "memory: static cells" |
 
 The report writes MB for 2^20 bytes; the documentation writes MiB for the same unit.
 
@@ -72,13 +72,13 @@ grep -H '^log_' $dir/mem/churn/*/overkilldb/rep*/info.deleted
 
 - **Six invocations in one directory.** The suite was invoked once per part (`pipeline`,
   `static`, `churn`) from a checkout of `970aa877` with
-  `TARGETS="overkilldb valkey dragonfly"` (run ids `rand-slab-*`), and once per part from a
-  checkout of `09ef185c` with `TARGETS=overkilldb` (run ids `rand-log-*`). The suite itself,
+  `TARGETS="shardcoredb valkey dragonfly"` (run ids `rand-slab-*`), and once per part from a
+  checkout of `09ef185c` with `TARGETS=shardcoredb` (run ids `rand-log-*`). The suite itself,
   `bench/` at `970aa877`, was the same in both and is the one `main` has. The `mem/` trees
   of the six invocations are put together here; the `run_id` in each `meta` and in
   `results.csv` names the invocation.
-- **The slab build is renamed.** Both builds ran under the target name `overkilldb`. So that
-  one report can hold both, the slab build is called `overkilldb-slab` here: in the
+- **The slab build is renamed.** Both builds ran under the target name `shardcoredb`. So that
+  one report can hold both, the slab build is called `shardcoredb-slab` here: in the
   directory name, in the `target=` line of its `meta` files and in `env.txt`. Nothing else
   in those files was changed.
 - **`env.txt`** holds the lines common to all six invocations once, then for each

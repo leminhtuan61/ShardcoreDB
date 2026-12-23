@@ -47,5 +47,5 @@ while [ "$i" -lt "$nodes" ]; do
   i=$((i + 1))
 done
 
-echo "okbench: $nodes cluster node(s) on $ADDR, ports $BASE to $((BASE + nodes - 1)), cpus $CLUSTER_CPUS"
+echo "scbench: $nodes cluster node(s) on $ADDR, ports $BASE to $((BASE + nodes - 1)), cpus $CLUSTER_CPUS"
 wait

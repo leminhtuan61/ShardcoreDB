@@ -36,7 +36,7 @@ jobs:
         with:
           components: miri
       - uses: Swatinem/rust-cache@v2
-      - run: cargo miri test -p overkilldb-storage --locked
+      - run: cargo miri test -p shardcoredb-storage --locked
 
   bytes-per-key:
     # The full 1M-16M key sweep is too slow for a debug build, so it is an
@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p overkilldb-storage --release --locked -- --ignored --nocapture bytes_per_key
+      - run: cargo test -p shardcoredb-storage --release --locked -- --ignored --nocapture bytes_per_key
 
   cleaner-many-seeds:
     # The log and cleaner model test under two thousand seeds: an ignored
@@ -57,4 +57,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p overkilldb-storage --release --locked -- --ignored --nocapture many_seeds
+      - run: cargo test -p shardcoredb-storage --release --locked -- --ignored --nocapture many_seeds

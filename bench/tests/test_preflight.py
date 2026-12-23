@@ -157,43 +157,43 @@ class SingleHostTest(unittest.TestCase):
         self.assertIn("client cpuset names CPUs that are not online: 16-17", text)
 
     def test_containers(self):
-        containers = ("removed okbench-valkey valkey/valkey:9.2.2 exited\n"
+        containers = ("removed scbench-valkey valkey/valkey:9.2.2 exited\n"
                       "other db postgres:17 running\n"
                       "other old busybox exited\n")  # fmt: skip
         text, count = check("0-1", "2-7", containers=containers)
         self.assertEqual(count, 1, text)
-        self.assertIn("container okbench-valkey (valkey/valkey:9.2.2, exited): leftover of this harness, removed", text)
+        self.assertIn("container scbench-valkey (valkey/valkey:9.2.2, exited): leftover of this harness, removed", text)
         self.assertIn("container db (postgres:17, running): not part of this harness, not touched", text)
         self.assertIn("WARNING host: another container is running: db (postgres:17)", text)
         self.assertNotIn("another container is running: old", text)
-        text, count = check("0-1", "2-7", containers="leftover okbench-redis img running\n")
-        self.assertIn("leftover container okbench-redis was not removed", text)
+        text, count = check("0-1", "2-7", containers="leftover scbench-redis img running\n")
+        self.assertIn("leftover container scbench-redis was not removed", text)
         self.assertEqual(count, 1)
 
     def test_container_with_the_project_prefix_is_another_container(self):
-        text, count = check("0-1", "2-7", containers="other okdb-dev overkilldb-dev running\n")
-        self.assertIn("container okdb-dev (overkilldb-dev, running): not part of this harness, not touched", text)
-        self.assertIn("WARNING host: another container is running: okdb-dev (overkilldb-dev)", text)
+        text, count = check("0-1", "2-7", containers="other scdb-dev shardcoredb-dev running\n")
+        self.assertIn("container scdb-dev (shardcoredb-dev, running): not part of this harness, not touched", text)
+        self.assertIn("WARNING host: another container is running: scdb-dev (shardcoredb-dev)", text)
         self.assertEqual(count, 1)
 
     def test_harness_container_names(self):
         compose = ("services:\n"
                    "  a:\n"
-                   "    container_name: okbench-a\n"
+                   "    container_name: scbench-a\n"
                    "  b:\n"
-                   '    container_name: "okbench-b"  # quoted\n'
+                   '    container_name: "scbench-b"  # quoted\n'
                    "  c:\n"
-                   "    image: okbench-c:local\n"
-                   "    # container_name: okbench-commented\n")  # fmt: skip
-        self.assertEqual(preflight.harness_container_names(compose), ["okbench-a", "okbench-b", "okbench-perf"])
+                   "    image: scbench-c:local\n"
+                   "    # container_name: scbench-commented\n")  # fmt: skip
+        self.assertEqual(preflight.harness_container_names(compose), ["scbench-a", "scbench-b", "scbench-perf"])
 
     def test_harness_container_names_of_the_compose_file(self):
         names = preflight.harness_container_names((BENCH / "docker-compose.yml").read_text())
-        for name in ("okbench-overkilldb", "okbench-valkey", "okbench-valkey-cluster", "okbench-dragonfly",
-                     "okbench-client", "okbench-tools", "okbench-perf"):  # fmt: skip
+        for name in ("scbench-shardcoredb", "scbench-valkey", "scbench-valkey-cluster", "scbench-dragonfly",
+                     "scbench-client", "scbench-tools", "scbench-perf"):  # fmt: skip
             self.assertIn(name, names)
         for name in names:
-            self.assertTrue(name.startswith("okbench-"), name)
+            self.assertTrue(name.startswith("scbench-"), name)
 
 
 # A stand-in for the docker client: lists four containers, records every call
@@ -201,8 +201,8 @@ class SingleHostTest(unittest.TestCase):
 FAKE_DOCKER = """#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 case "$1" in
-  ps) printf '%s\\n' 'okbench-valkey valkey/valkey:9.2.2 exited' 'okbench-perf okbench-tools:local running' \\
-        'okdb-dev overkilldb-dev running' 'okbench-mine busybox running' 'db postgres:17 running' ;;
+  ps) printf '%s\\n' 'scbench-valkey valkey/valkey:9.2.2 exited' 'scbench-perf scbench-tools:local running' \\
+        'scdb-dev shardcoredb-dev running' 'scbench-mine busybox running' 'db postgres:17 running' ;;
   rm) ;;
   *) exit 1 ;;
 esac
@@ -232,19 +232,19 @@ class PreflightScript(unittest.TestCase):
 
     def test_removes_only_its_own_containers(self):
         removals, listed = self.run_script("1")
-        self.assertEqual(removals, ["rm -f okbench-valkey", "rm -f okbench-perf"])
-        self.assertEqual(listed, ["removed okbench-valkey valkey/valkey:9.2.2 exited",
-                                  "removed okbench-perf okbench-tools:local running",
-                                  "other okdb-dev overkilldb-dev running",
-                                  "other okbench-mine busybox running",
+        self.assertEqual(removals, ["rm -f scbench-valkey", "rm -f scbench-perf"])
+        self.assertEqual(listed, ["removed scbench-valkey valkey/valkey:9.2.2 exited",
+                                  "removed scbench-perf scbench-tools:local running",
+                                  "other scdb-dev shardcoredb-dev running",
+                                  "other scbench-mine busybox running",
                                   "other db postgres:17 running"])  # fmt: skip
 
     def test_clean_switch_off_removes_nothing(self):
         removals, listed = self.run_script("0")
         self.assertEqual(removals, [])
-        self.assertEqual(listed[:3], ["leftover okbench-valkey valkey/valkey:9.2.2 exited",
-                                      "leftover okbench-perf okbench-tools:local running",
-                                      "other okdb-dev overkilldb-dev running"])  # fmt: skip
+        self.assertEqual(listed[:3], ["leftover scbench-valkey valkey/valkey:9.2.2 exited",
+                                      "leftover scbench-perf scbench-tools:local running",
+                                      "other scdb-dev shardcoredb-dev running"])  # fmt: skip
 
     def test_missing_host_information_is_a_warning(self):
         with tempfile.TemporaryDirectory() as d:
