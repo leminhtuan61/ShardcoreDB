@@ -58,6 +58,11 @@ RUNS="${RUNS:-2}"                 # full repetitions; >=2 to report run-to-run s
 #   overwrite = SET on the loaded keys, in the order they were loaded in, with
 #     values whose size changes from one write of a key to the next.
 #   overwrite-random = the same in random key order.
+#   snapshot = the mixed load for SNAPSHOT_BEFORE + SNAPSHOT_WINDOW +
+#     SNAPSHOT_AFTER seconds, with one BGSAVE SNAPSHOT_BEFORE seconds in; the
+#     servers get a snapshot directory (docker-compose.snapshot.yml), and
+#     memory and the state of the snapshot are sampled all along. Only for
+#     shardcoredb and valkey; snapshot_report.py makes the tables.
 # Both overwrite tests leave the loaded keys with values of other sizes, so
 # list them after get, set and mixed.
 TESTS="${TESTS:-get set mixed incr setnx}"
@@ -97,6 +102,16 @@ RATE_PEAKS="${RATE_PEAKS:-}"
 # fixed-rate steps run. Needs FIXED_RATE=1 and, for every test of TESTS, a
 # place in RATE_TESTS and a peak in RATE_PEAKS.
 CLOSED_LOOP="${CLOSED_LOOP:-1}"
+# snapshot: seconds of load before the BGSAVE, the longest the snapshot may
+# take, and seconds of load measured after it has ended. The load runs for the
+# sum of the three (plus 5 s, so that the last second of the window after the
+# snapshot is complete); a snapshot that is not done within the window ends
+# the invocation. The first SNAPSHOT_BEFORE - 30 seconds are not used by
+# snapshot_report.py, which takes 30 s on each side.
+SNAPSHOT_BEFORE="${SNAPSHOT_BEFORE:-35}"
+SNAPSHOT_WINDOW="${SNAPSHOT_WINDOW:-60}"
+SNAPSHOT_AFTER="${SNAPSHOT_AFTER:-35}"
+SNAPSHOT_SAMPLE_MS="${SNAPSHOT_SAMPLE_MS:-200}"   # memory and snapshot state, every this many ms
 # Valkey io-threads sweep: a list such as "1 2 4", or "auto" for a list derived
 # from the core count. The `valkey` target is then measured once per value, as
 # valkey-io<N>. Empty = one `valkey` target with VALKEY_IO_THREADS.
@@ -273,9 +288,23 @@ RESULTS_DIR="$BENCH_DIR/results/$RUN_ID"
 export RESULTS_DIR
 mkdir -p "$RESULTS_DIR"
 
+# The `snapshot` test runs the servers with a snapshot directory: an override
+# on top of the compose file.
+COMPOSE_ARGS=(-f "$COMPOSE_FILE")
+case " $TESTS " in
+  *" snapshot "*)
+    COMPOSE_ARGS+=(-f "$BENCH_DIR/docker-compose.snapshot.yml")
+    for target in $TARGETS; do
+      case "$target" in
+        shardcoredb|valkey|valkey-io[0-9]*) ;;
+        *) die "the snapshot test supports the targets shardcoredb, valkey and valkey-io<N>, not '$target'" ;;
+      esac
+    done ;;
+esac
+
 # compose on the host of this script (the client) and on the server host.
-compose() { docker compose -f "$COMPOSE_FILE" -p scbench "$@"; }
-scompose() { sdocker compose -f "$COMPOSE_FILE" -p scbench "$@"; }
+compose() { docker compose "${COMPOSE_ARGS[@]}" -p scbench "$@"; }
+scompose() { sdocker compose "${COMPOSE_ARGS[@]}" -p scbench "$@"; }
 
 # The compose service a target runs as.
 service_of() {
@@ -342,7 +371,7 @@ conns_of() {
 for target in $TARGETS; do port_of "$target" >/dev/null; done
 
 cleanup() {
-  sdocker rm -f scbench-perf >/dev/null 2>&1 || true
+  sdocker rm -f scbench-perf scbench-sampler >/dev/null 2>&1 || true
   compose down --remove-orphans --timeout 2 >/dev/null 2>&1 || true
   if [ -n "$SERVER_SSH" ]; then
     scompose down --remove-orphans --timeout 2 >/dev/null 2>&1 || true
@@ -497,6 +526,98 @@ memtier() {
     exit $rc' _ "$rel" "$@"
 }
 
+# ---- the snapshot test ----------------------------------------------------------
+# A sampler runs next to the server for the length of the step: in the PID
+# namespace of the server container (it sees the server's processes, and the
+# child a fork makes) and in the host's cgroup namespace (it reads the
+# container's memory cgroup). Every SNAPSHOT_SAMPLE_MS it prints one line:
+#   S <unix time> procs=<n> rss_kb=<sum of VmRSS> anon_kb=<sum of RssAnon>
+#     write_bytes=<sum of /proc/<pid>/io write_bytes> cg_anon=<bytes>
+#     cg_file=<bytes> cg_current=<bytes> saving=<rdb_bgsave_in_progress>
+#     pids=<pid:comm,...>
+# The VmRSS sum counts a page shared by a parent and its forked child twice;
+# the cgroup's anon counts it once, and also counts the copies that
+# copy-on-write makes. The sampler is pinned to the client's CPUs on one host.
+# shellcheck disable=SC2016  # the script is for the shell in the container
+SAMPLER_SCRIPT='
+port=$1 addr=$2 ms=$3
+interval=$(awk -v m="$ms" "BEGIN { printf \"%.3f\", m / 1000 }")
+cg=""
+while :; do
+  ts=$(date +%s.%N)
+  n=0 rss=0 anon=0 wb=0 pids=""
+  for d in /proc/[0-9]*; do
+    read -r comm < "$d/comm" 2>/dev/null || continue
+    case "$comm" in
+      shardcoredb*|valkey*|redis*)
+        m=$(awk "/^VmRSS:/ { r = \$2 } /^RssAnon:/ { a = \$2 } END { print r + 0, a + 0 }" "$d/status" 2>/dev/null) || continue
+        rss=$((rss + ${m% *})); anon=$((anon + ${m#* }))
+        w=$(awk "/^write_bytes:/ { print \$2 }" "$d/io" 2>/dev/null)
+        wb=$((wb + ${w:-0}))
+        n=$((n + 1)); pids="$pids${pids:+,}${d#/proc/}:$comm"
+        [ -n "$cg" ] || cg="/sys/fs/cgroup$(sed -n "s/^0:://p" "$d/cgroup" 2>/dev/null)"
+        ;;
+    esac
+  done
+  cga=$(awk "\$1 == \"anon\" { print \$2 }" "$cg/memory.stat" 2>/dev/null)
+  cgf=$(awk "\$1 == \"file\" { print \$2 }" "$cg/memory.stat" 2>/dev/null)
+  cur=$(cat "$cg/memory.current" 2>/dev/null)
+  saving=$( { exec 3<>"/dev/tcp/$addr/$port" && printf "INFO persistence\r\nPING\r\n" >&3 && timeout 2 sed "/^+PONG/q" <&3; } 2>/dev/null \
+    | tr -d "\r" | sed -n "s/^rdb_bgsave_in_progress://p")
+  echo "S $ts procs=$n rss_kb=$rss anon_kb=$anon write_bytes=$wb cg_anon=${cga:--} cg_file=${cgf:--} cg_current=${cur:--} saving=${saving:--} pids=$pids"
+  sleep "$interval"
+done'
+
+sampler_start() {
+  local target="$1" pin=()
+  if [ -z "$SERVER_SSH" ]; then pin=(--cpuset-cpus "$CLIENT_CPUS"); fi
+  sdocker rm -f scbench-sampler >/dev/null 2>&1 || true
+  sdocker run -d --name scbench-sampler --network host --cgroupns host --cap-add SYS_PTRACE \
+    ${pin[@]+"${pin[@]}"} --pid "container:scbench-$(service_of "$target")" \
+    scbench-tools:local bash -c "$SAMPLER_SCRIPT" _ "$(port_of "$target")" "$SERVER_ADDR" "$SNAPSHOT_SAMPLE_MS" \
+    >/dev/null || die "could not start the sampler for $target"
+}
+
+sampler_stop() {
+  sdocker logs scbench-sampler > "$1" 2>&1 || true
+  sdocker rm -f scbench-sampler >/dev/null 2>&1 || true
+  grep -q '^S .* procs=[1-9]' "$1" || die "the sampler found no server process (see $1)"
+}
+
+# SNAPSHOT_BEFORE seconds after the load was started, send one BGSAVE. bgsave.txt
+# gets the time it was sent and the time the reply came, on the clock of the
+# docker host (the one the sampler and memtier use), and the reply.
+snapshot_trigger() {
+  local target="$1" rel="$2"
+  sleep "$SNAPSHOT_BEFORE"
+  # shellcheck disable=SC2016  # the script is for the shell in the container
+  docker exec scbench-client bash -c '
+    exec 3<>"/dev/tcp/$2/$1" || exit 1
+    t0=$(date +%s.%N)
+    printf "BGSAVE\r\n" >&3
+    IFS= read -r reply <&3
+    t1=$(date +%s.%N)
+    echo "$t0 $t1 $reply" | tr -d "\r"' _ "$(port_of "$target")" "$SERVER_ADDR" \
+    > "$RESULTS_DIR/$rel/bgsave.txt" || die "$target: BGSAVE could not be sent"
+  log "  BGSAVE: $(cut -d' ' -f3- "$RESULTS_DIR/$rel/bgsave.txt")"
+}
+
+# After the load: the snapshot must be over and have succeeded. Records the
+# server's persistence section and the files in the snapshot directory.
+snapshot_finish() {
+  local target="$1" rel="$2" out
+  out="$RESULTS_DIR/$rel"
+  resp "$(port_of "$target")" "INFO persistence" > "$out/persistence.after" || true
+  grep -q '^rdb_bgsave_in_progress:0$' "$out/persistence.after" \
+    || die "$target: the snapshot did not end within the load ($SNAPSHOT_WINDOW s allowed); raise SNAPSHOT_WINDOW"
+  grep -q '^rdb_last_bgsave_status:ok$' "$out/persistence.after" \
+    || die "$target: the snapshot failed (see $out/persistence.after)"
+  # shellcheck disable=SC2016  # the script is for the shell in the container
+  sdocker exec "scbench-$(service_of "$target")" sh -c \
+    'ls -ln /snapshots; echo "TOTAL_BYTES $(du -sb /snapshots | cut -f1)"; df -k /snapshots; grep " / " /proc/mounts' \
+    > "$out/snapshot_files.txt" 2>&1 || true
+}
+
 # One measured (or load) step: snapshot server, run memtier, snapshot again.
 # `$3` names the step's directory: the test, or <test>@<percent> for a step at
 # a fixed rate. STEP_META holds extra lines for the step's meta file.
@@ -533,15 +654,32 @@ EOF
   resp_all "$target" "INFO memory" > "$RESULTS_DIR/$rel/info_memory.before" || true
   perf_start "$target"
   server_snapshot "$target" "$RESULTS_DIR/$rel/server.before"
-  if ! memtier "$rel" \
-    --server="$SERVER_ADDR" --port="$port" --protocol=redis \
-    --threads="$THREADS" --clients="$CLIENTS" --pipeline="$PIPELINE" \
-    "$SIZE_ARG" \
-    --key-prefix="$KEY_PREFIX" --key-minimum="$KEY_MIN" --key-maximum="$KEY_MAX" \
-    --print-percentiles=50,99,99.9 --hide-histogram \
-    --json-out-file="/out/$rel/memtier.json" \
-    ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
-    "$@"; then
+  # shellcheck disable=SC2054  # the commas are memtier's list of percentiles
+  local margs=(
+    --server="$SERVER_ADDR" --port="$port" --protocol=redis
+    --threads="$THREADS" --clients="$CLIENTS" --pipeline="$PIPELINE"
+    "$SIZE_ARG"
+    --key-prefix="$KEY_PREFIX" --key-minimum="$KEY_MIN" --key-maximum="$KEY_MAX"
+    --print-percentiles=50,99,99.9 --hide-histogram
+    --json-out-file="/out/$rel/memtier.json"
+    ${MODE_ARGS[@]+"${MODE_ARGS[@]}"}
+    "$@"
+  )
+  local ok=1
+  if [ "${STEP_SNAPSHOT:-0}" = 1 ]; then
+    # The load in the background; meanwhile the sampler records memory and
+    # the snapshot state, and one BGSAVE goes out SNAPSHOT_BEFORE seconds in.
+    sampler_start "$target"
+    memtier "$rel" "${margs[@]}" &
+    local load_pid=$!
+    snapshot_trigger "$target" "$rel"
+    wait "$load_pid" || ok=0
+    sampler_stop "$RESULTS_DIR/$rel/samples.txt"
+    [ "$ok" = 0 ] || snapshot_finish "$target" "$rel"
+  else
+    memtier "$rel" "${margs[@]}" || ok=0
+  fi
+  if [ "$ok" = 0 ]; then
     tail -n 20 "$RESULTS_DIR/$rel/memtier.log" >&2 || true
     die "memtier failed: $rel"
   fi
@@ -590,6 +728,9 @@ test_spec() {
     set)   T_ARGS=(--command="$SET_CMD" --command-key-pattern=R) ;;
     mixed) T_ARGS=(--command="$SET_CMD" --command-ratio=1 --command-key-pattern=R
                    --command="GET __key__" --command-ratio=10 --command-key-pattern=R) ;;
+    # The mixed load, with one snapshot in the middle (see run_test).
+    snapshot) T_ARGS=(--command="$SET_CMD" --command-ratio=1 --command-key-pattern=R
+                      --command="GET __key__" --command-ratio=10 --command-key-pattern=R) ;;
     # The same three with keys from a Zipf distribution, on the key set of
     # ZIPF_PREFIX: a few keys take most of the requests. Every connection
     # draws a sequence of its own; with one shared sequence all connections
@@ -689,6 +830,19 @@ run_test() {
   if [ "$T_ZIPF" = 1 ]; then
     load_zipf_keys "$run" "$target"
   fi
+  if [ "$test" = snapshot ]; then
+    local length=$((SNAPSHOT_BEFORE + SNAPSHOT_WINDOW + SNAPSHOT_AFTER + 5))
+    log "run $run/$RUNS  $target: snapshot (${length}s of mixed load, BGSAVE after ${SNAPSHOT_BEFORE}s)"
+    KEY_PREFIX="$T_PREFIX" KEY_MIN="$T_KEY_MIN" KEY_MAX=$((T_KEY_MIN + T_NKEYS - 1)) KEY_DESC="$T_KEY_BYTES" \
+      SIZE_ARG="$T_SIZE" VALUE_DESC="$T_VALUE" STEP_SNAPSHOT=1 \
+      STEP_META="distinct_client_seed=$T_DISTINCT
+snapshot_before_s=$SNAPSHOT_BEFORE
+snapshot_window_s=$SNAPSHOT_WINDOW
+snapshot_after_s=$SNAPSHOT_AFTER
+snapshot_sample_ms=$SNAPSHOT_SAMPLE_MS" \
+      step "$run" "$target" snapshot "${T_ARGS[@]}" --test-time="$length"
+    return 0
+  fi
   if [ "$CLOSED_LOOP" = 1 ]; then
     log "run $run/$RUNS  $target: $test (${DURATION}s)"
     KEY_PREFIX="$T_PREFIX" KEY_MIN="$T_KEY_MIN" KEY_MAX=$((T_KEY_MIN + T_NKEYS - 1)) KEY_DESC="$T_KEY_BYTES" \
@@ -763,6 +917,9 @@ write_env() {
     else
       echo "fixed rate: off"
     fi
+    case " $TESTS " in
+      *" snapshot "*) echo "snapshot: before=${SNAPSHOT_BEFORE}s window=${SNAPSHOT_WINDOW}s after=${SNAPSHOT_AFTER}s sample=${SNAPSHOT_SAMPLE_MS}ms compose_override=docker-compose.snapshot.yml dir=/snapshots (container writable layer)" ;;
+    esac
     echo "perf: $PERF_NOTE"
     echo "targets: $TARGETS"
     echo "source: $(git -C "$BENCH_DIR" rev-parse HEAD 2>/dev/null || echo unknown)$(git -C "$BENCH_DIR" diff --quiet HEAD -- ../crates ../Cargo.toml ../Cargo.lock 2>/dev/null || echo ' +local changes')"
@@ -849,7 +1006,8 @@ bench_target() {
   # (e.g. Valkey's io_threaded_* counters show whether I/O threads did any work).
   resp_all "$target" INFO > "$RESULTS_DIR/run$run/$target/info_end.txt" || true
   sdocker logs "scbench-$service" > "$RESULTS_DIR/run$run/$target/server.log" 2>&1 || true
-  scompose rm -sf "$service" >/dev/null 2>&1 || true
+  # -v: also the anonymous volumes of the container (the Valkey image has one).
+  scompose rm -sfv "$service" >/dev/null 2>&1 || true
 }
 
 # An unknown test ends the invocation here, not in the middle of it.

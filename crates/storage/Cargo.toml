@@ -8,8 +8,22 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Builds the criterion benchmarks in benches/. Off by default so that
+# `cargo test` and `cargo clippy --all-targets` never compile criterion:
+#   cargo bench -p shardcoredb-storage --features bench
+bench = ["dep:criterion"]
+
 [dependencies]
 xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
+# Only for the benchmarks (feature `bench`). A dev-dependency cannot be
+# optional, and as one it would be compiled by every `cargo test`.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"], optional = true }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+
+[[bench]]
+name = "store"
+harness = false
+required-features = ["bench"]
