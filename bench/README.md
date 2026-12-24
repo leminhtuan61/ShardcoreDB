@@ -57,6 +57,7 @@ container):
    | `overwrite` (not in the default `TESTS`) | `SET key value EX 3600`, the value size changing from one write of a key to the next | the loaded keys, each connection walking its own slice in order |
    | `overwrite-random` (not in the default `TESTS`) | the same command and sizes | the loaded keys in random order |
    | `get-zipf`, `set-zipf`, `mixed-zipf` (not in the default `TESTS`) | as `get`, `set` and `mixed` | a second key set, `KEYS` keys, drawn from a Zipf distribution |
+| `snapshot` (not in the default `TESTS`) | as `mixed`, with one `BGSAVE` in the middle; see [Snapshot under load](#snapshot-under-load) | the loaded keys |
 
 5. Before and after each step read the server's `/proc/<pid>/status` and `stat`: RSS, peak RSS
    and CPU time consumed, and the same per thread with its context switches.
@@ -159,7 +160,7 @@ ceiling. Whether this is a memtier bug or a clock artifact of the Docker Desktop
 
 ### Targets and their thread configuration
 
-All servers run with persistence off (no RDB, no AOF) and bound to loopback. The reason for
+All servers run with persistence off (no RDB, no AOF; the [`snapshot` test](#snapshot-under-load) gives them a snapshot directory and sends one `BGSAVE`) and bound to loopback. The reason for
 every flag is in [`docker-compose.yml`](docker-compose.yml). Defaults for an 8-CPU docker host:
 
 | Target | Image | Server cpuset | Thread setting | Why it is there |
@@ -190,7 +191,7 @@ for a run.
 | `TARGETS` | `shardcoredb redis-1t redis valkey dragonfly kevy` | which targets to run |
 | `RUNS` | `2` | full repetitions; ≥ 2 is needed for a spread |
 | `PROFILE` | none | `hw` = the defaults for a run on real hardware, see [Running on real hardware](#running-on-real-hardware) |
-| `TESTS` | `get set mixed incr setnx` | `none` = load only; `overwrite`, `overwrite-random`, `get-zipf`, `set-zipf` and `mixed-zipf` are available and not in the default |
+| `TESTS` | `get set mixed incr setnx` | `none` = load only; `overwrite`, `overwrite-random`, `get-zipf`, `set-zipf`, `mixed-zipf` and `snapshot` are available and not in the default |
 | `TTL_SECONDS` | `3600` | TTL of every key written by the load, `set` and `mixed` |
 | `INCR_KEYS` | `1000` | number of counters `incr` spreads over |
 | `SETNX_KEYS` / `SETNX_PX` | `10000000` / `60000` | key range `setnx` writes into / its TTL in ms |
@@ -942,6 +943,87 @@ was not determined, and whether the Docker Desktop VM plays a part (Valkey's thr
 both vCPUs at 100% even when idle-waiting, which a hypervisor may penalise) could not be
 tested here. Treat "Valkey is 40% slower than Redis" as unconfirmed: it is specific to a
 2-core server in this VM, and the gap narrows to about 15% at 3 cores.
+
+## Snapshot under load
+
+`TESTS=snapshot` measures what one snapshot costs a server that is under load. It is the
+`mixed` load (1 `SET` : 10 `GET`, closed loop) for `SNAPSHOT_BEFORE + SNAPSHOT_WINDOW +
+SNAPSHOT_AFTER + 5` seconds, with one `BGSAVE` sent `SNAPSHOT_BEFORE` seconds in. Only
+`shardcoredb` and `valkey` (or `valkey-io<N>`) can run it. The published round:
+
+```sh
+PROFILE=hw STRICT=1 THREADS=6 CLIENTS=25 FIXED_RATE=0 SERVER_CPUS=0-1 CLIENT_CPUS=2-7 PIPELINE=1 \
+  RUNS=3 KEYS=10000000 TARGETS="shardcoredb valkey-io2" TESTS=snapshot ./bench/run.sh
+python3 bench/snapshot_report.py bench/results/<run-id>
+```
+
+What changes for this test:
+
+- **The servers get a snapshot directory**, through
+  [`docker-compose.snapshot.yml`](docker-compose.snapshot.yml), which run.sh adds to the
+  compose file when `snapshot` is in `TESTS`: `--snapshot-dir /snapshots` for ShardcoreDB,
+  `--dir /snapshots` for Valkey (still with `--save ""`, so nothing but the one `BGSAVE`
+  saves). `/snapshots` is in the container's writable layer, on the docker host's own disk;
+  on Docker Desktop that is the disk image of the Linux VM (overlay2 on ext4), not a bind
+  mount from macOS. It goes away with the container, so no server starts with a snapshot
+  to load.
+- **A sampler** (`scbench-sampler`, from the tools image) runs beside the server for the
+  length of the step, in the server container's PID namespace and the host's cgroup
+  namespace, pinned to the client's CPUs. Every `SNAPSHOT_SAMPLE_MS` (200) it records the
+  sum of `VmRSS` and `RssAnon` of the server processes (with Valkey's forked child once it
+  exists), the container's cgroup `anon`, `file` and `memory.current`, and
+  `rdb_bgsave_in_progress` from `INFO persistence`.
+- **`BGSAVE` is sent from the client container**, which records the time it went out and
+  the time of the reply on the docker host's clock, the clock that memtier's per-second
+  figures and the sampler use too.
+- After the load, the step checks that the snapshot has ended and succeeded (otherwise the
+  invocation stops: raise `SNAPSHOT_WINDOW`), and lists the files in `/snapshots`.
+
+[`snapshot_report.py`](snapshot_report.py) lines up memtier's per-second counts and
+percentiles (`Time-Serie` in `memtier.json`) with the samples. The snapshot starts when
+`BGSAVE` is sent and ends at the first sample after the reply that finds none in progress,
+so its duration is known to one sample interval. It compares three windows: the 30 whole
+seconds before `BGSAVE`, every second that overlaps the snapshot, and the 30 whole seconds
+after it. It writes `snapshot.csv` (one row per second) and `snapshot-summary.csv` (one row
+per run and target) and prints the tables.
+
+Limits of the method:
+
+- **memtier reports whole seconds.** A snapshot shorter than a second shares its seconds
+  with ordinary load, so the drop in those seconds is the average over the second, not
+  the drop while the snapshot ran; the report also gives the worst single second.
+- **Two memory figures, for a reason.** After `fork`, Valkey's parent and child share their
+  pages until one of them writes; the sum of `VmRSS` counts a shared page twice, the
+  cgroup's `anon` once, and the copies made by copy-on-write are counted by both. `anon`
+  is the memory the machine had to find. Page cache of the snapshot file is in `file`,
+  not in either figure.
+- The `snapshot` step also appears in `results.csv` and `summary.md` as a test of its own,
+  with figures over the whole load; those include the seconds before and after the snapshot.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SNAPSHOT_BEFORE` / `SNAPSHOT_AFTER` | `35` / `35` | seconds of load before `BGSAVE` / after the longest snapshot allowed; the report uses 30 of each |
+| `SNAPSHOT_WINDOW` | `60` | seconds the snapshot may take |
+| `SNAPSHOT_SAMPLE_MS` | `200` | interval of the sampler |
+
+## Storage microbenchmarks
+
+The storage crate has [criterion](https://crates.io/crates/criterion) benchmarks of one
+shard's store, behind the feature `bench` so that `cargo test` never compiles criterion:
+
+```sh
+cargo bench -p shardcoredb-storage --features bench --bench store           # macOS or Linux
+docker/dev/run.sh cargo bench -p shardcoredb-storage --features bench --bench store   # the Linux VM
+python3 bench/criterion_table.py target/criterion                            # median and spread
+```
+
+The store is loaded with `SCDB_BENCH_KEYS` keys (default 10,000,000) of the harness's shape
+(16-byte keys, 32-byte values, each with a deadline), and then measured with `get_hit`,
+`get_miss`, `set_same_size` and `insert`; [`benches/store.rs`](../crates/storage/benches/store.rs)
+says what one iteration of each is. Before the measurements it prints the time of the load
+and the bytes per key, from the engine's own accounting and from the process RSS.
+`criterion_table.py` prints criterion's median with its 95% confidence interval, the median
+absolute deviation of the samples and the mean, from `estimates.json`.
 
 ## Not done yet
 

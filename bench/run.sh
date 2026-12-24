@@ -549,7 +549,7 @@ while :; do
   for d in /proc/[0-9]*; do
     read -r comm < "$d/comm" 2>/dev/null || continue
     case "$comm" in
-      shardcoredb*|valkey*|redis*)
+      shardcoredb*|valkey*)
         m=$(awk "/^VmRSS:/ { r = \$2 } /^RssAnon:/ { a = \$2 } END { print r + 0, a + 0 }" "$d/status" 2>/dev/null) || continue
         rss=$((rss + ${m% *})); anon=$((anon + ${m#* }))
         w=$(awk "/^write_bytes:/ { print \$2 }" "$d/io" 2>/dev/null)

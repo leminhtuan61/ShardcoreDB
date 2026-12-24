@@ -11,11 +11,12 @@ make baseline
 Published results, with the raw CSV behind every number, are in
 [`bench/baselines/`](../bench/baselines/).
 
-Two sets of results are published. Both come from a laptop VM, not from real Linux hardware:
+Three sets of results are published. All come from one laptop, not from real Linux hardware:
 
 | Results | Section |
 |---|---|
 | Throughput and latency against Valkey on 1, 2 and 4 server cores | [Local results, 2026-12-23](#local-results-2026-12-23) |
+| Storage microbenchmarks at 10,000,000 keys, and the cost of a snapshot under load against Valkey's `BGSAVE` | [Storage microbenchmarks and snapshot cost, 2026-12-24](#storage-microbenchmarks-and-snapshot-cost-2026-12-24) |
 | Memory per key and after deletes, against Valkey and Dragonfly | [Memory](#memory) |
 
 Earlier throughput runs (2026-12-20 to 2026-12-22, on 2 cores, with an older harness and an
@@ -268,6 +269,201 @@ python3 bench/baselines/2026-12-23-docker-desktop-2c/tables.py
 ```
 
 How the harness measures: [`bench/README.md`](../bench/README.md).
+
+## Storage microbenchmarks and snapshot cost, 2026-12-24
+
+**What this is:** the cost of one shard's store at 10,000,000 keys, measured with criterion,
+and the cost of one snapshot taken under load, for ShardcoreDB and for Valkey 9.2.2 (`BGSAVE`,
+which forks). **These are laptop figures**: the microbenchmarks ran inside the Docker Desktop
+Linux VM and natively on macOS on the same Apple M1 Pro laptop as the
+[2026-12-23 results](#local-results-2026-12-23), and the snapshot test ran in the VM with the
+load generator in the same VM. Nothing here is a result on real Linux hardware or on more
+than 2 server cores. Raw data and the exact commands are in
+[`bench/baselines/2026-12-24-docker-desktop-snapshot/`](../bench/baselines/2026-12-24-docker-desktop-snapshot/README.md).
+
+### Storage microbenchmarks
+
+One shard's [`Engine`](../crates/storage/src/engine.rs), loaded with 10,000,000 keys of 16
+bytes with 32-byte values and a deadline on every key (the shape the harness uses), then
+measured with [criterion](../bench/README.md#storage-microbenchmarks): 100 samples of 10 s per
+benchmark after 3 s of warm-up, 3 runs on each system, the two systems interleaved. One
+iteration is one operation on a key drawn at random from a pool of 2^20 keys made in
+advance:
+
+| Benchmark | One iteration |
+|---|---|
+| `get_hit` | `get` of a key that is there |
+| `get_miss` | `get` of a key that is not there |
+| `set_same_size` | `set` of a key that is there, with another 32-byte value (written in place) |
+| `insert` | `set` of a new key; the inserted keys are deleted again between batches, outside the timed part, so the store stays at 10,000,000 keys |
+
+| | Linux VM | macOS |
+|---|---|---|
+| Where | the `shardcoredb-dev` image in the Docker Desktop VM (Linux 6.4.16-linuxkit, aarch64, 4 KiB pages, transparent huge pages `madvise`), pinned to one vCPU | natively, macOS 14.5 on the M1 Pro (16 KiB pages), not pinned |
+| Build | Rust 1.100.1, `cargo bench` (release profile: fat LTO, one codegen unit), glibc's allocator | Rust 1.100.0, the same profile, the macOS allocator |
+
+Time per operation, ns. Per run: criterion's median with its 95% confidence interval and the
+median absolute deviation (MAD) of the 100 samples. Then the median of the three medians,
+with the lowest and highest in brackets:
+
+| benchmark | Linux VM, run 1 | run 2 | run 3 | **Linux VM** | macOS, run 1 | run 2 | run 3 | **macOS** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `get_hit` | 341.8 [333.4..357.6], MAD 38.0 | 320.2 [318.7..323.5], MAD 11.2 | 319.1 [316.5..320.5], MAD 8.4 | **320.2** [319.1..341.8] | 215.0 [211.8..218.5], MAD 9.5 | 216.7 [215.9..217.8], MAD 4.1 | 221.7 [217.8..226.0], MAD 17.4 | **216.7** [215.0..221.7] |
+| `get_miss` | 81.4 [80.1..82.0], MAD 5.2 | 89.4 [87.4..90.9], MAD 6.4 | 85.1 [83.9..87.3], MAD 6.1 | **85.1** [81.4..89.4] | 63.0 [59.0..66.2], MAD 15.7 | 63.6 [63.3..64.3], MAD 2.6 | 65.7 [64.6..67.2], MAD 4.1 | **63.6** [63.0..65.7] |
+| `set_same_size` | 505.9 [467.4..543.6], MAD 135.6 | 416.8 [413.8..425.8], MAD 23.7 | 425.6 [419.1..440.7], MAD 40.8 | **425.6** [416.8..505.9] | 280.6 [275.5..286.4], MAD 21.4 | 280.9 [279.5..283.2], MAD 7.0 | 285.7 [284.0..287.7], MAD 9.0 | **280.9** [280.6..285.7] |
+| `insert` | 205.7 [203.0..209.2], MAD 17.8 | 216.6 [214.6..217.7], MAD 7.2 | 222.0 [220.0..226.6], MAD 10.6 | **216.6** [205.7..222.0] | 158.2 [149.3..177.8], MAD 41.5 | 140.5 [139.4..141.9], MAD 4.4 | 142.6 [140.6..145.2], MAD 11.1 | **142.6** [140.5..158.2] |
+
+Memory per key after the load of 10,000,000 keys:
+
+| | Linux VM | macOS |
+|---|---:|---:|
+| engine accounting ([`Engine::memory_usage`](../crates/storage/src/engine.rs)) | 75.02 B (log 64.07, index 10.94), every run | the same |
+| process RSS after the load minus before, / keys | 77.16 to 77.18 B | 66.0 to 67.3 B (not usable, see below) |
+| time of the load from an empty store | 3.71 to 4.69 s (371 to 469 ns per key) | 2.39 to 2.50 s |
+
+Against the targets:
+
+- **Lookup under 100 ns: missed**, on both systems, by a wide margin. A lookup of a key that is
+  there took a median of 320 ns in the VM and 217 ns on macOS, 3.2 and 2.2 times the target.
+  A miss, which reads the index but not the item, took 85 and 64 ns. The difference between
+  the two is the read of the item itself from a random place in 640 MB of log, a second
+  dependent miss in the caches and the TLB. Why the VM is about 100 ns slower than macOS per
+  lookup was not investigated; 4 KiB pages under the VM's nested paging, against 16 KiB pages
+  natively, are a likely part of it. The store was not changed to meet the target.
+- **At most 80 bytes per key: met.** 75.02 bytes by the engine's own accounting on both
+  systems, and 77.2 bytes of process RSS in the VM, where the allocator's own overhead is
+  included.
+- `set_same_size` (an overwrite in place) is slower than `get_hit` by 105 ns in the VM and
+  64 ns on macOS; `insert` is faster than `get_hit` because it appends to the head of the log,
+  which is in the cache, instead of reading an item somewhere in it.
+
+What could not be measured well:
+
+- **RSS on macOS.** During these runs the Mac was using 12.5 GB of swap with compressed
+  memory, so part of a freshly written process can be compressed or paged out at once; RSS
+  then reads below the memory the process holds (66 to 67 bytes per key against 75 in the
+  engine's own accounting). The macOS RSS figure is given for completeness and not used.
+- **A quiet machine.** The macOS load average was between 5 and 11 during the runs (a browser
+  used most of one core all along), and the VM's vCPUs share the same cores. Run 1 in the VM
+  has a much wider spread than runs 2 and 3 (MAD 38 against 8 to 11 ns for `get_hit`), which
+  is the kind of difference that comes from other work on the machine.
+- `insert` measures inserts into a store whose index has already grown to hold the keys of
+  earlier batches (the keys are deleted between batches; the index does not shrink), so it
+  includes no index growth. The load time above includes all of it.
+
+### The cost of a snapshot under load
+
+10,000,000 keys are loaded (16-byte keys, 32-byte values, every key with a TTL), then the
+`mixed` load runs (1 `SET` : 10 `GET`, closed loop, pipeline 1, 150 connections, every
+connection with a random key sequence of its own) for 135 s, with one `BGSAVE` 35 s in. The
+[`snapshot` test of the harness](../bench/README.md#snapshot-under-load) records memtier's
+throughput and latency percentiles per second, and samples the server's memory every 200 ms.
+The snapshot is compared over three windows: the 30 seconds before `BGSAVE`, the seconds
+during which the snapshot ran, and the 30 seconds after it ended.
+
+| | |
+|---|---|
+| Machine | as for the [2026-12-23 results](#setup): MacBook Pro, Apple M1 Pro, 16 GB, Docker Desktop VM with 8 vCPUs and 7.7 GB |
+| Server | vCPUs `0-1`. ShardcoreDB with `--threads 2`; Valkey with `io-threads 2`, the fastest value at 2 cores in the [screening](#valkey-io-threads), as one process |
+| Load generator | memtier 2.6.2 on vCPUs `2-7`, 6 threads × 25 connections, loopback; the sampler on the same vCPUs |
+| Snapshot files | `/snapshots` in the server container's writable layer: overlay2 on the ext4 disk of the Docker Desktop VM, whose disk image is a file on the Mac's internal SSD. Not a bind mount from macOS. ShardcoreDB writes one file per thread and a manifest and syncs them; Valkey writes `dump.rdb` with its defaults (`rdbcompression yes`, incremental fsync) |
+| Values | memtier's default values (not random bytes), which Valkey's RDB compresses; ShardcoreDB's files are not compressed |
+| Runs | 3 per server, interleaved: run 1 measures ShardcoreDB, then Valkey, each in a fresh container with its own load, then run 2, and so on. Valkey's run 3 is discarded: the laptop lid was closed during the last seconds of its load. PENDING: it is repeated in an invocation of its own |
+| Preflight | `STRICT=1`, as in the 2026-12-23 round: no warning |
+| Version | ShardcoreDB at the commit of this round (`3b92edf`, the storage engine and server of `main` at `3d1f7a3`); Valkey 9.2.2 |
+
+Median of the runs, with the lowest and highest run in brackets. "Change" compares the
+snapshot's seconds with the 30 s before it; memory compares the highest sample while the
+snapshot ran with the median of the 30 s before it:
+
+PENDING-SNAPSHOT-TABLE
+
+Against the targets for ShardcoreDB:
+
+- **Throughput drop under 10% while the snapshot runs: missed.** Over the seconds of the
+  snapshot ShardcoreDB answered 53% fewer requests than before it (48% to 79% across runs),
+  and in the worst single second 88% fewer (86% to 94%). The snapshot is short, about 2 s,
+  but in its first one or two seconds the server nearly stops: `INFO` counted 89 to 458
+  waits for the disk (`snapshot_backpressure_waits`), the case described in
+  [Limitations](limitations.md): a thread whose snapshot buffer is full waits for the disk and
+  serves nothing meanwhile. Throughput is back to its earlier rate within a second of the end.
+- **RSS increase under 5% while the snapshot runs: met.** The highest RSS during the snapshot
+  was 0.7% above the RSS before it in every run (about 5 MB on 749 MB), and the cgroup's
+  anonymous memory the same.
+
+Where ShardcoreDB loses:
+
+- **The deepest stall.** In the worst second ShardcoreDB answered 12% of its earlier rate,
+  Valkey PENDING. ShardcoreDB's highest per-second p99 during the snapshot was 21 ms (19 to
+  38 ms), Valkey's PENDING.
+- **Size on disk.** ShardcoreDB's snapshot of 10,000,000 keys took 650 MB, Valkey's RDB 390 MB.
+  The RDB format compresses values, and memtier's values compress well; with random values
+  the difference would be smaller. ShardcoreDB does not compress its snapshot.
+
+Where it does not:
+
+- **Duration and requests lost.** ShardcoreDB's snapshot took 2.0 s (2.0 to 3.7), Valkey's
+  PENDING s. Summed over the snapshot, ShardcoreDB answered about 470,000 fewer requests than
+  at its earlier rate, Valkey PENDING; Valkey's child process runs on the same two vCPUs as
+  Valkey's busy-polling I/O threads for the whole save.
+- **Memory.** Valkey's fork needed 39 to 63 ms (`latest_fork_usec`), and while the child was
+  writing, copy-on-write made the container hold PENDING% more anonymous memory (Valkey
+  reported 423 to 543 MB of copy-on-write). The sum of the RSS of parent and child was 99.5%
+  above the parent's RSS before, but that figure counts the pages they share twice.
+
+What could not be measured well on this machine:
+
+- **The disk.** The snapshot files go to the disk image of a laptop VM, through Docker
+  Desktop's virtualisation to an SSD that macOS also uses. How fast ShardcoreDB's threads get
+  their buffers onto disk decides how long they wait, so the length and depth of its stall
+  are a property of this disk as much as of the server; nothing here says what a server's
+  NVMe drive would give.
+- **Less than a second.** memtier reports whole seconds. A 2-second snapshot spans 3 of them,
+  and the first and last also hold ordinary load, so "change during" understates the stall
+  and the worst second is the better figure for ShardcoreDB.
+- **Run-to-run variation is large.** Valkey's save took PENDING; ShardcoreDB's first run
+  waited 458 times for the disk and the other two 89 and 119 times. The Mac was at a load
+  average of 5 to 9 from other applications and was using swap during the round. Three runs
+  per server are enough to name the order of the effects, not to give them tight bounds.
+
+Second by second in run 2, from 3 s before the second in which `BGSAVE` was sent to 3 s after the one in which the snapshot ended: requests answered, the p99 of the second in ms, and the highest RSS and cgroup anonymous memory sampled in the second, in MB. `*` marks a second with a sample that found the snapshot in progress:
+
+| second | `shardcoredb` ops | p99 | RSS | anon | `valkey-io2` ops | p99 | RSS | anon |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| -3 | 208,911 | 3.3 | 750 | 748 | 145,755 | 2.1 | 1,089 | 1,080 |
+| -2 | 206,782 | 3.8 | 750 | 748 | 151,191 | 1.5 | 1,089 | 1,080 |
+| -1 | 232,829 | 2.4 | 750 | 748 | 143,967 | 1.7 | 1,089 | 1,080 |
+| +0 | 34,226\* | 21.1 | 755 | 753 | 71,536\* | 14.4 | 2,174 | 1,136 |
+| +1 | 90,258\* | 17.3 | 755 | 753 | 53,481\* | 18.2 | 2,174 | 1,194 |
+| +2 | 256,956 | 1.9 | 750 | 748 | 59,465\* | 15.1 | 2,174 | 1,240 |
+| +3 | 157,151 | 5.4 | 750 | 748 | 67,320\* | 14.3 | 2,174 | 1,295 |
+| +4 | 202,773 | 3.0 | 750 | 748 | 66,128\* | 14.7 | 2,174 | 1,335 |
+| +5 | 275,040 | 1.7 | 750 | 748 | 70,653\* | 14.3 | 2,174 | 1,382 |
+| +6 |  | | |  | 70,899\* | 14.1 | 2,174 | 1,416 |
+| +7 |  | | |  | 57,979\* | 15.2 | 2,174 | 1,445 |
+| +8 |  | | |  | 62,518\* | 14.6 | 2,174 | 1,476 |
+| +9 |  | | |  | 71,501\* | 14.1 | 2,174 | 1,504 |
+| +10 |  | | |  | 114,290\* | 13.8 | 2,174 | 1,510 |
+| +11 |  | | |  | 144,750 | 1.2 | 1,090 | 1,081 |
+| +12 |  | | |  | 119,086 | 4.8 | 1,090 | 1,081 |
+| +13 |  | | |  | 129,671 | 2.2 | 1,090 | 1,081 |
+
+### Reproducing the storage and snapshot results
+
+```sh
+# The snapshot round (3 runs per server, interleaved), then its tables.
+PROFILE=hw STRICT=1 THREADS=6 CLIENTS=25 FIXED_RATE=0 SERVER_CPUS=0-1 CLIENT_CPUS=2-7 PIPELINE=1 \
+  RUNS=3 KEYS=10000000 TARGETS="shardcoredb valkey-io2" TESTS=snapshot ./bench/run.sh
+python3 bench/snapshot_report.py bench/results/<run-id>
+
+# The storage microbenchmarks, in the Linux VM and on macOS.
+docker/dev/run.sh cargo bench -p shardcoredb-storage --features bench --bench store
+cargo bench -p shardcoredb-storage --features bench --bench store
+python3 bench/criterion_table.py target/criterion
+```
+
+The exact commands of this round, with the CPU pinning of the microbenchmarks, are in the
+[README of its directory](../bench/baselines/2026-12-24-docker-desktop-snapshot/README.md).
 
 ## Memory
 

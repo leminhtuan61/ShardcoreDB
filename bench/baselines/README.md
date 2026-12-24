@@ -10,6 +10,15 @@ Runs recorded before the project was renamed to ShardcoreDB name the server `ove
 their recorded files (target names, image names, directory names); the READMEs call it
 `shardcoredb`.
 
+## 2026-12-24-docker-desktop-snapshot
+
+The storage microbenchmarks at 10,000,000 keys (criterion, inside the Docker Desktop VM and
+natively on macOS) and the cost of one snapshot under load for ShardcoreDB and Valkey 9.2.2
+(the `snapshot` test of `run.sh`, 2 server cores, 3 runs per server, interleaved): the source of
+[`docs/benchmarks.md`](../../docs/benchmarks.md#storage-microbenchmarks-and-snapshot-cost-2026-12-24)
+and of that part of the top-level README. Its README gives every command, the run that was
+discarded and why, and what each file holds.
+
 ## 2026-12-23-docker-desktop-1c, -2c, -4c
 
 ShardcoreDB against Valkey 9.2.2 on 1, 2 and 4 server cores, with the `hw` profile (5 runs of

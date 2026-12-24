@@ -4,7 +4,8 @@
     python3 bench/snapshot_report.py <results dir> [<results dir> ...]
 
 For every run and target in the results dirs (the `snapshot` step of
-`run<N>/<target>/`), it lines up three things on the clock of the docker host:
+`run<N>/<target>/`, or of `raw/run<N>/<target>/` in a directory under
+bench/baselines/), it lines up three things on the clock of the docker host:
 
 * memtier's per-second figures (`memtier.json`, Totals / Time-Serie): requests
   answered and the p50, p99 and p99.9 latency of each second;
@@ -17,9 +18,9 @@ The snapshot starts when BGSAVE is sent and ends at the first sample that finds
 no snapshot in progress after that, so its duration is known to within one
 sample interval. Three windows are compared:
 
-* before: the 30 whole seconds of load before BGSAVE;
-* during: every second of load that overlaps the snapshot;
-* after: the 30 whole seconds of load after the snapshot ended.
+* before: the 30 seconds of memtier before the one in which BGSAVE was sent;
+* during: the seconds from that one to the one in which the snapshot ended;
+* after: the 30 seconds after that.
 
 Throughput is the mean of the per-second counts of a window. Latency is the
 median of the per-second p99 values before and after, and the highest
@@ -89,7 +90,12 @@ def server_seconds(path, field):
 
 def analyse(step):
     meta = dict(line.split("=", 1) for line in (step / "meta").read_text().splitlines() if "=" in line)
-    stats = json.loads((step / "memtier.json").read_text())["ALL STATS"]
+    # memtier.json in bench/results/, its time series alone in bench/baselines/.
+    full = step / "memtier.json"
+    if full.exists():
+        stats = json.loads(full.read_text())["ALL STATS"]
+    else:
+        stats = json.loads((step / "memtier-timeseries.json").read_text())
     start = stats["Runtime"]["Start time"] / 1000.0
     series = stats["Totals"]["Time-Serie"]
     seconds = []
@@ -115,9 +121,13 @@ def analyse(step):
         raise SystemExit(f"{step}: no sample after BGSAVE finds the snapshot ended")
     interval = int(meta.get("snapshot_sample_ms", "200")) / 1000.0
 
-    before = [s for s in seconds if s["t0"] >= sent - WINDOW_S and s["t0"] + 1 <= sent]
-    during = [s for s in seconds if s["t0"] < end and s["t0"] + 1 > sent]
-    after = [s for s in seconds if s["t0"] >= end and s["t0"] + 1 <= end + WINDOW_S]
+    # Whole seconds of memtier: the one BGSAVE was sent in is the first of the
+    # snapshot, the one it ended in the last.
+    first = int(sent - start)
+    last = int(end - start)
+    before = [s for s in seconds if first - WINDOW_S <= s["sec"] < first]
+    during = [s for s in seconds if first <= s["sec"] <= last]
+    after = [s for s in seconds if last < s["sec"] <= last + WINDOW_S]
     complete = len(before) == WINDOW_S and len(after) == WINDOW_S
 
     def mem(window_start, window_end, key, pick):
@@ -165,6 +175,9 @@ def analyse(step):
         b = row[f"{key}_before" if key == "ops" else (f"{key}_before_kb" if key == "rss" else f"{key}_before")]
         d = row[f"{key}_during" if key == "ops" else (f"{key}_during_max_kb" if key == "rss" else f"{key}_during_max")]
         row[f"{key}_change_pct"] = round(100.0 * (d - b) / b, 2) if b and d is not None else None
+    # Requests the load was short of its rate before the snapshot, summed over
+    # the seconds of the snapshot.
+    row["requests_lost"] = round(sum(row["ops_before"] - s["ops"] for s in during)) if row["ops_before"] else None
     ops_min = row["ops_during_min_second"]
     row["ops_min_second_change_pct"] = (
         round(100.0 * (ops_min - row["ops_before"]) / row["ops_before"], 2) if row["ops_before"] and ops_min is not None else None
@@ -209,13 +222,20 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("dirs", nargs="+", type=Path)
     parser.add_argument("--no-write", action="store_true")
+    parser.add_argument(
+        "--skip", action="append", default=[], metavar="RUN_ID/RUN[/TARGET]",
+        help="leave out run RUN of the invocation RUN_ID, of one target or of all (repeatable)",
+    )  # fmt: skip
     args = parser.parse_args(argv[1:])
     rows, seconds = [], []
     for d in args.dirs:
-        for step in sorted(d.glob("run*/*/snapshot")):
+        for step in sorted([*d.glob("run*/*/snapshot"), *d.glob("raw/run*/*/snapshot")]):
             if not (step / "bgsave.txt").exists():
                 continue
             row, per_second = analyse(step)
+            run = f"{row['run_id']}/{row['run']}"
+            if run in args.skip or f"{run}/{row['target']}" in args.skip:
+                continue
             rows.append(row)
             seconds += per_second
     if not rows:
@@ -266,8 +286,8 @@ def main(argv):
         )  # fmt: skip
 
     print("\nMedian over the runs [lowest..highest]:\n")
-    print("| target | runs | snapshot s | size MB | ops/s before | ops change during | worst second | p99 ms before | p99 max during | RSS change | anon change |")  # noqa: E501
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("| target | runs | snapshot s | size MB | ops/s before | ops change during | worst second | worst second ops/s | requests lost | p99 ms before | p99 max during | p99 ms after | RSS change | anon change |")  # noqa: E501
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for target in sorted({r["target"] for r in rows}):
         rs = [r for r in rows if r["target"] == target]
 
@@ -278,7 +298,9 @@ def main(argv):
             f"| `{target}` | {len(rs)} | {col('snapshot_s', s)} | "
             f"{spread([r['snapshot_bytes'] / 1e6 if r['snapshot_bytes'] else None for r in rs], k)} | "
             f"{col('ops_before', k)} | {col('ops_change_pct', pct)} | {col('ops_min_second_change_pct', pct)} | "
-            f"{col('p99_before_ms', ms)} | {col('p99_during_max_ms', ms)} | {col('rss_change_pct', pct)} | {col('anon_change_pct', pct)} |"
+            f"{col('ops_during_min_second', k)} | {col('requests_lost', k)} | "
+            f"{col('p99_before_ms', ms)} | {col('p99_during_max_ms', ms)} | {col('p99_after_ms', ms)} | "
+            f"{col('rss_change_pct', pct)} | {col('anon_change_pct', pct)} |"
         )  # fmt: skip
     return 0
 
