@@ -1,0 +1,49 @@
+# Override for the `snapshot` test of run.sh, which adds it to docker-compose.yml
+# when that test is in TESTS. The two servers that test supports get a
+# directory to snapshot into; every other flag is the one in docker-compose.yml
+# (compose replaces a `command` list as a whole, so it is repeated here).
+#
+# The directory, /snapshots, is in the container's writable layer: on the
+# docker host's own disk (on Docker Desktop, the disk image of the Linux VM),
+# not on a volume or a bind mount from the machine that runs docker. It goes
+# away with the container, so every server starts without a snapshot to load.
+
+services:
+  shardcoredb:
+    command:
+      - shardcoredb
+      - --port
+      - "7383"
+      - --bind
+      - "${SERVER_ADDR:-127.0.0.1}"
+      - --threads
+      - "${SHARDCOREDB_THREADS:-2}"
+      - --exact-queue-size
+      - --snapshot-dir
+      - /snapshots
+
+  valkey:
+    # The image's entry point runs Valkey as the user `valkey` and first hands
+    # it the files of the working directory, the directory itself included.
+    working_dir: /snapshots
+    command:
+      - valkey-server
+      - --port
+      - "7380"
+      - --bind
+      - "${SERVER_ADDR:-127.0.0.1}"
+      # No automatic saves: the test sends BGSAVE once.
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --io-threads
+      - "${VALKEY_IO_THREADS:-2}"
+      - --latency-tracking
+      - "no"
+      - --protected-mode
+      - "no"
+      - --dir
+      - /snapshots
+      - --dbfilename
+      - dump.rdb

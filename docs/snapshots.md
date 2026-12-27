@@ -16,6 +16,13 @@ A snapshot is taken without `fork`. Each thread writes its own shard through io_
 it keeps serving commands, and writes a part of its index out ahead of its turn only when a
 command is about to change it. The extra memory is a few buffers, not a copy of the data.
 
+What it costs, measured on a laptop VM at 10,000,000 keys under a load with one write in
+eleven requests ([benchmarks](benchmarks.md#the-cost-of-a-snapshot-under-load)): memory rose by
+0.7%, and the snapshot took about 2 s, but in its first second or two the server answered only
+6% to 14% of its earlier rate. A thread whose snapshot buffer is full waits for the disk and
+serves nothing meanwhile ([Limitations](limitations.md)), so how deep and how long this is
+depends on the disk.
+
 ## What a snapshot contains
 
 Each shard is saved exactly as it was when its thread started

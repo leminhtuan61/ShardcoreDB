@@ -23,6 +23,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The storage benchmarks are behind a feature, so that `cargo test` does not
+      # build criterion; lint them on their own.
+      - run: cargo clippy -p shardcoredb-storage --features bench --benches --locked -- -D warnings
       - run: cargo test --workspace --locked
 
   bench-harness:
@@ -31,6 +34,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck bench/run.sh bench/sweep.sh bench/preflight.sh bench/memory.sh bench/hostinfo.sh bench/valkey-cluster.sh
-      - run: python3 -m py_compile bench/report.py bench/preflight.py bench/keystream.py
+      - run: python3 -m py_compile bench/report.py bench/preflight.py bench/keystream.py bench/snapshot_report.py bench/criterion_table.py
       - run: python3 -m unittest discover -s bench/tests -v
       - run: docker compose -f bench/docker-compose.yml config --quiet

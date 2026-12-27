@@ -185,7 +185,7 @@ class SingleHostTest(unittest.TestCase):
                    "  c:\n"
                    "    image: scbench-c:local\n"
                    "    # container_name: scbench-commented\n")  # fmt: skip
-        self.assertEqual(preflight.harness_container_names(compose), ["scbench-a", "scbench-b", "scbench-perf"])
+        self.assertEqual(preflight.harness_container_names(compose), ["scbench-a", "scbench-b", "scbench-perf", "scbench-sampler"])
 
     def test_harness_container_names_of_the_compose_file(self):
         names = preflight.harness_container_names((BENCH / "docker-compose.yml").read_text())

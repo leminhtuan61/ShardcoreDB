@@ -28,8 +28,8 @@ from pathlib import Path
 MIN_NIC_MBPS = 10000
 
 # Containers the harness starts with `docker run` instead of compose: the perf
-# container of run.sh.
-EXTRA_CONTAINERS = ("scbench-perf",)
+# container of run.sh and the sampler of its `snapshot` test.
+EXTRA_CONTAINERS = ("scbench-perf", "scbench-sampler")
 
 
 def parse_cpuset(text):
