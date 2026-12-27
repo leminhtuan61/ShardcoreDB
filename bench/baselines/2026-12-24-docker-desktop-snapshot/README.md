@@ -11,7 +11,7 @@ show are in [`docs/benchmarks.md`](../../../docs/benchmarks.md#storage-microbenc
 |---|---|
 | `storage-microbench/` | criterion output of 6 runs of `benches/store.rs` of the storage crate: `linux-1` to `-3` in the VM, `macos-1` to `-3` on macOS, run in the order linux-1, macos-1, linux-2, ... Per run, `store/<benchmark>/10000000/new/` holds criterion's `estimates.json`, `sample.json`, `tukey.json` and `benchmark.json`, and `<run>.log` the program's output: the load time, bytes per key, criterion's summary, and the macOS load average and the VM's `/proc/loadavg` at the start and the end |
 | `snapshot-2c-p1/` | the `snapshot` test of `bench/run.sh`, 3 runs per server, interleaved |
-| `snapshot-2c-p1-r3/` | PENDING: Valkey's run 3 again, see below |
+| `snapshot-2c-p1-r3/` | Valkey's run 3 again, in an invocation of its own (`RUNS=1`), after the discarded one; its files are laid out as in `snapshot-2c-p1/`, with the run as `raw/run1/valkey-io2/` |
 
 ## Before every measurement
 
@@ -25,7 +25,12 @@ DarkWake), during the last 13 seconds of the load of Valkey's run 3 in `snapshot
 after its snapshot and the 30 s after it. The run spans a lid close, so its figures are not
 used: `snapshot_report.py` is run with `--skip snapshot-2c-p1/3/valkey-io2`. Its files stay
 in `snapshot-2c-p1/` (`results.csv`, `summary.md` and `raw/run3/valkey-io2/` include it).
-PENDING: it was repeated in `snapshot-2c-p1-r3/`.
+It was repeated in `snapshot-2c-p1-r3/` on 2026-12-27, 23:18:03 to 23:22:09 local time,
+on mains power with the lid open. Before it, `pmset -g log` showed no sleep or wake since
+22:30:57, the macOS load average was 2.85 / 4.01 / 4.99 (1, 5, 15 min), and `docker ps`
+showed no container; afterwards `pmset -g log` showed no sleep or wake in its range, and the
+load average was 6.28 / 5.54 / 5.42 (the VM under load). The Mac was using about 12.5 GB of
+swap, as during the first invocation.
 
 The macOS load average was between 5 and 11 throughout, from other applications (a browser
 used most of one core), and the Mac was using about 12.5 GB of swap. The VM's own load
@@ -35,7 +40,7 @@ average, which the preflight checks, was below 1 at the start of every invocatio
 
 | File | Content |
 |---|---|
-| `snapshot-summary.csv` | one row per run and server, written by `snapshot_report.py` (with the discarded run; see its `run` and `target` columns) |
+| `snapshot-summary.csv` | one row per run and server, written by `snapshot_report.py` (with the discarded run and the repeat from `snapshot-2c-p1-r3/`; see its `run_id`, `run` and `target` columns) |
 | `snapshot.csv` | one row per second of load: requests, p50/p99/p99.9 and max latency from memtier, the highest RSS and cgroup anonymous memory sampled in the second, whether a snapshot was in progress, and the window (`before`, `during`, `after`) |
 | `results.csv`, `summary.md` | the harness's own report: the whole 135 s of each `snapshot` step as one row, plus the load step |
 | `env.txt`, `preflight.txt`, `hostinfo.txt`, `threads.csv` | as in the other directories |
@@ -71,15 +76,25 @@ PROFILE=hw STRICT=1 THREADS=6 CLIENTS=25 FIXED_RATE=0 SERVER_CPUS=0-1 CLIENT_CPU
   ./bench/run.sh
 ```
 
-PENDING: the repeat of Valkey's run 3.
+The repeat of Valkey's run 3:
+
+```sh
+PROFILE=hw STRICT=1 THREADS=6 CLIENTS=25 FIXED_RATE=0 SERVER_CPUS=0-1 CLIENT_CPUS=2-7 PIPELINE=1 \
+  RUNS=1 KEYS=10000000 TARGETS=valkey-io2 TESTS=snapshot RUN_ID=snapshot-2c-p1-r3 \
+  ./bench/run.sh
+```
 
 The tables in `docs/benchmarks.md`:
 
 ```sh
 python3 bench/snapshot_report.py --no-write --skip snapshot-2c-p1/3/valkey-io2 \
-  bench/baselines/2026-12-24-docker-desktop-snapshot/snapshot-2c-p1
+  bench/baselines/2026-12-24-docker-desktop-snapshot/snapshot-2c-p1 \
+  bench/baselines/2026-12-24-docker-desktop-snapshot/snapshot-2c-p1-r3
 python3 bench/criterion_table.py bench/baselines/2026-12-24-docker-desktop-snapshot/storage-microbench/{linux,macos}-{1,2,3}
 ```
+
+The two CSV files in `snapshot-2c-p1/` were written by the same `snapshot_report.py`
+command without `--no-write` and `--skip`, so they hold every run.
 
 The source of both is the commit that added the `snapshot` test and the benchmarks
 (`3b92edf`); its server and storage engine are those of `main` at `3d1f7a3`. The

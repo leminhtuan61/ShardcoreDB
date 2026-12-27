@@ -368,7 +368,7 @@ during which the snapshot ran, and the 30 seconds after it ended.
 | Load generator | memtier 2.6.2 on vCPUs `2-7`, 6 threads × 25 connections, loopback; the sampler on the same vCPUs |
 | Snapshot files | `/snapshots` in the server container's writable layer: overlay2 on the ext4 disk of the Docker Desktop VM, whose disk image is a file on the Mac's internal SSD. Not a bind mount from macOS. ShardcoreDB writes one file per thread and a manifest and syncs them; Valkey writes `dump.rdb` with its defaults (`rdbcompression yes`, incremental fsync) |
 | Values | memtier's default values (not random bytes), which Valkey's RDB compresses; ShardcoreDB's files are not compressed |
-| Runs | 3 per server, interleaved: run 1 measures ShardcoreDB, then Valkey, each in a fresh container with its own load, then run 2, and so on. Valkey's run 3 is discarded: the laptop lid was closed during the last seconds of its load. PENDING: it is repeated in an invocation of its own |
+| Runs | 3 per server, interleaved: run 1 measures ShardcoreDB, then Valkey, each in a fresh container with its own load, then run 2, and so on. Valkey's run 3 is discarded: the laptop lid was closed during the last seconds of its load. It was repeated in an invocation of its own (`RUNS=1 TARGETS=valkey-io2`), with the lid open, and that run is Valkey's third |
 | Preflight | `STRICT=1`, as in the 2026-12-23 round: no warning |
 | Version | ShardcoreDB at the commit of this round (`3b92edf`, the storage engine and server of `main` at `3d1f7a3`); Valkey 9.2.2 |
 
@@ -376,7 +376,14 @@ Median of the runs, with the lowest and highest run in brackets. "Change" compar
 snapshot's seconds with the 30 s before it; memory compares the highest sample while the
 snapshot ran with the median of the 30 s before it:
 
-PENDING-SNAPSHOT-TABLE
+| server | runs | snapshot, s | size, MB | ops/s before | ops change during | worst second | requests lost | p99 ms before | highest p99 during, ms | p99 ms after | RSS change | anon change |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `shardcoredb` | 3 | 2.0 [2.0..3.7] | 650 | 258,464 [243,248..297,157] | −52.7% [−79.0..−47.7] | −88.3% [−93.8..−85.9] | 469,528 [348,304..817,122] | 1.72 [1.09..2.08] | 21.1 [18.8..38.1] | 1.49 [1.23..2.25] | +0.7% [+0.7..+0.7] | +0.7% [+0.7..+0.7] |
+| `valkey-io2` | 3 | 10.6 [10.4..27.1] | 390 | 135,154 [116,204..142,785] | −53.6% [−63.8..−51.2] | −62.5% [−89.1..−62.3] | 804,863 [797,118..2,149,596] | 2.21 [1.59..3.17] | 18.2 [17.2..173.1] | 2.71 [1.53..3.46] | +99.5% [+99.5..+99.5] | +39.8% [+38.7..+50.0] |
+
+"RSS change" for Valkey sums parent and child, so it counts shared pages twice; "anon
+change" is the cgroup's anonymous memory, which does not. "Requests lost" is the rate of the
+30 s before times the snapshot's seconds, minus the requests answered in them.
 
 Against the targets for ShardcoreDB:
 
@@ -394,8 +401,8 @@ Against the targets for ShardcoreDB:
 Where ShardcoreDB loses:
 
 - **The deepest stall.** In the worst second ShardcoreDB answered 12% of its earlier rate,
-  Valkey PENDING. ShardcoreDB's highest per-second p99 during the snapshot was 21 ms (19 to
-  38 ms), Valkey's PENDING.
+  Valkey 38% (11% to 38%). ShardcoreDB's highest per-second p99 during the snapshot was 21 ms
+  (19 to 38 ms), Valkey's 18 ms (17 to 173 ms).
 - **Size on disk.** ShardcoreDB's snapshot of 10,000,000 keys took 650 MB, Valkey's RDB 390 MB.
   The RDB format compresses values, and memtier's values compress well; with random values
   the difference would be smaller. ShardcoreDB does not compress its snapshot.
@@ -403,12 +410,12 @@ Where ShardcoreDB loses:
 Where it does not:
 
 - **Duration and requests lost.** ShardcoreDB's snapshot took 2.0 s (2.0 to 3.7), Valkey's
-  PENDING s. Summed over the snapshot, ShardcoreDB answered about 470,000 fewer requests than
-  at its earlier rate, Valkey PENDING; Valkey's child process runs on the same two vCPUs as
+  10.6 s (10.4 to 27.1). Summed over the snapshot, ShardcoreDB answered about 470,000 fewer
+  requests than at its earlier rate, Valkey about 800,000 (0.8 to 2.1 million); Valkey's child process runs on the same two vCPUs as
   Valkey's busy-polling I/O threads for the whole save.
 - **Memory.** Valkey's fork needed 39 to 63 ms (`latest_fork_usec`), and while the child was
-  writing, copy-on-write made the container hold PENDING% more anonymous memory (Valkey
-  reported 423 to 543 MB of copy-on-write). The sum of the RSS of parent and child was 99.5%
+  writing, copy-on-write made the container hold 40% more anonymous memory (39% to 50%; Valkey
+  reported 418 to 543 MB of copy-on-write). The sum of the RSS of parent and child was 99.5%
   above the parent's RSS before, but that figure counts the pages they share twice.
 
 What could not be measured well on this machine:
@@ -421,7 +428,7 @@ What could not be measured well on this machine:
 - **Less than a second.** memtier reports whole seconds. A 2-second snapshot spans 3 of them,
   and the first and last also hold ordinary load, so "change during" understates the stall
   and the worst second is the better figure for ShardcoreDB.
-- **Run-to-run variation is large.** Valkey's save took PENDING; ShardcoreDB's first run
+- **Run-to-run variation is large.** Valkey's save took 10.4 s, 10.6 s and 27.1 s; ShardcoreDB's first run
   waited 458 times for the disk and the other two 89 and 119 times. The Mac was at a load
   average of 5 to 9 from other applications and was using swap during the round. Three runs
   per server are enough to name the order of the effects, not to give them tight bounds.

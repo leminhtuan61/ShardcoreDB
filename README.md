@@ -243,7 +243,7 @@ targets were set before the measurements, and nothing was tuned to
 meet them: ShardcoreDB misses two of the four. A lookup takes 2 to 3
 times the 100 ns target, and for a second or two the snapshot nearly
 stops the server while its threads wait for the VM's disk, a deeper
-stall than Valkey's, which lasts PENDING times as long and needs PENDING%
+stall than Valkey's, which lasts 5 times as long and needs 40%
 more memory. Ranges, per-second figures and the limits of the method
 are in [docs/benchmarks.md](docs/benchmarks.md#storage-microbenchmarks-and-snapshot-cost-2026-12-24);
 the raw data is in
@@ -253,11 +253,11 @@ the raw data is in
 |---|---|---:|---:|
 | lookup of a key that is there, ns (Linux VM / macOS) | under 100 | 320 / 217, **missed** | not measured |
 | memory per key, bytes (engine accounting / RSS in the VM) | at most 80 | 75.0 / 77.2, met | not measured |
-| snapshot duration, s | | 2.0 | PENDING |
+| snapshot duration, s | | 2.0 | 10.6 |
 | snapshot size, MB | | 650 | 390 |
-| throughput during the snapshot, against the 30 s before | drop under 10% | −53% (worst second −88%), **missed** | PENDING |
-| highest per-second p99 during the snapshot, ms (before: 1.7 / PENDING) | | 21 | PENDING |
-| memory during the snapshot, against the 30 s before | increase under 5% | +0.7%, met | PENDING |
+| throughput during the snapshot, against the 30 s before | drop under 10% | −53% (worst second −88%), **missed** | −54% (worst second −63%) |
+| highest per-second p99 during the snapshot, ms (before: 1.7 / 2.2) | | 21 | 18 |
+| memory during the snapshot, against the 30 s before | increase under 5% | +0.7%, met | +40% (copy-on-write) |
 
 ### Memory, 2026-12-21
 
