@@ -113,14 +113,16 @@
 //!
 //! # Snapshots
 //!
-//! While a snapshot is being taken, every iteration serializes a bounded
-//! part of the shard and keeps one file write going on the ring
-//! ([`Shard::tick`]); the thread does not sleep as long as there is more to
-//! serialize. The file operations are requests on this ring like the socket
-//! operations, so the loop itself never waits for the disk. [`persist`]
-//! describes the one case in which a thread does wait for a write of its
-//! own, and how the files come about; [`dispatch`](crate::dispatch) says
-//! what a snapshot contains.
+//! While a snapshot is being taken, an iteration may serialize a bounded
+//! part of the shard, and keeps one file write going on the ring
+//! ([`Shard::tick`]). How much of the thread's time that takes is paced: an
+//! idle thread does not sleep as long as there is more to serialize, a busy
+//! one gives it a small share of its time and otherwise sleeps at most
+//! until the next part is due ([`Shard::snapshot_wait`]). The file
+//! operations are requests on this ring like the socket operations, so the
+//! loop itself never waits for the disk. [`persist`] describes the one case
+//! in which a thread does wait for writes of its own, and how the files
+//! come about; [`dispatch`](crate::dispatch) says what a snapshot contains.
 //!
 //! At startup, before the thread accepts connections, it loads the keys of
 //! its shard from the snapshot directory, if there is a snapshot.
@@ -575,18 +577,20 @@ impl Worker {
             }
             // Do not block if there is something to do right away:
             // completions already reaped (a full submission queue forces an
-            // early submit, and so does a snapshot that waits for the
-            // disk), a batch that did not fit into its ring, a snapshot with
-            // more to serialize, or garbage in the log to collect.
+            // early submit), a batch that did not fit into its ring, a
+            // snapshot with more to serialize or a block to write, or
+            // garbage in the log to collect.
             let block = self.dispatcher.store().completions.is_empty()
                 && !self.backlog
                 && !self.clean_pending
                 && !self.dispatcher.store().busy()
                 && self.prepare_to_block();
             let result = match self.wait_limit().filter(|_| block) {
-                // Keys with a deadline are stored, or replies are being
-                // held back: wake up in time for the next sweep step, or to
-                // send those replies, even if nothing else happens.
+                // Keys with a deadline are stored, replies are being held
+                // back, or the walk of a snapshot has used its share of the
+                // thread: wake up in time for the next sweep step, to send
+                // those replies, or to go on walking, even if nothing else
+                // happens.
                 Some(wait) => {
                     let timeout = types::Timespec::from(wait);
                     let args = types::SubmitArgs::new().timespec(&timeout);
@@ -606,6 +610,8 @@ impl Worker {
                 Err(error) => return Err(error),
             }
             self.shard().reap();
+            let work = !self.shard().completions.is_empty();
+            self.shard().note_iteration(block, work);
             // A coarse clock: read once per iteration, so every command
             // executed in it sees the same time and none of them pays for a
             // clock read.
@@ -712,14 +718,19 @@ impl Worker {
     }
 
     /// How long the thread may sleep at most: until the next sweep step is
-    /// due, and no longer than [`HOLD_WAIT`] while replies are held back.
-    /// `None` if nothing sets a limit.
+    /// due, no longer than [`HOLD_WAIT`] while replies are held back, and
+    /// until the walk of a snapshot in progress may go on. `None` if nothing
+    /// sets a limit.
     fn wait_limit(&self) -> Option<Duration> {
         let hold = (!self.holding.is_empty()).then_some(HOLD_WAIT);
-        match (self.sweep_wait(), hold) {
-            (Some(sweep), Some(hold)) => Some(sweep.min(hold)),
-            (sweep, hold) => sweep.or(hold),
-        }
+        [
+            self.sweep_wait(),
+            hold,
+            self.dispatcher.store().snapshot_wait(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Looks at the connections whose replies are being held back and

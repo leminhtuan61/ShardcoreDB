@@ -488,11 +488,12 @@ fn segments_of_expired_items_are_emptied_without_a_sweep() {
     }
 }
 
-/// While a snapshot is in progress, a cleaner step serializes at most one
-/// index segment, so that the snapshot buffer stays bounded; the cleaner
-/// still gets through, and the snapshot is the state at its start.
+/// While a snapshot is in progress, a cleaner step adds to the snapshot
+/// buffer only the records of the expired keys it removes, which the
+/// snapshot still needs; moving the other entries adds nothing. The
+/// cleaner gets through, and the snapshot is the state at its start.
 #[test]
-fn a_cleaner_step_serializes_at_most_one_index_segment() {
+fn a_cleaner_step_copies_only_the_keys_it_removes() {
     let n = if cfg!(miri) { 300 } else { 6_000 };
     // Index segments that always split when they are full, so that none
     // holds more than 14 keys.
@@ -520,8 +521,7 @@ fn a_cleaner_step_serializes_at_most_one_index_segment() {
     }
     assert!(engine.clean_pending());
 
-    // The most one index segment of this configuration can hold.
-    let segment_records = 2 * 7 * crate::snapshot::record_len(16, 40, true);
+    let record = crate::snapshot::record_len(16, 40, true);
     let mut snapshot = Taking::begin(&mut engine, &model, 10);
     let mut total = CleanStep::default();
     loop {
@@ -530,8 +530,9 @@ fn a_cleaner_step_serializes_at_most_one_index_segment() {
         // them, although the snapshot, begun at 10, must still show them.
         let step = engine.clean(100_000, 60);
         assert!(
-            engine.snapshot_buffered() <= segment_records,
-            "one step put {} bytes into the snapshot buffer",
+            engine.snapshot_buffered() <= step.expired * record,
+            "one step removed {} keys and put {} bytes into the snapshot buffer",
+            step.expired,
             engine.snapshot_buffered()
         );
         total.relocated += step.relocated;
@@ -545,40 +546,39 @@ fn a_cleaner_step_serializes_at_most_one_index_segment() {
     snapshot.finish(&mut engine, config, "cleaning during a snapshot");
 }
 
-/// Moving an entry goes through the same hook as every other change to the
-/// index: the first entry moved after a snapshot began has its index segment
-/// serialized before the slot is pointed at the copy.
+/// Moving an entry changes no key, so it serializes nothing for a snapshot
+/// in progress; the walk finds the entry where it has been moved to.
 #[test]
-fn a_relocation_serializes_its_index_segment_first() {
+fn a_relocation_serializes_nothing() {
     let n = if cfg!(miri) { 600 } else { 6_000 };
     let mut engine = Engine::with_config(TINY);
+    let mut model = HashMapStore::new();
     for i in 0..n {
         engine.set(&key(i), &[7; 40], SetOptions::new(), 0).unwrap();
+        model.set(&key(i), &[7; 40], SetOptions::new(), 0).unwrap();
     }
     for i in (0..n).filter(|i| i % 2 == 1) {
         assert!(engine.del(&key(i), 0));
+        model.del(&key(i), 0);
     }
     assert!(engine.clean_pending());
 
-    engine.snapshot_begin(10);
+    let snapshot = Taking::begin(&mut engine, &model, 10);
     assert_eq!(engine.snapshot_buffered(), 0);
+    let mut relocated = 0;
     loop {
-        // One entry at a time.
-        let step = engine.clean(1, 10);
+        let step = engine.clean(1_000, 10);
         assert_eq!(step.expired, 0);
-        if step.relocated > 0 {
+        relocated += step.relocated;
+        assert_eq!(engine.snapshot_buffered(), 0, "{relocated} entries moved");
+        if !step.pending {
             break;
         }
-        assert_eq!(engine.snapshot_buffered(), 0, "nothing has changed yet");
-        assert!(step.pending, "the cleaner stopped without moving anything");
     }
-    assert!(
-        engine.snapshot_buffered() >= crate::snapshot::record_len(16, 40, false),
-        "an entry was moved and its index segment was not serialized"
-    );
-    assert!(engine.snapshot_records() > 0);
-    engine.snapshot_end();
+    assert!(relocated > 0);
+    assert_eq!(engine.snapshot_records(), 0);
     engine.check_invariants();
+    snapshot.finish(&mut engine, TINY, "entries moved during a snapshot");
 }
 
 /// A log that may hold only a few segments: when it is full, writes fail

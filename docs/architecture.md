@@ -381,8 +381,10 @@ flags u8 | klen u8 | vlen u16 | version u32 | [deadline u64] | key bytes | value
   49.7 days.
 - Keys over 255 bytes or values over 65,535 bytes use a variant of the header with two
   32-bit lengths (8 more bytes).
-- `version` is reserved and currently always zero. The snapshot does not use it: it keeps
-  track of what it has written per index segment, not per item.
+- `version` is the number of the snapshot that was in progress when the item was last
+  written (0 if none was). A snapshot leaves out of its walk the items that carry its own
+  number: they were copied just before their first change, or did not exist when it began.
+  It is a field of the item in memory, not of the snapshot file.
 - The header gives the size of the item, so a log segment can be walked from its first byte
   entry by entry. A log entry has no header of its own on top of the item's.
 
@@ -469,12 +471,10 @@ waiting for the index sweep to come by. In any other segment the cleaner checks 
 deadline of each live entry and removes an expired one instead of copying it. Lazy expiry
 and the index sweep work as before; what they remove becomes dead bytes.
 
-**Snapshots.** Moving an entry changes an index slot, and dropping an expired one removes a
-key, so the cleaner goes through the same copy-on-write hook as every write: the index
-segment is serialized first if the snapshot in progress has not done so. A step ends
-before it would cause a second index segment to be serialized, which keeps the snapshot
-buffer within its bound; while that buffer is over its limit the cleaner pauses instead of
-waiting for the disk.
+**Snapshots.** Moving an entry changes neither its key, nor its value, nor its version, so
+a snapshot in progress does not notice it: the walk finds the entry where it has been moved
+to. Dropping an expired key is a change like any other, and the key is copied for the
+snapshot first if the snapshot still needs it (it was live when the snapshot began).
 
 **Memory limit.** `--max-memory` sets what the stored items may take up; every shard gets
 an equal share, in whole segments. A shard's share covers the segments of its log, with
@@ -615,35 +615,47 @@ sequenceDiagram
   participant S as Shard segments
   participant SN as Snapshot walk
   participant F as Shard file (io_uring)
-  Note over S,SN: Snapshot starts, every segment counts as "not yet written"
-  loop Each event-loop iteration, bounded work
-    SN->>S: next segments not yet written
-    S->>F: serialise their live records, mark written
+  Note over S,SN: Snapshot N starts, every segment counts as "not yet walked"
+  loop Event-loop iterations, bounded work, paced
+    SN->>S: next segment not yet walked
+    S->>F: serialise its keys that do not carry N, mark walked
   end
-  W->>S: change to a segment not yet written
-  S->>F: serialise that segment first (copy-on-write per segment)
-  S-->>W: then apply the change
+  W->>S: change to a key in a segment not yet walked
+  S->>F: serialise that key first, unless it carries N
+  S-->>W: then apply the change, the item now carries N
+  Note over F: blocks queued behind the write in flight, never waited for
   Note over F: end marker with counts, fsync, rename
   Note over F: all shards done: manifest written, fsync, rename (the commit)
 ```
 
 - **Per shard, a point-in-time image without `fork()`.** Every index segment carries the
-  number of the last snapshot that wrote it, in two bytes that used to be padding, so the
-  segment descriptor keeps its size and nothing is added per key. The walk serialises a
-  bounded number of index slots per event-loop iteration. Before a set, a delete, an expiry
-  change, the sweep, growth or a split touches a segment the walk has not reached, that
-  segment is serialised first.
+  number of the last snapshot that walked it, in two bytes that used to be padding, and
+  every item the number of the snapshot during which it was last written, in its reserved
+  `version` field; nothing is added per key. The walk serialises a bounded number of index
+  slots per event-loop iteration and leaves out the items that carry the snapshot's number.
+  Before a set, a delete, an expiry change, the sweep or the cleaner changes or removes a key
+  in a segment the walk has not reached, that key alone is serialised first. Moving entries
+  (growth, splits, the cleaner) changes no key and needs nothing.
 - **Across shards, not one instant.** The thread that receives `BGSAVE` or `SAVE` starts its
   own shard at once and sends the request to the other threads in the same ordered batches
   as its commands. So for commands received by that thread the snapshot holds exactly those
   that came before, on every shard; a command another thread received at about the same
   time may be in or out.
-- **Bounded extra memory.** Serialised records wait in a buffer until the write in flight
-  completes. When the buffer exceeds its limit, the thread waits in place for that write
-  before it goes on, so writers are slowed to the speed of the disk instead of memory
-  growing. Nothing else is served by that thread during the wait.
+- **The disk stays out of the event loop.** A full buffer (1 MiB) is queued behind the write
+  in flight instead of being waited for. The walk only goes on when no block is queued, so
+  it advances at the speed of the disk, and in an iteration that served clients it may take
+  no more than a fortieth of the time since the snapshot began; an idle thread walks as
+  fast as the disk allows.
+- **Bounded extra memory.** What a snapshot holds is the records waiting for the disk: the
+  keys writes copied meanwhile, some 60 bytes per write for small keys, plus about two
+  buffers. Only if a burst of writes makes the queued blocks exceed a 32nd of the store's
+  memory (at least 8 MiB per thread) does the thread wait in place for the disk, so that
+  such a burst is slowed down to the speed of the disk instead of memory growing. Nothing
+  else is served by that thread during that wait.
 - **No blocking file calls on the event loop.** Creating, writing, syncing, renaming and
-  removing files are all io_uring requests on the shard's own ring.
+  removing files are all io_uring requests on the shard's own ring. Every 8 MiB written, a
+  `sync_file_range` request starts the writeback of the file, so that the final fsync does
+  not have the whole file to write back at once (Redis's incremental fsync does the same).
 - **Files.** One file per shard and a manifest. A shard file has a header (magic, format
   version, shard, shard count, hash seed, generation, checksum), blocks of whole records
   (key, value, optional deadline) with an XXH3 checksum each, and an end marker with the
@@ -655,9 +667,12 @@ sequenceDiagram
   deadline has passed are skipped. A truncated or damaged file, an unknown version or a
   missing file is a startup error; nothing is loaded partially.
 
-Known costs, not measured yet: the first change to a segment the walk has not reached waits
-for that whole segment to be serialised, and a thread that outruns the disk stalls its shard
-and its connections while it waits. Both can show up in tail latency.
+Known costs: a walk step serialises up to one index segment (about 3,500 keys) in one
+iteration, which delays the requests of that iteration; under load a snapshot takes about
+forty times the CPU time of its walk; and a burst of writes beyond the backlog limit stalls
+the thread as before. Earlier versions serialised a whole index segment ahead of the first
+change to it, and a thread whose 1 MiB buffer was full waited for the disk: on a laptop VM
+at 10 million keys that stopped the server for most of a second or two.
 
 ## Observability and operations
 
@@ -685,7 +700,7 @@ Today the server takes its options from the command line (see
 | Reply ordering | Out-of-order or lost replies under pipelining and disconnects | Model-based ordering test over many seeds and thread counts |
 | Bytes per key | The index load factor varies as segments grow and split, so memory per key varies with the number of keys | Segments grow in small steps; the test checks a range of key counts, not a single figure |
 | Sweeper CPU | Reading item headers to find expired keys costs cache misses | Per-segment earliest-deadline summary; budget per tick |
-| Snapshot tail latency | Copy-on-write of a whole segment stalls the write that triggers it, and a thread that fills its snapshot buffer waits for the disk | **Open.** Measured on a laptop VM at 10M keys under a mixed load ([benchmarks](benchmarks.md#the-cost-of-a-snapshot-under-load)): the snapshot took about 2 s and the server answered 86% to 94% fewer requests in its worst second, with 89 to 458 waits for the disk; memory rose by 0.7%. Candidates: a smaller copy-on-write unit, or a different response to a slow disk |
+| Snapshot tail latency | Copy-on-write of a whole segment stalled the write that triggered it, and a thread that filled its snapshot buffer waited for the disk | Measured on a laptop VM at 10M keys under a mixed load ([benchmarks](benchmarks.md#the-cost-of-a-snapshot-under-load)): the snapshot took about 2 s and the server answered 86% to 94% fewer requests in its worst second, with 89 to 458 waits for the disk; memory rose by 0.7%. **Changed since:** a change copies one key, blocks are queued instead of waited for, and the walk is paced to a fortieth of a busy thread ([Snapshot without fork](#snapshot-without-fork)); to be measured again. Open: a write burst beyond the backlog limit still waits for the disk |
 | Snapshot consistency | A snapshot is exact per shard but not one instant across shards | Accepted for now, in exchange for never pausing all threads |
 | Wake-up policy | **Open.** Threads block by default and can poll first (`--spin-us`). Polling burns CPU while results are outstanding; blocking adds latency | Default for `--spin-us` to be decided with measurements on real hardware |
 | Output backpressure | The hard limit closes a connection at once, even one whose client is reading, when a single reply or a burst of large results from other threads exceeds it | **Open.** Alternatives: no hard limit by default, or closing only after a grace period over the limit |

@@ -28,9 +28,12 @@ of the code on `main`.
 - `SAVE` does not block other clients, unlike in Redis: it only delays its own reply until
   the snapshot is complete.
 - A snapshot is not one instant across shards (see [Snapshots](snapshots.md#what-a-snapshot-contains)).
-- Under heavy writes during a snapshot a thread waits for the disk once its snapshot
-  buffer is full, and serves nothing from its shard or its connections while it waits.
-  `INFO` counts these waits.
+- While a snapshot runs, a thread gives the snapshot a fortieth of its time when it is
+  busy with clients, so under load a snapshot takes longer than on an idle server.
+- A burst of writes that changes keys faster than the disk takes the snapshot makes the
+  snapshot hold copies of those keys in memory, up to a 32nd of the store (at least 8 MiB
+  per thread). Beyond that the thread waits for the disk and serves nothing from its shard
+  or its connections while it waits. `INFO` counts the copies and the waits.
 - `DBSIZE` can count expired keys that have not been removed yet.
 - `SET ... GET` and the `IFEQ` family of `SET` options are not supported.
 - Deleted, replaced and expired items leave dead bytes in a shard's log until the cleaner

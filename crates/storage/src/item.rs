@@ -8,7 +8,8 @@
 //!      0     1  flags      bit 0: HAS_DEADLINE, bit 1: WIDE
 //!      1     1  klen       key length            (0 when WIDE)
 //!      2     2  vlen       value length, LE      (0 when WIDE)
-//!      4     4  version    reserved for snapshots, LE
+//!      4     4  version    number of the snapshot during which the item
+//!                            was last written, LE (0: none)
 //!      8     8  deadline   absolute expiry in ms, LE   (only if HAS_DEADLINE)
 //!   8/16     8  klen, vlen two u32, LE                 (only if WIDE)
 //!      …        key bytes, then value bytes
@@ -69,7 +70,7 @@ fn header(klen: usize, vlen: usize, deadline_ms: Option<u64>) -> ([u8; MAX_HEADE
         flags |= FLAG_WIDE;
     }
 
-    // The version (bytes 4..8) is reserved and always 0 for now.
+    // The version (bytes 4..8) starts at 0; see `set_version`.
     let mut buf = [0u8; MAX_HEADER];
     buf[0] = flags;
     if !wide {
@@ -113,6 +114,15 @@ pub(crate) fn append(buf: &mut Vec<u8>, key: &[u8], value: &[u8], deadline_ms: O
 pub(crate) fn set_deadline(buf: &mut [u8], deadline_ms: u64) {
     debug_assert!(buf[0] & FLAG_DEADLINE != 0);
     buf[BASE_HEADER..BASE_HEADER + DEADLINE_LEN].copy_from_slice(&deadline_ms.to_le_bytes());
+}
+
+/// Sets the version of the item at the start of `buf`: the number of the
+/// snapshot that was in progress when the item was last written, which the
+/// snapshot uses to tell items written since it began from older ones
+/// (see `Engine::snapshot_begin`). Writing an item sets it to 0.
+#[inline]
+pub(crate) fn set_version(buf: &mut [u8], version: u32) {
+    buf[4..BASE_HEADER].copy_from_slice(&version.to_le_bytes());
 }
 
 /// A parsed view of an item.
@@ -177,6 +187,12 @@ impl<'a> Item<'a> {
         Some(u64::from_le_bytes(raw))
     }
 
+    /// See [`set_version`].
+    #[inline]
+    pub(crate) fn version(&self) -> u32 {
+        u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]])
+    }
+
     /// Total size of the item in bytes; equals [`item_size`] of its parts.
     #[inline]
     pub(crate) fn size(&self) -> usize {
@@ -198,6 +214,16 @@ mod tests {
         assert_eq!(item.value(), value);
         assert_eq!(item.deadline_ms(), deadline_ms);
         assert_eq!(item.size(), size);
+        assert_eq!(item.version(), 0);
+        // The version changes nothing else.
+        set_version(&mut buf, 0xDEAD_BEEF);
+        let item = Item::parse(&buf);
+        assert_eq!(item.version(), 0xDEAD_BEEF);
+        assert_eq!(item.key(), key);
+        assert_eq!(item.value(), value);
+        assert_eq!(item.deadline_ms(), deadline_ms);
+        assert_eq!(item.size(), size);
+        set_version(&mut buf, 0);
         assert!(
             buf[size..].iter().all(|&b| b == 0xAA),
             "wrote past the item"
