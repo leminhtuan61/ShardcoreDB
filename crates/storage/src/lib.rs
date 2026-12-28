@@ -368,6 +368,41 @@ pub trait ShardStore {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// A hint that `key` is about to be looked up: starts loading the part
+    /// of the index where the key would be, without waiting for it.
+    ///
+    /// Together with [`prefetch_item`](Self::prefetch_item) this lets a
+    /// caller that holds a batch of requests overlap their cache misses:
+    /// call `prefetch_index` for every key of the batch, then
+    /// `prefetch_item` for every key, then execute the requests. Neither
+    /// call changes anything or has an effect on what the store returns. The
+    /// default does nothing.
+    #[inline]
+    fn prefetch_index(&self, key: &[u8]) {
+        let _ = key;
+    }
+
+    /// A hint that `key` is about to be looked up: starts loading the item
+    /// the index most likely holds for it. Best called some time after
+    /// [`prefetch_index`](Self::prefetch_index) for the same key, as it
+    /// reads that part of the index. The default does nothing.
+    #[inline]
+    fn prefetch_item(&self, key: &[u8]) {
+        let _ = key;
+    }
+}
+
+/// Loads `value` and throws it away: a prefetch written without `unsafe`.
+///
+/// The caller reads the value from memory to pass it here; `black_box`
+/// keeps the compiler from dropping that read. An out-of-order core issues
+/// the load and goes on with the instructions after it, so several of them
+/// in a row are several cache misses in flight at once, and a later access
+/// to the same line finds it in the cache or on its way.
+#[inline(always)]
+pub(crate) fn touch<T>(value: T) {
+    std::hint::black_box(value);
 }
 
 /// Options of a [`ShardStore::set`]: when to store, and until when.

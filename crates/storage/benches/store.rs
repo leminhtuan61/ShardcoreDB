@@ -15,6 +15,7 @@
 //! | Benchmark | One iteration |
 //! |---|---|
 //! | `get_hit` | `get` of a loaded key, drawn at random |
+//! | `get_hit_batch16` | `get` of a loaded key, drawn at random, as one of a batch of 16 handled as a server handles 16 pipelined requests: [`ShardStore::prefetch_index`] for all 16 keys, then [`ShardStore::prefetch_item`] for all 16, then the 16 `get`s; the time of a batch divided by 16 |
 //! | `get_miss` | `get` of a key that is not there, drawn at random |
 //! | `set_same_size` | `set` of a loaded key, drawn at random, with another value of the same size (written in place) |
 //! | `insert` | `set` of a key that is not there; the keys inserted are deleted again after each batch, outside the timed part |
@@ -44,6 +45,9 @@ const KEY_MIN: u64 = 100_000_000_000;
 const VALUE_BYTES: usize = 32;
 /// Keys drawn in advance for the lookups and writes (a power of two).
 const POOL: usize = 1 << 20;
+/// Keys per batch in `get_hit_batch16`: a pipeline of 16 requests, as in
+/// the harness's pipelined tests. Divides `POOL`.
+const BATCH: usize = 16;
 
 /// `key:` and the 12 digits of `KEY_MIN + n`.
 fn key(n: u64) -> [u8; 16] {
@@ -156,6 +160,33 @@ fn main() {
             let k = &hits[i & (POOL - 1)];
             i = i.wrapping_add(1);
             black_box(engine.get(black_box(k), NOW).is_some())
+        })
+    });
+
+    let mut i = 0usize;
+    group.bench_function(BenchmarkId::new("get_hit_batch16", keys), |b| {
+        // One iteration is one key; the keys are handled 16 at a time.
+        b.iter_custom(|iters| {
+            let batches = iters.div_ceil(BATCH as u64);
+            let start = Instant::now();
+            for _ in 0..batches {
+                let batch = &hits[i & (POOL - 1)..][..BATCH];
+                i = i.wrapping_add(BATCH);
+                for k in batch {
+                    engine.prefetch_index(black_box(k));
+                }
+                for k in batch {
+                    engine.prefetch_item(black_box(k));
+                }
+                for k in batch {
+                    black_box(engine.get(black_box(k), NOW).is_some());
+                }
+            }
+            // Rounded up to whole batches: at most 15 keys too many, out of
+            // the millions of a sample.
+            start
+                .elapsed()
+                .mul_f64(iters as f64 / (batches * BATCH as u64) as f64)
         })
     });
 
