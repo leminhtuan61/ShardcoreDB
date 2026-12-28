@@ -60,7 +60,7 @@ def is_load(test):
 
 
 def keys_per_op(test):
-    m = re.fullmatch(r"(mget|exists|del)(\d+)", test)
+    m = re.fullmatch(r"(mget|exists|del|mset)(\d+)(?:-tag)?", test)
     return int(m.group(2)) if m else 1
 
 

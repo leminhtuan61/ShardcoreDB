@@ -71,6 +71,12 @@ RUNS="${RUNS:-2}"                 # full repetitions; >=2 to report run-to-run s
 #   mget<N>, exists<N> = MGET / EXISTS of N random loaded keys per command.
 #   del<N> = DEL of N keys per command, every key of a key set of DEL_KEYS keys
 #     deleted exactly once; the test ends when they are all gone.
+#   mset<N> = MSET of N random keys of a key set of their own, KEYS keys wide.
+#   mget<N>-tag, exists<N>-tag, del<N>-tag, mset<N>-tag = the same with keys
+#     that all share one hash tag ({t}: and the like as key prefix), so that a
+#     server with Redis Cluster hash tags keeps them all on one shard. mget and
+#     exists read a tagged copy of the key set, TAG_KEYS keys loaded before the
+#     first of them.
 #   get-churn = get, with every connection closed and opened again after
 #     CHURN_REQUESTS requests.
 #   expiry = the mixed load while EXPIRY_KEYS other keys expire at one instant;
@@ -133,6 +139,9 @@ HOT_KEYS="${HOT_KEYS:-1}"
 # test, which then deletes every one of them exactly once, N per command. The
 # count is rounded down to a multiple of N x connections.
 DEL_KEYS="${DEL_KEYS:-4800000}"
+# mget<N>-tag, exists<N>-tag: keys of their tagged key set ("{t}:"), loaded
+# before the first of them.
+TAG_KEYS="${TAG_KEYS:-$KEYS}"
 # get-churn: requests a connection sends before memtier closes it and opens a
 # new one (memtier --reconnect-interval).
 CHURN_REQUESTS="${CHURN_REQUESTS:-4}"
@@ -187,6 +196,12 @@ ZIPF_KEY_BYTES="$((${#ZIPF_PREFIX} + 1))-$((${#ZIPF_PREFIX} + ${#KEYS}))"
 # length over the same range, so that their keys are 16 bytes long as well.
 HOT_PREFIX="hot:"
 DEL_PREFIX="del:"
+MSET_PREFIX="mst:"
+# Tagged key sets: every key has the hash tag of its set, and the prefix is
+# 4 bytes long like the others.
+TAG_PREFIX="{t}:"
+TAG_DEL_PREFIX="{d}:"
+TAG_MSET_PREFIX="{m}:"
 EXP_PREFIX="exp:"
 
 # Writes are sent as `SET key value EX seconds`, spelled out as a memtier
@@ -789,6 +804,7 @@ test_spec() {
   T_PROBE=""
   T_ZIPF=0
   T_HOT=0
+  T_TAG=0
   T_DISTINCT="$DISTINCT_CLIENT_SEED"
   case "$1" in
     get)   T_ARGS=(--ratio=0:1 --key-pattern=R:R) ;;
@@ -823,6 +839,27 @@ test_spec() {
       return 0 ;;
     # N random loaded keys per command. memtier puts a key of its own into
     # every __key__ of a command (checked with MONITOR).
+    # The multi-key tests with keys that share one hash tag.
+    mget[0-9]*-tag|exists[0-9]*-tag)
+      test_spec "${1%-tag}"
+      T_PREFIX="$TAG_PREFIX"; T_NKEYS="$TAG_KEYS"; T_TAG=1
+      return 0 ;;
+    del[0-9]*-tag)
+      test_spec "${1%-tag}"
+      T_PREFIX="$TAG_DEL_PREFIX"
+      return 0 ;;
+    mset[0-9]*-tag)
+      test_spec "${1%-tag}"
+      T_PREFIX="$TAG_MSET_PREFIX"
+      return 0 ;;
+    # N random keys per MSET, on a key set of its own that it fills as it
+    # goes (MSET leaves keys without a TTL; the loaded keys keep theirs).
+    mset[0-9]*)
+      local n="${1#mset}" i=0 cmd="MSET"
+      [ "$n" -ge 1 ] || die "$1: the number of keys must be at least 1"
+      while [ "$i" -lt "$n" ]; do cmd="$cmd __key__ __data__"; i=$((i + 1)); done
+      T_PREFIX="$MSET_PREFIX"; T_PROBE="MSET scbench:probe x scbench:probe2 y"
+      T_ARGS=(--command="$cmd" --command-key-pattern=R) ;;
     mget[0-9]*|exists[0-9]*)
       local n="${1##*[a-z]}" cmd
       cmd="$(echo "${1%%[0-9]*}" | tr "[:lower:]" "[:upper:]")"
@@ -959,6 +996,16 @@ load_hot_keys() {
   HOT_LOADED="$run/$target"
 }
 
+# The tagged key set of mget<N>-tag and exists<N>-tag, loaded once per server
+# before the first of them.
+TAG_LOADED=""
+load_tag_keys() {
+  local run="$1" target="$2"
+  [ "$TAG_LOADED" != "$run/$target" ] || return 0
+  load_keyset "$run" "$target" load-tag "$TAG_PREFIX" "$TAG_KEYS" "$SET_CMD"
+  TAG_LOADED="$run/$target"
+}
+
 # del<N>: load the keys, delete each of them once with N keys per DEL, and
 # check that they are all gone. A connection walks its own slice of the range,
 # N keys per command, so with a range of a multiple of N x connections keys
@@ -967,11 +1014,12 @@ load_hot_keys() {
 run_del() {
   local run="$1" target="$2" test="$3" n per total conns after
   n="${test#del}"
+  n="${n%-tag}"
   conns="$(conns_of "$target")"
   per=$((DEL_KEYS / (n * conns)))
   [ "$per" -ge 1 ] || die "$test: DEL_KEYS ($DEL_KEYS) is less than $n keys for each of $conns connections"
   total=$((per * n * conns))
-  load_keyset "$run" "$target" "load-$test" "$DEL_PREFIX" "$total" "$SET_CMD"
+  load_keyset "$run" "$target" "load-$test" "$T_PREFIX" "$total" "$SET_CMD"
   log "run $run/$RUNS  $target: $test ($total keys, $n per DEL, $per DEL per connection)"
   KEY_PREFIX="$T_PREFIX" KEY_MAX=$((KEY_MIN + total - 1)) STEP_META="distinct_client_seed=0
 del_keys=$total
@@ -1033,6 +1081,9 @@ run_test() {
   fi
   if [ "$T_HOT" = 1 ]; then
     load_hot_keys "$run" "$target"
+  fi
+  if [ "$T_TAG" = 1 ]; then
+    load_tag_keys "$run" "$target"
   fi
   case "$test" in
     del[0-9]*) run_del "$run" "$target" "$test"; return 0 ;;
@@ -1128,7 +1179,7 @@ write_env() {
     echo "server_cpus=$SERVER_CPUS client_cpus=$CLIENT_CPUS single_cpu(redis-1t)=$SINGLE_CPU"
     echo "threads: redis-1t_io=1 redis_io=$REDIS_IO_THREADS valkey_io=$VALKEY_IO_THREADS valkey_io_sweep=${VALKEY_IO_SWEEP:-off} valkey-cluster_nodes=$SERVER_NCPU dragonfly=$DRAGONFLY_THREADS shardcoredb=$SHARDCOREDB_THREADS kevy=$KEVY_THREADS memtier=$THREADS"
     echo "workload: keys=$KEYS key_bytes=$KEY_BYTES value_bytes=$VALUE_BYTES ttl_seconds=$TTL_SECONDS conns=$CONNS pipeline=$PIPELINE duration=$DURATION warmup=$WARMUP runs=$RUNS profile=${PROFILE:-none}"
-    echo "tests: $TESTS (incr_keys=$INCR_KEYS setnx_keys=$SETNX_KEYS setnx_px=$SETNX_PX overwrite_sizes=$OVERWRITE_SIZES zipf_exp=$ZIPF_EXP distinct_client_seed=$DISTINCT_CLIENT_SEED hot_keys=$HOT_KEYS del_keys=$DEL_KEYS churn_requests=$CHURN_REQUESTS)"
+    echo "tests: $TESTS (incr_keys=$INCR_KEYS setnx_keys=$SETNX_KEYS setnx_px=$SETNX_PX overwrite_sizes=$OVERWRITE_SIZES zipf_exp=$ZIPF_EXP distinct_client_seed=$DISTINCT_CLIENT_SEED hot_keys=$HOT_KEYS del_keys=$DEL_KEYS tag_keys=$TAG_KEYS churn_requests=$CHURN_REQUESTS)"
     echo "valkey_maxclients=$VALKEY_MAXCLIENTS"
     case " $TESTS " in
       *" expiry "*) echo "expiry: keys=$EXPIRY_KEYS lead=${EXPIRY_LEAD}s after=${EXPIRY_AFTER}s sample=${EXPIRY_SAMPLE_MS}ms" ;;

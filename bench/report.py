@@ -48,7 +48,7 @@ TEST_ORDER = ["get", "set", "mixed", "get-zipf", "set-zipf", "mixed-zipf", "incr
 # Steps that fill the server and are not tests: the main key set and the key
 # sets of the zipf, hot-key, del<N> and expiry tests (load-del<N> has one name
 # per N).
-LOAD_STEPS = {"load", "load-zipf", "load-hot", "load-expiry"}
+LOAD_STEPS = {"load", "load-zipf", "load-hot", "load-tag", "load-expiry"}
 
 
 def is_load_step(test):

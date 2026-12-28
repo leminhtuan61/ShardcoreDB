@@ -62,6 +62,8 @@ container):
 | `get-hot`, `set-hot`, `mixed-hot` (not in the default `TESTS`) | as `get`, `set` and `mixed` | `HOT_KEYS` keys of their own (1 by default), loaded before the first of them |
 | `mget<N>`, `exists<N>` (not in the default `TESTS`) | `MGET` / `EXISTS` of N keys | the loaded keys, every key of a command drawn on its own |
 | `del<N>` (not in the default `TESTS`) | `DEL` of N keys | `DEL_KEYS` keys of their own, loaded before the test; each deleted exactly once |
+| `mset<N>` (not in the default `TESTS`) | `MSET` of N keys and values | a key set of its own (`mst:`), `KEYS` keys wide, filled as it goes |
+| `mget<N>-tag`, `exists<N>-tag`, `del<N>-tag`, `mset<N>-tag` (not in the default `TESTS`) | as without `-tag` | key sets whose keys all share one hash tag (`{t}:`, `{d}:`, `{m}:`); `mget` and `exists` read `TAG_KEYS` keys loaded before the first of them |
 | `get-churn` (not in the default `TESTS`) | as `get`, every connection closed and opened again after `CHURN_REQUESTS` requests | the loaded keys |
 | `expiry`, `longrun` (not in the default `TESTS`) | see [Expiry and long runs](#expiry-and-long-runs) | |
 
@@ -1046,9 +1048,14 @@ every such command needs keys of other shards. `del<N>` first loads `DEL_KEYS` k
 own (`del:` and 12 digits), then sends `DEL` with N keys per command, every connection
 walking its own slice of them in order, so that every key is deleted exactly once; the
 test ends when all are gone, and DBSIZE must then be back where it was before the load.
-Its rows are short (seconds, not `DURATION`). ShardcoreDB does not implement `MSET`; the
-harness has no test for it. `compare.py` prints keys per second (ops/s x N) next to the
-commands per second.
+Its rows are short (seconds, not `DURATION`). `mset<N>` sends `MSET` with N random keys of
+a key set of its own (`mst:`), which it fills as it goes; its keys have no TTL. The `-tag`
+variants use key prefixes with a hash tag (`{t}:`, `{d}:`, `{m}:`, 4 bytes like the
+others), so every key of a variant has the same tag: a server that follows the Redis
+Cluster hash-tag rule keeps them all on one shard, and no command needs another shard. That
+is the best case for a multi-key command and the worst for balance, since that one shard
+gets all the work; memtier cannot give each command a tag of its own. `compare.py` prints
+keys per second (ops/s x N) next to the commands per second.
 
 **Many connections.** `CLIENTS` x `THREADS` connections. Valkey refuses connections above
 its `maxclients` (10,000 by default), so `VALKEY_MAXCLIENTS` must be raised for 10,000
