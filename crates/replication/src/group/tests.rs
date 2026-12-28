@@ -1124,6 +1124,84 @@ fn a_read_is_lost_when_leadership_is_handed_over() {
 }
 
 #[test]
+fn a_leader_serves_only_while_a_majority_answers_it() {
+    // An election timeout of 25 ticks, so that the leader does not give up
+    // while this looks at it; contact is asked for within 10.
+    let mut cluster = Cluster::build(3, Some(25), 25);
+    let leader = cluster.elect();
+    let (a, b) = match leader {
+        1 => (2, 3),
+        2 => (1, 3),
+        _ => (1, 2),
+    };
+    cluster.ticks(30);
+    assert!(cluster.group(leader).serving());
+    assert!(!cluster.group(a).in_contact());
+    assert!(!cluster.group(a).serving());
+
+    // One follower is enough for a majority of three.
+    cluster.cut = vec![a];
+    cluster.ticks(40);
+    assert!(cluster.group(leader).serving());
+
+    // Without either, the leader serves for ten more ticks and then not,
+    // long before it stops being the leader.
+    cluster.cut = vec![a, b];
+    cluster.ticks(10);
+    assert!(cluster.group(leader).serving());
+    cluster.tick();
+    assert!(!cluster.group(leader).serving());
+    assert!(!cluster.group(leader).in_contact());
+    assert_eq!(cluster.group(leader).role(), Role::Leader);
+    // It still takes a write and a read; neither gets anywhere.
+    let index = cluster.propose(leader, b"w");
+    let context = cluster.read(leader).unwrap();
+    cluster.ticks(3);
+    assert!(cluster.group(leader).commit_index() < index);
+    assert!(cluster.node(leader).reads.is_empty());
+
+    // An answer from one follower brings it back, and both through.
+    cluster.cut = vec![a];
+    cluster.tick();
+    assert_eq!(cluster.group(leader).role(), Role::Leader);
+    assert!(cluster.group(leader).serving());
+    assert_eq!(cluster.group(leader).commit_index(), index);
+    assert_eq!(
+        cluster.node(leader).reads,
+        [Read {
+            context,
+            index: index - 1
+        }]
+    );
+}
+
+#[test]
+fn a_new_leader_is_in_contact_through_the_votes_it_got() {
+    let (mut cluster, leader) = leader_before_its_first_commit(26);
+    // Elected, and nothing else has reached it yet.
+    assert!(cluster.group(leader).in_contact());
+    assert!(!cluster.group(leader).serving());
+    cluster.hold = false;
+    cluster.pump();
+    assert!(cluster.group(leader).serving());
+    // Contact with the followers of an earlier term does not count.
+    let next = if leader == 1 { 2 } else { 1 };
+    cluster.group(next).take_over();
+    cluster.pump();
+    assert!(cluster.group(next).serving());
+    assert!(!cluster.group(leader).in_contact());
+}
+
+#[test]
+fn a_group_of_one_is_always_in_contact() {
+    let mut cluster = Cluster::new(1, 27);
+    let leader = cluster.elect();
+    cluster.ticks(100);
+    assert!(cluster.group(leader).in_contact());
+    assert!(cluster.group(leader).serving());
+}
+
+#[test]
 fn a_group_of_one_answers_a_read_at_once() {
     let mut cluster = Cluster::new(1, 21);
     let leader = cluster.elect();

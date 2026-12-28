@@ -126,6 +126,9 @@ impl NodeConfig {
         let mut config = GroupConfig::new(self.id);
         config.election_ticks = self.election_ticks_of(shard);
         config.heartbeat_ticks = self.heartbeat_ticks;
+        // In every shard, a leader that is cut off stops serving after
+        // the time in which the anchor would have chosen another node.
+        config.contact_ticks = self.election_ticks;
         // Another sequence for every shard, or the members of a node would
         // all time out together.
         config.election_seed = self
@@ -259,8 +262,10 @@ pub enum ShardStatus {
     /// The node leads the shard and serves it.
     Serving,
     /// The node leads the shard but cannot serve it right now: it is
-    /// handing leadership over, or has become the leader and not yet
-    /// applied an entry of its term. The client should try again.
+    /// handing leadership over, has become the leader and not yet applied
+    /// an entry of its term, or has not heard from a majority of the nodes
+    /// for an election timeout of the anchor and may have been replaced.
+    /// The client should try again.
     ChangingLeader,
     /// Another node leads the shard. The client should go there.
     NotLeader {

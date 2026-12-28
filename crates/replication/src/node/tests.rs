@@ -253,6 +253,8 @@ fn the_settings_of_a_group_follow_from_those_of_the_node() {
     assert_eq!(anchor.id, 2);
     assert_eq!(anchor.election_ticks, 10);
     assert_eq!(anchor.heartbeat_ticks, 2);
+    assert_eq!(anchor.contact_ticks, 10);
+    assert_eq!(config.group(3).contact_ticks, 10);
     assert_eq!(anchor.election_seed, Some(7));
     let mut seeds = vec![7];
     for shard in 1..4 {
@@ -417,11 +419,30 @@ fn a_leader_node_that_is_cut_off_is_replaced_and_follows_when_it_is_back() {
         let mut world = World::new(3, 4, 300 + seed);
         let old = world.converge(40);
         world.isolate(old);
+
+        // For an election timeout of the anchor after the last answers,
+        // the old leader node goes on as before.
+        world.ticks(10);
+        assert_eq!(world.report(old).shards_served, 4, "seed {seed}");
+        // Then it serves no shard any more, although it still leads the
+        // groups, the anchor's perhaps excepted: nobody has told it
+        // otherwise.
+        world.tick();
+        let report = world.report(old);
+        assert_eq!(report.shards_served, 0, "seed {seed}");
+        assert!(report.shards_led >= 3, "seed {seed}");
+        assert_ne!(world.status(old, ANCHOR), ShardStatus::Serving);
+        for shard in 1..4 {
+            assert_eq!(world.status(old, shard), ShardStatus::ChangingLeader);
+            assert_eq!(world.group(old, shard).role(), Role::Leader);
+        }
+        assert!(!world.views[(old - 1) as usize].serves_all([1]));
+
         let new = world.converge(60);
         assert_ne!(new, old);
 
-        // The old one notices within two election timeouts of each group
-        // that nobody answers, and then says that it knows no leader.
+        // The groups of the old one notice within two election timeouts
+        // each that nobody answers. Then it says that it knows no leader.
         world.ticks(55);
         let report = world.report(old);
         assert_eq!(
