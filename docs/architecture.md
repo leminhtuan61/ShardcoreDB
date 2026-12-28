@@ -653,7 +653,9 @@ sequenceDiagram
   such a burst is slowed down to the speed of the disk instead of memory growing. Nothing
   else is served by that thread during that wait.
 - **No blocking file calls on the event loop.** Creating, writing, syncing, renaming and
-  removing files are all io_uring requests on the shard's own ring.
+  removing files are all io_uring requests on the shard's own ring. Every 8 MiB written, a
+  `sync_file_range` request starts the writeback of the file, so that the final fsync does
+  not have the whole file to write back at once (Redis's incremental fsync does the same).
 - **Files.** One file per shard and a manifest. A shard file has a header (magic, format
   version, shard, shard count, hash seed, generation, checksum), blocks of whole records
   (key, value, optional deadline) with an XXH3 checksum each, and an end marker with the

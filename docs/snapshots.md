@@ -21,6 +21,8 @@ The thread does not wait for the disk:
 
 - Full buffers (1 MiB) are queued behind the write in flight, and the walk goes on when the
   disk has taken them, so it runs at the speed of the disk.
+- The writeback of the file to the disk is started every 8 MiB, so that the final sync of
+  the file does not do it all at once.
 - A thread that is busy with clients gives the walk a fortieth of its time; an idle thread
   walks as fast as the disk allows. Under load a snapshot therefore takes longer, rather
   than taking the time from the clients.

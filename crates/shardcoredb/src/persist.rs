@@ -18,7 +18,8 @@
 //! ```text
 //! create "snapshot-<generation>-<shard>.scdb.tmp"
 //! write   header + first block
-//! write   block                     as long as the engine produces records
+//! write   block                     as long as the engine produces records,
+//!                                   with a start of the writeback every 8 MiB
 //! write   last block + end marker
 //! fsync
 //! rename  to "snapshot-<generation>-<shard>.scdb"
@@ -119,6 +120,13 @@ const BUFFER_LIMIT: usize = 1 << 20;
 /// written one after the other would cost a request each.
 const MIN_BLOCK: usize = 256 * 1024;
 
+/// The writeback of the file to the disk is started each time this much
+/// has been written to it since the last time, so that the page cache does
+/// not pile up the whole file for the final fsync: that would do all the
+/// work of writing it back at once, at the end, and on the cores of the
+/// server when the kernel's io_uring workers run there.
+const WRITEBACK_EVERY: usize = 8 << 20;
+
 /// The backlog limit is at least this; see *Keeping the disk out of the
 /// event loop*.
 const MIN_BACKLOG: usize = 8 << 20;
@@ -187,6 +195,10 @@ enum Step {
     Write(Vec<u8>),
     /// Syncs the job's file.
     Sync,
+    /// Starts writing back the job's file to the disk, without waiting for
+    /// it: `sync_file_range` with `SYNC_FILE_RANGE_WRITE` over the whole
+    /// file.
+    StartWriteback,
     Rename(CString, CString),
     /// Syncs the directory, which makes renames in it durable.
     SyncDir,
@@ -241,12 +253,15 @@ impl Job {
                     .build()
             }
             (Step::Sync, Some(file)) => opcode::Fsync::new(file).build(),
+            (Step::StartWriteback, Some(file)) => opcode::SyncFileRange::new(file, 0)
+                .flags(libc::SYNC_FILE_RANGE_WRITE)
+                .build(),
             (Step::Rename(from, to), _) => {
                 opcode::RenameAt::new(dir, from.as_ptr(), dir, to.as_ptr()).build()
             }
             (Step::SyncDir, _) => opcode::Fsync::new(dir).build(),
             (Step::Remove(name), _) => opcode::UnlinkAt::new(dir, name.as_ptr()).build(),
-            (Step::Write(_) | Step::Sync, None) => {
+            (Step::Write(_) | Step::Sync | Step::StartWriteback, None) => {
                 self.fail(io::Error::other("no file has been created"));
                 return None;
             }
@@ -351,6 +366,8 @@ struct Saving {
     records: u64,
     /// Bytes written or queued so far.
     len: u64,
+    /// Bytes queued since the last [`Step::StartWriteback`].
+    unsynced: usize,
     /// When the snapshot began.
     begun: Instant,
     /// Time the walk has taken in iterations that served clients.
@@ -559,9 +576,14 @@ impl Shard {
             self.engine.snapshot_end();
         }
         saving.len += buffer.len() as u64;
+        saving.unsynced += buffer.len();
         if !buffer.is_empty() {
             saving.queued += buffer.capacity();
             saving.job.steps.push_back(Step::Write(buffer));
+        }
+        if !last && saving.unsynced >= WRITEBACK_EVERY {
+            saving.unsynced = 0;
+            saving.job.steps.push_back(Step::StartWriteback);
         }
         if last {
             let tmp = format!("{}{TMP_SUFFIX}", saving.name);
@@ -1079,6 +1101,7 @@ impl ServerStore for Shard {
             sealed: false,
             records: 0,
             len: 0,
+            unsynced: 0,
             begun: Instant::now(),
             walk_time: Duration::ZERO,
             queued: 0,
@@ -1106,6 +1129,7 @@ mod tests {
                 Step::Create(name) => format!("create {}", name.to_str().unwrap()),
                 Step::Write(_) => format!("write {rest} at {} -> {result}", job.offset),
                 Step::Sync => "sync".to_owned(),
+                Step::StartWriteback => "writeback".to_owned(),
                 Step::Rename(from, to) => {
                     format!("rename {} {}", from.to_str().unwrap(), to.to_str().unwrap())
                 }
@@ -1137,6 +1161,7 @@ mod tests {
             Step::Create(c_name("f.tmp")),
             Step::Write(vec![1; 100]),
             Step::Write(vec![2; 50]),
+            Step::StartWriteback,
             Step::Sync,
             Step::Rename(c_name("f.tmp"), c_name("f")),
             Step::SyncDir,
@@ -1154,6 +1179,7 @@ mod tests {
                 "create f.tmp",
                 "write 100 at 0 -> 100",
                 "write 50 at 100 -> 50",
+                "writeback",
                 "sync",
                 "rename f.tmp f",
                 "syncdir",
@@ -1161,7 +1187,7 @@ mod tests {
             ]
         );
         assert!(job.is_idle() && job.error.is_none());
-        assert_eq!((job.offset, job.done), (150, 7));
+        assert_eq!((job.offset, job.done), (150, 8));
     }
 
     #[test]
@@ -1188,12 +1214,12 @@ mod tests {
             ]
         );
         assert!(job.is_idle() && job.error.is_none());
-        assert_eq!((job.offset, job.done), (150, 7));
+        assert_eq!((job.offset, job.done), (150, 8));
     }
 
     #[test]
     fn the_first_error_stops_the_job() {
-        for failing in 0..6 {
+        for failing in 0..7 {
             let mut job = job(file_steps());
             let mut calls = 0;
             let log = run(&mut job, |_, rest| {
