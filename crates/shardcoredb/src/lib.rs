@@ -43,6 +43,7 @@ pub mod command;
 pub mod dispatch;
 #[cfg(target_os = "linux")]
 mod filejob;
+pub mod hot;
 pub mod info;
 #[cfg(target_os = "linux")]
 mod persist;

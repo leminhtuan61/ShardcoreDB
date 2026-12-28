@@ -129,6 +129,14 @@ impl Command {
         })
     }
 
+    /// `true` if the command never changes its keys.
+    pub(crate) fn is_read(self) -> bool {
+        matches!(
+            self,
+            Self::Get | Self::Mget | Self::Exists | Self::Ttl | Self::Pttl
+        )
+    }
+
     /// The name used in error messages.
     fn name(self) -> &'static str {
         match self {
