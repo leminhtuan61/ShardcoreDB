@@ -15,6 +15,9 @@
 //! - **Batched send**: replies are appended to a per-connection output
 //!   buffer; at the end of the iteration each connection with output gets at
 //!   most one send request. Pipelined requests therefore share one send.
+//! - **Deferred task running** (Linux 6.1; cooperative on 6.0): the kernel's
+//!   work for a completion is queued for this thread and run in one batch
+//!   when it enters the kernel to wait, not whenever data arrives.
 //! - **One submit per iteration**: all requests queued during an iteration
 //!   are submitted by the single `io_uring_enter` call that also waits for
 //!   the next completions. (The only exception is a full submission queue,
