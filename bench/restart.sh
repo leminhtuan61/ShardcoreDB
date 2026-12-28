@@ -13,11 +13,12 @@
 #   cold  = the docker host's page cache is dropped first (sync; echo 3 >
 #           /proc/sys/vm/drop_caches), so the snapshot is read from disk;
 #   warm  = the snapshot file is in the page cache (it was just read or written).
-# a fresh server container starts on the same volume. Its first command prints
-# the time and then execs the server; a poller in the client container opens a
-# connection and sends PING every POLL_MS until the answer is +PONG (Valkey
-# answers -LOADING while it loads). Restart time = time of that +PONG - time
-# printed by the container. DBSIZE must then be KEYS.
+# a fresh server container starts on the same volume, the server as its first
+# process; a poller in the client container opens a connection and sends PING
+# every POLL_MS until the answer is +PONG (Valkey answers -LOADING while it
+# loads). Restart time = the kernel's uptime when that +PONG came minus the
+# start time of the server process (/proc/<pid>/stat, in clock ticks since
+# boot): both on the docker host's clock, to 10 ms. DBSIZE must then be KEYS.
 #
 # Writes bench/results/<run-id>/: restart.csv (one row per run, target and
 # cache state), summary.md, env.txt, and per row the server log and the RSS of
@@ -88,14 +89,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# Start a server container on the volume. Its first line of output is
-# "T0 <unix time>", written just before the server process is exec'd.
+# Start a server container on the volume, the server as process 1.
 start_server() {
   local target="$1"
   docker run -d --name "scbench-$target" --network host --cpuset-cpus "$SERVER_CPUS" \
     --ulimit nofile=65535 --ulimit memlock=-1 --security-opt seccomp=unconfined \
     -v "scbench-restart-$target:/data" --entrypoint sh "$(image_of "$target")" \
-    -c "echo T0 \$(date +%s.%N); exec $(server_cmd "$target")" >/dev/null
+    -c "exec $(server_cmd "$target")" >/dev/null
 }
 
 resp() {
@@ -105,8 +105,10 @@ resp() {
     timeout 600 sed "/^+PONG/q" <&3' _ "$1" "$2" 2>/dev/null | tr -d '\r' | sed '$d'
 }
 
-# Print the time of the first +PONG on the port, polling every POLL_MS.
+# Print the kernel uptime (seconds since boot) at the first +PONG on the
+# port, polling every POLL_MS.
 POLLER='
+exec 2>/dev/null
 port=$1 ms=$2
 interval=$(awk -v m="$ms" "BEGIN { printf \"%.3f\", m / 1000 }")
 while :; do
@@ -114,7 +116,7 @@ while :; do
     printf "PING\r\n" >&3
     r=$(timeout 2 head -c 5 <&3)
     exec 3<&- 3>&-
-    if [ "$r" = "+PONG" ]; then date +%s.%N; exit 0; fi
+    if [ "$r" = "+PONG" ]; then cut -d" " -f1 /proc/uptime; exit 0; fi
   fi
   sleep "$interval"
 done'
@@ -146,9 +148,9 @@ prepare() {
   [ "$dbsize" = ":$KEYS" ] || die "$target: expected $KEYS keys after the load, DBSIZE says '$dbsize'"
   echo "$(rss_mb "$target")" > "$RESULTS_DIR/prepare/$target/rss_mb_after_load"
   log "$target: SAVE"
-  t0="$(date +%s.%N)"
+  t0="$(python3 -c "import time; print(time.time())")"
   resp "$port" SAVE > "$RESULTS_DIR/prepare/$target/save.reply"
-  t1="$(date +%s.%N)"
+  t1="$(python3 -c "import time; print(time.time())")"
   grep -q '^+OK' "$RESULTS_DIR/prepare/$target/save.reply" || die "$target: SAVE failed: $(cat "$RESULTS_DIR/prepare/$target/save.reply")"
   echo "$t0 $t1" > "$RESULTS_DIR/prepare/$target/save.times"
   # shellcheck disable=SC2016  # for the shell in the container
@@ -164,7 +166,7 @@ drop_caches() {
 
 # One restart: returns a CSV row.
 restart_once() {
-  local run="$1" target="$2" cache="$3" port dir t0 t1 dbsize rss poll_pid
+  local run="$1" target="$2" cache="$3" port dir t0 t1 dbsize rss poll_pid ticks
   port="$(port_of "$target")"
   dir="$RESULTS_DIR/run$run/$target-$cache"
   mkdir -p "$dir"
@@ -174,13 +176,14 @@ restart_once() {
   start_server "$target"
   wait "$poll_pid" || die "$target: the poller failed"
   t1="$(cat "$dir/serving.time")"
+  # Field 22 of /proc/<pid>/stat: start time in clock ticks after boot.
+  ticks="$(docker exec "scbench-$target" sh -c 'cut -d" " -f22 /proc/1/stat')"
+  t0="$(awk -v t="$ticks" -v hz="$CLK_TCK" 'BEGIN { printf "%.2f", t / hz }')"
   dbsize="$(resp "$port" DBSIZE | head -n 1)"
   rss="$(rss_mb "$target")"
   resp "$port" INFO > "$dir/info.txt" || true
   docker logs "scbench-$target" > "$dir/server.log" 2>&1 || true
   docker rm -f "scbench-$target" >/dev/null
-  t0="$(sed -n 's/^T0 //p' "$dir/server.log" | head -n 1)"
-  [ -n "$t0" ] || die "$target: the container printed no start time"
   [ "$dbsize" = ":$KEYS" ] || die "$target: expected $KEYS keys after the restart, DBSIZE says '$dbsize'"
   echo "$RUN_ID,$run,$target,$cache,$t0,$t1,$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.3f", b - a }'),${dbsize#:},$rss"
 }
@@ -200,7 +203,8 @@ STATE_AT_START="$(machine_state)"
 
 for target in $TARGETS; do prepare "$target"; done
 
-echo "run_id,run,target,cache,start_unix,serving_unix,restart_s,dbsize,rss_mb" > "$RESULTS_DIR/restart.csv"
+CLK_TCK="$(docker exec scbench-client getconf CLK_TCK)"
+echo "run_id,run,target,cache,start_uptime_s,serving_uptime_s,restart_s,dbsize,rss_mb" > "$RESULTS_DIR/restart.csv"
 run=1
 while [ "$run" -le "$RUNS" ]; do
   for target in $TARGETS; do
