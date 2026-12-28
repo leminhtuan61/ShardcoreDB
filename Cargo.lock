@@ -624,6 +624,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "shardcoredb-replication"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "shardcoredb-resp"
 version = "0.0.0"
 dependencies = [

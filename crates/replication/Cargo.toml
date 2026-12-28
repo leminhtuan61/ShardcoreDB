@@ -1,0 +1,15 @@
+[package]
+name = "shardcoredb-replication"
+description = "Formats of a shard's replicated log for ShardcoreDB: log entries, and the write-ahead log with its recovery"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
