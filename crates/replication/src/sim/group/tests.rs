@@ -46,7 +46,7 @@ fn node_of(seed: u64) -> GroupNodeConfig {
     GroupNodeConfig {
         shards,
         checked_shard: (seed / 5 % u64::from(shards)) as u32,
-        admit_early: seed % 2 == 0,
+        admit_early: seed.is_multiple_of(2),
         ..GroupNodeConfig::default()
     }
 }
