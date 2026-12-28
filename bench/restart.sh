@@ -107,6 +107,7 @@ resp() {
 
 # Print the kernel uptime (seconds since boot) at the first +PONG on the
 # port, polling every POLL_MS.
+# shellcheck disable=SC2016  # the script is for the shell in the container
 POLLER='
 exec 2>/dev/null
 port=$1 ms=$2
@@ -146,7 +147,7 @@ prepare() {
     > "$RESULTS_DIR/prepare/$target/memtier.log" 2>&1 || die "$target: the load failed"
   dbsize="$(resp "$port" DBSIZE | head -n 1)"
   [ "$dbsize" = ":$KEYS" ] || die "$target: expected $KEYS keys after the load, DBSIZE says '$dbsize'"
-  echo "$(rss_mb "$target")" > "$RESULTS_DIR/prepare/$target/rss_mb_after_load"
+  rss_mb "$target" > "$RESULTS_DIR/prepare/$target/rss_mb_after_load"
   log "$target: SAVE"
   t0="$(python3 -c "import time; print(time.time())")"
   resp "$port" SAVE > "$RESULTS_DIR/prepare/$target/save.reply"

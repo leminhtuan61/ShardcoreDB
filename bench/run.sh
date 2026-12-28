@@ -821,7 +821,7 @@ test_spec() {
     # every __key__ of a command (checked with MONITOR).
     mget[0-9]*|exists[0-9]*)
       local n="${1##*[a-z]}" cmd
-      cmd="$(echo "${1%%[0-9]*}" | tr a-z A-Z)"
+      cmd="$(echo "${1%%[0-9]*}" | tr "[:lower:]" "[:upper:]")"
       [ "$n" -ge 1 ] || die "$1: the number of keys must be at least 1"
       T_PROBE="$cmd scbench:probe scbench:probe2"
       T_ARGS=(--command="$cmd$(keys_placeholders "$n")" --command-key-pattern=R) ;;
