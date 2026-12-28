@@ -1,0 +1,11 @@
+label=skew-4c-p16
+start=2026-12-28 09:13:58 +0700
+mac_load={ 5.16 6.22 6.68 }
+mac_swap=total = 12288.00M  used = 10818.50M  free = 1469.50M  (encrypted)
+power=Now drawing from 'AC Power'
+containers_before=
+command=./bench/run.sh
+end=2026-12-28 09:41:42 +0700 rc=0
+mac_load_end={ 8.38 8.51 8.11 }
+mac_swap_end=total = 12288.00M  used = 10744.25M  free = 1543.75M  (encrypted)
+containers_after=

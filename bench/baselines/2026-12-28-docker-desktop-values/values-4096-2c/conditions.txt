@@ -1,0 +1,11 @@
+label=values-4096-2c
+start=2026-12-28 10:12:07 +0700
+mac_load={ 5.55 6.53 6.54 }
+mac_swap=total = 11264.00M  used = 10599.25M  free = 664.75M  (encrypted)
+power=Now drawing from 'AC Power'
+containers_before=
+command=./bench/run.sh
+end=2026-12-28 10:24:49 +0700 rc=0
+mac_load_end={ 6.32 6.55 6.43 }
+mac_swap_end=total = 11264.00M  used = 10705.56M  free = 558.44M  (encrypted)
+containers_after=
