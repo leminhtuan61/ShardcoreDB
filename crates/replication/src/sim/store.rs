@@ -128,17 +128,37 @@ impl KvStore {
             });
         }
         if !payload.is_empty() {
-            match Op::decode(payload).ok_or(ApplyError::Malformed)? {
-                Op::Set { key, value } => {
-                    self.map.insert(key, value);
-                }
-                Op::Append { key, value } => {
-                    self.map.entry(key).or_default().extend_from_slice(&value);
-                }
-                Op::Delete { key } => {
-                    self.map.remove(&key);
-                }
+            self.execute(Op::decode(payload).ok_or(ApplyError::Malformed)?);
+        }
+        self.applied = index;
+        Ok(())
+    }
+
+    /// Carries out one operation without counting an entry: for entries
+    /// that hold several operations, each of which is executed on its own
+    /// before [`finish`](Self::finish) counts the entry.
+    pub fn execute(&mut self, op: Op) {
+        match op {
+            Op::Set { key, value } => {
+                self.map.insert(key, value);
             }
+            Op::Append { key, value } => {
+                self.map.entry(key).or_default().extend_from_slice(&value);
+            }
+            Op::Delete { key } => {
+                self.map.remove(&key);
+            }
+        }
+    }
+
+    /// Counts the entry `index` as applied, after its operations were
+    /// [executed](Self::execute).
+    pub fn finish(&mut self, index: u64) -> Result<(), ApplyError> {
+        if index != self.applied + 1 {
+            return Err(ApplyError::OutOfOrder {
+                expected: self.applied + 1,
+                found: index,
+            });
         }
         self.applied = index;
         Ok(())

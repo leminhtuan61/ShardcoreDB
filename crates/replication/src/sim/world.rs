@@ -159,6 +159,19 @@ impl<C> Config<C> {
     }
 }
 
+/// A request a client made, or a reply a node gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientEvent {
+    /// The simulated time.
+    pub time: Micros,
+    /// The node that was asked, or that answered.
+    pub node: NodeId,
+    /// `true` for a reply, `false` for a request.
+    pub reply: bool,
+    /// The bytes of the request or the reply.
+    pub payload: Vec<u8>,
+}
+
 enum Event<M> {
     /// The timer of a node.
     Tick { node: NodeId, incarnation: u64 },
@@ -250,6 +263,7 @@ pub struct World<N: Node> {
     trace_hash: u64,
     trace: Vec<String>,
     line: String,
+    client_log: Vec<ClientEvent>,
 }
 
 /// Adds a line to the trace.
@@ -304,6 +318,7 @@ impl<N: Node> World<N> {
             trace_hash: seed,
             trace: Vec::new(),
             line: String::new(),
+            client_log: Vec::new(),
         };
         for node in 0..world.slots.len() {
             world
@@ -383,6 +398,12 @@ impl<N: Node> World<N> {
     /// The lines of the trace, if [`Config::record_trace`] is set.
     pub fn trace(&self) -> &[String] {
         &self.trace
+    }
+
+    /// Every request handed to a node that was up, and every reply a node
+    /// gave, in the order they happened.
+    pub fn client_log(&self) -> &[ClientEvent] {
+        &self.client_log
     }
 
     fn trace_line(&mut self) {
@@ -616,6 +637,12 @@ impl<N: Node> World<N> {
             return Ok(());
         }
         trace!(self, "n{node} propose {payload:?}");
+        self.client_log.push(ClientEvent {
+            time: self.now,
+            node,
+            reply: false,
+            payload: payload.clone(),
+        });
         self.handle(node, Input::Propose(payload))
     }
 
@@ -717,6 +744,15 @@ impl<N: Node> World<N> {
             if self.slots[node].disk.submit(token, op) {
                 self.schedule_disk(node);
             }
+        }
+        for payload in out.replies {
+            trace!(self, "  n{node} reply {payload:?}");
+            self.client_log.push(ClientEvent {
+                time: self.now,
+                node,
+                reply: true,
+                payload,
+            });
         }
         for &(index, entry) in &out.applied {
             trace!(self, "  n{node} applied {index} {entry:?}");

@@ -1,0 +1,37 @@
+name: Replication
+
+# Extra checks for the replication crate, on top of the workspace-wide CI.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/replication/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/replication.yml
+  pull_request:
+    paths:
+      - crates/replication/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/replication.yml
+
+concurrency:
+  group: replication-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  simulation-many-seeds:
+    # A group of replicas under every preset of faults of the simulation,
+    # on three hundred seeds each: an ignored test, run here in release
+    # mode.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p shardcoredb-replication --release --locked -- --ignored --nocapture many_seeds

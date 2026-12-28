@@ -78,6 +78,29 @@ SHARDCOREDB_TEST_THREADS=16,32,64 cargo test -p shardcoredb --release \
     --test multicore --test snapshot --test simulation
 ```
 
+## Simulation of a replicated shard
+
+The replication crate runs a group of replicas in one thread, with simulated clocks, disks
+and network, all decided by a seed (`crates/replication/src/sim`). The replicas are the
+real ones: the consensus protocol, the write-ahead log and its recovery, the frames between
+nodes and the queue that orders client requests. After every step the logs of the replicas
+are checked against the safety properties of a replicated log, and at the end the replies
+the clients got are checked to be those of a single store.
+
+`cargo test` runs every preset of faults on a few seeds. The long run is an ignored test,
+which CI runs in release mode:
+
+```sh
+cargo test -p shardcoredb-replication --release -- --ignored --nocapture many_seeds
+SIM_SEEDS=1000..3000 cargo test -p shardcoredb-replication --release -- --ignored many_seeds
+```
+
+A failure names its preset and seed. To run that one again and see the end of its trace:
+
+```sh
+SIM_PRESET=chaos SIM_SEED=17 cargo test -p shardcoredb-replication -- --ignored --nocapture one_seed
+```
+
 ## What is tested
 
 Each layer of the server has its own kind of test. Status labels are defined in
@@ -92,6 +115,7 @@ Each layer of the server has its own kind of test. Status labels are defined in
 | Log and cleaner | Model tests: random sets, overwrites of the same and of another size, deletes, deadline changes, sweep steps, cleaner steps and snapshot steps interleaved over many seeds; after every step every key reads back as the model says, every index entry points at a well-formed log entry, and the live bytes counted per log segment equal a recount. Overwrites of the same size must leave the log byte for byte as it was. A log limited to a few segments refuses writes with an error and recovers. Memory, by the engine's accounting: after a random 90% of the keys are deleted or expire the log shrinks to the live data plus a stated slack; a hot-counter workload does not grow the log; an overwrite-heavy workload with changing sizes reaches a steady state. A step of the cleaner is bounded by its budget, moving an entry during a snapshot serializes its index segment first, and a step serializes at most one. The model test also runs under two thousand seeds in release mode in CI. A server test deletes most keys and checks through `INFO` that the idle server gives the segments back. The parts of the log's dead bytes that `INFO` reports are recounted from the segments after every step of the model test | Implemented |
 | Memory limit | Engine: a log with a limit refuses writes when it is full of live data and takes them again after deletes; large items count; a refused write succeeds once the cleaner has released a segment. Server: bursts of overwrites from several connections against a small limit must all succeed (the cleaner runs on demand); a server full of live data refuses writes with `-OOM`, keeps serving reads and takes writes again after deletes; a limit that is too small is a startup error | Implemented |
 | Multi-core | A deterministic simulation of several dispatchers with a seeded scheduler, and tests against the real server: random pipelines mixing local, cross-shard and multi-key commands from concurrent connections, compared reply by reply with a model, over many seeds and thread counts (including 16 threads, more than the cores of the CI machine, pinned and not); pipelines, multi-key commands, `DBSIZE`, `INFO` and a snapshot with a restart over 16 shards; clients disconnecting with results pending; signals; the SPSC ring under Miri with several schedules | Implemented |
+| Replication (not yet part of the server) | A deterministic simulation of a group of replicas: the consensus protocol, write-ahead log, recovery, peer frames and request queue as they are, on simulated clocks, disks (lost unsynced data, torn writes) and network (delay, loss, duplication, partitions), under crashes, power losses, stalls and clock jumps. Election safety, log matching, commit safety, leader completeness and state machine safety are checked after every step, convergence and the linearizability of the client history at the end; replicas with one rule left out show that the checks fire | Implemented |
 | Semantics | Differential test: the same seeded random command stream on a pinned Redis and on ShardcoreDB with 4 threads, every reply compared; run in CI with a fresh seed each time | Implemented |
 | Snapshot | Engine: random writes, deletes, expiry changes, sweeps, cleaner steps and snapshot steps interleaved over many seeds, the loaded snapshot compared with the model as it was when the snapshot began; a bound on the engine's extra memory during a snapshot. Server: connections writing during `BGSAVE` on several thread counts, restart (also with a different thread count), comparison with a model per connection; the server killed in the middle of a snapshot; heavy writes during a snapshot. Files: truncation at every length and a flipped bit at every position are detected; wrong version and missing files are startup errors | Implemented |
 | Mass expiry | An engine test expires a large number of keys that nobody reads and checks that the engine's accounted memory comes back down; another checks that log segments in which everything has expired are dropped by the cleaner without a sweep; a server test checks that expired keys are swept while the server is idle | Implemented |
