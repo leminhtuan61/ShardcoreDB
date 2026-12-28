@@ -241,7 +241,8 @@ const LAST_ROUNDS: u64 = 12;
 fn last_reads(world: &mut World<GroupNode>) -> Result<u64, Violation> {
     let mut read = BTreeSet::new();
     for round in 0..LAST_ROUNDS {
-        for node in (0..world.nodes()).filter(|&node| world.is_up(node)) {
+        // A node that is down is not asked: `propose` leaves it out.
+        for node in 0..world.nodes() {
             let first = LAST + (round * world.nodes() as u64 + node as u64) * 4;
             world.propose(node, final_reads(first))?;
         }
