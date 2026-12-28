@@ -990,15 +990,27 @@ lower bound for that server).
   single function at 21%, against 1.9% in the base build; this round did not find out why
   its share grew that much.
 - **`mget16` gains at both core counts: 1.12 times at 2 cores and 1.23 times at 4 cores,
-  ranked both times.** It still loses to Valkey, by less: 0.85 at 2 cores (the base build is
-  at 0.76 in the same table) and 0.81 at 4 cores (base 0.66). During `mget16` the ShardcoreDB
-  threads ran at 77 to 83% of their cores in both builds: they still wait for each other.
+  ranked both times.** It still loses to Valkey: 0.85 at 2 cores and 0.81 at 4 cores, where
+  the base build is at 0.76 and 0.66 in the same tables. **Against Valkey, the 2-core gain
+  does not hold across sessions:** in the [earlier round](#multi-key-commands-across-shards)
+  ShardcoreDB was at 0.87 of Valkey at 2 cores (119,244 against 137,736 commands per second),
+  better than the 0.85 after the change here. That round measured `main` at `1c7d3ee`: the same
+  multi-key dispatch as the base build, but before the snapshot fix (`b3ee5f0`) changed the
+  storage engine and its index. Every server was slower in this session, ShardcoreDB more
+  than Valkey: base 97,199 here against 119,244 then
+  (-18%), Valkey 128,550 against 137,736 (-7%), after the change 109,083. So at 2 cores the
+  1.12 times over the base build is a within-session figure, and this round does not show
+  ShardcoreDB closing the gap to Valkey. At 4 cores the two sessions agree better: the earlier
+  round had 157,829 against 222,125 (0.71), this one 143,581 (base) and 176,646 (after)
+  against 217,988 (0.66 and 0.81). During `mget16` the ShardcoreDB threads ran at 77 to 83%
+  of their cores in both builds: they still wait for each other.
 - **`del1` and `del4` gain 1.10 and 1.15 times at 2 cores (ranked); at 4 cores
   every non-tag test other than `mget16` lands at 1.00 to 1.03 times, inside the noise.** `del16`
   shows no gain at either core count (0.97 and 1.00), and its runs last about 2 s. Several
   4-core rows are limited by the client (†), so they say little about the server.
 - **`exists16` still loses to Valkey at 4 cores (0.90)**, as before the change; `mget4` ties.
-- **New `MSET`**: ahead of Valkey at 4 keys on 2 cores (1.51) and at 16 keys on 4 cores
+- **New `MSET`** (`mset<N>`: N random keys without a hash tag, so like `mget<N>` nearly every
+  command crosses shards; `MSET` is split by shard, only `MSETNX` needs one shard): ahead of Valkey at 4 keys on 2 cores (1.51) and at 16 keys on 4 cores
   (1.21); behind at 16 keys on 2 cores (0.88); a tie at 4 keys on 4 cores (1.04, overlap).
 - **Hash tags are no gain here, and `del16-tag` is a loss: 0.56 times the base build at 4
   cores (ranked), 0.83 at 2 cores (overlap).** One tag for every key sends the whole load to
