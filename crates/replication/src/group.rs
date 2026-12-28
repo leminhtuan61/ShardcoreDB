@@ -93,6 +93,12 @@ pub struct GroupConfig {
     /// alone, so that a test or a simulation can be repeated exactly; give
     /// every member a different one.
     pub election_seed: Option<u64>,
+    /// A leader serves its shard's clients only while a majority of the
+    /// members, itself included, has answered it within this many ticks;
+    /// see [`Group::serving`]. More than a few heartbeat intervals, so that
+    /// a late answer does not interrupt service, and not more than
+    /// `election_ticks`.
+    pub contact_ticks: usize,
 }
 
 impl GroupConfig {
@@ -109,6 +115,7 @@ impl GroupConfig {
             max_message_bytes: 1 << 20,
             max_inflight_messages: 256,
             election_seed: None,
+            contact_ticks: 10,
         }
     }
 }
@@ -280,6 +287,15 @@ pub struct Group {
     number: u64,
     election_ticks: usize,
     timeouts: Option<Sequence>,
+    contact_ticks: u64,
+    /// Ticks since this member started.
+    now: u64,
+    /// The other members, each with the tick at which it last answered
+    /// this member as the leader of the current term, or voted for it in
+    /// that term; `None` if it has not.
+    heard: Vec<(u64, Option<u64>)>,
+    /// The term `heard` is about.
+    heard_term: u64,
     /// Read requests taken as the leader of `read_term`, in three stages:
     /// those that wait for the first commit of the term, those the protocol
     /// has and will answer, and those that are lost and not yet reported.
@@ -330,6 +346,8 @@ impl Group {
             disable_proposal_forwarding: true,
             ..Default::default()
         };
+        let others = log.voters().iter().filter(|voter| **voter != config.id);
+        let heard = others.map(|voter| (*voter, None)).collect();
         let raw = RawNode::new(&raft_config, log, logger)?;
         let mut group = Self {
             raw,
@@ -337,6 +355,10 @@ impl Group {
             number: 0,
             election_ticks: config.election_ticks,
             timeouts: config.election_seed.map(Sequence),
+            contact_ticks: config.contact_ticks as u64,
+            now: 0,
+            heard,
+            heard_term: 0,
             reads_waiting: Vec::new(),
             reads_asked: Vec::new(),
             reads_lost: Vec::new(),
@@ -365,6 +387,7 @@ impl Group {
 
     /// One unit of time has passed. The caller chooses how long that is.
     pub fn tick(&mut self) {
+        self.now += 1;
         self.raw.tick();
         self.draw_timeout();
     }
@@ -377,7 +400,23 @@ impl Group {
         if !message.entries.iter().all(plain_entry) {
             return Err(StepError::Entry);
         }
+        // What a member sends to the leader of its term, and only to it.
+        let answers = match message.get_msg_type() {
+            MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse => true,
+            MessageType::MsgRequestVoteResponse => !message.reject,
+            _ => false,
+        };
+        let (from, term) = (message.from, message.term);
         let result = self.raw.step(message).map_err(StepError::Refused);
+        if answers && result.is_ok() && term == self.raw.raft.term {
+            if term != self.heard_term {
+                self.heard_term = term;
+                self.heard.iter_mut().for_each(|(_, at)| *at = None);
+            }
+            if let Some((_, at)) = self.heard.iter_mut().find(|(id, _)| *id == from) {
+                *at = Some(self.now);
+            }
+        }
         self.draw_timeout();
         result
     }
@@ -635,15 +674,39 @@ impl Group {
         self.raw.raft.lead_transferee
     }
 
-    /// `true` if this member can serve its shard's clients: it is the
-    /// leader, is not handing leadership over, and the shard has applied an
-    /// entry of the current term, so that it holds every write that was
-    /// acknowledged in an earlier term.
+    /// `true` if this member can serve its shard's clients:
+    ///
+    /// * it is the leader and is not handing leadership over;
+    /// * the shard has applied an entry of the current term, so that it
+    ///   holds every write that was acknowledged in an earlier term;
+    /// * it is [in contact](Self::in_contact) with a majority.
+    ///
+    /// The last is not needed for correctness: a leader that is cut off
+    /// commits nothing and gets no read confirmed. It is what makes such a
+    /// leader say so after [`GroupConfig::contact_ticks`], long before it
+    /// gives leadership up, so that clients look elsewhere.
     pub fn serving(&self) -> bool {
         let raft = &self.raw.raft;
         raft.state == StateRole::Leader
             && raft.lead_transferee.is_none()
             && raft.apply_to_current_term()
+            && self.in_contact()
+    }
+
+    /// `true` if a majority of the members, this one included, has
+    /// answered this member as the leader of the current term within the
+    /// last [`GroupConfig::contact_ticks`] ticks, or voted for it within
+    /// that time.
+    pub fn in_contact(&self) -> bool {
+        let raft = &self.raw.raft;
+        if raft.state != StateRole::Leader || self.heard_term != raft.term {
+            // A group of one has nobody to hear from.
+            return raft.state == StateRole::Leader && self.heard.is_empty();
+        }
+        let recent = |at: &Option<u64>| at.is_some_and(|at| self.now - at <= self.contact_ticks);
+        let answered = self.heard.iter().filter(|(_, at)| recent(at)).count();
+        // With this member: more than half of all members.
+        2 * (answered + 1) > self.heard.len() + 1
     }
 
     /// For a member that is not the leader: the number of ticks since it
