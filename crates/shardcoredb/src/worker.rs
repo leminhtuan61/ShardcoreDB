@@ -258,6 +258,28 @@ fn user_data(op: u64, slot: u32) -> u64 {
     (op << 32) | u64::from(slot)
 }
 
+/// Who runs the kernel's completion work of a thread's ring (receiving
+/// into a buffer, posting a completion), and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskRun {
+    /// `IORING_SETUP_DEFER_TASKRUN` (Linux 6.1): the thread runs it itself,
+    /// in batches, when it enters the kernel to reap completions. Nothing
+    /// interrupts the thread while it works in user space.
+    Deferred,
+    /// `IORING_SETUP_COOP_TASKRUN`: the work is queued on the thread and
+    /// run the next time it enters the kernel; the fallback on Linux 6.0.
+    Cooperative,
+}
+
+impl TaskRun {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Deferred => "deferred",
+            Self::Cooperative => "cooperative",
+        }
+    }
+}
+
 /// Everything a thread needs to start; built by `Server::start`.
 pub(crate) struct Setup {
     pub id: usize,
@@ -461,7 +483,9 @@ impl Worker {
     pub fn new(setup: Setup, config: &Config) -> Result<(Self, Loaded), StartError> {
         let bufs = BufRing::new(config.recv_buffers, config.recv_buffer_size)
             .map_err(StartError::InvalidConfig)?;
-        let (ring, sq_entries) = build_ring(config.exact_queue_size).map_err(StartError::Uring)?;
+        let (ring, sq_entries, task_run) =
+            build_ring(config.exact_queue_size).map_err(StartError::Uring)?;
+        setup.state.set_task_run(task_run.name());
         if sq_entries != SQ_ENTRIES {
             eprintln!(
                 "shardcoredb: warning: thread {}: the kernel could not allocate io_uring queues \
@@ -1294,20 +1318,44 @@ impl Drop for Worker {
 /// `exact` is set, smaller queues are tried: a smaller ring is better than
 /// not starting. The caller reports it, because it does change how the
 /// server performs.
-fn build_ring(exact: bool) -> io::Result<(IoUring, u32)> {
-    with_fallback(exact, |sq_entries| {
-        // `SINGLE_ISSUER` arrived in Linux 6.0, the same release as multishot
-        // receive, so an older kernel fails here with a clear error instead of
-        // misbehaving later.
-        IoUring::builder()
-            .setup_single_issuer()
-            .setup_coop_taskrun()
-            // Lets a thread that polls see, without a system call, that
-            // completions are waiting to be reaped (Linux 5.19).
-            .setup_taskrun_flag()
-            .setup_cqsize(sq_entries * CQ_PER_SQ)
-            .build(sq_entries)
-    })
+fn build_ring(exact: bool) -> io::Result<(IoUring, u32, TaskRun)> {
+    let build = |defer: bool| {
+        with_fallback(exact, |sq_entries| {
+            let mut builder = IoUring::builder();
+            // `SINGLE_ISSUER` arrived in Linux 6.0, the same release as
+            // multishot receive, so an older kernel fails here with a clear
+            // error instead of misbehaving later.
+            builder.setup_single_issuer();
+            if defer {
+                builder.setup_defer_taskrun();
+            } else {
+                builder.setup_coop_taskrun();
+            }
+            builder
+                // Lets a thread that polls see, without a system call, that
+                // completions are waiting to be reaped (Linux 5.19); with
+                // `DEFER_TASKRUN`, that completion work is waiting to be run.
+                .setup_taskrun_flag()
+                .setup_cqsize(sq_entries * CQ_PER_SQ)
+                .build(sq_entries)
+        })
+    };
+    with_task_run_fallback(build).map(|((ring, sq_entries), task_run)| (ring, sq_entries, task_run))
+}
+
+/// Calls `build` asking for `DEFER_TASKRUN` (`true`), and once more without
+/// it (`false`) if the kernel refuses the flag. `DEFER_TASKRUN` arrived in
+/// Linux 6.1; 6.0 refuses it with `EINVAL`.
+fn with_task_run_fallback<T>(
+    mut build: impl FnMut(bool) -> io::Result<T>,
+) -> io::Result<(T, TaskRun)> {
+    match build(true) {
+        Ok(built) => Ok((built, TaskRun::Deferred)),
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+            build(false).map(|built| (built, TaskRun::Cooperative))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Calls `build` with the preferred submission queue size and, unless
@@ -1382,6 +1430,41 @@ mod tests {
         });
         assert_eq!(built.unwrap_err().raw_os_error(), Some(libc::ENOMEM));
         assert_eq!(tried, [SQ_ENTRIES]);
+    }
+
+    #[test]
+    fn deferred_task_running_is_preferred() {
+        let mut tried = Vec::new();
+        let built = with_task_run_fallback(|defer| {
+            tried.push(defer);
+            Ok(())
+        });
+        assert_eq!(built.unwrap().1, TaskRun::Deferred);
+        assert_eq!(tried, [true]);
+    }
+
+    #[test]
+    fn a_kernel_without_deferred_task_running_gets_the_cooperative_ring() {
+        let mut tried = Vec::new();
+        let built = with_task_run_fallback(|defer| {
+            tried.push(defer);
+            if defer {
+                Err(io::Error::from_raw_os_error(libc::EINVAL))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(built.unwrap().1, TaskRun::Cooperative);
+        assert_eq!(tried, [true, false]);
+
+        // Other failures are not a missing flag.
+        let mut tried = Vec::new();
+        let built = with_task_run_fallback(|defer| {
+            tried.push(defer);
+            Err::<(), _>(out_of_memory())
+        });
+        assert_eq!(built.unwrap_err().raw_os_error(), Some(libc::ENOMEM));
+        assert_eq!(tried, [true]);
     }
 
     #[test]
