@@ -2310,6 +2310,8 @@ mod tests {
         keep: 1,
         max_keys: 4,
         max_value: 64,
+        write_share: 4,
+        cooldown: 0,
     };
 
     const NOW: u64 = 1_700_000_000_000;

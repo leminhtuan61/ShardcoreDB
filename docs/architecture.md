@@ -396,9 +396,16 @@ every 4096 samples all counters are halved, so a count is a decaying share of re
 A key whose estimate reaches 64 (about 0.8% of the owner's reads or more) is copied, up to
 16 keys per shard and values of up to 4096 bytes. At the end of each window a copied key
 loses its copies if the owner's own connections read it fewer than 4 times in the sample,
-or if it was written more than a quarter as often as it was read. The owner sees only its
-own connections' reads of a copied key, about one in N with N threads when the kernel
-spreads connections evenly; the rules scale by that.
+or if it was written more than once per 32 reads. The owner sees only its own connections'
+reads of a copied key, about one in N with N threads when the kernel spreads connections
+evenly; the rules scale by that. A key given up for its writes is not copied again for 64
+windows, so a key that is read and written a lot is not copied and given up over and over.
+
+The write limit is strict because a write to a copied key waits a round trip through every
+other thread before it is answered, and in a pipeline every read that follows the write on
+that connection goes to the owner. With one write per 10 reads of one hot key (`mixed-hot`)
+and a limit of one write per 4 reads, 4 cores at pipeline 16 lost 16% against the build
+without copies; see [benchmarks](benchmarks.md#hot-keys-2026-12-28).
 
 **Copies.** A thread's copies are a hash table keyed by the key's 64-bit routing hash, so a
 hit costs one lookup with no second hash. A copy holds the value and the deadline.

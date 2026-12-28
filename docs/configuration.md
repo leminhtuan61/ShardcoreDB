@@ -108,7 +108,8 @@ from its copy. The design is in [Architecture: hot keys](architecture.md#hot-key
 - **Writes wait for the copies.** A write to a copied key (`SET`, `DEL`, `INCR`, `EXPIRE`,
   ...) is answered only once every thread has the new value, so after its reply no thread
   returns an older one. Such a write costs one more round trip to every other thread.
-  Keys written more than about a quarter as often as they are read lose their copies.
+  Keys written more than once per 32 reads lose their copies and are not copied again for
+  the next 64 windows of the sketch (a window is 32,768 reads executed by the owner).
 - **Bounded.** At most 16 keys per shard are copied, with values of up to 4096 bytes, so a
   thread holds at most `16 × (threads − 1)` copies. Copies are not counted in
   `used_memory` or by `--max-memory`; `INFO stats` reports them (`hotkeys_copies`,

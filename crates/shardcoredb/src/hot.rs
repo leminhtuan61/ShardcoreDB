@@ -22,8 +22,12 @@
 //! [`HotConfig::max_keys`] keys per shard and values of at most
 //! [`HotConfig::max_value`] bytes. At the end of every window a copied key
 //! is given up if the owner saw too few reads of it from its own
-//! connections, or if it was written more than a quarter as often as it was
-//! read (estimated over all threads).
+//! connections, or if it was written more than once per
+//! [`HotConfig::write_share`] reads (estimated over all threads). Every
+//! write of a copied key is held until all threads have the new value, which
+//! costs the writer a round trip through every thread, so only keys that are
+//! almost only read are worth copying. A key given up for its writes is not
+//! copied again for [`HotConfig::cooldown`] windows.
 //!
 //! # Consistency
 //!
@@ -78,6 +82,11 @@ pub struct HotConfig {
     pub max_keys: usize,
     /// Largest value that is copied, in bytes.
     pub max_value: usize,
+    /// A copied key is given up if it is written more than once per this
+    /// many reads.
+    pub write_share: u32,
+    /// Windows in which a key given up for its writes is not copied again.
+    pub cooldown: u32,
 }
 
 impl Default for HotConfig {
@@ -89,6 +98,8 @@ impl Default for HotConfig {
             keep: 4,
             max_keys: 16,
             max_value: 4096,
+            write_share: 32,
+            cooldown: 64,
         }
     }
 }
@@ -260,6 +271,9 @@ pub struct HotKeys {
     /// Samples in this window.
     samples: u32,
     replicated: ByHash<Replicated>,
+    /// Keys given up for their writes, and the windows until they may be
+    /// copied again; at most [`HotConfig::max_keys`].
+    cooling: ByHash<u32>,
     /// Unacknowledged rounds; they complete in the order they began, because
     /// each thread acknowledges in the order it receives.
     rounds: VecDeque<Round>,
@@ -284,6 +298,7 @@ impl HotKeys {
             countdown: config.sample,
             samples: 0,
             replicated: ByHash::default(),
+            cooling: ByHash::default(),
             rounds: VecDeque::new(),
             first_round: 0,
             copies: ByHash::default(),
@@ -344,6 +359,7 @@ impl HotKeys {
                 let estimate = self.sketch.add(hash);
                 if estimate >= self.config.promote
                     && self.replicated.len() < self.config.max_keys
+                    && !self.cooling.contains_key(&hash)
                     && key.len() <= usize::from(u8::MAX)
                 {
                     observed.promote = true;
@@ -353,6 +369,10 @@ impl HotKeys {
         if self.samples >= self.config.window {
             self.samples = 0;
             self.sketch.halve();
+            self.cooling.retain(|_, windows| {
+                *windows -= 1;
+                *windows > 0
+            });
             observed.window_ended = !self.replicated.is_empty();
         }
         observed
@@ -411,10 +431,11 @@ impl HotKeys {
     /// At the end of a window: the copied keys to give up, already marked
     /// as such. Resets the counts of the others.
     pub fn cold_keys(&mut self) -> Vec<(u64, Box<[u8]>)> {
-        let (keep, threads, sample) = (
+        let (keep, threads, sample, share) = (
             self.config.keep,
             self.threads as u64,
             u64::from(self.config.sample),
+            u64::from(self.config.write_share),
         );
         let mut cold = Vec::new();
         for (&hash, entry) in &mut self.replicated {
@@ -424,9 +445,14 @@ impl HotKeys {
             // The owner sees the reads of its own connections only: about
             // one in `threads` of them if connections are spread evenly.
             let reads = u64::from(entry.reads) * sample * threads;
-            if entry.reads < keep || u64::from(entry.writes) * 4 > reads {
+            let written = u64::from(entry.writes) * share > reads;
+            if entry.reads < keep || written {
                 entry.dropping = true;
                 cold.push((hash, entry.key.clone()));
+                if written && self.config.cooldown > 0 && self.cooling.len() < self.config.max_keys
+                {
+                    self.cooling.insert(hash, self.config.cooldown);
+                }
             }
             entry.reads = 0;
             entry.writes = 0;
@@ -591,6 +617,52 @@ mod tests {
             let hash = (state >> 11) % 250_000;
             assert!(!hot.observe_read(hash, b"k", true).promote);
         }
+    }
+
+    #[test]
+    fn a_key_written_too_often_is_given_up_and_not_copied_again_for_a_while() {
+        let config = HotConfig {
+            sample: 1,
+            window: 16,
+            promote: 4,
+            keep: 1,
+            max_keys: 4,
+            max_value: 64,
+            write_share: 32,
+            cooldown: 3,
+        };
+        let mut hot = HotKeys::new(config, 2);
+        assert!(hot.add_replicated(7, b"k"));
+        // 16 reads seen by the owner: about 32 over both threads. One write
+        // is within the share.
+        hot.note_write(7);
+        let mut ended = false;
+        for _ in 0..16 {
+            ended |= hot.observe_read(7, b"k", true).window_ended;
+        }
+        assert!(ended);
+        assert!(hot.cold_keys().is_empty());
+        // Two are not.
+        hot.note_write(7);
+        hot.note_write(7);
+        for _ in 0..16 {
+            hot.observe_read(7, b"k", true);
+        }
+        let cold = hot.cold_keys();
+        assert_eq!(cold.len(), 1);
+        let round = hot.begin_round(vec![7], Vec::new());
+        let mut released = Vec::new();
+        hot.acknowledge(round, &mut released);
+        assert!(!hot.has_replicated());
+        // Read as much as ever, it is not copied for 3 windows.
+        let mut promoted_in = None;
+        for read in 0..16 * 5 {
+            if hot.observe_read(7, b"k", true).promote {
+                promoted_in = Some(read / 16);
+                break;
+            }
+        }
+        assert_eq!(promoted_in, Some(3));
     }
 
     #[test]

@@ -147,6 +147,8 @@ fn run(seed: u64, threads: usize, hot: bool) -> (usize, u64, u64) {
                 keep: 1,
                 max_keys: 4,
                 max_value: 32 * 1024,
+                write_share: 4,
+                cooldown: 0,
             }));
             // Any time after the deadlines "in the past" of the scripts.
             dispatcher.set_now_ms(1_700_000_000_000 + id as u64);
