@@ -661,6 +661,12 @@ impl Log {
         self.note_deadline(item, Some(deadline_ms));
     }
 
+    /// Sets the version of the item at `item`; see [`item::set_version`].
+    #[inline]
+    pub(crate) fn set_version(&mut self, item: ItemRef, version: u32) {
+        item::set_version(self.bytes_mut(item), version);
+    }
+
     fn bytes_mut(&mut self, item: ItemRef) -> &mut [u8] {
         if item.is_large() {
             let index = (item.0 & !ItemRef::LARGE) as usize;

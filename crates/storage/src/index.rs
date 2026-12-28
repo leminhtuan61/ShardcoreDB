@@ -65,11 +65,10 @@
 //! # Snapshots
 //!
 //! Every segment carries a 16-bit *snapshot epoch*: the number of the last
-//! snapshot that has serialized it. The index only stores the number and
-//! keeps it across rebuilds and splits (both halves of a split inherit it);
-//! what it means is up to the engine, which serializes a segment before the
-//! first change made to it while a snapshot is running. The field fits in
-//! the padding of the segment header, so it costs no memory.
+//! snapshot whose walk has been through it. The index only stores the
+//! number and keeps it across rebuilds and splits (both halves of a split
+//! inherit it); what it means is up to the engine. The field fits in the
+//! padding of the segment header, so it costs no memory.
 
 use crate::log::{ALLOC_OVERHEAD, ItemRef};
 
@@ -553,12 +552,6 @@ impl Index {
         } else {
             cursor.segment
         }
-    }
-
-    /// The segment that holds, or would hold, the entries with this hash.
-    #[inline]
-    pub(crate) fn segment_for(&self, hash: u64) -> u32 {
-        self.segment_of(hash) as u32
     }
 
     /// Number of segments. Segments are the unit a background pass (expiry

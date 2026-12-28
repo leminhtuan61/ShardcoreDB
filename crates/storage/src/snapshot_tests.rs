@@ -188,7 +188,8 @@ fn run(seed: u64, config: Config, keys: u64, ops: usize, snapshots: u64) -> u64 
     let mut taking: Option<Taking> = None;
     let mut taken = 0;
     // How eager the snapshot is: from "a segment every few operations" to
-    // "hardly ever", which leaves nearly everything to copy-on-write.
+    // "hardly ever", which leaves most keys that change to be copied ahead
+    // of their change.
     let step_one_in = [1, 3, 20, 400][rng.below(4) as usize];
     let begin_one_in = (ops as u64 / snapshots).max(1) * [1, 2, 8][rng.below(3) as usize] / 2;
     // A few seeds start close to the point where the snapshot numbers wrap.
@@ -461,10 +462,9 @@ fn snapshot_memory_is_bounded_by_a_few_segments_not_by_the_store() {
     let before = engine.memory_usage();
     assert_eq!(before.snapshot, 0);
 
-    // The most records one segment can hold (7 of 8 slots of 512 groups),
-    // and so the most one write can add to the buffer. A walk step stops
-    // once it has dealt with `STEP_SLOTS` slots, so it adds less than two
-    // such segments.
+    // The most records one segment can hold (7 of 8 slots of 512 groups).
+    // A walk step stops once it has dealt with `STEP_SLOTS` slots, so it
+    // adds less than two such segments; a write adds one record at most.
     let segment = 512 * 7 * record_len(16, VALUE.len(), true);
     // A `Vec` that grows by doubling holds at most twice what was put in.
     let bound = 2 * (LIMIT + 2 * segment) + 1024;
@@ -486,8 +486,8 @@ fn snapshot_memory_is_bounded_by_a_few_segments_not_by_the_store() {
     let mut writes = 0u64;
     let mut cleaned = 0usize;
     while !complete {
-        // Sixteen writes to random keys for every walk step: most segments
-        // are serialized ahead of a write, not by the walk.
+        // Sixteen writes to random keys for every walk step: many keys are
+        // serialized ahead of a write, not by the walk.
         for _ in 0..16 {
             if engine.snapshot_buffered() > LIMIT {
                 take(&mut engine, &mut spare);
@@ -513,8 +513,7 @@ fn snapshot_memory_is_bounded_by_a_few_segments_not_by_the_store() {
             peak = peak.max(engine.memory_usage().snapshot);
         }
         // The deletes and rewrites above leave garbage in the log. A
-        // cleaner step moves items, each of which is a change to an index
-        // segment like any other; it adds one segment to the buffer at most.
+        // cleaner step moves items, which adds nothing to the buffer.
         if engine.snapshot_buffered() > LIMIT {
             take(&mut engine, &mut spare);
         }
@@ -547,4 +546,86 @@ fn snapshot_memory_is_bounded_by_a_few_segments_not_by_the_store() {
     assert!(bound * 10 < before.total());
     assert_eq!(engine.memory_usage().snapshot, 0);
     engine.check_invariants();
+}
+
+/// A change to a key during a snapshot costs one record, that key's, and
+/// not its index segment: overwriting, deleting and re-deadlining every key
+/// of a large store before the walk has begun adds exactly one record per
+/// key, and the walk then has nothing left to add for them.
+#[test]
+fn a_change_copies_one_key_not_its_segment() {
+    let keys: u64 = if cfg!(miri) { 300 } else { 50_000 };
+    let mut engine = Engine::new();
+    let mut model = HashMapStore::new();
+    let key = |i: u64| format!("key:{i:08}").into_bytes();
+    for i in 0..keys {
+        let options = SetOptions::new().expire_at(10_000 + i);
+        engine.set(&key(i), &[1; 32], options, 0).unwrap();
+        model.set(&key(i), &[1; 32], options, 0).unwrap();
+    }
+    let record = record_len(12, 32, true);
+    let mut snapshot = Taking::begin(&mut engine, &model, 5);
+    let mut rng = Rng(7);
+    let mut added = 0u64;
+    for i in 0..keys {
+        let before = engine.snapshot_buffered();
+        let k = key(i);
+        match rng.below(5) {
+            0 => assert!(engine.del(&k, 5)),
+            1 => assert!(engine.set_expiry(&k, SetExpiry::At(20_000), 5).unwrap()),
+            2 => assert!(engine.set_expiry(&k, SetExpiry::Never, 5).unwrap()),
+            3 => {
+                // The same size: written in place.
+                engine
+                    .set(&k, &[2; 32], SetOptions::new().expire_at(1), 5)
+                    .unwrap();
+            }
+            _ => {
+                engine.set(&k, b"short", SetOptions::new(), 5).unwrap();
+            }
+        }
+        // A second change to the same key copies nothing more.
+        engine.set(&k, b"again", SetOptions::new(), 5).unwrap();
+        // Nor does a key that did not exist when the snapshot began.
+        engine
+            .set(&key(keys + i), b"new", SetOptions::new(), 5)
+            .unwrap();
+        assert_eq!(engine.snapshot_buffered() - before, record, "key {i}");
+        added += 1;
+        if engine.snapshot_buffered() > 1 << 16 {
+            snapshot.drain(&mut engine);
+        }
+    }
+    assert_eq!(engine.snapshot_copied(), added);
+    assert_eq!(engine.snapshot_records(), added);
+    // The walk finds every key of the start already copied.
+    while !snapshot.complete {
+        snapshot.complete = engine.snapshot_step(4096) == SnapshotProgress::Complete;
+    }
+    assert_eq!(engine.snapshot_records(), keys);
+    engine.check_invariants();
+    snapshot.finish(&mut engine, Config::default(), "every key changed");
+}
+
+/// When the 16-bit snapshot numbers wrap around, items written during the
+/// snapshot that last had number 1 must not pass for items written during
+/// the new snapshot number 1.
+#[test]
+fn items_written_long_ago_are_not_mistaken_after_the_numbers_wrap() {
+    let keys: u64 = if cfg!(miri) { 100 } else { 2_000 };
+    let mut engine = Engine::with_config(TINY);
+    let mut model = HashMapStore::new();
+    // Snapshot number 1, during which every key is written.
+    engine.snapshot_begin(0);
+    for i in 0..keys {
+        let k = key_bytes(i);
+        engine.set(&k, b"v", SetOptions::new(), 0).unwrap();
+        model.set(&k, b"v", SetOptions::new(), 0).unwrap();
+    }
+    engine.snapshot_end();
+    // 65,535 snapshots later the numbers wrap and this is number 1 again.
+    engine.set_snapshot_epoch(u16::MAX);
+    Taking::begin(&mut engine, &model, 0).finish(&mut engine, TINY, "after the wrap");
+    // And the next one is number 2.
+    Taking::begin(&mut engine, &model, 0).finish(&mut engine, TINY, "after the wrap, again");
 }
