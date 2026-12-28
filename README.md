@@ -249,15 +249,53 @@ are in [docs/benchmarks.md](docs/benchmarks.md#storage-microbenchmarks-and-snaps
 the raw data is in
 [`bench/baselines/2026-12-24-docker-desktop-snapshot/`](bench/baselines/2026-12-24-docker-desktop-snapshot/).
 
-| | target | `shardcoredb` | `valkey` (`BGSAVE`) |
-|---|---|---:|---:|
-| lookup of a key that is there, ns (Linux VM / macOS) | under 100 | 320 / 217, **missed** | not measured |
-| memory per key, bytes (engine accounting / RSS in the VM) | at most 80 | 75.0 / 77.2, met | not measured |
-| snapshot duration, s | | 2.0 | 10.6 |
-| snapshot size, MB | | 650 | 390 |
-| throughput during the snapshot, against the 30 s before | drop under 10% | −53% (worst second −88%), **missed** | −54% (worst second −63%) |
-| highest per-second p99 during the snapshot, ms (before: 1.7 / 2.2) | | 21 | 18 |
-| memory during the snapshot, against the 30 s before | increase under 5% | +0.7%, met | +40% (copy-on-write) |
+| | target | `shardcoredb`, before the fix | `shardcoredb`, after the fix (2026-12-28) | `valkey` (`BGSAVE`), 2026-12-24 / 2026-12-28 |
+|---|---|---:|---:|---:|
+| lookup of a key that is there, ns (Linux VM / macOS) | under 100 | 320 / 217, **missed** | not measured again | not measured |
+| memory per key, bytes (engine accounting / RSS in the VM) | at most 80 | 75.0 / 77.2, met | not measured again | not measured |
+| snapshot duration, s | | 2.0 | 27.4 | 10.6 / 8.7 |
+| snapshot size, MB | | 650 | 650 | 390 |
+| throughput during the snapshot, against the 30 s before | drop under 10% | −53% (worst second −88%), **missed** | −8.8% (worst second −25%), met | −54% / −49% (worst second −63% / −61%) |
+| requests lost over the whole snapshot | | 470,000 | 775,000, **more than Valkey** | 805,000 / 675,000 |
+| highest per-second p99 during the snapshot, ms | | 21 | 2.7 | 18 / 15 |
+| memory during the snapshot, against the 30 s before | increase under 5% | +0.7%, met | +0.2%, met | +40% / +36% (copy-on-write) |
+
+The snapshot fix (`main` at `b3ee5f0`) stops the threads from waiting
+for the disk and spreads the snapshot's work: the drop is now 8.8% and
+the worst second 25%, but the snapshot lasts 27 s instead of 2 s, so
+in total ShardcoreDB answers more requests fewer than before the fix
+and than Valkey in the same round. Same command, settings and machine,
+3 runs per server, interleaved; details in
+[docs/benchmarks.md](docs/benchmarks.md#the-cost-of-a-snapshot-under-load-after-the-fix).
+
+### Other workloads, 2026-12-28
+
+The same laptop VM, the same Valkey 9.2.2 at its best `io-threads`,
+2 server cores unless stated, 150 connections, 16-byte keys; medians of
+3 runs per server, interleaved (5 for the 1-core pipeline 16 cells). **Laptop VM figures with the load generator in
+the same VM: nothing about more cores or real hardware.** The Mac was
+busy with other applications throughout (load average 3 to 10). `MSET`
+is not implemented in ShardcoreDB and was not measured.
+
+| workload | `shardcoredb` | `valkey` | ratio or note |
+|---|---:|---:|---|
+| `get`, one hot key, pipeline 1, ops/s | 282,864 | 151,959 | 1.86; 12% below ShardcoreDB's uniform `get` |
+| `get`, Zipf 1.5, pipeline 16, ops/s | 3,199,300 | 1,720,382 | 1.86; the hot shard's thread at 97 to 98%, the other at 66 to 74% |
+| `get`, uniform, pipeline 16, 4 cores, ops/s | 2,495,298 | 2,718,716 | **0.92: ShardcoreDB loses** (both client-bound) |
+| `set`, 1 KB / 4 KB values, ops/s | 282,088 / 199,817 | 108,154 / 100,376 | 2.61 / 1.99; 1.81 to 2.61 in every `get`, `set` and `mixed` cell |
+| bytes per key at 1 KB / 3.5 KB / 4 KB values | 1,083 / 3,709 / 4,281 | 1,376 / 4,262 / 5,232 | |
+| `MGET` of 16 keys, 2 / 4 cores, commands/s | 119,244 / 157,829 | 137,736 / 222,125 | **0.87 / 0.71: ShardcoreDB loses** (4 cores client-bound); also `MGET` of 4 keys (0.97) and `EXISTS` of 16 keys (0.88) at 4 cores |
+| 1,002 / 5,004 / 10,002 connections, `get` | | | 2.23 / 2.08 to 2.26 / 1.46 to 1.50; at 10,002 ShardcoreDB's p99 and p99.9 are not lower (the runs overlap) |
+| connection churn (`get`, a new connection every 4 requests), ops/s | 219,805 | 113,756 | 1.93 |
+| 5,000,000 keys expiring at one instant: removed within, s | 1.94 | 3.12 | worst second −40% against −58%; p99 2.1 against 26.8 ms |
+| restart from 10,000,000 keys, s | 5.9 | 10.0 | snapshot 650 MB against a 390 MB RDB |
+| `get` / `set`, 1 core, pipeline 16, ops/s | 1,270,912 / 1,230,374 | 1,242,124 / 786,044 | 1.02 (runs overlap) / 1.57 |
+| fixed-rate `set` and `mixed` at 50% and 80% of Valkey's peak, 2 and 4 cores, p99 | | | runs overlap in every cell except 2-core `set` at 80% (ShardcoreDB lower); **Valkey's median p99 is lower in every 50% cell** |
+| two hours of overwrites and expiry, one run per server | | | **not a result**: other work ran in the same VM during both runs; no figure published, to be repeated |
+
+The full tables, ranges, CPU per thread and the commands are in
+[docs/benchmarks.md](docs/benchmarks.md#other-workloads-2026-12-28);
+the raw data is in `bench/baselines/2026-12-28-docker-desktop-*/`.
 
 ### Memory, 2026-12-21
 

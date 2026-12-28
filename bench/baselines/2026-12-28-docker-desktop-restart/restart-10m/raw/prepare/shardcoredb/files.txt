@@ -1,0 +1,7 @@
+total 634804
+-rw-r--r-- 1 0 0 324850745 Dec 28 07:39 snapshot-0000000000000001-0.scdb
+-rw-r--r-- 1 0 0 325171511 Dec 28 07:39 snapshot-0000000000000001-1.scdb
+-rw-r--r-- 1 0 0        80 Dec 28 07:39 snapshot.manifest
+TOTAL_BYTES 650026432
+Filesystem     1K-blocks     Used Available Use% Mounted on
+/dev/vda1       61202244 22088988  35971932  39% /data

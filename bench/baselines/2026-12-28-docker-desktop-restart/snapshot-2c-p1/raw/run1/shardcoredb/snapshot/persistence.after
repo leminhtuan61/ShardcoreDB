@@ -1,0 +1,15 @@
+$318
+# Persistence
+loading:0
+rdb_bgsave_in_progress:0
+rdb_last_save_time:1798443911
+rdb_last_bgsave_status:ok
+rdb_last_bgsave_time_sec:27
+rdb_current_bgsave_time_sec:-1
+aof_enabled:0
+snapshot_enabled:1
+snapshot_generation:1
+snapshot_last_keys:10000000
+snapshot_copied_keys:334875
+snapshot_backpressure_waits:0
+
