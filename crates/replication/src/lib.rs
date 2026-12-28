@@ -61,4 +61,5 @@
 pub mod entry;
 pub mod group;
 pub mod log;
+pub mod sim;
 pub mod wal;
