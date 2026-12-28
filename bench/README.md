@@ -58,6 +58,12 @@ container):
    | `overwrite-random` (not in the default `TESTS`) | the same command and sizes | the loaded keys in random order |
    | `get-zipf`, `set-zipf`, `mixed-zipf` (not in the default `TESTS`) | as `get`, `set` and `mixed` | a second key set, `KEYS` keys, drawn from a Zipf distribution |
 | `snapshot` (not in the default `TESTS`) | as `mixed`, with one `BGSAVE` in the middle; see [Snapshot under load](#snapshot-under-load) | the loaded keys |
+| `get-zipf-e<X>`, `set-zipf-e<X>`, `mixed-zipf-e<X>` (not in the default `TESTS`) | as the `*-zipf` tests, with exponent X | the Zipf key set |
+| `get-hot`, `set-hot`, `mixed-hot` (not in the default `TESTS`) | as `get`, `set` and `mixed` | `HOT_KEYS` keys of their own (1 by default), loaded before the first of them |
+| `mget<N>`, `exists<N>` (not in the default `TESTS`) | `MGET` / `EXISTS` of N keys | the loaded keys, every key of a command drawn on its own |
+| `del<N>` (not in the default `TESTS`) | `DEL` of N keys | `DEL_KEYS` keys of their own, loaded before the test; each deleted exactly once |
+| `get-churn` (not in the default `TESTS`) | as `get`, every connection closed and opened again after `CHURN_REQUESTS` requests | the loaded keys |
+| `expiry`, `longrun` (not in the default `TESTS`) | see [Expiry and long runs](#expiry-and-long-runs) | |
 
 5. Before and after each step read the server's `/proc/<pid>/status` and `stat`: RSS, peak RSS
    and CPU time consumed, and the same per thread with its context switches.
@@ -191,7 +197,11 @@ for a run.
 | `TARGETS` | `shardcoredb redis-1t redis valkey dragonfly kevy` | which targets to run |
 | `RUNS` | `2` | full repetitions; ≥ 2 is needed for a spread |
 | `PROFILE` | none | `hw` = the defaults for a run on real hardware, see [Running on real hardware](#running-on-real-hardware) |
-| `TESTS` | `get set mixed incr setnx` | `none` = load only; `overwrite`, `overwrite-random`, `get-zipf`, `set-zipf`, `mixed-zipf` and `snapshot` are available and not in the default |
+| `TESTS` | `get set mixed incr setnx` | `none` = load only; `overwrite`, `overwrite-random`, `get-zipf`, `set-zipf`, `mixed-zipf`, `snapshot` and the tests of [Other workloads](#other-workloads) are available and not in the default |
+| `HOT_KEYS` | `1` | keys of the `*-hot` tests |
+| `DEL_KEYS` | `4800000` | keys loaded for each `del<N>` test, rounded down to a multiple of N x connections |
+| `CHURN_REQUESTS` | `4` | requests per connection of `get-churn` before it is closed and opened again |
+| `VALKEY_MAXCLIENTS` | `10000` | Valkey's `maxclients` (its default); raise it for more connections than that |
 | `TTL_SECONDS` | `3600` | TTL of every key written by the load, `set` and `mixed` |
 | `INCR_KEYS` | `1000` | number of counters `incr` spreads over |
 | `SETNX_KEYS` / `SETNX_PX` | `10000000` / `60000` | key range `setnx` writes into / its TTL in ms |
@@ -1005,6 +1015,104 @@ Limits of the method:
 | `SNAPSHOT_BEFORE` / `SNAPSHOT_AFTER` | `35` / `35` | seconds of load before `BGSAVE` / after the longest snapshot allowed; the report uses 30 of each |
 | `SNAPSHOT_WINDOW` | `60` | seconds the snapshot may take |
 | `SNAPSHOT_SAMPLE_MS` | `200` | interval of the sampler |
+
+## Other workloads
+
+These tests are not in the default `TESTS`; each is named in `TESTS` like any other.
+
+**Skewed keys.** `get-zipf-e<X>`, `set-zipf-e<X>` and `mixed-zipf-e<X>` are the `*-zipf`
+tests with exponent X, so one invocation can measure several levels of skew. On the
+1,000,000 keys of the Zipf key set the hottest key takes about 7% of the requests at
+exponent 0.99, 18% at 1.2 and 38% at 1.5 (1 / the sum of n^-X over the keys). `get-hot`,
+`set-hot` and `mixed-hot` send every request to one key (`HOT_KEYS`, default 1), which is
+stored on one shard of a server that has shards. Every connection draws a sequence of its
+own in the Zipf tests; with one hot key there is nothing to draw. `threads.csv` gives the
+CPU time of every server thread per step, which shows how the work was spread over the
+threads: `python3 bench/compare.py --threads <dir>` prints it as a table. ShardcoreDB's
+thread `shardcoredb-<i>` owns shard i; `DEBUG SHARD <key>` names the shard of a key.
+
+**Larger values.** `VALUE_BYTES` sets the value size of the load and of every test that
+does not choose its own. `python3 bench/compare.py --memory <dir>` prints the RSS after the
+load and (RSS after the load - RSS when empty) / keys. ShardcoreDB stores an item of more
+than 4096 bytes, header and key included, outside its log ([configuration](../docs/configuration.md#memory-limit)),
+so a value of 4096 bytes takes that path and one of 3584 bytes does not.
+
+**Multi-key commands.** `mget<N>` and `exists<N>` send `MGET` / `EXISTS` with N keys,
+each one drawn at random from the loaded keys on its own (memtier fills every `__key__` of
+a command with a key of its own; checked with `MONITOR`). On a server with shards nearly
+every such command needs keys of other shards. `del<N>` first loads `DEL_KEYS` keys of its
+own (`del:` and 12 digits), then sends `DEL` with N keys per command, every connection
+walking its own slice of them in order, so that every key is deleted exactly once; the
+test ends when all are gone, and DBSIZE must then be back where it was before the load.
+Its rows are short (seconds, not `DURATION`). ShardcoreDB does not implement `MSET`; the
+harness has no test for it. `compare.py` prints keys per second (ops/s x N) next to the
+commands per second.
+
+**Many connections.** `CLIENTS` x `THREADS` connections. Valkey refuses connections above
+its `maxclients` (10,000 by default), so `VALKEY_MAXCLIENTS` must be raised for 10,000
+connections and more; every container has a limit of 65,535 open files. The load step
+spreads the keys over all connections. `get-churn` closes every connection after
+`CHURN_REQUESTS` requests and opens a new one (memtier `--reconnect-interval`); its
+ops/s are requests, and every `CHURN_REQUESTS` of them cost a connection set up and torn
+down.
+
+### Expiry and long runs
+
+`expiry` measures a server under load while many keys expire at the same instant:
+
+1. `EXPIRY_KEYS` keys of a key set of their own (`exp:` and 12 digits) are loaded with
+   `SET key value EXAT <deadline>`, one deadline for all of them, `EXPIRY_LEAD` seconds
+   after the start of their load (on the docker host's clock, which the servers use).
+2. From the end of that load until `EXPIRY_AFTER` seconds after the deadline, the `mixed`
+   load runs on the main key set, with a sampler beside the server, as in the
+   [snapshot test](#snapshot-under-load), that records RSS, DBSIZE, `used_memory` and
+   `log_dead_bytes` every `EXPIRY_SAMPLE_MS`.
+
+`longrun` is a closed-loop load of `LONGRUN_SECONDS` on the main key set: `SET` with a TTL
+of `LONGRUN_SHORT_TTL` seconds, `SET` with `TTL_SECONDS`, and `GET`, 1:1:2, keys at random
+(every connection a sequence of its own), value sizes from `OVERWRITE_SIZES`, so values
+are replaced by values of other sizes and half of the writes expire soon. The sampler
+records the same figures every `LONGRUN_SAMPLE_MS`.
+
+[`timeline_report.py`](timeline_report.py) lines memtier's per-second figures up with the
+samples. For `expiry` it compares the 30 s before the deadline, the seconds from the
+deadline until DBSIZE is back at its count before the expiring keys were loaded (how long
+the server took to remove them; DBSIZE counts keys that have expired and not yet been
+removed, on both servers), and the 30 s after that. For `longrun` it prints one row per
+bucket of `--bucket` seconds (600 by default): ops/s, the median and highest per-second
+p99, RSS, DBSIZE, `used_memory` and dead bytes.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `EXPIRY_KEYS` | `5000000` | keys that expire together |
+| `EXPIRY_LEAD` / `EXPIRY_AFTER` | `120` / `90` | seconds from the start of their load to the deadline (the load must leave at least 35) / seconds of load after the deadline |
+| `EXPIRY_SAMPLE_MS` | `200` | interval of the sampler |
+| `LONGRUN_SECONDS` | `7200` | length of the long run |
+| `LONGRUN_SHORT_TTL` | `5` | TTL of half of its writes, in seconds |
+| `LONGRUN_SAMPLE_MS` | `1000` | interval of the sampler |
+
+### Restart time
+
+[`restart.sh`](restart.sh) measures how long a server takes from the start of its process
+until it serves a data set that it loads from a snapshot:
+
+```sh
+RUNS=3 KEYS=10000000 ./bench/restart.sh
+```
+
+For ShardcoreDB and Valkey (`TARGETS`) it loads `KEYS` keys into a server whose snapshot
+directory is a docker volume of its own, sends `SAVE`, records the files and stops the
+server. Then, `RUNS` times with the servers interleaved, and once per page cache state in
+`CACHE` (`cold`: the docker host's page cache is dropped first; `warm`: it is not), a
+fresh container starts the server on that volume. Its first command prints the time and
+then execs the server; a poller in the client container connects and sends `PING` every
+`POLL_MS` (5) until the answer is `+PONG` (Valkey answers `-LOADING` while it loads).
+Restart time is the time of that answer minus the printed time; DBSIZE must then be
+`KEYS`. Both servers run with the flags of `docker-compose.yml` and a snapshot directory;
+the load is the one of `run.sh`, with a TTL of one day so that nothing expires between
+the load and the last restart. It writes `restart.csv`, `summary.md` (median [min..max]
+per server and cache state, the snapshot's size and how long `SAVE` took), `env.txt` and,
+per restart, the server's log and `INFO`.
 
 ## Storage microbenchmarks
 

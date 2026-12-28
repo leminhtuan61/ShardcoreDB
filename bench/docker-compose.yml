@@ -141,6 +141,10 @@ services:
       # busy-poll, so oversubscribing the cpuset collapses throughput).
       - --io-threads
       - "${VALKEY_IO_THREADS:-2}"
+      # Valkey's default; the tests with many connections raise it
+      # (VALKEY_MAXCLIENTS in run.sh). ShardcoreDB has no such limit.
+      - --maxclients
+      - "${VALKEY_MAXCLIENTS:-10000}"
       - --latency-tracking
       - "no"
       # Protected mode refuses clients from other hosts when no password is

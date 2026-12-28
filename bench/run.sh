@@ -63,6 +63,20 @@ RUNS="${RUNS:-2}"                 # full repetitions; >=2 to report run-to-run s
 #     servers get a snapshot directory (docker-compose.snapshot.yml), and
 #     memory and the state of the snapshot are sampled all along. Only for
 #     shardcoredb and valkey; snapshot_report.py makes the tables.
+#   get-zipf-e<X>, set-zipf-e<X>, mixed-zipf-e<X> = the *-zipf tests with
+#     exponent X instead of ZIPF_EXP, so that one invocation can measure
+#     several levels of skew.
+#   get-hot, set-hot, mixed-hot = get, set and mixed on the HOT_KEYS keys of a
+#     key set of their own (one key by default).
+#   mget<N>, exists<N> = MGET / EXISTS of N random loaded keys per command.
+#   del<N> = DEL of N keys per command, every key of a key set of DEL_KEYS keys
+#     deleted exactly once; the test ends when they are all gone.
+#   get-churn = get, with every connection closed and opened again after
+#     CHURN_REQUESTS requests.
+#   expiry = the mixed load while EXPIRY_KEYS other keys expire at one instant;
+#     timeline_report.py makes the tables.
+#   longrun = LONGRUN_SECONDS of writes with two TTLs and reads, with memory
+#     sampled all along; timeline_report.py makes the tables.
 # Both overwrite tests leave the loaded keys with values of other sizes, so
 # list them after get, set and mixed.
 TESTS="${TESTS:-get set mixed incr setnx}"
@@ -112,6 +126,32 @@ SNAPSHOT_BEFORE="${SNAPSHOT_BEFORE:-35}"
 SNAPSHOT_WINDOW="${SNAPSHOT_WINDOW:-60}"
 SNAPSHOT_AFTER="${SNAPSHOT_AFTER:-35}"
 SNAPSHOT_SAMPLE_MS="${SNAPSHOT_SAMPLE_MS:-200}"   # memory and snapshot state, every this many ms
+# get-hot, set-hot, mixed-hot: the number of keys of their key set ("hot:"),
+# loaded before the first of them. 1 = every request goes to one key.
+HOT_KEYS="${HOT_KEYS:-1}"
+# del<N>: keys loaded into a key set of their own ("del:") before each such
+# test, which then deletes every one of them exactly once, N per command. The
+# count is rounded down to a multiple of N x connections.
+DEL_KEYS="${DEL_KEYS:-4800000}"
+# get-churn: requests a connection sends before memtier closes it and opens a
+# new one (memtier --reconnect-interval).
+CHURN_REQUESTS="${CHURN_REQUESTS:-4}"
+# expiry: EXPIRY_KEYS keys of a key set of their own ("exp:") are written with
+# one common deadline (SET ... EXAT), EXPIRY_LEAD seconds after their load
+# starts; the mixed load on the main key set runs from the end of that load to
+# EXPIRY_AFTER seconds after the deadline, with a sampler of DBSIZE and memory
+# every EXPIRY_SAMPLE_MS.
+EXPIRY_KEYS="${EXPIRY_KEYS:-5000000}"
+EXPIRY_LEAD="${EXPIRY_LEAD:-120}"
+EXPIRY_AFTER="${EXPIRY_AFTER:-90}"
+EXPIRY_SAMPLE_MS="${EXPIRY_SAMPLE_MS:-200}"
+# longrun: LONGRUN_SECONDS of a closed-loop load on the main key set: SET with
+# a TTL of LONGRUN_SHORT_TTL seconds, SET with TTL_SECONDS and GET, 1:1:2, keys
+# at random, value sizes from OVERWRITE_SIZES. A sampler records DBSIZE and
+# INFO memory every LONGRUN_SAMPLE_MS.
+LONGRUN_SECONDS="${LONGRUN_SECONDS:-7200}"
+LONGRUN_SHORT_TTL="${LONGRUN_SHORT_TTL:-5}"
+LONGRUN_SAMPLE_MS="${LONGRUN_SAMPLE_MS:-1000}"
 # Valkey io-threads sweep: a list such as "1 2 4", or "auto" for a list derived
 # from the core count. The `valkey` target is then measured once per value, as
 # valkey-io<N>. Empty = one `valkey` target with VALKEY_IO_THREADS.
@@ -143,6 +183,11 @@ KEY_BYTES=16
 # 100000000000, every key is equally likely.
 ZIPF_PREFIX="zipf:key:"
 ZIPF_KEY_BYTES="$((${#ZIPF_PREFIX} + 1))-$((${#ZIPF_PREFIX} + ${#KEYS}))"
+# Key sets of the hot-key, del<N> and expiry tests: other prefixes of the same
+# length over the same range, so that their keys are 16 bytes long as well.
+HOT_PREFIX="hot:"
+DEL_PREFIX="del:"
+EXP_PREFIX="exp:"
 
 # Writes are sent as `SET key value EX seconds`, spelled out as a memtier
 # arbitrary command. memtier's own --expiry-range sends SETEX instead, which not
@@ -245,6 +290,7 @@ export VALKEY_IO_THREADS="${VALKEY_IO_THREADS:-$SERVER_NCPU}"
 export DRAGONFLY_THREADS="${DRAGONFLY_THREADS:-$SERVER_NCPU}"
 export SHARDCOREDB_THREADS="${SHARDCOREDB_THREADS:-$SERVER_NCPU}"
 export KEVY_THREADS="${KEVY_THREADS:-$SERVER_NCPU}"
+export VALKEY_MAXCLIENTS="${VALKEY_MAXCLIENTS:-10000}"
 VALKEY_CLUSTER_CPUS="$(cpuset_list "$SERVER_CPUS")"   # one node per CPU
 export VALKEY_CLUSTER_CPUS
 VALKEY_CLUSTER_PORT=7400                               # first node; node i listens on this + i
@@ -530,17 +576,22 @@ memtier() {
 # A sampler runs next to the server for the length of the step: in the PID
 # namespace of the server container (it sees the server's processes, and the
 # child a fork makes) and in the host's cgroup namespace (it reads the
-# container's memory cgroup). Every SNAPSHOT_SAMPLE_MS it prints one line:
+# container's memory cgroup). Every SAMPLE_MS it prints one line:
 #   S <unix time> procs=<n> rss_kb=<sum of VmRSS> anon_kb=<sum of RssAnon>
 #     write_bytes=<sum of /proc/<pid>/io write_bytes> cg_anon=<bytes>
 #     cg_file=<bytes> cg_current=<bytes> saving=<rdb_bgsave_in_progress>
-#     pids=<pid:comm,...>
+#     [keys=<DBSIZE> used=<used_memory> dead=<log_dead_bytes>] pids=<pid:comm,...>
+# The commands it sends to the server each time are SAMPLER_QUERY, separated
+# by "|": "INFO persistence" for the snapshot test, "DBSIZE|INFO memory" for
+# expiry and longrun; the fields in brackets come from the latter.
 # The VmRSS sum counts a page shared by a parent and its forked child twice;
 # the cgroup's anon counts it once, and also counts the copies that
 # copy-on-write makes. The sampler is pinned to the client's CPUs on one host.
 # shellcheck disable=SC2016  # the script is for the shell in the container
 SAMPLER_SCRIPT='
-port=$1 addr=$2 ms=$3
+port=$1 addr=$2 ms=$3 query=$4
+req=""
+IFS="|"; for c in $query; do req="$req$c"$'"'"'\r\n'"'"'; done; unset IFS
 interval=$(awk -v m="$ms" "BEGIN { printf \"%.3f\", m / 1000 }")
 cg=""
 while :; do
@@ -562,9 +613,14 @@ while :; do
   cga=$(awk "\$1 == \"anon\" { print \$2 }" "$cg/memory.stat" 2>/dev/null)
   cgf=$(awk "\$1 == \"file\" { print \$2 }" "$cg/memory.stat" 2>/dev/null)
   cur=$(cat "$cg/memory.current" 2>/dev/null)
-  saving=$( { exec 3<>"/dev/tcp/$addr/$port" && printf "INFO persistence\r\nPING\r\n" >&3 && timeout 2 sed "/^+PONG/q" <&3; } 2>/dev/null \
-    | tr -d "\r" | sed -n "s/^rdb_bgsave_in_progress://p")
-  echo "S $ts procs=$n rss_kb=$rss anon_kb=$anon write_bytes=$wb cg_anon=${cga:--} cg_file=${cgf:--} cg_current=${cur:--} saving=${saving:--} pids=$pids"
+  reply=$( { exec 3<>"/dev/tcp/$addr/$port" && printf "%sPING\r\n" "$req" >&3 \
+    && timeout 2 sed "/^+PONG/q" <&3; } 2>/dev/null | tr -d "\r")
+  saving=$(echo "$reply" | sed -n "s/^rdb_bgsave_in_progress://p")
+  extra=""
+  case "$query" in
+    *DBSIZE*) extra="keys=$(echo "$reply" | sed -n "s/^://p" | head -n 1) used=$(echo "$reply" | sed -n "s/^used_memory://p") dead=$(echo "$reply" | sed -n "s/^log_dead_bytes://p") " ;;
+  esac
+  echo "S $ts procs=$n rss_kb=$rss anon_kb=$anon write_bytes=$wb cg_anon=${cga:--} cg_file=${cgf:--} cg_current=${cur:--} saving=${saving:--} ${extra}pids=$pids"
   sleep "$interval"
 done'
 
@@ -574,7 +630,8 @@ sampler_start() {
   sdocker rm -f scbench-sampler >/dev/null 2>&1 || true
   sdocker run -d --name scbench-sampler --network host --cgroupns host --cap-add SYS_PTRACE \
     ${pin[@]+"${pin[@]}"} --pid "container:scbench-$(service_of "$target")" \
-    scbench-tools:local bash -c "$SAMPLER_SCRIPT" _ "$(port_of "$target")" "$SERVER_ADDR" "$SNAPSHOT_SAMPLE_MS" \
+    scbench-tools:local bash -c "$SAMPLER_SCRIPT" _ "$(port_of "$target")" "$SERVER_ADDR" \
+    "${SAMPLE_MS:-$SNAPSHOT_SAMPLE_MS}" "${SAMPLER_QUERY:-INFO persistence}" \
     >/dev/null || die "could not start the sampler for $target"
 }
 
@@ -676,6 +733,11 @@ EOF
     wait "$load_pid" || ok=0
     sampler_stop "$RESULTS_DIR/$rel/samples.txt"
     [ "$ok" = 0 ] || snapshot_finish "$target" "$rel"
+  elif [ "${STEP_SAMPLER:-0}" = 1 ]; then
+    # The load with the sampler beside it, nothing else (expiry, longrun).
+    sampler_start "$target"
+    memtier "$rel" "${margs[@]}" || ok=0
+    sampler_stop "$RESULTS_DIR/$rel/samples.txt"
   else
     memtier "$rel" "${margs[@]}" || ok=0
   fi
@@ -722,6 +784,7 @@ test_spec() {
   T_VALUE="$VALUE_BYTES"
   T_PROBE=""
   T_ZIPF=0
+  T_HOT=0
   T_DISTINCT="$DISTINCT_CLIENT_SEED"
   case "$1" in
     get)   T_ARGS=(--ratio=0:1 --key-pattern=R:R) ;;
@@ -743,6 +806,42 @@ test_spec() {
                 T_ARGS=(--command="$SET_CMD" --command-ratio=1 --command-key-pattern=Z
                         --command="GET __key__" --command-ratio=10 --command-key-pattern=Z
                         --key-zipf-exp="$ZIPF_EXP") ;;
+    # The zipf tests with an exponent of their own: get-zipf-e1.2 and so on.
+    get-zipf-e*|set-zipf-e*|mixed-zipf-e*)
+      local exp="${1##*-e}" base="${1%-e*}"
+      case "$exp" in ""|*[!0-9.]*) die "$1: the exponent after -e must be a number" ;; esac
+      ZIPF_EXP="$exp" test_spec "$base"
+      return 0 ;;
+    # One hot key (or HOT_KEYS of them) that every request goes to.
+    get-hot|set-hot|mixed-hot)
+      test_spec "${1%-hot}"
+      T_PREFIX="$HOT_PREFIX"; T_NKEYS="$HOT_KEYS"; T_HOT=1
+      return 0 ;;
+    # N random loaded keys per command. memtier puts a key of its own into
+    # every __key__ of a command (checked with MONITOR).
+    mget[0-9]*|exists[0-9]*)
+      local n="${1##*[a-z]}" cmd
+      cmd="$(echo "${1%%[0-9]*}" | tr a-z A-Z)"
+      [ "$n" -ge 1 ] || die "$1: the number of keys must be at least 1"
+      T_PROBE="$cmd scbench:probe scbench:probe2"
+      T_ARGS=(--command="$cmd$(keys_placeholders "$n")" --command-key-pattern=R) ;;
+    # N keys per DEL, each key of the "del:" key set exactly once (run_test
+    # loads them and sets --requests).
+    del[0-9]*)
+      local n="${1#del}"
+      [ "$n" -ge 1 ] || die "$1: the number of keys must be at least 1"
+      T_PREFIX="$DEL_PREFIX"; T_PROBE="DEL scbench:probe scbench:probe2"
+      T_ARGS=(--command="DEL$(keys_placeholders "$n")" --command-key-pattern=P) ;;
+    get-churn) T_ARGS=(--ratio=0:1 --key-pattern=R:R --reconnect-interval="$CHURN_REQUESTS") ;;
+    # The mixed load; run_test adds the keys that expire, and the sampler.
+    expiry) T_ARGS=(--command="$SET_CMD" --command-ratio=1 --command-key-pattern=R
+                    --command="GET __key__" --command-ratio=10 --command-key-pattern=R) ;;
+    longrun)
+      T_DISTINCT=1
+      T_SIZE="--data-size-list=$OVERWRITE_SIZES"; T_VALUE="$OVERWRITE_SIZES"
+      T_ARGS=(--command="SET __key__ __data__ EX $LONGRUN_SHORT_TTL" --command-ratio=1 --command-key-pattern=R
+              --command="$SET_CMD" --command-ratio=1 --command-key-pattern=R
+              --command="GET __key__" --command-ratio=2 --command-key-pattern=R) ;;
     incr)  T_PREFIX="ctr:"; T_NKEYS="$INCR_KEYS"; T_PROBE="INCR scbench:probe"
            T_ARGS=(--command="INCR __key__" --command-key-pattern=R) ;;
     # Pattern P, not R: every memtier connection draws the same random key
@@ -779,6 +878,13 @@ test_spec() {
   if [ "$T_DISTINCT" = 1 ]; then T_ARGS+=(--distinct-client-seed); fi
 }
 
+# " __key__" n times.
+keys_placeholders() {
+  local i=0 out=""
+  while [ "$i" -lt "$1" ]; do out="$out __key__"; i=$((i + 1)); done
+  echo "$out"
+}
+
 zipf_spec() {
   T_DISTINCT=1; T_ZIPF=1
   T_PREFIX="$ZIPF_PREFIX"; T_KEY_MIN=1; T_KEY_BYTES="$ZIPF_KEY_BYTES"
@@ -803,6 +909,97 @@ load_zipf_keys() {
          || die "$target: expected $KEYS more keys after loading the zipf key set, DBSIZE went from '$before' to '$after'" ;;
   esac
   ZIPF_LOADED="$run/$target"
+}
+
+# Load `count` keys of the key set `prefix` (16-byte keys over the range from
+# KEY_MIN) with the command `cmd`, as the step `name`, and check with DBSIZE
+# that exactly that many keys were added. Pattern P with ceil(count /
+# connections) requests per connection writes every key.
+load_keyset() {
+  local run="$1" target="$2" name="$3" prefix="$4" count="$5" cmd="$6" before after
+  log "run $run/$RUNS  $target: $name ($count keys)"
+  before="$(dbsize_of "$target")"
+  KEY_PREFIX="$prefix" KEY_MAX=$((KEY_MIN + count - 1)) STEP_META="${LOAD_META:-}" \
+    step "$run" "$target" "$name" --command="$cmd" --command-key-pattern=P \
+    --requests=$(((count + CONNS - 1) / CONNS))
+  after="$(dbsize_of "$target")"
+  case "$before$after" in
+    *-*) die "$target: $name needs DBSIZE to check the key count" ;;
+    *) [ $((${after#:} - ${before#:})) -eq "$count" ] \
+         || die "$target: expected $count more keys after $name, DBSIZE went from '$before' to '$after'" ;;
+  esac
+  LOADED_BEFORE="${before#:}"
+}
+
+# The key set of the *-hot tests, loaded once per server before the first of them.
+# Fewer keys than connections are written one by one with SET: memtier's
+# pattern P goes past the end of a range smaller than the connection count.
+HOT_LOADED=""
+load_hot_keys() {
+  local run="$1" target="$2" i=0 value before after
+  [ "$HOT_LOADED" != "$run/$target" ] || return 0
+  if [ "$HOT_KEYS" -ge "$CONNS" ]; then
+    load_keyset "$run" "$target" load-hot "$HOT_PREFIX" "$HOT_KEYS" "$SET_CMD"
+  else
+    log "run $run/$RUNS  $target: load-hot ($HOT_KEYS keys, with SET)"
+    value="$(printf "%${VALUE_BYTES}s" "" | tr ' ' x)"
+    before="$(dbsize_of "$target")"
+    while [ "$i" -lt "$HOT_KEYS" ]; do
+      resp "$(port_of "$target")" "SET $HOT_PREFIX$((KEY_MIN + i)) $value EX $TTL_SECONDS" >/dev/null
+      i=$((i + 1))
+    done
+    after="$(dbsize_of "$target")"
+    [ $((${after#:} - ${before#:})) -eq "$HOT_KEYS" ] \
+      || die "$target: expected $HOT_KEYS more keys after load-hot, DBSIZE went from '$before' to '$after'"
+  fi
+  HOT_LOADED="$run/$target"
+}
+
+# del<N>: load the keys, delete each of them once with N keys per DEL, and
+# check that they are all gone. A connection walks its own slice of the range,
+# N keys per command, so with a range of a multiple of N x connections keys
+# and range / (N x connections) requests per connection, every key is sent
+# exactly once.
+run_del() {
+  local run="$1" target="$2" test="$3" n per total conns after
+  n="${test#del}"
+  conns="$(conns_of "$target")"
+  per=$((DEL_KEYS / (n * conns)))
+  [ "$per" -ge 1 ] || die "$test: DEL_KEYS ($DEL_KEYS) is less than $n keys for each of $conns connections"
+  total=$((per * n * conns))
+  load_keyset "$run" "$target" "load-$test" "$DEL_PREFIX" "$total" "$SET_CMD"
+  log "run $run/$RUNS  $target: $test ($total keys, $n per DEL, $per DEL per connection)"
+  KEY_PREFIX="$T_PREFIX" KEY_MAX=$((KEY_MIN + total - 1)) STEP_META="distinct_client_seed=0
+del_keys=$total
+keys_per_command=$n" \
+    step "$run" "$target" "$test" "${T_ARGS[@]}" --requests="$per"
+  after="$(dbsize_of "$target")"
+  [ "${after#:}" -eq "$LOADED_BEFORE" ] \
+    || die "$target: $test should have deleted all $total keys; DBSIZE is '$after', was $LOADED_BEFORE before the load"
+}
+
+# The time on the docker host's clock (the one the servers use for EXAT).
+host_now() { docker exec scbench-client date +%s; }
+
+# expiry: load EXPIRY_KEYS keys that all expire at one instant, EXPIRY_LEAD
+# seconds after the start of their load, then the mixed load on the main key
+# set until EXPIRY_AFTER seconds after that instant, with the sampler.
+run_expiry() {
+  local run="$1" target="$2" deadline left
+  deadline=$(($(host_now) + EXPIRY_LEAD))
+  LOAD_META="expiry_deadline=$deadline" \
+    load_keyset "$run" "$target" load-expiry "$EXP_PREFIX" "$EXPIRY_KEYS" "SET __key__ __data__ EXAT $deadline"
+  left=$((deadline - $(host_now)))
+  [ "$left" -ge 35 ] || die "$target: the expiring keys took too long to load ($left s left before they expire); raise EXPIRY_LEAD"
+  log "run $run/$RUNS  $target: expiry ($((left + EXPIRY_AFTER))s of mixed load, $EXPIRY_KEYS keys expire after ${left}s)"
+  KEY_PREFIX="$T_PREFIX" KEY_MIN="$T_KEY_MIN" KEY_MAX=$((T_KEY_MIN + T_NKEYS - 1)) KEY_DESC="$T_KEY_BYTES" \
+    SIZE_ARG="$T_SIZE" VALUE_DESC="$T_VALUE" STEP_SAMPLER=1 SAMPLE_MS="$EXPIRY_SAMPLE_MS" \
+    SAMPLER_QUERY="DBSIZE|INFO memory" STEP_META="distinct_client_seed=$T_DISTINCT
+expiry_deadline=$deadline
+expiry_keys=$EXPIRY_KEYS
+keys_before_expiring_load=$LOADED_BEFORE
+sample_ms=$EXPIRY_SAMPLE_MS" \
+    step "$run" "$target" expiry "${T_ARGS[@]}" --test-time=$((left + EXPIRY_AFTER))
 }
 
 # The peak RATE_PEAKS gives for a test, or nothing.
@@ -830,6 +1027,22 @@ run_test() {
   if [ "$T_ZIPF" = 1 ]; then
     load_zipf_keys "$run" "$target"
   fi
+  if [ "$T_HOT" = 1 ]; then
+    load_hot_keys "$run" "$target"
+  fi
+  case "$test" in
+    del[0-9]*) run_del "$run" "$target" "$test"; return 0 ;;
+    expiry) run_expiry "$run" "$target"; return 0 ;;
+    longrun)
+      log "run $run/$RUNS  $target: longrun (${LONGRUN_SECONDS}s)"
+      KEY_PREFIX="$T_PREFIX" KEY_MIN="$T_KEY_MIN" KEY_MAX=$((T_KEY_MIN + T_NKEYS - 1)) KEY_DESC="$T_KEY_BYTES" \
+        SIZE_ARG="$T_SIZE" VALUE_DESC="$T_VALUE" STEP_SAMPLER=1 SAMPLE_MS="$LONGRUN_SAMPLE_MS" \
+        SAMPLER_QUERY="DBSIZE|INFO memory" STEP_META="distinct_client_seed=$T_DISTINCT
+longrun_short_ttl_s=$LONGRUN_SHORT_TTL
+sample_ms=$LONGRUN_SAMPLE_MS" \
+        step "$run" "$target" longrun "${T_ARGS[@]}" --test-time="$LONGRUN_SECONDS"
+      return 0 ;;
+  esac
   if [ "$test" = snapshot ]; then
     local length=$((SNAPSHOT_BEFORE + SNAPSHOT_WINDOW + SNAPSHOT_AFTER + 5))
     log "run $run/$RUNS  $target: snapshot (${length}s of mixed load, BGSAVE after ${SNAPSHOT_BEFORE}s)"
@@ -911,7 +1124,14 @@ write_env() {
     echo "server_cpus=$SERVER_CPUS client_cpus=$CLIENT_CPUS single_cpu(redis-1t)=$SINGLE_CPU"
     echo "threads: redis-1t_io=1 redis_io=$REDIS_IO_THREADS valkey_io=$VALKEY_IO_THREADS valkey_io_sweep=${VALKEY_IO_SWEEP:-off} valkey-cluster_nodes=$SERVER_NCPU dragonfly=$DRAGONFLY_THREADS shardcoredb=$SHARDCOREDB_THREADS kevy=$KEVY_THREADS memtier=$THREADS"
     echo "workload: keys=$KEYS key_bytes=$KEY_BYTES value_bytes=$VALUE_BYTES ttl_seconds=$TTL_SECONDS conns=$CONNS pipeline=$PIPELINE duration=$DURATION warmup=$WARMUP runs=$RUNS profile=${PROFILE:-none}"
-    echo "tests: $TESTS (incr_keys=$INCR_KEYS setnx_keys=$SETNX_KEYS setnx_px=$SETNX_PX overwrite_sizes=$OVERWRITE_SIZES zipf_exp=$ZIPF_EXP distinct_client_seed=$DISTINCT_CLIENT_SEED)"
+    echo "tests: $TESTS (incr_keys=$INCR_KEYS setnx_keys=$SETNX_KEYS setnx_px=$SETNX_PX overwrite_sizes=$OVERWRITE_SIZES zipf_exp=$ZIPF_EXP distinct_client_seed=$DISTINCT_CLIENT_SEED hot_keys=$HOT_KEYS del_keys=$DEL_KEYS churn_requests=$CHURN_REQUESTS)"
+    echo "valkey_maxclients=$VALKEY_MAXCLIENTS"
+    case " $TESTS " in
+      *" expiry "*) echo "expiry: keys=$EXPIRY_KEYS lead=${EXPIRY_LEAD}s after=${EXPIRY_AFTER}s sample=${EXPIRY_SAMPLE_MS}ms" ;;
+    esac
+    case " $TESTS " in
+      *" longrun "*) echo "longrun: seconds=$LONGRUN_SECONDS short_ttl=${LONGRUN_SHORT_TTL}s long_ttl=${TTL_SECONDS}s sizes=$OVERWRITE_SIZES sample=${LONGRUN_SAMPLE_MS}ms" ;;
+    esac
     if [ "$FIXED_RATE" = 1 ]; then
       echo "fixed rate: $RATE_FRACTIONS percent of the peak, tests: $RATE_TESTS, peaks: ${RATE_PEAKS:-of each run}, closed loop: $([ "$CLOSED_LOOP" = 1 ] && echo on || echo off)"
     else
