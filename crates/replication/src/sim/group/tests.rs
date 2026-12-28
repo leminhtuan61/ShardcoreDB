@@ -930,8 +930,17 @@ fn a_history_that_no_store_could_have_given_fails() {
 /// preset, and what it is caught at: a violation, or the message of a
 /// panic, where the protocol itself noticed that something cannot be.
 fn caught(fault: Fault, preset: Preset, seeds: u64) -> (u64, Result<Violation, String>) {
+    // A member that takes requests only while a majority has answered it
+    // within the last second stops answering soon after it is cut off,
+    // and a read from its own store is then seldom old enough to be seen.
+    // The member that reads so takes requests whenever it leads.
+    let config = |fault| GroupNodeConfig {
+        admit_early: true,
+        fault,
+        ..GroupNodeConfig::default()
+    };
     let found = (0..seeds).find_map(|seed| {
-        let settings = (preset.1)(seed, 3, node(fault));
+        let settings = (preset.1)(seed, 3, config(fault));
         let run = std::panic::AssertUnwindSafe(|| run(seed, settings).1);
         match std::panic::catch_unwind(run) {
             Ok(Ok(_)) => None,
@@ -951,7 +960,7 @@ fn caught(fault: Fault, preset: Preset, seeds: u64) -> (u64, Result<Violation, S
     println!("{fault:?}: preset {}, seed {seed}: {how:?}", preset.0);
 
     // The same seed without the fault violates nothing.
-    if let Err(violation) = run(seed, (preset.1)(seed, 3, node(Fault::None))).1 {
+    if let Err(violation) = run(seed, (preset.1)(seed, 3, config(Fault::None))).1 {
         panic!(
             "preset {}, seed {seed}, without a fault: {violation}",
             preset.0
