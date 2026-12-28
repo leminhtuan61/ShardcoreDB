@@ -40,12 +40,21 @@
 //! [`Group::read_index`] asks for the commit index at the time of the
 //! request, confirmed by a majority to still be the leader's: a read that
 //! waits until the shard has applied that index sees every write that was
-//! acknowledged before the read was made. The answer comes in a later
-//! [`Ready::reads`], after a round of heartbeats that a majority answered.
-//! A follower passes the request on to the leader. A request is dropped,
-//! and `read_index` says so, where it cannot be answered: on a member that
-//! knows no leader, and on a leader that has not yet committed an entry of
-//! its own term.
+//! acknowledged before the read was made. Only the leader takes such a
+//! request; another member refuses it at once and names the leader it
+//! knows.
+//!
+//! A request that was taken always gets one of two answers in a later
+//! ready, never silence:
+//!
+//! * [`Ready::reads`]: the index, after a round of heartbeats that a
+//!   majority answered. A leader that has not yet committed an entry of its
+//!   own term cannot say what is committed; the request waits in the group
+//!   for that first commit.
+//! * [`Ready::reads_lost`]: this member stopped being the leader of the
+//!   term it took the request in, so the request will not be answered. A
+//!   leader that a majority no longer answers steps down within two
+//!   election timeouts, so this bounds the wait.
 
 use std::collections::VecDeque;
 
@@ -157,6 +166,9 @@ pub struct Ready {
     pub committed: Vec<Committed>,
     /// Read requests that were answered.
     pub reads: Vec<Read>,
+    /// The contexts of read requests that will not be answered, because
+    /// this member is no longer the leader of the term it took them in.
+    pub reads_lost: Vec<u64>,
     /// The role of this member and the leader it knows (0 for none), if
     /// either has changed.
     pub role: Option<(Role, u64)>,
@@ -199,6 +211,24 @@ impl std::fmt::Display for Dropped {
 }
 
 impl std::error::Error for Dropped {}
+
+/// A read request was not taken: this member is not the leader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotLeader {
+    /// The leader this member knows of, or 0 if it knows none.
+    pub leader: u64,
+}
+
+impl std::fmt::Display for NotLeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.leader {
+            0 => write!(f, "not the leader; there is no leader"),
+            leader => write!(f, "not the leader; the leader is member {leader}"),
+        }
+    }
+}
+
+impl std::error::Error for NotLeader {}
 
 /// A logger that drops everything.
 pub fn silent() -> slog::Logger {
@@ -250,6 +280,13 @@ pub struct Group {
     number: u64,
     election_ticks: usize,
     timeouts: Option<Sequence>,
+    /// Read requests taken as the leader of `read_term`, in three stages:
+    /// those that wait for the first commit of the term, those the protocol
+    /// has and will answer, and those that are lost and not yet reported.
+    reads_waiting: Vec<u64>,
+    reads_asked: Vec<u64>,
+    reads_lost: Vec<u64>,
+    read_term: u64,
 }
 
 impl Group {
@@ -300,6 +337,10 @@ impl Group {
             number: 0,
             election_ticks: config.election_ticks,
             timeouts: config.election_seed.map(Sequence),
+            reads_waiting: Vec::new(),
+            reads_asked: Vec::new(),
+            reads_lost: Vec::new(),
+            read_term: 0,
         };
         group.draw_timeout();
         Ok(group)
@@ -358,34 +399,94 @@ impl Group {
     }
 
     /// Asks for an index that a read may be served at; see the
-    /// [module](self). The answer comes in a later [`Ready::reads`] with
-    /// the same `context`.
+    /// [module](self). Only the leader takes the request; then the answer
+    /// comes in a later ready, in [`Ready::reads`] or in
+    /// [`Ready::reads_lost`], with the same `context`.
     ///
-    /// Returns `false` if the request was dropped at once. A request that
-    /// was not dropped may still never be answered, e.g. if the leader is
-    /// replaced; the caller needs a deadline of its own.
-    pub fn read_index(&mut self, context: u64) -> bool {
+    /// Requests that are open at the same time need different contexts.
+    pub fn read_index(&mut self, context: u64) -> Result<(), NotLeader> {
+        self.settle_reads();
+        if self.raw.raft.state != StateRole::Leader {
+            return Err(NotLeader {
+                leader: self.raw.raft.leader_id,
+            });
+        }
+        self.read_term = self.raw.raft.term;
+        if self.raw.raft.commit_to_current_term() {
+            self.ask(context);
+        } else {
+            // The protocol would drop it. It is asked once the first entry
+            // of the term is committed.
+            self.reads_waiting.push(context);
+        }
+        Ok(())
+    }
+
+    /// Hands a read request to the protocol, as the leader that has
+    /// committed in its term.
+    fn ask(&mut self, context: u64) {
         let raft = &self.raw.raft;
-        let before = (
-            raft.pending_read_count(),
-            raft.ready_read_count(),
-            raft.msgs.len(),
-        );
+        let before = (raft.pending_read_count(), raft.ready_read_count());
         self.raw.read_index(context.to_le_bytes().to_vec());
         let raft = &self.raw.raft;
-        let after = (
-            raft.pending_read_count(),
-            raft.ready_read_count(),
-            raft.msgs.len(),
-        );
+        if (raft.pending_read_count(), raft.ready_read_count()) == before {
+            // Dropped all the same. The caller is told so.
+            self.reads_lost.push(context);
+        } else {
+            self.reads_asked.push(context);
+        }
         self.draw_timeout();
-        after != before
+    }
+
+    /// Moves the read requests on: all of them are lost if this member is
+    /// no longer the leader of the term it took them in; those that waited
+    /// for the first commit of the term are asked once there is one.
+    fn settle_reads(&mut self) {
+        if self.reads_waiting.is_empty() && self.reads_asked.is_empty() {
+            return;
+        }
+        let raft = &self.raw.raft;
+        if raft.state != StateRole::Leader || raft.term != self.read_term {
+            self.reads_lost.append(&mut self.reads_asked);
+            self.reads_lost.append(&mut self.reads_waiting);
+        } else if !self.reads_waiting.is_empty() && raft.commit_to_current_term() {
+            for context in std::mem::take(&mut self.reads_waiting) {
+                self.ask(context);
+            }
+        }
     }
 
     /// Asks to be elected now, without waiting for the election timeout.
     pub fn campaign(&mut self) {
         // The only error is that of a message a peer must not send.
         let _ = self.raw.campaign();
+        self.draw_timeout();
+    }
+
+    /// Asks to be elected now, and to be voted for even by members that
+    /// have heard from a leader within the election timeout and would
+    /// ignore [`campaign`](Self::campaign). This is what a member does that
+    /// leadership is handed to; a member that does it on its own takes
+    /// leadership from a leader that may be alive.
+    ///
+    pub fn take_over(&mut self) {
+        let raft = &mut self.raw.raft;
+        if raft.state == StateRole::Leader {
+            return;
+        }
+        if raft.state != StateRole::Follower {
+            // The protocol takes the request only from a follower. A member
+            // that asks for votes has not been answered, or it would lead;
+            // it asks anew.
+            let term = raft.term;
+            raft.become_follower(term, 0);
+        }
+        let mut message = Message::default();
+        message.set_msg_type(MessageType::MsgTimeoutNow);
+        message.from = self.raw.raft.id;
+        message.to = self.raw.raft.id;
+        // Not an error: the message is one that peers send.
+        let _ = self.raw.step(message);
         self.draw_timeout();
     }
 
@@ -415,7 +516,19 @@ impl Group {
     /// what earlier readies appended.
     pub fn ready(&mut self, wal: &mut RecordWriter, out: &mut Vec<u8>) -> Option<Ready> {
         if !self.raw.has_ready() {
-            return None;
+            // Read requests that can be asked now give the protocol
+            // something to do; lost ones are reported without it.
+            self.settle_reads();
+            if !self.raw.has_ready() {
+                if self.reads_lost.is_empty() {
+                    return None;
+                }
+                return Some(Ready {
+                    number: self.number,
+                    reads_lost: std::mem::take(&mut self.reads_lost),
+                    ..Ready::default()
+                });
+            }
         }
         let mut ready = self.raw.ready();
         // `Group::step` takes no snapshots and the log offers none.
@@ -434,7 +547,7 @@ impl Group {
         if !held.is_empty() {
             self.held.push_back((number, held));
         }
-        let result = Ready {
+        let mut result = Ready {
             number,
             must_sync: ready.must_sync(),
             messages: ready.take_messages(),
@@ -452,17 +565,25 @@ impl Group {
                 .into_iter()
                 .filter_map(|state| {
                     let context = state.request_ctx.as_slice().try_into().ok()?;
+                    let context = u64::from_le_bytes(context);
+                    // An answer to a request that was reported lost, or
+                    // that was not made here, is not passed on.
+                    let at = self.reads_asked.iter().position(|c| *c == context)?;
+                    self.reads_asked.swap_remove(at);
                     Some(Read {
-                        context: u64::from_le_bytes(context),
+                        context,
                         index: state.index,
                     })
                 })
                 .collect(),
+            reads_lost: Vec::new(),
             role: ready
                 .ss()
                 .map(|state| (role(state.raft_state), state.leader_id)),
         };
         self.raw.advance_append_async(ready);
+        self.settle_reads();
+        result.reads_lost = std::mem::take(&mut self.reads_lost);
         Some(result)
     }
 
@@ -509,6 +630,28 @@ impl Group {
         self.raw.raft.leader_id
     }
 
+    /// The member this leader is handing leadership to, if it is doing so.
+    pub fn transferring(&self) -> Option<u64> {
+        self.raw.raft.lead_transferee
+    }
+
+    /// `true` if this member can serve its shard's clients: it is the
+    /// leader, is not handing leadership over, and the shard has applied an
+    /// entry of the current term, so that it holds every write that was
+    /// acknowledged in an earlier term.
+    pub fn serving(&self) -> bool {
+        let raft = &self.raw.raft;
+        raft.state == StateRole::Leader
+            && raft.lead_transferee.is_none()
+            && raft.apply_to_current_term()
+    }
+
+    /// For a member that is not the leader: the number of ticks since it
+    /// last heard from a leader, or since it began to wait for one.
+    pub fn silence(&self) -> usize {
+        self.raw.raft.election_elapsed
+    }
+
     /// The current term.
     pub fn term(&self) -> u64 {
         self.raw.raft.term
@@ -550,4 +693,4 @@ fn from_raft(state: &RaftHardState) -> HardState {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
