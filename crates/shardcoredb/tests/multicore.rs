@@ -48,7 +48,9 @@ fn check_ordering_seeds(name: &str, args: &[&str], seeds: impl Iterator<Item = u
             .map(|conn| {
                 let stream = server.connect();
                 let context = format!("{name}, seed {seed}, connection {conn}");
-                let tag = format!("{{{name}}}:{seed}:{conn}").replace(' ', "-");
+                // No braces: they would make the whole name a hash tag and
+                // put every key of the test on one shard.
+                let tag = format!("[{name}]:{seed}:{conn}").replace(' ', "-");
                 thread::Builder::new()
                     .name(context.clone())
                     .spawn(move || {
@@ -576,6 +578,193 @@ fn multi_key_commands_and_totals_cover_every_shard() {
         assert_eq!(integer(&mut c, &with(b"EXISTS")), 0);
         assert_eq!(integer(&mut c, &[b"DBSIZE"]), 0);
         assert_eq!(integer(&mut c, &[b"DEBUG", b"KEYS"]), 0);
+    }
+}
+
+/// Reads one array of bulk strings (or nulls), the reply to an `MGET`.
+fn read_values(stream: &mut TcpStream) -> Vec<Option<Vec<u8>>> {
+    fn line(stream: &mut TcpStream) -> String {
+        let mut line = Vec::new();
+        let mut byte = [0];
+        while !line.ends_with(b"\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            line.push(byte[0]);
+        }
+        line.truncate(line.len() - 2);
+        String::from_utf8(line).unwrap()
+    }
+    let header = line(stream);
+    let count: usize = header
+        .strip_prefix('*')
+        .unwrap_or_else(|| panic!("not an array: {header:?}"))
+        .parse()
+        .unwrap();
+    (0..count)
+        .map(|_| {
+            let len: i64 = line(stream).strip_prefix('$').unwrap().parse().unwrap();
+            let len = usize::try_from(len).ok()?;
+            let mut value = vec![0; len + 2];
+            stream.read_exact(&mut value).unwrap();
+            value.truncate(len);
+            Some(value)
+        })
+        .collect()
+}
+
+#[test]
+fn mset_msetnx_and_hash_tags_cover_every_shard() {
+    for threads in [2, 4] {
+        let Some(server) = Server::start(&["--threads", &threads.to_string()]) else {
+            return;
+        };
+        let mut c = server.connect();
+        let keys = keys_by_shard(&mut c, &format!("mset:{threads}"), threads, 2);
+        let mut all: Vec<&[u8]> = keys.iter().flatten().map(Vec::as_slice).collect();
+        all.rotate_left(1);
+        let total = all.len();
+
+        // One MSET with a key of every shard, one of them twice: the later
+        // value counts.
+        let mut mset: Vec<&[u8]> = vec![b"MSET"];
+        for key in &all {
+            mset.extend([*key, *key]);
+        }
+        mset.extend([all[0], b"again"]);
+        roundtrip(&mut c, &mset, b"+OK\r\n");
+        assert_eq!(integer(&mut c, &[b"DBSIZE"]), total);
+        let mut mget: Vec<&[u8]> = vec![b"MGET"];
+        mget.extend(all.iter().copied());
+        c.write_all(&request(&mget)).unwrap();
+        let values = read_values(&mut c);
+        assert_eq!(values[0].as_deref(), Some(&b"again"[..]));
+        for (key, value) in all.iter().zip(&values).skip(1) {
+            assert_eq!(value.as_deref(), Some(*key));
+        }
+
+        // MSETNX needs its keys on one shard.
+        let reply = request(&[b"MSETNX", &keys[0][0], b"x", &keys[1][0], b"y"]);
+        c.write_all(&reply).unwrap();
+        let mut error = [0; 11];
+        c.read_exact(&mut error).unwrap();
+        assert_eq!(&error, b"-CROSSSLOT ");
+        let mut rest = Vec::new();
+        let mut byte = [0];
+        while !rest.ends_with(b"\r\n") {
+            c.read_exact(&mut byte).unwrap();
+            rest.push(byte[0]);
+        }
+        roundtrip(
+            &mut c,
+            &[b"MSETNX", &keys[1][0], b"x", &keys[1][1], b"y"],
+            b":0\r\n",
+        );
+
+        // Keys with the same hash tag are on the shard of the tag.
+        let shard = integer(&mut c, &[b"DEBUG", b"SHARD", b"user:7"]);
+        for key in [
+            &b"{user:7}"[..],
+            b"{user:7}:name",
+            b"x{user:7}y",
+            b"{user:7}{z}",
+        ] {
+            assert_eq!(integer(&mut c, &[b"DEBUG", b"SHARD", key]), shard);
+        }
+        roundtrip(
+            &mut c,
+            &[
+                b"MSETNX",
+                b"{user:7}:name",
+                b"ann",
+                b"{user:7}:mail",
+                b"a@x",
+            ],
+            b":1\r\n",
+        );
+        roundtrip(
+            &mut c,
+            &[b"MSETNX", b"{user:7}:mail", b"b@x", b"{user:7}:age", b"9"],
+            b":0\r\n",
+        );
+        roundtrip(
+            &mut c,
+            &[b"MGET", b"{user:7}:name", b"{user:7}:mail", b"{user:7}:age"],
+            b"*3\r\n$3\r\nann\r\n$3\r\na@x\r\n$-1\r\n",
+        );
+        assert_eq!(
+            integer(&mut c, &[b"DEL", b"{user:7}:name", b"{user:7}:mail"]),
+            2
+        );
+    }
+}
+
+/// While several connections overwrite a set of keys with `MSET`, every
+/// `MGET` of them sees, for each shard, the values of a single `MSET`: the
+/// keys of one shard travel in one operation, which that shard executes as
+/// a whole. Keys with one hash tag are on one shard, so an `MGET` of them
+/// alone always sees a single `MSET`.
+#[test]
+fn a_multi_key_command_is_atomic_within_each_shard() {
+    const WRITERS: usize = 3;
+    const READERS: usize = 3;
+    const ROUNDS: usize = 400;
+    let threads = 4;
+    let Some(server) = Server::start(&["--threads", &threads.to_string()]) else {
+        return;
+    };
+    let mut c = server.connect();
+    let spread = keys_by_shard(&mut c, "atomic", threads, 3);
+    let tagged: Vec<Vec<u8>> = (0..8)
+        .map(|i| format!("{{atomic}}:{i}").into_bytes())
+        .collect();
+    // The groups of keys an `MGET` must see in one piece.
+    let groups: Vec<Vec<Vec<u8>>> = spread.into_iter().chain([tagged]).collect();
+
+    let mut workers = Vec::new();
+    for writer in 0..WRITERS {
+        let mut stream = server.connect();
+        let groups = groups.clone();
+        workers.push(thread::spawn(move || {
+            for round in 0..ROUNDS {
+                let value = format!("w{writer}:{round}").into_bytes();
+                // The spread keys in one MSET, the tagged ones in another.
+                let mut input = Vec::new();
+                let (tagged, spread) = groups.split_last().unwrap();
+                for keys in [spread.concat(), tagged.clone()] {
+                    let mut args: Vec<&[u8]> = vec![b"MSET"];
+                    for key in &keys {
+                        args.extend([key.as_slice(), &value]);
+                    }
+                    input.extend(request(&args));
+                }
+                stream.write_all(&input).unwrap();
+                expect(&mut stream, b"+OK\r\n+OK\r\n");
+            }
+        }));
+    }
+    for _ in 0..READERS {
+        let mut stream = server.connect();
+        let groups = groups.clone();
+        workers.push(thread::spawn(move || {
+            let all: Vec<&[u8]> = groups.iter().flatten().map(Vec::as_slice).collect();
+            let mut mget: Vec<&[u8]> = vec![b"MGET"];
+            mget.extend(all.iter().copied());
+            let mget = request(&mget);
+            for _ in 0..ROUNDS {
+                stream.write_all(&mget).unwrap();
+                let values = read_values(&mut stream);
+                let mut values = values.iter();
+                for group in &groups {
+                    let seen: Vec<_> = values.by_ref().take(group.len()).collect();
+                    assert!(
+                        seen.windows(2).all(|pair| pair[0] == pair[1]),
+                        "one MGET saw the keys of one shard from different MSETs: {seen:?}"
+                    );
+                }
+            }
+        }));
+    }
+    for worker in workers {
+        worker.join().unwrap();
     }
 }
 
