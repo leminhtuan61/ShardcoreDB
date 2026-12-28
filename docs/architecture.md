@@ -428,6 +428,58 @@ flowchart LR
   its own heap block. See [Log and cleaner](#log-and-cleaner).
 - **No `unsafe` code** in the crate, and no locks: one log and one index per shard. Items
   are read through byte slices, which is why they need no alignment.
+- **Lookups** read a control word, a slot word and the item; a batch of requests can
+  overlap these cache misses with prefetch hints. See
+  [Lookups and prefetching](#lookups-and-prefetching).
+
+### Lookups and prefetching
+
+A lookup of a key hashes it (xxh3), reads the directory and the segment's header (small,
+and in the caches), then the control word of the key's home group, then the slot word
+whose tag matched, then the item in the log: two cache lines for a 64-byte item that does
+not start on a line boundary. The control words of a segment are stored together, apart
+from the slot words, so they take 1/9 of the index (about 12 MB at 10 million keys) and
+are the part most likely to be in a cache; a lookup of a key that is not there, and the
+probe of an insert, read nothing else. In a store much larger than the caches the slot
+word and the item are cache misses, and each depends on the one before it.
+
+A profile of `get_hit` at 10,000,000 keys in the Linux VM (perf with a software clock,
+as the VM has no hardware counters) put about 42% of the samples on the first read of the
+item, about 13% on the control word, about 13% on the slot word, 3% on hashing and 1% on
+comparing the key; bounds checks did not show.
+
+**Prefetch hints for batches.** `ShardStore::prefetch_index(key)` starts loading the
+control word and the slot words of a key's home group: both addresses follow from the hash
+alone, so the two misses overlap. `prefetch_item(key)` then reads them, takes the first
+entry whose tag and hash bits match and starts loading the first two cache lines of its
+item. Neither changes anything. A caller with several requests in hand calls the first for
+every key, then the second for every key, then executes the requests, so that the misses
+of different requests overlap instead of following one another. The server does this for
+up to 16 requests at a time: for a pipeline, it parses the requests that have arrived
+ahead of the one it executes (a lone request is parsed once, as before), and for the
+single-key operations another thread sends it in a batch (the list of keys of a
+multi-key command is not hinted). Only keys of the thread's own shard are prefetched. The hints are plain loads whose value is thrown away (`std::hint::black_box`),
+not prefetch instructions, so the crate keeps its `#![forbid(unsafe_code)]`.
+
+**Tried and not kept: one cache line per group.** Storing each group's control word with
+its 8 slot words (7 slots and a spare byte, to fit 64 bytes), as MICA, CLHT and Dash do,
+makes a lookup that finds its key read one line of the index instead of two. It cut
+`get_hit` by 13 to 20% and the batched lookup by another 9 to 14%, but the control words
+were then spread over the whole index, about 110 MB instead of 12 MB: a lookup of a
+missing key took 1.6 to 2.1 times as long and an insert 31 to 66% longer, at 0.4 more
+bytes per key.
+See [Faster index lookups](benchmarks.md#faster-index-lookups-2026-12-28) for the figures.
+The code is not on `main`.
+
+**Prior art.** The bucket of one cache line with short fingerprints next to the
+references, tried above, is that of MICA (Lim, Han, Andersen and Kaminsky, NSDI '14),
+CLHT (David, Guerraoui and Trigonakis, *Asynchronized Concurrency*, ASPLOS '15) and Dash
+(Lu, Hao, Wang and Lo, *Dash: Scalable Hashing on Persistent Memory*, VLDB '20); the tag
+bits kept in the index entry are those of FASTER's hash index (Chandramouli et al.,
+SIGMOD '18). MICA also prefetches the index buckets and then the items of all requests of
+a batch before it processes them; the same two stages are the group prefetching of Chen,
+Ailamaki, Gibbons and Mowry, *Improving Hash Join Performance through Prefetching*
+(ICDE '04). No code was taken from any of them.
 
 ### Item format
 
