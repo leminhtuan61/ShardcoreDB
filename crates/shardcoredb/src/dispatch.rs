@@ -117,7 +117,13 @@ pub trait ServerStore: ShardStore {
         0
     }
 
-    /// How often an operation had to wait for a snapshot write to complete
+    /// Keys that snapshots have serialized just before a change to them,
+    /// rather than in their walk, since the store was created.
+    fn snapshot_copied(&self) -> u64 {
+        0
+    }
+
+    /// How often an operation had to wait for snapshot writes to complete
     /// before it could go on, since the store was created.
     fn snapshot_waits(&self) -> u64 {
         0
@@ -252,6 +258,7 @@ fn stats_of(store: &impl ServerStore) -> ShardStats {
         log_dead_tail: log.dead_tail_bytes as u64,
         log_dead_open: log.dead_open_bytes as u64,
         log_segments: log.segments as u64,
+        snapshot_copied: store.snapshot_copied(),
         snapshot_waits: store.snapshot_waits(),
         cleaner_segments: cleaner.segments,
         cleaner_copied_items: cleaner.copied_items,

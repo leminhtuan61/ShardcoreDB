@@ -397,8 +397,11 @@ impl Op {
 
 /// Several connections write while one of them asks for a snapshot; the
 /// server is then stopped and started again with `restart_threads` threads,
-/// and what it holds is compared with what was written.
-fn snapshot_while_writing(threads: usize, restart_threads: usize, seed: u64) {
+/// and what it holds is compared with what was written. With `filler`, the
+/// store holds that many more keys, which nobody changes, so that the walk
+/// of the snapshot takes a while and the writers change many keys before it
+/// gets to them.
+fn snapshot_while_writing(threads: usize, restart_threads: usize, seed: u64, filler: usize) {
     const WRITERS: usize = 4;
     const KEYS: usize = 250;
     const OPS: usize = 6_000;
@@ -420,6 +423,7 @@ fn snapshot_while_writing(threads: usize, restart_threads: usize, seed: u64) {
     assert_eq!(control.info("persistence", "snapshot_enabled"), "1");
     assert_eq!(control.info("persistence", "snapshot_generation"), "0");
     assert!(control.command(&[b"LASTSAVE"]).integer() >= started_s as i64 - 1);
+    fill(&mut control, filler, "filler", 40);
 
     let progress = AtomicUsize::new(0);
     thread::scope(|scope| {
@@ -493,6 +497,15 @@ fn snapshot_while_writing(threads: usize, restart_threads: usize, seed: u64) {
     );
     let manifest = Manifest::read(&dir.0).unwrap().unwrap();
     assert_eq!((manifest.generation, manifest.shards()), (1, threads));
+    if filler > 0 {
+        // The writes after `BGSAVE` changed keys the walk had not reached
+        // yet: they were copied one by one ahead of the change.
+        let copied: u64 = control
+            .info("persistence", "snapshot_copied_keys")
+            .parse()
+            .unwrap();
+        assert!(copied > 0, "{context}: no key was copied ahead of a change");
+    }
     drop(control);
     assert!(server.stop(libc::SIGTERM).success());
 
@@ -501,7 +514,8 @@ fn snapshot_while_writing(threads: usize, restart_threads: usize, seed: u64) {
     thread::sleep(Duration::from_millis(40));
     let server = start(restart_threads, &dir).expect("io_uring was available a moment ago");
     let mut client = Client::new(&server);
-    let mut expected_keys = 0;
+    assert_values(&mut client, filler, "filler", &context);
+    let mut expected_keys = filler;
 
     let marks: Vec<Vec<u8>> = (0..2 * MARKS)
         .map(|index| format!("mark:{seed}:{index}").into_bytes())
@@ -557,23 +571,23 @@ fn snapshot_while_writing(threads: usize, restart_threads: usize, seed: u64) {
 
 #[test]
 fn snapshot_while_writing_with_1_thread() {
-    snapshot_while_writing(1, 1, 1);
+    snapshot_while_writing(1, 1, 1, 0);
 }
 
 #[test]
 fn snapshot_while_writing_with_2_threads() {
-    snapshot_while_writing(2, 2, 2);
+    snapshot_while_writing(2, 2, 2, 0);
 }
 
 #[test]
 fn snapshot_while_writing_with_4_threads() {
-    snapshot_while_writing(4, 4, 3);
+    snapshot_while_writing(4, 4, 3, 0);
 }
 
 #[test]
 fn snapshot_while_writing_with_more_threads_than_cores() {
     let cores = thread::available_parallelism().map_or(1, usize::from);
-    snapshot_while_writing(2 * cores + 1, 2 * cores + 1, 4);
+    snapshot_while_writing(2 * cores + 1, 2 * cores + 1, 4, 0);
 }
 
 /// Dozens of shards, each writing a file of its own, loaded by as many
@@ -581,21 +595,29 @@ fn snapshot_while_writing_with_more_threads_than_cores() {
 #[test]
 fn snapshot_while_writing_with_many_threads() {
     for (index, threads) in common::many_threads().into_iter().enumerate() {
-        snapshot_while_writing(threads, threads, 20 + index as u64);
-        snapshot_while_writing(threads, 3, 40 + index as u64);
+        snapshot_while_writing(threads, threads, 20 + index as u64, 0);
+        snapshot_while_writing(threads, 3, 40 + index as u64, 0);
     }
+}
+
+/// The same with a store large enough that the snapshot is still walking
+/// while the writers change keys all over it.
+#[test]
+fn snapshot_while_writing_to_a_large_store() {
+    snapshot_while_writing(1, 2, 9, 150_000);
+    snapshot_while_writing(2, 1, 10, 150_000);
 }
 
 #[test]
 fn snapshot_is_loaded_by_a_server_with_fewer_threads() {
-    snapshot_while_writing(4, 2, 5);
-    snapshot_while_writing(3, 1, 6);
+    snapshot_while_writing(4, 2, 5, 0);
+    snapshot_while_writing(3, 1, 6, 0);
 }
 
 #[test]
 fn snapshot_is_loaded_by_a_server_with_more_threads() {
-    snapshot_while_writing(1, 4, 7);
-    snapshot_while_writing(2, 5, 8);
+    snapshot_while_writing(1, 4, 7, 0);
+    snapshot_while_writing(2, 5, 8, 0);
 }
 
 /// Writes `keys` keys with values of `value_len` bytes that start with
@@ -617,8 +639,19 @@ fn fill(client: &mut Client, keys: usize, tag: &str, value_len: usize) {
     }
 }
 
-/// Asserts that every one of `keys` keys has a value starting with `tag`.
+/// Asserts that every one of `keys` keys has a value starting with `tag`,
+/// and that the store holds nothing else.
 fn assert_filled(client: &mut Client, keys: usize, tag: &str, context: &str) {
+    assert_values(client, keys, tag, context);
+    assert_eq!(
+        client.command(&[b"DBSIZE"]).integer(),
+        keys as i64,
+        "{context}"
+    );
+}
+
+/// Asserts that every one of `keys` keys has a value starting with `tag`.
+fn assert_values(client: &mut Client, keys: usize, tag: &str, context: &str) {
     for chunk in (0..keys).collect::<Vec<_>>().chunks(2_000) {
         let mut requests = Vec::new();
         for key in chunk {
@@ -638,11 +671,6 @@ fn assert_filled(client: &mut Client, keys: usize, tag: &str, context: &str) {
             }
         }
     }
-    assert_eq!(
-        client.command(&[b"DBSIZE"]).integer(),
-        keys as i64,
-        "{context}"
-    );
 }
 
 /// A server that is killed while it writes a snapshot leaves the previous
@@ -729,10 +757,13 @@ fn killed_while_saving_the_previous_snapshot_still_loads() {
 }
 
 /// Writes that arrive right behind a `BGSAVE` and touch the whole keyspace
-/// are slowed down to the speed of the disk, and none of them leaks into
-/// the snapshot.
+/// each copy one key ahead of the change, not a part of the index. This
+/// burst can copy keys faster than the disk takes them; the copies may then
+/// pile up to the backlog limit, and only then do the writes wait for the
+/// disk: the memory stays bounded. None of the writes leaks
+/// into the snapshot.
 #[test]
-fn heavy_writes_during_a_snapshot_wait_for_the_disk() {
+fn heavy_writes_during_a_snapshot_copy_one_key_each() {
     const KEYS: usize = 120_000;
     let dir = TempDir::new("pressure");
     let Some(server) = start(1, &dir) else {
@@ -740,6 +771,7 @@ fn heavy_writes_during_a_snapshot_wait_for_the_disk() {
     };
     let mut client = Client::new(&server);
     fill(&mut client, KEYS, "before", 300);
+    assert_eq!(client.info("persistence", "snapshot_copied_keys"), "0");
     assert_eq!(
         client.info("persistence", "snapshot_backpressure_waits"),
         "0"
@@ -783,18 +815,31 @@ fn heavy_writes_during_a_snapshot_wait_for_the_disk() {
         watcher.join().unwrap()
     });
     assert_eq!(client.wait_for_save(), 1);
+    let copied: u64 = client
+        .info("persistence", "snapshot_copied_keys")
+        .parse()
+        .unwrap();
     let waits: u64 = client
         .info("persistence", "snapshot_backpressure_waits")
         .parse()
         .unwrap();
-    assert!(waits > 0, "the writes never had to wait for the disk");
-    // The store is some 40 MB; the snapshot needed a few MB on top of it.
+    // Every key is either walked or copied, never both; the overwrite came
+    // right behind `BGSAVE`, so most keys were copied.
+    assert!(
+        copied > KEYS as u64 / 2 && copied <= KEYS as u64,
+        "{copied} keys copied ahead of a change"
+    );
+    // Some 40 MB of copies against a backlog limit of 8 MiB (the store is
+    // some 40 MB, a 32nd of which is less than the minimum). Whether the
+    // writes had to wait depends on how fast the disk took the rest.
     assert!(memory_before > 30 << 20, "{memory_before}");
     println!(
-        "used_memory: {memory_before} before the snapshot, {peak} at most during it; {waits} waits"
+        "used_memory: {memory_before} before the snapshot, {peak} at most during it; {copied} \
+         keys copied, {waits} waits"
     );
+    // The backlog limit, the engine's buffer and a spare one.
     assert!(
-        peak < memory_before + (8 << 20),
+        peak < memory_before + (14 << 20),
         "memory went from {memory_before} to {peak} bytes during the snapshot"
     );
     assert_filled(&mut client, KEYS, "after", "after the overwrite");

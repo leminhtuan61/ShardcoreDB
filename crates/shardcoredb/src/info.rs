@@ -48,7 +48,10 @@ pub struct ShardStats {
     pub log_dead_open: u64,
     /// Log segments that hold memory.
     pub log_segments: u64,
-    /// How often the thread has waited for a snapshot write to complete
+    /// Keys that snapshots have serialized just before a change to them,
+    /// rather than in their walk, since the server started.
+    pub snapshot_copied: u64,
+    /// How often the thread has waited for snapshot writes to complete
     /// before it went on with an operation, since the server started.
     pub snapshot_waits: u64,
     /// Log segments the cleaner has emptied and released, since the server
@@ -73,6 +76,7 @@ impl ShardStats {
         self.log_dead_tail += other.log_dead_tail;
         self.log_dead_open += other.log_dead_open;
         self.log_segments += other.log_segments;
+        self.snapshot_copied += other.snapshot_copied;
         self.snapshot_waits += other.snapshot_waits;
         self.cleaner_segments += other.cleaner_segments;
         self.cleaner_copied_items += other.cleaner_copied_items;
@@ -428,8 +432,9 @@ impl StatsReply {
                 Section::Persistence(section) => {
                     let _ = write!(
                         text,
-                        "{section}snapshot_backpressure_waits:{}\r\n",
-                        total.snapshot_waits
+                        "{section}snapshot_copied_keys:{}\r\n\
+                         snapshot_backpressure_waits:{}\r\n",
+                        total.snapshot_copied, total.snapshot_waits
                     );
                 }
                 Section::Memory(max_memory) => {
@@ -527,7 +532,8 @@ mod tests {
         log_dead_tail: 300,
         log_dead_open: 79_700,
         log_segments: 3,
-        snapshot_waits: 9,
+        snapshot_copied: 9,
+        snapshot_waits: 4,
         cleaner_segments: 7,
         cleaner_copied_items: 6_000,
         cleaner_copied_bytes: 600_000,
@@ -583,7 +589,8 @@ mod tests {
             "rdb_last_bgsave_time_sec:-1",
             "snapshot_enabled:1",
             "snapshot_generation:4",
-            "snapshot_backpressure_waits:9",
+            "snapshot_copied_keys:9",
+            "snapshot_backpressure_waits:4",
             "# Stats",
             "client_output_buffer_limit_disconnections:1",
             "log_cleaner_segments:7",

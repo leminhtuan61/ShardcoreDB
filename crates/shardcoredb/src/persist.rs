@@ -24,11 +24,11 @@
 //! rename  to "snapshot-<generation>-<shard>.scdb"
 //! ```
 //!
-//! Each [`tick`](Shard::tick) lets the engine serialize about one index
-//! segment ([`STEP_SLOTS`]) into its buffer and, when no write is under
-//! way, hands the buffer to the kernel as the next block. So the snapshot
-//! advances by a bounded amount of work per loop iteration, and blocks are
-//! as large as what was serialized while the previous write was in flight.
+//! Each [`tick`](Shard::tick) lets the engine walk about one index segment
+//! ([`STEP_SLOTS`]) into its buffer and, when no write is under way, hands
+//! the buffer to the kernel as the next block. So the snapshot advances by
+//! a bounded amount of work per loop iteration, and blocks are as large as
+//! what was serialized while the previous write was in flight.
 //!
 //! When every shard has its file, the thread that coordinates the snapshot
 //! writes the manifest the same way (create, write, fsync, rename, fsync of
@@ -36,22 +36,44 @@
 //! [`snapshot`](crate::snapshot) for why the rename of the manifest is the
 //! commit.
 //!
-//! # Memory
+//! # Keeping the disk out of the event loop
 //!
-//! The engine serializes a segment before a write changes it for the first
-//! time during a snapshot. Under a write load that touches segments faster
-//! than the disk takes them, the serialized records would pile up without
-//! limit. They do not, because every operation on the store first checks
-//! the engine's buffer, and if it holds more than [`BUFFER_LIMIT`] bytes the
-//! thread waits, right there, for the write in flight to complete and
-//! starts the next one with the buffer. The wait is on the io_uring, so
-//! completions for connections that arrive in the meantime are kept for the
-//! event loop, but nothing else is served by this thread while it lasts:
-//! writers are slowed down to the speed of the disk instead of the memory
-//! growing. The memory a snapshot needs on top of the store is therefore
-//! bounded by two buffers (one being filled, one being written), each of at
-//! most [`BUFFER_LIMIT`] plus the records of the segments one operation or
-//! one step touches, whatever the size of the store.
+//! A snapshot must not take the thread away from its clients. Four things
+//! see to it:
+//!
+//! * **A change costs one record.** Before a command changes a key that
+//!   the walk has not reached yet, the engine serializes that key, not its
+//!   index segment (see `Engine::snapshot_begin`). What writes add to the
+//!   snapshot grows with the number of writes, some 60 bytes each for small
+//!   keys, not with the size of the store.
+//! * **Writes are queued, not waited for.** When the engine's buffer holds
+//!   more than [`BUFFER_LIMIT`], it is sealed as a block and queued behind
+//!   the write in flight, and the engine gets an empty one; nothing waits
+//!   for the queue to drain. The file operations themselves are requests
+//!   on the io_uring, executed by the kernel.
+//! * **The walk follows the disk.** A tick lets the engine walk only while
+//!   no block is queued behind the write in flight and its buffer holds no
+//!   more than [`BUFFER_LIMIT`]. The completion of the write lets it go on.
+//! * **The walk takes a bounded share of a busy thread.** In an iteration
+//!   that served clients, the walk may take no more than one
+//!   [`WALK_SHARE_INV`]th of the time since the snapshot began. When the
+//!   thread has nothing else to do, it walks as fast as the disk allows.
+//!   Serializing the store costs the same CPU time either way, so under
+//!   load the snapshot takes longer instead of taking that time from the
+//!   clients in one go.
+//!
+//! So the memory a snapshot needs is what the writes copied while the disk
+//! was busy, plus about two buffers. Only if writes copy keys faster than
+//! the disk takes them for long enough that the queued and buffered bytes
+//! exceed the *backlog limit* (a 32nd of the store's memory when the
+//! snapshot began, and at least [`MIN_BACKLOG`]) does an operation wait,
+//! right there, for queued writes to complete: rather than let a burst of
+//! writes make the memory grow without limit, the writers are slowed down
+//! to the speed of the disk. The wait is on the io_uring, so completions
+//! for connections that arrive in the meantime are kept for the event loop,
+//! but nothing else is served by this thread while it lasts. `INFO
+//! persistence` counts these waits (`snapshot_backpressure_waits`) and the
+//! keys copied ahead of a change (`snapshot_copied_keys`).
 
 use std::collections::VecDeque;
 use std::ffi::CString;
@@ -61,6 +83,7 @@ use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use io_uring::{IoUring, opcode, squeue, types};
 use shardcoredb_storage::{
@@ -70,8 +93,7 @@ use shardcoredb_storage::{
 
 use crate::dispatch::{FinishedSave, SHARD_SEED, ServerStore, ShardOutcome};
 use crate::snapshot::{
-    self, BLOCK_HEADER_LEN, MANIFEST_NAME, Manifest, ShardFile, ShardHeader, TMP_SUFFIX,
-    shard_file_name,
+    self, MANIFEST_NAME, Manifest, ShardFile, ShardHeader, TMP_SUFFIX, shard_file_name,
 };
 
 /// The operation, in the high half of `user_data`, of requests that belong
@@ -88,9 +110,25 @@ const JOB_COMMIT: u32 = 1;
 /// that many keys and values.
 const STEP_SLOTS: usize = 4096;
 
-/// The engine's buffer is not filled beyond this by the walk, and an
-/// operation that finds more than this in it waits for the disk first.
+/// The walk does not add to the engine's buffer while it holds more than
+/// this.
 const BUFFER_LIMIT: usize = 1 << 20;
+
+/// When no write is in flight, a block is started once the buffer holds at
+/// least this much, or the walk is complete: blocks of a few records
+/// written one after the other would cost a request each.
+const MIN_BLOCK: usize = 256 * 1024;
+
+/// The backlog limit is at least this; see *Keeping the disk out of the
+/// event loop*.
+const MIN_BACKLOG: usize = 8 << 20;
+
+/// The backlog limit is the store's memory divided by this.
+const BACKLOG_FRACTION: usize = 32;
+
+/// A thread busy with clients gives the walk of a snapshot at most one
+/// `WALK_SHARE_INV`th of its time: 2.5%.
+const WALK_SHARE_INV: u32 = 40;
 
 /// Bytes of the log one step of the cleaner looks at when a write has found
 /// the log full and waits for room (see `Shard::make_room`): the same as a
@@ -313,6 +351,22 @@ struct Saving {
     records: u64,
     /// Bytes written or queued so far.
     len: u64,
+    /// When the snapshot began.
+    begun: Instant,
+    /// Time the walk has taken in iterations that served clients.
+    walk_time: Duration,
+    /// Memory held by the blocks queued or being written.
+    queued: usize,
+    /// Queued and buffered bytes beyond which operations wait for the disk.
+    backlog_limit: usize,
+}
+
+impl Saving {
+    /// How long the walk has to wait before it may take more of a busy
+    /// thread's time, at `now`; zero if it may go on now.
+    fn walk_delay(&self, now: Instant) -> Duration {
+        (self.walk_time * WALK_SHARE_INV).saturating_sub(now.saturating_duration_since(self.begun))
+    }
 }
 
 /// The last steps of a snapshot, on the thread that coordinates it.
@@ -350,8 +404,12 @@ pub(crate) struct Shard {
     committed: Option<Option<u64>>,
     /// A buffer to give the engine in exchange for a full one.
     spare: Vec<u8>,
-    /// How often an operation waited for a write; see `wait_for_room`.
+    /// Keys copied ahead of a change by the snapshots that have ended.
+    copied: u64,
+    /// How often an operation waited for the disk; see `wait_for_disk`.
     waits: u64,
+    /// See [`note_iteration`](Self::note_iteration).
+    idle: bool,
 }
 
 impl Shard {
@@ -376,7 +434,9 @@ impl Shard {
             commit: None,
             committed: None,
             spare: Vec::new(),
+            copied: 0,
             waits: 0,
+            idle: false,
         }
     }
 
@@ -397,15 +457,20 @@ impl Shard {
                     .push((user_data, cqe.result(), cqe.flags()));
             }
         }
-        for &(job, result) in &files[..count] {
-            let job = match job {
+        for &(job_id, result) in &files[..count] {
+            let job = match job_id {
                 JOB_SHARD => self.saving.as_mut().map(|saving| &mut saving.job),
                 _ => self.commit.as_mut().map(|commit| &mut commit.job),
             };
-            let buffer = job.and_then(|job| job.complete(result));
-            if let Some(mut buffer) = buffer
-                && self.spare.capacity() == 0
+            let Some(mut buffer) = job.and_then(|job| job.complete(result)) else {
+                continue;
+            };
+            if job_id == JOB_SHARD
+                && let Some(saving) = &mut self.saving
             {
+                saving.queued -= buffer.capacity();
+            }
+            if self.spare.capacity() == 0 {
                 buffer.clear();
                 self.spare = buffer;
             }
@@ -484,6 +549,7 @@ impl Shard {
         saving.block_at = 0;
         if last {
             saving.records = self.engine.snapshot_records();
+            self.copied += self.engine.snapshot_copied();
             snapshot::end_marker(
                 &mut buffer,
                 saving.generation,
@@ -494,6 +560,7 @@ impl Shard {
         }
         saving.len += buffer.len() as u64;
         if !buffer.is_empty() {
+            saving.queued += buffer.capacity();
             saving.job.steps.push_back(Step::Write(buffer));
         }
         if last {
@@ -513,6 +580,7 @@ impl Shard {
         let Some(mut saving) = self.saving.take() else {
             return;
         };
+        self.copied += self.engine.snapshot_copied();
         self.engine.snapshot_end();
         self.spare = Vec::new();
         let error = saving
@@ -530,13 +598,66 @@ impl Shard {
         });
     }
 
-    /// Called before every operation on the engine: keeps the snapshot
-    /// buffer from growing beyond [`BUFFER_LIMIT`] by more than what one
-    /// operation adds.
+    /// Called before every operation on the engine: queues the engine's
+    /// buffer once it holds more than [`BUFFER_LIMIT`], so that what one
+    /// operation finds in it is bounded.
     #[inline]
     fn relieve(&mut self) {
         if self.engine.snapshot_buffered() > BUFFER_LIMIT {
-            self.wait_for_room();
+            self.queue_buffer();
+        }
+    }
+
+    /// See [`relieve`](Self::relieve) and *Keeping the disk out of the event
+    /// loop* in the module documentation.
+    #[cold]
+    fn queue_buffer(&mut self) {
+        let Some(saving) = &self.saving else {
+            // No file to write to: nothing can be done with the records.
+            self.engine.snapshot_end();
+            return;
+        };
+        if saving.job.error.is_some() {
+            // The file is lost; `tick` reports it once the job has nothing
+            // in flight. The records are of no use any more.
+            self.engine.snapshot_end();
+            return;
+        }
+        self.flush(false);
+        self.start_next(JOB_SHARD);
+        if self
+            .saving
+            .as_ref()
+            .is_some_and(|saving| saving.queued > saving.backlog_limit)
+        {
+            self.wait_for_disk();
+        }
+    }
+
+    /// Waits until the queued blocks are back under the backlog limit, or
+    /// the file has failed.
+    #[cold]
+    fn wait_for_disk(&mut self) {
+        self.waits += 1;
+        loop {
+            match &self.saving {
+                Some(saving)
+                    if saving.job.error.is_none() && saving.queued > saving.backlog_limit => {}
+                _ => return,
+            }
+            self.start_next(JOB_SHARD);
+            match self.ring.submit_and_wait(1) {
+                Ok(_) => {}
+                Err(error) if is_retryable(&error) => {}
+                Err(error) => {
+                    // The ring itself failed; the event loop will find out
+                    // and stop the server.
+                    if let Some(saving) = &mut self.saving {
+                        saving.job.error.get_or_insert(error);
+                    }
+                }
+            }
+            self.reap();
         }
     }
 
@@ -589,18 +710,13 @@ impl Shard {
     /// survivor segment, each at most once. (An item that fits in the log
     /// does not get that far: it has room as soon as a segment has been
     /// released and none is being cleaned.)
-    ///
-    /// With a snapshot in progress a step can wait for the disk
-    /// ([`wait_for_room`](Self::wait_for_room)), which returns when the
-    /// write in flight completes or fails.
     #[cold]
     fn make_room(&mut self, now_ms: u64) -> bool {
         loop {
             if !self.engine.room_pending(now_ms) {
                 return false;
             }
-            // A step can add an index segment's worth of records to the
-            // buffer of a snapshot in progress.
+            // A step can copy keys for a snapshot in progress.
             self.relieve();
             if self.engine.clean(ROOM_STEP_BYTES, now_ms).segments_freed > 0 {
                 return true;
@@ -608,48 +724,24 @@ impl Shard {
         }
     }
 
-    /// Waits until the buffer can be handed to the kernel, and hands it
-    /// over. See *Memory* in the module documentation.
-    #[cold]
-    fn wait_for_room(&mut self) {
-        self.waits += 1;
-        loop {
-            let Some(saving) = &self.saving else {
-                // No file to write to: nothing can be done with the buffer.
-                self.engine.snapshot_end();
-                return;
-            };
-            if saving.job.error.is_some() {
-                // The file is lost; `tick` reports it once the job has
-                // nothing in flight. The records are of no use any more.
-                self.engine.snapshot_end();
-                return;
-            }
-            if saving.job.is_idle() {
-                self.flush(false);
-                self.start_next(JOB_SHARD);
-                return;
-            }
-            self.start_next(JOB_SHARD);
-            match self.ring.submit_and_wait(1) {
-                Ok(_) => {}
-                Err(error) if is_retryable(&error) => {}
-                Err(error) => {
-                    // The ring itself failed; the event loop will find out
-                    // and stop the server.
-                    if let Some(saving) = &mut self.saving {
-                        saving.job.error.get_or_insert(error);
-                    }
-                }
-            }
-            self.reap();
+    /// Tells the shard how the last iteration of the event loop went: it
+    /// slept until something happened, and it found completions to handle
+    /// (`work`) or not. A thread that slept and woke up to nothing is idle,
+    /// and stays idle until a completion arrives: in the meantime the walk
+    /// of a snapshot may take all the time it wants.
+    pub fn note_iteration(&mut self, slept: bool, work: bool) {
+        if work {
+            self.idle = false;
+        } else if slept {
+            self.idle = true;
         }
     }
 
     /// One step of the snapshot in progress, if there is one: lets the
-    /// engine serialize some more, starts the next file operation, and
-    /// notices when a file is complete. Called once per iteration of the
-    /// event loop.
+    /// engine walk some more, starts the next file operation, and notices
+    /// when a file is complete. Called once per iteration of the event loop.
+    /// Never waits; see *Keeping the disk out of the event loop* in the
+    /// module documentation.
     pub fn tick(&mut self) {
         if let Some(saving) = &mut self.saving {
             if saving.job.error.is_some() {
@@ -657,9 +749,18 @@ impl Shard {
                     self.fail_saving();
                 }
             } else {
-                if !saving.walked && self.engine.snapshot_buffered() <= BUFFER_LIMIT {
-                    saving.walked =
-                        self.engine.snapshot_step(STEP_SLOTS) == SnapshotProgress::Complete;
+                if !saving.walked
+                    && saving.job.steps.is_empty()
+                    && self.engine.snapshot_buffered() <= BUFFER_LIMIT
+                {
+                    let now = Instant::now();
+                    if self.idle || saving.walk_delay(now).is_zero() {
+                        let progress = self.engine.snapshot_step(STEP_SLOTS);
+                        if !self.idle {
+                            saving.walk_time += now.elapsed();
+                        }
+                        saving.walked = progress == SnapshotProgress::Complete;
+                    }
                 }
                 if saving.job.is_idle() {
                     if saving.sealed {
@@ -674,9 +775,12 @@ impl Shard {
                         self.spare = Vec::new();
                     } else if saving.walked {
                         self.flush(true);
-                    } else if self.engine.snapshot_buffered() > saving.block_at + BLOCK_HEADER_LEN {
+                    } else if self.engine.snapshot_buffered() >= saving.block_at + MIN_BLOCK {
                         self.flush(false);
                     }
+                } else if !saving.walked && self.engine.snapshot_buffered() > BUFFER_LIMIT {
+                    // What the writes have copied meanwhile: queue it.
+                    self.flush(false);
                 }
                 self.start_next(JOB_SHARD);
             }
@@ -716,16 +820,44 @@ impl Shard {
     /// waiting for a completion: the event loop must not block.
     pub fn busy(&self) -> bool {
         let saving = self.saving.as_ref().is_some_and(|saving| {
-            saving.job.current.is_none()
-                || (saving.job.error.is_none()
-                    && !saving.walked
-                    && self.engine.snapshot_buffered() <= BUFFER_LIMIT)
+            if saving.job.error.is_some() {
+                return saving.job.current.is_none();
+            }
+            let buffered = self.engine.snapshot_buffered();
+            let write = (saving.job.current.is_none()
+                && (!saving.job.steps.is_empty()
+                    || saving.sealed
+                    || saving.walked
+                    || buffered >= saving.block_at + MIN_BLOCK))
+                || (!saving.walked && buffered > BUFFER_LIMIT);
+            let walk = !saving.walked
+                && saving.job.steps.is_empty()
+                && buffered <= BUFFER_LIMIT
+                && (self.idle || saving.walk_delay(Instant::now()).is_zero());
+            write || walk
         });
         let commit = self
             .commit
             .as_ref()
             .is_some_and(|commit| commit.job.current.is_none());
         saving || commit || self.outcome.is_some() || self.committed.is_some()
+    }
+
+    /// How long the event loop may sleep at most because of the snapshot in
+    /// progress: until the walk may take more of the thread's time. `None`
+    /// if the snapshot sets no limit (it waits for a completion, or there
+    /// is none).
+    pub fn snapshot_wait(&self) -> Option<Duration> {
+        let saving = self.saving.as_ref()?;
+        if saving.job.error.is_some()
+            || saving.walked
+            || !saving.job.steps.is_empty()
+            || self.engine.snapshot_buffered() > BUFFER_LIMIT
+        {
+            return None;
+        }
+        let delay = saving.walk_delay(Instant::now());
+        (!delay.is_zero()).then_some(delay)
     }
 
     /// How writing this shard's snapshot file ended, once.
@@ -862,11 +994,17 @@ impl ShardStore for Shard {
 
 impl ServerStore for Shard {
     fn used_memory(&self) -> usize {
-        // The buffer being written is not the engine's any more, and the
-        // spare one is not yet.
-        let in_flight = |job: &Job| match &job.current {
-            Some(Step::Write(buffer)) => buffer.capacity(),
-            _ => 0,
+        // The buffers queued or being written are not the engine's any
+        // more, and the spare one is not yet.
+        let in_flight = |job: &Job| {
+            job.current
+                .iter()
+                .chain(&job.steps)
+                .map(|step| match step {
+                    Step::Write(buffer) => buffer.capacity(),
+                    _ => 0,
+                })
+                .sum::<usize>()
         };
         self.engine.memory_usage().total()
             + self.spare.capacity()
@@ -874,6 +1012,10 @@ impl ServerStore for Shard {
                 .saving
                 .as_ref()
                 .map_or(0, |saving| in_flight(&saving.job))
+    }
+
+    fn snapshot_copied(&self) -> u64 {
+        self.copied + self.engine.snapshot_copied()
     }
 
     fn snapshot_waits(&self) -> u64 {
@@ -889,14 +1031,7 @@ impl ServerStore for Shard {
     }
 
     fn clean(&mut self, budget: usize, now_ms: u64) -> bool {
-        // A cleaner step can add an index segment's worth of records to the
-        // buffer of a snapshot in progress. It is background work, so while
-        // the buffer is over its limit the step is skipped, not made to wait
-        // for the disk like an operation of a client; the event loop comes
-        // back to it once a write has completed.
-        if self.engine.snapshot_buffered() > BUFFER_LIMIT {
-            return false;
-        }
+        self.relieve();
         self.engine.clean(budget, now_ms).pending
     }
 
@@ -944,6 +1079,10 @@ impl ServerStore for Shard {
             sealed: false,
             records: 0,
             len: 0,
+            begun: Instant::now(),
+            walk_time: Duration::ZERO,
+            queued: 0,
+            backlog_limit: (self.engine.memory_usage().total() / BACKLOG_FRACTION).max(MIN_BACKLOG),
         });
     }
 }

@@ -12,16 +12,31 @@ redis-cli bgsave
 redis-cli info persistence
 ```
 
-A snapshot is taken without `fork`. Each thread writes its own shard through io_uring while
-it keeps serving commands, and writes a part of its index out ahead of its turn only when a
-command is about to change it. The extra memory is a few buffers, not a copy of the data.
+A snapshot is taken without `fork`. Each thread walks its own shard and writes it through
+io_uring while it keeps serving commands. When a command is about to change a key the walk
+has not reached yet, the thread writes out that one key first, as it was. The extra memory is
+the records waiting for the disk, not a copy of the data.
 
-What it costs, measured on a laptop VM at 10,000,000 keys under a load with one write in
-eleven requests ([benchmarks](benchmarks.md#the-cost-of-a-snapshot-under-load)): memory rose by
-0.7%, and the snapshot took about 2 s, but in its first second or two the server answered only
-6% to 14% of its earlier rate. A thread whose snapshot buffer is full waits for the disk and
-serves nothing meanwhile ([Limitations](limitations.md)), so how deep and how long this is
-depends on the disk.
+The thread does not wait for the disk:
+
+- Full buffers (1 MiB) are queued behind the write in flight, and the walk goes on when the
+  disk has taken them, so it runs at the speed of the disk.
+- A thread that is busy with clients gives the walk a fortieth of its time; an idle thread
+  walks as fast as the disk allows. Under load a snapshot therefore takes longer, rather
+  than taking the time from the clients.
+- What writes add meanwhile is one record per changed key (some 60 bytes for small keys).
+  Only a burst of writes that copies keys faster than the disk takes them, until the waiting
+  records exceed a 32nd of the store (at least 8 MiB per thread), makes the thread wait for
+  the disk, serving nothing meanwhile ([Limitations](limitations.md)).
+
+`INFO persistence` reports `snapshot_copied_keys`, the keys written out ahead of a change,
+and `snapshot_backpressure_waits`, the times a thread had to wait for the disk.
+
+Before this design, a change wrote out the whole part of the index it fell into, and a thread
+waited for the disk whenever 1 MiB was waiting. On a laptop VM at 10,000,000 keys under a load
+with one write in eleven requests ([benchmarks](benchmarks.md#the-cost-of-a-snapshot-under-load))
+memory rose by only 0.7%, but in the first second or two of the 2 s snapshot the server
+answered 6% to 14% of its earlier rate. The present design has not been measured there yet.
 
 ## What a snapshot contains
 
