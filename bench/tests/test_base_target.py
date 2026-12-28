@@ -56,6 +56,21 @@ class BaseSourceTest(unittest.TestCase):
                 git("show", f"{head}:Cargo.lock") + "\n",
             )
 
+    def test_the_base_build_has_a_cargo_cache_of_its_own(self):
+        head = git("rev-parse", "HEAD")
+        with tempfile.TemporaryDirectory() as out:
+            directory = self.run_script("HEAD", out).stdout.split()[1]
+            dockerfile = (Path(directory) / "shardcoredb.Dockerfile").read_text()
+            self.assertIn(
+                f"--mount=type=cache,id=shardcoredb-base-target-{head},target=/src/target ",
+                dockerfile,
+            )
+            # Everything else is the Dockerfile of the checkout.
+            original = (BENCH / "shardcoredb.Dockerfile").read_text()
+            self.assertEqual(
+                dockerfile.replace(f"id=shardcoredb-base-target-{head},", ""), original
+            )
+
     def test_a_second_call_reuses_the_directory(self):
         with tempfile.TemporaryDirectory() as out:
             first = self.run_script("HEAD", out).stdout
