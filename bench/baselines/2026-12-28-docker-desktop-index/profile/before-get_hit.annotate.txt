@@ -1,0 +1,144 @@
+ Percent |	Source code & Disassembly of store-eebc285047679a0c for cpu-clock (112190 samples, percent: local period)
+-------------------------------------------------------------------------------------------------------------------------
+         :
+         :
+         :
+         : 3      Disassembly of section .text:
+         :
+         : 5      0000000000141f28 <<shardcoredb_storage::item::Item>::parse>:
+         : 6      <shardcoredb_storage::item::Item>::parse:
+   47.30 :   141f34: ldrb    w9, [x1]
+   37.47 :   141f4c: cmp     x2, #0x1
+    2.39 :   141f54: cmp     x2, #0x2
+    4.70 :   141f5c: cmp     x2, #0x3
+    7.21 :   141f78: ldp     x29, x30, [sp], #16
+ Percent |	Source code & Disassembly of store-eebc285047679a0c for cpu-clock (105774 samples, percent: local period)
+-------------------------------------------------------------------------------------------------------------------------
+         :
+         :
+         :
+         : 3      Disassembly of section .text:
+         :
+         : 5      0000000000142ffc <<shardcoredb_storage::engine::Engine>::lookup>:
+         : 6      <shardcoredb_storage::engine::Engine>::lookup:
+         : 427    segment_of():
+         : 427    <shardcoredb_storage::engine::Engine>::lookup:
+         : 1786   as_slice<u32, alloc::alloc::Global>():
+         : 1786   <shardcoredb_storage::engine::Engine>::lookup:
+         : 146    dir_index():
+         : 148    <shardcoredb_storage::engine::Engine>::lookup:
+         : 239    index<u32>():
+         : 239    <shardcoredb_storage::engine::Engine>::lookup:
+         : 1786   segment_of():
+         : 427    <shardcoredb_storage::engine::Engine>::lookup:
+         : 239    index<shardcoredb_storage::index::Segment>():
+         : 239    <shardcoredb_storage::engine::Engine>::lookup:
+    1.68 :   143058: ldr     x8, [x11, #296]
+         : 636    non_null<alloc::alloc::Global, shardcoredb_storage::index::Segment>():
+         : 636    index<shardcoredb_storage::index::Segment>():
+         : 240    <shardcoredb_storage::engine::Engine>::lookup:
+         : 256    home():
+         : 258    <shardcoredb_storage::engine::Engine>::lookup:
+         : 141    home():
+         : 256    window_of():
+         : 141    home():
+         : 258    <shardcoredb_storage::engine::Engine>::lookup:
+         : 272    find<shardcoredb_storage::engine::{impl#4}::lookup::{closure_env#0}>():
+         : 272    <shardcoredb_storage::engine::Engine>::lookup:
+    4.92 :   143098: and     x8, x4, #0x7f
+         : 135    tag_of():
+         : 151    find<shardcoredb_storage::engine::{impl#4}::lookup::{closure_env#0}>():
+    2.10 :   1430e0: ldr     x9, [x20, x27, lsl #3]
+    0.53 :   1430e8: str     x9, [sp, #48]
+         : 274    <shardcoredb_storage::engine::Engine>::lookup:
+         : 2720   wrapping_sub():
+         : 2721   match_tag():
+         : 159    find<shardcoredb_storage::engine::{impl#4}::lookup::{closure_env#0}>():
+   22.81 :   143108: lsl     x25, x27, #3
+    3.63 :   143110: sub     x8, x23, #0x1
+         : 274    <shardcoredb_storage::engine::Engine>::lookup:
+    1.47 :   14311c: rbit    x8, x23
+         : 179    trailing_zeros():
+         : 179    find<shardcoredb_storage::engine::{impl#4}::lookup::{closure_env#0}>():
+         : 275    <shardcoredb_storage::engine::Engine>::lookup:
+         : 243    slot_word():
+    7.94 :   143134: ldr     x8, [x20, x0, lsl #3]
+         : 245    find<shardcoredb_storage::engine::{impl#4}::lookup::{closure_env#0}>():
+         : 278    <shardcoredb_storage::engine::Engine>::lookup:
+   21.82 :   143140: ubfx    x9, x8, #39, #1
+         : 638    bytes():
+         : 638    find<shardcoredb_storage::engine::{impl#4}::lookup::{closure_env#0}>():
+    2.23 :   143148: ldur    x9, [x29, #-56]
+         : 278    bytes():
+         : 642    <shardcoredb_storage::engine::Engine>::lookup:
+         : 239    index<shardcoredb_storage::log::Segment>():
+         : 243    bytes():
+         : 643    <shardcoredb_storage::engine::Engine>::lookup:
+    2.32 :   143170: ldr     x1, [x9, #16]
+         : 545    index<u8>():
+         : 545    <shardcoredb_storage::engine::Engine>::lookup:
+    2.08 :   14317c: ldr     x8, [x9, #8]
+         : 91     bytes():
+         : 639    <shardcoredb_storage::engine::Engine>::lookup:
+         : 239    index<core::option::Option<alloc::boxed::Box<[u8], alloc::alloc::Global>>>():
+         : 241    <shardcoredb_storage::engine::Engine>::lookup:
+         : 745    as_ref<alloc::boxed::Box<[u8], alloc::alloc::Global>>():
+         : 745    <shardcoredb_storage::engine::Engine>::lookup:
+    2.42 :   1431ac: sub     x0, x29, #0x28
+         : 663    {closure#0}():
+         : 663    <shardcoredb_storage::engine::Engine>::lookup:
+         : 171    key():
+         : 172    <shardcoredb_storage::engine::Engine>::lookup:
+         : 1123   checked_sub():
+         : 1124   <shardcoredb_storage::engine::Engine>::lookup:
+         : 22     eq<u8, u8>():
+         : 22     {closure#0}():
+         : 664    <shardcoredb_storage::engine::Engine>::lookup:
+         : 91     equal_same_length<u8, u8>():
+         : 158    find<shardcoredb_storage::engine::{impl#4}::lookup::{closure_env#0}>():
+    7.40 :   1431f0: ldr     x8, [sp, #48]
+         : 280    <shardcoredb_storage::engine::Engine>::lookup:
+         : 164    match_empty():
+         : 164    find<shardcoredb_storage::engine::{impl#4}::lookup::{closure_env#0}>():
+         : 284    <shardcoredb_storage::engine::Engine>::lookup:
+         : 262    next_group():
+         : 263    find<shardcoredb_storage::engine::{impl#4}::lookup::{closure_env#0}>():
+         : 278    <shardcoredb_storage::engine::Engine>::lookup:
+         : 243    slot_word():
+         : 248    <shardcoredb_storage::engine::Engine>::lookup:
+         : 638    bytes():
+    0.81 :   143250: ldur    x8, [x29, #-56]
+         : 642    <shardcoredb_storage::engine::Engine>::lookup:
+         : 239    index<shardcoredb_storage::log::Segment>():
+         : 242    bytes():
+         : 643    <shardcoredb_storage::engine::Engine>::lookup:
+         : 545    index<u8>():
+    1.20 :   143278: b.cc    143360 <<shardcoredb_storage::engine::Engine>::lookup+0x364>  // b.lo, b.ul, b.last
+         : 545    <shardcoredb_storage::engine::Engine>::lookup:
+         : 91     bytes():
+         : 639    <shardcoredb_storage::engine::Engine>::lookup:
+         : 239    index<core::option::Option<alloc::boxed::Box<[u8], alloc::alloc::Global>>>():
+         : 241    <shardcoredb_storage::engine::Engine>::lookup:
+         : 745    as_ref<alloc::boxed::Box<[u8], alloc::alloc::Global>>():
+         : 745    <shardcoredb_storage::engine::Engine>::lookup:
+    3.58 :   1432ac: sub     x0, x29, #0x28
+         : 666    deadline_ms():
+    0.66 :   1432c0: ldrb    w9, [x8]
+         : 184    <shardcoredb_storage::engine::Engine>::lookup:
+    3.13 :   1432c8: cmp     x2, #0xf
+         : 409    index<u8>():
+         : 409    deadline_ms():
+         : 411    <shardcoredb_storage::engine::Engine>::lookup:
+         : 575    copy_nonoverlapping<u8>():
+         : 576    <shardcoredb_storage::engine::Engine>::lookup:
+         : 661    is_some_and<u64, shardcoredb_storage::engine::{impl#4}::lookup::{closure_env#1}>():
+         : 661    <shardcoredb_storage::engine::Engine>::lookup:
+         : 414    index<u8>():
+         : 415    <shardcoredb_storage::engine::Engine>::lookup:
+         : 426    index<u8>():
+         : 418    slot_word():
+         : 246    <shardcoredb_storage::engine::Engine>::lookup:
+         : 254    index<u32>():
+         : 242    index<shardcoredb_storage::index::Segment>():
+         : 242    slot_word():
+         : 245    deadline_ms():

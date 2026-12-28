@@ -10,6 +10,15 @@ Runs recorded before the project was renamed to ShardcoreDB name the server `ove
 their recorded files (target names, image names, directory names); the READMEs call it
 `shardcoredb`.
 
+## 2026-12-28-docker-desktop-index
+
+The index lookup path: a perf profile of a lookup, the storage microbenchmarks at
+10,000,000 keys before and after (criterion, in the Docker Desktop VM and on macOS, two
+sessions) and the throughput of ShardcoreDB before and after against Valkey 9.2.2 on 2 and
+4 server cores (`get` and `mixed`, pipeline 1 and 16, 3 runs, interleaved): the source of
+[`docs/benchmarks.md`](../../docs/benchmarks.md#faster-index-lookups-2026-12-28). Its README
+gives every command, the binaries measured, and the runs that were discarded.
+
 ## 2026-12-24-docker-desktop-snapshot
 
 The storage microbenchmarks at 10,000,000 keys (criterion, inside the Docker Desktop VM and

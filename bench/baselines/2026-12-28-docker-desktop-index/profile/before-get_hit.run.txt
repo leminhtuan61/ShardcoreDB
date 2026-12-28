@@ -1,0 +1,26 @@
+WARNING: Kernel address maps (/proc/{kallsyms,modules}) are restricted,
+check /proc/sys/kernel/kptr_restrict and /proc/sys/kernel/perf_event_paranoid.
+
+Samples in kernel functions may not be resolved if a suitable vmlinux
+file is not found in the buildid cache or in the vmlinux path.
+
+Samples in kernel modules won't be resolved at all.
+
+If some relocation was applied (e.g. kexec) symbols may be misresolved
+even with a suitable vmlinux or kallsyms file.
+
+Couldn't record kernel reference relocation symbol
+Symbol resolution may be skewed if relocation was used (e.g. kexec).
+Check /proc/kallsyms permission or run as root.
+Couldn't synthesize bpf events.
+Events disabled
+store: 10000000 keys of 16 bytes, values of 32 bytes, each with a deadline
+load: 6.76 s, 675.6 ns per key on average (from an empty store)
+bytes per key, engine accounting: 75.02 (log 64.07, index 10.94, large items 0.00)
+bytes per key, process RSS after the load minus before: 77.18 (2228224 -> 773980160 bytes)
+Benchmarking store/get_hit/10000000: Profiling for 25.000 s
+Events enabled
+Benchmarking store/get_hit/10000000: Complete (Analysis Disabled)
+
+[ perf record: Woken up 8 times to write data ]
+[ perf record: Captured and wrote 11.330 MB /out/before-get_hit.data (244427 samples) ]

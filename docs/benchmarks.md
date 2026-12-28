@@ -11,7 +11,7 @@ make baseline
 Published results, with the raw CSV behind every number, are in
 [`bench/baselines/`](../bench/baselines/).
 
-Six sets of results are published. All come from one laptop, not from real Linux hardware:
+Seven sets of results are published. All come from one laptop, not from real Linux hardware:
 
 | Results | Section |
 |---|---|
@@ -20,6 +20,7 @@ Six sets of results are published. All come from one laptop, not from real Linux
 | Skewed and hot keys, 1 to 4 KB values, multi-key commands, up to 10,000 connections, mass expiry, restart from a snapshot, the snapshot under load after its fix, and the cells missing from 2026-12-23 | [Other workloads, 2026-12-28](#other-workloads-2026-12-28) |
 | Multi-key commands before and after one operation per shard, with `MSET` and hash tags | [Multi-key commands: one operation per shard, 2026-12-28](#multi-key-commands-one-operation-per-shard-2026-12-28) |
 | Where the server's time goes on `get`, and the io_uring network path before and after deferred task running, on 1, 2 and 4 cores and with 1,002 connections | [The io_uring network path, 2026-12-29](#the-io_uring-network-path-2026-12-29) |
+| Faster index lookups: the lookup path profiled, prefetch hints for batches, before and after at 10,000,000 keys and against Valkey on 2 and 4 cores | [Faster index lookups, 2026-12-28](#faster-index-lookups-2026-12-28) |
 | Memory per key and after deletes, against Valkey and Dragonfly | [Memory](#memory) |
 
 Earlier throughput runs (2026-12-20 to 2026-12-22, on 2 cores, with an older harness and an
@@ -1212,6 +1213,155 @@ for d in bench/baselines/2026-12-29-docker-desktop-io/*/; do python3 bench/compa
 builds of `main`, and `compare.py` would merge them). How the profile was taken, and the
 `perf report` output behind its table, are in
 [`profile.md`](../bench/baselines/2026-12-29-docker-desktop-io/profile.md).
+
+## Faster index lookups, 2026-12-28
+
+**What this is:** where a lookup of the storage engine spends its time, a change meant to
+shorten it, and that change measured before and after: with the storage microbenchmarks at
+10,000,000 keys, and with the server against Valkey 9.2.2 on 2 and 4 cores. **These are
+laptop figures** (the Docker Desktop Linux VM and macOS on the Apple M1 Pro of the earlier
+sections); nothing here is a result on real Linux hardware or on more than 4 server cores.
+Raw data and the exact commands are in
+[`bench/baselines/2026-12-28-docker-desktop-index/`](../bench/baselines/2026-12-28-docker-desktop-index/README.md).
+The design is described in
+[Lookups and prefetching](architecture.md#lookups-and-prefetching).
+
+### Where a lookup spends its time
+
+perf in the VM (a software clock at 9,999 Hz, as the VM has no hardware counters), 25 s of
+`get_hit` at 10,000,000 keys on `main`, 244,000 samples:
+
+| Where | Share of the samples |
+|---|---:|
+| first read of the item in the log (its flags byte) | about 42% |
+| the control word of the home group (7-bit tags) | about 13% |
+| the slot word whose tag matched (item reference and 24 hash bits) | about 13% |
+| hashing the key (xxh3) | about 3% |
+| comparing the key (`memcmp`) | about 1% |
+| the rest: parsing the item, the deadline, the benchmark loop | about 28% |
+
+The samples gather on the instructions that wait for a load, so these are three cache
+misses, one after the other, each needing the one before: the control word, then the slot
+word it points into, then the item. Bounds checks do not show. The first two are the
+index, the third is the log; fingerprints already keep a lookup from reading the wrong
+item (a miss reads only the control word, which is why `get_miss` costs a quarter of
+`get_hit`). A sampling profile on macOS (Instruments, Time Profiler) gave too few samples
+at the instruction level to say more and is not used.
+
+### What was changed
+
+- **Prefetch hints for batches**: before the requests of a pipeline, or a batch of
+  operations from another thread, are executed, the server starts loading the control word
+  and the slot words of the home group of every key (both follow from the hash), then the
+  item of every key, 16 requests at a time. The misses of the 16 requests overlap.
+- **Tried and not kept: one cache line per group** (MICA, CLHT, Dash), so that a hit reads
+  one line of the index instead of two. Measured below as variant A.
+
+### Storage microbenchmarks
+
+The benchmarks of [2026-12-24](#storage-microbenchmarks), plus `get_hit_batch16`: `get` of
+loaded keys 16 at a time, with both prefetch hints for all 16 keys first, as the server
+handles a pipeline of 16; time per key. Three versions, built from the same commit of
+`main` (`9a944f8`; the storage crate has not changed since `b3ee5f0`):
+
+| Version | |
+|---|---|
+| before | `main` |
+| A | one cache line per index group (7 slots and the control word), and the prefetch hints |
+| B | the index layout of `main`, and the prefetch hints: **what this change ships** |
+
+Two sessions, each with 3 runs per version and system, interleaved (Linux before, A, B,
+then macOS before, A, B, then run 2, ...): session 1 measured before and A, session 2
+before, A and B. The VM runs are pinned to one vCPU. Median of the three runs' medians, ns
+per operation, lowest and highest run in brackets:
+
+Session 2 (2026-12-28, 20:20 to 20:42, macOS load average 3 to 7):
+
+| benchmark | VM before | VM A | VM B | macOS before | macOS A | macOS B |
+|---|---:|---:|---:|---:|---:|---:|
+| `get_hit` | 305.1 [290.9..305.1] | 247.8 [243.9..251.3] | 318.6 [305.7..329.0] | 208.1 [194.9..215.1] | 166.5 [161.0..170.0] | 209.3 [198.8..211.8] |
+| `get_hit_batch16` | | 137.8 [137.7..142.2] | **159.9** [158.5..160.2] | | 101.7 [101.2..102.2] | **112.2** [107.2..113.0] |
+| `get_miss` | 78.7 [78.2..85.3] | 127.4 [126.5..128.3] | 73.8 [71.8..77.1] | 58.0 [56.5..61.2] | 114.8 [108.6..117.1] | 61.2 [54.1..63.4] |
+| `set_same_size` | 396.9 [385.7..403.6] | 275.8 [271.1..278.8] | 426.2 [424.7..430.2] | 276.0 [257.1..276.9] | 285.2 [274.1..609.7] | 275.4 [266.4..308.6] |
+| `insert` | 205.4 [195.6..210.1] | 269.4 [269.1..274.6] | 197.6 [192.6..200.0] | 129.9 [124.5..132.7] | 207.5 [203.5..210.8] | 127.0 [123.4..134.1] |
+
+Session 1 (2026-12-28, 19:43 to 19:57, macOS load average 2 to 4):
+
+| benchmark | VM before | VM A | macOS before | macOS A |
+|---|---:|---:|---:|---:|
+| `get_hit` | 262.3 [257.5..271.1] | 227.7 [223.5..234.8] | 192.5 [186.3..192.7] | 163.1 [157.7..163.6] |
+| `get_hit_batch16` | | 132.0 [130.8..140.8] | | **94.0** [90.4..94.1] |
+| `get_miss` | 66.0 [64.4..70.1] | 117.8 [116.1..118.4] | 51.0 [49.1..52.5] | 106.1 [105.6..107.6] |
+| `set_same_size` | 328.4 [327.0..335.1] | 256.3 [251.5..257.2] | 242.9 [238.6..244.7] | 268.9 [259.2..273.1] |
+| `insert` | 169.9 [168.3..170.0] | 235.7 [234.6..236.6] | 115.7 [112.8..115.8] | 192.1 [191.7..192.9] |
+
+`before` has no `get_hit_batch16`: without the hints, a batch of gets is 16 `get_hit`s.
+
+Memory per key after the load, engine accounting: before and B 75.02 B (index 10.94), A
+75.44 B (index 11.37); process RSS in the VM 77.16 B (before) and 77.38 to 77.40 B (A).
+
+What the figures say:
+
+- **The 100 ns target is met only by batched lookups on macOS with variant A** (94.0 ns in
+  session 1, 101.7 in session 2), **and by no version in the VM** (132 to 160 ns). A single
+  lookup does not come near it: 163 to 319 ns. Three dependent misses into a store of
+  750 MB cannot be made much shorter one at a time; what prefetching buys is overlap.
+- **B, what ships, halves a batched lookup** against 16 single ones: 305 → 160 ns in the
+  VM, 208 → 112 ns on macOS. It leaves everything else as it was: `get_miss`, `insert` and
+  `set_same_size` on macOS are within the spread of `main`. In the VM `get_hit` is 4% and
+  `set_same_size` 7% slower than `main` in this session, with ranges that do not or barely
+  overlap; the code those two run is the same as on `main` (B adds functions, it changes
+  none on these paths), so this is either noise or a change of code placement, and it is
+  reported as a loss.
+- **A** makes a single hit 13 to 20% faster and a batched one 9 to 14% faster than B, but a
+  lookup of a missing key 1.6 to 2.1 times slower and an insert 31 to 66% slower: with one
+  line per group the control words, which `main` keeps together in 1/9 of the index
+  (about 12 MB here), are spread over all 110 MB of it, and a miss or the probe of an
+  insert no longer finds them in the M1 Pro's caches. That is why A was not kept.
+- The two sessions differ by up to 15% for the same binary (`get_hit` before: 262 and
+  305 ns in the VM): the second ran with more other work on the laptop. Compare versions
+  within a session only.
+
+### Throughput against Valkey
+
+The harness's `hw` profile as on [2026-12-23](#setup), with these differences: 3 runs of
+20 s per test after a 5 s warm-up (not 5 of 60 s), only `get` and `mixed`, and the base
+build as a target of its own (`shardcoredb-base`, built from `main`), so that before and
+after are interleaved in one invocation: run 1 measures this change, `main` and Valkey,
+each in a fresh server with its own load of 1,000,000 keys, then run 2, and so on. Valkey
+runs at the `io-threads` value that was fastest at that core count on 2026-12-23 (2 on 2
+cores, 3 on 4). Session: 2026-12-29, 02:33 to 03:10, macOS load average 3.7 to 9, no other
+container running, no sleep.
+
+ops/s, median of 3 runs with the lowest and highest in brackets. † = client-bound (memtier
+at 70% or more of its vCPUs in at least one run). "ranked" says whether the runs of this
+change and of `main` do not overlap.
+
+| cores | pipeline | test | ShardcoreDB `main` | ShardcoreDB, this change | this change / `main` | Valkey | ranked |
+|---:|---:|---|---:|---:|---:|---:|---|
+| 2 | 1 | `get` | 316,762 [313,797..329,005] † | 327,393 [325,525..327,745] † | 1.03 | 150,766 [150,173..151,412] (`valkey-io2`) | no (runs overlap) |
+| 2 | 1 | `mixed` | 315,123 [313,452..317,116] † | 324,512 [323,679..326,561] † | 1.03 | 150,954 [147,858..151,063] (`valkey-io2`) | yes |
+| 2 | 16 | `get` | 1,919,569 [1,852,677..1,958,152] | 2,693,159 [2,574,841..2,710,970] | 1.40 | 1,685,661 [1,675,956..1,699,849] (`valkey-io2`) | yes |
+| 2 | 16 | `mixed` | 1,858,089 [1,812,323..1,864,427] | 2,596,516 [2,594,998..2,599,575] | 1.40 | 1,640,848 [1,629,064..1,660,824] (`valkey-io2`) | yes |
+| 4 | 1 | `get` | 336,605 [330,577..339,486] † | 346,377 [331,882..355,995] † | 1.03 | 259,220 [258,545..259,752] † (`valkey-io3`) | no (runs overlap) |
+| 4 | 1 | `mixed` | 333,619 [329,283..336,155] † | 342,037 [341,587..347,225] † | 1.03 | 252,457 [252,267..261,711] † (`valkey-io3`) | yes |
+| 4 | 16 | `get` | 2,640,334 [2,640,157..2,662,007] † | 2,878,504 [2,782,024..2,930,155] † | 1.09 | 2,632,575 [2,619,747..2,694,002] † (`valkey-io3`) | yes |
+| 4 | 16 | `mixed` | 2,453,936 [2,438,795..2,489,279] † | 2,663,132 [2,634,483..2,693,099] † | 1.09 | 2,292,070 [2,258,442..2,326,538] † (`valkey-io3`) | yes |
+
+What the figures say:
+
+- **Pipeline 16 on 2 cores: 1.40 times `main`** for `get` and for `mixed`, and neither row
+  is client-bound (memtier at up to 60%). Against Valkey at the same core count this
+  change moves ShardcoreDB from 1.14 to 1.60 times Valkey's `get` throughput in this
+  session.
+- **Pipeline 16 on 4 cores: 1.09 times `main`**, ranked, but every row is client-bound
+  (memtier at 80 to 86% of its 4 vCPUs): the server could do more than this shows, so the
+  gain is a lower bound, and the order against Valkey is the order in which memtier gets
+  requests through.
+- **Pipeline 1: 1.03 times `main`** on 2 and 4 cores, client-bound in every row; ranked for
+  `mixed`, not for `get`. A connection then sends one request at a time, so the look-ahead
+  of a pipeline does nothing; what is left is the prefetch of the batches that threads
+  send each other (half the keys on 2 cores, three quarters on 4 are another thread's).
 
 ## Memory
 
