@@ -151,7 +151,8 @@ def latency(groups):
 
 def thread_table(threads, rows):
     """Per-thread CPU, median over the runs, for every closed-loop test."""
-    ncpu = {(r["dir"], r["run"], r["target"], r["test"]): int(r["server_ncpu"]) for r in rows}
+    ncpu = {(r["dir"], r["run"], r["target"], r["test"]): (int(r["server_ncpu"]), int(r["conns"]), int(r["pipeline"]),
+                                                          r["value_bytes"]) for r in rows}  # fmt: skip
     # Threads of one name in one run are added up (Valkey names more than one
     # thread `valkey-server`), then the median is taken over the runs.
     runs = defaultdict(float)
@@ -162,10 +163,12 @@ def thread_table(threads, rows):
     per = defaultdict(lambda: defaultdict(list))
     for (d, run, target, test, comm), cpu in runs.items():
         per[(ncpu.get((d, run, target, test)), target, test)][comm].append(cpu)
-    out = ["| cores | server | test | CPU per thread, % of one core (median over runs) |", "|---:|---|---|---|"]
-    for key in sorted(per, key=lambda k: (k[0] or 0, k[1] != SERVER, k[1], k[2])):
+    out = ["| cores | conns | pipeline | value B | server | test | CPU per thread, % of one core (median over runs) |",
+           "|---:|---:|---:|---:|---|---|---|"]  # fmt: skip
+    for key in sorted(per, key=lambda k: (k[0] or (0,), k[1] != SERVER, k[1], k[2])):
         cells = [f"{name} {median(v):.0f}" for name, v in sorted(per[key].items()) if median(v) >= 1]
-        out.append(f"| {key[0]} | `{key[1]}` | {key[2]} | {', '.join(cells)} |")
+        cores, conns, pipeline, value = key[0]
+        out.append(f"| {cores} | {conns:,} | {pipeline} | {value} | `{key[1]}` | {key[2]} | {', '.join(cells)} |")
     return "\n".join(out)
 
 
