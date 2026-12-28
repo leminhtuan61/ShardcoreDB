@@ -1,0 +1,8 @@
+total 634812
+-rw-r--r-- 1 0 0 324856361 Dec 28 07:45 snapshot-0000000000000001-0.scdb
+-rw-r--r-- 1 0 0 325176567 Dec 28 07:45 snapshot-0000000000000001-1.scdb
+-rw-r--r-- 1 0 0        80 Dec 28 07:45 snapshot.manifest
+TOTAL_BYTES 650037104
+Filesystem     1K-blocks     Used Available Use% Mounted on
+overlay         61202244 22089032  35971888  39% /
+overlay / overlay rw,relatime,lowerdir=/var/lib/docker/overlay2/l/U6PMKNEHBL2DCFXTULE566YI56:/var/lib/docker/overlay2/l/W5Q3G32VBFHKB3PTFVKLZBVH5U:/var/lib/docker/overlay2/l/T64XXCZH5SFHBZWZ5RWMK5VEU2,upperdir=/var/lib/docker/overlay2/fef07ce6a080f639b43a70a623fa60c493553c916706d2b59ff6fac1a8219136/diff,workdir=/var/lib/docker/overlay2/fef07ce6a080f639b43a70a623fa60c493553c916706d2b59ff6fac1a8219136/work 0 0

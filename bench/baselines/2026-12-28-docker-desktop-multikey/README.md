@@ -20,7 +20,7 @@ in `env.txt`). `caffeinate -s -i` kept the Mac awake, and `pmset -g log` showed 
 wake in the range of any invocation listed here. The preflight ran with `STRICT=1` and gave no
 warning (`preflight.txt`): the VM's 1-minute load average was below 1 at the start and the VM
 paged nothing; its swap held about 290 MB from earlier, which the preflight records without a
-warning. The Mac itself was not idle: its load average was 4 to 10 from other applications and
+warning. The Mac itself was not idle: its 1-minute load average was 3 to 10 from other applications and
 it was using 10 to 12 GB of swap. `conditions.txt` in each directory has the start and end time,
 the macOS load average and swap, the power source and the containers before and after.
 
