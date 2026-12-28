@@ -185,7 +185,7 @@ use crate::info::{ServerState, unix_time_ms};
 use crate::persist::{Shard, SnapshotDir, is_retryable};
 use crate::replies::{Body, OutputLimits, ReplyQueue};
 use crate::server::{Config, Shared, StartError};
-use crate::session::{Flow, ProtocolError, Session};
+use crate::session::{Flow, Input, ProtocolError, Session};
 use crate::snapshot::{self, Loaded, Manifest, SnapshotError};
 
 /// Preferred submission queue size. Requests beyond this within one
@@ -390,13 +390,19 @@ impl Conn {
     ) {
         let unsent = self.unsent();
         let replies = &mut self.replies;
-        let fed = self.session.feed(data, parser, |request, raw| {
-            dispatcher.dispatch(slot, replies, request, raw);
-            // Beyond the hard limit the connection is about to be closed
-            // (by `advance`): no point in taking more of its requests.
-            if limits.is_over(replies, unsent) || limits.is_exceeded(replies, unsent) {
-                Flow::Stop
-            } else {
+        let fed = self.session.feed_ahead(data, parser, |input| match input {
+            Input::Request(request, raw) => {
+                dispatcher.dispatch(slot, replies, request, raw);
+                // Beyond the hard limit the connection is about to be closed
+                // (by `advance`): no point in taking more of its requests.
+                if limits.is_over(replies, unsent) || limits.is_exceeded(replies, unsent) {
+                    Flow::Stop
+                } else {
+                    Flow::Continue
+                }
+            }
+            Input::Ahead(keys) => {
+                dispatcher.prefetch(keys);
                 Flow::Continue
             }
         });

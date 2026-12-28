@@ -774,6 +774,16 @@ impl Shard {
 }
 
 impl ShardStore for Shard {
+    #[inline]
+    fn prefetch_index(&self, key: &[u8]) {
+        self.engine.prefetch_index(key);
+    }
+
+    #[inline]
+    fn prefetch_item(&self, key: &[u8]) {
+        self.engine.prefetch_item(key);
+    }
+
     fn get(&mut self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
         // A read can remove an expired key, which is a change.
         self.relieve();
