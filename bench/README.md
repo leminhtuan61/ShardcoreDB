@@ -172,6 +172,7 @@ every flag is in [`docker-compose.yml`](docker-compose.yml). Defaults for an 8-C
 | Target | Image | Server cpuset | Thread setting | Why it is there |
 |---|---|---|---|---|
 | `shardcoredb` | built from this checkout ([`shardcoredb.Dockerfile`](shardcoredb.Dockerfile), release profile) | `0-1` (2 cores) | `--threads 2` (= cores), `--exact-queue-size` | the server in this repository |
+| `shardcoredb-base` (not in the default `TARGETS`) | built from the commit `SHARDCOREDB_BASE_REF` (default `main`) with the same Dockerfile ([`base_source.sh`](base_source.sh) extracts its committed crates into `bench/results/base-src/<commit>`) | `0-1` (2 cores) | as `shardcoredb` | a change measured before and after in one invocation: `TARGETS="shardcoredb shardcoredb-base valkey-io2"` runs both builds, interleaved, with the same flags and port; `env.txt` names the commit |
 | `redis-1t` | `redis:8.12.2` | `0` (1 core) | `io-threads 1` (Redis default) | stock single-threaded Redis; the single-core reference |
 | `redis` | `redis:8.12.2` | `0-1` (2 cores) | `io-threads 3` (cores + 1) | Redis tuned for the same core budget as the others |
 | `valkey` | `valkey/valkey:9.2.2` | `0-1` (2 cores) | `io-threads 2` (= cores) | Valkey with its I/O threads enabled |
@@ -225,6 +226,7 @@ for a run.
 | `SERVER_CPUS` / `CLIENT_CPUS` | first quarter / the rest | cpusets, e.g. `0-1` and `2-7` |
 | `REDIS_IO_THREADS` / `VALKEY_IO_THREADS` / `DRAGONFLY_THREADS` | cores + 1 / cores / cores | see "Tuning the incumbents" |
 | `SHARDCOREDB_THREADS` / `KEVY_THREADS` | cores / cores | one shard thread per core |
+| `SHARDCOREDB_BASE_REF` | `main` | the git commit the `shardcoredb-base` target is built from |
 
 To add a target: add a service to `docker-compose.yml` (with a `build:` section if there is
 no published image), one line each to `port_of` and `threads_of` in `run.sh`, one to `cpus_of`

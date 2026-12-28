@@ -289,6 +289,10 @@ export REDIS_IO_THREADS="${REDIS_IO_THREADS:-$((SERVER_NCPU + 1))}"
 export VALKEY_IO_THREADS="${VALKEY_IO_THREADS:-$SERVER_NCPU}"
 export DRAGONFLY_THREADS="${DRAGONFLY_THREADS:-$SERVER_NCPU}"
 export SHARDCOREDB_THREADS="${SHARDCOREDB_THREADS:-$SERVER_NCPU}"
+# shardcoredb-base: ShardcoreDB built from this commit instead of the
+# checkout, for a before/after comparison in one invocation.
+SHARDCOREDB_BASE_REF="${SHARDCOREDB_BASE_REF:-main}"
+SHARDCOREDB_BASE_COMMIT=""
 export KEVY_THREADS="${KEVY_THREADS:-$SERVER_NCPU}"
 export VALKEY_MAXCLIENTS="${VALKEY_MAXCLIENTS:-10000}"
 VALKEY_CLUSTER_CPUS="$(cpuset_list "$SERVER_CPUS")"   # one node per CPU
@@ -342,8 +346,8 @@ case " $TESTS " in
     COMPOSE_ARGS+=(-f "$BENCH_DIR/docker-compose.snapshot.yml")
     for target in $TARGETS; do
       case "$target" in
-        shardcoredb|valkey|valkey-io[0-9]*) ;;
-        *) die "the snapshot test supports the targets shardcoredb, valkey and valkey-io<N>, not '$target'" ;;
+        shardcoredb|shardcoredb-base|valkey|valkey-io[0-9]*) ;;
+        *) die "the snapshot test supports the targets shardcoredb, shardcoredb-base, valkey and valkey-io<N>, not '$target'" ;;
       esac
     done ;;
 esac
@@ -369,7 +373,7 @@ port_of() {
     valkey) echo 7380 ;;
     dragonfly) echo 7381 ;;
     redis-1t) echo 7382 ;;
-    shardcoredb) echo 7383 ;;
+    shardcoredb|shardcoredb-base) echo 7383 ;;
     kevy) echo 7384 ;;
     valkey-cluster) echo "$VALKEY_CLUSTER_PORT" ;;
     *) die "unknown target '$1' (add it to docker-compose.yml and port_of)" ;;
@@ -403,7 +407,7 @@ threads_of() {
     valkey-io[0-9]*) echo "${1#valkey-io}" ;;
     valkey-cluster) echo "$SERVER_NCPU" ;;
     dragonfly) echo "$DRAGONFLY_THREADS" ;;
-    shardcoredb) echo "$SHARDCOREDB_THREADS" ;;
+    shardcoredb|shardcoredb-base) echo "$SHARDCOREDB_THREADS" ;;
     kevy) echo "$KEVY_THREADS" ;;
   esac
 }
@@ -1143,6 +1147,9 @@ write_env() {
     echo "perf: $PERF_NOTE"
     echo "targets: $TARGETS"
     echo "source: $(git -C "$BENCH_DIR" rev-parse HEAD 2>/dev/null || echo unknown)$(git -C "$BENCH_DIR" diff --quiet HEAD -- ../crates ../Cargo.toml ../Cargo.lock 2>/dev/null || echo ' +local changes')"
+    if [ -n "$SHARDCOREDB_BASE_COMMIT" ]; then
+      echo "shardcoredb-base: ref=$SHARDCOREDB_BASE_REF commit=$SHARDCOREDB_BASE_COMMIT"
+    fi
     echo "images:"
     # Pulled images are identified by their repo digest, locally built ones
     # (no digest) by their image id. The client image is on this host, every
@@ -1276,6 +1283,14 @@ for target in $TARGETS; do
     *) SERVICES="$SERVICES $(service_of "$target")" ;;
   esac
 done
+case " $SERVICES " in
+  *" shardcoredb-base "*)
+    base="$("$BENCH_DIR/base_source.sh" "$SHARDCOREDB_BASE_REF" "$BENCH_DIR/results/base-src")" \
+      || die "cannot prepare shardcoredb-base from '$SHARDCOREDB_BASE_REF'"
+    SHARDCOREDB_BASE_COMMIT="${base%% *}"
+    export SHARDCOREDB_BASE_CONTEXT="${base#* }"
+    log "shardcoredb-base: $SHARDCOREDB_BASE_REF = $SHARDCOREDB_BASE_COMMIT" ;;
+esac
 # shellcheck disable=SC2086
 scompose build $SERVICES >&2 || die "failed to build target images"
 compose up -d client >/dev/null 2>&1 || die "failed to start client container"

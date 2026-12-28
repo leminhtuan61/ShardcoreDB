@@ -10,7 +10,7 @@
 
 services:
   shardcoredb:
-    command:
+    command: &shardcoredb-command
       - shardcoredb
       - --port
       - "7383"
@@ -21,6 +21,9 @@ services:
       - --exact-queue-size
       - --snapshot-dir
       - /snapshots
+
+  shardcoredb-base:
+    command: *shardcoredb-command
 
   valkey:
     # The image's entry point runs Valkey as the user `valkey` and first hands
