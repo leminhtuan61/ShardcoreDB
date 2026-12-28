@@ -1,15 +1,19 @@
-//! A member of a real group as a node of the simulation.
+//! The members of real groups as a node of the simulation.
 //!
 //! [`GroupNode`] puts the parts of a replica together the way a server
-//! thread will, with the simulation in the place of the kernel:
+//! will, with the simulation in the place of the kernel. A node has one
+//! or more shards, and for each of them:
 //!
 //! * **The protocol** is a [`Group`]. Its timer is the node's tick, drawn
 //!   from the node's monotonic clock, and its election timeouts follow from
-//!   the seed the node is started with.
+//!   the seed the node is started with. After every tick the shard's
+//!   [`ShardPolicy`] publishes the member's state to the node's
+//!   [`NodeView`] and does what it takes to bring the leaders of all shards
+//!   onto one node.
 //! * **The disk.** The records a [`Ready`](crate::group::Ready) appends are
 //!   written to one segment of the [write-ahead log](crate::wal) on the
-//!   simulated disk, and synced if the ready asks for it;
-//!   [`Group::persisted`] is called when the disk says so. A node that
+//!   simulated disk, a file per shard, and synced if the ready asks for
+//!   it; [`Group::persisted`] is called when the disk says so. A node that
 //!   starts reads the segment back, cuts off a torn tail, and rebuilds its
 //!   [`ShardLog`] with [`ShardLog::recover`]. It then syncs the file once
 //!   and does nothing before that has completed: after a process crash the
@@ -17,19 +21,22 @@
 //!   member that acknowledged them again from memory would have promised
 //!   what a power loss can still take.
 //! * **The network.** Every message is encoded with the protocol's own
-//!   encoding and wrapped into a [frame](crate::peer); the receiver checks
-//!   and decodes it. One frame travels as one packet.
+//!   encoding and wrapped into a [frame](crate::peer) that names the
+//!   shard; the receiver checks and decodes it. One frame travels as one
+//!   packet.
 //! * **Clients.** A request is an append to a key or a read of a key
 //!   ([`Request`]), and several may arrive together, as a pipeline does.
-//!   A leader queues them in a [`CommitQueue`]: the appends of one arrival
-//!   become one [log entry](crate::entry), a read waits for a read index
-//!   and for the writes before it, and each is answered when the queue
-//!   says so. A member that does not lead refuses. The store is a
-//!   [`KvStore`].
+//!   Each goes to the shard of its key ([`shard_of`]). A member that
+//!   serves its shard ([`status`]) queues them in a [`CommitQueue`]: the
+//!   appends of one arrival become one [log entry](crate::entry), a read
+//!   waits for a read index and for the writes before it, and each is
+//!   answered when the queue says so. Any other member refuses. The store
+//!   is a [`KvStore`].
 //!
-//! A leader that has not yet committed an entry of its term cannot take a
-//! read index request of its own ([`Group::read_index`] says so). The node
-//! keeps the batch and asks again after every step until it is taken.
+//! The checks of the simulation look at one log per node. A node with
+//! several shards shows them the log of one shard
+//! ([`GroupNodeConfig::checked_shard`]); what the other shards do is seen
+//! by the clients, whose history covers all keys.
 //!
 //! [`Fault`] leaves out one of the rules the above depends on, to see
 //! whether the checks notice.
@@ -41,8 +48,9 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::commit::{ClientError, CommitQueue, Step};
 use crate::entry::{Entry, EntryWriter, OpKind};
-use crate::group::{Committed, Group, GroupConfig, Message, Role, silent};
+use crate::group::{Committed, Group, Message, Role, silent};
 use crate::log::ShardLog;
+use crate::node::{NodeConfig, NodeReport, NodeView, ShardPolicy, ShardStatus, status};
 use crate::peer::{Frame, FrameKind, encode_frame};
 use crate::wal::{Identity, RecordWriter, Replay, ReplayError, SegmentHeader, SnapshotMark};
 
@@ -51,12 +59,20 @@ use super::store::Op;
 use super::world::ClientEvent;
 use super::{Boot, EntryId, Input, KvStore, Node, NodeId, Now, Output, Replica, Rng, View};
 
-/// The file a node keeps its log in.
-pub const FILE: &str = "wal";
-/// The group every frame is for.
-const GROUP: u32 = 0;
-/// The token of the sync a node starts with.
+/// The token of the sync a member starts with, within its shard.
 const START: u64 = 1;
+/// A token is the shard, shifted by this, and the token within the shard.
+const SHARD_SHIFT: u32 = 32;
+
+/// The file a node keeps the log of a shard in.
+pub fn file(shard: u32) -> String {
+    format!("wal-{shard}")
+}
+
+/// The shard a key belongs to on a node with `shards` shards.
+pub fn shard_of(key: &[u8], shards: u32) -> u32 {
+    (xxh3_64(key) % u64::from(shards)) as u32
+}
 /// Most ticks made up for at once after a stall.
 const MAX_TICKS: u64 = 100;
 
@@ -84,31 +100,50 @@ pub enum Fault {
     LocalRead,
 }
 
-/// The settings of the nodes of a group.
+/// The settings of the nodes of a simulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupNodeConfig {
     /// The tick interval the simulation runs with, in milliseconds.
     pub tick_ms: u64,
-    /// See [`GroupConfig::election_ticks`].
+    /// Number of shards of a node, each replicated by a group of its own.
+    pub shards: u32,
+    /// The shard whose log the node shows to the checks of the simulation.
+    pub checked_shard: u32,
+    /// See [`NodeConfig::election_ticks`].
     pub election_ticks: usize,
-    /// See [`GroupConfig::heartbeat_ticks`].
+    /// See [`NodeConfig::shard_election_ticks`].
+    pub shard_election_ticks: usize,
+    /// See [`NodeConfig::heartbeat_ticks`].
     pub heartbeat_ticks: usize,
     /// See [`GroupConfig::max_message_bytes`]. Small, so that catching a
     /// follower up takes several messages.
+    ///
+    /// [`GroupConfig::max_message_bytes`]: crate::group::GroupConfig::max_message_bytes
     pub max_message_bytes: u64,
+    /// `false`: a member takes requests when [`status`] says that it
+    /// serves its shard, as a server does. `true`: as soon as it leads, so
+    /// that requests arrive before the first entry of its term is
+    /// committed, and reads wait in the group for that.
+    pub admit_early: bool,
     /// The rule to leave out.
     pub fault: Fault,
 }
 
 impl Default for GroupNodeConfig {
-    /// Ticks of 100 ms, an election after 10 to 19 of them, a heartbeat
-    /// every tick, 512 bytes of entries per message, and no fault.
+    /// One shard, ticks of 100 ms, an election after 10 to 19 of them (25
+    /// to 49 for shards other than the first), a heartbeat every tick, 512
+    /// bytes of entries per message, requests taken when the shard is
+    /// served, and no fault.
     fn default() -> Self {
         Self {
             tick_ms: 100,
+            shards: 1,
+            checked_shard: 0,
             election_ticks: 10,
+            shard_election_ticks: 25,
             heartbeat_ticks: 1,
             max_message_bytes: 512,
+            admit_early: false,
             fault: Fault::None,
         }
     }
@@ -316,12 +351,16 @@ struct Applying {
 /// What a node counts of what it did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
-    /// Packets that were not a valid frame with a message for this group.
+    /// Packets that were not a valid frame with a message for a shard of
+    /// this node.
     pub packets_refused: u64,
     /// Messages the protocol refused.
     pub messages_refused: u64,
-    /// Read index requests the protocol dropped at once, to be made again.
-    pub read_index_retries: u64,
+    /// Batches of reads that were asked for while the member led and had
+    /// not yet applied an entry of its term.
+    pub early_reads: u64,
+    /// Read index requests that the group reported as lost.
+    pub reads_lost: u64,
     /// Entries applied whose time is before that of the entry before
     /// them. A leader stamps an entry with its wall clock, or with the
     /// latest time it has proposed or applied if that is later; it has not
@@ -330,30 +369,50 @@ pub struct Counters {
     /// Operations of an entry that had to wait for a read queued before
     /// them.
     pub holds: u64,
+    /// What the leadership policy did: hand-overs of a shard to the node
+    /// that leads the first, elections asked for on that node, and
+    /// hand-overs of the first shard itself.
+    pub policy_actions: u64,
 }
 
-/// A member of a group as a node of the simulation; see the
-/// [module](self).
-pub struct GroupNode {
-    id: NodeId,
+impl Counters {
+    fn add(&mut self, other: Counters) {
+        self.packets_refused += other.packets_refused;
+        self.messages_refused += other.messages_refused;
+        self.early_reads += other.early_reads;
+        self.reads_lost += other.reads_lost;
+        self.time_went_back += other.time_went_back;
+        self.holds += other.holds;
+        self.policy_actions += other.policy_actions;
+    }
+}
+
+/// A node's member of the group of one shard, with everything the shard
+/// has on the node.
+struct Member {
+    shard: u32,
+    file: String,
     config: GroupNodeConfig,
     group: Group,
-    /// `false` until the sync a node starts with has completed.
+    policy: ShardPolicy,
+    /// `false` until the sync a member starts with has completed.
     started: bool,
-    last_tick_ms: u64,
+    /// The entries applied are reported to the simulation.
+    checked: bool,
 
     wal: RecordWriter,
     file_len: u64,
     unpersisted: VecDeque<Unpersisted>,
+    /// The number of the last ready that had something for the disk or
+    /// for the protocol to be told about.
+    last_ready: u64,
 
     queue: CommitQueue<Ticket>,
     store: KvStore,
     committed: VecDeque<Committed>,
     applying: Option<Applying>,
-    /// The term this node leads and queues requests in.
+    /// The term this member leads and queues requests in.
     leading: Option<u64>,
-    /// The batch of reads whose read index request was dropped.
-    read_retry: Option<u64>,
     /// The latest time an entry was proposed or applied with.
     last_stamp: u64,
     /// The time of the entry applied last.
@@ -361,25 +420,9 @@ pub struct GroupNode {
     counters: Counters,
 }
 
-impl GroupNode {
-    /// The protocol's side of the node.
-    pub fn group(&self) -> &Group {
-        &self.group
-    }
-
-    /// The node's store.
-    pub fn store(&self) -> &KvStore {
-        &self.store
-    }
-
-    /// Number of requests that wait in the node's queue.
-    pub fn queued(&self) -> usize {
-        self.queue.len()
-    }
-
-    /// What the node counted.
-    pub fn counters(&self) -> Counters {
-        self.counters
+impl Member {
+    fn token(&self, token: u64) -> u64 {
+        u64::from(self.shard) << SHARD_SHIFT | token
     }
 
     fn leads(&self) -> bool {
@@ -392,29 +435,15 @@ impl GroupNode {
                 continue;
             };
             let mut bytes = Vec::new();
-            encode_frame(
-                &mut bytes,
-                FrameKind::Message,
-                GROUP,
-                &message.encode_to_vec(),
-            )
-            .expect("a message is far below the longest payload");
+            let payload = message.encode_to_vec();
+            encode_frame(&mut bytes, FrameKind::Message, self.shard, &payload)
+                .expect("a message is far below the longest payload");
             out.send(to as NodeId, Packet(bytes));
         }
     }
 
-    fn receive(&mut self, packet: &Packet) {
-        let message = match Frame::decode(&packet.0) {
-            Ok(Some((frame, len)))
-                if len == packet.0.len()
-                    && frame.kind == FrameKind::Message
-                    && frame.group == GROUP =>
-            {
-                Message::decode(frame.payload).ok()
-            }
-            _ => None,
-        };
-        let Some(message) = message else {
+    fn receive(&mut self, payload: &[u8]) {
+        let Ok(message) = Message::decode(payload) else {
             self.counters.packets_refused += 1;
             return;
         };
@@ -423,16 +452,24 @@ impl GroupNode {
         }
     }
 
-    fn refuse(&self, id: u64, out: &mut Output<Packet>) {
-        // Another member is known to lead: the request belongs there.
-        let leader = self.group.leader();
-        let error = if leader != 0 && leader != self.group.id() {
-            ClientError::ReadOnly
-        } else {
-            ClientError::TryAgain
-        };
-        let result = Err(error);
-        out.reply(Reply { id, result }.encode());
+    /// Whether the member takes requests now, or what it tells the client
+    /// if it does not.
+    fn admits(&self) -> Result<(), ClientError> {
+        if !self.started {
+            return Err(ClientError::TryAgain);
+        }
+        match status(&self.group) {
+            ShardStatus::Serving => Ok(()),
+            // The member leads: with `admit_early`, that is enough.
+            ShardStatus::ChangingLeader
+                if self.config.admit_early && self.group.transferring().is_none() =>
+            {
+                Ok(())
+            }
+            ShardStatus::ChangingLeader | ShardStatus::NoLeader => Err(ClientError::TryAgain),
+            // Another node is known to lead: the request belongs there.
+            ShardStatus::NotLeader { .. } => Err(ClientError::ReadOnly),
+        }
     }
 
     fn answer_read(&self, ticket: Ticket, out: &mut Output<Packet>) {
@@ -464,12 +501,12 @@ impl GroupNode {
         }
     }
 
-    /// Takes what a client sent at once.
-    fn requests(&mut self, now: Now, payload: &[u8], out: &mut Output<Packet>) {
-        let requests = Request::decode_all(payload).expect("what a client sends are requests");
-        if !self.started || !self.leads() {
+    /// Takes the requests for this shard of what a client sent at once.
+    fn requests(&mut self, now: Now, requests: Vec<Request>, out: &mut Output<Packet>) {
+        if let Err(error) = self.admits() {
             for request in requests {
-                self.refuse(request.id, out);
+                let (id, result) = (request.id, Err(error));
+                out.reply(Reply { id, result }.encode());
             }
             return;
         }
@@ -513,20 +550,15 @@ impl GroupNode {
             }
         }
         if let Some(batch) = self.queue.seal_reads() {
-            self.read_retry = Some(batch);
-        }
-    }
-
-    /// Asks again for the read index that the protocol dropped.
-    fn retry_read_index(&mut self) {
-        let Some(batch) = self.read_retry else {
-            return;
-        };
-        // A member that leads no more has no reads left to ask for.
-        if !self.leads() || self.group.read_index(batch) {
-            self.read_retry = None;
-        } else {
-            self.counters.read_index_retries += 1;
+            if !self.group.serving() {
+                self.counters.early_reads += 1;
+            }
+            // The answer comes with a later ready, in `reads` or in
+            // `reads_lost`.
+            if self.group.read_index(batch).is_err() {
+                self.queue.leadership_lost();
+                self.answer_rejected(out);
+            }
         }
     }
 
@@ -539,7 +571,6 @@ impl GroupNode {
         if self.leading.is_some() {
             self.queue.leadership_lost();
             self.answer_rejected(out);
-            self.read_retry = None;
         }
         self.leading = leading;
     }
@@ -556,16 +587,35 @@ impl GroupNode {
             for read in ready.reads {
                 self.queue.read_confirmed(read.context, read.index);
             }
-            let write = ready.number * 2;
+            if !ready.reads_lost.is_empty() {
+                // The reads of those batches will not be confirmed: this
+                // member stopped leading the term it asked in.
+                self.counters.reads_lost += ready.reads_lost.len() as u64;
+                self.queue.leadership_lost();
+                self.answer_rejected(out);
+            }
+            if ready.number <= self.last_ready {
+                // Nothing but news about reads: no records, and nothing
+                // to tell the protocol.
+                assert!(records.is_empty() && !ready.must_sync);
+                continue;
+            }
+            self.last_ready = ready.number;
+            let write = self.token(ready.number * 2);
             let mut waits_for = None;
             if !records.is_empty() {
                 let len = records.len() as u64;
-                out.write(write, FILE, self.file_len, std::mem::take(&mut records));
+                out.write(
+                    write,
+                    &self.file,
+                    self.file_len,
+                    std::mem::take(&mut records),
+                );
                 self.file_len += len;
                 waits_for = Some(write);
             }
             if ready.must_sync {
-                out.sync(write + 1, FILE);
+                out.sync(write + 1, &self.file);
                 waits_for = Some(write + 1);
             }
             if self.config.fault == Fault::SendBeforePersist {
@@ -618,7 +668,7 @@ impl GroupNode {
                     let mut ops = Vec::new();
                     // The entry a leader begins its term with is empty.
                     if !committed.data.is_empty() {
-                        let entry = Entry::parse(&committed.data).expect("an entry of this node");
+                        let entry = Entry::parse(&committed.data).expect("an entry of a node");
                         if entry.now_ms() < self.applied_stamp {
                             self.counters.time_went_back += 1;
                         }
@@ -666,7 +716,9 @@ impl GroupNode {
             self.store
                 .finish(entry.index)
                 .expect("entries are applied in order");
-            out.applied(entry.index, entry.id);
+            if self.checked {
+                out.applied(entry.index, entry.id);
+            }
             self.group.applied(entry.index);
             any = true;
         }
@@ -674,63 +726,51 @@ impl GroupNode {
 
     /// Does what follows from an input, until nothing is left to do.
     fn settle(&mut self, out: &mut Output<Packet>) {
+        if !self.started {
+            return;
+        }
         loop {
             let mut any = self.take_readies(out);
             any |= self.release_persisted(out);
             self.follow_role(out);
-            self.retry_read_index();
             any |= self.apply(out);
             if !any {
                 break;
             }
         }
     }
-}
 
-impl Replica for GroupNode {
-    fn view(&self) -> View {
-        let log = self.group.log();
-        View {
-            term: self.group.term(),
-            leader: self.leads(),
-            first_index: log.first_index(),
-            last_index: log.last_index(),
-            commit: self.group.commit_index(),
+    /// The completion of a disk operation of this shard.
+    fn storage(&mut self, token: u64) {
+        if token == self.token(START) {
+            self.started = true;
+        }
+        for ready in &mut self.unpersisted {
+            if ready.waits_for == Some(token) {
+                ready.waits_for = None;
+            }
         }
     }
 
-    fn entry(&self, index: u64) -> Option<EntryId> {
-        let entry = self.group.log().entry(index)?;
-        Some(EntryId::of(entry.term, &entry.data))
-    }
-
-    fn state_digest(&self) -> u64 {
-        self.store.digest()
-    }
-}
-
-impl Node for GroupNode {
-    type Message = Packet;
-    type Config = GroupNodeConfig;
-
     /// # Panics
     ///
-    /// If the node's file holds a log that cannot be used: one that is
+    /// If the shard's file holds a log that cannot be used: one that is
     /// damaged before its end, or whose records contradict each other.
-    /// Neither a crash nor a power loss of the simulated disk leaves one.
-    fn start(boot: Boot<'_, GroupNodeConfig>, out: &mut Output<Packet>) -> Self {
+    fn start(shard: u32, boot: &Boot<'_, GroupNodeConfig>, out: &mut Output<Packet>) -> Self {
         let config = *boot.config;
+        let file = file(shard);
         let voters: Vec<u64> = (1..=boot.nodes as u64).collect();
         let identity = Identity {
             cluster: 1,
             node: boot.id as u64 + 1,
-            shard: GROUP,
-            shards: 1,
+            shard,
+            shards: config.shards,
         };
+        let token = |token: u64| u64::from(shard) << SHARD_SHIFT | token;
         let mut replay = Replay::new(identity);
         let read = boot
             .disk
-            .read(FILE)
+            .read(&file)
             .map(|bytes| (bytes.len(), replay.segment(bytes)));
         let (log, wal, file_len) = match read {
             Some((len, Ok(report))) => {
@@ -738,15 +778,15 @@ impl Node for GroupNode {
                 // of a write.
                 let mut end = len;
                 if report.valid_len < len && config.fault != Fault::KeepTornTail {
-                    out.truncate(0, FILE, report.valid_len as u64);
+                    out.truncate(token(0), &file, report.valid_len as u64);
                     end = report.valid_len;
                 }
                 let log = ShardLog::recover(&voters, replay.state(), SnapshotMark::default())
-                    .unwrap_or_else(|error| panic!("node {}: {error}", boot.id));
+                    .unwrap_or_else(|error| panic!("node {}, shard {shard}: {error}", boot.id));
                 (log, RecordWriter::new(report.chain), end as u64)
             }
             // No file, or one whose header never reached the disk: the
-            // node has never done anything.
+            // member has never done anything.
             None | Some((_, Err(ReplayError::Header(_)))) => {
                 let header = SegmentHeader {
                     identity,
@@ -756,42 +796,177 @@ impl Node for GroupNode {
                 let mut bytes = Vec::new();
                 let wal = RecordWriter::new(header.encode(&mut bytes));
                 let len = bytes.len() as u64;
-                out.truncate(0, FILE, 0);
-                out.write(0, FILE, 0, bytes);
+                out.truncate(token(0), &file, 0);
+                out.write(token(0), &file, 0, bytes);
                 (ShardLog::new(&voters), wal, len)
             }
-            Some((_, Err(error))) => panic!("node {}: {error}", boot.id),
+            Some((_, Err(error))) => panic!("node {}, shard {shard}: {error}", boot.id),
         };
         let started = config.fault == Fault::SkipStartSync;
         if !started {
-            out.sync(START, FILE);
+            out.sync(token(START), &file);
         }
-        let group_config = GroupConfig {
-            election_ticks: config.election_ticks,
-            heartbeat_ticks: config.heartbeat_ticks,
-            max_message_bytes: config.max_message_bytes,
-            election_seed: Some(boot.seed),
-            ..GroupConfig::new(boot.id as u64 + 1)
-        };
+        let mut node_config = NodeConfig::new(boot.id as u64 + 1, &voters, config.shards);
+        node_config.election_ticks = config.election_ticks;
+        node_config.shard_election_ticks = config.shard_election_ticks;
+        node_config.heartbeat_ticks = config.heartbeat_ticks;
+        node_config.election_seed = Some(boot.seed);
+        let mut group_config = node_config.group(shard);
+        group_config.max_message_bytes = config.max_message_bytes;
         let group = Group::new(&group_config, log, &silent()).expect("valid settings");
         Self {
-            id: boot.id,
+            shard,
+            file,
             config,
             group,
+            policy: ShardPolicy::new(&node_config, shard),
             started,
-            last_tick_ms: boot.now.monotonic_ms,
+            checked: shard == config.checked_shard,
             wal,
             file_len,
             unpersisted: VecDeque::new(),
+            last_ready: 0,
             queue: CommitQueue::new(0),
             store: KvStore::new(),
             committed: VecDeque::new(),
             applying: None,
             leading: None,
-            read_retry: None,
             last_stamp: 0,
             applied_stamp: 0,
             counters: Counters::default(),
+        }
+    }
+}
+
+/// The members of a node's shards as a node of the simulation; see the
+/// [module](self).
+pub struct GroupNode {
+    id: NodeId,
+    config: GroupNodeConfig,
+    members: Vec<Member>,
+    view: NodeView,
+    last_tick_ms: u64,
+    /// Packets that no member could be given.
+    packets_refused: u64,
+}
+
+impl GroupNode {
+    fn checked(&self) -> &Member {
+        &self.members[self.config.checked_shard as usize]
+    }
+
+    /// The protocol's side of the shard that the checks look at.
+    pub fn group(&self) -> &Group {
+        &self.checked().group
+    }
+
+    /// The protocol's side of a shard.
+    pub fn group_of(&self, shard: u32) -> &Group {
+        &self.members[shard as usize].group
+    }
+
+    /// The store of the shard that the checks look at.
+    pub fn store(&self) -> &KvStore {
+        &self.checked().store
+    }
+
+    /// The store of a shard.
+    pub fn store_of(&self, shard: u32) -> &KvStore {
+        &self.members[shard as usize].store
+    }
+
+    /// Number of requests that wait in the node's queues.
+    pub fn queued(&self) -> usize {
+        self.members.iter().map(|member| member.queue.len()).sum()
+    }
+
+    /// What the node is as a whole, as its shards last published it.
+    pub fn report(&self) -> NodeReport {
+        self.view.report()
+    }
+
+    /// Number of shards whose group this node leads right now.
+    pub fn shards_led(&self) -> u32 {
+        self.members.iter().filter(|member| member.leads()).count() as u32
+    }
+
+    /// What the node counted, over all shards.
+    pub fn counters(&self) -> Counters {
+        let mut sum = Counters {
+            packets_refused: self.packets_refused,
+            ..Counters::default()
+        };
+        for member in &self.members {
+            sum.add(member.counters);
+        }
+        sum
+    }
+
+    /// Hands a packet to the member of the shard it is for.
+    fn receive(&mut self, packet: &Packet, out: &mut Output<Packet>) {
+        let frame = match Frame::decode(&packet.0) {
+            Ok(Some((frame, len))) if len == packet.0.len() => Some(frame),
+            _ => None,
+        };
+        let member = frame
+            .filter(|frame| frame.kind == FrameKind::Message)
+            .and_then(|frame| Some((self.members.get_mut(frame.group as usize)?, frame.payload)));
+        match member {
+            Some((member, payload)) if member.started => {
+                member.receive(payload);
+                member.settle(out);
+            }
+            // A member that has not started hears nothing.
+            Some(_) => {}
+            None => self.packets_refused += 1,
+        }
+    }
+}
+
+impl Replica for GroupNode {
+    fn view(&self) -> View {
+        let member = self.checked();
+        let log = member.group.log();
+        View {
+            term: member.group.term(),
+            leader: member.leads(),
+            first_index: log.first_index(),
+            last_index: log.last_index(),
+            commit: member.group.commit_index(),
+        }
+    }
+
+    fn entry(&self, index: u64) -> Option<EntryId> {
+        let entry = self.checked().group.log().entry(index)?;
+        Some(EntryId::of(entry.term, &entry.data))
+    }
+
+    fn state_digest(&self) -> u64 {
+        self.checked().store.digest()
+    }
+}
+
+impl Node for GroupNode {
+    type Message = Packet;
+    type Config = GroupNodeConfig;
+
+    /// # Panics
+    ///
+    /// If a file of the node holds a log that cannot be used: one that is
+    /// damaged before its end, or whose records contradict each other.
+    /// Neither a crash nor a power loss of the simulated disk leaves one.
+    fn start(boot: Boot<'_, GroupNodeConfig>, out: &mut Output<Packet>) -> Self {
+        let config = *boot.config;
+        assert!(config.checked_shard < config.shards, "no such shard");
+        Self {
+            id: boot.id,
+            config,
+            members: (0..config.shards)
+                .map(|shard| Member::start(shard, &boot, out))
+                .collect(),
+            view: NodeView::new(config.shards),
+            last_tick_ms: boot.now.monotonic_ms,
+            packets_refused: 0,
         }
     }
 
@@ -801,50 +976,71 @@ impl Node for GroupNode {
                 // What the file holds is not known any more: start over
                 // from the disk.
                 out.exit();
-                return;
             }
-            Input::Storage { token: START, .. } => self.started = true,
             Input::Storage { token, .. } => {
-                for ready in &mut self.unpersisted {
-                    if ready.waits_for == Some(token) {
-                        ready.waits_for = None;
+                let shard = (token >> SHARD_SHIFT) as usize;
+                if let Some(member) = self.members.get_mut(shard) {
+                    member.storage(token);
+                    member.settle(out);
+                }
+            }
+            Input::Propose(payload) => {
+                let requests =
+                    Request::decode_all(&payload).expect("what a client sends are requests");
+                // Each shard gets its part, in the order of the whole.
+                let mut parts: Vec<Vec<Request>> = vec![Vec::new(); self.members.len()];
+                for request in requests {
+                    let key = match &request.action {
+                        Action::Append { key, .. } | Action::Read { key } => key,
+                    };
+                    parts[shard_of(key, self.config.shards) as usize].push(request);
+                }
+                for (member, part) in self.members.iter_mut().zip(parts) {
+                    if !part.is_empty() {
+                        member.requests(now, part, out);
+                        member.settle(out);
                     }
                 }
             }
-            Input::Propose(payload) => self.requests(now, &payload, out),
             Input::Tick => {
                 // After a stall more than one tick is due.
                 let passed = now.monotonic_ms.saturating_sub(self.last_tick_ms);
                 let ticks = (passed / self.config.tick_ms).clamp(1, MAX_TICKS);
                 self.last_tick_ms = now.monotonic_ms;
-                if self.started {
-                    for _ in 0..ticks {
-                        self.group.tick();
+                for _ in 0..ticks {
+                    for member in &mut self.members {
+                        if member.started {
+                            member.group.tick();
+                            if member.policy.tick(&mut member.group, &self.view).is_some() {
+                                member.counters.policy_actions += 1;
+                            }
+                        }
                     }
                 }
-            }
-            Input::Receive { message, .. } => {
-                if self.started {
-                    self.receive(&message);
+                for member in &mut self.members {
+                    member.settle(out);
                 }
             }
-        }
-        if self.started {
-            self.settle(out);
+            Input::Receive { message, .. } => self.receive(&message, out),
         }
     }
 }
 
 impl std::fmt::Debug for GroupNode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GroupNode")
-            .field("id", &self.id)
-            .field("role", &self.group.role())
-            .field("term", &self.group.term())
-            .field("commit", &self.group.commit_index())
-            .field("applied", &self.store.applied())
-            .field("queued", &self.queue.len())
-            .finish_non_exhaustive()
+        let mut list = f.debug_struct("GroupNode");
+        list.field("id", &self.id);
+        for member in &self.members {
+            let state = (
+                member.group.role(),
+                member.group.term(),
+                member.group.commit_index(),
+                member.store.applied(),
+                member.queue.len(),
+            );
+            list.field(&member.file, &state);
+        }
+        list.finish()
     }
 }
 

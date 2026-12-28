@@ -38,6 +38,22 @@ fn node(fault: Fault) -> GroupNodeConfig {
     }
 }
 
+/// The settings of the nodes of a run without a fault: the seed decides
+/// how many shards a node has, which of them the checks look at, and
+/// whether a member takes requests as soon as it leads.
+fn node_of(seed: u64) -> GroupNodeConfig {
+    let shards = [1, 3, 1, 2, 1][(seed % 5) as usize];
+    GroupNodeConfig {
+        shards,
+        checked_shard: (seed / 5 % u64::from(shards)) as u32,
+        admit_early: seed % 2 == 0,
+        ..GroupNodeConfig::default()
+    }
+}
+
+/// The group that the frames of a node with one shard are for.
+const GROUP: u32 = 0;
+
 fn clients() -> Option<Workload> {
     Some(Workload {
         interval: (10_000, 300_000),
@@ -46,15 +62,15 @@ fn clients() -> Option<Workload> {
 }
 
 /// No faults at all.
-fn quiet(_seed: u64, nodes: usize, fault: Fault) -> Settings {
+fn quiet(_seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
     Config {
         workload: clients(),
-        ..Config::new(nodes, node(fault))
+        ..Config::new(nodes, node)
     }
 }
 
 /// A network that loses, duplicates and holds back, and nothing else.
-fn lossy(seed: u64, nodes: usize, fault: Fault) -> Settings {
+fn lossy(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
     Config {
         net: NetConfig {
             drop_permille: 100,
@@ -62,7 +78,7 @@ fn lossy(seed: u64, nodes: usize, fault: Fault) -> Settings {
             reorder_permille: 200,
             ..NetConfig::lossy()
         },
-        ..quiet(seed, nodes, fault)
+        ..quiet(seed, nodes, node)
     }
 }
 
@@ -77,31 +93,31 @@ fn only(nemesis: Nemesis) -> Nemesis {
 }
 
 /// Links that are cut, reset and healed.
-fn partitions(seed: u64, nodes: usize, fault: Fault) -> Settings {
+fn partitions(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
     Config {
         nemesis: Some(Nemesis {
             partitions: true,
             ..only(Nemesis::all(0))
         }),
-        ..quiet(seed, nodes, fault)
+        ..quiet(seed, nodes, node)
     }
 }
 
 /// Processes that die and start again; a minority at a time.
-fn crashes(seed: u64, nodes: usize, fault: Fault) -> Settings {
+fn crashes(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
     Config {
         nemesis: Some(Nemesis {
             crashes: true,
             power_loss: false,
             ..only(Nemesis::all(nodes / 2))
         }),
-        ..quiet(seed, nodes, fault)
+        ..quiet(seed, nodes, node)
     }
 }
 
 /// Power losses of any number of nodes, in quick succession, on disks
 /// that take long to sync.
-fn power(seed: u64, nodes: usize, fault: Fault) -> Settings {
+fn power(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
     Config {
         disk: DiskConfig {
             sync_latency: (20_000, 300_000),
@@ -113,12 +129,12 @@ fn power(seed: u64, nodes: usize, fault: Fault) -> Settings {
             partitions: true,
             ..only(Nemesis::all(nodes))
         }),
-        ..quiet(seed, nodes, fault)
+        ..quiet(seed, nodes, node)
     }
 }
 
 /// Nodes that stall, and clocks that jump and run at other rates.
-fn time(seed: u64, nodes: usize, fault: Fault) -> Settings {
+fn time(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
     Config {
         clock_skew_ppm: 100_000,
         wall_offset_ms: 30_000,
@@ -127,21 +143,21 @@ fn time(seed: u64, nodes: usize, fault: Fault) -> Settings {
             clocks: true,
             ..only(Nemesis::all(0))
         }),
-        ..quiet(seed, nodes, fault)
+        ..quiet(seed, nodes, node)
     }
 }
 
 /// Everything at once; in a third of the runs any number of nodes may be
 /// down.
-fn chaos(seed: u64, nodes: usize, fault: Fault) -> Settings {
+fn chaos(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
     let max_down = [nodes / 2, nodes / 2, nodes][(seed % 3) as usize];
     Config {
         workload: clients(),
-        ..Config::chaos(nodes, node(fault), max_down)
+        ..Config::chaos(nodes, node, max_down)
     }
 }
 
-type Preset = (&'static str, fn(u64, usize, Fault) -> Settings);
+type Preset = (&'static str, fn(u64, usize, GroupNodeConfig) -> Settings);
 
 const PRESETS: [Preset; 7] = [
     ("quiet", quiet),
@@ -163,9 +179,13 @@ struct Tally {
     refused: usize,
     unanswered: usize,
     reads: usize,
-    retries: u64,
+    /// Rounds of last reads it took until every key was read.
+    last_rounds: u64,
+    early_reads: u64,
+    reads_lost: u64,
     holds: u64,
     time_went_back: u64,
+    policy_actions: u64,
 }
 
 impl Tally {
@@ -177,9 +197,12 @@ impl Tally {
         self.refused += other.refused;
         self.unanswered += other.unanswered;
         self.reads += other.reads;
-        self.retries += other.retries;
+        self.last_rounds += other.last_rounds;
+        self.early_reads += other.early_reads;
+        self.reads_lost += other.reads_lost;
         self.holds += other.holds;
         self.time_went_back += other.time_went_back;
+        self.policy_actions += other.policy_actions;
     }
 }
 
@@ -191,44 +214,67 @@ fn not_converged(detail: String) -> Violation {
 fn counters(world: &World<GroupNode>) -> Counters {
     let mut sum = Counters::default();
     for node in (0..world.nodes()).filter_map(|node| world.node(node)) {
-        let counters = node.counters();
-        sum.packets_refused += counters.packets_refused;
-        sum.messages_refused += counters.messages_refused;
-        sum.read_index_retries += counters.read_index_retries;
-        sum.time_went_back += counters.time_went_back;
-        sum.holds += counters.holds;
+        sum.add(node.counters());
     }
     sum
 }
 
-/// Runs a group under the faults of `settings`, lets it come to rest, and
-/// checks everything: the safety properties at every step, convergence,
-/// that no request is left waiting, and the history of the clients.
+/// Runs the groups under the faults of `settings`, lets them come to
+/// rest, and checks everything: the safety properties at every step,
+/// convergence, that no request is left waiting, and the history of the
+/// clients.
 fn run(seed: u64, settings: Settings) -> (World<GroupNode>, Result<Tally, Violation>) {
     let mut world: World<GroupNode> = World::new(seed, settings);
     let result = finish(&mut world);
     (world, result)
 }
 
+/// The first id of the reads a run ends with.
+const LAST: u64 = u64::MAX / 2;
+/// How often the reads a run ends with are tried.
+const LAST_ROUNDS: u64 = 12;
+
+/// Reads every key once more, so that every acknowledged append is looked
+/// for. Every node is asked, as a client that does not know who leads a
+/// shard would; a shard that is changing its leader is asked again.
+/// Returns the number of rounds it took.
+fn last_reads(world: &mut World<GroupNode>) -> Result<u64, Violation> {
+    let mut read = BTreeSet::new();
+    for round in 0..LAST_ROUNDS {
+        for node in (0..world.nodes()).filter(|&node| world.is_up(node)) {
+            let first = LAST + (round * world.nodes() as u64 + node as u64) * 4;
+            world.propose(node, final_reads(first))?;
+        }
+        world.run_for(5 * SECOND)?;
+        // The ids of the reads of a pipeline follow each other, one per
+        // key.
+        read.extend(
+            world
+                .client_log()
+                .iter()
+                .filter(|event| event.reply)
+                .filter_map(|event| Reply::decode(&event.payload))
+                .filter(|reply| reply.id >= LAST && reply.result.is_ok())
+                .map(|reply| (reply.id - LAST) % 4),
+        );
+        if read.len() == 3 {
+            return Ok(round + 1);
+        }
+    }
+    Err(not_converged(format!(
+        "{} of the 3 keys could be read in the end",
+        read.len()
+    )))
+}
+
 fn finish(world: &mut World<GroupNode>) -> Result<Tally, Violation> {
     world.run_for(SPAN)?;
     // The counters of a node end with it; these are of the nodes that
     // lived through the faults.
-    let mut counted = counters(world);
+    let before = counters(world);
     world.settle(20 * SECOND)?;
-
-    // One read of every key, so that every acknowledged append is looked
-    // for.
-    let leader = (0..world.nodes())
-        .find(|&node| world.node(node).is_some_and(|node| node.view().leader))
-        .ok_or_else(|| not_converged("no leader".to_owned()))?;
-    let first = u64::MAX / 2;
-    world.propose(leader, final_reads(first))?;
-    world.run_for(5 * SECOND)?;
+    let last_rounds = last_reads(world)?;
     let after = counters(world);
-    counted.read_index_retries += after.read_index_retries;
-    counted.holds = counted.holds.max(after.holds);
-    counted.time_went_back = counted.time_went_back.max(after.time_went_back);
 
     for node in 0..world.nodes() {
         let queued = world.node(node).map_or(0, GroupNode::queued);
@@ -239,18 +285,6 @@ fn finish(world: &mut World<GroupNode>) -> Result<Tally, Violation> {
         }
     }
     let history = history(world.client_log());
-    let answered = world
-        .client_log()
-        .iter()
-        .filter(|event| event.reply)
-        .filter_map(|event| Reply::decode(&event.payload))
-        .filter(|reply| reply.id >= first && reply.result.is_ok())
-        .count();
-    if answered != 3 {
-        return Err(not_converged(format!(
-            "{answered} of the 3 last reads were answered"
-        )));
-    }
     history.check()?;
 
     let (done, refused, unanswered) = history.outcomes();
@@ -262,9 +296,12 @@ fn finish(world: &mut World<GroupNode>) -> Result<Tally, Violation> {
         refused,
         unanswered,
         reads: history.reads_done(),
-        retries: counted.read_index_retries,
-        holds: counted.holds,
-        time_went_back: counted.time_went_back,
+        last_rounds,
+        early_reads: before.early_reads.max(after.early_reads),
+        reads_lost: before.reads_lost.max(after.reads_lost),
+        holds: before.holds.max(after.holds),
+        time_went_back: before.time_went_back.max(after.time_went_back),
+        policy_actions: before.policy_actions.max(after.policy_actions),
     })
 }
 
@@ -279,9 +316,12 @@ fn sweep(preset: Preset, seeds: std::ops::Range<u64>) -> Tally {
     let mut tally = Tally::default();
     for seed in seeds {
         let nodes = nodes_of(seed);
-        match run(seed, settings(seed, nodes, Fault::None)).1 {
+        match run(seed, settings(seed, nodes, node_of(seed))).1 {
             Ok(one) => tally.add(one),
-            Err(violation) => panic!("preset {name}, seed {seed}, {nodes} nodes: {violation}"),
+            Err(violation) => panic!(
+                "preset {name}, seed {seed}, {nodes} nodes, {:?}: {violation}",
+                node_of(seed)
+            ),
         }
     }
     tally
@@ -289,10 +329,11 @@ fn sweep(preset: Preset, seeds: std::ops::Range<u64>) -> Tally {
 
 #[test]
 fn a_quiet_group_serves_its_clients() {
-    let (world, result) = run(1, quiet(1, 3, Fault::None));
+    let (world, result) = run(1, quiet(1, 3, node(Fault::None)));
     let tally = result.unwrap();
     assert_eq!(tally.terms, 1, "no reason for a second election");
     assert_eq!(tally.unanswered, 0, "every request has a reply");
+    assert_eq!(tally.last_rounds, 1, "{tally:?}");
     assert!(tally.done > 200, "{tally:?}");
     assert!(tally.reads > 50, "{tally:?}");
     // A read between two writes of one arrival holds the second back.
@@ -328,7 +369,9 @@ fn every_preset_violates_nothing() {
     assert!(all.terms > all.runs * 2, "{all:?}");
     assert!(all.refused > 0 && all.unanswered > 0, "{all:?}");
     assert!(all.reads > 500 && all.holds > 0, "{all:?}");
-    assert!(all.retries > 0, "{all:?}");
+    assert!(all.early_reads > 0, "{all:?}");
+    // Leaders of shards were moved to where the first shard's leader is.
+    assert!(all.policy_actions > 0, "{all:?}");
 }
 
 fn seeds_from_env() -> std::ops::Range<u64> {
@@ -364,7 +407,7 @@ fn one_seed() {
         .expect("a preset");
     let settings = Config {
         record_trace: true,
-        ..settings(seed, nodes_of(seed), Fault::None)
+        ..settings(seed, nodes_of(seed), node_of(seed))
     };
     let (world, result) = run(seed, settings);
     let trace = world.trace();
@@ -386,7 +429,7 @@ fn the_same_seed_gives_the_same_run() {
     let trace = |seed: u64| {
         let settings = Config {
             record_trace: true,
-            ..chaos(seed, 3, Fault::None)
+            ..chaos(seed, 3, node_of(seed))
         };
         let mut world: World<GroupNode> = World::new(seed, settings);
         world.run_for(10 * SECOND).unwrap();
@@ -418,51 +461,62 @@ fn the_same_seed_gives_the_same_run() {
     assert_eq!(hashes.len(), 4);
 }
 
-/// A leader that has not committed an entry of its term yet drops its own
-/// read index request; the node asks again until it is taken.
+/// What a member that was elected in this very step, and has committed
+/// nothing of its term, does with an append and a read.
+fn first_requests_of_a_term(seed: u64, admit_early: bool) -> (Vec<Reply>, Counters) {
+    let config = GroupNodeConfig {
+        admit_early,
+        ..GroupNodeConfig::default()
+    };
+    let mut world: World<GroupNode> = World::new(seed, Config::new(3, config));
+    let leader = loop {
+        assert!(
+            world.step().unwrap() && world.now() < 10 * SECOND,
+            "no leader"
+        );
+        let leader = (0..3).find(|&node| world.node(node).unwrap().view().leader);
+        if let Some(leader) = leader {
+            break leader;
+        }
+    };
+    let group = world.node(leader).unwrap().group();
+    assert_eq!(group.commit_index(), 0);
+    assert!(!group.serving());
+    let mut requests = Vec::new();
+    for (id, action) in [
+        Action::Append {
+            key: b"k".to_vec(),
+            element: b"1;".to_vec(),
+        },
+        Action::Read { key: b"k".to_vec() },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = id as u64;
+        Request { id, action }.encode(&mut requests);
+    }
+    world.propose(leader, requests).unwrap();
+    let queued = world.node(leader).unwrap().queued();
+    assert_eq!(queued, if admit_early { 2 } else { 0 });
+    world.run_for(SECOND).unwrap();
+    assert_eq!(world.node(leader).unwrap().queued(), 0);
+    let replies = world
+        .client_log()
+        .iter()
+        .filter(|event| event.reply)
+        .map(|event| Reply::decode(&event.payload).unwrap())
+        .collect();
+    (replies, world.node(leader).unwrap().counters())
+}
+
+/// A leader that has not committed an entry of its term cannot say yet
+/// what a read may see. The group keeps the request for a read index
+/// until it can, and the read is answered after the write before it.
 #[test]
 fn a_read_that_arrives_before_the_first_commit_of_a_term_is_answered() {
-    let mut retried = 0;
     for seed in 0..5 {
-        let mut world: World<GroupNode> = World::new(seed, Config::new(3, node(Fault::None)));
-        let leader = loop {
-            assert!(
-                world.step().unwrap() && world.now() < 10 * SECOND,
-                "no leader"
-            );
-            let leader = (0..3).find(|&node| world.node(node).unwrap().view().leader);
-            if let Some(leader) = leader {
-                break leader;
-            }
-        };
-        // Elected in this very step: nothing of the term is committed.
-        let group = world.node(leader).unwrap().group();
-        assert_eq!(group.commit_index(), 0);
-        let mut requests = Vec::new();
-        for (id, action) in [
-            Action::Append {
-                key: b"k".to_vec(),
-                element: b"1;".to_vec(),
-            },
-            Action::Read { key: b"k".to_vec() },
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let id = id as u64;
-            Request { id, action }.encode(&mut requests);
-        }
-        world.propose(leader, requests).unwrap();
-        retried += world.node(leader).unwrap().counters().read_index_retries;
-        assert_eq!(world.node(leader).unwrap().queued(), 2);
-        world.run_for(SECOND).unwrap();
-
-        let replies: Vec<Reply> = world
-            .client_log()
-            .iter()
-            .filter(|event| event.reply)
-            .map(|event| Reply::decode(&event.payload).unwrap())
-            .collect();
+        let (replies, counters) = first_requests_of_a_term(seed, true);
         let expected = [
             Reply {
                 id: 0,
@@ -474,12 +528,71 @@ fn a_read_that_arrives_before_the_first_commit_of_a_term_is_answered() {
             },
         ];
         assert_eq!(replies, expected, "seed {seed}");
-        assert_eq!(world.node(leader).unwrap().queued(), 0);
+        assert_eq!((counters.early_reads, counters.reads_lost), (1, 0));
     }
-    assert!(
-        retried >= 5,
-        "{retried} requests were dropped and made again"
-    );
+}
+
+/// As a server does it: nothing is taken before the shard is served.
+#[test]
+fn a_leader_that_does_not_serve_yet_asks_the_client_to_try_again() {
+    for seed in 0..5 {
+        let (replies, counters) = first_requests_of_a_term(seed, false);
+        let expected = [0, 1].map(|id| Reply {
+            id,
+            result: Err(ClientError::TryAgain),
+        });
+        assert_eq!(replies, expected, "seed {seed}");
+        assert_eq!(counters.early_reads, 0);
+    }
+}
+
+/// Three nodes with four shards each: twelve members in four groups. The
+/// leaders of all shards end up on one node, and the clients are served
+/// by whichever node that is.
+#[test]
+fn the_shards_of_a_node_are_led_together() {
+    let mut actions = 0;
+    for seed in 0..3 {
+        let config = GroupNodeConfig {
+            shards: 4,
+            checked_shard: (seed % 4) as u32,
+            ..GroupNodeConfig::default()
+        };
+        let (world, result) = run(seed, quiet(seed, 3, config));
+        let tally = result.unwrap_or_else(|violation| panic!("seed {seed}: {violation}"));
+        assert!(tally.done > 200, "seed {seed}: {tally:?}");
+        actions += tally.policy_actions;
+
+        let led: Vec<u32> = (0..3)
+            .map(|node| world.node(node).unwrap().shards_led())
+            .collect();
+        assert_eq!(led.iter().sum::<u32>(), 4, "seed {seed}: {led:?}");
+        let leader = led.iter().position(|&led| led == 4);
+        let leader = leader.unwrap_or_else(|| panic!("seed {seed}: {led:?}"));
+        for node in 0..3 {
+            let report = world.node(node).unwrap().report();
+            assert_eq!(report.leads, node == leader, "seed {seed}: {report:?}");
+        }
+        let report = world.node(leader).unwrap().report();
+        assert_eq!((report.shards_led, report.shards_served), (4, 4));
+
+        // Every key is in the shard it belongs to, on every node.
+        let mut keys = 0;
+        for shard in 0..4 {
+            let store = world.node(0).unwrap().store_of(shard);
+            keys += store.len();
+            for key in [&b"key0"[..], b"key1", b"key2"] {
+                assert_eq!(store.get(key).is_some(), shard_of(key, 4) == shard);
+            }
+            for node in 1..3 {
+                assert_eq!(world.node(node).unwrap().store_of(shard), store);
+                let group = world.node(node).unwrap().group_of(shard);
+                assert_eq!(group.leader(), leader as u64 + 1);
+            }
+        }
+        assert_eq!(keys, 3);
+    }
+    assert!(actions > 0, "the leaders came together by themselves");
 }
 
 #[test]
@@ -536,6 +649,7 @@ fn lone_node(id: NodeId, seed: u64) -> GroupNode {
     let mut node = GroupNode::start(boot, &mut out);
     let tokens: Vec<u64> = out.disk_ops().iter().map(|(token, _)| *token).collect();
     assert_eq!(tokens, [0, 0, START]);
+    assert_eq!(file(0), "wal-0");
     let done = Input::Storage {
         token: START,
         result: Ok(()),
@@ -816,7 +930,7 @@ fn a_history_that_no_store_could_have_given_fails() {
 /// panic, where the protocol itself noticed that something cannot be.
 fn caught(fault: Fault, preset: Preset, seeds: u64) -> (u64, Result<Violation, String>) {
     let found = (0..seeds).find_map(|seed| {
-        let settings = (preset.1)(seed, 3, fault);
+        let settings = (preset.1)(seed, 3, node(fault));
         let run = std::panic::AssertUnwindSafe(|| run(seed, settings).1);
         match std::panic::catch_unwind(run) {
             Ok(Ok(_)) => None,
@@ -836,7 +950,7 @@ fn caught(fault: Fault, preset: Preset, seeds: u64) -> (u64, Result<Violation, S
     println!("{fault:?}: preset {}, seed {seed}: {how:?}", preset.0);
 
     // The same seed without the fault violates nothing.
-    if let Err(violation) = run(seed, (preset.1)(seed, 3, Fault::None)).1 {
+    if let Err(violation) = run(seed, (preset.1)(seed, 3, node(Fault::None))).1 {
         panic!(
             "preset {}, seed {seed}, without a fault: {violation}",
             preset.0
@@ -917,7 +1031,8 @@ fn recovery_before_sync(seed: u64, fault: Fault) -> Option<(bool, Result<(), Vio
     world.run_for(SECOND / 5).unwrap();
     world.crash(follower, Crash::Process);
     let disk = world.disk(follower);
-    let (written, synced) = (disk.read(FILE)?.len(), disk.durable(FILE)?.len());
+    let file = file(0);
+    let (written, synced) = (disk.read(&file)?.len(), disk.durable(&file)?.len());
     if written == synced {
         // The sync was done as the process died; nothing to see here.
         return None;
@@ -980,7 +1095,7 @@ fn a_log_acted_on_before_it_is_synced_is_caught() {
 
 #[test]
 fn a_node_whose_disk_fails_starts_over() {
-    let mut world: World<GroupNode> = World::new(5, quiet(5, 3, Fault::None));
+    let mut world: World<GroupNode> = World::new(5, quiet(5, 3, node(Fault::None)));
     world.run_for(3 * SECOND).unwrap();
     let failing = DiskConfig {
         sync_error_permille: 1000,
