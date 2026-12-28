@@ -51,4 +51,5 @@
 #![warn(missing_docs)]
 
 pub mod entry;
+pub mod sim;
 pub mod wal;
