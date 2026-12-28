@@ -23,6 +23,8 @@
 //!   It takes ticks, messages from the other members and writes to
 //!   propose, and hands out records to write, messages to send and
 //!   committed entries to apply.
+//! * [`node`]: what makes the groups of all shards of a node choose the
+//!   same node as their leader, and what a node tells clients meanwhile.
 //!
 //! ```
 //! use shardcoredb_replication::entry::{Entry, EntryWriter, OpKind};
@@ -62,6 +64,7 @@ pub mod commit;
 pub mod entry;
 pub mod group;
 pub mod log;
+pub mod node;
 pub mod peer;
 pub mod sim;
 pub mod wal;
