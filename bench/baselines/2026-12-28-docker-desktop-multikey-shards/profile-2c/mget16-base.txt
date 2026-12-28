@@ -1,0 +1,32 @@
+  9.45% <shardcoredb::replies::ReplyQueue>::complete
+  8.27% <shardcoredb::worker::Worker>::run
+  4.76% <core::io::write::default_write_fmt::Adapter<alloc::vec::Vec<u8>> as core::fmt::Write>::write_str
+  3.61% <shardcoredb_storage::item::Item>::parse
+  3.20% <u64 as core::fmt::Display>::fmt
+  2.80% shardcoredb::session::drain::<<shardcoredb::worker::Conn>::feed::{closure#0}>
+  2.68% <core::fmt::Formatter>::pad_integral::write_prefix
+  2.31% shardcoredb_resp::encode::bulk_string
+  1.92% <shardcoredb_storage::engine::Engine>::lookup
+  1.53% <shardcoredb_storage::engine::Engine as shardcoredb_storage::ShardStore>::get
+  1.23% <core::fmt::Formatter>::pad_integral
+  1.15% core::slice::index::get_offset_len_noubcheck::<core::mem::maybe_uninit::MaybeUninit<u8>>
+  0.91% find<shardcoredb_storage::engine::{impl#4}::lookup::{closure_env#0}>
+  0.83% <u64>::_fmt_inner
+  0.60% <alloc::vec::Vec<u8>>::append_elements
+  0.55% ??
+  0.54% shardcoredb_resp::encode::push_number::<usize>
+  0.53% each_key<shardcoredb::persist::Shard>
+  0.53% <core::fmt::rt::Argument>::fmt
+  0.52% core::fmt::write
+  0.51% <shardcoredb_storage::engine::Engine as shardcoredb_storage::ShardStore>::sweep
+  0.40% <core::mem::maybe_uninit::MaybeUninit<u8>>::write
+  0.38% <shardcoredb_resp::parse::Parser>::parse
+  0.36% parse_length
+  0.24% receive<shardcoredb::persist::Shard, shardcoredb::worker::{impl#1}::drain_inboxes::{closure_env#0}>
+  0.22% shardcoredb::dispatch::shard_of
+  0.16% core::ptr::read::<u8>
+  0.15% <core::result::Result<(), core::fmt::Error> as core::ops::try_trait::Try>::branch
+  0.14% xxh3_64_internal
+  0.14% parse_array
+KERNEL 37.32
+LIBC 5.52

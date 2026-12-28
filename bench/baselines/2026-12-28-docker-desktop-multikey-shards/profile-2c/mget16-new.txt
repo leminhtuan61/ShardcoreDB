@@ -1,0 +1,32 @@
+ 20.97% <shardcoredb_storage::engine::Engine>::lookup
+  6.75% <shardcoredb_storage::item::Item>::parse
+  3.22% ??
+  3.05% shardcoredb::session::drain::<<shardcoredb::worker::Conn>::feed::{closure#0}>
+  2.38% shardcoredb_resp::encode::bulk_string
+  1.54% <shardcoredb::replies::ReplyQueue>::complete
+  1.46% shardcoredb_resp::encode::push_number
+  1.22% find<shardcoredb_storage::engine::{impl#4}::lookup::{closure_env#0}>
+  0.89% <shardcoredb_storage::engine::Engine as shardcoredb_storage::ShardStore>::get
+  0.80% shardcoredb::dispatch::shard_of
+  0.80% each_key<shardcoredb::persist::Shard>
+  0.60% <shardcoredb_storage::engine::Engine as shardcoredb_storage::ShardStore>::sweep
+  0.51% home
+  0.47% <shardcoredb::worker::Worker>::run
+  0.37% <shardcoredb_resp::parse::Parser>::parse
+  0.35% parse_length
+  0.17% tag_of
+  0.16% parse_array
+  0.13% key
+  0.12% <shardcoredb::dispatch::KeyList>::push
+  0.11% <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global>
+  0.09% mget_element<shardcoredb::persist::Shard>
+  0.09% as_mut_slice<shardcoredb::dispatch::Batch, alloc::alloc::Global>
+  0.09% append_elements_unreserved<u8, alloc::alloc::Global>
+  0.09% <shardcoredb::persist::Shard>::reap
+  0.08% index<shardcoredb_storage::log::Segment>
+  0.08% <alloc::raw_vec::RawVecInner>::finish_grow
+  0.07% xxh3_64_internal
+  0.07% advance
+  0.07% <shardcoredb::worker::Conn>::feed
+KERNEL 39.72
+LIBC 8.01
