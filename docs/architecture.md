@@ -13,6 +13,7 @@ proposals are marked as planned designs. The labels are defined in
 - [Sharding and cross-core dispatch](#sharding-and-cross-core-dispatch)
 - [Reply ordering](#reply-ordering)
 - [Multi-key commands](#multi-key-commands)
+- [Hot keys](#hot-keys)
 - [Storage engine](#storage-engine)
 - [TTL and expiry](#ttl-and-expiry)
 - [Snapshot without fork](#snapshot-without-fork)
@@ -355,6 +356,107 @@ other shards may have stored theirs.
   gathers one answer per core.
 
 Measured effect: see [benchmarks](benchmarks.md).
+
+## Hot keys
+
+*Status: Implemented, on by default (`--hot-keys`, see
+[Server options](configuration.md#hot-keys)).*
+
+A key lives on one shard, so a key that most clients read puts all of its reads on one
+thread, and every read of it that arrives on another thread pays for a trip to the owner
+and back. A shared-everything server such as Valkey with I/O threads spreads the same
+reads over its threads. To close that gap, the owner of a key that is read far more than
+the others gives every other thread a read-only copy, and `GET` of that key is answered
+where it arrives. The code is [`crates/shardcoredb/src/hot.rs`](../crates/shardcoredb/src/hot.rs).
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as Thread A (copy)
+  participant O as Owner thread
+  participant B as Thread B (copy)
+  Note over O: sampled GET counts:<br/>key k is hot
+  O->>A: copy k = v1
+  O->>B: copy k = v1
+  A-->>O: ack
+  B-->>O: ack
+  Note over A,B: GET k answered locally
+  A->>O: SET k v2 (from a client of A)
+  Note over O: apply v2, hold the reply
+  O->>A: copy k = v2
+  O->>B: copy k = v2
+  A-->>O: ack
+  B-->>O: ack
+  O-->>A: +OK (after the last ack)
+```
+
+**Detection, on the owner.** One `GET` in 8 that the owner executes is counted in a
+count-min sketch of 4 × 1024 16-bit counters (8 KiB per thread) with conservative update;
+every 4096 samples all counters are halved, so a count is a decaying share of recent reads.
+A key whose estimate reaches 64 (about 0.8% of the owner's reads or more) is copied, up to
+16 keys per shard and values of up to 4096 bytes. At the end of each window a copied key
+loses its copies if the owner's own connections read it fewer than 4 times in the sample,
+or if it was written more than a quarter as often as it was read. The owner sees only its
+own connections' reads of a copied key, about one in N with N threads when the kernel
+spreads connections evenly; the rules scale by that.
+
+**Copies.** A thread's copies are a hash table keyed by the key's 64-bit routing hash, so a
+hit costs one lookup with no second hash. A copy holds the value and the deadline.
+
+**Writes.** Every command other than `GET`, `MGET`, `EXISTS`, `TTL` and `PTTL` on a copied
+key (including each key of a multi-key `DEL`) is applied by the owner as usual; then the
+owner sends every other thread the key's new state (value and deadline, or "gone") and holds
+the reply until every thread has acknowledged it. Messages from the owner to a thread travel
+in order in their ring, so a copy only ever moves forward. Acknowledgements also travel in
+order, so the owner's rounds complete in the order they began and are kept in a queue.
+A copy is dropped the same way, with acknowledgements, and the owner forgets the key only
+once no message about it is unacknowledged, so a later write never skips a thread that
+still has a copy.
+
+**What a read sees.**
+
+- Once a write has been answered, a read on any connection returns its value or a later
+  one.
+- A connection's own commands are never overtaken: a thread answers from a copy only for a
+  connection that waits for no result from another thread. Otherwise, in the pipeline
+  `SET k v` `GET k`, the copy would not have seen the write yet; and in `GET k` `GET k`, the
+  first read could be executed by the owner after a write the copy has not received yet,
+  and the second would return an older value than the first. A randomized test found the
+  second case.
+- While a write is in progress (applied by the owner, not answered yet), one thread can
+  return the new value while another still returns the old one. With one thread executing
+  every command, Redis shows every reader the new value from the moment of the write.
+- A copy of a key with a deadline is not used in the last second before it, because the
+  threads read their clocks at different moments of their loops; the owner answers instead.
+
+**What copies are not.** They are not part of a shard: snapshots, `DBSIZE`, `INFO keyspace`
+and `--max-memory` do not see them. A thread holds at most `16 × (N − 1)` copies of at most
+4 KiB each. A restart starts without copies.
+
+**Cost when no key is hot.** A local `GET` pays a countdown, and one in 8 a sketch update
+(4 counters). A remote `GET` checks whether the thread has any copy at all. A write to a key
+of the thread's shard checks whether the shard has copied any key out. See
+[benchmarks](benchmarks.md#hot-keys-2026-12-28) for the measured cost.
+
+**Borrowed ideas.** No code was taken from any of these.
+
+- Finding the heavy hitters with a small sketch of sampled reads: the count-min sketch
+  (G. Cormode and S. Muthukrishnan, "An improved data stream summary: the count-min sketch
+  and its applications", *Journal of Algorithms* 55(1), 2005), with the conservative
+  update of C. Estan and G. Varghese ("New directions in traffic measurement and
+  accounting", SIGCOMM 2002), aged by halving every counter periodically as TinyLFU does
+  (G. Einziger, R. Friedman and B. Manes, "TinyLFU: A Highly Efficient Cache Admission
+  Policy", [arXiv:1512.00727](https://arxiv.org/abs/1512.00727)).
+- Copying only the few hottest keys and keeping the copies coherent on every write:
+  NetCache (X. Jin et al., "NetCache: Balancing Key-Value Stores with Fast In-Network
+  Caching", SOSP 2017) caches hot keys in a switch in front of the storage servers, which
+  detect them with a sketch and update the cache on writes.
+- Spreading one hot key over several servers: mcrouter's
+  [`KeySplitRoute`](https://github.com/facebook/mcrouter/blob/main/mcrouter/routes/KeySplitRoute.h)
+  stores a key under several replica names "to mitigate hot keys overwhelming a single
+  host"; each client reads one replica, deletes go to all of them, and sets go to one or,
+  with `allSync`, to all. The copies here are made only for the keys found hot, and every
+  write reaches every copy before it is answered.
 
 ## Storage engine
 

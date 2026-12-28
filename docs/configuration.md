@@ -27,6 +27,7 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | `--output-buffer-limit BYTES` | Replies a connection may have waiting to be read by its client before the server stops taking requests from it; it resumes at half of this (default 1048576; 0 disables) |
 | `--output-buffer-hard-limit BYTES` | Replies waiting to be read above which a connection is closed (default 67108864; 0 disables; must not be below `--output-buffer-limit`). A single reply larger than this cannot be delivered |
 | `--max-memory BYTES` | Most memory the stored items may take up, divided evenly between the threads (default 0: no limit). See [Memory limit](#memory-limit) |
+| `--hot-keys on\|off` | Copy the keys that are read far more than others to every thread, which then answers reads of them itself (default `on`). See [Hot keys](#hot-keys) |
 | `--exact-queue-size` | Fail to start instead of running with smaller io_uring queues when the kernel cannot allocate the preferred size; use it when measuring |
 
 `shardcoredb --help` prints the same list.
@@ -94,3 +95,29 @@ On macOS, or any host without a recent Linux kernel, run it in the development c
 PUBLISH=6379 docker/dev/run.sh cargo run --release -p shardcoredb -- --bind 0.0.0.0
 redis-cli -p 6379 ping        # from the host
 ```
+
+## Hot keys
+
+With one shard per thread, every read of a key is executed by the thread that owns it, so a
+key that most clients read puts its load on one thread, and reads arriving on the other
+threads each make a trip to the owner and back. With `--hot-keys on` (the default) each
+thread counts a sample of the `GET`s it executes, and copies the few keys of its shard that
+are read far more than the others to every other thread, which answers `GET` of those keys
+from its copy. The design is in [Architecture: hot keys](architecture.md#hot-keys).
+
+- **Writes wait for the copies.** A write to a copied key (`SET`, `DEL`, `INCR`, `EXPIRE`,
+  ...) is answered only once every thread has the new value, so after its reply no thread
+  returns an older one. Such a write costs one more round trip to every other thread.
+  Keys written more than about a quarter as often as they are read lose their copies.
+- **Bounded.** At most 16 keys per shard are copied, with values of up to 4096 bytes, so a
+  thread holds at most `16 × (threads − 1)` copies. Copies are not counted in
+  `used_memory` or by `--max-memory`; `INFO stats` reports them (`hotkeys_copies`,
+  `hotkeys_copy_bytes`).
+- **Not stored.** Copies are not keys: `DBSIZE`, `INFO keyspace` and snapshots do not see them.
+- **Off.** `--hot-keys off` turns detection and copies off; every read goes to the key's
+  owner as before. With one thread there is nothing to copy to.
+
+`INFO stats` reports `hotkeys_copied` (keys copied out by their owners), `hotkeys_copies`,
+`hotkeys_copy_bytes`, `hotkeys_copy_hits` (reads answered from copies) and
+`hotkeys_held_writes` (writes held until the copies had them). `DEBUG COPY key` tells whether
+the thread of the connection would answer a read of `key` from a copy.
