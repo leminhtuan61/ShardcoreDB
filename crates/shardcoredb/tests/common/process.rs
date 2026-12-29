@@ -280,6 +280,38 @@ impl Server {
         assert_eq!(sent, 0, "signal the server");
     }
 
+    /// Makes the server stand still (`SIGSTOP`) and waits until it does.
+    /// The signal only asks: the threads of a process stop one by one as
+    /// each gets to see it, and on a busy machine a thread can go on for
+    /// a moment and answer another node after the signal was sent.
+    #[track_caller]
+    pub fn stand_still(&self) {
+        self.signal(libc::SIGSTOP);
+        let tasks = format!("/proc/{}/task", self.child.id());
+        // The state is the field behind the name, which is in brackets
+        // and may hold blanks.
+        let stopped = |stat: String| {
+            let state = stat
+                .rsplit(')')
+                .next()
+                .and_then(|rest| rest.trim().chars().next());
+            matches!(state, Some('T' | 't'))
+        };
+        let deadline = Instant::now() + IO_TIMEOUT;
+        loop {
+            let threads = std::fs::read_dir(&tasks).expect("the threads of the server");
+            let still = threads.flatten().all(|thread| {
+                // A thread that has ended meanwhile runs no more.
+                std::fs::read_to_string(thread.path().join("stat")).map_or(true, stopped)
+            });
+            if still {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the server does not stand still");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// The process id of the server.
     pub fn pid(&self) -> u32 {
         self.child.id()
@@ -295,7 +327,9 @@ impl Server {
             return false;
         };
         stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
-        info(&mut stream, "replication", "ready") == "1"
+        // A server that ends while it is asked is not ready.
+        try_info_text(&mut stream, "replication")
+            .is_ok_and(|text| text.lines().any(|line| line == "ready:1"))
     }
 
     /// Waits until the server says that it is ready; see
@@ -476,25 +510,34 @@ pub fn run_script(mut stream: TcpStream, script: &Script, rng: &mut Rng, context
 /// The text of an `INFO` reply for `section` (all sections if empty).
 #[track_caller]
 pub fn info_text(stream: &mut TcpStream, section: &str) -> String {
+    try_info_text(stream, section).unwrap_or_else(|error| panic!("INFO {section}: {error}"))
+}
+
+/// [`info_text`] of a server that may be ending: the error if the
+/// connection ends before the reply is there.
+pub fn try_info_text(stream: &mut TcpStream, section: &str) -> std::io::Result<String> {
     let command: &[&[u8]] = if section.is_empty() {
         &[b"INFO"]
     } else {
         &[b"INFO", section.as_bytes()]
     };
-    stream.write_all(&request(command)).unwrap();
+    stream.write_all(&request(command))?;
     // A bulk string: "$<len>\r\n<text>\r\n".
     let mut reader = BufReader::new(&mut *stream);
     let mut header = String::new();
-    reader.read_line(&mut header).expect("read the INFO reply");
+    reader.read_line(&mut header)?;
+    if header.is_empty() {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
     let len: usize = header
         .trim()
         .strip_prefix('$')
         .and_then(|len| len.parse().ok())
         .unwrap_or_else(|| panic!("unexpected reply to INFO: {header:?}"));
     let mut text = vec![0; len + 2];
-    reader.read_exact(&mut text).expect("read the INFO reply");
+    reader.read_exact(&mut text)?;
     assert!(reader.buffer().is_empty(), "data after the INFO reply");
-    String::from_utf8(text).unwrap()
+    Ok(String::from_utf8(text).unwrap())
 }
 
 /// One line of an `INFO` section, as `name:value`: the value.

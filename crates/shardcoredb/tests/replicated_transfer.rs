@@ -196,9 +196,13 @@ fn free_ports(count: u16) -> u16 {
 
 /// The nodes of a cluster, which are numbered from 1.
 struct Cluster {
+    /// Before the directories: a node is ended before its data directory
+    /// is removed. A node whose directory goes while it runs stops with
+    /// an error when it next makes a file there, which is what it does
+    /// behind every snapshot.
+    nodes: Vec<Option<Server>>,
     dirs: Vec<TempDir>,
     ports: Vec<u16>,
-    nodes: Vec<Option<Server>>,
     /// The nodes that stand still (`SIGSTOP`): they are not asked
     /// anything.
     still: Vec<bool>,
@@ -302,7 +306,11 @@ impl Cluster {
         let server = self.nodes[node as usize - 1]
             .as_ref()
             .expect("a running node");
-        server.signal(if still { libc::SIGSTOP } else { libc::SIGCONT });
+        if still {
+            server.stand_still();
+        } else {
+            server.signal(libc::SIGCONT);
+        }
         self.still[node as usize - 1] = still;
     }
 
