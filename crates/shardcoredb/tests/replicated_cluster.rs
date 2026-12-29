@@ -265,17 +265,25 @@ impl Cluster {
         Client::new(self.addr(node)).expect("connect to the node")
     }
 
-    /// The node that serves every shard: the one that takes a write with
-    /// keys in all of them. Waits for there to be one.
+    /// The node that serves every shard, by what the nodes say of
+    /// themselves (`ready` and `shards_served` of `INFO replication`).
+    /// Waits for there to be one.
     #[track_caller]
     fn leader(&self) -> u64 {
-        let probe = probe();
-        let probe: Vec<&str> = probe.iter().map(String::as_str).collect();
+        let served = THREADS.to_string();
         let deadline = Instant::now() + SETTLE;
         loop {
             for node in self.running() {
-                let reply = Client::new(self.addr(node)).and_then(|mut c| c.try_call(&probe));
-                if matches!(reply, Ok(Reply::Simple(_))) {
+                let Ok(mut stream) = TcpStream::connect(self.addr(node)) else {
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let text = info_text(&mut stream, "replication");
+                let says = |name: &str| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+                };
+                if says("ready") == Some("1") && says("shards_served") == Some(served.as_str()) {
                     return node;
                 }
             }

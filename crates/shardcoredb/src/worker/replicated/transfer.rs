@@ -11,13 +11,33 @@
 //! # Sending
 //!
 //! A piece is at most [`CHUNK_BYTES`] long and is read from the snapshot
-//! file that ends at the entry the member names, with a read that blocks:
-//! one piece per iteration, of a file the shard wrote itself. The file is
-//! kept open for as long as a node is being sent it, so a later snapshot
-//! of the shard, which removes the file, does not end the transfer. If
-//! the file is gone before the first piece, or cannot be read, the member
-//! is told ([`Replica::snapshot_unread`]) and the protocol tries again
-//! with the snapshot the shard has then.
+//! file that ends at the entry the member names. **The thread does not
+//! read the file itself.** Opening it and reading a piece are requests on
+//! the thread's ring, on a file job of the node that the piece is for (a
+//! *lane* of the shard; see `persist::replicated`), and their completions
+//! arrive in the loop like any other:
+//!
+//! ```text
+//! the member asks for a piece   open the file, if the lane does not have
+//!                               it open; then a read of the piece at its
+//!                               place in the file is queued
+//! the read has completed        the member is given the bytes
+//!                               (snapshot_bytes) and puts them into frames
+//!                               in the same iteration
+//! the frames are on their way   snapshot_sent: the member asks for the
+//!                               next piece
+//! ```
+//!
+//! So the loop goes on with everything else while the disk is read, and a
+//! snapshot costs an iteration no more than the copy of one piece,
+//! however long the file is. The file is kept open for as long as a node
+//! is being sent it, so a later snapshot of the shard, which removes the
+//! file, does not end the transfer. If the file is gone before the first
+//! piece, cannot be read, or no longer has the length it had, the member is told
+//! ([`Replica::snapshot_unread`]) and the protocol tries again with the
+//! snapshot the shard has then. Every node that is sent a snapshot has a
+//! lane of its own, so two nodes are sent theirs at the same time, each
+//! as fast as it takes it.
 //!
 //! The member asks for the next piece when it is told that the one before
 //! has left ([`Replica::snapshot_sent`]). It is told once the frames were
@@ -39,6 +59,21 @@
 //!               one
 //! ```
 //!
+//! **An iteration takes a bounded part.** The pieces arrive as fast as the
+//! connection brings them, many in one iteration if the other node is
+//! quick, and loading one means storing every key in it. An iteration
+//! therefore writes and loads at most [`CHUNK_BYTES`] of what has arrived
+//! (one piece, if the node that sends makes its pieces longer than that),
+//! and the loop goes round again without sleeping while more waits
+//! ([`Loaded::more`]), so that clients, the log and the other nodes are
+//! looked after between two pieces. What has arrived and is not loaded
+//! yet is kept in memory; above [`HOLD_ABOVE`] bytes of it the thread
+//! stops receiving from the other nodes ([`Transfers::congested`]) until
+//! it is down to [`RELEASE_BELOW`], so that the bytes wait in the kernel
+//! and the sender, whose output then fills up, reads no further pieces.
+//! That is all the memory a snapshot takes besides the store it becomes,
+//! whatever its length.
+//!
 //! The bytes are checked as they are loaded, by the loader that reads a
 //! snapshot file at the start of the server: a file of another shard or
 //! layout, a checksum that does not match, an end that does not agree
@@ -47,7 +82,7 @@
 //! the member asks for another.
 //!
 //! **Nothing here makes the thread wait for the disk longer than a write
-//! into the page cache.** The sync of the file, the rename and the sync of
+//! of one piece into the page cache.** The sync of the file, the rename and the sync of
 //! the directory run on a thread of their own, and the loop looks every
 //! millisecond whether they are done; a store that holds many keys is
 //! dropped on a thread of its own as well. The steps of the member that
@@ -62,7 +97,6 @@
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -72,14 +106,17 @@ use shardcoredb_storage::{Engine, SetCondition, SetExpiry, SetOptions, ShardStor
 
 use crate::dispatch::SHARD_LAYOUT;
 use crate::dispatch::replicated::Replica;
+use crate::filejob::{self, c_name};
 use crate::killpoint;
 use crate::persist::Shard;
 use crate::shardsnap::file_name;
 use crate::snapshot::{Expiry, ShardFile, ShardLoader, Step, TMP_SUFFIX};
 
-/// The most bytes of a snapshot that travel in one frame, and so the most
-/// that one iteration reads from a file or loads into the store.
-pub(super) const CHUNK_BYTES: usize = 256 * 1024;
+/// The most bytes of a snapshot that this node puts into one frame, and
+/// so the most that one iteration copies of a file it sends. An iteration
+/// also loads no more than this of a snapshot that arrives, unless the
+/// node that sends it makes its pieces longer: then one piece.
+pub(super) const CHUNK_BYTES: usize = 64 * 1024;
 
 /// The next piece of a snapshot is read once the connection to its node
 /// has at most this many bytes that the kernel has not taken.
@@ -91,13 +128,35 @@ const LOAD_RECORDS: usize = 4096;
 /// A store with fewer keys than this is dropped where it is.
 const DROP_ELSEWHERE_KEYS: usize = 4096;
 
-/// A snapshot file that is being sent.
+/// The thread stops receiving from other nodes while more bytes of a
+/// snapshot than this have arrived and are not loaded,
+const HOLD_ABOVE: usize = 4 << 20;
+
+/// and receives again when no more than this many are left.
+const RELEASE_BELOW: usize = 1 << 20;
+
+/// A snapshot file that a node is being sent, on the lane of that node.
 #[derive(Debug)]
-struct Source {
+struct Sending {
     /// The log entry it ends at.
     index: u64,
-    file: File,
-    len: u64,
+    /// The length of the file; known once it is open.
+    len: Option<u64>,
+    /// The piece the member has asked for and not been given.
+    asked: Option<SnapshotRead>,
+    /// The read of that piece is queued on the lane, or in the kernel.
+    reading: bool,
+}
+
+/// What [`Transfers::load`] did.
+#[derive(Debug, Default)]
+pub(super) struct Loaded {
+    /// The file of a snapshot that the store now holds and the shard
+    /// keeps.
+    pub installed: Option<ShardFile>,
+    /// More of a snapshot has arrived than this iteration loaded, and
+    /// nothing but the next iteration is needed to go on.
+    pub more: bool,
 }
 
 /// A snapshot that is arriving.
@@ -140,26 +199,46 @@ pub(super) struct Transfers {
     shards: usize,
     /// The memory limit of the shard's store, or 0.
     limit: usize,
-    sources: Vec<Source>,
+    /// The other nodes. The lane of a node is its place here.
+    others: Vec<u64>,
+    /// What each lane is reading for its node.
+    sending: Vec<Option<Sending>>,
     /// The nodes that are being sent a snapshot, each with whether the
     /// frames of the last piece read for it were handed to its connection.
     leaving: Vec<(u64, bool)>,
-    /// The steps of the member that could not be done yet.
+    /// The steps of the member that could not be done yet,
     waiting: VecDeque<Load>,
+    /// and the bytes of snapshot in them.
+    waiting_bytes: usize,
+    /// The thread does not receive from other nodes because of them.
+    congested: bool,
     install: Option<Install>,
     keeping: Option<Keeping>,
 }
 
 impl Transfers {
-    pub(super) fn new(dir: PathBuf, shard: usize, shards: usize, limit: usize) -> Self {
+    /// For shard `shard` of `shards`, whose directory is `dir` and whose
+    /// store has the memory limit `limit` (or none, if that is 0), on a
+    /// node whose cluster has the nodes `others` besides. The shard needs
+    /// a lane for each of them ([`Shard::set_lanes`]).
+    pub(super) fn new(
+        dir: PathBuf,
+        shard: usize,
+        shards: usize,
+        limit: usize,
+        others: Vec<u64>,
+    ) -> Self {
         Self {
             dir,
             shard,
             shards,
             limit,
-            sources: Vec::new(),
+            sending: others.iter().map(|_| None).collect(),
+            others,
             leaving: Vec::new(),
             waiting: VecDeque::new(),
+            waiting_bytes: 0,
+            congested: false,
             install: None,
             keeping: None,
         }
@@ -171,59 +250,153 @@ impl Transfers {
         self.keeping.is_some() || !self.waiting.is_empty()
     }
 
-    /// Answers the member's requests for bytes of a snapshot.
-    pub(super) fn read(&mut self, store: &Shard, replica: &mut Replica, reads: &[SnapshotRead]) {
+    /// `true` while a snapshot is on its way to another node or arrives
+    /// from one.
+    pub(super) fn active(&self) -> bool {
+        self.busy() || self.install.is_some() || self.sending.iter().any(Option::is_some)
+    }
+
+    /// `true` while the thread is not to receive from other nodes: more of
+    /// a snapshot has arrived than is to be kept in memory; see the
+    /// [module](self) documentation.
+    pub(super) fn congested(&mut self) -> bool {
+        if self.waiting_bytes > HOLD_ABOVE {
+            self.congested = true;
+        } else if self.waiting_bytes <= RELEASE_BELOW {
+            self.congested = false;
+        }
+        self.congested
+    }
+
+    /// Takes the member's requests for bytes of a snapshot: each is read
+    /// on the lane of its node, and answered by [`pieces`](Self::pieces)
+    /// when the read has completed.
+    pub(super) fn read(
+        &mut self,
+        store: &mut Shard,
+        replica: &mut Replica,
+        reads: &[SnapshotRead],
+    ) {
         for read in reads {
-            match self.piece(store, read) {
-                Ok((len, bytes)) => {
-                    killpoint::reached("send-chunk");
-                    replica.snapshot_bytes(read.to, read.index, read.offset, len, &bytes);
-                    match self.leaving.iter_mut().find(|(node, _)| *node == read.to) {
-                        Some(leaving) => leaving.1 = false,
-                        None => self.leaving.push((read.to, false)),
-                    }
-                }
-                Err(error) => {
-                    eprintln!(
-                        "shardcoredb: shard {}: cannot read the snapshot at log entry {} for \
-                         node {}: {error}",
-                        self.shard, read.index, read.to
+            let Some(lane) = self.others.iter().position(|node| *node == read.to) else {
+                replica.snapshot_unread(read.to);
+                continue;
+            };
+            // The lane goes on with the file it has open, unless that is
+            // another one or a piece that nobody waits for any more is
+            // still being read from it.
+            let open = self.sending[lane].as_ref().is_some_and(|sending| {
+                sending.index == read.index
+                    && sending.asked.is_none()
+                    && store.lane(lane).error.is_none()
+            });
+            if !open {
+                store.lane_reset(lane);
+                self.sending[lane] = None;
+                let Some(name) = store.own_snapshot_file(read.index).map(c_name) else {
+                    self.unread(
+                        replica,
+                        read,
+                        &"the shard no longer has a snapshot that ends there",
                     );
-                    replica.snapshot_unread(read.to);
-                    self.lost(read.to);
-                }
+                    continue;
+                };
+                store.lane_queue(lane, filejob::Step::Open(name));
+                self.sending[lane] = Some(Sending {
+                    index: read.index,
+                    len: None,
+                    asked: None,
+                    reading: false,
+                });
             }
+            if let Some(sending) = &mut self.sending[lane] {
+                sending.asked = Some(*read);
+                sending.reading = false;
+            }
+            self.advance(store, lane);
         }
     }
 
-    /// The bytes `read` asks for, and the length of the snapshot.
-    fn piece(&mut self, store: &Shard, read: &SnapshotRead) -> io::Result<(u64, Vec<u8>)> {
-        let open = self.sources.iter().position(|at| at.index == read.index);
-        let at = match open {
-            Some(at) => at,
-            None => {
-                let name = store.own_snapshot_file(read.index).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "the shard no longer has a snapshot that ends there",
-                    )
-                })?;
-                let file = File::open(self.dir.join(name))?;
-                let len = file.metadata()?.len();
-                self.sources.push(Source {
-                    index: read.index,
-                    file,
-                    len,
-                });
-                self.sources.len() - 1
-            }
+    /// Starts what the lane can do next: the open of its file, or, once
+    /// the file is open, the read of the piece that is asked for.
+    fn advance(&mut self, store: &mut Shard, lane: usize) {
+        let Some(sending) = &mut self.sending[lane] else {
+            return;
         };
-        let source = &self.sources[at];
-        let left = source.len.saturating_sub(read.offset);
-        let len = read.len.min(usize::try_from(left).unwrap_or(usize::MAX));
-        let mut bytes = vec![0; len];
-        source.file.read_exact_at(&mut bytes, read.offset)?;
-        Ok((source.len, bytes))
+        let job = store.lane(lane);
+        if let (Some(read), false, true) = (sending.asked, sending.reading, job.is_idle())
+            && job.error.is_none()
+            && let Some(len) = job.file_len()
+        {
+            // A length that cannot be told is taken for none: the piece
+            // then comes out shorter than it should, and is reported.
+            sending.len = Some(len.unwrap_or(0));
+            sending.reading = true;
+            store.lane_seek(lane, read.offset);
+            store.lane_queue(lane, filejob::Step::read(Vec::new(), read.len));
+        }
+        store.lane_start(lane);
+    }
+
+    /// Gives the member the pieces whose reads have completed, and tells
+    /// it of those that cannot be read. `true` if the member was given
+    /// bytes. Before the member puts together what the iteration sends,
+    /// so that they leave with it.
+    pub(super) fn pieces(&mut self, store: &mut Shard, replica: &mut Replica) -> bool {
+        let mut any = false;
+        for lane in 0..self.sending.len() {
+            let Some(sending) = &mut self.sending[lane] else {
+                continue;
+            };
+            let Some(read) = sending.asked else {
+                continue;
+            };
+            let job = store.lane(lane);
+            if let Some(error) = &job.error {
+                let error = error.to_string();
+                self.unread(replica, &read, &error);
+                store.lane_reset(lane);
+                self.sending[lane] = None;
+                continue;
+            }
+            let Some(bytes) = store.lane_read(lane) else {
+                self.advance(store, lane);
+                continue;
+            };
+            sending.asked = None;
+            sending.reading = false;
+            let len = sending.len.unwrap_or(0);
+            let left = usize::try_from(len.saturating_sub(read.offset)).unwrap_or(usize::MAX);
+            if bytes.len() != read.len.min(left) {
+                self.unread(replica, &read, &"the file does not have the length it had");
+                store.lane_reset(lane);
+                self.sending[lane] = None;
+                continue;
+            }
+            killpoint::reached("send-chunk");
+            replica.snapshot_bytes(read.to, read.index, read.offset, len, &bytes);
+            match self.leaving.iter_mut().find(|(node, _)| *node == read.to) {
+                Some(leaving) => leaving.1 = false,
+                None => self.leaving.push((read.to, false)),
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// The piece that `read` asks for cannot be read.
+    fn unread(
+        &mut self,
+        replica: &mut Replica,
+        read: &SnapshotRead,
+        error: &dyn std::fmt::Display,
+    ) {
+        eprintln!(
+            "shardcoredb: shard {}: cannot read the snapshot at log entry {} for node {}: {error}",
+            self.shard, read.index, read.to
+        );
+        replica.snapshot_unread(read.to);
+        self.leaving.retain(|(to, _)| *to != read.to);
     }
 
     /// The frames of this iteration, before they are handed to the
@@ -238,14 +411,26 @@ impl Transfers {
     /// Tells the member which pieces have left, after the frames were
     /// handed to the connections; `unsent` is what the connection to a
     /// node has that the kernel has not taken. `true` if the member has
-    /// something to hand out for it.
-    pub(super) fn sent(&mut self, replica: &mut Replica, unsent: impl Fn(u64) -> usize) -> bool {
-        if self.leaving.is_empty() && self.sources.is_empty() {
+    /// something to hand out for it. A file that no node is sent any
+    /// more is closed.
+    pub(super) fn sent(
+        &mut self,
+        store: &mut Shard,
+        replica: &mut Replica,
+        unsent: impl Fn(u64) -> usize,
+    ) -> bool {
+        if self.leaving.is_empty() && self.sending.iter().all(Option::is_none) {
             return false;
         }
-        let sending = replica.snapshots_sending();
-        self.sources.retain(|at| sending.contains(&at.index));
-        if sending.is_empty() {
+        let wanted = replica.snapshots_sending();
+        for lane in 0..self.sending.len() {
+            let gone = |sending: &Sending| !wanted.contains(&sending.index);
+            if self.sending[lane].as_ref().is_some_and(gone) {
+                store.lane_reset(lane);
+                self.sending[lane] = None;
+            }
+        }
+        if wanted.is_empty() {
             self.leaving.clear();
             return false;
         }
@@ -260,34 +445,50 @@ impl Transfers {
         more
     }
 
-    /// The connection to `node` is gone, and with it what was on its way.
-    pub(super) fn lost(&mut self, node: u64) {
+    /// The connection to `node` is gone, and with it what was on its way:
+    /// the member has given up the snapshot it was sending there, so a
+    /// piece that is being read for it is not handed in.
+    pub(super) fn lost(&mut self, store: &mut Shard, node: u64) {
         self.leaving.retain(|(to, _)| *to != node);
+        if let Some(lane) = self.others.iter().position(|other| *other == node)
+            && self.sending[lane].take().is_some()
+        {
+            store.lane_reset(lane);
+        }
     }
 
     /// Does what the member says about a snapshot that arrives, in its
     /// order and as far as it can be done now, and looks whether a
-    /// snapshot that arrived in full has become durable. Returns the file
-    /// of a snapshot that the store now holds and the shard keeps.
+    /// snapshot that arrived in full has become durable. About
+    /// [`CHUNK_BYTES`] of the snapshot are written and loaded at most; see
+    /// the [module](self) documentation.
     pub(super) fn load(
         &mut self,
         store: &mut Shard,
         replica: &mut Replica,
         loads: &mut Vec<Load>,
-    ) -> Option<ShardFile> {
-        self.waiting.extend(loads.drain(..));
-        let mut installed = None;
+    ) -> Loaded {
+        for load in loads.drain(..) {
+            if let Load::Chunk(bytes) = &load {
+                self.waiting_bytes += bytes.len();
+            }
+            self.waiting.push_back(load);
+        }
+        let mut loaded = Loaded::default();
         if let Some(keeping) = &self.keeping {
             let kept = match keeping.done.try_recv() {
-                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Empty) => return loaded,
                 Ok(kept) => kept,
                 Err(TryRecvError::Disconnected) => {
                     Err(io::Error::other("the thread that syncs the file has ended"))
                 }
             };
-            let Keeping {
+            let Some(Keeping {
                 index, name, file, ..
-            } = self.keeping.take()?;
+            }) = self.keeping.take()
+            else {
+                return loaded;
+            };
             match kept {
                 Ok(()) => {
                     eprintln!(
@@ -297,23 +498,33 @@ impl Transfers {
                     );
                     store.own_snapshot_installed(name);
                     replica.snapshot_loaded(index);
-                    installed = Some(file);
+                    loaded.installed = Some(file);
                 }
                 Err(error) => {
                     self.failed(store, replica, index, &name, &error.to_string());
                 }
             }
         }
+        let mut budget = CHUNK_BYTES;
         while self.keeping.is_none() {
-            let begins = matches!(self.waiting.front(), Some(Load::Begin { .. }));
-            if begins && !store.give_up_own_snapshot() {
-                // Until the shard has let go of its store.
-                break;
+            match self.waiting.front() {
+                None => break,
+                Some(Load::Begin { .. }) if !store.give_up_own_snapshot() => {
+                    // Until the shard has let go of its store.
+                    break;
+                }
+                Some(Load::Chunk(_)) if budget == 0 => {
+                    loaded.more = true;
+                    break;
+                }
+                Some(_) => {}
             }
             match self.waiting.pop_front() {
                 None => break,
                 Some(Load::Begin { meta, len }) => self.begin(store, meta, len),
                 Some(Load::Chunk(bytes)) => {
+                    self.waiting_bytes -= bytes.len();
+                    budget = budget.saturating_sub(bytes.len().max(1));
                     if let Some(install) = &mut self.install
                         && install.failed.is_none()
                     {
@@ -328,7 +539,7 @@ impl Transfers {
                 }
             }
         }
-        installed
+        loaded
     }
 
     /// Removes what a snapshot that will not be used has left.

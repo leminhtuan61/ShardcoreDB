@@ -147,6 +147,25 @@ impl Job {
         self.current.is_none() && self.steps.is_empty()
     }
 
+    /// Moves the job's position in its file: the next read or write that is
+    /// started goes to `offset`. Only for a job whose file is open and
+    /// that has no request in the kernel: the completion of an open sets
+    /// the position to the start of the file.
+    #[cfg_attr(not(feature = "replication"), allow(dead_code))]
+    pub fn seek(&mut self, offset: u64) {
+        debug_assert!(self.current.is_none(), "a request is in the kernel");
+        self.offset = offset;
+    }
+
+    /// The length of the job's file as the kernel has it now, or `None`
+    /// if the job has no file open. Reads the file's entry in memory, not
+    /// the disk.
+    #[cfg_attr(not(feature = "replication"), allow(dead_code))]
+    pub fn file_len(&self) -> Option<io::Result<u64>> {
+        let file = self.file.as_ref()?;
+        Some(file.metadata().map(|metadata| metadata.len()))
+    }
+
     /// Memory held by the buffers of the writes queued or in the kernel.
     pub fn write_memory(&self) -> usize {
         self.current

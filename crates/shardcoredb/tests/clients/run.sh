@@ -46,8 +46,9 @@ if [[ $cluster -eq 1 ]]; then
   dir="$(mktemp -d)"
   pids=()
   trap 'kill "${pids[@]}" 2>/dev/null || true; rm -rf "$dir"' EXIT
-  # Peer ports: two threads per node, a range per node.
-  base=$((20000 + $$ % 20000))
+  # Peer ports: two threads per node, a range per node, below the ports the
+  # kernel gives to listeners on port 0 and to outgoing connections.
+  base=$((20000 + $$ % 10000))
   peers="1=127.0.0.1:$base,2=127.0.0.1:$((base + 10)),3=127.0.0.1:$((base + 20))"
   addrs=""
   pid_list=""

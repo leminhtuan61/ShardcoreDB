@@ -200,10 +200,26 @@ differently from one without `--peers`:
   thread goes on taking requests, writing the log and answering reads, the writes it has
   taken are answered when the disk has caught up, and beyond 4096 entries that wait to be
   executed further writes are answered `-TRYAGAIN`. `INFO persistence` counts those stops
-  (`snapshot_apply_holds`) and gives the longest iteration of a thread's loop while its
-  shard wrote a snapshot (`snapshot_longest_iteration_usec`);
-  `snapshot_backpressure_waits` stays 0. One iteration still executes what it has begun:
-  up to 1024 log entries or 1 MiB of them, whatever they copy.
+  (`snapshot_apply_holds`); `snapshot_backpressure_waits` stays 0.
+- **An iteration of a thread's loop takes a bounded part of the work.** The writes of one
+  iteration go into log entries of about 256 KiB, and an iteration executes the committed
+  entries that add up to as much (one entry at least: a single request can be longer),
+  loads at most one piece of a snapshot that another node sends, and copies at most one
+  piece of a snapshot that it sends, however much there is; it goes round again without
+  sleeping while more is left. A shard that stops executing its log for a snapshot
+  therefore stops within 256 KiB of writes. `INFO persistence` gives three figures for
+  the iterations during which the thread's shard wrote a snapshot or a snapshot
+  travelled to or from it: `snapshot_longest_iteration_usec`, the longest such iteration
+  by the clock; `snapshot_longest_iteration_cpu_usec`, the processor time the thread used
+  in that same iteration; and `snapshot_longest_work_usec`, the most processor time any
+  such iteration used. The last is the work the loop did. Where the first is larger than
+  the second, the thread did not run for the difference: its processor went to something
+  else, or it waited in the kernel. (In a virtual machine whose own processors are taken
+  away by the host, that time can count as used.) One part of an iteration is not bounded
+  in bytes: a step of the shard's own snapshot serializes a whole segment of the index, up
+  to 3584 keys, whatever the length of their values. With values of 512 bytes that is
+  under 2 MiB; with values of 16 KiB it is tens of megabytes in one iteration, and the
+  figures above show it.
 - **A restart restores each shard from its newest snapshot and the log behind it**, before
   the server accepts connections: every write that was answered is there, and the time a
   restart takes follows the log since the last snapshot, not the number of writes ever
@@ -294,10 +310,25 @@ does:
 - **`HELLO`** reports `role` `master` on the leader node and `replica` elsewhere, with
   `node_id` and `leader_node_id` (0 while none is known). **`INFO replication`** (also part
   of `INFO` without arguments) has `role` (`master` or `slave`), `node_id`,
-  `leader_node_id`, `cluster_nodes`, `shards_led`, `shards_served`, one line per shard
-  (`shard_0:role=leader,serving=1,leader=1,term=3,commit=120,applied=120,peers_connected=2`),
+  `leader_node_id`, `cluster_nodes`, `shards_led`, `shards_served`, `shards_ready`,
+  `ready`, one line per shard
+  (`shard_0:role=leader,serving=1,leader=1,term=3,commit=120,applied=120,peers_connected=2,ready=1,sending=0,loading=0`),
   `peer_frames_dropped`, and what the members of the shards have counted, added up over
-  the shards, as `raft_*` lines. The per-shard figures are those of the last tick.
+  the shards, as `raft_*` lines. `sending` is the number of nodes the shard is sending a
+  snapshot to, and `loading` is 1 while a snapshot of another node arrives. The per-shard
+  figures are those of the last tick, except `ready`.
+- **`ready:1` says that the node has caught up with its own past.** A node answers `PING`
+  as soon as its threads run, which on a node of a cluster is before it has heard from
+  the others; until then a command on a key is answered `-TRYAGAIN`. A shard is ready
+  (`ready=1` in its line, counted in `shards_ready`) when it knows a leader (on the node
+  that leads it: when it serves it), has executed its log up to the entry that was known
+  to be committed when it first knew a leader after the start, and is not waiting for a
+  snapshot of another node; `ready:1` says that every shard of the node is. From then on a
+  command on a key is served or answered with the node that serves it (`-READONLY`).
+  `ready` goes back to 0 while a shard has no leader or is being sent a snapshot. It does
+  not say that the node has everything the leader has: compare `commit` and `applied` of
+  the shard's line on both nodes for that. Clients and scripts that start nodes wait for
+  `ready:1` instead of sending a command until it is taken.
 - **A node that is set up differently is refused.** Nodes compare their cluster id, their
   number of threads, the rule that assigns keys to shards and the snapshot format when they
   connect. A node that finds a difference closes the connection and writes the difference
@@ -315,18 +346,24 @@ does:
   time when the others have run for a while. (A node that had been part of the cluster
   and comes back with an emptied data directory is another matter, and is not supported:
   see [Membership is fixed](replication.md#membership-is-fixed).) It then sends that node
-  the snapshot file of the shard, in pieces of 256 KiB between its other messages and
-  only as fast as the node takes them. The node
-  gives up its store for the shard when the first piece arrives, loads the keys as the
-  pieces come, and goes on from the snapshot once its file is on the disk (synced,
+  the snapshot file of the shard, in pieces of 64 KiB between its other messages and
+  only as fast as the node takes them. The file is read through the thread's io_uring:
+  the thread asks for a piece and goes on with its other work until the piece is there,
+  so the disk never holds it up, and two nodes can be sent their snapshots at the same
+  time. The node gives up its store for the shard when the first piece arrives (and a
+  snapshot of its own that it is writing just then), loads the keys as the pieces come,
+  one piece per iteration of its loop, and goes on from the snapshot once its file is on
+  the disk (synced,
   renamed, directory synced; that part runs on a thread of its own, so the shard's thread
   does not wait for the disk). Its older snapshot and log stay until then: a node that
   goes down in the middle starts from what it had and is sent the snapshot again, and a
   leader that goes down in the middle sends it again when it is back. A snapshot that
   does not arrive whole, or is not this shard's, is dropped and asked for again.
   `raft_snapshots_sent`, `raft_sends_failed`, `raft_loads_begun`, `raft_loads_done` and
-  `raft_loads_failed` of `INFO replication` count them. The pieces a leader sends are
-  read from the file with a read that blocks, one piece per iteration of the thread.
+  `raft_loads_failed` of `INFO replication` count them. A node that is sent pieces faster
+  than it loads them keeps at most 4 MiB of them in memory: beyond that it stops reading
+  from the other nodes until it has worked them off, and the sender waits. Writing a
+  piece that arrived to its file is a write into the page cache on the shard's thread.
 - **Keys expire by the time of the log, the same on every node.** No node removes a key by
   its own clock: a write finds a key expired by the time of its log entry, and the expiry
   sweep and the log cleaner of every node go by the time the log has been executed up to,
