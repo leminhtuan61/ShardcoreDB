@@ -551,6 +551,10 @@ fn one_seed() {
     for line in &trace[trace.len().saturating_sub(200)..] {
         println!("{line}");
     }
+    // Why nodes ended by themselves, wherever in the run it was.
+    for line in trace.iter().filter(|line| line.contains(" exit: ")).take(5) {
+        println!("{line}");
+    }
     println!(
         "{:?}",
         (0..world.nodes())
@@ -786,10 +790,10 @@ fn lone_node(id: NodeId, seed: u64) -> ShardNode {
     let mut out = Output::new();
     let mut node = ShardNode::start(boot, &mut out);
     // A new file: its length, its header, and the sync that the shard
-    // waits for.
+    // waits for. Then the directory.
     let tokens: Vec<u64> = out.disk_ops().iter().map(|(token, _)| *token).collect();
     let synced = 1;
-    assert_eq!(tokens, [NOTHING, NOTHING, synced]);
+    assert_eq!(tokens, [NOTHING, NOTHING, synced, NOTHING]);
     assert_eq!(segment_file(0, 0), "wal-0-00000000");
     assert!(!node.shards.shard(0).started());
     let done = Input::Storage {

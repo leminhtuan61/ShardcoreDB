@@ -30,6 +30,13 @@
 //!   loaded from the newest one that does. A snapshot that another node
 //!   sends is collected in memory, written and synced the same way, and
 //!   then loaded, which takes as long as another sync.
+//! * **The directory.** The node syncs the directory when it starts, and
+//!   before it creates a file, of a segment or of a snapshot, under a name
+//!   that it has removed since. A file of that name may be one that did
+//!   not read back at the start, or a snapshot that was given up, and a
+//!   power loss that undoes the removal puts the old file back under the
+//!   name, in the place of the new one, however well the new one was
+//!   synced.
 //! * **The network**, in one of two ways ([`Transport`]). Either every
 //!   packet is a connection of its own, with the handshake in front of its
 //!   frames, so that the protocol sees every loss, duplicate and
@@ -651,6 +658,24 @@ struct Arriving {
 }
 
 /// What the node keeps for a shard next to the [`Shard`] itself.
+/// Removes a file of a shard; `removed` are the names of its files that
+/// were removed since the directory was last synced.
+fn remove_file(removed: &mut BTreeSet<String>, out: &mut Output<Packet>, name: String) {
+    out.remove(NOTHING, &name);
+    removed.insert(name);
+}
+
+/// Before a file of this name is created: a file of the same name that
+/// was removed must be gone for good first. A power loss that undoes the
+/// removal would put the old file back under the name, in the place of
+/// the new one.
+fn before_creating(removed: &mut BTreeSet<String>, out: &mut Output<Packet>, name: &str) {
+    if removed.contains(name) {
+        out.sync_dir(NOTHING);
+        removed.clear();
+    }
+}
+
 #[derive(Debug)]
 struct Local {
     /// The segment of the log that is written to.
@@ -658,6 +683,9 @@ struct Local {
     /// With [`Fault::KeepTornTail`]: how far behind the shard's offsets
     /// the node writes.
     shift: u64,
+    /// The names of the files that were removed since the directory was
+    /// last synced.
+    removed: BTreeSet<String>,
     store: KvStore,
     /// The latest snapshot that is kept, as the bytes of its file.
     snapshot: Option<(u64, Vec<u8>)>,
@@ -903,6 +931,7 @@ impl ShardNode {
         let mut local = Local {
             segment: start.segment,
             shift,
+            removed: BTreeSet::new(),
             store: KvStore::new(),
             snapshot: None,
             writing: None,
@@ -1079,7 +1108,7 @@ impl ShardNode {
             if local.leaving.contains_key(&old) {
                 local.files.insert(old);
             } else {
-                out.remove(NOTHING, &snapshot_file(shard, old));
+                remove_file(&mut local.removed, out, snapshot_file(shard, old));
             }
         }
     }
@@ -1112,7 +1141,9 @@ impl ShardNode {
                 out.sync(NOTHING, &segment_file(shard, local.segment));
                 local.segment = todo.wal_segment;
                 local.shift = 0;
-                out.truncate(NOTHING, &segment_file(shard, local.segment), 0);
+                let name = segment_file(shard, local.segment);
+                before_creating(&mut local.removed, out, &name);
+                out.truncate(NOTHING, &name, 0);
             }
             let (segment, end) = (local.segment, todo.wal_end());
             let file = segment_file(shard, segment);
@@ -1137,7 +1168,7 @@ impl ShardNode {
                 early = fault == Fault::SendBeforePersist;
             }
             for segment in todo.remove_segments.drain(..) {
-                out.remove(NOTHING, &segment_file(shard, segment));
+                remove_file(&mut local.removed, out, segment_file(shard, segment));
             }
 
             // The network.
@@ -1276,6 +1307,7 @@ impl ShardNode {
                         let bytes = encode_snapshot(&meta, &local.store);
                         let name = snapshot_file(shard, index);
                         local.files.insert(index);
+                        before_creating(&mut local.removed, out, &name);
                         out.truncate(NOTHING, &name, 0);
                         out.write(NOTHING, &name, 0, bytes.clone());
                         if fault == Fault::CutBeforeDurable {
@@ -1361,6 +1393,7 @@ impl ShardNode {
                                 let kept = local.snapshot.as_ref().map(|(index, _)| *index);
                                 if kept != Some(index) && !local.leaving.contains_key(&index) {
                                     local.files.insert(index);
+                                    before_creating(&mut local.removed, out, &name);
                                     out.truncate(NOTHING, &name, 0);
                                     out.write(NOTHING, &name, 0, arriving.bytes.clone());
                                 }
@@ -1387,7 +1420,7 @@ impl ShardNode {
                             let leaving = local.leaving.contains_key(&index);
                             if arriving.store.is_some() && kept != Some(index) && !leaving {
                                 local.files.remove(&index);
-                                out.remove(NOTHING, &snapshot_file(shard, index));
+                                remove_file(&mut local.removed, out, snapshot_file(shard, index));
                             }
                         }
                     }
@@ -1531,6 +1564,11 @@ impl Node for ShardNode {
             // them, and the node ends.
             *out = Output::new();
             out.exit();
+        } else {
+            // The files that were removed, now or before the process went
+            // down the last time, are gone for good before a file is
+            // created that may have the name of one of them.
+            out.sync_dir(NOTHING);
         }
         let mut node = Self {
             id: boot.id,
