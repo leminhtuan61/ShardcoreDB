@@ -47,6 +47,19 @@ pub struct Record<'a> {
     pub deadline_ms: Option<u64>,
 }
 
+impl Record<'_> {
+    /// Whether the key has expired at `now_ms`, by the rule of the engine: a
+    /// key with deadline `d` is live while `now_ms <= d`.
+    ///
+    /// A record says nothing about what time it is. Whoever loads a snapshot
+    /// decides which time counts, and with it which keys are left out: the
+    /// clock of the machine, the time up to which a log has been applied, or
+    /// none at all.
+    pub fn expired_at(&self, now_ms: u64) -> bool {
+        self.deadline_ms.is_some_and(|deadline| now_ms > deadline)
+    }
+}
+
 /// Why a byte sequence is not a record stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordError {
@@ -114,6 +127,15 @@ pub struct Records<'a> {
 }
 
 impl<'a> Records<'a> {
+    /// The part of the stream that has not been read yet: what follows the
+    /// last record the iterator returned. Empty after an error.
+    ///
+    /// A reader that takes a few records at a time keeps this, and goes on
+    /// later with [`records`] of it.
+    pub fn rest(&self) -> &'a [u8] {
+        self.rest
+    }
+
     fn read(&mut self) -> Result<Record<'a>, RecordError> {
         let buf = self.rest;
         let fixed = buf.get(..FIXED_LEN).ok_or(RecordError::Truncated)?;
@@ -197,6 +219,48 @@ mod tests {
             assert_eq!(record.deadline_ms, deadline_ms);
         }
         assert_eq!(records(&[]).count(), 0);
+    }
+
+    #[test]
+    fn a_stream_is_read_a_few_records_at_a_time() {
+        let mut stream = Vec::new();
+        for i in 0..10u8 {
+            encode_record(&mut stream, &[i; 3], &[i; 5], (i % 2 == 0).then_some(7));
+        }
+        let all: Vec<_> = records(&stream).map(Result::unwrap).collect();
+        for step in 1..=11 {
+            let mut rest = &stream[..];
+            let mut read = Vec::new();
+            while !rest.is_empty() {
+                let mut part = records(rest);
+                read.extend(part.by_ref().take(step).map(Result::unwrap));
+                assert!(part.rest().len() < rest.len());
+                rest = part.rest();
+            }
+            assert_eq!(read, all, "{step} at a time");
+        }
+        assert!(records(&[]).rest().is_empty());
+        // Nothing is left to go on with after an error.
+        let mut cut = records(&stream[..stream.len() - 1]);
+        assert_eq!(cut.by_ref().last(), Some(Err(RecordError::Truncated)));
+        assert!(cut.rest().is_empty());
+    }
+
+    #[test]
+    fn a_key_expires_after_its_deadline_at_the_time_given() {
+        let record = |deadline_ms| Record {
+            key: b"k",
+            value: b"v",
+            deadline_ms,
+        };
+        assert!(!record(Some(100)).expired_at(99));
+        assert!(!record(Some(100)).expired_at(100));
+        assert!(record(Some(100)).expired_at(101));
+        assert!(record(Some(0)).expired_at(1));
+        assert!(!record(Some(u64::MAX)).expired_at(u64::MAX));
+        for now_ms in [0, 100, u64::MAX] {
+            assert!(!record(None).expired_at(now_ms));
+        }
     }
 
     #[test]
