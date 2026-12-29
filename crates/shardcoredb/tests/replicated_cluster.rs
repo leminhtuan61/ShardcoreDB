@@ -25,11 +25,13 @@ mod common;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::process::{Server, TempDir, info_text};
 use common::script::request;
+use shardcoredb::dispatch::shard_of;
 
 const THREADS: usize = 2;
 /// Length of a tick in the tests, in milliseconds.
@@ -411,7 +413,9 @@ fn a_node_that_does_not_lead_names_the_leader() {
         let mut c = cluster.client(node);
         // Reads and writes, of one key and of keys in several shards: the
         // last as a whole, with nothing done for any of the keys.
-        let refused: [&[&str]; 5] = [
+        let refused: [&[&str]; 6] = [
+            // A read of every shard.
+            &["DBSIZE"],
             &["GET", "k:1"],
             &["SET", "k:1", "other"],
             &["MGET", "k:1", "k:2", "k:3", "k:4", "k:5", "k:6"],
@@ -424,9 +428,13 @@ fn a_node_that_does_not_lead_names_the_leader() {
                 other => panic!("{command:?} on a follower: {other:?}"),
             }
         }
-        // What has no key is answered by every node.
+        // What reads no store is answered by every node, and so is what
+        // describes the node: it holds the keys the leader has written.
         assert_eq!(c.call(&["PING"]), Reply::Simple("PONG".to_owned()));
-        assert!(matches!(c.call(&["DBSIZE"]), Reply::Integer(_)));
+        assert!(matches!(c.call(&["DEBUG", "KEYS"]), Reply::Integer(_)));
+        eventually("a follower does not report the keys it holds", || {
+            keys(&mut c) == keys(&mut cluster.client(leader))
+        });
 
         let hello = c.hello();
         let field = |name: &str| {
@@ -598,13 +606,19 @@ fn a_node_of_another_cluster_is_refused() {
 }
 
 /// The number of keys the node of `client` holds. Every node answers
-/// `DBSIZE` from what its shards hold, whether it leads them or not.
+/// `INFO` from what its shards hold, whether it leads them or not.
 #[track_caller]
 fn keys(client: &mut Client) -> i64 {
-    match client.call(&["DBSIZE"]) {
-        Reply::Integer(keys) => keys,
-        other => panic!("DBSIZE is answered with {other:?}"),
-    }
+    let text = info_text(&mut client.stream, "keyspace");
+    let keys = |line: &str| {
+        line.strip_prefix("db0:keys=")?
+            .split(',')
+            .next()?
+            .parse()
+            .ok()
+    };
+    // A node without keys has no line.
+    text.lines().find_map(keys).unwrap_or(0)
 }
 
 /// A connection to every node of a cluster of three, the first node first.
@@ -739,4 +753,138 @@ fn a_full_leader_refuses_writes_and_the_next_leader_holds_what_was_acknowledged(
         c.call(&["DEL", &format!("first:{}", stored[0])]),
         Reply::Integer(1)
     );
+}
+
+/// On the node that leads, `DBSIZE`, `INFO` and `DEBUG KEYS`, which name no
+/// key, and `EXISTS` and `MGET` on keys of every shard are answered with
+/// the writes sent before them in the same pipeline.
+#[test]
+fn a_command_on_the_whole_server_sees_the_writes_before_it_in_its_pipeline() {
+    const KEYS: usize = 100;
+    let Some(cluster) = Cluster::started("server-wide", 3) else {
+        return;
+    };
+    let leader = cluster.leader();
+    let mut c = cluster.client(leader);
+    let Reply::Integer(core) = c.call(&["DEBUG", "CORE"]) else {
+        panic!("DEBUG CORE is answered with an integer");
+    };
+    let mut total = keys(&mut c);
+    let Reply::Integer(mut own) = c.call(&["DEBUG", "KEYS"]) else {
+        panic!("DEBUG KEYS is answered with an integer");
+    };
+    for round in 0..10 {
+        let keys: Vec<String> = (0..KEYS).map(|i| format!("r{round}:{i}")).collect();
+        let named = |name: &'static str| -> Vec<&[u8]> {
+            let keys = keys.iter().map(|key| key.as_bytes());
+            std::iter::once(name.as_bytes()).chain(keys).collect()
+        };
+        let mut pipeline = Vec::new();
+        for key in &keys {
+            pipeline.extend(request(&[b"SET", key.as_bytes(), b"v"]));
+        }
+        pipeline.extend(request(&[b"DBSIZE"]));
+        pipeline.extend(request(&[b"INFO", b"keyspace"]));
+        pipeline.extend(request(&[b"DEBUG", b"KEYS"]));
+        pipeline.extend(request(&named("EXISTS")));
+        pipeline.extend(request(&named("MGET")));
+        c.stream.write_all(&pipeline).unwrap();
+        total += KEYS as i64;
+        let here = |key: &&String| shard_of(key.as_bytes(), THREADS) == core as usize;
+        own += keys.iter().filter(here).count() as i64;
+
+        for _ in &keys {
+            assert_eq!(c.reply().unwrap(), ok());
+        }
+        assert_eq!(c.reply().unwrap(), Reply::Integer(total), "DBSIZE");
+        let Reply::Bulk(Some(keyspace)) = c.reply().unwrap() else {
+            panic!("INFO is answered with text");
+        };
+        let line = format!("db0:keys={total},");
+        assert!(keyspace.contains(&line), "INFO keyspace: {keyspace}");
+        assert_eq!(c.reply().unwrap(), Reply::Integer(own), "DEBUG KEYS");
+        assert_eq!(c.reply().unwrap(), Reply::Integer(KEYS as i64), "EXISTS");
+        assert_eq!(c.reply().unwrap(), Reply::Array(KEYS), "MGET");
+        for _ in &keys {
+            assert_eq!(c.reply().unwrap(), Reply::Bulk(Some("v".to_owned())));
+        }
+    }
+}
+
+/// Counts a thread out when it ends, however it ends.
+struct Done<'a>(&'a AtomicUsize);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// `DBSIZE` is a read like `GET`. While clients add keys that are new,
+/// every count is one the server could have had between the moment the
+/// command was sent and the moment it was answered: no less than the
+/// writes acknowledged before it was sent and those before it on its own
+/// connection, no more than the writes sent before it was answered, and
+/// never less than the count before.
+#[test]
+fn dbsize_under_concurrent_writers_is_a_count_the_server_had() {
+    const WRITERS: usize = 4;
+    const PER_WRITER: usize = 250;
+    let Some(cluster) = Cluster::started("dbsize", 3) else {
+        return;
+    };
+    let leader = cluster.leader();
+    let mut c = cluster.client(leader);
+    let Reply::Integer(before) = c.call(&["DBSIZE"]) else {
+        panic!("DBSIZE is answered with an integer");
+    };
+    let (sent, acknowledged) = (AtomicI64::new(0), AtomicI64::new(0));
+    let running = AtomicUsize::new(WRITERS);
+    thread::scope(|scope| {
+        for writer in 0..WRITERS {
+            let mut c = cluster.client(leader);
+            let (sent, acknowledged) = (&sent, &acknowledged);
+            // Also when the writer fails: the loop below ends then, too.
+            let done = Done(&running);
+            scope.spawn(move || {
+                let _done = done;
+                for i in 0..PER_WRITER {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(c.call(&["SET", &format!("w{writer}:{i}"), "v"]), ok());
+                    acknowledged.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+        let (mut last, mut own) = (0, 0);
+        while running.load(Ordering::SeqCst) > 0 {
+            // By itself, then behind a write of its own in one pipeline.
+            for pipelined in [false, true] {
+                let low = acknowledged.load(Ordering::SeqCst) + own + i64::from(pipelined);
+                let mut requests = Vec::new();
+                if pipelined {
+                    let key = format!("reader:{own}");
+                    requests.extend(request(&[b"SET", key.as_bytes(), b"v"]));
+                }
+                requests.extend(request(&[b"DBSIZE"]));
+                c.stream.write_all(&requests).unwrap();
+                if pipelined {
+                    assert_eq!(c.reply().unwrap(), ok());
+                    own += 1;
+                }
+                let Reply::Integer(keys) = c.reply().unwrap() else {
+                    panic!("DBSIZE is answered with an integer");
+                };
+                let keys = keys - before;
+                let high = sent.load(Ordering::SeqCst) + own;
+                assert!(
+                    low <= keys && keys <= high,
+                    "{keys} keys, with {low} acknowledged before and {high} sent after"
+                );
+                assert!(keys >= last, "{keys} keys after {last}");
+                last = keys;
+            }
+        }
+        let all = (WRITERS * PER_WRITER) as i64 + own;
+        assert_eq!(c.call(&["DBSIZE"]), Reply::Integer(before + all));
+    });
 }

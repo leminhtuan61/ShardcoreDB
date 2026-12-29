@@ -23,7 +23,7 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 | `TTL key`, `PTTL key` | |
 | `PERSIST key` | |
 | `INCR key`, `INCRBY key increment`, `DECR key`, `DECRBY key decrement` | 64-bit signed integers. The key keeps its time limit. |
-| `DBSIZE` | Keys on all shards, added up. Can include expired keys that have not been removed yet. |
+| `DBSIZE` | Keys on all shards, added up. Can include expired keys that have not been removed yet. On a node started with `--peers` it is a read of every shard, answered by the node that leads; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
 | `INFO [section ...]` | Sections `Server`, `Clients`, `Memory`, `Persistence`, `Stats` and `Keyspace`, added up over all shards; see [INFO fields](#info-fields). `redis_version` is reported for clients that choose their commands by it. A node started with `--peers` has a `Replication` section as well; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
 | `BGSAVE`, `SAVE`, `LASTSAVE` | See [Snapshots](snapshots.md). They need `--snapshot-dir`; without it `BGSAVE` and `SAVE` are answered with an error. On a node started with `--peers` they ask every shard of that node for its own snapshot, and `LASTSAVE` is the oldest of the shards' last ones; see [A single replicated node](configuration.md#a-single-replicated-node). |
 
@@ -110,6 +110,7 @@ A few commands exist only so that clients can connect without errors:
 | Command | Behaviour |
 |---|---|
 | `DEBUG CORE`, `DEBUG SHARD key` | The number of the thread serving the connection, and of the shard (thread) that owns `key`. |
+| `DEBUG KEYS` | The number of keys the shard of the thread serving the connection holds, expired keys that have not been removed yet included. |
 | `DEBUG COPY key` | `1` if the thread serving the connection would answer a read of `key` from a [hot-key copy](configuration.md#hot-keys), `0` otherwise. |
 
 ## Usage patterns

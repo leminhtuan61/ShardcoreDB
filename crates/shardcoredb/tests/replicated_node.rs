@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use common::process::{IO_TIMEOUT, Server, TempDir, node_args, roundtrip};
 use common::script::{Rng, request};
+use shardcoredb::dispatch::shard_of;
 use shardcoredb_replication::wal::Scanner;
 
 /// A reply, as far as these tests look at replies.
@@ -873,4 +874,58 @@ fn what_a_single_node_does_not_do_yet_is_refused() {
     }
     assert_eq!(c.get("k"), Some("v".to_owned()));
     assert_eq!(c.get("long"), None);
+}
+
+/// `DBSIZE`, `INFO` and `DEBUG KEYS` name no key and read the stores all
+/// the same, and `EXISTS` and `MGET` read every shard: each is answered
+/// with the writes that were sent before it in the same pipeline, which
+/// wait for the log when it arrives.
+#[test]
+fn a_command_on_the_whole_server_sees_the_writes_before_it_in_its_pipeline() {
+    const THREADS: usize = 4;
+    const KEYS: usize = 200;
+    let dir = TempDir::new("server-wide");
+    let Some(server) = start(&dir.path().join("data"), THREADS) else {
+        return;
+    };
+    let mut c = Client::new(server.connect());
+    let core = c.integer(&[b"DEBUG", b"CORE"]) as usize;
+    let (mut total, mut own) = (0, 0);
+    for round in 0..20 {
+        let keys: Vec<String> = (0..KEYS).map(|i| format!("r{round}:{i}")).collect();
+        let named = |name: &'static str| -> Vec<&[u8]> {
+            let keys = keys.iter().map(|key| key.as_bytes());
+            std::iter::once(name.as_bytes()).chain(keys).collect()
+        };
+        let mut pipeline = Vec::new();
+        for key in &keys {
+            pipeline.extend(request(&[b"SET", key.as_bytes(), b"v"]));
+        }
+        pipeline.extend(request(&[b"DBSIZE"]));
+        pipeline.extend(request(&[b"INFO", b"keyspace"]));
+        pipeline.extend(request(&[b"DEBUG", b"KEYS"]));
+        pipeline.extend(request(&named("EXISTS")));
+        pipeline.extend(request(&named("MGET")));
+        c.stream.write_all(&pipeline).unwrap();
+        total += KEYS as i64;
+        let here = |key: &&String| shard_of(key.as_bytes(), THREADS) == core;
+        own += keys.iter().filter(here).count() as i64;
+
+        for _ in &keys {
+            assert_eq!(c.reply().unwrap(), Reply::Simple("OK".to_owned()));
+        }
+        assert_eq!(c.reply().unwrap(), Reply::Integer(total), "DBSIZE");
+        let Reply::Bulk(Some(keyspace)) = c.reply().unwrap() else {
+            panic!("INFO is answered with text");
+        };
+        let keyspace = String::from_utf8(keyspace).unwrap();
+        let line = format!("db0:keys={total},");
+        assert!(keyspace.contains(&line), "INFO keyspace: {keyspace}");
+        assert_eq!(c.reply().unwrap(), Reply::Integer(own), "DEBUG KEYS");
+        assert_eq!(c.reply().unwrap(), Reply::Integer(KEYS as i64), "EXISTS");
+        assert_eq!(c.line().unwrap(), format!("*{KEYS}"), "MGET");
+        for _ in &keys {
+            assert_eq!(c.reply().unwrap(), Reply::Bulk(Some(b"v".to_vec())));
+        }
+    }
 }

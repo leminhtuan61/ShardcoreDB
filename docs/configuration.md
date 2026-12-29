@@ -266,8 +266,17 @@ does:
   `DEL`, `EXISTS`) is refused as a whole, before any shard is handed its part, if one of
   its shards is not served by the node. (A part can still be refused after the others were
   taken, when leadership changes at that moment; the reply is then the error, and `DEL`
-  and `MSET` are safe to send again.) Commands without a key, `DBSIZE` and `INFO` are
-  answered by every node, from what that node holds.
+  and `MSET` are safe to send again.) `DBSIZE` reads every shard and
+  is refused like them.
+- **`DBSIZE`, `INFO` and `DEBUG KEYS` wait for the writes before them.** They name no key
+  and still read what the shards hold, so each shard answers them as it answers a read:
+  after the writes it took before, those of the same connection among them, and once it
+  has confirmed that it still leads. `DBSIZE` is therefore a count the cluster had while
+  the command was under way (shard by shard, like `MGET`). `INFO` and `DEBUG KEYS`
+  describe the node that is asked and are answered by every node: where the node does not
+  lead a shard, from what it holds of it, without waiting. The sections of `INFO` that
+  hold no figure of a shard (`server`, `clients`, `replication`) and the other commands
+  without a key (`PING`, `HELLO`, `LASTSAVE`, ...) are answered at once by every node.
 - **A write whose outcome the node cannot know closes the connection.** A leader that is
   replaced while a write waits for the majority cannot tell whether the write will stand;
   it sends no reply for it, and the client has to treat the write as it treats a timeout.

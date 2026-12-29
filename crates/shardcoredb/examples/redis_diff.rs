@@ -64,11 +64,11 @@
 //! no keys other than those of the test.
 //!
 //! A ShardcoreDB that runs as a replicated node (`--replicated-node`)
-//! answers `DBSIZE` from what its shards hold when the command arrives:
-//! without the writes before it in the pipeline, which wait for the log,
-//! and with the keys that have run out and that only a read has named,
-//! which a read does not remove there. Its `DBSIZE` replies are therefore
-//! always under case 2. Every other reply is compared as described.
+//! answers `DBSIZE` behind the writes before it in the pipeline, as Redis
+//! does, but a read removes no key there: one that has run out is counted
+//! until a write names it or the server removes it in its own time. So on
+//! such a node only a write ends that state of a key. Every other reply is
+//! compared as described.
 //!
 //! The harness keeps case 2 rare: before it sends a batch it waits until no
 //! key of the batch is about to expire. Short TTLs therefore do run out, on
@@ -106,8 +106,8 @@ Options:
       --max-batch <N>           Most commands sent in one pipeline [default: 48]
       --connections <N>         Connections to each server [default: 4]
       --redis-version <V>       Fail unless the Redis server reports this version
-      --replicated-node         ShardcoreDB is a replicated node: its DBSIZE does not wait
-                                for the writes before it and is not held against it
+      --replicated-node         ShardcoreDB is a replicated node: its DBSIZE may count a key
+                                that has run out until a write names the key
 ";
 
 /// How far a server's idea of the time may lag behind the harness clock, in
@@ -988,14 +988,13 @@ fn judge(
         // The count is the same on both servers only if neither can be
         // holding a key that has run out: a deadline that has passed stays
         // in `keys` until a command names the key.
-        expiring = replicated_node
-            || keys.iter().any(|state| {
-                state.tainted
-                    || state.lingering
-                    || state
-                        .deadline
-                        .is_some_and(|(lo, _)| lo.saturating_sub(SLACK_MS) <= b)
-            });
+        expiring = keys.iter().any(|state| {
+            state.tainted
+                || state.lingering
+                || state
+                    .deadline
+                    .is_some_and(|(lo, _)| lo.saturating_sub(SLACK_MS) <= b)
+        });
     }
     // A command that is rejected may not have got as far as its key.
     // An `MSETNX` that stores nothing stops looking at its keys at the
@@ -1016,8 +1015,10 @@ fn judge(
             }
         }
         expiring |= state.tainted;
-        if looked_up {
-            // Both servers removed the key if it had run out.
+        // Both servers removed the key if it had run out; a replicated
+        // node only if the command is a write.
+        let read = matches!(command.kind, Kind::Plain | Kind::Ttl { .. });
+        if looked_up && !(replicated_node && read) {
             state.lingering = false;
         }
     }
