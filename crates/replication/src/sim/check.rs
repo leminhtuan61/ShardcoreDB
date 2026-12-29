@@ -49,6 +49,10 @@ pub enum Kind {
     StateMachineSafety,
     /// The group has not converged.
     NotConverged,
+    /// The replies clients got are not those of a store that took one
+    /// request at a time, each at some moment between its arrival and its
+    /// reply; see [`history`](super::history).
+    Linearizability,
 }
 
 /// A property that does not hold, with what was found.
@@ -61,7 +65,7 @@ pub struct Violation {
 }
 
 impl Violation {
-    fn new(kind: Kind, detail: String) -> Self {
+    pub(crate) fn new(kind: Kind, detail: String) -> Self {
         Self { kind, detail }
     }
 }
@@ -75,6 +79,7 @@ impl fmt::Display for Violation {
             Kind::LeaderCompleteness => "leader completeness",
             Kind::StateMachineSafety => "state machine safety",
             Kind::NotConverged => "not converged",
+            Kind::Linearizability => "linearizability",
         };
         write!(f, "{name}: {}", self.detail)
     }

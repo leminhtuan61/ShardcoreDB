@@ -23,6 +23,11 @@
 //!   other and with what was seen before, and the run stops at the first
 //!   [`Violation`] of a safety property of a replicated log.
 //! * [`store`]: a small state machine to replicate.
+//! * [`group`]: a member of a real group ([`Group`](crate::group::Group))
+//!   as a node of the simulation, with clients whose requests go through
+//!   the [`CommitQueue`](crate::commit::CommitQueue).
+//! * [`history`]: the requests of clients and their replies, and whether
+//!   the replies are those of a store that took one request at a time.
 //!
 //! # What a replica looks like to the simulation
 //!
@@ -80,6 +85,8 @@
 pub mod check;
 pub mod clock;
 pub mod disk;
+pub mod group;
+pub mod history;
 pub mod net;
 pub mod rng;
 pub mod store;
@@ -98,7 +105,7 @@ pub use disk::{Crash, Disk, DiskConfig, DiskError, DiskOp};
 pub use net::{Net, NetConfig};
 pub use rng::Rng;
 pub use store::KvStore;
-pub use world::{Config, Nemesis, Workload, World};
+pub use world::{ClientEvent, Config, Nemesis, Workload, World};
 
 /// A node of the simulated group: its position, from 0.
 pub type NodeId = usize;
@@ -217,6 +224,7 @@ pub struct Output<M> {
     pub(crate) sends: Vec<(NodeId, M)>,
     pub(crate) disk: Vec<(u64, DiskOp)>,
     pub(crate) applied: Vec<(u64, EntryId)>,
+    pub(crate) replies: Vec<Vec<u8>>,
     pub(crate) exit: bool,
 }
 
@@ -226,6 +234,7 @@ impl<M> Default for Output<M> {
             sends: Vec::new(),
             disk: Vec::new(),
             applied: Vec::new(),
+            replies: Vec::new(),
             exit: false,
         }
     }
@@ -277,6 +286,12 @@ impl<M> Output<M> {
         self.applied.push((index, entry));
     }
 
+    /// Answers a client. What the bytes mean is between the node and
+    /// whoever reads [`World::client_log`].
+    pub fn reply(&mut self, reply: Vec<u8>) {
+        self.replies.push(reply);
+    }
+
     /// The node gives up, as a process does that exits on an error it
     /// cannot handle. It is down from now on, with its disk as after a
     /// process crash, until it is restarted.
@@ -297,6 +312,11 @@ impl<M> Output<M> {
     /// The entries reported as applied, with their indices.
     pub fn applied_entries(&self) -> &[(u64, EntryId)] {
         &self.applied
+    }
+
+    /// The answers to clients.
+    pub fn replies(&self) -> &[Vec<u8>] {
+        &self.replies
     }
 
     /// Whether the node gives up.
