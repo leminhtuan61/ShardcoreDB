@@ -534,9 +534,18 @@ impl WalFile {
     }
 
     /// Does what the shard asks for at its start; see the [module](self).
-    /// The cut is made here, with a blocking call; the rest goes through
+    /// The cut is made here, with a blocking call, and so are the syncs of
+    /// the files before the one the log goes on in; the rest goes through
     /// the ring, and [`synced`](Self::synced) reaches `start.segment` and
     /// `start.end` when it is done.
+    ///
+    /// That report says that every file before is synced in full, and the
+    /// shard writes it into the log with its next sync mark. A file is
+    /// synced before the next one is created, but a start does not rely
+    /// on what a process before it did: files that were put back by hand,
+    /// or written by a process that went down over them, are synced here.
+    /// For the same reason the directory is synced between the removal of
+    /// files and the creation of a file, whose name may be one of theirs.
     ///
     /// # Panics
     ///
@@ -561,6 +570,12 @@ impl WalFile {
         let (file, create) = match known {
             Some(at) => {
                 assert_eq!(at + 1, self.segments.len(), "the log goes on in the last");
+                for earlier in &self.segments[..at] {
+                    let name = self.path.join(segment_name(earlier.first_index));
+                    File::open(&name)
+                        .and_then(|segment| segment.sync_all())
+                        .map_err(io_error(&name))?;
+                }
                 let file = self.segments[at];
                 if file.used > start.len {
                     // What a crash left of a write.
@@ -861,7 +876,11 @@ impl WalFile {
                     let end = len + write.len() as u64;
                     flight.end = (file.number, end);
                     self.current = file.number;
-                    steps.extend(remove.into_iter().map(Step::Remove));
+                    if !remove.is_empty() {
+                        steps.extend(remove.into_iter().map(Step::Remove));
+                        // Before a name among them is used again.
+                        steps.push_back(Step::SyncDir);
+                    }
                     if create {
                         steps.push_back(Step::Create(file.name()));
                     } else {

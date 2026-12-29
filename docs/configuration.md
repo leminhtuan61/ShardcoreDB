@@ -156,6 +156,13 @@ differently from one without `--peers`:
 - **A restart restores the shards from the logs**, before the server accepts connections:
   every write that was answered is there. What a crash left of a write that was under way
   is cut off. Keys keep the deadlines they were given.
+- **A damaged log is refused, not repaired.** The end of a log that a crash cut short is
+  cut off at the start. A log that does not read at a place that had been synced before
+  later records were written is something else: the server does not start, names the file
+  and the offset, and leaves the files as they are for an operator to look at. (With
+  `--wal-sync never` little of a log is known to have been synced, and more of it counts
+  as an end that a crash may have left.) Log files written before the log format had
+  sync marks are refused as well.
 - **A log that cannot be written stops the server**, with a message that names the shard
   and the error. Nothing that was answered is lost; start the server again when the disk
   can be written.

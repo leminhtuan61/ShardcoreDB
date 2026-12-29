@@ -619,6 +619,65 @@ fn a_log_cut_in_its_last_record_loses_only_that_write() {
     }
 }
 
+/// A record in the middle of the log, behind which the log goes on with
+/// records that were written after it was synced, cannot be what a crash
+/// left of a write: the server does not cut the log there, it refuses to
+/// start, says where the damage is, and leaves the files as they are.
+#[test]
+fn a_log_damaged_where_it_was_synced_is_refused() {
+    let dir = TempDir::new("damaged");
+    let Some(server) = start(dir.path(), 1) else {
+        return;
+    };
+    let mut c = Client::new(server.connect());
+    for i in 0..30 {
+        let key = format!("key:{i}");
+        assert_eq!(
+            c.call(&[b"SET", key.as_bytes(), b"value"]),
+            Reply::Simple("OK".to_owned())
+        );
+    }
+    drop(c);
+    server.stop(libc::SIGKILL);
+
+    let file = log_file(dir.path());
+    let log = fs::read(&file).unwrap();
+    let bounds = record_bounds(&log);
+    assert!(bounds.len() > 20, "{} records", bounds.len() - 1);
+    // A record in the middle; a byte of it, not of the place where it
+    // begins.
+    let record = bounds.len() / 2;
+    let (from, to) = (bounds[record], bounds[record + 1]);
+    let mut damaged = log.clone();
+    damaged[(from + to) / 2] ^= 0x40;
+    fs::write(&file, &damaged).unwrap();
+
+    let exit = run_node(dir.path(), &["--threads", "1"]);
+    assert_eq!(exit.code, Some(1), "{}", exit.stderr);
+    for expected in [
+        "cannot open shard 0 from its log".to_owned(),
+        file.display().to_string(),
+        format!("offset {from}"),
+        "an operator has to look at the files".to_owned(),
+    ] {
+        assert!(
+            exit.stderr.contains(&expected),
+            "no '{expected}' in: {}",
+            exit.stderr
+        );
+    }
+    assert!(
+        fs::read(&file).unwrap() == damaged,
+        "a refused start leaves the log as it is"
+    );
+
+    // With the bytes as they were, the node starts and has everything.
+    fs::write(&file, &log).unwrap();
+    let server = start(dir.path(), 1).unwrap();
+    let mut c = Client::new(server.connect());
+    assert_eq!(c.integer(&[b"DBSIZE"]), 30);
+}
+
 #[test]
 fn a_log_that_cannot_be_written_stops_the_server() {
     let dir = TempDir::new("failing-log");

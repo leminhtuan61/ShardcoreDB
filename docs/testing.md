@@ -26,7 +26,8 @@ node (`SHARDCOREDB_TEST_REPLICATED=1`; see `crates/shardcoredb/tests/common/proc
 and `make check-linux` runs the redis-cli and go-redis checks against one as well.
 `crates/shardcoredb/tests/replicated_node.rs` holds the tests of what such a node promises
 across a restart: acknowledged writes survive `SIGKILL` under load, a log cut at any byte of
-its last record loses that record only, a log that cannot be written stops the server, and
+its last record loses that record only, a log damaged in a part that had been synced is
+refused with the file and the offset, a log that cannot be written stops the server, and
 a data directory of other settings is refused.
 
 The workspace builds everywhere, but the server and its integration tests need Linux. On

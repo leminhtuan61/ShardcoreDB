@@ -193,8 +193,9 @@ impl std::fmt::Display for StartError {
             ),
             Self::ReplicatedShard { shard, reason } => write!(
                 f,
-                "cannot open shard {shard} from its log: {reason} (the server does not start \
-                 with a shard it cannot restore completely)"
+                "cannot open shard {shard} from its log: {reason}. The server does not start \
+                 with a shard it cannot restore completely, and it does not repair one: an \
+                 operator has to look at the files of the shard before this node can start"
             ),
         }
     }

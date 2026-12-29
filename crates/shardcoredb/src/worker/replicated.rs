@@ -234,6 +234,15 @@ impl Worker {
         store
             .settle_wal()
             .map_err(|error| failed(format!("{}: {error}", wal_dir(settings, shard))))?;
+        // Only what the file says is synced is reported, and with it
+        // every file before the one the log goes on in.
+        let synced = store.wal().map(WalFile::synced);
+        if synced != Some((start.segment, start.end)) {
+            return Err(failed(format!(
+                "{}: the log files were not synced",
+                wal_dir(settings, shard)
+            )));
+        }
         replica.wal_synced(start.segment, start.end);
         self.dispatcher.replicate(replica);
 
