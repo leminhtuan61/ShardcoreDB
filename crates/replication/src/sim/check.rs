@@ -414,13 +414,32 @@ impl Checker {
     /// leader, all hold the same log, know all of it as committed and have
     /// applied all of it, and their state machines are the same.
     pub fn converged<R: Replica>(&self, replicas: &[Option<&R>]) -> Result<(), Violation> {
+        self.at_rest(replicas, true)
+    }
+
+    /// Checks the same of the nodes that are up, which have to be a
+    /// majority: for a group of which a node stays down because it will
+    /// not start from what its disk holds.
+    pub fn converged_up<R: Replica>(&self, replicas: &[Option<&R>]) -> Result<(), Violation> {
+        self.at_rest(replicas, false)
+    }
+
+    fn at_rest<R: Replica>(&self, replicas: &[Option<&R>], all: bool) -> Result<(), Violation> {
         let fail = |detail: String| Err(Violation::new(Kind::NotConverged, detail));
         let mut up = Vec::with_capacity(replicas.len());
         for (node, replica) in replicas.iter().enumerate() {
             match replica {
                 Some(replica) => up.push((node, *replica)),
-                None => return fail(format!("node {node} is down")),
+                None if all => return fail(format!("node {node} is down")),
+                None => {}
             }
+        }
+        if up.len() * 2 <= replicas.len() {
+            return fail(format!(
+                "{} of {} nodes are up, which is not a majority",
+                up.len(),
+                replicas.len()
+            ));
         }
         let leaders: Vec<NodeId> = up
             .iter()
@@ -430,7 +449,9 @@ impl Checker {
         let &[leader] = leaders.as_slice() else {
             return fail(format!("the leaders are {leaders:?}"));
         };
-        let reference = up[leader].1;
+        let Some(reference) = replicas[leader] else {
+            return fail(format!("leader {leader} is down"));
+        };
         let view = reference.view();
         let digest = reference.state_digest();
         if view.commit != view.last_index {

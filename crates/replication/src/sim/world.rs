@@ -53,9 +53,14 @@ pub struct Nemesis {
     pub max_stall: Micros,
     /// Move wall clocks and change the rates of monotonic clocks.
     pub clocks: bool,
-    /// Flip a bit on the disk of a node that is down. Off in
-    /// [`Nemesis::all`]: a protocol can at best detect this.
+    /// Flip a bit on the disk of a node that is down, in the part of a
+    /// file in which the node finds every damage
+    /// ([`Node::guarded_len`]). Off in [`Nemesis::all`]: a protocol can at
+    /// best detect this.
     pub corruption: bool,
+    /// With `corruption`: flip the bit in the rest of a file instead, where
+    /// the node does not claim to tell damage from what a crash left.
+    pub corruption_unguarded: bool,
 }
 
 impl Nemesis {
@@ -72,6 +77,7 @@ impl Nemesis {
             max_stall: 3_000_000,
             clocks: true,
             corruption: false,
+            corruption_unguarded: false,
         }
     }
 }
@@ -535,6 +541,14 @@ impl<N: Node> World<N> {
     /// node that ended itself over a fault from before. Then checks that
     /// the group has converged ([`Checker::converged`]).
     pub fn settle(&mut self, span: Micros) -> Result<(), Violation> {
+        self.quiesce(span)?;
+        self.check_converged()
+    }
+
+    /// What [`settle`](Self::settle) does, without the check at the end:
+    /// for a group of which a node may stay down because it will not start
+    /// from what its disk holds.
+    pub fn quiesce(&mut self, span: Micros) -> Result<(), Violation> {
         trace!(self, "settle");
         self.config.nemesis = None;
         self.config.workload = None;
@@ -551,8 +565,7 @@ impl<N: Node> World<N> {
         for node in 0..self.slots.len() {
             self.restart(node)?;
         }
-        self.run_for(span - span / 2)?;
-        self.check_converged()
+        self.run_for(span - span / 2)
     }
 
     /// Checks that the group is at rest and in agreement; see
@@ -560,6 +573,13 @@ impl<N: Node> World<N> {
     pub fn check_converged(&self) -> Result<(), Violation> {
         let replicas: Vec<Option<&N>> = self.slots.iter().map(|slot| slot.node.as_ref()).collect();
         self.checker.converged(&replicas)
+    }
+
+    /// Checks that the nodes that are up are a majority, at rest and in
+    /// agreement; see [`Checker::converged_up`].
+    pub fn check_converged_up(&self) -> Result<(), Violation> {
+        let replicas: Vec<Option<&N>> = self.slots.iter().map(|slot| slot.node.as_ref()).collect();
+        self.checker.converged_up(&replicas)
     }
 
     // ---- faults and requests a test makes itself ----
@@ -648,6 +668,23 @@ impl<N: Node> World<N> {
     /// number of the bit, or `None` if the node has no file with content.
     pub fn corrupt(&mut self, node: NodeId) -> Option<(String, u64)> {
         let flipped = self.slots[node].disk.flip_bit(&mut self.rng);
+        trace!(self, "n{node} corrupt {flipped:?}");
+        flipped
+    }
+
+    /// Flips one bit in one file of a node like
+    /// [`corrupt`](Self::corrupt): with `guarded` in the part of a file in
+    /// which the node finds every damage ([`Node::guarded_len`]), without
+    /// in the rest of it.
+    pub fn corrupt_part(&mut self, node: NodeId, guarded: bool) -> Option<(String, u64)> {
+        let disk = &self.slots[node].disk;
+        let part = |file: &str| {
+            let whole = disk.read(file).map_or(0, <[u8]>::len);
+            let len = N::guarded_len(disk, file).min(whole);
+            (file.to_owned(), if guarded { 0..len } else { len..whole })
+        };
+        let parts: Vec<_> = disk.files().map(part).collect();
+        let flipped = self.slots[node].disk.flip_bit_in(&mut self.rng, &parts);
         trace!(self, "n{node} corrupt {flipped:?}");
         flipped
     }
@@ -809,7 +846,10 @@ impl<N: Node> World<N> {
             trace!(self, "violation: {violation}");
         }
         if out.exit {
-            trace!(self, "n{node} exit");
+            match &out.reason {
+                Some(reason) => trace!(self, "n{node} exit: {reason}"),
+                None => trace!(self, "n{node} exit"),
+            }
             self.crash(node, Crash::Process);
         }
         checked
@@ -850,7 +890,7 @@ impl<N: Node> World<N> {
                 let power = nemesis.power_loss && self.rng.chance(500);
                 self.crash(node, if power { Crash::Power } else { Crash::Process });
                 if nemesis.corruption && self.rng.chance(200) {
-                    self.corrupt(node);
+                    self.corrupt_part(node, !nemesis.corruption_unguarded);
                 }
             }
             2..=4 if nemesis.crashes && !down.is_empty() => {

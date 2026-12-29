@@ -25,7 +25,7 @@ use crate::commit::ClientError;
 use crate::group::Message;
 use crate::peer::{Frame, FrameKind, HELLO_LEN, Hello, encode_frame};
 use crate::sim::check::{Kind, Violation};
-use crate::sim::disk::{Disk, DiskConfig};
+use crate::sim::disk::{Disk, DiskConfig, DiskOp};
 use crate::sim::every_shard::ShardCheckers;
 use crate::sim::net::NetConfig;
 use crate::sim::world::{Config, Nemesis, Workload, World};
@@ -428,6 +428,18 @@ fn finish(world: &mut World<ShardNode>) -> Result<Tally, Violation> {
     // lived through the faults.
     let before = counters(world);
     world.settle(20 * SECOND)?;
+    conclude(world, before, down_at)
+}
+
+/// The end of a run whose group has come to rest: the last reads, that
+/// no request is left waiting, and the history of the clients. `before`
+/// is what the nodes had counted when the faults ended, `down_at` what
+/// the faults counted.
+fn conclude(
+    world: &mut World<ShardNode>,
+    before: Counters,
+    down_at: [u64; 4],
+) -> Result<Tally, Violation> {
     let last_rounds = last_reads(world)?;
     let after = counters(world);
 
@@ -582,16 +594,31 @@ fn one_seed() {
         .unwrap();
     let preset = PRESETS
         .into_iter()
-        .chain([faults::CORRUPTION])
+        .chain([faults::CORRUPTION, faults::CORRUPTION_UNGUARDED])
         .find(|preset| preset.0 == name)
         .expect("a preset");
     let settings = Config {
         record_trace: true,
         ..settings_of(preset, seed)
     };
-    let (world, result) = run(seed, settings);
+    // A run with flipped bits ends with the members that will not start
+    // left down.
+    let (world, result) = if name.starts_with("corruption") {
+        let (world, result) = faults::run_refusing(seed, settings);
+        let result = result.map(|end| {
+            println!("refused: {:?}", end.refused);
+            end.tally
+        });
+        (world, result)
+    } else {
+        run(seed, settings)
+    };
     let trace = world.trace();
     for line in &trace[trace.len().saturating_sub(200)..] {
+        println!("{line}");
+    }
+    // Why nodes ended by themselves, wherever in the run it was.
+    for line in trace.iter().filter(|line| line.contains(" exit: ")).take(5) {
         println!("{line}");
     }
     println!(
@@ -810,6 +837,71 @@ fn a_member_that_does_not_lead_refuses_and_names_no_effect() {
     assert_eq!(replies, expected);
 }
 
+/// A node that starts with a log in several files syncs every one of
+/// them that it keeps, the earlier ones before the one whose sync it
+/// reports: the report says that they are synced in full, and a file
+/// that the process went down over may not be.
+#[test]
+fn a_start_syncs_every_file_of_a_log_that_it_keeps() {
+    let config = ShardNodeConfig {
+        snapshot_bytes: 400,
+        keep_bytes: 300,
+        ..ShardNodeConfig::default()
+    };
+    let files = |disk: &Disk| -> Vec<String> {
+        let names = disk.files().filter(|name| name.starts_with("wal-0-"));
+        names.map(str::to_owned).collect()
+    };
+    let mut seen = 0;
+    for seed in 0..20 {
+        let mut world: World<ShardNode> = World::new(seed, quiet(seed, 3, config));
+        // The moment at which a member has begun a file and still has the
+        // one before it.
+        let end = world.now() + 20 * SECOND;
+        while files(world.disk(0)).len() < 2 && world.now() < end {
+            world.run_until(world.now() + 1000).unwrap();
+        }
+        world.crash(0, Crash::Process);
+        let disk = world.disk(0);
+        let boot = Boot {
+            id: 0,
+            nodes: 3,
+            seed,
+            now: world.clock(0),
+            disk,
+            config: &config,
+        };
+        let mut out = Output::new();
+        let _node = ShardNode::start(boot, &mut out);
+        let ops = out.disk_ops();
+        let removed = |name: &String| {
+            let gone = |op: &DiskOp| matches!(op, DiskOp::Remove { file } if file == name);
+            ops.iter().any(|(_, op)| gone(op))
+        };
+        let kept: Vec<String> = files(disk)
+            .into_iter()
+            .filter(|name| !removed(name))
+            .collect();
+        let synced = |name: &String| {
+            let sync = |op: &DiskOp| matches!(op, DiskOp::Sync { file } if file == name);
+            ops.iter().position(|(_, op)| sync(op))
+        };
+        let (last, earlier) = kept.split_last().expect("a log");
+        let reported = ops
+            .iter()
+            .position(|(token, op)| {
+                *token != NOTHING && matches!(op, DiskOp::Sync { file } if file == last)
+            })
+            .expect("the sync that the shard waits for");
+        for name in earlier {
+            let at = synced(name).unwrap_or_else(|| panic!("seed {seed}: {name} is not synced"));
+            assert!(at < reported, "seed {seed}: {name}");
+        }
+        seen += earlier.len();
+    }
+    assert!(seen > 5, "{seen} starts with a log in several files");
+}
+
 /// Starts a node outside a world, on an empty disk.
 fn lone_node(id: NodeId, seed: u64) -> ShardNode {
     let disk = Disk::new(DiskConfig::default());
@@ -829,10 +921,10 @@ fn lone_node(id: NodeId, seed: u64) -> ShardNode {
     let mut out = Output::new();
     let mut node = ShardNode::start(boot, &mut out);
     // A new file: its length, its header, and the sync that the shard
-    // waits for.
+    // waits for. Then the directory.
     let tokens: Vec<u64> = out.disk_ops().iter().map(|(token, _)| *token).collect();
     let synced = 1;
-    assert_eq!(tokens, [NOTHING, NOTHING, synced]);
+    assert_eq!(tokens, [NOTHING, NOTHING, synced, NOTHING]);
     assert_eq!(segment_file(0, 0), "wal-0-00000000");
     assert!(!node.shards.shard(0).started());
     let done = Input::Storage {
@@ -1157,23 +1249,7 @@ fn caught(fault: Fault, preset: Preset, seeds: u64) -> (u64, Result<Violation, S
     // within the last second stops answering soon after it is cut off,
     // and a read from its own store is then seldom old enough to be seen.
     // The member that reads so takes requests whenever it leads.
-    // The rules about snapshots are left out by members that take one
-    // every few entries.
-    let small = matches!(
-        fault,
-        Fault::CutBeforeDurable
-            | Fault::StepBeforeLoaded
-            | Fault::AckCoveredWrite
-            | Fault::ReadWhileLoading
-    );
-    let lazy_sync = fault == Fault::VoteBeforeSync;
-    let config = |fault| ShardNodeConfig {
-        admit_early: true,
-        snapshot_bytes: if small { 400 } else { 1 << 30 },
-        lazy_sync,
-        fault,
-        ..ShardNodeConfig::default()
-    };
+    let config = faulty;
     let found = (0..seeds).find_map(|seed| {
         let settings = (preset.1)(seed, 3, config(fault));
         let run = std::panic::AssertUnwindSafe(|| run(seed, settings).1);
@@ -1204,6 +1280,26 @@ fn caught(fault: Fault, preset: Preset, seeds: u64) -> (u64, Result<Violation, S
     (seed, how)
 }
 
+/// The settings of the nodes that [`caught`] runs.
+fn faulty(fault: Fault) -> ShardNodeConfig {
+    // The rules about snapshots are left out by members that take one
+    // every few entries.
+    let small = matches!(
+        fault,
+        Fault::CutBeforeDurable
+            | Fault::StepBeforeLoaded
+            | Fault::AckCoveredWrite
+            | Fault::ReadWhileLoading
+    );
+    ShardNodeConfig {
+        admit_early: true,
+        snapshot_bytes: if small { 400 } else { 1 << 30 },
+        lazy_sync: fault == Fault::VoteBeforeSync,
+        fault,
+        ..ShardNodeConfig::default()
+    }
+}
+
 const POWER: Preset = ("power", power);
 const CHAOS: Preset = ("chaos", chaos);
 const PARTITIONS: Preset = ("partitions", partitions);
@@ -1221,6 +1317,26 @@ fn lost_log(how: Result<Violation, String>) {
             "{violation}"
         ),
         Err(panic) => assert!(!panic.is_empty()),
+    }
+}
+
+/// As [`lost_log`], for a node whose fault can also leave files that it
+/// will not start from: it is caught as well when the run ends with it
+/// down and its files refused.
+fn lost_log_or_refused(fault: Fault, preset: Preset) {
+    let (seed, how) = caught(fault, preset, 40);
+    match how {
+        Ok(violation) if violation.kind == Kind::NotConverged => {
+            let config = faulty(fault);
+            let (world, _) = run(seed, (preset.1)(seed, 3, config));
+            let refused: Vec<String> = (0..3)
+                .filter(|&node| !world.is_up(node))
+                .filter_map(|node| refusal(node, 3, &config, world.disk(node)))
+                .collect();
+            println!("{refused:?}");
+            assert!(!refused.is_empty(), "{violation}");
+        }
+        how => lost_log(how),
     }
 }
 
@@ -1248,7 +1364,7 @@ fn a_read_without_a_read_index_is_caught() {
 
 #[test]
 fn a_log_cut_before_its_snapshot_is_kept_is_caught() {
-    lost_log(caught(Fault::CutBeforeDurable, POWER, 40).1);
+    lost_log_or_refused(Fault::CutBeforeDurable, POWER);
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! drives it.
 //!
 //! [`Shard`] puts the parts of a replica together: the member of the
-//! shard's group ([`Group`], with its [`ShardLog`](crate::log::ShardLog)),
+//! shard's group ([`Group`], with its [`ShardLog`]),
 //! the writer of the shard's write-ahead log, the queue of the operations
 //! that wait for the log ([`CommitQueue`]) and the shard's part of the
 //! node's leadership policy ([`ShardPolicy`]). Like the parts it does no
@@ -121,6 +121,40 @@
 //! of the process alone the file may hold records that were written and
 //! never synced, and a member that acknowledged them again from memory
 //! would have promised what a power loss can still take.
+//!
+//! **Files that are damaged where they had been synced are not opened.**
+//! A member that came back with less than it had acknowledged, entries or
+//! a vote, would break what the group relies on, so [`Shard::open`] cuts
+//! the log only where its bytes can be the tail of a write that was never
+//! reported as synced, and refuses every other log that does not read
+//! ([`OpenError`]). It tells the two apart by the sync marks in the files
+//! ([`crate::wal`]): the bytes of an [`Output::wal`] begin with one
+//! whenever everything handed out before, in that segment and in those
+//! before it, was reported as synced ([`Shard::wal_synced`]) by the time
+//! of that [`finish`](Shard::finish). The first bytes of a new segment
+//! have none. So, for a log that does not read at some place:
+//!
+//! * a sync mark anywhere behind that place, in the same file or in a
+//!   later one: the bytes there were synced. The log is refused
+//!   ([`OpenError::Damaged`], with both places);
+//! * no sync mark behind it: the bytes are part of what was handed out
+//!   since the last sync mark, and the log ends before them; the rest of
+//!   that file is cut off, and the files behind it are removed
+//!   ([`Start::remove`]). This is the limit: damage in that last part of
+//!   the log, the last sync mark included, is not told from an interrupted
+//!   write even if the bytes had been synced, and the member comes back
+//!   without the records from there on;
+//! * a first file whose header does not read: refused, unless it is the
+//!   only file, holds nothing behind the place of a header, and there is
+//!   no snapshot to go on from. Records are written only after the header
+//!   of the first file was synced, so the shard of such a file never
+//!   acknowledged anything, and the log is begun anew;
+//! * a log that reads and ends before the entry that its own hard state
+//!   says is committed: refused ([`RecoverError::CommitBeyondLog`]).
+//!
+//! Nothing here repairs a log that was refused. The member stays down
+//! until an operator has dealt with it; a member that is rebuilt from the
+//! others is not something this crate does.
 //!
 //! From then on [`Output::wal`] is appended at [`Output::wal_offset`] of
 //! the segment [`Output::wal_segment`], and the owner reports how far that
@@ -241,7 +275,8 @@ use crate::peer::{
     Event, Frame, FrameKind, Hello, Inbound, InboundError, MAX_PAYLOAD_LEN, Mismatch, encode_frame,
 };
 use crate::wal::{
-    Identity, RecordWriter, Replay, ReplayError, SegmentHeader, SegmentReport, SnapshotMark,
+    HeaderError, Identity, RecordWriter, Replay, ReplayError, SegmentHeader, SegmentReport,
+    SnapshotMark, Stop, holds_no_record, sync_mark_in,
 };
 
 /// The longest request [`Shard::write`] takes: a log entry with one such
@@ -379,17 +414,33 @@ pub struct SnapshotMeta {
     pub now_ms: u64,
 }
 
-/// Why a shard cannot be opened.
+/// Why a shard cannot be opened. None of these is what a crash or a power
+/// loss leaves of files that were written as [`Start`] and [`Output`]
+/// say: the files need an operator, and the member stays down until then.
 #[derive(Debug)]
 pub enum OpenError {
-    /// The first file does not begin with the header of a segment. A file
-    /// whose header was written and never synced looks like this after a
-    /// power loss, and so does a file that is not a log at all; only the
-    /// owner can tell which. If the header never reached the disk, the
-    /// shard has never acknowledged anything and may be opened as new.
+    /// The first file does not begin with the header of a segment, and is
+    /// not a file that was begun and never synced: it holds something
+    /// behind the place of a header, or it is not the only file, or the
+    /// store was loaded from a snapshot. Its header was synced once and is
+    /// damaged, or the file is not a log, or it is of another version of
+    /// the format.
     Header(ReplayError),
-    /// A file is the log of another shard, or is damaged before its end,
-    /// or the files are not the segments of one log in order.
+    /// The log is damaged in a part that was synced.
+    Damaged {
+        /// The file that does not read: its place among those handed in,
+        /// from 0.
+        file: usize,
+        /// Where it does not read; 0 for its header.
+        offset: u64,
+        /// The file with the sync mark that was written after those bytes
+        /// were synced: the same file or a later one.
+        synced_file: usize,
+        /// Where that sync mark starts.
+        synced: u64,
+    },
+    /// A file is the log of another shard, or the files are not the
+    /// segments of one log in order.
     Replay(ReplayError),
     /// The log does not fit the snapshot the store was loaded from, or
     /// contradicts itself.
@@ -405,6 +456,17 @@ impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Header(error) | Self::Replay(error) => error.fmt(f),
+            Self::Damaged {
+                file,
+                offset,
+                synced_file,
+                synced,
+            } => write!(
+                f,
+                "the log is damaged at offset {offset} of file {file}: what is there does not \
+                 read, and it was synced before the record at offset {synced} of file \
+                 {synced_file} was written (files counted from 0 as they were given)"
+            ),
             Self::Recover(error) => error.fmt(f),
             Self::Members => write!(f, "the snapshot is of a group with other members"),
             Self::Settings(error) => error.fmt(f),
@@ -419,7 +481,11 @@ impl std::error::Error for OpenError {}
 /// `segment` to `len` (creating it if there is none), write `write` at
 /// that offset, sync the file and its directory entry, and report
 /// [`Shard::wal_synced`] with `segment` and `end`. The snapshot that was
-/// handed to [`Shard::open`] is synced before that report as well.
+/// handed to [`Shard::open`] is synced before that report as well, and so
+/// is every file that was handed in before the one of `segment` and is not
+/// in `remove`: the report says that they are synced in full, the next
+/// sync mark writes that into the log, and a file that the process went
+/// down over may not be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Start {
     /// The segment the log goes on in: the last one that was handed in and
@@ -967,6 +1033,9 @@ pub struct Shard<T> {
     /// files are still there, oldest first.
     segment: u64,
     segments: Vec<u64>,
+    /// The checksum of the header of the segment that is written to: what
+    /// its sync marks are seeded with.
+    seed: u64,
     /// Bytes of the segment's file that were handed out to be written, or
     /// were there at the start.
     wal_len: u64,
@@ -1051,13 +1120,14 @@ impl<T> Shard<T> {
     /// loaded from; `None` if there was none and the store is empty. That
     /// snapshot has to be kept, synced, before the sync of the returned
     /// [`Start`] is reported: the log goes on from it.
-    /// `segments` is what the files of the shard's log hold, in the order
-    /// of their numbers; none if there is no file, or if the owner knows
-    /// that the header of the only one never reached the disk (see
-    /// [`OpenError::Header`]). `logger` gets what the protocol has to say.
+    /// `segments` is what the files of the shard's log hold, all of them,
+    /// in the order of their numbers; none if there is no file. `logger`
+    /// gets what the protocol has to say.
     ///
     /// Returns the shard and what to do with the files before the shard
-    /// does anything; see [`Start`].
+    /// does anything; see [`Start`]. Files that are damaged where they had
+    /// been synced are refused; see the
+    /// [module](self#the-write-ahead-log).
     pub fn open(
         config: ShardConfig,
         base: Option<&SnapshotMeta>,
@@ -1077,38 +1147,98 @@ impl<T> Shard<T> {
         let now_ms = base.map_or(0, |base| base.now_ms);
         let identity = config.identity();
 
+        // The first sync mark in the files from `from` on: it was written
+        // when everything before it, in its file and in the files before,
+        // had been reported as synced. What does not read before it is
+        // damage, and not what a crash left of a write.
+        let synced_from = |from: usize| {
+            let files = segments.iter().enumerate().skip(from);
+            files
+                .filter_map(|(at, bytes)| Some((at, sync_mark_in(bytes)?)))
+                .next()
+        };
+        let damaged = |file: usize, offset: usize, (synced_file, synced): (usize, usize)| {
+            OpenError::Damaged {
+                file,
+                offset: offset as u64,
+                synced_file,
+                synced: synced as u64,
+            }
+        };
+        // A single file whose header does not read and that holds nothing
+        // else, with no snapshot to go on from, was begun and never
+        // synced: the header of the first file of a log is synced before
+        // anything is written behind it. The log is begun anew.
+        let unbegun = |bytes: &[u8]| {
+            matches!(
+                SegmentHeader::decode(bytes),
+                Err(HeaderError::Truncated | HeaderError::BadMagic | HeaderError::BadChecksum)
+            ) && holds_no_record(bytes)
+        };
+        let segments: &[&[u8]] = match segments {
+            [only] if mark.index == 0 && unbegun(only) => &[],
+            segments => segments,
+        };
+
         let mut replay = Replay::new(identity);
         let mut last = None;
         let mut before = Vec::new();
         let mut remove = Vec::new();
         for (at, bytes) in segments.iter().enumerate() {
-            let report = match replay.segment(bytes) {
-                Ok(report) => report,
-                Err(error @ ReplayError::Header(_)) if at == 0 => {
-                    return Err(OpenError::Header(error));
+            let mut read = replay.segment(bytes);
+            // Segments are missing before this one: it is behind a
+            // snapshot, where a segment begins with all that the log
+            // needs, and the files before it were being removed when
+            // the member went down. Of those some are left.
+            if let Err(ReplayError::Sequence { expected, found }) = read
+                && found > expected
+            {
+                remove.append(&mut before);
+                let previous: SegmentReport = last.take().expect("not the first");
+                remove.push(previous.header.sequence);
+                replay = Replay::new(identity);
+                read = replay.segment(bytes);
+            }
+            let report = match read {
+                Ok(report) => {
+                    // An end that is not clean is the end of the log,
+                    // unless a later file says that this one was synced.
+                    if matches!(report.stop, Stop::Invalid(_))
+                        && let Some(synced) = synced_from(at + 1)
+                    {
+                        return Err(damaged(at, report.valid_len, synced));
+                    }
+                    report
                 }
-                // A file that does not begin with a header was begun and
-                // never synced, and so was one behind a file that ends in
-                // what a crash left of a write: a file is synced before
-                // anything is said about the next one. Nothing was done
-                // about what such files hold, and the log ends before
-                // them.
-                Err(ReplayError::Header(_) | ReplayError::DamagedBefore) => {
+                Err(ReplayError::Damaged { offset, synced }) => {
+                    return Err(damaged(at, offset, (at, synced)));
+                }
+                Err(error @ ReplayError::Header(_)) => {
+                    if let Some(synced) = synced_from(at) {
+                        return Err(damaged(at, 0, synced));
+                    }
+                    if at == 0 {
+                        return Err(OpenError::Header(error));
+                    }
+                    // A file behind the first that does not begin with a
+                    // header, and no sync mark in it or behind it: it was
+                    // begun and never synced. Nothing was done about what
+                    // it holds, and the log ends before it.
                     let previous: &SegmentReport = last.as_ref().expect("not the first");
                     let next = previous.header.sequence + 1;
                     remove.extend((next..).take(segments.len() - at));
                     break;
                 }
-                // Segments are missing before this one: it is behind a
-                // snapshot, where a segment begins with all that the log
-                // needs, and the files before it were being removed when
-                // the member went down. Of those some are left.
-                Err(ReplayError::Sequence { expected, found }) if found > expected => {
-                    remove.append(&mut before);
-                    let previous: SegmentReport = last.take().expect("not the first");
-                    remove.push(previous.header.sequence);
-                    replay = Replay::new(identity);
-                    replay.segment(bytes).map_err(OpenError::Replay)?
+                // A file behind one that ends in what a crash left of a
+                // write (no later file holds a sync mark, or the file
+                // before would have been refused) was begun and never
+                // synced: a file is synced before anything is said about
+                // the next one. The log ends before it.
+                Err(ReplayError::DamagedBefore) => {
+                    let previous: &SegmentReport = last.as_ref().expect("not the first");
+                    let next = previous.header.sequence + 1;
+                    remove.extend((next..).take(segments.len() - at));
+                    break;
                 }
                 Err(error) => return Err(OpenError::Replay(error)),
             };
@@ -1117,7 +1247,7 @@ impl<T> Shard<T> {
             }
         }
         let state = replay.state();
-        let (mut wal, segment, mut start) = match last {
+        let (mut wal, seed, segment, mut start) = match last {
             Some(report) => {
                 // A log without entries says where it begins only in its
                 // header.
@@ -1139,7 +1269,7 @@ impl<T> Shard<T> {
                     end: len,
                     remove,
                 };
-                (RecordWriter::new(report.chain), segment, start)
+                (RecordWriter::new(report.chain), report.seed, segment, start)
             }
             None => {
                 let header = SegmentHeader {
@@ -1148,7 +1278,7 @@ impl<T> Shard<T> {
                     first_index: mark.index + 1,
                 };
                 let mut write = Vec::new();
-                let wal = RecordWriter::new(header.encode(&mut write));
+                let seed = header.encode(&mut write);
                 let end = write.len() as u64;
                 let start = Start {
                     segment: 0,
@@ -1157,7 +1287,7 @@ impl<T> Shard<T> {
                     end,
                     remove,
                 };
-                (wal, 0, start)
+                (RecordWriter::new(seed), seed, 0, start)
             }
         };
         let log =
@@ -1186,6 +1316,7 @@ impl<T> Shard<T> {
             wal,
             segment,
             segments: before,
+            seed,
             wal_len: start.end,
             written: (0, 0),
             synced: (0, 0),
@@ -1875,7 +2006,8 @@ impl<T> Shard<T> {
             sequence: self.segment,
             first_index,
         };
-        self.wal = RecordWriter::new(header.encode(&mut out.wal));
+        self.seed = header.encode(&mut out.wal);
+        self.wal = RecordWriter::new(self.seed);
         out.wal_segment = self.segment;
         out.wal_offset = 0;
     }
@@ -2288,7 +2420,25 @@ impl<T> Shard<T> {
         let mut any = false;
         loop {
             let before = out.wal.len();
-            let Some(ready) = self.group.ready(&mut self.wal, &mut out.wal) else {
+            // What this iteration appends begins with a sync mark if the
+            // log is synced up to there: whatever does not read before the
+            // mark, later, is damage and not the tail of a write. Under a
+            // policy that does not sync every append, and whenever an
+            // append is handed out before the sync of the one before it is
+            // reported, there is none; neither is there in front of the
+            // first bytes of a segment.
+            let unmarked = self.wal;
+            if before == 0 && self.synced >= (self.segment, self.wal_len) {
+                self.wal.sync_mark(&mut out.wal, self.seed, self.wal_len);
+            }
+            let marked = out.wal.len();
+            let ready = self.group.ready(&mut self.wal, &mut out.wal);
+            if out.wal.len() == marked {
+                // Nothing to vouch for was written behind the mark.
+                out.wal.truncate(before);
+                self.wal = unmarked;
+            }
+            let Some(ready) = ready else {
                 break;
             };
             any = true;

@@ -1258,9 +1258,24 @@ fn files_the_log_does_not_consist_of_are_removed_at_the_start() {
     assert!(recovered.segments().is_empty() && disk.wal.segments().is_empty());
     assert!(names(&disk.dir).is_empty());
     drop(disk);
-    // Unless something is in it: that is not for this code to drop.
+    // Something in the place of the header and nothing behind it: that
+    // is for the shard to say. A record is written only behind a header
+    // that was synced, so the shard never wrote one, and it begins the
+    // file anew.
     let only = dir.path.join("shard-0").join(segment_name(1));
     fs::write(&only, [0x5A; 64]).unwrap();
+    let (mut disk, _, _, start) = try_open(&dir, 0).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!((start.segment, start.len, start.write.len()), (0, 0, 64));
+    disk.wal.start(&start).unwrap();
+    disk.run();
+    drop(disk);
+    let (disk, _, shard) = reopen(&dir, 0);
+    assert!(lens(&shard).is_empty());
+    assert_eq!(disk.firsts(), [1]);
+    drop(disk);
+    // Anything behind the place of the header: the file is not one that
+    // was only begun, and it is not dropped.
+    fs::write(&only, [0x5A; 65]).unwrap();
     match try_open(&dir, 0) {
         Err(WalError::Damaged {
             path,
@@ -1274,6 +1289,83 @@ fn files_the_log_does_not_consist_of_are_removed_at_the_start() {
         other => panic!("{:?}", other.err()),
     }
     assert!(only.exists());
+}
+
+/// Damage before a sync mark of the shard, in the only file of a log:
+/// the shard refuses the log, and [`WalFile::locate`] names the file and
+/// the place. Behind the last sync mark the same damage is what a crash
+/// leaves of a write, and is cut off.
+#[test]
+fn damage_before_a_sync_mark_is_refused_with_the_file_and_the_offset() {
+    let dir = TestDir::new("damage-synced");
+    let shard_dir = dir.path.join("shard-0");
+    fs::create_dir_all(&shard_dir).unwrap();
+    let state = |commit| HardState {
+        term: 1,
+        vote: 1,
+        commit,
+    };
+    let mut file = Vec::new();
+    let header = SegmentHeader {
+        identity: identity(),
+        sequence: 0,
+        first_index: 1,
+    };
+    let seed = header.encode(&mut file);
+    let mut writer = RecordWriter::new(seed);
+    writer.hard_state(&mut file, state(0));
+    let record = file.len();
+    let data = Synth::data(1, 20);
+    let entry = EntryRef {
+        term: 1,
+        kind: 0,
+        data: &data,
+    };
+    writer.entries(&mut file, 1, [entry]);
+    // What the shard writes first when it appends behind bytes that are
+    // synced.
+    let mark = file.len();
+    writer.sync_mark(&mut file, seed, mark as u64);
+    let behind = file.len();
+    writer.hard_state(&mut file, state(1));
+    let only = shard_dir.join(segment_name(1));
+    let write = |bytes: &[u8]| fs::write(&only, bytes).unwrap();
+    let flipped = |at: usize| {
+        let mut damaged = file.clone();
+        damaged[at] ^= 1;
+        damaged
+    };
+    let refused = || match try_open(&dir, 0) {
+        Err(WalError::Damaged {
+            path,
+            offset,
+            problem,
+        }) => {
+            assert_eq!(path, only);
+            (offset, problem)
+        }
+        other => panic!("{:?}", other.err()),
+    };
+
+    write(&file);
+    let (_, _, shard, start) = try_open(&dir, 0).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!((start.len, lens(&shard)), (file.len() as u64, vec![20]));
+
+    write(&flipped(record + 30));
+    assert_eq!(
+        refused(),
+        (record as u64, Problem::Record(Invalid::Checksum))
+    );
+    write(&flipped(20));
+    let header = ReplayError::Header(HeaderError::BadChecksum);
+    assert_eq!(refused(), (0, Problem::Replay(header)));
+
+    write(&flipped(file.len() - 1));
+    let (_, _, shard, start) = try_open(&dir, 0).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!((start.len, lens(&shard)), (behind as u64, vec![20]));
+    write(&flipped(mark + 3));
+    let (_, _, shard, start) = try_open(&dir, 0).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!((start.len, lens(&shard)), (mark as u64, vec![20]));
 }
 
 #[test]

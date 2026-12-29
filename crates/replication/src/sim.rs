@@ -258,6 +258,7 @@ pub struct Output<M> {
     pub(crate) restores: Vec<(usize, u64)>,
     pub(crate) replies: Vec<Vec<u8>>,
     pub(crate) exit: bool,
+    pub(crate) reason: Option<String>,
 }
 
 impl<M> Default for Output<M> {
@@ -270,6 +271,7 @@ impl<M> Default for Output<M> {
             restores: Vec::new(),
             replies: Vec::new(),
             exit: false,
+            reason: None,
         }
     }
 }
@@ -362,6 +364,13 @@ impl<M> Output<M> {
         self.exit = true;
     }
 
+    /// The node gives up ([`exit`](Self::exit)) and says why; the reason
+    /// goes into the trace.
+    pub fn exit_because(&mut self, reason: String) {
+        self.exit = true;
+        self.reason = Some(reason);
+    }
+
     /// The messages to send, with their receivers.
     pub fn messages(&self) -> &[(NodeId, M)] {
         &self.sends
@@ -412,4 +421,15 @@ pub trait Node: Replica + Sized {
 
     /// Handles one input.
     fn step(&mut self, now: Now, input: Input<Self::Message>, out: &mut Output<Self::Message>);
+
+    /// How many bytes at the beginning of a file on the disk of such a
+    /// node are guarded: a node that starts from the disk finds every
+    /// damage in them and does not take it for what a crash left. A
+    /// nemesis that flips bits keeps to this part unless it is told
+    /// otherwise ([`Nemesis::corruption`]).
+    ///
+    /// The whole file, unless the node says otherwise.
+    fn guarded_len(disk: &Disk, file: &str) -> usize {
+        disk.read(file).map_or(0, <[u8]>::len)
+    }
 }
