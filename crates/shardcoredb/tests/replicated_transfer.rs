@@ -26,6 +26,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -108,18 +109,26 @@ fn ok() -> Reply {
     Reply::Simple("OK".to_owned())
 }
 
-/// The first of `count` consecutive ports that are free now.
+/// The first of `count` consecutive ports that are free now. They are
+/// taken below the range from which the kernel gives a port to whoever
+/// asks for any (the servers of the tests that run at the same time, and
+/// every connection they make), so that none of those takes one between
+/// here and the start of the node; each call gets a range of its own.
 fn free_ports(count: u16) -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    const RANGES: u16 = 4096;
     loop {
-        let first = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = first.local_addr().unwrap().port();
-        let Some(last) = port.checked_add(count) else {
-            continue;
-        };
-        let rest: Vec<_> = (port + 1..last)
+        let slot = NEXT.fetch_add(1, Ordering::Relaxed);
+        // Another test binary that runs at the same time begins elsewhere.
+        let range = (std::process::id() as u16)
+            .wrapping_mul(61)
+            .wrapping_add(slot)
+            % RANGES;
+        let port = 10_000 + range * count;
+        let all: Vec<_> = (port..port + count)
             .map(|port| TcpListener::bind(("127.0.0.1", port)))
             .collect();
-        if rest.iter().all(Result::is_ok) {
+        if all.iter().all(Result::is_ok) {
             return port;
         }
     }
@@ -319,14 +328,31 @@ fn value(name: &str, i: usize, len: usize) -> String {
     value
 }
 
+/// The reply to a command on a key. A command that is refused because the
+/// shard has no leader for a moment (nothing was done) is sent again: on a
+/// machine that is busy a leader can miss its ticks.
+#[track_caller]
+fn served(c: &mut Client, args: &[&str]) -> Reply {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        match c.call(args) {
+            Reply::Error(error) if error.starts_with("TRYAGAIN") => {
+                assert!(Instant::now() < deadline, "{args:?}: {error}");
+                thread::sleep(Duration::from_millis(20));
+            }
+            reply => return reply,
+        }
+    }
+}
+
 /// Writes the keys `name:from..to` on `node`, each acknowledged before the
 /// next is sent, so that each is an entry of its own.
 #[track_caller]
 fn write(cluster: &Cluster, node: u64, name: &str, keys: std::ops::Range<usize>, len: usize) {
     let mut c = cluster.client(node);
     for i in keys {
-        let key = format!("{name}:{i}");
-        assert_eq!(c.call(&["SET", &key, &value(name, i, len)]), ok(), "{key}");
+        let (key, value) = (format!("{name}:{i}"), value(name, i, len));
+        assert_eq!(served(&mut c, &["SET", &key, &value]), ok(), "SET {key}");
     }
 }
 
@@ -338,7 +364,7 @@ fn check(cluster: &Cluster, node: u64, name: &str, count: usize, len: usize) {
     for i in 0..count {
         let key = format!("{name}:{i}");
         let expected = Reply::Bulk(Some(value(name, i, len)));
-        assert_eq!(c.call(&["GET", &key]), expected, "GET {key} on node {node}");
+        assert_eq!(served(&mut c, &["GET", &key]), expected, "GET {key}");
     }
 }
 

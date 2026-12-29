@@ -133,8 +133,12 @@ impl Server {
     /// Like [`start`](Self::start), with the server's error output written
     /// to the file `log` instead of this process's error output.
     pub fn start_logging_to(extra_args: &[&str], log: &Path) -> Option<Self> {
-        let log = File::create(log).expect("create the log file");
-        Self::spawn(extra_args, Some(log))
+        let file = File::create(log).expect("create the log file");
+        Self::try_start(extra_args, Some(file)).unwrap_or_else(|status| {
+            // A server that does not start says why in that file.
+            let said = std::fs::read_to_string(log).unwrap_or_default();
+            panic!("the server failed to start: {status}: {said}")
+        })
     }
 
     /// Like [`start_logging_to`](Self::start_logging_to) for a server whose
@@ -152,6 +156,11 @@ impl Server {
     }
 
     fn spawn(extra_args: &[&str], log: Option<File>) -> Option<Self> {
+        Self::try_start(extra_args, log)
+            .unwrap_or_else(|status| panic!("the server failed to start: {status}"))
+    }
+
+    fn try_start(extra_args: &[&str], log: Option<File>) -> Result<Option<Self>, ExitStatus> {
         // What a replicated server refuses to be started with, and the
         // memory limit: see the module documentation.
         let alone = |args: &[&str]| {
@@ -160,13 +169,13 @@ impl Server {
                 || args.windows(2).any(|pair| pair == ["--hot-keys", "on"])
         };
         if !replicated() || alone(extra_args) {
-            return Self::spawn_with(extra_args, log, None, &[]);
+            return Self::try_spawn(extra_args, log, None, &[]);
         }
         let data_dir = TempDir::new("node");
         let node = node_args(data_dir.path());
         let mut args: Vec<&str> = node.iter().map(String::as_str).collect();
         args.extend_from_slice(extra_args);
-        Self::spawn_with(&args, log, Some(data_dir), &[])
+        Self::try_spawn(&args, log, Some(data_dir), &[])
     }
 
     fn spawn_with(
