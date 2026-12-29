@@ -44,8 +44,9 @@ There is no released version; interfaces, the on-disk format and the
 command set can all change. What runs today is a multi-threaded server
 that answers the string, expiry and counter commands listed under
 [Compatibility](#compatibility): requests can be pipelined and replies
-come back in request order, `MGET`, multi-key `DEL` and multi-key
-`EXISTS` are split across shards and gathered into one reply, expired
+come back in request order, `MGET`, `MSET`, multi-key `DEL` and
+multi-key `EXISTS` are split across shards with one message per shard
+and gathered into one reply (keys with one hash tag share a shard), expired
 keys are removed on access and by an incremental sweep on each thread,
 and a client that stops reading is paused and, at a hard limit,
 closed. With a snapshot
@@ -365,7 +366,7 @@ in request order. Anything not in this table is answered with an
 
 | Group | Commands |
 |---|---|
-| Strings | `GET`, `MGET`, `SET` with `NX` `XX` `EX` `PX` `EXAT` `PXAT` `KEEPTTL`, `SETEX`, `PSETEX`, `DEL`, `EXISTS` |
+| Strings | `GET`, `MGET`, `SET` with `NX` `XX` `EX` `PX` `EXAT` `PXAT` `KEEPTTL`, `SETEX`, `PSETEX`, `MSET`, `MSETNX`, `DEL`, `EXISTS` |
 | Expiry | `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, each with `NX` `XX` `GT` `LT`; `TTL`, `PTTL`, `PERSIST` |
 | Counters | `INCR`, `INCRBY`, `DECR`, `DECRBY` |
 | Server | `PING`, `DBSIZE`, `INFO`, `BGSAVE`, `SAVE`, `LASTSAVE` |
@@ -482,7 +483,9 @@ them. The ones that matter most:
   `EXEC`, no Lua scripting, no RESP3, no eviction, no cluster mode.
 - **Multi-key commands are not atomic across shards.** Another client
   can see some keys of a `DEL` gone and others still present, and an
-  `MGET` can return values from different moments.
+  `MGET` can return values from different moments. They are atomic
+  within a shard, and keys with one hash tag share a shard. `MSETNX`
+  needs all its keys on one shard.
 - **A snapshot is not one instant across shards.** Each shard is saved
   exactly as it was when its thread started the snapshot, but the
   shards do not start at one common instant.

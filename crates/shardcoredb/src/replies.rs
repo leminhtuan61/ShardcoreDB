@@ -32,9 +32,13 @@
 //!   earlier slot of the same connection has used, so replies that keep
 //!   arriving out of order do not allocate.
 //!
-//! A multi-key command occupies a single slot that collects one part per key
-//! and completes when the last part arrives. So does a command about the
-//! whole server (`DBSIZE`, `INFO`), with one part per shard.
+//! A multi-key command occupies a single slot that collects one part per
+//! shard its keys belong to, and completes when the last part arrives. A
+//! part carries the results of all keys of its shard: the elements of an
+//! `MGET` (each tagged with the position of its key, see [`Elements`]), the
+//! number of keys a `DEL` removed or an `EXISTS` found, or whether an `MSET`
+//! stored its pairs. So does a command about the whole server (`DBSIZE`,
+//! `INFO`), with one part per shard.
 //!
 //! # How much output is pending
 //!
@@ -58,12 +62,17 @@ use crate::info::{ShardStats, StatsReply};
 /// The result of one remote operation, as delivered to a [`ReplyQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Body<'a> {
-    /// Encoded reply bytes: a complete reply, or one element of an `MGET`
-    /// reply.
+    /// Encoded reply bytes: a complete reply.
     Bytes(&'a [u8]),
-    /// Whether one key of a multi-key `DEL` or `EXISTS` counts towards the
-    /// reply: it was removed, or it exists.
-    Counted(bool),
+    /// Elements of an `MGET` reply, with the positions of their keys; see
+    /// [`Elements`].
+    Elements(&'a [u8]),
+    /// How many of `keys` keys of one shard count towards the reply of a
+    /// multi-key `DEL` or `EXISTS`: were removed, or exist.
+    Count { found: u32, keys: u32 },
+    /// Whether one shard stored the `keys` pairs it had of an `MSET`:
+    /// `error` is empty if it did, and the error reply if it did not.
+    Status { error: &'a [u8], keys: u32 },
     /// The figures of one shard, for a `DBSIZE` or `INFO`.
     Stats(ShardStats),
 }
@@ -74,8 +83,9 @@ enum Slot {
     Ready(Vec<u8>),
     /// Waiting for the reply of a command executed by another thread.
     Pending,
-    /// An `MGET` collecting one element per key.
+    /// An `MGET` collecting the elements of its keys, shard by shard.
     Mget {
+        /// Keys whose element has not arrived.
         missing: usize,
         /// The elements received so far, in arrival order.
         data: Vec<u8>,
@@ -83,8 +93,11 @@ enum Slot {
         elements: Vec<Range<usize>>,
     },
     /// A multi-key `DEL` or `EXISTS` adding up the keys that each shard
-    /// removed or found.
+    /// removed or found. `missing` counts keys, as for an `MGET`.
     Count { missing: usize, total: i64 },
+    /// An `MSET` waiting for every shard to store its pairs. `missing`
+    /// counts keys; `error` is the first error reply a shard sent, if any.
+    Status { missing: usize, error: Vec<u8> },
     /// A `DBSIZE` or `INFO` adding up the figures of every shard.
     Stats {
         missing: usize,
@@ -92,6 +105,53 @@ enum Slot {
         total: Box<ShardStats>,
         reply: StatsReply,
     },
+}
+
+/// Elements of an `MGET` reply as they travel between threads: for each
+/// key, the position of the key in the command (4 bytes, little-endian),
+/// the length of the element (4 bytes, little-endian) and the element, an
+/// encoded bulk string or null.
+///
+/// Written with [`Elements::begin`] and [`Elements::end`], read by iterating.
+#[derive(Debug, Clone)]
+pub struct Elements<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Elements<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { rest: bytes }
+    }
+
+    /// Starts the element of the key at position `key`; the caller appends
+    /// the element to `out` and then calls [`end`](Self::end) with the
+    /// value returned here.
+    pub fn begin(out: &mut Vec<u8>, key: u32) -> usize {
+        out.extend_from_slice(&key.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.len()
+    }
+
+    /// Ends an element started with [`begin`](Self::begin) at `start`.
+    pub fn end(out: &mut [u8], start: usize) {
+        let len = u32::try_from(out.len() - start).expect("an element of 4 GiB or more");
+        out[start - 4..start].copy_from_slice(&len.to_le_bytes());
+    }
+}
+
+impl<'a> Iterator for Elements<'a> {
+    /// The position of the key and its element.
+    type Item = (u32, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (head, rest) = self.rest.split_first_chunk::<8>()?;
+        let key = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        debug_assert!(len <= rest.len(), "an element runs past its buffer");
+        let (element, rest) = rest.split_at(len.min(rest.len()));
+        self.rest = rest;
+        Some((key, element))
+    }
 }
 
 /// Emptied slot buffers a queue keeps for reuse; see [`ReplyQueue::recycle`].
@@ -254,6 +314,7 @@ impl ReplyQueue {
             match slot {
                 Slot::Ready(reply) => *reply = Vec::new(),
                 Slot::Mget { data, .. } => *data = Vec::new(),
+                Slot::Status { error, .. } => *error = Vec::new(),
                 Slot::Pending | Slot::Count { .. } | Slot::Stats { .. } => {}
             }
         }
@@ -290,8 +351,16 @@ impl ReplyQueue {
         self.open(Slot::Pending, 1)
     }
 
-    /// Opens a slot for an `MGET` of `keys` keys. Part `i` is the element for
-    /// the `i`-th key: an encoded bulk string or null.
+    /// Opens a slot for an `MGET` of `keys` keys. Each part is a
+    /// [`Body::Elements`] with the elements of the keys of one shard: an
+    /// encoded bulk string or null for each, tagged with the position of
+    /// its key in the command.
+    ///
+    /// Like the other slots that gather parts per shard, it counts as one
+    /// outstanding result per key, not per part, both in
+    /// [`outstanding`](Self::outstanding) and in the estimate of
+    /// [`pending_output`](Self::pending_output): how many shards the keys
+    /// are spread over does not change how much output a command makes.
     pub fn mget(&mut self, keys: usize) -> u64 {
         let slot = Slot::Mget {
             missing: keys,
@@ -301,13 +370,24 @@ impl ReplyQueue {
         self.open(slot, keys)
     }
 
-    /// Opens a slot for a `DEL` or `EXISTS` of `keys` keys. Each part says
-    /// whether one key counts (was removed, or exists); the reply is the
-    /// number of parts that do.
+    /// Opens a slot for a `DEL` or `EXISTS` of `keys` keys. Each part is a
+    /// [`Body::Count`] of the keys of one shard that count (were removed, or
+    /// exist); the reply is their sum.
     pub fn count(&mut self, keys: usize) -> u64 {
         let slot = Slot::Count {
             missing: keys,
             total: 0,
+        };
+        self.open(slot, keys)
+    }
+
+    /// Opens a slot for an `MSET` of `keys` pairs. Each part is a
+    /// [`Body::Status`] of the pairs of one shard. The reply is `+OK`, or
+    /// the first error that arrived.
+    pub fn status(&mut self, keys: usize) -> u64 {
+        let slot = Slot::Status {
+            missing: keys,
+            error: Vec::new(),
         };
         self.open(slot, keys)
     }
@@ -324,20 +404,22 @@ impl ReplyQueue {
         self.open(slot, shards)
     }
 
-    /// Appends a slot that waits for `parts` results.
-    fn open(&mut self, slot: Slot, parts: usize) -> u64 {
+    /// Appends a slot that waits for `results` results.
+    fn open(&mut self, slot: Slot, results: usize) -> u64 {
         // The slot that was last until now gets no more replies appended.
         self.held += self.tail_len();
-        self.outstanding += parts;
+        self.outstanding += results;
         self.slots.push_back(slot);
         self.first + (self.slots.len() - 1) as u64
     }
 
-    /// Supplies part `part` of slot `slot`. When that completes the slot and
-    /// every slot before it, their replies move to the ready buffer.
+    /// Supplies one result for slot `slot`: the reply of a command, or the
+    /// part of one shard of a reply that gathers parts. When that completes
+    /// the slot and every slot before it, their replies move to the ready
+    /// buffer.
     ///
     /// A result that does not match an open slot is ignored.
-    pub fn complete(&mut self, slot: u64, part: u32, body: Body<'_>) {
+    pub fn complete(&mut self, slot: u64, body: Body<'_>) {
         let index = slot
             .checked_sub(self.first)
             .and_then(|index| usize::try_from(index).ok());
@@ -361,6 +443,9 @@ impl ReplyQueue {
         } else {
             &mut parked
         };
+        // How many outstanding results this one stands for: one per key of
+        // a part of a multi-key command, else one.
+        let mut results = 1;
         let finished = match (&mut self.slots[index], body) {
             (Slot::Pending, Body::Bytes(reply)) => {
                 if keep {
@@ -374,30 +459,66 @@ impl ReplyQueue {
                     data,
                     elements,
                 },
-                Body::Bytes(element),
-            ) if *missing > 0 && (part as usize) < elements.len() => {
-                *missing -= 1;
-                if keep {
+                Body::Elements(received),
+            ) if *missing > 0 => {
+                results = 0;
+                for (key, element) in Elements::new(received) {
+                    results += 1;
+                    if !keep {
+                        continue;
+                    }
+                    let Some(range) = elements.get_mut(key as usize) else {
+                        debug_assert!(false, "element for key {key} of {}", elements.len());
+                        continue;
+                    };
                     let start = data.len();
                     data.extend_from_slice(element);
-                    elements[part as usize] = start..data.len();
+                    *range = start..data.len();
                     self.held += element.len();
-                    if *missing == 0 {
-                        encode::array_header(out, elements.len());
-                        for element in elements.iter() {
-                            out.extend_from_slice(&data[element.clone()]);
-                        }
-                        // The parts are dropped with the slot, below.
-                        self.held -= data.len();
+                }
+                debug_assert!(results <= *missing, "more elements than keys");
+                *missing = missing.saturating_sub(results);
+                if keep && *missing == 0 {
+                    encode::array_header(out, elements.len());
+                    for element in elements.iter() {
+                        out.extend_from_slice(&data[element.clone()]);
                     }
+                    // The parts are dropped with the slot, below.
+                    self.held -= data.len();
                 }
                 *missing == 0
             }
-            (Slot::Count { missing, total }, Body::Counted(counted)) if *missing > 0 => {
-                *total += i64::from(counted);
-                *missing -= 1;
+            (Slot::Count { missing, total }, Body::Count { found, keys }) if *missing > 0 => {
+                *total += i64::from(found);
+                results = keys as usize;
+                debug_assert!(results <= *missing, "more keys counted than asked for");
+                *missing = missing.saturating_sub(results);
                 if *missing == 0 && keep {
                     encode::integer(out, *total);
+                }
+                *missing == 0
+            }
+            (
+                Slot::Status { missing, error },
+                Body::Status {
+                    error: failed,
+                    keys,
+                },
+            ) if *missing > 0 => {
+                results = keys as usize;
+                debug_assert!(results <= *missing, "more pairs stored than asked for");
+                *missing = missing.saturating_sub(results);
+                if keep && error.is_empty() && !failed.is_empty() {
+                    error.extend_from_slice(failed);
+                    self.held += failed.len();
+                }
+                if *missing == 0 && keep {
+                    if error.is_empty() {
+                        encode::simple_string(out, "OK");
+                    } else {
+                        out.extend_from_slice(error);
+                        self.held -= error.len();
+                    }
                 }
                 *missing == 0
             }
@@ -421,15 +542,20 @@ impl ReplyQueue {
                 return;
             }
         };
-        self.outstanding = self.outstanding.saturating_sub(1);
+        self.outstanding = self.outstanding.saturating_sub(results);
         let size = match body {
-            Body::Bytes(bytes) => bytes.len(),
-            Body::Counted(_) | Body::Stats(_) => 0,
+            Body::Bytes(bytes) | Body::Elements(bytes) => bytes.len(),
+            Body::Status { error, .. } => error.len(),
+            Body::Count { .. } | Body::Stats(_) => 0,
         };
-        // A peak that decays: see `pending_output`.
-        self.estimate = size
-            .max(self.estimate - self.estimate / 8)
-            .max(MIN_RESULT_ESTIMATE);
+        // A peak that decays: see `pending_output`. A part of a multi-key
+        // command counts as that many results of its average size.
+        let size = size / results.max(1);
+        let mut estimate = self.estimate;
+        for _ in 0..results.min(64) {
+            estimate -= estimate / 8;
+        }
+        self.estimate = size.max(estimate).max(MIN_RESULT_ESTIMATE);
         if !finished {
             self.recycle(parked);
             return;
@@ -493,6 +619,10 @@ impl ReplyQueue {
                 Slot::Pending => outstanding += 1,
                 Slot::Mget { missing, data, .. } => {
                     held += data.len();
+                    outstanding += missing;
+                }
+                Slot::Status { missing, error } => {
+                    held += error.len();
                     outstanding += missing;
                 }
                 Slot::Count { missing, .. } | Slot::Stats { missing, .. } => {
@@ -611,6 +741,15 @@ mod tests {
         String::from_utf8(queue.ready_mut().clone()).unwrap()
     }
 
+    /// One element of an `MGET`, for the key at `position`.
+    fn element(position: u32, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let start = Elements::begin(&mut out, position);
+        out.extend_from_slice(bytes);
+        Elements::end(&mut out, start);
+        out
+    }
+
     #[test]
     fn local_replies_go_straight_to_the_output() {
         let mut queue = ReplyQueue::new();
@@ -632,12 +771,12 @@ mod tests {
         queue.local().extend_from_slice(b"+6\r\n");
         assert_eq!(ready(&mut queue), "+0\r\n");
 
-        queue.complete(third, 0, Body::Bytes(b"+5\r\n"));
-        queue.complete(second, 0, Body::Bytes(b"+2\r\n"));
+        queue.complete(third, Body::Bytes(b"+5\r\n"));
+        queue.complete(second, Body::Bytes(b"+2\r\n"));
         assert_eq!(ready(&mut queue), "+0\r\n");
         assert!(!queue.is_settled());
 
-        queue.complete(first, 0, Body::Bytes(b"+1\r\n"));
+        queue.complete(first, Body::Bytes(b"+1\r\n"));
         assert_eq!(
             ready(&mut queue),
             "+0\r\n+1\r\n+2\r\n+3\r\n+4\r\n+5\r\n+6\r\n"
@@ -659,7 +798,7 @@ mod tests {
         let reply = |index: usize| vec![b'a' + (index % 26) as u8; len];
         for (index, &slot) in slots.iter().enumerate().rev() {
             assert_eq!(queue.recount(), (queue.buffered(), queue.outstanding()));
-            queue.complete(slot, 0, Body::Bytes(&reply(index)));
+            queue.complete(slot, Body::Bytes(&reply(index)));
         }
         assert!(queue.is_settled());
         assert_eq!(queue.recount(), (0, 0));
@@ -685,7 +824,7 @@ mod tests {
         let slot = queue.pending();
         queue.local().extend_from_slice(b"+local\r\n");
         assert_eq!(queue.spare_buffers(), 6);
-        queue.complete(slot, 0, Body::Bytes(b"+remote\r\n"));
+        queue.complete(slot, Body::Bytes(b"+remote\r\n"));
         assert_eq!(ready(&mut queue), "+remote\r\n+local\r\n");
         assert_eq!(queue.spare_buffers(), 7);
     }
@@ -717,12 +856,12 @@ mod tests {
         let blocker = queue.pending();
         let mget = queue.mget(2);
         let count = queue.count(2);
-        queue.complete(count, 1, Body::Counted(true));
-        queue.complete(mget, 1, Body::Bytes(b"$1\r\nb\r\n"));
-        queue.complete(count, 0, Body::Counted(true));
-        queue.complete(mget, 0, Body::Bytes(b"$1\r\na\r\n"));
+        queue.complete(count, Body::Count { found: 1, keys: 1 });
+        queue.complete(mget, Body::Elements(&element(1, b"$1\r\nb\r\n")));
+        queue.complete(count, Body::Count { found: 1, keys: 1 });
+        queue.complete(mget, Body::Elements(&element(0, b"$1\r\na\r\n")));
         assert_eq!(queue.recount(), (queue.buffered(), queue.outstanding()));
-        queue.complete(blocker, 0, Body::Bytes(b"+x\r\n"));
+        queue.complete(blocker, Body::Bytes(b"+x\r\n"));
         assert_eq!(
             ready(&mut queue),
             "+x\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n:2\r\n"
@@ -735,11 +874,11 @@ mod tests {
         let mut queue = ReplyQueue::new();
         out_of_order_round(&mut queue, 8, 70);
         let slots = [queue.pending(), queue.pending(), queue.pending()];
-        queue.complete(slots[2], 0, Body::Bytes(b"+c\r\n"));
+        queue.complete(slots[2], Body::Bytes(b"+c\r\n"));
         queue.abandon();
         assert_eq!(queue.spare_buffers(), 0);
-        queue.complete(slots[1], 0, Body::Bytes(b"+b\r\n"));
-        queue.complete(slots[0], 0, Body::Bytes(b"+a\r\n"));
+        queue.complete(slots[1], Body::Bytes(b"+b\r\n"));
+        queue.complete(slots[0], Body::Bytes(b"+a\r\n"));
         assert!(queue.is_settled());
         assert_eq!(queue.buffered(), 0);
         assert_eq!(queue.spare_buffers(), 0);
@@ -757,16 +896,16 @@ mod tests {
         let slots: Vec<u64> = (0..6).map(|_| queue.pending()).collect();
         queue.local().extend_from_slice(b"+last\r\n");
         for &slot in &[slots[0], slots[3]] {
-            queue.complete(slot, 0, Body::Bytes(b"+a\r\n"));
+            queue.complete(slot, Body::Bytes(b"+a\r\n"));
         }
         assert_eq!(ready(&mut queue), "+a\r\n");
         assert!(queue.hold_back());
         for &slot in &[slots[1], slots[4]] {
-            queue.complete(slot, 0, Body::Bytes(b"+b\r\n"));
+            queue.complete(slot, Body::Bytes(b"+b\r\n"));
         }
         assert!(queue.hold_back());
         for &slot in &[slots[5], slots[2]] {
-            queue.complete(slot, 0, Body::Bytes(b"+c\r\n"));
+            queue.complete(slot, Body::Bytes(b"+c\r\n"));
         }
         // Complete: sent in one go.
         assert!(!queue.hold_back());
@@ -780,15 +919,15 @@ mod tests {
     fn later_requests_do_not_prolong_the_wait() {
         let mut queue = ReplyQueue::new();
         let first = [queue.pending(), queue.pending()];
-        queue.complete(first[0], 0, Body::Bytes(b"+1\r\n"));
+        queue.complete(first[0], Body::Bytes(b"+1\r\n"));
         assert!(queue.hold_back());
 
         // More requests arrive while the first two are being waited for.
         let second = [queue.pending(), queue.pending()];
         assert!(queue.hold_back());
-        queue.complete(second[0], 0, Body::Bytes(b"+3\r\n"));
+        queue.complete(second[0], Body::Bytes(b"+3\r\n"));
         assert!(queue.hold_back());
-        queue.complete(first[1], 0, Body::Bytes(b"+2\r\n"));
+        queue.complete(first[1], Body::Bytes(b"+2\r\n"));
         // The first two are answered, and what else is ready goes with
         // them, although the fourth reply is still missing.
         assert!(!queue.hold_back());
@@ -797,7 +936,7 @@ mod tests {
 
         // Nothing is ready, so nothing is held back; when the rest arrives
         // it is complete.
-        queue.complete(second[1], 0, Body::Bytes(b"+4\r\n"));
+        queue.complete(second[1], Body::Bytes(b"+4\r\n"));
         assert!(!queue.hold_back());
         assert_eq!(ready(&mut queue), "+4\r\n");
     }
@@ -806,16 +945,16 @@ mod tests {
     fn a_wait_can_be_ended_by_the_caller() {
         let mut queue = ReplyQueue::new();
         let slots = [queue.pending(), queue.pending(), queue.pending()];
-        queue.complete(slots[0], 0, Body::Bytes(b"+1\r\n"));
+        queue.complete(slots[0], Body::Bytes(b"+1\r\n"));
         assert!(queue.hold_back());
         assert!(queue.hold_back());
         // The caller has waited long enough and sends what there is.
         queue.send_now();
         queue.ready_mut().clear();
         // What becomes ready next waits for the rest again.
-        queue.complete(slots[1], 0, Body::Bytes(b"+2\r\n"));
+        queue.complete(slots[1], Body::Bytes(b"+2\r\n"));
         assert!(queue.hold_back());
-        queue.complete(slots[2], 0, Body::Bytes(b"+3\r\n"));
+        queue.complete(slots[2], Body::Bytes(b"+3\r\n"));
         assert!(!queue.hold_back());
         assert_eq!(ready(&mut queue), "+2\r\n+3\r\n");
         assert!(queue.is_settled());
@@ -826,11 +965,11 @@ mod tests {
         let mut queue = ReplyQueue::new();
         let a = queue.pending();
         let b = queue.pending();
-        queue.complete(a, 0, Body::Bytes(b"a"));
+        queue.complete(a, Body::Bytes(b"a"));
         let c = queue.pending();
         assert_eq!((a, b, c), (0, 1, 2));
-        queue.complete(c, 0, Body::Bytes(b"c"));
-        queue.complete(b, 0, Body::Bytes(b"b"));
+        queue.complete(c, Body::Bytes(b"c"));
+        queue.complete(b, Body::Bytes(b"b"));
         assert_eq!(ready(&mut queue), "abc");
         assert_eq!(queue.pending(), 3);
     }
@@ -840,14 +979,14 @@ mod tests {
         let mut queue = ReplyQueue::new();
         let blocker = queue.pending();
         let mget = queue.mget(4);
-        queue.complete(mget, 2, Body::Bytes(b"$1\r\nc\r\n"));
-        queue.complete(mget, 0, Body::Bytes(b"$1\r\na\r\n"));
-        queue.complete(mget, 3, Body::Bytes(b"$-1\r\n"));
+        queue.complete(mget, Body::Elements(&element(2, b"$1\r\nc\r\n")));
+        queue.complete(mget, Body::Elements(&element(0, b"$1\r\na\r\n")));
+        queue.complete(mget, Body::Elements(&element(3, b"$-1\r\n")));
         queue.local().extend_from_slice(b"+after\r\n");
-        queue.complete(mget, 1, Body::Bytes(b"$0\r\n\r\n"));
+        queue.complete(mget, Body::Elements(&element(1, b"$0\r\n\r\n")));
         assert_eq!(ready(&mut queue), "");
 
-        queue.complete(blocker, 0, Body::Bytes(b"+first\r\n"));
+        queue.complete(blocker, Body::Bytes(b"+first\r\n"));
         assert_eq!(
             ready(&mut queue),
             "+first\r\n*4\r\n$1\r\na\r\n$0\r\n\r\n$1\r\nc\r\n$-1\r\n+after\r\n"
@@ -856,13 +995,75 @@ mod tests {
     }
 
     #[test]
+    fn one_part_carries_the_elements_of_all_keys_of_a_shard() {
+        let mut queue = ReplyQueue::new();
+        let blocker = queue.pending();
+        let mget = queue.mget(5);
+        let mut first = element(4, b"$1\r\ne\r\n");
+        first.extend(element(0, b"$1\r\na\r\n"));
+        first.extend(element(2, b"$-1\r\n"));
+        let mut second = element(1, b"$0\r\n\r\n");
+        second.extend(element(3, &[b'x'; 300]));
+        let parsed: Vec<(u32, usize)> = Elements::new(&second)
+            .map(|(key, element)| (key, element.len()))
+            .collect();
+        assert_eq!(parsed, [(1, 6), (3, 300)]);
+
+        queue.complete(mget, Body::Elements(&first));
+        check(&queue);
+        // The blocker and the two keys of the second part.
+        assert_eq!(queue.outstanding(), 3);
+        queue.complete(mget, Body::Elements(&second));
+        check(&queue);
+        assert_eq!(ready(&mut queue), "");
+        queue.complete(blocker, Body::Bytes(b"+first\r\n"));
+        let expected = format!(
+            "+first\r\n*5\r\n$1\r\na\r\n$0\r\n\r\n$-1\r\n{}$1\r\ne\r\n",
+            "x".repeat(300)
+        );
+        assert_eq!(ready(&mut queue), expected);
+        assert!(queue.is_settled());
+        assert_eq!(queue.recount(), (0, 0));
+    }
+
+    #[test]
+    fn a_status_is_ok_unless_a_shard_failed() {
+        let mut queue = ReplyQueue::new();
+        let blocker = queue.pending();
+        let fine = queue.status(3);
+        let failed = queue.status(3);
+        queue.complete(
+            fine,
+            Body::Status {
+                error: b"",
+                keys: 2,
+            },
+        );
+        queue.complete(
+            fine,
+            Body::Status {
+                error: b"",
+                keys: 1,
+            },
+        );
+        for error in [&b""[..], b"-OOM first\r\n", b"-OOM second\r\n"] {
+            queue.complete(failed, Body::Status { error, keys: 1 });
+            check(&queue);
+        }
+        queue.complete(blocker, Body::Bytes(b"+x\r\n"));
+        assert_eq!(ready(&mut queue), "+x\r\n+OK\r\n-OOM first\r\n");
+        assert_eq!(queue.recount(), (0, 0));
+        assert_eq!(queue.buffered(), "+x\r\n+OK\r\n-OOM first\r\n".len());
+    }
+
+    #[test]
     fn a_count_adds_up_its_parts() {
         let mut queue = ReplyQueue::new();
         let del = queue.count(3);
-        queue.complete(del, 1, Body::Counted(true));
-        queue.complete(del, 0, Body::Counted(false));
+        queue.complete(del, Body::Count { found: 1, keys: 1 });
+        queue.complete(del, Body::Count { found: 0, keys: 1 });
         assert_eq!(ready(&mut queue), "");
-        queue.complete(del, 2, Body::Counted(true));
+        queue.complete(del, Body::Count { found: 1, keys: 1 });
         assert_eq!(ready(&mut queue), ":2\r\n");
         assert!(queue.is_settled());
     }
@@ -877,10 +1078,10 @@ mod tests {
                 keys,
                 ..ShardStats::default()
             };
-            queue.complete(dbsize, 0, Body::Stats(stats));
+            queue.complete(dbsize, Body::Stats(stats));
         }
         assert_eq!(ready(&mut queue), "");
-        queue.complete(blocker, 0, Body::Bytes(b"+first\r\n"));
+        queue.complete(blocker, Body::Bytes(b"+first\r\n"));
         assert_eq!(ready(&mut queue), "+first\r\n:42\r\n");
         assert!(queue.is_settled());
     }
@@ -890,8 +1091,8 @@ mod tests {
         let mut queue = ReplyQueue::new();
         let mget = queue.mget(1);
         let del = queue.count(1);
-        queue.complete(del, 0, Body::Counted(true));
-        queue.complete(mget, 0, Body::Bytes(b"$-1\r\n"));
+        queue.complete(del, Body::Count { found: 1, keys: 1 });
+        queue.complete(mget, Body::Elements(&element(0, b"$-1\r\n")));
         assert_eq!(ready(&mut queue), "*1\r\n$-1\r\n:1\r\n");
     }
 
@@ -922,14 +1123,14 @@ mod tests {
         let last = queue.pending();
         assert_eq!((queue.buffered(), queue.outstanding()), (20, 7));
 
-        queue.complete(mget, 1, Body::Bytes(b"$1\r\nx\r\n"));
+        queue.complete(mget, Body::Elements(&element(1, b"$1\r\nx\r\n")));
         check(&queue);
         assert_eq!((queue.buffered(), queue.outstanding()), (27, 6));
         // A slot in the middle that becomes ready, and the last one.
-        queue.complete(count, 0, Body::Counted(true));
-        queue.complete(count, 1, Body::Counted(true));
+        queue.complete(count, Body::Count { found: 1, keys: 1 });
+        queue.complete(count, Body::Count { found: 1, keys: 1 });
         check(&queue);
-        queue.complete(last, 0, Body::Bytes(b"+last\r\n"));
+        queue.complete(last, Body::Bytes(b"+last\r\n"));
         check(&queue);
         assert_eq!((queue.buffered(), queue.outstanding()), (27 + 4 + 7, 3));
         // Replies appended behind a slot that became ready while last.
@@ -938,10 +1139,10 @@ mod tests {
         let tail = queue.pending();
         check(&queue);
 
-        queue.complete(mget, 0, Body::Bytes(b"$-1\r\n"));
-        queue.complete(mget, 2, Body::Bytes(b"$-1\r\n"));
+        queue.complete(mget, Body::Elements(&element(0, b"$-1\r\n")));
+        queue.complete(mget, Body::Elements(&element(2, b"$-1\r\n")));
         check(&queue);
-        queue.complete(first, 0, Body::Bytes(b"+first\r\n"));
+        queue.complete(first, Body::Bytes(b"+first\r\n"));
         check(&queue);
         assert_eq!(queue.outstanding(), 1);
         let ready = ready(&mut queue);
@@ -951,7 +1152,7 @@ mod tests {
              +last\r\n+d\r\n"
         );
         assert_eq!(queue.buffered(), ready.len());
-        queue.complete(tail, 0, Body::Bytes(b"+tail\r\n"));
+        queue.complete(tail, Body::Bytes(b"+tail\r\n"));
         check(&queue);
         assert!(queue.is_settled());
         assert_eq!(queue.buffered(), ready.len() + 7);
@@ -965,18 +1166,18 @@ mod tests {
         let b = queue.pending();
         assert_eq!(queue.pending_output(), 2000);
         // A larger result raises the estimate at once.
-        queue.complete(a, 0, Body::Bytes(&[b'x'; 5000]));
+        queue.complete(a, Body::Bytes(&[b'x'; 5000]));
         queue.ready_mut().clear();
         assert_eq!(queue.pending_output(), 5000);
         // Smaller ones lower it step by step, down to the minimum.
-        queue.complete(b, 0, Body::Bytes(b"+OK\r\n"));
+        queue.complete(b, Body::Bytes(b"+OK\r\n"));
         queue.ready_mut().clear();
         let c = queue.pending();
         assert_eq!(queue.pending_output(), 5000 - 5000 / 8);
-        queue.complete(c, 0, Body::Bytes(b"+OK\r\n"));
+        queue.complete(c, Body::Bytes(b"+OK\r\n"));
         for _ in 0..100 {
             let slot = queue.count(1);
-            queue.complete(slot, 0, Body::Counted(true));
+            queue.complete(slot, Body::Count { found: 1, keys: 1 });
         }
         queue.ready_mut().clear();
         queue.mget(3);
@@ -993,8 +1194,8 @@ mod tests {
         let mget = queue.mget(2);
         let count = queue.count(2);
         let stats = queue.stats(2, StatsReply::Dbsize);
-        queue.complete(mget, 0, Body::Bytes(b"$1\r\nx\r\n"));
-        queue.complete(count, 1, Body::Counted(true));
+        queue.complete(mget, Body::Elements(&element(0, b"$1\r\nx\r\n")));
+        queue.complete(count, Body::Count { found: 1, keys: 1 });
         queue.local().extend_from_slice(b"+tail\r\n");
 
         queue.abandon();
@@ -1003,13 +1204,13 @@ mod tests {
         check(&queue);
         assert!(!queue.is_settled());
 
-        queue.complete(stats, 0, Body::Stats(ShardStats::default()));
-        queue.complete(stats, 1, Body::Stats(ShardStats::default()));
-        queue.complete(mget, 1, Body::Bytes(&[b'y'; 1000]));
-        queue.complete(count, 0, Body::Counted(true));
+        queue.complete(stats, Body::Stats(ShardStats::default()));
+        queue.complete(stats, Body::Stats(ShardStats::default()));
+        queue.complete(mget, Body::Elements(&element(1, &[b'y'; 1000])));
+        queue.complete(count, Body::Count { found: 1, keys: 1 });
         check(&queue);
         assert!(!queue.is_settled());
-        queue.complete(first, 0, Body::Bytes(&[b'z'; 1000]));
+        queue.complete(first, Body::Bytes(&[b'z'; 1000]));
         check(&queue);
         assert!(queue.is_settled());
         assert_eq!((queue.buffered(), queue.outstanding()), (0, 0));
@@ -1029,7 +1230,7 @@ mod tests {
         let mut queue = ReplyQueue::with_estimate(limits.initial_estimate());
         let slot = queue.pending();
         assert!(limits.is_over(&queue, 0));
-        queue.complete(slot, 0, Body::Bytes(b"+OK\r\n"));
+        queue.complete(slot, Body::Bytes(b"+OK\r\n"));
         queue.ready_mut().clear();
         // ...and more and more as they turn out to be small.
         let mut window = 1;
@@ -1041,7 +1242,7 @@ mod tests {
             assert!(slots.len() >= window);
             window = slots.len();
             for slot in slots {
-                queue.complete(slot, 0, Body::Bytes(b"+OK\r\n"));
+                queue.complete(slot, Body::Bytes(b"+OK\r\n"));
             }
             queue.ready_mut().clear();
         }
@@ -1076,16 +1277,16 @@ mod tests {
         let mut queue = ReplyQueue::new();
         let slots: Vec<u64> = (0..4).map(|_| queue.pending()).collect();
         assert!(few.is_over(&queue, 0));
-        queue.complete(slots[3], 0, Body::Bytes(b"+OK\r\n"));
+        queue.complete(slots[3], Body::Bytes(b"+OK\r\n"));
         assert!(!few.is_over(&queue, 0) && !few.is_under(&queue, 0));
-        queue.complete(slots[1], 0, Body::Bytes(b"+OK\r\n"));
+        queue.complete(slots[1], Body::Bytes(b"+OK\r\n"));
         assert!(few.is_under(&queue, 0));
 
         // The hard limit is about replies that exist.
         let mut queue = ReplyQueue::with_estimate(1 << 20);
         let slot = queue.pending();
         assert!(limits.is_over(&queue, 0) && !limits.is_exceeded(&queue, 0));
-        queue.complete(slot, 0, Body::Bytes(&[b'x'; 5000]));
+        queue.complete(slot, Body::Bytes(&[b'x'; 5000]));
         assert!(!limits.is_exceeded(&queue, 0) && limits.is_exceeded(&queue, 1));
 
         // No limits.

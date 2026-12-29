@@ -3,8 +3,6 @@
 //! Every function appends to a `Vec<u8>` and performs no allocation of its own beyond
 //! growing that vector.
 
-use std::io::Write;
-
 /// Appends a simple string: `+OK\r\n`.
 ///
 /// Simple strings cannot contain line breaks, so any `\r` or `\n` in `text` is written as a
@@ -27,13 +25,16 @@ pub fn error(out: &mut Vec<u8>, message: &str) {
 /// Appends an integer: `:42\r\n`.
 pub fn integer(out: &mut Vec<u8>, value: i64) {
     out.push(b':');
-    push_number(out, value);
+    if value < 0 {
+        out.push(b'-');
+    }
+    push_number(out, value.unsigned_abs());
 }
 
 /// Appends a bulk string: `$5\r\nhello\r\n`. Binary safe.
 pub fn bulk_string(out: &mut Vec<u8>, data: &[u8]) {
     out.push(b'$');
-    push_number(out, data.len());
+    push_number(out, data.len() as u64);
     out.extend_from_slice(data);
     out.extend_from_slice(b"\r\n");
 }
@@ -47,7 +48,7 @@ pub fn null(out: &mut Vec<u8>) {
 /// which may themselves be arrays.
 pub fn array_header(out: &mut Vec<u8>, len: usize) {
     out.push(b'*');
-    push_number(out, len);
+    push_number(out, len as u64);
 }
 
 /// Appends the null array, `*-1\r\n`.
@@ -77,8 +78,21 @@ fn push_line(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(b"\r\n");
 }
 
-fn push_number(out: &mut Vec<u8>, value: impl std::fmt::Display) {
-    write!(out, "{value}\r\n").expect("writing to a Vec cannot fail");
+/// Appends `value` in decimal and `\r\n`. Written out by hand: every bulk string and array
+/// header has a length, and going through `core::fmt` for it showed up in profiles.
+fn push_number(out: &mut Vec<u8>, mut value: u64) {
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[start..]);
+    out.extend_from_slice(b"\r\n");
 }
 
 #[cfg(test)]
@@ -127,6 +141,22 @@ mod tests {
             encoded(|out| integer(out, i64::MIN)),
             b":-9223372036854775808\r\n"
         );
+    }
+
+    #[test]
+    fn numbers_are_written_as_decimal() {
+        let mut values: Vec<i64> = (-1100..1100).collect();
+        for power in 1..19 {
+            let p = 10i64.pow(power);
+            values.extend([p - 1, p, p + 1, -p + 1, -p, -p - 1]);
+        }
+        for value in values {
+            assert_eq!(
+                encoded(|out| integer(out, value)),
+                format!(":{value}\r\n").as_bytes()
+            );
+        }
+        assert_eq!(encoded(|out| array_header(out, 1234567)), b"*1234567\r\n");
     }
 
     #[test]

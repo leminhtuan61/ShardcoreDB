@@ -720,7 +720,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
-    use crate::dispatch::SHARD_SEED;
+    use crate::dispatch::{SHARD_LAYOUT, SHARD_SEED};
 
     /// A directory of its own for one test, removed when dropped.
     struct TempDir(PathBuf);
@@ -793,7 +793,7 @@ mod tests {
                 &manifest,
                 shard,
                 shards,
-                SHARD_SEED,
+                SHARD_LAYOUT,
                 now_ms,
                 |key, value, deadline| {
                     assert_eq!(shard_of(key, shards), shard);
@@ -809,7 +809,7 @@ mod tests {
         write_snapshot(
             dir,
             7,
-            SHARD_SEED,
+            SHARD_LAYOUT,
             NOW,
             &by_shard(entries, shards),
             block_len,
@@ -868,8 +868,38 @@ mod tests {
         // all to the wrong one.
         let mut shards = by_shard(&entries, 2);
         shards.swap(0, 1);
-        write_snapshot(&dir.0, 1, SHARD_SEED ^ 1, NOW, &shards, 1_000).unwrap();
+        write_snapshot(&dir.0, 1, SHARD_LAYOUT ^ 1, NOW, &shards, 1_000).unwrap();
         assert_eq!(load(&dir.0, 2, NOW).unwrap(), image(&entries));
+    }
+
+    #[test]
+    fn a_snapshot_from_before_hash_tags_puts_tagged_keys_where_they_belong_now() {
+        // A server without hash tags placed every key by its whole name and
+        // wrote its own hash seed into the manifest.
+        let mut entries = entries(400);
+        for i in 0..200 {
+            let key = format!("{{user:{}}}:field:{i}", i % 9).into_bytes();
+            entries.push((key, format!("tagged-{i}").into_bytes(), None));
+        }
+        let old_shard_of = |key: &[u8], shards: usize| {
+            (xxhash_rust::xxh3::xxh3_64_with_seed(key, SHARD_SEED) % shards as u64) as usize
+        };
+        for shards in [2, 3, 4] {
+            let mut files = vec![Vec::new(); shards];
+            for entry in &entries {
+                files[old_shard_of(&entry.0, shards)].push(entry.clone());
+            }
+            // Some tagged keys move: the test would prove nothing otherwise.
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| old_shard_of(&entry.0, shards) != shard_of(&entry.0, shards))
+            );
+            let dir = TempDir::new("pretag");
+            write_snapshot(&dir.0, 3, SHARD_SEED, NOW, &files, 1_000).unwrap();
+            // `load` checks that every key reaches the shard that owns it now.
+            assert_eq!(load(&dir.0, shards, NOW).unwrap(), image(&entries));
+        }
     }
 
     #[test]
@@ -882,9 +912,17 @@ mod tests {
         let mut loaded = Loaded::default();
         let mut live = Image::new();
         for shard in 0..2 {
-            let part = load_shard(&dir.0, &manifest, shard, 2, SHARD_SEED, later, |k, v, d| {
-                live.insert(k.to_vec(), (v.to_vec(), d));
-            })
+            let part = load_shard(
+                &dir.0,
+                &manifest,
+                shard,
+                2,
+                SHARD_LAYOUT,
+                later,
+                |k, v, d| {
+                    live.insert(k.to_vec(), (v.to_vec(), d));
+                },
+            )
             .unwrap();
             loaded.keys += part.keys;
             loaded.expired += part.expired;
