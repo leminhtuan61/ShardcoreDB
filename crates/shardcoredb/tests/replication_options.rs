@@ -254,12 +254,8 @@ Options:
     fn a_server_without_peers_starts_as_before() {
         let dir = TempDir::new();
         fs::create_dir(dir.data()).unwrap();
-        let args = [
-            "--threads",
-            "2",
-            "--snapshot-dir",
-            dir.data().to_str().unwrap(),
-        ];
+        let data = dir.data();
+        let args = ["--threads", "2", "--snapshot-dir", data.to_str().unwrap()];
         let Some(server) = Server::start(&args) else {
             return;
         };
