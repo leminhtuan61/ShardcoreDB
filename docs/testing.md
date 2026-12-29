@@ -29,6 +29,31 @@ across a restart: acknowledged writes survive `SIGKILL` under load, a log cut at
 its last record loses that record only, a log damaged in a part that had been synced is
 refused with the file and the offset, a log that cannot be written stops the server, and
 a data directory of other settings is refused.
+`crates/shardcoredb/tests/replicated_snapshots.rs` holds those of its snapshots: a write
+load of a hundred segments keeps the log files and the resident memory bounded; a server
+that ends in the middle of a snapshot, between the rename of the file and the sync of its
+directory, or at any file operation of cutting the log and removing its old files has
+every acknowledged write after a restart and goes on from there; a restart executes the
+log behind the last snapshot and no more; a snapshot under load does not stop the thread
+(the longest iteration of its loop is measured), also when it has more to write than the
+disk takes, which holds the log back and never the thread; and `BGSAVE`, `SAVE` and
+`LASTSAVE`. For the kills the server ends itself: started with
+`SHARDCOREDB_KILL_AT=<place>[:<n>]` in its environment it sends itself `SIGKILL` the `n`th
+time it is about to start the file operation of that name (`snapshot-syncdir`,
+`log-cut-write`, `log-remove-remove`, ...; see `crates/shardcoredb/src/killpoint.rs`). A
+signal from outside does not hit the moment between two file operations on purpose. The
+variable has no effect unless it is set, and is not an option of the server.
+
+`crates/shardcoredb/tests/replicated_transfer.rs` is about snapshots that travel between
+three nodes: a node that was down while the other two wrote more than their logs keep is
+sent the snapshot of each shard, and is then made the only node that has the newest
+writes, so that everything read afterwards is read from what it was sent. The same with
+that node ending itself while a snapshot arrives, before its file is synced, before it is
+renamed, between the rename and the sync of the directory, and before its log has the
+mark of the snapshot (`install-chunk`, `install-sync`, `install-rename`,
+`install-syncdir`, `log-cut-create`), and with the leader ending itself in the middle of
+sending (`send-chunk`).
+
 `crates/shardcoredb/tests/replicated_rules.rs` holds the tests of what keeps the copies of a
 replicated shard the same, without threads or I/O and on every platform: a shard with a
 memory limit takes random commands, and copies started from its log, with other expiry

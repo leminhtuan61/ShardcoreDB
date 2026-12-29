@@ -25,7 +25,7 @@ mod common;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU16, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -142,18 +142,26 @@ fn probe() -> Vec<String> {
     args
 }
 
-/// The first of `threads` consecutive ports that are free now.
-fn free_ports(threads: u16) -> u16 {
+/// The first of `count` consecutive ports that are free now. They are
+/// taken below the range from which the kernel gives a port to whoever
+/// asks for any (the servers of the tests that run at the same time, and
+/// every connection they make), so that none of those takes one between
+/// here and the start of the node; each call gets a range of its own.
+fn free_ports(count: u16) -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    const RANGES: u16 = 4096;
     loop {
-        let first = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = first.local_addr().unwrap().port();
-        let Some(last) = port.checked_add(threads) else {
-            continue;
-        };
-        let rest: Vec<_> = (port + 1..last)
+        let slot = NEXT.fetch_add(1, Ordering::Relaxed);
+        // Another test binary that runs at the same time begins elsewhere.
+        let range = (std::process::id() as u16)
+            .wrapping_mul(61)
+            .wrapping_add(slot)
+            % RANGES;
+        let port = 10_000 + range * count;
+        let all: Vec<_> = (port..port + count)
             .map(|port| TcpListener::bind(("127.0.0.1", port)))
             .collect();
-        if rest.iter().all(Result::is_ok) {
+        if all.iter().all(Result::is_ok) {
             return port;
         }
     }

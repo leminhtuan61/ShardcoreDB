@@ -88,7 +88,7 @@ check "32" DEL "${keys[@]}" multi:missing multi:1
 check "0" DBSIZE
 check $'# Keyspace\r' INFO keyspace
 if [[ "${SHARDCOREDB_REPLICATED:-0}" == 1 ]]; then
-  check "ERR snapshots are not available in replicated mode yet: a server started with --peers keeps its data in the logs of its data directory" BGSAVE
+  check "Background saving started" BGSAVE
 else
   check "ERR snapshots are disabled: the server was started without --snapshot-dir" BGSAVE
 fi

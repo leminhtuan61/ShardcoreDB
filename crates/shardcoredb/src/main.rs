@@ -56,11 +56,12 @@ Options:
 Replication (--peers names every node of the cluster, this one included. The
 server keeps every shard in a log in the data directory, replicates it to the
 other nodes, answers a write once a majority of the nodes has it in its log,
-and restores the shards from the logs when it starts. One node serves clients
-at a time; the others answer -READONLY with the id of that node, or -TRYAGAIN
+snapshots each shard on its own to cut its log short, and restores the shards
+from their snapshots and logs when it starts. A node that is too far behind
+for the logs of the others is sent a snapshot. One node serves clients at a
+time; the others answer -READONLY with the id of that node, or -TRYAGAIN
 while they know none. With --peers naming this node alone it is a cluster of
-one. A build without the 'replication' feature refuses --peers. BGSAVE and
-SAVE answer with an error):
+one. A build without the 'replication' feature refuses --peers):
       --peers <ID>=<HOST>:<PORT>,...
                                  Every node of the cluster, this one included, each
                                  with the first port of its peer port range: thread i
@@ -82,8 +83,8 @@ SAVE answer with an error):
       --raft-heartbeat-ticks <N> Ticks between the heartbeats of a leader [default: 1]
       --raft-snapshot-bytes <BYTES>
                                  Bytes of log after which a shard writes a snapshot
-                                 [default: chosen by the server]. Without effect yet:
-                                 no snapshots are taken
+                                 and cuts its log short behind it; BGSAVE and SAVE ask
+                                 every shard for one at once [default: 67108864]
 
   -h, --help                     Print this help
   -V, --version                  Print the version

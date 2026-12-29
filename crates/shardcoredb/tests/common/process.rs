@@ -111,17 +111,56 @@ impl Server {
         let node = node_args(data_dir);
         let mut args: Vec<&str> = node.iter().map(String::as_str).collect();
         args.extend_from_slice(extra_args);
-        Self::spawn_with(&args, None, None)
+        Self::spawn_with(&args, None, None, &[])
+    }
+
+    /// Like [`start_node`](Self::start_node), with the variables `envs` in
+    /// the server's environment and, with `log`, its error output written
+    /// to that file.
+    pub fn start_node_with(
+        data_dir: &Path,
+        extra_args: &[&str],
+        envs: &[(&str, &str)],
+        log: Option<&Path>,
+    ) -> Option<Self> {
+        let node = node_args(data_dir);
+        let mut args: Vec<&str> = node.iter().map(String::as_str).collect();
+        args.extend_from_slice(extra_args);
+        let log = log.map(|log| File::create(log).expect("create the log file"));
+        Self::spawn_with(&args, log, None, envs)
     }
 
     /// Like [`start`](Self::start), with the server's error output written
     /// to the file `log` instead of this process's error output.
     pub fn start_logging_to(extra_args: &[&str], log: &Path) -> Option<Self> {
+        let file = File::create(log).expect("create the log file");
+        Self::try_start(extra_args, Some(file)).unwrap_or_else(|status| {
+            // A server that does not start says why in that file.
+            let said = std::fs::read_to_string(log).unwrap_or_default();
+            panic!("the server failed to start: {status}: {said}")
+        })
+    }
+
+    /// Like [`start_logging_to`](Self::start_logging_to) for a server whose
+    /// options say all there is to say, with the variables `envs` in its
+    /// environment. `Err` with how it ended if the server ends before it
+    /// has said where it listens, which a test that has it end itself
+    /// expects.
+    pub fn start_logging_with(
+        extra_args: &[&str],
+        envs: &[(&str, &str)],
+        log: &Path,
+    ) -> Result<Option<Self>, ExitStatus> {
         let log = File::create(log).expect("create the log file");
-        Self::spawn(extra_args, Some(log))
+        Self::try_spawn(extra_args, Some(log), None, envs)
     }
 
     fn spawn(extra_args: &[&str], log: Option<File>) -> Option<Self> {
+        Self::try_start(extra_args, log)
+            .unwrap_or_else(|status| panic!("the server failed to start: {status}"))
+    }
+
+    fn try_start(extra_args: &[&str], log: Option<File>) -> Result<Option<Self>, ExitStatus> {
         // What a replicated server refuses to be started with, and the
         // memory limit: see the module documentation.
         let alone = |args: &[&str]| {
@@ -130,24 +169,36 @@ impl Server {
                 || args.windows(2).any(|pair| pair == ["--hot-keys", "on"])
         };
         if !replicated() || alone(extra_args) {
-            return Self::spawn_with(extra_args, log, None);
+            return Self::try_spawn(extra_args, log, None, &[]);
         }
         let data_dir = TempDir::new("node");
         let node = node_args(data_dir.path());
         let mut args: Vec<&str> = node.iter().map(String::as_str).collect();
         args.extend_from_slice(extra_args);
-        Self::spawn_with(&args, log, Some(data_dir))
+        Self::try_spawn(&args, log, Some(data_dir), &[])
     }
 
     fn spawn_with(
         extra_args: &[&str],
         log: Option<File>,
         data_dir: Option<TempDir>,
+        envs: &[(&str, &str)],
     ) -> Option<Self> {
+        Self::try_spawn(extra_args, log, data_dir, envs)
+            .unwrap_or_else(|status| panic!("the server failed to start: {status}"))
+    }
+
+    fn try_spawn(
+        extra_args: &[&str],
+        log: Option<File>,
+        data_dir: Option<TempDir>,
+        envs: &[(&str, &str)],
+    ) -> Result<Option<Self>, ExitStatus> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_shardcoredb"));
         command
             .args(["--port", "0"])
             .args(extra_args)
+            .envs(envs.iter().copied())
             .stdout(Stdio::piped());
         if let Some(log) = log {
             command.stderr(log);
@@ -163,9 +214,9 @@ impl Server {
                 && std::env::var_os("SHARDCOREDB_REQUIRE_IO_URING").is_none()
             {
                 eprintln!("SKIPPED: io_uring is not available in this environment");
-                return None;
+                return Ok(None);
             }
-            panic!("the server failed to start: {status}");
+            return Err(status);
         }
         let addr = line
             .trim()
@@ -173,12 +224,12 @@ impl Server {
             .next()
             .and_then(|addr| addr.parse().ok())
             .unwrap_or_else(|| panic!("unexpected startup line: {line:?}"));
-        Some(Self {
+        Ok(Some(Self {
             child,
             addr,
             exit_expected: false,
             _data_dir: data_dir,
-        })
+        }))
     }
 
     pub fn connect(&self) -> TcpStream {
@@ -225,6 +276,19 @@ impl Server {
                 Instant::now() < deadline,
                 "the server did not stop after signal {signal}"
             );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits for the server to end by itself, which the test expects.
+    pub fn exited(mut self) -> ExitStatus {
+        self.exit_expected = true;
+        let deadline = Instant::now() + 3 * IO_TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("query the server process") {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the server keeps running");
             thread::sleep(Duration::from_millis(5));
         }
     }

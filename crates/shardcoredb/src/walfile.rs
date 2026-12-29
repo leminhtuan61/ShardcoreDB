@@ -358,6 +358,9 @@ pub(crate) struct WalFile {
     started: bool,
     queue: VecDeque<Item>,
     flight: Option<Flight>,
+    /// What the job is doing, or did last, as one word: for the names of
+    /// the places in [`killpoint`](crate::killpoint).
+    doing: &'static str,
     spare: Vec<u8>,
     failed: Option<io::Error>,
 }
@@ -470,6 +473,7 @@ impl WalFile {
             started: false,
             queue: VecDeque::new(),
             flight: None,
+            doing: "start",
             spare: Vec::new(),
             failed: None,
         };
@@ -798,6 +802,13 @@ impl WalFile {
     /// [`complete`](Self::complete). A request that cannot be submitted is
     /// reported with [`not_submitted`](Self::not_submitted).
     pub fn next_entry(&mut self) -> Option<squeue::Entry> {
+        if crate::killpoint::armed()
+            && self.job.current.is_none()
+            && self.job.error.is_none()
+            && let Some(step) = self.job.steps.front()
+        {
+            crate::killpoint::reached(&format!("log-{}-{}", self.doing, step.name()));
+        }
         let entry = self.job.next_entry(self.dir.as_raw_fd());
         self.check();
         Some(entry?.user_data(self.config.user_data))
@@ -876,6 +887,7 @@ impl WalFile {
                     let end = len + write.len() as u64;
                     flight.end = (file.number, end);
                     self.current = file.number;
+                    self.doing = "start";
                     if !remove.is_empty() {
                         steps.extend(remove.into_iter().map(Step::Remove));
                         // Before a name among them is used again.
@@ -898,6 +910,7 @@ impl WalFile {
                 }
                 Item::Append { bytes, end, sync } => {
                     flight.end = (self.current, end);
+                    self.doing = "append";
                     if end > self.reserved {
                         self.reserved = self.config.reserve_for(end);
                         steps.push_back(Step::Fallocate(self.reserved));
@@ -916,6 +929,7 @@ impl WalFile {
                 Item::Begin { file, bytes, end } => {
                     flight.end = (file.number, end);
                     self.current = file.number;
+                    self.doing = "cut";
                     if self.synced < self.written {
                         // The file before is not written to again, and a
                         // report for this segment says that it is whole.
@@ -931,6 +945,7 @@ impl WalFile {
                     flight.synced_at = Some(done + steps.len() - before);
                 }
                 Item::Remove(names) => {
+                    self.doing = "remove";
                     steps.extend(names.into_iter().map(Step::Remove));
                     steps.push_back(Step::SyncDir);
                 }

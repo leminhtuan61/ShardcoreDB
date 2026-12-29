@@ -13,11 +13,11 @@
 //!
 //! A server started with `--peers` (and built with the feature
 //! `replication`) makes the data directory its own, and each thread opens
-//! its shard from the shard's log there before the server serves anything;
-//! see the module `replicated` of the worker. With more nodes than this
-//! one in the list, each thread also listens for the same thread of the
-//! other nodes, and the threads share what the node knows of itself
-//! ([`NodeStatus`](crate::cluster::NodeStatus)).
+//! its shard from the shard's newest snapshot and its log there before the
+//! server serves anything; see the module `replicated` of the worker. With
+//! more nodes than this one in the list, each thread also listens for the
+//! same thread of the other nodes, and the threads share what the node
+//! knows of itself ([`NodeStatus`](crate::cluster::NodeStatus)).
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -337,12 +337,6 @@ impl Server {
                     ));
                 }
             }
-            if replication.snapshot_bytes.is_some() {
-                eprintln!(
-                    "shardcoredb: --raft-snapshot-bytes has no effect yet: a replicated server \
-                     takes no snapshots yet, and its logs are never cut short"
-                );
-            }
             // From here on the directory is this node's.
             meta.open(&replication.data_dir)
                 .map_err(StartError::Replication)?;
@@ -371,16 +365,19 @@ impl Server {
 
         let listeners = bind(config.addr, threads).map_err(StartError::Bind)?;
         let addr = listeners[0].local_addr().map_err(StartError::Bind)?;
-        let state = Arc::new(
-            ServerState::new(
-                addr.port(),
-                snapshot_dir.is_some(),
-                manifest
-                    .as_ref()
-                    .map(|manifest| (manifest.generation, manifest.shards())),
-            )
-            .with_max_memory(config.max_memory as u64),
-        );
+        let mut state = ServerState::new(
+            addr.port(),
+            snapshot_dir.is_some() || config.replication.is_some(),
+            manifest
+                .as_ref()
+                .map(|manifest| (manifest.generation, manifest.shards())),
+        )
+        .with_max_memory(config.max_memory as u64);
+        if config.replication.is_some() {
+            // Every shard keeps its own snapshots, in the data directory.
+            state = state.with_shard_snapshots(threads);
+        }
+        let state = Arc::new(state);
 
         let wakers = (0..threads)
             .map(|_| Waker::new())
@@ -496,7 +493,7 @@ impl Server {
             if replication.peers.len() == 1 {
                 eprintln!(
                     "shardcoredb: node {} of cluster {}, alone in its cluster: {} keys \
-                     restored from the logs in {}",
+                     restored from the snapshots and logs in {}",
                     replication.node_id,
                     replication.cluster_id,
                     loaded.keys,
@@ -504,9 +501,9 @@ impl Server {
                 );
             } else {
                 eprintln!(
-                    "shardcoredb: node {} of cluster {}, one of {} nodes, with its logs in {}: \
-                     it serves clients once it leads, and answers -READONLY or -TRYAGAIN \
-                     until then",
+                    "shardcoredb: node {} of cluster {}, one of {} nodes, with its snapshots and \
+                     logs in {}: it serves clients once it leads, and answers -READONLY or \
+                     -TRYAGAIN until then",
                     replication.node_id,
                     replication.cluster_id,
                     replication.peers.len(),

@@ -627,7 +627,18 @@ impl Worker {
                 )));
             }
         }
-        let shard = Shard::new(engine, ring, setup.id, threads, setup.snapshot_dir);
+        #[cfg_attr(not(feature = "replication"), allow(unused_mut))]
+        let mut snapshot_dir = setup.snapshot_dir;
+        // A replicated shard starts from its own newest snapshot.
+        #[cfg(feature = "replication")]
+        let mut restored = None;
+        #[cfg(feature = "replication")]
+        if let Some(settings) = &config.replication {
+            let (store, dir, found) =
+                replicated::restore(settings, setup.id, threads, config.max_memory)?;
+            (engine, snapshot_dir, restored) = (store, Some(dir), Some(found));
+        }
+        let shard = Shard::new(engine, ring, setup.id, threads, snapshot_dir);
         let limits = OutputLimits::new(config.output_buffer_limit, config.output_buffer_hard_limit);
         let mut worker = Self {
             id: setup.id,
@@ -665,10 +676,18 @@ impl Worker {
             worker.dispatcher.set_hot_keys(None);
         }
         #[cfg(feature = "replication")]
-        if let (Some(settings), Some(view)) = (&config.replication, setup.view) {
+        if let (Some(settings), Some(view), Some(restored)) =
+            (&config.replication, setup.view, restored)
+        {
             // Opens the shard from its log; what it then holds is what was
             // "loaded".
-            loaded.keys = worker.replicate(settings, view, config.addr.ip(), config.max_memory)?;
+            loaded.keys = worker.replicate(
+                settings,
+                view,
+                config.addr.ip(),
+                config.max_memory,
+                restored,
+            )?;
         }
         Ok((worker, loaded))
     }

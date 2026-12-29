@@ -856,22 +856,10 @@ fn what_a_single_node_does_not_do_yet_is_refused() {
     );
     assert!(!data.exists(), "a refused start writes nothing");
 
-    // Snapshots: asked for on a node that runs.
     let Some(server) = start(&data, 2) else {
         return;
     };
     let mut c = Client::new(server.connect());
-    for command in [&b"BGSAVE"[..], b"SAVE"] {
-        match c.call(&[command]) {
-            Reply::Error(error) => assert!(
-                error.contains("snapshots are not available in replicated mode yet"),
-                "{error}"
-            ),
-            other => panic!("{other:?}"),
-        }
-    }
-    // The time the server started: there has been no save.
-    assert!(c.integer(&[b"LASTSAVE"]) > 0);
     assert_eq!(
         c.call(&[b"SET", b"k", b"v"]),
         Reply::Simple("OK".to_owned())

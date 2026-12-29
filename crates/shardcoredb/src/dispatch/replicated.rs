@@ -201,9 +201,6 @@ pub const TIME_LAG_MS: u64 = 1000;
 const KEEP_PARKED: usize = 64 * 1024;
 
 const NOT_REPLICATED: &str = "the dispatcher is not replicated";
-/// The reply to `BGSAVE` and `SAVE`.
-const NO_SNAPSHOTS: &str = "ERR snapshots are not available in replicated mode yet: a server \
-     started with --peers keeps its data in the logs of its data directory";
 /// The reply to an operation whose bytes do not parse. They were parsed
 /// before they were handed to the log.
 const BAD_REQUEST: &str = "ERR internal error: bad request";
@@ -689,12 +686,11 @@ impl<S: ServerStore> Dispatcher<S> {
         let (command, routing) = match Command::parse(name) {
             Some(command) => (command, command.routing(request.len())),
             None => match ServerCommand::parse(name) {
-                // A snapshot of the whole server, with a coordinating
-                // thread and a manifest, is not what a replicated shard
-                // keeps; its own kind is not taken yet.
-                Some(ServerCommand::Bgsave | ServerCommand::Save) => {
-                    return encode::error(queue.local(), NO_SNAPSHOTS);
-                }
+                // `BGSAVE` and `SAVE` among them: every shard is asked as
+                // on a server that is not replicated, and the store of a
+                // replicated shard keeps the question for its owner, who
+                // begins the shard's own snapshot at the end of a log
+                // entry.
                 Some(ServerCommand::Info) => return self.info_replicated(conn, queue, request),
                 Some(ServerCommand::Dbsize) if request.len() == 1 => {
                     return self.gather_replicated(conn, queue, StatsReply::Dbsize, Shape::Stats);

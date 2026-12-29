@@ -33,6 +33,8 @@
 //! - `persist` (Linux only): a thread's shard together with its io_uring,
 //!   and the writing of snapshot files through it.
 //! - `sys` (Linux only): the few system calls made directly.
+//! - `killpoint` (Linux only): places at which a test has the server end
+//!   as if it had been killed.
 //! - `peer` (Linux only, with the `replication` feature): the connections
 //!   of a thread to the same thread of the other nodes.
 //! - `walfile` (Linux only, with the feature `replication`): the write-ahead
@@ -55,6 +57,8 @@ pub mod dispatch;
 mod filejob;
 pub mod hot;
 pub mod info;
+#[cfg(target_os = "linux")]
+mod killpoint;
 #[cfg(all(target_os = "linux", feature = "replication"))]
 pub mod peer;
 #[cfg(target_os = "linux")]

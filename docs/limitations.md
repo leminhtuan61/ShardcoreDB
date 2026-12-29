@@ -30,8 +30,8 @@ of the code on `main`.
   and no replication. (A server started with `--peers`, as a
   [single replicated node](configuration.md#a-single-replicated-node) or as a node of a
   [cluster](configuration.md#a-cluster-of-nodes), does keep a write-ahead log and
-  replicates it, but takes no snapshots and never shortens the log; it is there to be
-  tested and measured.)
+  replicates it, and snapshots each shard on its own to cut the log short; it is there to
+  be tested and measured.)
 - `SAVE` does not block other clients, unlike in Redis: it only delays its own reply until
   the snapshot is complete.
 - A snapshot is not one instant across shards (see [Snapshots](snapshots.md#what-a-snapshot-contains)).
@@ -40,7 +40,9 @@ of the code on `main`.
 - A burst of writes that changes keys faster than the disk takes the snapshot makes the
   snapshot hold copies of those keys in memory, up to a 32nd of the store (at least 8 MiB
   per thread). Beyond that the thread waits for the disk and serves nothing from its shard
-  or its connections while it waits. `INFO` counts the copies and the waits.
+  or its connections while it waits. `INFO` counts the copies and the waits. (The thread
+  of a replicated shard never waits there: it stops executing its log until the disk has
+  caught up, and serves everything else.)
 - `DBSIZE` can count expired keys that have not been removed yet.
 - While a write to a [hot key](configuration.md#hot-keys) is in progress (not yet answered),
   a read on one thread can already return the new value while a read on another thread

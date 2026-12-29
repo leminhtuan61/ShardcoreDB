@@ -85,6 +85,25 @@ pub(crate) enum Step {
 }
 
 impl Step {
+    /// What the step does, as one word: for the names of the places in
+    /// [`killpoint`](crate::killpoint).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Create(_) => "create",
+            Self::Open(_) => "open",
+            Self::Reopen(..) => "reopen",
+            Self::Fallocate(_) => "fallocate",
+            Self::Write(_) => "write",
+            Self::Read(..) => "read",
+            Self::Sync => "sync",
+            Self::SyncData => "syncdata",
+            Self::StartWriteback => "writeback",
+            Self::Rename(..) => "rename",
+            Self::SyncDir => "syncdir",
+            Self::Remove(_) => "remove",
+        }
+    }
+
     /// A [`Read`](Self::Read) of up to `len` bytes into `buffer`, behind
     /// what it already holds.
     #[cfg_attr(not(test), allow(dead_code))]

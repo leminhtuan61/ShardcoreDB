@@ -14,6 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use shardcoredb_resp::encode;
 
+use crate::shardsnap::SnapshotSlots;
+
 /// The Redis version reported by `INFO`, for clients that choose their
 /// commands by it. The commands this server implements behave as they do in
 /// that version.
@@ -146,6 +148,24 @@ pub struct ServerState {
     /// How the threads' io_uring instances run their completion work; set
     /// by the threads when they create their rings.
     task_run: OnceLock<&'static str>,
+    /// What the shards of a replicated server, each of which snapshots on
+    /// its own, share about that; `None` on a server that stands alone.
+    shard_snapshots: Option<ShardSnapshots>,
+}
+
+/// See [`ServerState::with_shard_snapshots`].
+#[derive(Debug)]
+struct ShardSnapshots {
+    slots: SnapshotSlots,
+    /// By shard: when its last snapshot became durable, in Unix seconds;
+    /// the start of the server before the first one.
+    saved_s: Box<[AtomicU64]>,
+    /// The longest iteration of the loop of a thread while its shard wrote
+    /// a snapshot, in microseconds.
+    longest_iteration_us: AtomicU64,
+    /// How often a shard stopped applying its log because the snapshot it
+    /// was writing had too much waiting for the disk.
+    apply_holds: AtomicU64,
 }
 
 impl ServerState {
@@ -173,6 +193,58 @@ impl ServerState {
             paused_clients: AtomicU64::new(0),
             overflow_closed: AtomicU64::new(0),
             task_run: OnceLock::new(),
+            shard_snapshots: None,
+        }
+    }
+
+    /// Makes this the state of a replicated server with `shards` shards,
+    /// each of which snapshots on its own: there is no snapshot of the
+    /// server as a whole whose time [`last_save_s`](Self::last_save_s)
+    /// could report, so it reports the oldest of the shards' last
+    /// snapshots.
+    pub fn with_shard_snapshots(mut self, shards: usize) -> Self {
+        let started_s = self.started_ms / 1000;
+        self.shard_snapshots = Some(ShardSnapshots {
+            slots: SnapshotSlots::default(),
+            saved_s: (0..shards).map(|_| AtomicU64::new(started_s)).collect(),
+            longest_iteration_us: AtomicU64::new(0),
+            apply_holds: AtomicU64::new(0),
+        });
+        self
+    }
+
+    /// The limit on how many shards write a snapshot at the same time, on
+    /// a replicated server.
+    pub fn snapshot_slots(&self) -> Option<SnapshotSlots> {
+        Some(self.shard_snapshots.as_ref()?.slots.clone())
+    }
+
+    /// Records that the state of `shard` at the Unix time `unix_s`, in
+    /// seconds, is in a snapshot of the shard that is durable.
+    pub fn shard_saved(&self, shard: usize, unix_s: u64) {
+        if let Some(saved) = self
+            .shard_snapshots
+            .as_ref()
+            .and_then(|shards| shards.saved_s.get(shard))
+        {
+            saved.fetch_max(unix_s, Ordering::SeqCst);
+        }
+    }
+
+    /// Counts a shard that stopped applying its log until the snapshot it
+    /// is writing has less waiting for the disk.
+    pub fn snapshot_apply_held(&self) {
+        if let Some(shards) = &self.shard_snapshots {
+            shards.apply_holds.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records that an iteration of the loop of a thread whose shard was
+    /// writing a snapshot took this long.
+    pub fn snapshot_iteration(&self, took: std::time::Duration) {
+        if let Some(shards) = &self.shard_snapshots {
+            let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+            shards.longest_iteration_us.fetch_max(us, Ordering::Relaxed);
         }
     }
 
@@ -225,9 +297,16 @@ impl ServerState {
         self.saving.load(Ordering::SeqCst)
     }
 
-    /// Unix time, in seconds, of the last snapshot that succeeded.
+    /// Unix time, in seconds, of the last snapshot that succeeded. On a
+    /// replicated server: of the oldest among the last snapshots of its
+    /// shards, which is the time from which on a write may not be in a
+    /// snapshot yet.
     pub fn last_save_s(&self) -> u64 {
-        self.last_save_s.load(Ordering::SeqCst)
+        let oldest = self.shard_snapshots.as_ref().and_then(|shards| {
+            let saved = shards.saved_s.iter();
+            saved.map(|saved| saved.load(Ordering::SeqCst)).min()
+        });
+        oldest.unwrap_or_else(|| self.last_save_s.load(Ordering::SeqCst))
     }
 
     /// The generation and number of shards of the snapshot the manifest
@@ -351,6 +430,17 @@ impl ServerState {
             self.committed_generation.load(Ordering::SeqCst),
             self.last_keys.load(Ordering::SeqCst),
         );
+        if let Some(shards) = &self.shard_snapshots {
+            let _ = write!(
+                out,
+                "snapshot_shards_writing:{}\r\n\
+                 snapshot_apply_holds:{}\r\n\
+                 snapshot_longest_iteration_usec:{}\r\n",
+                shards.slots.taken(),
+                shards.apply_holds.load(Ordering::Relaxed),
+                shards.longest_iteration_us.load(Ordering::Relaxed),
+            );
+        }
     }
 }
 
