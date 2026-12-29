@@ -42,7 +42,9 @@
 //! One case is settled here and not by the shard: if the only file has
 //! no header at all (its first bytes are zero, or it is empty), a crash
 //! came between creating it and syncing its header. Nothing was ever
-//! acknowledged, the file is removed, and the shard starts as new.
+//! acknowledged, the file is removed, and the shard starts as new. The
+//! shard settles the same for an only file with anything else in the place
+//! of the header and nothing behind it: it has the file begun anew.
 //!
 //! Damage is refused, and the files stay as they are. Some of it is found
 //! here ([`WalError::Damaged`]): a file whose name is not the first index
@@ -50,9 +52,12 @@
 //! header or ends in something that is not a record. A crash leaves
 //! neither, because a segment is synced before the file of the next one is
 //! created; the shard alone would take such a segment for the end of the
-//! log and have the later ones removed. The rest is found by the shard
-//! when it reads the records, and [`WalFile::locate`] says which file its
-//! refusal is about, and where in it.
+//! log and have the later ones removed, unless one of them holds a sync
+//! mark (see [`shardcoredb_replication::shard`]). The rest is found by the
+//! shard when it reads the records: among it, anything that does not read
+//! before a sync mark of the log, which the shard wrote when everything
+//! before it was synced. [`WalFile::locate`] says which file its refusal
+//! is about, and where in it.
 //!
 //! Bytes that an earlier use of the same disk blocks left behind the last
 //! record are never read as records: the checksum of a record is seeded
@@ -196,7 +201,8 @@ pub(crate) enum Problem {
     /// What the shard found when it read the file, or would.
     Replay(ReplayError),
     /// What follows the last record is not a record, in a segment that is
-    /// not the last.
+    /// not the last, or in one that was synced up to a later place (a
+    /// sync mark of the shard says so).
     Record(Invalid),
     /// The header names another first index than the name of the file.
     Name {
@@ -477,6 +483,26 @@ impl WalFile {
     /// where in it; `None` if the refusal is not about a file. `recovered`
     /// is what was handed to the shard.
     pub fn locate(&self, recovered: &Recovered, error: &OpenError) -> Option<WalError> {
+        // The shard names the file itself where a sync mark behind the
+        // place says that what does not read there had been synced.
+        if let OpenError::Damaged { file, offset, .. } = error {
+            let segment = self.segments.get(*file)?;
+            let problem = match Scanner::new(recovered.files.get(*file)?) {
+                Err(error) => Problem::Replay(ReplayError::Header(error)),
+                Ok((_, mut scanner)) => {
+                    while scanner.next_record().is_some() {}
+                    match scanner.stop() {
+                        Some(Stop::Invalid(invalid)) => Problem::Record(invalid),
+                        _ => return None,
+                    }
+                }
+            };
+            return Some(WalError::Damaged {
+                path: self.path.join(segment_name(segment.first_index)),
+                offset: *offset,
+                problem,
+            });
+        }
         let (OpenError::Header(error) | OpenError::Replay(error)) = error else {
             return None;
         };
