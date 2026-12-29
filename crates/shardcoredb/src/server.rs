@@ -122,6 +122,11 @@ pub enum StartError {
     /// The snapshot in the snapshot directory cannot be loaded. Nothing of
     /// it is served: the server does not start.
     Snapshot(SnapshotError),
+    /// The replication settings or the data directory cannot be used.
+    Replication(crate::cluster::Error),
+    /// The settings and the data directory are in order, but this server
+    /// cannot replicate.
+    ReplicationUnavailable,
 }
 
 impl StartError {
@@ -157,6 +162,13 @@ impl std::fmt::Display for StartError {
                 f,
                 "cannot load the snapshot: {error} (the server does not start with a snapshot \
                  it cannot read completely; move the snapshot files away to start empty)"
+            ),
+            Self::Replication(error) => write!(f, "{error}"),
+            Self::ReplicationUnavailable => write!(
+                f,
+                "replication is not available yet: the options and the data directory were \
+                 checked, but this server cannot replicate. Start it without --peers to run \
+                 a server that stands alone"
             ),
         }
     }
@@ -261,6 +273,26 @@ impl Server {
             return Err(StartError::InvalidConfig(
                 "the memory limit must be at least 4 MiB (4194304 bytes) per thread",
             ));
+        }
+
+        if let Some(replication) = &config.replication {
+            if config.snapshot_dir.is_some() {
+                return Err(StartError::InvalidConfig(
+                    "a replicated server keeps its snapshots in the data directory; it takes \
+                     no snapshot directory",
+                ));
+            }
+            if let Some(warning) = replication.warning() {
+                eprintln!("shardcoredb: {warning}");
+            }
+            replication
+                .prepare(threads, config.addr)
+                .map_err(StartError::Replication)?;
+            // The server cannot replicate yet, and must not serve as a node
+            // that stands alone under the name of a cluster. This is the one
+            // place that refuses: what makes the threads replicate replaces
+            // this return.
+            return Err(StartError::ReplicationUnavailable);
         }
 
         // Before anything else is set up: a snapshot that cannot be read is
