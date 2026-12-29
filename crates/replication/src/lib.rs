@@ -64,4 +64,5 @@ pub mod entry;
 pub mod group;
 pub mod log;
 pub mod node;
+pub mod peer;
 pub mod wal;
