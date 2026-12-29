@@ -134,7 +134,7 @@ fn hello_has_the_documented_layout() {
     assert_eq!(bytes[20..24], 2u32.to_le_bytes());
     assert_eq!(bytes[24..32], 0xc1c2_c3c4_c5c6_c7c8u64.to_le_bytes());
     assert_eq!(bytes[32..40], 2u64.to_le_bytes());
-    assert_eq!(bytes[40..48], 0x6f76_6572_6b69_6c6cu64.to_le_bytes());
+    assert_eq!(bytes[40..48], 0xef76_6572_6b69_6c6cu64.to_le_bytes());
     assert_eq!(bytes[48..56], 0x0000_0001_0000_0000u64.to_le_bytes());
     assert_eq!(bytes[56..64], xxh3_64(&bytes[..56]).to_le_bytes());
     assert_eq!(Hello::decode(&bytes), Ok(Some(HELLO)));
@@ -326,7 +326,7 @@ fn every_difference_is_refused_and_names_both_values() {
                 theirs: 0x1234,
             },
             "the peer assigns keys to shards by rule 0x1234, this server by \
-             0x6f7665726b696c6c",
+             0xef7665726b696c6c",
         ),
         (
             Hello {
