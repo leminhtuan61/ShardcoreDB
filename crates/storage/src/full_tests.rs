@@ -481,7 +481,7 @@ fn a_write_is_refused_only_when_every_segment_is_nearly_all_live() {
         if op % verify_every == 0 {
             engine.check_invariants();
             for i in 0..universe as u32 {
-                let expected = model.peek(&self::key(i), 0).map(|(value, _)| value);
+                let expected = model.peek_entry(&self::key(i), 0).map(|(value, _)| value);
                 assert_eq!(engine.get(&self::key(i), 0), expected, "op {op}, key {i}");
             }
         }

@@ -38,6 +38,28 @@ impl HashMapStore {
         Self::default()
     }
 
+    /// The value of `key`, or `None` if it is missing or expired at
+    /// `now_ms`. Unlike [`get`](ShardStore::get) it removes nothing: an
+    /// expired key reads as missing and stays. The model of
+    /// [`Engine::peek`](crate::Engine::peek).
+    pub fn peek(&self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
+        let entry = self.map.get(key)?;
+        (!entry.is_expired(now_ms)).then_some(&*entry.value)
+    }
+
+    /// Reports whether `key` exists at `now_ms` and, if so, when it
+    /// expires, without removing anything. The model of
+    /// [`Engine::peek_expiry`](crate::Engine::peek_expiry).
+    pub fn peek_expiry(&self, key: &[u8], now_ms: u64) -> KeyExpiry {
+        match self.map.get(key) {
+            Some(entry) if !entry.is_expired(now_ms) => match entry.deadline_ms {
+                None => KeyExpiry::Never,
+                Some(deadline_ms) => KeyExpiry::At(deadline_ms),
+            },
+            _ => KeyExpiry::Missing,
+        }
+    }
+
     /// Lazy expiry: drops `key` if it is expired at `now_ms`.
     fn purge_if_expired(&mut self, key: &[u8], now_ms: u64) {
         if self.map.get(key).is_some_and(|e| e.is_expired(now_ms)) {
@@ -58,7 +80,7 @@ impl HashMapStore {
 
     /// What `key` holds at `now_ms`, without removing it if it has expired:
     /// the value and the deadline.
-    pub(crate) fn peek(&self, key: &[u8], now_ms: u64) -> Option<(&[u8], Option<u64>)> {
+    pub(crate) fn peek_entry(&self, key: &[u8], now_ms: u64) -> Option<(&[u8], Option<u64>)> {
         let entry = self.map.get(key)?;
         (!entry.is_expired(now_ms)).then_some((&*entry.value, entry.deadline_ms))
     }
