@@ -66,4 +66,5 @@ pub mod group;
 pub mod log;
 pub mod node;
 pub mod peer;
+pub mod sim;
 pub mod wal;
