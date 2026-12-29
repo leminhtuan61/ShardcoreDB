@@ -56,9 +56,12 @@ and is lost when the server stops. Replies, error messages and corner
 cases follow Redis, and a differential test compares them reply by
 reply against a pinned Redis in CI. The repository also carries a
 [benchmark harness](bench/README.md) that measures Redis-compatible
-servers under identical conditions. Not there yet: automatic snapshots,
-a write-ahead log, a configuration file, graceful shutdown, and every
-command not listed. The status of each component is in
+servers under identical conditions. Behind a cargo feature that is off
+by default, three servers can run as a
+[replicated cluster](docs/replication.md); it is there to be tested and
+measured. Not there yet: automatic snapshots, a configuration file,
+graceful shutdown, and every command not listed. The status of each
+component is in
 [docs/roadmap.md](docs/roadmap.md).
 
 ## Is it a fit?
@@ -69,7 +72,7 @@ command not listed. The status of each component is in
 | Idempotency keys or fixed-window rate limits | Yes: `SET ... NX PX`, and `INCR` with `PEXPIRE ... NX` ([patterns](docs/commands.md#usage-patterns)) |
 | Short locks | Partly: `SET ... NX PX` and `DEL` work; releasing a lock only if the token still matches needs a compare-and-delete command, which does not exist yet |
 | Hashes, lists, sets, sorted sets, streams, transactions or scripting | No: strings only |
-| Data that survives a crash | No: data is durable only up to the last snapshot, and snapshots are taken only on request. Do not use ShardcoreDB as a system of record |
+| Data that survives a crash | No: data is durable only up to the last snapshot, and snapshots are taken only on request. A [replicated cluster](docs/replication.md) of three nodes keeps every answered write through the loss of one node, but it is experimental: fixed membership, run on one machine only, never tested against power loss. Do not use ShardcoreDB as a system of record |
 | Authentication, TLS, or a server on an untrusted network | No: neither exists. The server listens on `127.0.0.1` by default |
 | To run it on macOS or a kernel older than 6.0 | Only inside the [development container](docker/dev/README.md) |
 
@@ -122,7 +125,10 @@ its log short, and a restart restores the shards from their snapshots
 and logs. A node that is too far behind for the logs of the others is
 sent a snapshot. With `--peers` naming the server alone it is a cluster
 of one. The default build does not include the replication crate
-(`--features replication` adds it).
+(`--features replication` adds it). How to start three nodes, what a
+client has to do to follow the leader, what the cluster guarantees and
+what has not been verified are in
+[docs/replication.md](docs/replication.md).
 
 ### Snapshots
 
@@ -453,6 +459,7 @@ design questions.
 | [`crates/resp`](crates/resp/README.md) | RESP2 request parser and reply encoder, with fuzz targets |
 | [`crates/storage`](crates/storage) | Per-shard storage interface and implementations |
 | [`crates/spsc`](crates/spsc) | Bounded single-producer/single-consumer ring that connects each pair of server threads |
+| [`crates/replication`](crates/replication) | Per-shard replication: the Raft member of a shard, its log format, the policy that keeps the leaders on one node, and a deterministic simulation. Used by the server only with the feature `replication` |
 
 Next to the crates, [`bench/`](bench/README.md) holds the benchmark
 harness and its published results, and
@@ -466,6 +473,7 @@ with the differential test against Redis.
 | Commands, their options and usage patterns | [`docs/commands.md`](docs/commands.md) |
 | Server options | [`docs/configuration.md`](docs/configuration.md) |
 | Snapshots | [`docs/snapshots.md`](docs/snapshots.md) |
+| Replication: running three nodes, guarantees and limits | [`docs/replication.md`](docs/replication.md) |
 | Architecture and component design | [`docs/architecture.md`](docs/architecture.md) |
 | Limitations, in full | [`docs/limitations.md`](docs/limitations.md) |
 | Benchmark results and how to read them | [`docs/benchmarks.md`](docs/benchmarks.md) |
@@ -482,8 +490,10 @@ them. The ones that matter most:
 
 - **Durability stops at the last snapshot.** Without `--snapshot-dir`
   nothing is written to disk. With it, writes made after the last
-  snapshot are lost when the server stops: there is no automatic save,
-  no append-only log and no replication.
+  snapshot are lost when the server stops: there is no automatic save
+  and no append-only log. Replication exists only behind a cargo
+  feature, with fixed membership and limits of its own
+  ([docs/replication.md](docs/replication.md)).
 - **Strings only, RESP2 only.** No other data types, no `MULTI` /
   `EXEC`, no Lua scripting, no RESP3, no eviction, no cluster mode.
 - **Multi-key commands are not atomic across shards.** Another client
@@ -527,8 +537,9 @@ Nothing is stable yet: there is no released version, and interfaces,
 the snapshot format and the command set can all change. Designed for the
 first release but not started are, among others, automatic snapshots,
 a configuration file, graceful shutdown and merging of emptied index
-segments. Directions after that — a write-ahead log, replication,
-cluster mode, eviction, more data types, transactions, RESP3, TLS and
-ACLs, tiering — are designs, not commitments, and none of them is
-started. [docs/roadmap.md](docs/roadmap.md) has the status of every
+segments. Directions after that — cluster mode, eviction, more data
+types, transactions, RESP3, TLS and ACLs, tiering — are designs, not
+commitments, and none of them is started. Replication is started: it
+runs behind the `replication` feature, without membership change.
+[docs/roadmap.md](docs/roadmap.md) has the status of every
 component and the design direction for each of these.

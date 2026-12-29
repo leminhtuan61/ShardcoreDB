@@ -6,6 +6,11 @@ the Unix time at which the last successful snapshot was started (the start of th
 there has been none). At startup the server loads the snapshot it finds in the directory.
 There is no automatic save: run `BGSAVE` when you want one. Only one snapshot runs at a time.
 
+This page is about a server without `--peers`. A node of a
+[replicated cluster](replication.md#snapshots-and-catching-up) snapshots each shard on its
+own, into its data directory and without a manifest, when the shard's log is full or on
+`BGSAVE` and `SAVE`.
+
 ```sh
 cargo run --release -p shardcoredb -- --snapshot-dir /var/lib/shardcoredb
 redis-cli bgsave
