@@ -1,0 +1,4 @@
+run,how,leader_port,new_leader_port,failover_ms,stop_to_first_write_ms,refused,writes_before,writes_after
+1,pause,7383,7385,1055.6,1146.8,-READONLY=6 NO_REPLY=4,2391,23852
+2,pause,7385,7383,1046.2,1096.1,-READONLY=6 NO_REPLY=4,4831,21451
+3,pause,7386,7383,1308.1,1357.4,-READONLY=8 NO_REPLY=5,4783,22488

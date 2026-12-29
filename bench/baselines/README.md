@@ -10,6 +10,17 @@ Runs recorded before the project was renamed to ShardcoreDB name the server `ove
 their recorded files (target names, image names, directory names); the READMEs call it
 `shardcoredb`.
 
+## 2026-12-30-docker-desktop-cluster
+
+Three replicated nodes against one replicated node and against replication off (`get`,
+`set`, `mixed`, pipeline 1 and 16, 1 and 4 server threads, `--wal-sync always` and `never`,
+3 runs), three nodes with snapshots during the run, the time until writes are accepted
+again after the leader's container is stopped, and a profile of a leader and a follower:
+the source of
+[`docs/benchmarks.md`](../../docs/benchmarks.md#three-replicated-nodes-2026-12-30). One CSV
+file with the rows of all 72 invocations instead of one directory per invocation; its
+README gives the commands, the conditions and what each file holds.
+
 ## 2026-12-28-docker-desktop-index
 
 The index lookup path: a perf profile of a lookup, the storage microbenchmarks at

@@ -1123,6 +1123,48 @@ the load and the last restart. It writes `restart.csv`, `summary.md` (median [mi
 per server and cache state, the snapshot's size and how long `SAVE` took), `env.txt` and,
 per restart, the server's log and `INFO`.
 
+## Replicated nodes
+
+Two compose overrides run the `shardcoredb` target with the cargo feature `replication`,
+with its data directory on a tmpfs (a sync costs no device time there, so `always` against
+`never` says nothing about the price of durability):
+
+```sh
+# One replicated node.
+COMPOSE_OVERRIDE=bench/docker-compose.replicated.yml TARGETS=shardcoredb ./bench/run.sh
+# Three nodes, one container each; memtier is pointed at the node that leads.
+COMPOSE_OVERRIDE=bench/docker-compose.cluster.yml SHARDCOREDB_NODES=3 \
+  TARGETS=shardcoredb ./bench/run.sh
+# The time a client goes without an accepted write when the leader's container is stopped.
+RUNS=3 HOW=stop ./bench/failover.sh
+```
+
+| Knob | Default | Meaning |
+|---|---|---|
+| `SHARDCOREDB_WAL_SYNC` | `always` | `--wal-sync` of every node |
+| `SHARDCOREDB_RAFT_SNAPSHOT_BYTES` | `67108864` | `--raft-snapshot-bytes`: the log size at which a shard snapshots and cuts its log. With a value no run reaches there is no snapshot during a measurement, and logs and memory grow with the writes |
+| `SHARDCOREDB_NODES` | `1` | `3` with `docker-compose.cluster.yml`: start nodes 2 and 3 as well |
+| `SHARDCOREDB_NODE2_CPUS`, `SHARDCOREDB_NODE3_CPUS` | `SERVER_CPUS` | cpusets of nodes 2 and 3; node 1 runs on `SERVER_CPUS`. By default the three nodes share the cores a single server has alone |
+| `SHARDCOREDB_DATA_TMPFS` | `3g` | size of each node's data directory (cluster override only) |
+
+With three nodes `run.sh` waits until one node leads and serves every shard with both
+other nodes connected (`INFO replication`), and runs every step against that node: the
+`cpus`, RSS and server CPU of a row are the leader's. Each step also records
+`info_replication.before` / `.after`, `info_persistence.after` and the CPU time of the
+three containers (`nodes_cpu.before` / `.after`, from their cgroups), and the invocation
+ends with an error if the node did not lead every shard, in the same terms, from the start
+of a step to its end: a node that lost its shards answers `-READONLY`, and memtier would
+report the rate of those answers. A leader that stays but cannot reach the other nodes for
+a moment answers `-TRYAGAIN` meanwhile; the number of error replies of a step is in
+`error_replies`, with a warning in the log when it is not 0. `leader.txt` names the leader's service and
+`server.<service>.log` holds the log of each node.
+
+[`failover.sh`](failover.sh) starts the same three nodes, runs the `set` load against the
+leader and, next to it, a probe that sends one `SET` at a time and moves to the next node
+on anything but `+OK`. `LOAD_BEFORE` seconds in it stops the leader's container (`HOW`:
+`stop`, `kill` or `pause`); the failover time of a run is the longest gap between two
+accepted writes of the probe. It writes `failover.csv` and `summary.md`.
+
 ## Storage microbenchmarks
 
 The storage crate has [criterion](https://crates.io/crates/criterion) benchmarks of one

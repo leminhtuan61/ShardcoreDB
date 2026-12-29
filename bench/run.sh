@@ -376,13 +376,31 @@ if [ -n "$COMPOSE_OVERRIDE" ]; then
 fi
 
 # compose on the host of this script (the client) and on the server host.
+# SHARDCOREDB_NODES=3, with COMPOSE_OVERRIDE=bench/docker-compose.cluster.yml:
+# the `shardcoredb` target is a cluster of three replicated nodes, one
+# container each. Every step then runs against the node that leads (found with
+# INFO replication), and ends the invocation if that node did not lead every
+# shard from the start of the step to its end.
+SHARDCOREDB_NODES="${SHARDCOREDB_NODES:-1}"
+case "$SHARDCOREDB_NODES" in
+  1) ;;
+  3) case "$COMPOSE_OVERRIDE" in
+       *docker-compose.cluster.yml) ;;
+       *) die "SHARDCOREDB_NODES=3 needs COMPOSE_OVERRIDE=bench/docker-compose.cluster.yml" ;;
+     esac ;;
+  *) die "SHARDCOREDB_NODES must be 1 or 3, got '$SHARDCOREDB_NODES'" ;;
+esac
+LEADER_SERVICE=""   # the service of the leading node, once bench_target knows it
+
 compose() { docker compose "${COMPOSE_ARGS[@]}" -p scbench "$@"; }
 scompose() { sdocker compose "${COMPOSE_ARGS[@]}" -p scbench "$@"; }
 
-# The compose service a target runs as.
+# The compose service a target runs as; for a ShardcoreDB cluster, the service
+# of the node that leads.
 service_of() {
   case "$1" in
     valkey-io[0-9]*) echo valkey ;;
+    shardcoredb) echo "${LEADER_SERVICE:-shardcoredb}" ;;
     *) echo "$1" ;;
   esac
 }
@@ -398,6 +416,8 @@ port_of() {
     redis-1t) echo 7382 ;;
     shardcoredb|shardcoredb-base) echo 7383 ;;
     kevy) echo 7384 ;;
+    shardcoredb-2) echo 7385 ;;   # nodes 2 and 3 of a ShardcoreDB cluster
+    shardcoredb-3) echo 7386 ;;
     valkey-cluster) echo "$VALKEY_CLUSTER_PORT" ;;
     *) die "unknown target '$1' (add it to docker-compose.yml and port_of)" ;;
   esac
@@ -517,6 +537,55 @@ wait_cluster() {
     sleep 0.2
   done
   return 1
+}
+
+# The services of a target's nodes: one, or the three of a ShardcoreDB cluster.
+nodes_of() {
+  if [ "$1" = shardcoredb ] && [ "$SHARDCOREDB_NODES" = 3 ]; then
+    echo "shardcoredb shardcoredb-2 shardcoredb-3"
+  else
+    service_of "$1"
+  fi
+}
+
+is_replicated_cluster() { [ "$1" = shardcoredb ] && [ "$SHARDCOREDB_NODES" = 3 ]; }
+
+# A ShardcoreDB cluster is ready when one node leads and serves every shard
+# with both other nodes connected. That node becomes LEADER_SERVICE.
+wait_leader() {
+  local service info
+  for _ in $(seq 1 150); do
+    for service in $(LEADER_SERVICE="" nodes_of shardcoredb); do
+      info="$(resp "$(port_of "$service")" "INFO replication")"
+      if echo "$info" | grep -q '^role:master$' \
+        && echo "$info" | grep -q "^shards_served:$SHARDCOREDB_THREADS\$" \
+        && [ "$(echo "$info" | grep -c '^shard_[0-9]*:role=leader,serving=1,.*,peers_connected=2$')" = "$SHARDCOREDB_THREADS" ]; then
+        LEADER_SERVICE="$service"
+        return 0
+      fi
+    done
+    sleep 0.2
+  done
+  return 1
+}
+
+# What must not change while a step runs: the leading node's role and the
+# term of each of its shards.
+leadership() {
+  resp "$(port_of "$1")" "INFO replication" \
+    | sed -n -e '/^role:/p' -e 's/^\(shard_[0-9]*:role=[a-z]*\),.*,\(term=[0-9]*\),.*/\1,\2/p'
+}
+
+# The CPU time each node of a cluster has used so far (microseconds, from its
+# cgroup) and the time of the reading, so that the difference over a step
+# shows what the followers spent.
+nodes_cpu() {
+  local service
+  for service in $(LEADER_SERVICE="" nodes_of shardcoredb); do
+    # shellcheck disable=SC2016  # the script is for the shell in the container
+    echo "NODE $service $(sdocker exec "scbench-$service" sh -c \
+      'echo "$(sed -n "s/^usage_usec //p" /sys/fs/cgroup/cpu.stat) $(date +%s.%N)"' 2>/dev/null)"
+  done
 }
 
 # RSS + CPU ticks of the server process, read from /proc inside its container.
@@ -736,6 +805,12 @@ EOF
   # INFO memory before and after the step, outside the window the /proc
   # snapshots measure. For ShardcoreDB it holds the counters of the log.
   resp_all "$target" "INFO memory" > "$RESULTS_DIR/$rel/info_memory.before" || true
+  local led=""
+  if is_replicated_cluster "$target"; then
+    resp "$port" "INFO replication" > "$RESULTS_DIR/$rel/info_replication.before" || true
+    led="$(leadership "$target")"
+    nodes_cpu > "$RESULTS_DIR/$rel/nodes_cpu.before"
+  fi
   perf_start "$target"
   server_snapshot "$target" "$RESULTS_DIR/$rel/server.before"
   # shellcheck disable=SC2054  # the commas are memtier's list of percentiles
@@ -774,6 +849,22 @@ EOF
   fi
   server_snapshot "$target" "$RESULTS_DIR/$rel/server.after"
   perf_stop "$RESULTS_DIR/$rel/perf.txt"
+  if is_replicated_cluster "$target"; then
+    nodes_cpu > "$RESULTS_DIR/$rel/nodes_cpu.after"
+    resp "$port" "INFO replication" > "$RESULTS_DIR/$rel/info_replication.after" || true
+    resp "$port" "INFO persistence" > "$RESULTS_DIR/$rel/info_persistence.after" || true
+    # A node that lost its shards answers -READONLY, and memtier would report
+    # the rate of those answers.
+    [ "$(leadership "$target")" = "$led" ] \
+      || die "$rel: the leadership of the cluster changed during the step (see $RESULTS_DIR/$rel/info_replication.*)"
+    # A leader that stays, but cannot reach the other nodes for a moment,
+    # refuses requests with -TRYAGAIN meanwhile. memtier counts a refused
+    # request like an answered one and prints a line for each.
+    local refused
+    refused="$(grep -c 'handle error response' "$RESULTS_DIR/$rel/memtier.log" || true)"
+    echo "$refused" > "$RESULTS_DIR/$rel/error_replies"
+    [ "$refused" = 0 ] || log "  WARNING $rel: $refused requests were answered with an error (see memtier.log)"
+  fi
   resp_all "$target" "INFO memory" > "$RESULTS_DIR/$rel/info_memory.after" || true
   # Key count after the step, where the server can report it.
   dbsize_of "$target" > "$RESULTS_DIR/$rel/dbsize.after" || true
@@ -1185,6 +1276,9 @@ write_env() {
     echo "thp=$(docker exec scbench-client cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo unknown)"
     echo "memtier=$(docker exec scbench-client memtier_benchmark --version | head -n 1)"
     echo "server_cpus=$SERVER_CPUS client_cpus=$CLIENT_CPUS single_cpu(redis-1t)=$SINGLE_CPU"
+    if [ "$SHARDCOREDB_NODES" != 1 ]; then
+      echo "shardcoredb cluster: nodes=$SHARDCOREDB_NODES node1_cpus=$SERVER_CPUS node2_cpus=${SHARDCOREDB_NODE2_CPUS:-$SERVER_CPUS} node3_cpus=${SHARDCOREDB_NODE3_CPUS:-$SERVER_CPUS}"
+    fi
     echo "threads: redis-1t_io=1 redis_io=$REDIS_IO_THREADS valkey_io=$VALKEY_IO_THREADS valkey_io_sweep=${VALKEY_IO_SWEEP:-off} valkey-cluster_nodes=$SERVER_NCPU dragonfly=$DRAGONFLY_THREADS shardcoredb=$SHARDCOREDB_THREADS kevy=$KEVY_THREADS memtier=$THREADS"
     echo "workload: keys=$KEYS key_bytes=$KEY_BYTES value_bytes=$VALUE_BYTES ttl_seconds=$TTL_SECONDS conns=$CONNS pipeline=$PIPELINE duration=$DURATION warmup=$WARMUP runs=$RUNS profile=${PROFILE:-none}"
     echo "tests: $TESTS (incr_keys=$INCR_KEYS setnx_keys=$SETNX_KEYS setnx_px=$SETNX_PX overwrite_sizes=$OVERWRITE_SIZES zipf_exp=$ZIPF_EXP distinct_client_seed=$DISTINCT_CLIENT_SEED hot_keys=$HOT_KEYS del_keys=$DEL_KEYS tag_keys=$TAG_KEYS churn_requests=$CHURN_REQUESTS)"
@@ -1240,12 +1334,14 @@ write_env() {
 start_target() {
   case "$1" in
     valkey-io[0-9]*) VALKEY_IO_THREADS="${1#valkey-io}" scompose up -d valkey ;;
-    *) scompose up -d "$1" ;;
+    # shellcheck disable=SC2046  # one word per node
+    *) scompose up -d $(nodes_of "$1") ;;
   esac
 }
 
 bench_target() {
-  local run="$1" target="$2" service port test dbsize
+  local run="$1" target="$2" service port test dbsize node
+  LEADER_SERVICE=""
   service="$(service_of "$target")"
   port="$(port_of "$target")"
   log "run $run/$RUNS  $target: start (cpus $(cpus_of "$target"), threads $(threads_of "$target"))"
@@ -1255,6 +1351,15 @@ bench_target() {
   if is_cluster "$target"; then
     wait_cluster "$target" || { sdocker logs "scbench-$service" 2>&1 | tail -n 20 >&2; die "$target: the cluster did not form"; }
     MODE_ARGS=(--cluster-mode)
+  fi
+  if is_replicated_cluster "$target"; then
+    wait_leader || {
+      for node in $(nodes_of "$target"); do sdocker logs "scbench-$node" 2>&1 | tail -n 20 >&2; done
+      die "$target: no node came to lead every shard of the cluster"
+    }
+    service="$(service_of "$target")"
+    port="$(port_of "$target")"
+    log "run $run/$RUNS  $target: three nodes, the leader is $service (port $port)"
   fi
   mkdir -p "$RESULTS_DIR/run$run/$target"
   server_snapshot "$target" "$RESULTS_DIR/run$run/$target/server.empty"
@@ -1298,8 +1403,16 @@ bench_target() {
   # (e.g. Valkey's io_threaded_* counters show whether I/O threads did any work).
   resp_all "$target" INFO > "$RESULTS_DIR/run$run/$target/info_end.txt" || true
   sdocker logs "scbench-$service" > "$RESULTS_DIR/run$run/$target/server.log" 2>&1 || true
+  if is_replicated_cluster "$target"; then
+    echo "$service" > "$RESULTS_DIR/run$run/$target/leader.txt"
+    for node in $(nodes_of "$target"); do
+      sdocker logs "scbench-$node" > "$RESULTS_DIR/run$run/$target/server.$node.log" 2>&1 || true
+    done
+    LEADER_SERVICE=""
+  fi
   # -v: also the anonymous volumes of the container (the Valkey image has one).
-  scompose rm -sfv "$service" >/dev/null 2>&1 || true
+  # shellcheck disable=SC2046  # one word per node
+  scompose rm -sfv $(nodes_of "$target") >/dev/null 2>&1 || true
 }
 
 # An unknown test ends the invocation here, not in the middle of it.

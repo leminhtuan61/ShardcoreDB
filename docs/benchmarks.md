@@ -11,7 +11,7 @@ make baseline
 Published results, with the raw CSV behind every number, are in
 [`bench/baselines/`](../bench/baselines/).
 
-Eight sets of results are published. All come from one laptop, not from real Linux hardware:
+Nine sets of results are published. All come from one laptop, not from real Linux hardware:
 
 | Results | Section |
 |---|---|
@@ -22,6 +22,7 @@ Eight sets of results are published. All come from one laptop, not from real Lin
 | Where the server's time goes on `get`, and the io_uring network path before and after deferred task running, on 1, 2 and 4 cores and with 1,002 connections | [The io_uring network path, 2026-12-29](#the-io_uring-network-path-2026-12-29) |
 | Faster index lookups: the lookup path profiled, prefetch hints for batches, before and after at 10,000,000 keys and against Valkey on 2 and 4 cores | [Faster index lookups, 2026-12-28](#faster-index-lookups-2026-12-28) |
 | Hot keys: reads of the most read keys answered from copies on every thread, against the same server without them | [Hot keys, 2026-12-29](#hot-keys-2026-12-29) |
+| Three replicated nodes against one replicated node and against replication off, snapshots during the run, and the time until writes are accepted again after the leader is stopped | [Three replicated nodes, 2026-12-30](#three-replicated-nodes-2026-12-30) |
 | Memory per key and after deletes, against Valkey and Dragonfly | [Memory](#memory) |
 
 Earlier throughput runs (2026-12-20 to 2026-12-22, on 2 cores, with an older harness and an
@@ -1529,6 +1530,276 @@ committed files:
 
 ```sh
 python3 bench/compare.py --threads bench/baselines/2026-12-29-docker-desktop-hotkeys/hotkeys-*/
+```
+
+## Three replicated nodes, 2026-12-30
+
+**What this is:** what replication costs on this laptop's Docker VM, as ratios. Three
+configurations of the same server, on the same commit:
+
+- **A**: replication off (the default build, no `--peers`);
+- **B0**: one replicated node (feature `replication`, `--peers` naming the node alone): every
+  write goes through the node's log, every read through the read index of a single voter;
+- **C**: three replicated nodes, one container each, the load generator pointed at the node
+  that leads ([how the harness runs them](../bench/README.md#replicated-nodes)).
+
+**Read these numbers as ratios between rows of one table, and no more.** They are laptop VM
+figures. The three nodes run in one VM and talk over loopback, so there is no network
+between them: no latency, no loss, no bandwidth limit. The data directories are tmpfs.
+With four threads the three nodes share four cores. Nothing here predicts what a cluster
+on three machines does.
+
+| | |
+|---|---|
+| Server | `main` at `e626112` (the only change to the server since, up to `44be198`, is a clock offset for tests in builds with the `replication` feature; not measured again). One thread on vCPU `0`, or four threads on vCPUs `0-3`, `--threads` the same on every node |
+| Cores of the three nodes | **One thread: each node on a core of its own** (vCPUs `0`, `1`, `2`). **Four threads: all three nodes on the same four cores** (`0-3`), because the VM has 8 vCPUs and the load generator needs four: thread `i` of every node is pinned to core `i`, so each core runs one thread of the leader and one of each follower. The four-thread rows of C are what three nodes do on the CPU budget of one, which is less than three machines would give |
+| Load generator | memtier 2.6.2 on vCPUs `4-7`, 4 threads × 25 connections = 100, pipeline 1 and 16, loopback, against the leader only |
+| Tests | `get`, `set` (`SET key value EX 3600`) and `mixed` (1 `SET` to 10 `GET`) on 1,000,000 loaded keys, 16-byte keys, 32-byte values, 10 s per test after 3 s of warm-up |
+| Log and sync | data directories on tmpfs; `--wal-sync always` and `never`. `--raft-snapshot-bytes` 1 TiB, so that no snapshot falls into a measurement, except in the rows "snapshots", which use 16 MiB |
+| Runs | 3 per case, each in fresh servers with their own load; the six configurations of one thread count and pipeline depth one after the other, in an order that changes with the repeat. **Median of the three, lowest and highest in brackets** |
+| Machine load | The bench lock kept other benchmarks off the machine, and the containers of other jobs in the VM were paused for every invocation (0% CPU at the start and end of each). The Mac was not idle: its 1-minute load average was 3.3 to 13.6 at the start of an invocation (median 6.6), from other applications. [`conditions.csv`](../bench/baselines/2026-12-30-docker-desktop-cluster/conditions.csv) has the load and the other containers for each of the 72 invocations. A first pass made while those containers were busy is not used: the same case differed 3 to 10 times between repeats |
+
+**The sync policy rows say nothing about real disks.** On a tmpfs an `fdatasync` costs a
+system call and no device time, and all of this runs in a VM. `always` against `never`
+here shows that both paths work and what the extra call costs in CPU; the price of
+durability on a disk is not measured anywhere in this section.
+
+### Ratios
+
+Throughput of the medians. C/B0 compares equal sync policies.
+
+| threads | pipeline | test | C/A `always` | C/A `never` | C/B0 `always` | C/B0 `never` | B0/A `always` | C with snapshots / C | snapshots per run (all shards) |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1 | get | 0.81 | 0.81 | 0.84 | 0.82 | 0.97 | 1.01 | 0 0 0 |
+| 1 | 1 | set | 0.61 | 0.64 | 0.75 | 0.78 | 0.81 | 0.93 | 6 6 7 |
+| 1 | 1 | mixed | 0.68 | 0.72 | 0.80 | 0.83 | 0.85 | 1.03 | 1 1 1 |
+| 1 | 16 | get | 0.72 | 0.71 | 0.94 | 0.91 | 0.77 | 1.03 | 0 0 0 |
+| 1 | 16 | set | 0.37 | 0.41 | 0.72 | 0.78 | 0.52 | 0.92 | 16 19 19 |
+| 1 | 16 | mixed | 0.49 | 0.49 | 0.77 | 0.86 | 0.63 | 1.12 | 5 5 5 |
+| 4 | 1 | get | 0.68 | 0.69 | 0.69 | 0.70 | 0.99 | 0.95 | 0 0 0 |
+| 4 | 1 | set | 0.37 | 0.45 | 0.46 | 0.54 | 0.80 | 0.87 | 12 8 8 |
+| 4 | 1 | mixed | 0.49 | 0.53 | 0.55 | 0.60 | 0.89 | 1.01 | 0 2 0 |
+| 4 | 16 | get | 0.60 | 0.60 | 0.81 | 0.82 | 0.74 | 0.95 | 0 0 0 |
+| 4 | 16 | set | 0.21 | 0.25 | 0.44 | 0.48 | 0.47 | 1.04 | 32 31 32 |
+| 4 | 16 | mixed | 0.30 | 0.32 | 0.55 | 0.57 | 0.54 | 1.19 | 4 4 6 |
+
+- **Reads.** With each node on its own core, `get` on three nodes is 0.81 of replication
+  off at pipeline 1 and 0.71 to 0.72 at pipeline 16; against one replicated node it is 0.82
+  to 0.84 and 0.91 to 0.94. The followers use less than 0.1 cores each while the leader's core is
+  busy (0.91 to 0.98 cores): a read on the leader waits until the followers have confirmed
+  that it still leads, and at pipeline 1 that wait is what the 17% against one node are.
+- **Writes.** `set` on three nodes is 0.61 to 0.64 of replication off at pipeline 1 and
+  0.37 to 0.41 at pipeline 16, on one thread. Most of that is already there with one node
+  (B0/A is 0.81 and 0.52); going from one node to three costs another 22 to 28% (C/B0 0.72
+  to 0.78). `mixed` lies between: 0.68 to 0.72 and 0.49 of A, 0.77 to 0.86 of B0.
+- **Four threads on four shared cores.** `set` falls to 0.37 to 0.45 of A at pipeline 1 and
+  0.21 to 0.25 at pipeline 16 (0.44 to 0.54 of B0), `get` to 0.60 to 0.69. The three nodes
+  together use 3.5 to 3.8 of the 4 cores on `set` (leader 1.8 to 2.1, each follower 0.8 to 0.9),
+  so these rows are bound by the cores the nodes share, and a follower on a machine of its
+  own would not take them from the leader. In A and B0 with four threads memtier used 68
+  to 87% of its vCPUs: those rows are lower bounds, and the real ratios C/A and C/B0 at
+  four threads are at most what the table says.
+- **`always` against `never`** (tmpfs, see above): no difference beyond the spread on one
+  thread; on four threads `never` is faster on `set` (144k against 118k at pipeline 1, 614k
+  against 499k at pipeline 16), which is the CPU of the sync calls on cores that three
+  nodes share.
+- **Latency** follows throughput, since the load is closed-loop: p50 of `set` at pipeline 1
+  goes from 0.49 ms (A) to 0.61 ms (B0) to 0.76 ms (C) on one thread; p99.9 of `set` on
+  three nodes is 2.6 to 15 ms at pipeline 1 and 23 to 87 ms at pipeline 16, against 1.3 to
+  7.3 ms without replication. The tables below have every case.
+
+### Snapshots during the run
+
+With `--raft-snapshot-bytes 16777216` every shard of every node snapshots and cuts its log
+each time the log has grown by 16 MiB: 6 to 32 snapshots of the leader's shards during a
+`set` test, 0 to 6 during `mixed`, none during `get` (last column above).
+
+- `set` is 7 to 13% slower in three of the four cases (0.93, 0.92 and 0.87 of C without
+  snapshots) and the same within the spread in the fourth (1.04, four threads at pipeline
+  16). Its p99 goes from 1.7 to 3.3 ms and from 9.6 to 18 ms on one thread, and from 2.1 to
+  3.8 ms and from 14 to 17 ms on four.
+- `get` is not affected (0.95 to 1.03).
+- `mixed` is not slower, and at pipeline 16 it is faster with snapshots (1.12 and 1.19; the
+  runs do not overlap on one thread). A plausible reason, not verified: without snapshots
+  the logs and the entries kept in memory grow for the whole invocation (the leader's RSS
+  after `mixed` at pipeline 16 is 0.75 to 0.98 GB, against 0.20 to 0.34 GB with snapshots
+  and 0.08 to 0.10 GB without replication), and the kernel hands out and clears fresh
+  pages all along.
+- Apply was never held for a snapshot and no write was refused under backlog in any run
+  (`snapshot_apply_holds`, `raft_writes_shed`).
+
+### Failover
+
+[`bench/failover.sh`](../bench/README.md#replicated-nodes): three nodes with one thread
+each on a core of their own, defaults for the timing (`--raft-tick-ms 100`,
+`--raft-election-ticks 10`), a `set` load of 100 connections against the leader, and next
+to it a probe that sends one `SET` at a time and moves to the next node on anything but
+`+OK`. Five seconds in, the leader's container is stopped. **Failover time is the longest
+gap between two accepted writes of the probe**, on the client's clock: from the last
+`+OK` of the old leader to the first `+OK` of the new one.
+
+| How the leader goes | run 1 | run 2 | run 3 | median |
+|---|---:|---:|---:|---:|
+| `docker stop` (SIGTERM) | 1088 ms | 1131 ms | 1188 ms | 1131 ms |
+| `docker kill` (SIGKILL) | 1473 ms | 1173 ms | 943 ms | 1173 ms |
+| `docker pause` (the node hangs, its connections stay open) | 1056 ms | 1046 ms | 1308 ms | 1056 ms |
+
+Writes are accepted again 0.9 to 1.5 s after the leader is gone, at a node that the probe
+finds by asking; every run found one. That is the election timeout (10 ticks of 100 ms,
+plus its random part) and little else. Until then the two other nodes answer `-READONLY`
+and still name the old leader. A leader that is stopped or killed closes its connections
+to the other nodes at once, yet the time is the same as for one that hangs with its
+connections open: the followers wait for the timeout in both cases. Three runs per row on
+a busy laptop; the load average of the Mac was 8 to 15.
+
+### Where the time goes
+
+A flat `perf` profile (`cpu-clock`, 2 kHz, 6 s of the `set` test) of the leader and of one
+follower, in [`profile/`](../bench/baselines/2026-12-30-docker-desktop-cluster/profile/).
+The VM has no hardware counters and the build has no frame pointers, so there are no call
+graphs; sampling slowed the one-thread runs by about a third, so the shares are of the CPU
+time used, not a measure of throughput.
+
+- **On one thread the leader is not out of CPU when it writes.** In the measured runs it
+  uses 0.84 to 0.89 of its core on `set` while the followers use 0.2 to 0.5 of theirs, and
+  throughput is 0.72 to 0.78 of one node. What bounds it is the round trip: an entry is
+  answered after a follower has written it and said so, and each step of that wakes a
+  thread on another core. The profile of the leader shows it as 15 to 21% of its samples in
+  the kernel's scheduling and preemption accounting, against 5 to 7% on the followers.
+- **No single function stands out.** The replication crate and the raft library are at most
+  4% of the samples on either side. The leader's user time is what a server without
+  replication spends (parsing requests, prefetching and executing them), plus copying the
+  entries into the log file and into the sockets of the followers.
+- **A follower spends 9 to 15% of its samples in `shardcoredb_storage::item::Item::parse`**,
+  against about 4% on the leader, another 5 to 11% copying entries into its log file
+  (`__arch_copy_from_user`) and 3 to 8% in `clear_page`, the kernel clearing fresh pages
+  for the growing log on tmpfs and for the entries kept in memory. The first is worth a
+  look in the server; the other two depend on tmpfs and on running without snapshots.
+- **One replicated node already costs more than the two followers add.** B0/A is 0.47 to
+  0.52 on `set` at pipeline 16 and 0.74 to 0.77 on `get` at pipeline 16, where a single
+  voter has nobody to ask. Work on the write path of one node pays for three as well.
+- **Seen in the pass that is not used:** while other containers took most of the VM's CPUs,
+  a leader stopped serving for a moment without losing its term (one stall of 1.8 s; 21
+  writes of a load answered `-TRYAGAIN`). The harness now counts error replies per step
+  and ends an invocation whose leader changed. In the 72 invocations reported here no
+  request was answered with an error.
+
+### Every case
+
+Throughput in commands per second, latency in ms as memtier reports it. "against A" and "against B0" are ratios of the
+median throughput; B0 with the same sync policy. Leader CPU is that of the server the load
+ran against, followers CPU the median over both followers.
+
+#### 1 server thread, pipeline 1
+
+| test | configuration | ops/s, median (min–max) | p50 ms | p99 ms | p99.9 ms (min–max) | against A | against B0 | leader CPU (cores) | followers CPU (cores) | runs |
+|---|---|---|---|---|---|---|---|---|---|---|
+| get | A: replication off | 195k (194k–196k) | 0.50 | 1.02 | 1.59 (1.52–1.68) |  |  | 0.97 |  | 3 |
+| get | B0: one node, `always` | 188k (185k–199k) | 0.50 | 1.02 | 1.53 (1.33–3.82) | 0.97 |  | 0.97 |  | 3 |
+| get | B0: one node, `never` | 192k (191k–196k) | 0.49 | 1.03 | 3.04 (1.41–3.46) | 0.99 |  | 0.97 |  | 3 |
+| get | C: three nodes, `always` | 158k (157k–162k) | 0.62 | 1.14 | 1.84 (1.81–2.21) | 0.81 | 0.84 | 0.91 | 0.08 | 3 |
+| get | C: three nodes, `never` | 158k (150k–171k) | 0.61 | 1.22 | 2.13 (1.55–3.04) | 0.81 | 0.82 | 0.91 | 0.09 | 3 |
+| get | C: three nodes, `always`, snapshots | 159k (157k–166k) | 0.61 | 1.16 | 2.30 (2.13–2.38) | 0.81 | 0.84 | 0.90 | 0.09 | 3 |
+| set | A: replication off | 198k (190k–200k) | 0.49 | 0.97 | 1.25 (1.25–1.37) |  |  | 0.97 |  | 3 |
+| set | B0: one node, `always` | 160k (158k–173k) | 0.61 | 1.15 | 3.13 (1.98–3.79) | 0.81 |  | 0.97 |  | 3 |
+| set | B0: one node, `never` | 162k (160k–175k) | 0.60 | 1.18 | 2.50 (1.85–3.25) | 0.82 |  | 0.97 |  | 3 |
+| set | C: three nodes, `always` | 121k (119k–129k) | 0.78 | 1.71 | 3.58 (3.13–15) | 0.61 | 0.75 | 0.89 | 0.21 | 3 |
+| set | C: three nodes, `never` | 126k (122k–135k) | 0.76 | 1.57 | 3.47 (2.64–3.73) | 0.64 | 0.78 | 0.88 | 0.20 | 3 |
+| set | C: three nodes, `always`, snapshots | 112k (112k–116k) | 0.76 | 3.26 | 8.96 (8.51–13) | 0.57 | 0.70 | 0.90 | 0.29 | 3 |
+| mixed | A: replication off | 195k (192k–200k) | 0.50 | 0.99 | 1.61 (1.54–1.66) |  |  | 0.97 |  | 3 |
+| mixed | B0: one node, `always` | 166k (155k–171k) | 0.59 | 1.16 | 2.14 (1.75–2.65) | 0.85 |  | 0.97 |  | 3 |
+| mixed | B0: one node, `never` | 169k (163k–170k) | 0.60 | 1.16 | 2.04 (1.82–2.50) | 0.87 |  | 0.97 |  | 3 |
+| mixed | C: three nodes, `always` | 133k (133k–139k) | 0.73 | 1.50 | 3.33 (2.67–4.58) | 0.68 | 0.80 | 0.92 | 0.15 | 3 |
+| mixed | C: three nodes, `never` | 141k (139k–154k) | 0.69 | 1.36 | 2.77 (2.35–3.10) | 0.72 | 0.83 | 0.91 | 0.15 | 3 |
+| mixed | C: three nodes, `always`, snapshots | 138k (136k–145k) | 0.69 | 1.60 | 3.84 (3.36–4.99) | 0.71 | 0.83 | 0.92 | 0.18 | 3 |
+
+#### 1 server thread, pipeline 16
+
+| test | configuration | ops/s, median (min–max) | p50 ms | p99 ms | p99.9 ms (min–max) | against A | against B0 | leader CPU (cores) | followers CPU (cores) | runs |
+|---|---|---|---|---|---|---|---|---|---|---|
+| get | A: replication off | 2014k (1727k–2050k) | 0.66 | 1.49 | 1.97 (1.83–4.13) |  |  | 0.97 |  | 3 |
+| get | B0: one node, `always` | 1553k (1291k–1586k) | 0.83 | 1.93 | 3.01 (2.90–11) | 0.77 |  | 0.97 |  | 3 |
+| get | B0: one node, `never` | 1570k (1377k–1647k) | 0.83 | 1.99 | 3.34 (3.31–8.26) | 0.78 |  | 0.97 |  | 3 |
+| get | C: three nodes, `always` | 1460k (1411k–1475k) | 1.05 | 1.90 | 3.06 (2.48–3.50) | 0.72 | 0.94 | 0.98 | 0.08 | 3 |
+| get | C: three nodes, `never` | 1422k (1406k–1493k) | 1.03 | 1.92 | 10 (2.43–10) | 0.71 | 0.91 | 0.96 | 0.08 | 3 |
+| get | C: three nodes, `always`, snapshots | 1497k (1468k–1499k) | 1.02 | 1.82 | 2.91 (2.65–3.20) | 0.74 | 0.96 | 0.97 | 0.08 | 3 |
+| set | A: replication off | 1817k (1320k–1839k) | 0.73 | 1.69 | 4.29 (2.19–7.26) |  |  | 0.97 |  | 3 |
+| set | B0: one node, `always` | 941k (940k–956k) | 1.54 | 4.89 | 24 (21–26) | 0.52 |  | 0.97 |  | 3 |
+| set | B0: one node, `never` | 968k (719k–970k) | 1.55 | 4.86 | 28 (24–38) | 0.53 |  | 0.96 |  | 3 |
+| set | C: three nodes, `always` | 677k (668k–726k) | 1.87 | 9.60 | 38 (23–73) | 0.37 | 0.72 | 0.84 | 0.48 | 3 |
+| set | C: three nodes, `never` | 751k (481k–765k) | 1.85 | 9.15 | 33 (27–72) | 0.41 | 0.78 | 0.84 | 0.48 | 3 |
+| set | C: three nodes, `always`, snapshots | 621k (502k–662k) | 2.08 | 18 | 42 (36–91) | 0.34 | 0.66 | 0.97 | 0.78 | 3 |
+| mixed | A: replication off | 2020k (1949k–2045k) | 0.65 | 1.53 | 2.67 (2.14–3.55) |  |  | 0.97 |  | 3 |
+| mixed | B0: one node, `always` | 1271k (1001k–1314k) | 1.17 | 2.77 | 14 (9.21–15) | 0.63 |  | 0.96 |  | 3 |
+| mixed | B0: one node, `never` | 1157k (1115k–1212k) | 1.27 | 3.02 | 8.00 (4.51–16) | 0.57 |  | 0.96 |  | 3 |
+| mixed | C: three nodes, `always` | 982k (910k–1077k) | 1.43 | 4.16 | 10 (8.96–16) | 0.49 | 0.77 | 0.92 | 0.25 | 3 |
+| mixed | C: three nodes, `never` | 992k (943k–1144k) | 1.29 | 5.21 | 17 (8.51–19) | 0.49 | 0.86 | 0.89 | 0.21 | 3 |
+| mixed | C: three nodes, `always`, snapshots | 1104k (1089k–1176k) | 1.33 | 3.44 | 14 (12–16) | 0.55 | 0.87 | 0.98 | 0.27 | 3 |
+
+#### 4 server threads, pipeline 1
+
+| test | configuration | ops/s, median (min–max) | p50 ms | p99 ms | p99.9 ms (min–max) | against A | against B0 | leader CPU (cores) | followers CPU (cores) | runs |
+|---|---|---|---|---|---|---|---|---|---|---|
+| get | A: replication off | 319k (305k–319k) | 0.29 | 0.82 | 1.57 (1.25–2.91) |  |  | 2.85 |  | 3 |
+| get | B0: one node, `always` | 315k (306k–318k) | 0.29 | 0.85 | 1.65 (1.62–1.69) | 0.99 |  | 3.06 |  | 3 |
+| get | B0: one node, `never` | 315k (312k–321k) | 0.29 | 0.85 | 1.64 (1.40–1.64) | 0.99 |  | 3.10 |  | 3 |
+| get | C: three nodes, `always` | 218k (205k–220k) | 0.43 | 1.11 | 2.38 (2.27–3.47) | 0.68 | 0.69 | 2.43 | 0.63 | 3 |
+| get | C: three nodes, `never` | 220k (217k–221k) | 0.43 | 1.09 | 2.06 (1.80–3.42) | 0.69 | 0.70 | 2.45 | 0.64 | 3 |
+| get | C: three nodes, `always`, snapshots | 207k (149k–217k) | 0.45 | 1.30 | 3.04 (2.43–3.54) | 0.65 | 0.66 | 2.41 | 0.60 | 3 |
+| set | A: replication off | 321k (320k–321k) | 0.28 | 0.81 | 1.84 (1.58–2.10) |  |  | 3.01 |  | 3 |
+| set | B0: one node, `always` | 256k (251k–265k) | 0.29 | 1.17 | 2.51 (2.03–2.64) | 0.80 |  | 3.47 |  | 3 |
+| set | B0: one node, `never` | 266k (265k–269k) | 0.32 | 1.06 | 1.97 (1.96–1.99) | 0.83 |  | 3.36 |  | 3 |
+| set | C: three nodes, `always` | 118k (115k–122k) | 0.79 | 2.13 | 7.52 (6.69–8.45) | 0.37 | 0.46 | 1.93 | 0.91 | 3 |
+| set | C: three nodes, `never` | 144k (142k–145k) | 0.63 | 2.14 | 7.42 (4.64–7.46) | 0.45 | 0.54 | 2.09 | 0.82 | 3 |
+| set | C: three nodes, `always`, snapshots | 103k (86k–125k) | 0.81 | 3.82 | 16 (10–18) | 0.32 | 0.40 | 1.88 | 0.89 | 3 |
+| mixed | A: replication off | 323k (313k–326k) | 0.28 | 0.81 | 1.81 (1.19–3.02) |  |  | 2.94 |  | 3 |
+| mixed | B0: one node, `always` | 289k (274k–293k) | 0.32 | 0.94 | 1.50 (1.42–2.56) | 0.89 |  | 3.21 |  | 3 |
+| mixed | B0: one node, `never` | 286k (282k–298k) | 0.31 | 0.98 | 2.10 (1.26–4.89) | 0.89 |  | 3.13 |  | 3 |
+| mixed | C: three nodes, `always` | 158k (154k–168k) | 0.57 | 1.83 | 5.02 (4.64–6.50) | 0.49 | 0.55 | 2.19 | 0.69 | 3 |
+| mixed | C: three nodes, `never` | 171k (169k–181k) | 0.51 | 1.74 | 4.58 (4.58–8.16) | 0.53 | 0.60 | 2.27 | 0.68 | 3 |
+| mixed | C: three nodes, `always`, snapshots | 159k (120k–182k) | 0.54 | 2.35 | 5.47 (3.18–7.90) | 0.49 | 0.55 | 2.22 | 0.68 | 3 |
+
+#### 4 server threads, pipeline 16
+
+| test | configuration | ops/s, median (min–max) | p50 ms | p99 ms | p99.9 ms (min–max) | against A | against B0 | leader CPU (cores) | followers CPU (cores) | runs |
+|---|---|---|---|---|---|---|---|---|---|---|
+| get | A: replication off | 2699k (2666k–2709k) | 0.57 | 1.08 | 2.48 (2.17–3.31) |  |  | 2.77 |  | 3 |
+| get | B0: one node, `always` | 1984k (1771k–2044k) | 0.80 | 1.56 | 2.75 (2.17–7.97) | 0.74 |  | 3.19 |  | 3 |
+| get | B0: one node, `never` | 1978k (1929k–2021k) | 0.79 | 1.66 | 3.58 (3.10–3.90) | 0.73 |  | 3.19 |  | 3 |
+| get | C: three nodes, `always` | 1615k (1521k–1636k) | 0.72 | 3.55 | 6.14 (5.73–7.68) | 0.60 | 0.81 | 2.65 | 0.55 | 3 |
+| get | C: three nodes, `never` | 1629k (1568k–1639k) | 0.73 | 3.54 | 6.14 (6.05–7.71) | 0.60 | 0.82 | 2.64 | 0.57 | 3 |
+| get | C: three nodes, `always`, snapshots | 1535k (1528k–1592k) | 0.78 | 3.62 | 7.13 (6.14–9.54) | 0.57 | 0.77 | 2.61 | 0.55 | 3 |
+| set | A: replication off | 2416k (2407k–2471k) | 0.63 | 1.21 | 3.57 (2.69–6.05) |  |  | 2.70 |  | 3 |
+| set | B0: one node, `always` | 1142k (1131k–1179k) | 1.27 | 4.61 | 15 (14–15) | 0.47 |  | 3.20 |  | 3 |
+| set | B0: one node, `never` | 1267k (1198k–1271k) | 1.18 | 4.13 | 16 (15–17) | 0.52 |  | 3.17 |  | 3 |
+| set | C: three nodes, `always` | 499k (481k–547k) | 2.45 | 14 | 48 (34–87) | 0.21 | 0.44 | 1.78 | 0.87 | 3 |
+| set | C: three nodes, `never` | 614k (540k–645k) | 2.11 | 10 | 39 (38–47) | 0.25 | 0.48 | 1.92 | 0.85 | 3 |
+| set | C: three nodes, `always`, snapshots | 517k (491k–534k) | 2.14 | 17 | 53 (52–69) | 0.21 | 0.45 | 1.74 | 0.88 | 3 |
+| mixed | A: replication off | 2553k (2446k–2680k) | 0.61 | 1.18 | 2.22 (1.93–6.69) |  |  | 2.66 |  | 3 |
+| mixed | B0: one node, `always` | 1373k (1348k–1439k) | 1.08 | 3.17 | 12 (9.09–20) | 0.54 |  | 3.20 |  | 3 |
+| mixed | B0: one node, `never` | 1424k (1331k–1557k) | 1.01 | 3.69 | 17 (5.38–18) | 0.56 |  | 2.95 |  | 3 |
+| mixed | C: three nodes, `always` | 760k (756k–838k) | 1.75 | 7.49 | 17 (12–17) | 0.30 | 0.55 | 2.17 | 0.72 | 3 |
+| mixed | C: three nodes, `never` | 806k (667k–834k) | 1.54 | 8.06 | 41 (24–72) | 0.32 | 0.57 | 2.13 | 0.65 | 3 |
+| mixed | C: three nodes, `always`, snapshots | 906k (803k–1010k) | 1.49 | 7.04 | 18 (13–20) | 0.35 | 0.66 | 2.14 | 0.74 | 3 |
+
+### Not measured
+
+- Nodes on separate machines, a real network between them, a real disk under the logs.
+- Followers on cores of their own with four threads (the VM has too few).
+- Latency at a fixed rate; all of the above is closed-loop at 100 connections.
+- More than 10 s per test: without snapshots memory grows with the writes, and three nodes
+  of it have to fit into 7.7 GB.
+- Failover with more than one thread per node, under a read load, or with other timing
+  settings; a snapshot being sent to a node during a run.
+
+### Reproducing these results
+
+The commands, the conditions and the raw rows are in the
+[README of the results](../bench/baselines/2026-12-30-docker-desktop-cluster/README.md).
+The tables come from the committed files:
+
+```sh
+python3 bench/baselines/2026-12-30-docker-desktop-cluster/tables.py
 ```
 
 ## Memory

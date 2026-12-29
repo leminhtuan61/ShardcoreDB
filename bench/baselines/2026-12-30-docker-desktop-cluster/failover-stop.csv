@@ -1,0 +1,4 @@
+run,how,leader_port,new_leader_port,failover_ms,stop_to_first_write_ms,refused,writes_before,writes_after
+1,stop,7386,7385,1088.3,1144.9,-READONLY=469 CLOSED=1 NO_CONNECTION=234,4823,25654
+2,stop,7385,7386,1131.4,1187.4,-READONLY=545 CLOSED=1 NO_CONNECTION=272,4886,25389
+3,stop,7383,7386,1188.1,1259.4,-READONLY=505 CLOSED=1 NO_CONNECTION=252,4891,20755

@@ -1,0 +1,136 @@
+# Override that runs the `shardcoredb` target as a cluster of three replicated
+# nodes, one container each:
+#
+#   COMPOSE_OVERRIDE=bench/docker-compose.cluster.yml SHARDCOREDB_NODES=3 \
+#     TARGETS=shardcoredb ./bench/run.sh
+#
+# With SHARDCOREDB_NODES=3 run.sh starts the three services below, waits until
+# one node leads every shard with both other nodes connected (INFO
+# replication), and points memtier and its own /proc readings at that node.
+# The nodes are the services `shardcoredb` (node 1, client port 7383),
+# `shardcoredb-2` (7385) and `shardcoredb-3` (7386), all built with the cargo
+# feature `replication` and started with the same --peers, --cluster-id and
+# --threads.
+#
+# Network: the nodes share the docker host's network like every other target
+# of the harness (network_mode: host), so the client reaches the leader the
+# way it reaches a single server, and the nodes reach each other over
+# loopback on their peer ports (thread i of a node listens on its peer port +
+# i: 7483.., 7783.., 8083..). There is no network between the nodes that
+# could be slow or lossy: this measures the CPU cost of replicating, not a
+# network.
+#
+# CPUs: node 1 runs on SERVER_CPUS. Nodes 2 and 3 run on
+# SHARDCOREDB_NODE2_CPUS and SHARDCOREDB_NODE3_CPUS, which default to
+# SERVER_CPUS: all three nodes then share the cores a single server has
+# alone, and the result is what three nodes do on the CPU budget of one.
+# Give each node cores of its own where the host has them. Whichever node is
+# elected leads, so use sets of equal size.
+#
+# The data directories are tmpfs, as in docker-compose.replicated.yml: a sync
+# costs no device time, and `always` against `never` says nothing about the
+# price of durability. SHARDCOREDB_RAFT_SNAPSHOT_BYTES is the log size at
+# which a shard snapshots and cuts its log; with a value no run reaches, the
+# logs and the entries kept in memory grow with the writes on all three
+# nodes, so keep DURATION short.
+
+# Nodes 2 and 3: what `shardcoredb` has in docker-compose.yml (an anchor does
+# not reach across files), plus the build argument and the data directory.
+x-node: &node
+  build:
+    context: ..
+    dockerfile: bench/shardcoredb.Dockerfile
+    args:
+      FEATURES: replication
+  image: scbench-shardcoredb:local
+  network_mode: host
+  ulimits:
+    nofile: 65535
+    memlock: -1
+  stop_grace_period: 5s
+  security_opt:
+    - seccomp=unconfined
+  tmpfs:
+    - /data:size=${SHARDCOREDB_DATA_TMPFS:-3g}
+
+services:
+  # Node 1: the service of docker-compose.yml, so only what differs is here.
+  shardcoredb:
+    build:
+      args:
+        FEATURES: replication
+    tmpfs:
+      - /data:size=${SHARDCOREDB_DATA_TMPFS:-3g}
+    command:
+      - shardcoredb
+      - --port
+      - "7383"
+      - --bind
+      - "${SERVER_ADDR:-127.0.0.1}"
+      - --threads
+      - "${SHARDCOREDB_THREADS:-2}"
+      - --exact-queue-size
+      - --node-id
+      - "1"
+      - --cluster-id
+      - "1"
+      - --peers
+      - &peers "1=${SERVER_ADDR:-127.0.0.1}:7483,2=${SERVER_ADDR:-127.0.0.1}:7783,3=${SERVER_ADDR:-127.0.0.1}:8083"
+      - --data-dir
+      - /data
+      - --wal-sync
+      - "${SHARDCOREDB_WAL_SYNC:-always}"
+      - --raft-snapshot-bytes
+      - "${SHARDCOREDB_RAFT_SNAPSHOT_BYTES:-67108864}"
+
+  shardcoredb-2:
+    <<: *node
+    container_name: scbench-shardcoredb-2
+    cpuset: "${SHARDCOREDB_NODE2_CPUS:-${SERVER_CPUS:-0-1}}"
+    command:
+      - shardcoredb
+      - --port
+      - "7385"
+      - --bind
+      - "${SERVER_ADDR:-127.0.0.1}"
+      - --threads
+      - "${SHARDCOREDB_THREADS:-2}"
+      - --exact-queue-size
+      - --node-id
+      - "2"
+      - --cluster-id
+      - "1"
+      - --peers
+      - *peers
+      - --data-dir
+      - /data
+      - --wal-sync
+      - "${SHARDCOREDB_WAL_SYNC:-always}"
+      - --raft-snapshot-bytes
+      - "${SHARDCOREDB_RAFT_SNAPSHOT_BYTES:-67108864}"
+
+  shardcoredb-3:
+    <<: *node
+    container_name: scbench-shardcoredb-3
+    cpuset: "${SHARDCOREDB_NODE3_CPUS:-${SERVER_CPUS:-0-1}}"
+    command:
+      - shardcoredb
+      - --port
+      - "7386"
+      - --bind
+      - "${SERVER_ADDR:-127.0.0.1}"
+      - --threads
+      - "${SHARDCOREDB_THREADS:-2}"
+      - --exact-queue-size
+      - --node-id
+      - "3"
+      - --cluster-id
+      - "1"
+      - --peers
+      - *peers
+      - --data-dir
+      - /data
+      - --wal-sync
+      - "${SHARDCOREDB_WAL_SYNC:-always}"
+      - --raft-snapshot-bytes
+      - "${SHARDCOREDB_RAFT_SNAPSHOT_BYTES:-67108864}"
