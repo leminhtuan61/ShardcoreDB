@@ -481,6 +481,17 @@ enum Outcome {
     Stats(Box<ShardStats>),
     /// A [`OpKind::HotSet`] or [`OpKind::HotDrop`] was carried out.
     Ack,
+    /// The shard did not carry out the `keys` keys it had of a multi-key
+    /// command: the error reply, in the batch's `data`. See
+    /// [`Body::Failed`].
+    // Nothing makes one yet.
+    #[allow(dead_code)]
+    Failed { error: Range<usize>, keys: u32 },
+    /// It is not known whether the operation was carried out: the
+    /// connection that asked is to be closed. See [`Body::Abort`].
+    // Nothing makes one yet.
+    #[allow(dead_code)]
+    Abort { keys: u32 },
 }
 
 #[derive(Debug)]
@@ -1456,6 +1467,11 @@ impl<S: ServerStore> Dispatcher<S> {
                     }
                     continue;
                 }
+                Outcome::Failed { error, keys } => Body::Failed {
+                    error: &batch.data[error.clone()],
+                    keys: *keys,
+                },
+                &Outcome::Abort { keys } => Body::Abort { keys },
             };
             results += 1;
             deliver(reply.ticket, body);
@@ -1688,6 +1704,54 @@ mod tests {
 
     fn ready(queue: &mut ReplyQueue) -> String {
         String::from_utf8(std::mem::take(queue.ready_mut())).unwrap()
+    }
+
+    #[test]
+    fn results_between_threads_keep_their_size() {
+        assert_eq!(size_of::<Outcome>(), 24);
+        assert_eq!(size_of::<Reply>(), 40);
+    }
+
+    #[test]
+    fn a_failed_part_and_an_abort_reach_the_reply_queue() {
+        let keys = keys_by_shard(2);
+        let mut d0 = Dispatcher::new(0, 2, HashMapStore::new());
+        let mut queue = ReplyQueue::new();
+        let [far, further] = [keys[1][0].as_bytes(), keys[1][1].as_bytes()];
+        let near = keys[0][0].as_bytes();
+        dispatch(&mut d0, &mut queue, &[b"DEL", far, near, further]);
+        dispatch(&mut d0, &mut queue, &[b"GET", far]);
+        dispatch(&mut d0, &mut queue, &[b"PING"]);
+        assert_eq!(d0.awaiting(), 2);
+        assert_eq!(queue.outstanding(), 3);
+        // The other thread does not execute them: its shard refuses the
+        // keys of the `DEL`, and what became of the `GET` is not known.
+        d0.outgoing_mut(1).clear();
+
+        let error = b"-TRYAGAIN not now\r\n";
+        let mut batch = Batch {
+            data: error.to_vec(),
+            ..Batch::default()
+        };
+        batch.replies.push(Reply {
+            ticket: Ticket { conn: 7, slot: 0 },
+            outcome: Outcome::Failed {
+                error: 0..error.len(),
+                keys: 2,
+            },
+        });
+        batch.replies.push(Reply {
+            ticket: Ticket { conn: 7, slot: 1 },
+            outcome: Outcome::Abort { keys: 1 },
+        });
+        d0.receive(1, &mut batch, |ticket, body| {
+            assert_eq!(ticket.conn, 7);
+            queue.complete(ticket.slot, body);
+        });
+        assert!(batch.is_empty());
+        assert_eq!(d0.awaiting(), 0);
+        assert!(queue.is_settled() && queue.is_aborted() && queue.is_cut_off());
+        assert_eq!(ready(&mut queue), "-TRYAGAIN not now\r\n");
     }
 
     #[test]
