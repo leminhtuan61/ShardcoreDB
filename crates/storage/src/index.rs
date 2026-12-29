@@ -24,6 +24,14 @@
 //! (SWAR on the control word) and then the window, so it virtually never
 //! follows a reference to the wrong item.
 //!
+//! The control words of a segment are kept together, apart from the slot
+//! words: a lookup of a key that is not there, and the probe of an insert,
+//! read only the control words, which take 1/9 of the index and are the part
+//! most likely to be in a cache. A lookup that finds its key reads a control
+//! word and then a slot word, one after the other. A caller with a batch of
+//! keys can start loading both at once with [`Index::prefetch`], since the
+//! slot words of a key's home group are known from the hash alone.
+//!
 //! # Growth
 //!
 //! A full segment never causes work outside itself (apart from the directory
@@ -436,6 +444,40 @@ impl Index {
             segment: segment_id as u32,
             slot: slot as u32,
         })
+    }
+
+    /// Starts loading the control word and the slot words of the group
+    /// where probing for `hash` begins; see
+    /// [`ShardStore::prefetch_index`](crate::ShardStore::prefetch_index).
+    #[inline]
+    pub(crate) fn prefetch(&self, hash: u64) {
+        let segment = &self.segments[self.segment_of(hash)];
+        let group = segment.home(window_of(hash, segment.base));
+        crate::touch(segment.words[group]);
+        // The 8 slot words of the group: 64 bytes, on one or two cache lines.
+        let first = segment.groups as usize + group * GROUP;
+        crate::touch(segment.words[first]);
+        crate::touch(segment.words[first + GROUP - 1]);
+    }
+
+    /// The item of the first entry of the home group of `hash` whose tag and
+    /// window match, if any: almost always the item of the key, when the key
+    /// is there. Reads no item, and does not probe past the home group.
+    #[inline]
+    pub(crate) fn candidate(&self, hash: u64) -> Option<ItemRef> {
+        let segment = &self.segments[self.segment_of(hash)];
+        let window = window_of(hash, segment.base);
+        let group = segment.home(window);
+        let mut matches = match_tag(segment.words[group], tag_of(hash));
+        while matches != 0 {
+            let slot = group * GROUP + (matches.trailing_zeros() / 8) as usize;
+            let word = segment.slot_word(slot);
+            if (word >> ItemRef::BITS) as u32 == window {
+                return Some(ItemRef::from_raw(word & REF_MASK));
+            }
+            matches &= matches - 1;
+        }
+        None
     }
 
     #[inline]
@@ -1130,6 +1172,39 @@ mod tests {
         );
         visited.sort_unstable();
         assert_eq!(visited, (0..500).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn candidate_is_the_entry_in_its_home_group() {
+        let n: u64 = if cfg!(miri) { 300 } else { 50_000 };
+        for config in [TINY, IndexConfig::default()] {
+            let mut h = Harness::new(config, mix);
+            for id in 0..n {
+                h.insert(id);
+            }
+            // Removals leave tombstones and empty slots behind.
+            for id in (0..n).step_by(5) {
+                h.remove(id);
+            }
+            let (mut found, mut wrong) = (0, 0);
+            for id in 0..2 * n {
+                h.index.prefetch(mix(id));
+                match h.index.candidate(mix(id)) {
+                    Some(item) if item.raw() == id => found += 1,
+                    // A candidate is only a guess: another key whose hash
+                    // agrees in the 31 bits of tag and window (the lookup
+                    // itself compares the keys).
+                    Some(_) => wrong += 1,
+                    // Not there, or placed past its home group.
+                    None => {}
+                }
+            }
+            assert!(wrong * 1000 <= n, "{wrong} wrong candidates");
+            // Most present keys sit in their home group.
+            let present = h.model.len();
+            assert!(found * 10 >= present * 8, "{found} of {present}");
+            h.check(2 * n);
+        }
     }
 
     #[test]

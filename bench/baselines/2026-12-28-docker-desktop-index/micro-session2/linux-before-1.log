@@ -1,0 +1,50 @@
+== linux-before-1 start
+time 2026-12-28T20:20:32
+macos loadavg { 3.27 6.10 8.76 }
+vm loadavg 0.09 1.84 2.45 1/636 55523
+    Finished `bench` profile [optimized + debuginfo] target(s) in 0.08s
+     Running benches/store.rs (/target/Perf-index-base/release/build/shardcoredb-storage/eebc285047679a0c/out/store-eebc285047679a0c)
+store: 10000000 keys of 16 bytes, values of 32 bytes, each with a deadline
+load: 3.70 s, 370.5 ns per key on average (from an empty store)
+bytes per key, engine accounting: 75.02 (log 64.07, index 10.94, large items 0.00)
+bytes per key, process RSS after the load minus before: 77.16 (2359296 -> 773980160 bytes)
+Benchmarking store/get_hit/10000000
+Benchmarking store/get_hit/10000000: Warming up for 3.0000 s
+Benchmarking store/get_hit/10000000: Collecting 100 samples in estimated 10.000 s (31M iterations)
+Benchmarking store/get_hit/10000000: Analyzing
+store/get_hit/10000000  time:   [301.56 ns 311.87 ns 323.48 ns]
+Found 13 outliers among 100 measurements (13.00%)
+  9 (9.00%) high mild
+  4 (4.00%) high severe
+Benchmarking store/get_miss/10000000
+Benchmarking store/get_miss/10000000: Warming up for 3.0000 s
+Benchmarking store/get_miss/10000000: Collecting 100 samples in estimated 10.000 s (125M iterations)
+Benchmarking store/get_miss/10000000: Analyzing
+store/get_miss/10000000 time:   [76.896 ns 78.451 ns 80.529 ns]
+Found 2 outliers among 100 measurements (2.00%)
+  1 (1.00%) high mild
+  1 (1.00%) high severe
+Benchmarking store/set_same_size/10000000
+Benchmarking store/set_same_size/10000000: Warming up for 3.0000 s
+Benchmarking store/set_same_size/10000000: Collecting 100 samples in estimated 10.001 s (21M iterations)
+Benchmarking store/set_same_size/10000000: Analyzing
+store/set_same_size/10000000
+                        time:   [384.94 ns 400.71 ns 422.18 ns]
+Found 10 outliers among 100 measurements (10.00%)
+  2 (2.00%) high mild
+  8 (8.00%) high severe
+Benchmarking store/insert/10000000
+Benchmarking store/insert/10000000: Warming up for 3.0000 s
+Benchmarking store/insert/10000000: Collecting 100 samples in estimated 10.002 s (21M iterations)
+Benchmarking store/insert/10000000: Analyzing
+store/insert/10000000   time:   [213.45 ns 217.06 ns 221.14 ns]
+Found 16 outliers among 100 measurements (16.00%)
+  5 (5.00%) low severe
+  4 (4.00%) low mild
+  3 (3.00%) high mild
+  4 (4.00%) high severe
+
+== linux-before-1 end
+time 2026-12-28T20:21:35
+macos loadavg { 2.96 5.47 8.34 }
+vm loadavg 0.67 1.68 2.36 2/637 55906

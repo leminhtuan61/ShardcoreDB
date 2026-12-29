@@ -642,6 +642,19 @@ impl Log {
         &segment.mem[item.0 as usize & (self.segment_size - 1)..]
     }
 
+    /// Starts loading the first two cache lines of an item: all of an item
+    /// of up to 64 bytes wherever it starts. Reading an item reads its
+    /// header first and finds the key and the value from it, so the second
+    /// line would otherwise only be requested once the first has arrived.
+    #[inline]
+    pub(crate) fn prefetch(&self, item: ItemRef) {
+        let bytes = self.bytes(item);
+        crate::touch(bytes[0]);
+        if let Some(&byte) = bytes.get(63) {
+            crate::touch(byte);
+        }
+    }
+
     /// Writes an item over the one at `item`, which must have exactly the
     /// same size.
     pub(crate) fn write_in_place(

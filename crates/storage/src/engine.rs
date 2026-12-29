@@ -838,6 +838,18 @@ impl ShardStore for Engine {
     fn len(&self) -> usize {
         self.index.len()
     }
+
+    #[inline]
+    fn prefetch_index(&self, key: &[u8]) {
+        self.index.prefetch(hash_key(key));
+    }
+
+    #[inline]
+    fn prefetch_item(&self, key: &[u8]) {
+        if let Some(item) = self.index.candidate(hash_key(key)) {
+            self.log.prefetch(item);
+        }
+    }
 }
 
 /// Appends the keys of `segment` that the snapshot still needs to its

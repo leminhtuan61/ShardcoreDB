@@ -32,6 +32,8 @@ enum Op {
     /// Cleaner steps until it has nothing left to do.
     CleanAll(usize),
     Advance(u64),
+    /// Both prefetch hints for a key; they must change nothing.
+    Prefetch(u16),
 }
 
 /// Deadlines are generated relative to the current time so that both live and
@@ -120,12 +122,13 @@ fn op() -> impl Strategy<Value = Op> {
         4 => key.clone().prop_map(Op::Get),
         3 => key.clone().prop_map(Op::Del),
         2 => key.clone().prop_map(Op::Expiry),
-        4 => (key, expiry).prop_map(|(key, expiry)| Op::SetExpiry(key, expiry)),
+        4 => (key.clone(), expiry).prop_map(|(key, expiry)| Op::SetExpiry(key, expiry)),
         3 => prop_oneof![1..40usize, 200..2_000usize].prop_map(Op::Sweep),
         1 => (1..300usize).prop_map(Op::SweepAll),
         3 => prop_oneof![1..200usize, 1_000..100_000usize].prop_map(Op::Clean),
         1 => (64..10_000usize).prop_map(Op::CleanAll),
         2 => (0..25u64).prop_map(Op::Advance),
+        2 => key.prop_map(Op::Prefetch),
     ]
 }
 
@@ -226,6 +229,18 @@ fn run(config: Config, ops: &[Op]) -> Result<(), TestCaseError> {
                 model.sweep(usize::MAX, now);
             }
             Op::Advance(ms) => now += ms,
+            Op::Prefetch(key) => {
+                let key = key_bytes(key);
+                let (len, expiring) = (engine.len(), engine.expiring());
+                engine.prefetch_index(&key);
+                engine.prefetch_item(&key);
+                prop_assert_eq!(
+                    (engine.len(), engine.expiring()),
+                    (len, expiring),
+                    "step {}",
+                    step
+                );
+            }
         }
         // Expired keys the engine has not come across yet are still counted.
         prop_assert!(engine.len() >= model.len(), "step {}: {:?}", step, op);

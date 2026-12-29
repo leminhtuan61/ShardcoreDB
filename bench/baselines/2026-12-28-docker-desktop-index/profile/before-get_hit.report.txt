@@ -1,0 +1,31 @@
+Warning:
+Kernel address maps (/proc/{kallsyms,modules}) were restricted.
+
+Check /proc/sys/kernel/kptr_restrict before running 'perf record'.
+
+As no suitable kallsyms nor vmlinux was found, kernel samples
+can't be resolved.
+
+Samples in kernel modules can't be resolved as well.
+
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 244K of event 'cpu-clock'
+# Event count (approx.): 24445144270
+#
+# Overhead  Command          Shared Object           Symbol                                                                                                                                                                                                                                                                                                                                                                                                       
+# ........  ...............  ......................  .............................................................................................................................................................................................................................................................................................................................................................................................................
+#
+    45.90%  store-eebc28504  store-eebc285047679a0c  [.] <shardcoredb_storage::item::Item>::parse
+    43.27%  store-eebc28504  store-eebc285047679a0c  [.] <shardcoredb_storage::engine::Engine>::lookup
+     7.26%  store-eebc28504  store-eebc285047679a0c  [.] <shardcoredb_storage::engine::Engine as shardcoredb_storage::ShardStore>::get
+     1.09%  store-eebc28504  store-eebc285047679a0c  [.] <criterion::bencher::Bencher>::iter::<bool, store::main::{closure#5}::{closure#0}>
+     1.03%  store-eebc28504  libc.so.6               [.] memcmp
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

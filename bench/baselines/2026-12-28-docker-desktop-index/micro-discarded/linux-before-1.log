@@ -1,0 +1,54 @@
+== linux-before-1 start
+time 2026-12-28T19:28:24
+macos loadavg { 78.12 83.95 53.03 }
+vm loadavg 2.53 2.32 2.67 9/727 11825
+container scdb-sim-harness shardcoredb-dev Up 17 seconds
+stats scdb-sim-harness 505.99% 376.6MiB / 7.667GiB
+    Finished `bench` profile [optimized + debuginfo] target(s) in 0.62s
+     Running benches/store.rs (/target/Perf-index-base/release/build/shardcoredb-storage/eebc285047679a0c/out/store-eebc285047679a0c)
+store: 10000000 keys of 16 bytes, values of 32 bytes, each with a deadline
+load: 11.59 s, 1159.3 ns per key on average (from an empty store)
+bytes per key, engine accounting: 75.02 (log 64.07, index 10.94, large items 0.00)
+bytes per key, process RSS after the load minus before: 77.16 (2359296 -> 773980160 bytes)
+Benchmarking store/get_hit/10000000
+Benchmarking store/get_hit/10000000: Warming up for 3.0000 s
+Benchmarking store/get_hit/10000000: Collecting 100 samples in estimated 10.007 s (6.7M iterations)
+Benchmarking store/get_hit/10000000: Analyzing
+store/get_hit/10000000  time:   [469.86 ns 558.88 ns 687.57 ns]
+Found 5 outliers among 100 measurements (5.00%)
+  3 (3.00%) high mild
+  2 (2.00%) high severe
+Benchmarking store/get_miss/10000000
+Benchmarking store/get_miss/10000000: Warming up for 3.0000 s
+Benchmarking store/get_miss/10000000: Collecting 100 samples in estimated 10.000 s (75M iterations)
+Benchmarking store/get_miss/10000000: Analyzing
+store/get_miss/10000000 time:   [125.80 ns 134.08 ns 144.46 ns]
+Found 4 outliers among 100 measurements (4.00%)
+  1 (1.00%) high mild
+  3 (3.00%) high severe
+Benchmarking store/set_same_size/10000000
+Benchmarking store/set_same_size/10000000: Warming up for 3.0000 s
+Benchmarking store/set_same_size/10000000: Collecting 100 samples in estimated 10.168 s (146k iterations)
+Benchmarking store/set_same_size/10000000: Analyzing
+store/set_same_size/10000000
+                        time:   [8.0252 µs 9.3062 µs 10.795 µs]
+Found 6 outliers among 100 measurements (6.00%)
+  4 (4.00%) high mild
+  2 (2.00%) high severe
+Benchmarking store/insert/10000000
+Benchmarking store/insert/10000000: Warming up for 3.0000 s
+Benchmarking store/insert/10000000: Collecting 100 samples in estimated 10.005 s (5.6M iterations)
+Benchmarking store/insert/10000000: Analyzing
+store/insert/10000000   time:   [360.67 ns 420.40 ns 495.96 ns]
+Found 9 outliers among 100 measurements (9.00%)
+  6 (6.00%) high mild
+  3 (3.00%) high severe
+
+== linux-before-1 end
+time 2026-12-28T19:29:30
+macos loadavg { 43.72 72.60 51.03 }
+vm loadavg 11.48 4.69 3.45 26/787 17509
+container scdb-commit-queue shardcoredb-dev Up 15 seconds
+container scdb-sim-harness shardcoredb-dev Up About a minute
+stats scdb-commit-queue 118.99% 125.5MiB / 7.667GiB
+stats scdb-sim-harness 290.39% 636.9MiB / 7.667GiB
