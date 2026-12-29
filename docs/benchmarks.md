@@ -193,7 +193,9 @@ measured.
 changed when a write is copied and parsed less often on its way through the log: the
 same three configurations as in [Three replicated nodes](#three-replicated-nodes-2026-12-30)
 (**A** replication off, **B0** one replicated node, **C** three nodes), before (`main` at
-`1cdaaa1`) and after, on one thread.
+`1cdaaa1`) and after, on one thread. `main` has moved since (to `b3484a3`, with fixes to
+the replicated server around elections, lost entries and multi-key writes); neither side
+was measured again.
 
 **Laptop VM figures, and relative ones.** Everything said there holds here: one Docker
 Desktop VM (8 vCPUs, 7.7 GB) on an Apple M1 Pro, the three nodes and the load generator in
@@ -250,7 +252,7 @@ columns "before" are `main`.
 - **`Item::parse`, which stood out on a follower in the flat profile, is not in the apply
   path.** With call graphs it is the expiry sweep: every `SET` of the load has an expiry,
   and the sweep visits items that are not in the processor's cache. It costs the same on a
-  server without replication (4 to 9 ns per write in these runs; a follower just does
+  server without replication (3 to 9 ns per write in these runs; a follower just does
   little else), so the store was left alone.
 - **The page faults are the entries kept in memory.** 24.4 faults per 1,000 writes is what
   one copy of every entry in memory takes when none is ever released, which is how these
@@ -260,8 +262,8 @@ columns "before" are `main`.
   often. Raising glibc's trim threshold brings the leader down to 24.5, worth about 2% of
   its time, but leaves less room in the memory bound of the back-pressure test and is not
   part of this change.
-- **At pipeline 1 none of this is visible.** One reply per `send` puts two thirds of a
-  leader's time into the TCP stack (3.9 of 5.9 µs per write on B0); everything this change
+- **At pipeline 1 none of this is visible.** One reply per `send` puts four fifths of a
+  leader's time into the TCP stack (4.6 of 5.9 µs per write on B0); everything this change
   touches is under 0.3 µs there. The profiles are in
   [`profile/`](../bench/baselines/2026-12-30-docker-desktop-write-cost/profile/).
 

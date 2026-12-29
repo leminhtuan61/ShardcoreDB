@@ -61,7 +61,8 @@ The invocations ran in four slots of 9 to 13 minutes. The first slot (repeat 1 o
 B0) was slower than the later ones on both sides on `set` at pipeline 16; its rows are in
 the file and in the ranges.
 
-Source: before is `main` at `1cdaaa1`; after is the change on top of it. The harness of
+Source: before is `main` at `1cdaaa1`; after is the change on top of it. `main` moved to
+`b3484a3` afterwards; neither side was measured again. The harness of
 both sides had the one-line change to `bench/run.sh` that this directory's commit makes
 (the wait for a leader accepts the fields `INFO replication` now has after
 `peers_connected`); without it no three-node invocation starts on that `main`. Server
