@@ -58,8 +58,7 @@ server then keeps every shard in a log in the data directory, answers a write
 once the log is synced, and restores the shards from the logs when it starts.
 With more nodes in --peers the server checks these options and the data
 directory, and then refuses to run. A build without the 'replication' feature
-refuses --peers without checking. BGSAVE and SAVE answer with an error, and
---max-memory cannot be used with --peers yet):
+refuses --peers without checking. BGSAVE and SAVE answer with an error):
       --peers <ID>=<HOST>:<PORT>,...
                                  Every node of the cluster, this one included, each
                                  with the first port of its peer port range: thread i

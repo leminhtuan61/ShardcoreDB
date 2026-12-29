@@ -29,11 +29,25 @@
 //! `now <= d`; a command that finds it later removes it and behaves as if
 //! the key had never been there. Keys that expire and are not asked for
 //! again are removed by [`Engine::sweep`].
+//!
+//! # A replicated shard
+//!
+//! On a shard whose writes go through a replicated log every copy of the
+//! shard must end up with the same contents, so what a command does may
+//! depend on nothing but the log:
+//!
+//! * a read removes nothing ([`Engine::read`]): whether an expired key is
+//!   still there would otherwise depend on which copy was asked;
+//! * a write of a committed entry is stored whatever the memory limit says
+//!   ([`Engine::apply_writes`]): the limit is checked before the write is
+//!   put into the log, with [`Engine::write_need`], and never afterwards.
 
 use shardcoredb_resp::{Request, encode};
 use shardcoredb_storage::{
-    KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
+    ApplyError, KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, StoreError, Sweep,
 };
+
+use crate::dispatch::ServerStore;
 
 const SYNTAX: &str = "ERR syntax error";
 
@@ -214,11 +228,203 @@ impl Command {
 pub struct Engine<S> {
     store: S,
     now_ms: u64,
+    /// See [`apply_writes`](Self::apply_writes).
+    applies: bool,
+    /// See [`exhausted`](Self::exhausted).
+    exhausted: bool,
 }
 
-impl<S: ShardStore> Engine<S> {
+/// The longest value a counter command stores: `i64::MIN` in decimal.
+#[cfg(feature = "replication")]
+const MAX_INTEGER_LEN: usize = 20;
+
+impl<S: ServerStore> Engine<S> {
     pub fn new(store: S) -> Self {
-        Self { store, now_ms: 0 }
+        Self {
+            store,
+            now_ms: 0,
+            applies: false,
+            exhausted: false,
+        }
+    }
+
+    /// From now on the writes executed are those of committed log entries:
+    /// none is refused for the memory limit, because every copy of the
+    /// shard has to store it ([`ServerStore::apply_set`]). Whether the
+    /// shard has room is asked before a write is put into the log; see
+    /// [`write_need`](Self::write_need).
+    pub fn apply_writes(&mut self) {
+        self.applies = true;
+    }
+
+    /// `true` once a write that had to be stored could not be, because
+    /// there is no memory to be had at all ([`ApplyError::Exhausted`]).
+    /// The shard then lacks a write of its log and must not go on.
+    pub fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    /// Stores a value. Only where a store without a memory limit would
+    /// fail does this fail on a shard that applies its log.
+    #[inline]
+    fn put(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        options: SetOptions,
+    ) -> Result<SetOutcome, StoreError> {
+        match self.store.set(key, value, options, self.now_ms) {
+            Err(StoreError::OutOfMemory) if self.applies => {
+                let applied = self.store.apply_set(key, value, options, self.now_ms);
+                self.applied(applied)
+            }
+            result => result,
+        }
+    }
+
+    /// Sets or drops a deadline; see [`put`](Self::put).
+    #[inline]
+    fn put_expiry(&mut self, key: &[u8], expiry: SetExpiry) -> Result<bool, StoreError> {
+        match self.store.set_expiry(key, expiry, self.now_ms) {
+            Err(StoreError::OutOfMemory) if self.applies => {
+                let applied = self.store.apply_set_expiry(key, expiry, self.now_ms);
+                self.applied(applied)
+            }
+            result => result,
+        }
+    }
+
+    #[cold]
+    fn applied<T>(&mut self, result: Result<T, ApplyError>) -> Result<T, StoreError> {
+        result.map_err(|error| match error {
+            ApplyError::KeyTooLong => StoreError::KeyTooLong,
+            ApplyError::ValueTooLong => StoreError::ValueTooLong,
+            ApplyError::Exhausted => {
+                self.exhausted = true;
+                StoreError::OutOfMemory
+            }
+        })
+    }
+
+    /// Executes a read (`GET`, `MGET`, `EXISTS`, `TTL`, `PTTL`) and
+    /// appends its reply to `out`, like [`execute`](Self::execute), but
+    /// without removing a key that has expired: it reads as missing and
+    /// stays where it is. The request has passed the checks of `execute`
+    /// for the number of its arguments.
+    pub fn read(&self, request: Request<'_, '_>, out: &mut Vec<u8>) {
+        let arg = |index| request.get(index).unwrap_or_default();
+        match request.name().and_then(Command::parse) {
+            Some(Command::Get) => self.peek_element(arg(1), out),
+            Some(Command::Mget) => {
+                encode::array_header(out, request.len() - 1);
+                for key in request.args().skip(1) {
+                    self.peek_element(key, out);
+                }
+            }
+            Some(Command::Exists) => {
+                let found = request
+                    .args()
+                    .skip(1)
+                    .filter(|key| self.peek_exists(key))
+                    .count();
+                encode::integer(out, found as i64);
+            }
+            Some(Command::Ttl) => self.peek_ttl(arg(1), 1000, out),
+            Some(Command::Pttl) => self.peek_ttl(arg(1), 1, out),
+            _ => {
+                debug_assert!(false, "not a read");
+                encode::error(out, "ERR internal error: not a read");
+            }
+        }
+    }
+
+    /// [`mget_element`](Self::mget_element) without removing an expired
+    /// key.
+    pub fn peek_element(&self, key: &[u8], out: &mut Vec<u8>) {
+        match self.store.peek(key, self.now_ms) {
+            Some(value) => encode::bulk_string(out, value),
+            None => encode::null(out),
+        }
+    }
+
+    /// [`exists_key`](Self::exists_key) without removing an expired key.
+    pub fn peek_exists(&self, key: &[u8]) -> bool {
+        self.store.peek_expiry(key, self.now_ms) != KeyExpiry::Missing
+    }
+
+    fn peek_ttl(&self, key: &[u8], unit_ms: i64, out: &mut Vec<u8>) {
+        let expiry = self.store.peek_expiry(key, self.now_ms);
+        encode::integer(out, time_left(expiry, self.now(), unit_ms));
+    }
+
+    /// What executing the write `request` can take from the free bytes of
+    /// the store ([`ServerStore::free_bytes`]) at most, whenever it is
+    /// executed: the size of what it stores, as a new item with a
+    /// deadline. A command that stores nothing needs 0.
+    ///
+    /// `pending` bounds the needs of the writes that were accepted before
+    /// this one and are not executed yet, 0 if there is none. Only a
+    /// change of a deadline looks at the key as it is now, to tell whether
+    /// the item has to be written anew, and by the time it is executed one
+    /// of those writes may have put another item there, of a need of
+    /// `pending` at most.
+    #[cfg(feature = "replication")]
+    pub(crate) fn write_need(
+        &self,
+        command: Command,
+        request: Request<'_, '_>,
+        pending: usize,
+    ) -> usize {
+        let arg = |index| request.get(index).unwrap_or_default();
+        let item = |key: &[u8], value_len: usize| {
+            self.store.set_need(key.len(), value_len, SetExpiry::Keep)
+        };
+        match command {
+            Command::Set => item(arg(1), arg(2).len()),
+            Command::Setex | Command::Psetex => item(arg(1), arg(3).len()),
+            Command::Mset | Command::Msetnx => {
+                let mut args = request.args().skip(1);
+                let mut need = 0usize;
+                while let (Some(key), Some(value)) = (args.next(), args.next()) {
+                    need = need.saturating_add(item(key, value.len()));
+                }
+                need
+            }
+            Command::Incr | Command::Decr | Command::Incrby | Command::Decrby => {
+                item(arg(1), MAX_INTEGER_LEN)
+            }
+            Command::Expire | Command::Pexpire | Command::Expireat | Command::Pexpireat => {
+                self.expiry_need(arg(1), SetExpiry::At(u64::MAX), pending)
+            }
+            Command::Persist => self.expiry_need(arg(1), SetExpiry::Never, pending),
+            _ => 0,
+        }
+    }
+
+    /// The need of a pair of an `MSET`; see [`write_need`](Self::write_need).
+    #[cfg(feature = "replication")]
+    pub(crate) fn pair_need(&self, key: &[u8], value: &[u8]) -> usize {
+        self.store.set_need(key.len(), value.len(), SetExpiry::Keep)
+    }
+
+    #[cfg(feature = "replication")]
+    fn expiry_need(&self, key: &[u8], expiry: SetExpiry, pending: usize) -> usize {
+        let whole = || {
+            let value = self.store.peek(key, self.now_ms).map_or(0, <[u8]>::len);
+            self.store.set_need(key.len(), value, SetExpiry::Keep)
+        };
+        if pending > 0 {
+            // Whatever is there by then: the item of now, or one of a
+            // write that is on its way.
+            match self.store.peek_expiry(key, self.now_ms) {
+                KeyExpiry::Missing => pending,
+                _ => pending.max(whole()),
+            }
+        } else if self.store.set_expiry_need(key, expiry, self.now_ms) > 0 {
+            whole()
+        } else {
+            0
+        }
     }
 
     /// Sets the current time, in milliseconds since the Unix epoch (clients
@@ -337,7 +543,7 @@ impl<S: ShardStore> Engine<S> {
                 if !matches!(self.store.expiry(arg(1), self.now_ms), KeyExpiry::At(_)) {
                     return encode::integer(out, 0);
                 }
-                match self.store.set_expiry(arg(1), SetExpiry::Never, self.now_ms) {
+                match self.put_expiry(arg(1), SetExpiry::Never) {
                     Ok(had_deadline) => encode::integer(out, i64::from(had_deadline)),
                     Err(error) => store_error(out, error),
                 }
@@ -365,7 +571,7 @@ impl<S: ShardStore> Engine<S> {
     }
 
     fn store_value(&mut self, key: &[u8], value: &[u8], options: SetOptions, out: &mut Vec<u8>) {
-        match self.store.set(key, value, options, self.now_ms) {
+        match self.put(key, value, options) {
             Ok(SetOutcome::Stored) => encode::simple_string(out, "OK"),
             Ok(SetOutcome::ConditionNotMet) => encode::null(out),
             Err(error) => store_error(out, error),
@@ -470,9 +676,7 @@ impl<S: ShardStore> Engine<S> {
     /// Stores `value` at `key` without a deadline, whatever was there: one
     /// pair of an `MSET`.
     pub fn mset_pair(&mut self, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
-        self.store
-            .set(key, value, SetOptions::new(), self.now_ms)
-            .map(|_| ())
+        self.put(key, value, SetOptions::new()).map(|_| ())
     }
 
     /// `true` if `key` exists. This is one key's share of an `EXISTS`.
@@ -507,10 +711,7 @@ impl<S: ShardStore> Engine<S> {
             condition: SetCondition::Always,
             expiry: SetExpiry::Keep,
         };
-        match self
-            .store
-            .set(key, sum.to_string().as_bytes(), keep, self.now_ms)
-        {
+        match self.put(key, sum.to_string().as_bytes(), keep) {
             Ok(_) => encode::integer(out, sum),
             Err(error) => store_error(out, error),
         }
@@ -586,10 +787,7 @@ impl<S: ShardStore> Engine<S> {
         }
         match u64::try_from(when) {
             Ok(deadline) if when > self.now() => {
-                if let Err(error) = self
-                    .store
-                    .set_expiry(key, SetExpiry::At(deadline), self.now_ms)
-                {
+                if let Err(error) = self.put_expiry(key, SetExpiry::At(deadline)) {
                     return store_error(out, error);
                 }
             }
@@ -604,23 +802,29 @@ impl<S: ShardStore> Engine<S> {
     /// `TTL` (`unit_ms` 1000) and `PTTL` (`unit_ms` 1): the time `key` has
     /// left, -1 if it has no deadline, -2 if it does not exist.
     fn ttl(&mut self, key: &[u8], unit_ms: i64, out: &mut Vec<u8>) {
-        let reply = match self.store.expiry(key, self.now_ms) {
-            KeyExpiry::Missing => -2,
-            KeyExpiry::Never => -1,
-            KeyExpiry::At(deadline) => {
-                let left = i64::try_from(deadline)
-                    .unwrap_or(i64::MAX)
-                    .saturating_sub(self.now())
-                    .max(0);
-                if unit_ms == 1 {
-                    left
-                } else {
-                    // Rounded to the nearest second, as Redis does.
-                    left.saturating_add(unit_ms / 2) / unit_ms
-                }
+        let expiry = self.store.expiry(key, self.now_ms);
+        encode::integer(out, time_left(expiry, self.now(), unit_ms));
+    }
+}
+
+/// The reply of `TTL` (`unit_ms` 1000) or `PTTL` (`unit_ms` 1) for a key
+/// that expires as `expiry` says, at the time `now`.
+fn time_left(expiry: KeyExpiry, now: i64, unit_ms: i64) -> i64 {
+    match expiry {
+        KeyExpiry::Missing => -2,
+        KeyExpiry::Never => -1,
+        KeyExpiry::At(deadline) => {
+            let left = i64::try_from(deadline)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(now)
+                .max(0);
+            if unit_ms == 1 {
+                left
+            } else {
+                // Rounded to the nearest second, as Redis does.
+                left.saturating_add(unit_ms / 2) / unit_ms
             }
-        };
-        encode::integer(out, reply);
+        }
     }
 }
 
@@ -800,7 +1004,7 @@ fn parse_i64(digits: &[u8]) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use shardcoredb_resp::{Parsed, Parser};
-    use shardcoredb_storage::HashMapStore;
+    use shardcoredb_storage::{HashMapStore, ShardStore};
 
     use super::*;
 

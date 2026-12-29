@@ -87,6 +87,9 @@ equal share, rounded down to whole megabytes, and at least 4 MiB per thread is r
 `INFO` reports the limit as `maxmemory` and what is used as `used_memory` and the `log_*`
 fields ([INFO fields](commands.md#info-fields)).
 
+On a [single replicated node](#a-single-replicated-node) the limit is enforced earlier and
+by an estimate; see there.
+
 ## Running on macOS or an older kernel
 
 On macOS, or any host without a recent Linux kernel, run it in the development container
@@ -153,6 +156,24 @@ differently from one without `--peers`:
   server says so when it starts.
 - **Reads wait their turn.** A read is answered after the writes the shard took before it,
   never from a state that an unanswered write has not reached.
+- **Keys expire by the time of the log.** A write is executed at the time its log entry
+  carries. A read sees a key that has run out on the clock as missing, but does not remove
+  it; the expiry sweep and the log cleaner remove keys by the time the log has been
+  executed up to, not by the clock. A shard that gets no writes while it holds keys with a
+  time limit has its time moved by a log entry of its own, about once a second. So the
+  memory of a key that has run out is given back up to a second later than without
+  `--peers`, `DBSIZE` counts the key for that long, and an idle shard with such keys still
+  writes a few bytes to its log every second.
+- **`--max-memory` is checked before a write is logged.** A write is answered with `-OOM`,
+  and never reaches the log, unless the shard is sure to have room for it and for the
+  writes that were taken and are not executed yet. The estimate is cautious: it sets aside
+  three megabytes of every shard's share instead of one, counts every write as a new item
+  (a write that replaces a value of the same size is refused on a full shard, too), and
+  counts keys that have run out until they are removed. Deleting keys makes room at once.
+  What is in the log is always stored: after a restart with a smaller `--max-memory` the
+  shards hold what the logs say, beyond the limit, and take no write that needs room until
+  enough keys are gone. If a shard gets no memory at all for a write of its log, the
+  server stops with a message that names the shard.
 - **A restart restores the shards from the logs**, before the server accepts connections:
   every write that was answered is there. What a crash left of a write that was under way
   is cut off. Keys keep the deadlines they were given.
@@ -174,7 +195,6 @@ What is missing for now, each refused or said rather than done halfway:
   entries in memory as well, and a restart executes all of it. `--raft-snapshot-bytes` has
   no effect. This makes a single replicated node a thing to test and measure, not to keep
   data in for long.
-- `--max-memory` is refused together with `--peers`.
 - `--wal-sync interval:MS` is refused; `always` and `never` are there.
 - While a shard has more than 4096 log entries that it has not executed yet (many
   connections with long pipelines, on a disk whose syncs are slow), further writes are

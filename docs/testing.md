@@ -29,6 +29,15 @@ across a restart: acknowledged writes survive `SIGKILL` under load, a log cut at
 its last record loses that record only, a log damaged in a part that had been synced is
 refused with the file and the offset, a log that cannot be written stops the server, and
 a data directory of other settings is refused.
+`crates/shardcoredb/tests/replicated_rules.rs` holds the tests of what keeps the copies of a
+replicated shard the same, without threads or I/O and on every platform: a shard with a
+memory limit takes random commands, and copies started from its log, with other expiry
+sweeps and cleaner steps between the entries and a later clock, hold the same; reads remove
+nothing; an idle shard still loses its expired keys; a write without room is refused before
+it is logged, counting the writes that are on their way; and a write of the log is stored
+beyond the limit. `crates/shardcoredb/tests/memory_limit.rs` runs the last three against a
+real node as well, across restarts. `REPLICATED=1 docker/dev/redis-diff.sh` compares the
+replies of a single replicated node with those of Redis.
 
 The workspace builds everywhere, but the server and its integration tests need Linux. On
 other hosts `make check` covers only the portable parts; run the full set in the development

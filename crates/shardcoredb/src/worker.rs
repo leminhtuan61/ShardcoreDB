@@ -668,7 +668,7 @@ impl Worker {
         if let (Some(settings), Some(view)) = (&config.replication, setup.view) {
             // Opens the shard from its log; what it then holds is what was
             // "loaded".
-            loaded.keys = worker.replicate(settings, view)?;
+            loaded.keys = worker.replicate(settings, view, config.max_memory)?;
         }
         Ok((worker, loaded))
     }

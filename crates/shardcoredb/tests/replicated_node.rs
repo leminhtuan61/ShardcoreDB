@@ -853,14 +853,6 @@ fn what_a_single_node_does_not_do_yet_is_refused() {
         "{}",
         exit.stderr
     );
-    let exit = run(&["--threads", "1", "--max-memory", "8388608"]);
-    assert_eq!(exit.code, Some(1), "{}", exit.stderr);
-    assert!(
-        exit.stderr
-            .contains("--max-memory is not available with --peers yet"),
-        "{}",
-        exit.stderr
-    );
     let exit = run(&["--peers", "1=127.0.0.1:1,2=127.0.0.1:20,3=127.0.0.1:40"]);
     assert_eq!(exit.code, Some(1), "{}", exit.stderr);
     assert!(

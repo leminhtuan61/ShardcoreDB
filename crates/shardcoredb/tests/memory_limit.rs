@@ -336,3 +336,273 @@ fn a_limit_below_the_minimum_is_a_startup_error() {
         "{message}"
     );
 }
+
+/// The memory limit on a single replicated node. There a write is refused
+/// before it is put into the shard's log, by an estimate of what the shard
+/// is sure to have room for, and what is in the log is stored whatever the
+/// limit says: a restart executes the log again and must end up with the
+/// same keys.
+#[cfg(feature = "replication")]
+mod replicated_node {
+    use std::fs;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use common::process::TempDir;
+
+    const LIMIT: usize = 8 * MIB;
+
+    fn start(dir: &Path, limit: usize) -> Option<Server> {
+        let limit = limit.to_string();
+        Server::start_node(dir, &["--threads", "1", "--max-memory", &limit])
+    }
+
+    /// What the one log file of the node's only shard holds.
+    fn log_bytes(dir: &Path) -> Vec<u8> {
+        let shard = dir.join("shard-0");
+        let mut logs: Vec<_> = fs::read_dir(&shard)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "log"))
+            .collect();
+        assert_eq!(logs.len(), 1, "one segment in {}", shard.display());
+        fs::read(logs.pop().unwrap()).unwrap()
+    }
+
+    /// Stores keys `tag:0`, `tag:1`, ... with values of `len` bytes, a
+    /// pipeline at a time, until a whole pipeline is refused. Returns the
+    /// keys that were stored. (A write behind a refused one in a pipeline
+    /// can still be taken: the ones before it are promised a little more
+    /// room than they take.)
+    fn fill(stream: &mut TcpStream, tag: &str, len: usize) -> Vec<String> {
+        let value = vec![b'v'; len];
+        let mut stored = Vec::new();
+        for batch in 0..100_000 {
+            let keys: Vec<String> = (0..16)
+                .map(|i| format!("{tag}:{:06}", batch * 16 + i))
+                .collect();
+            let requests: Vec<u8> = keys
+                .iter()
+                .flat_map(|key| request(&[b"SET", key.as_bytes(), &value]))
+                .collect();
+            let replies = exchange(stream, &requests, keys.len());
+            let before = stored.len();
+            for (key, reply) in keys.into_iter().zip(&replies) {
+                if reply == "+OK" {
+                    stored.push(key);
+                } else {
+                    assert!(reply.starts_with("-OOM "), "{reply:?}");
+                }
+            }
+            if stored.len() == before {
+                return stored;
+            }
+        }
+        panic!("the server never refused a write");
+    }
+
+    #[test]
+    fn a_full_node_refuses_writes_before_anything_is_logged() {
+        let dir = TempDir::new("oom-log");
+        let Some(server) = start(dir.path(), LIMIT) else {
+            return;
+        };
+        let mut c = server.connect();
+        let stored = fill(&mut c, "full", 1000);
+        // Three segments of the limit are not counted on: the cleaner's
+        // and the two the log of the store is writing to.
+        let item = 8 + "full:000000".len() + 1000;
+        assert!(
+            stored.len() * item > LIMIT - 4 * MIB && stored.len() * item <= LIMIT - 3 * MIB,
+            "{} items of {item} bytes under a limit of {LIMIT}",
+            stored.len()
+        );
+        // And then with the smallest items, until nothing fits.
+        let small = fill(&mut c, "s", 0);
+        let keys = stored.len() + small.len();
+        assert_eq!(count(&mut c, "memory", "maxmemory"), LIMIT);
+        assert!(count(&mut c, "memory", "log_segments") <= LIMIT / MIB);
+
+        // Whatever needs room is refused, and the log file stays as it is.
+        let logged = log_bytes(dir.path());
+        let value = vec![b'v'; 1000];
+        let mut requests = Vec::new();
+        for i in 0..200 {
+            requests.extend(request(&[b"SET", format!("more:{i}").as_bytes(), &value]));
+        }
+        requests.extend(request(&[b"INCR", b"counter"]));
+        requests.extend(request(&[b"PEXPIRE", stored[4].as_bytes(), b"100000"]));
+        requests.extend(request(&[b"MSET", b"a", &value, b"b", &value]));
+        requests.extend(request(&[b"SETEX", b"a", b"100", &value]));
+        let refused = exchange(&mut c, &requests, 204);
+        for reply in &refused {
+            assert!(reply.starts_with("-OOM "), "{refused:?}");
+        }
+        roundtrip(&mut c, &[b"DBSIZE"], format!(":{keys}\r\n").as_bytes());
+        assert!(
+            log_bytes(dir.path()) == logged,
+            "a refused write is in the log"
+        );
+
+        // Everything that needs no room still works, and a deleted key is
+        // room for the next write.
+        roundtrip(&mut c, &[b"GET", stored[0].as_bytes()], &bulk(&value));
+        roundtrip(&mut c, &[b"TTL", stored[4].as_bytes()], b":-1\r\n");
+        roundtrip(
+            &mut c,
+            &[b"DEL", stored[0].as_bytes(), stored[1].as_bytes()],
+            b":2\r\n",
+        );
+        roundtrip(&mut c, &[b"SET", b"other", &value], b"+OK\r\n");
+        roundtrip(&mut c, &[b"GET", b"other"], &bulk(&value));
+        assert!(count(&mut c, "memory", "log_segments") <= LIMIT / MIB);
+    }
+
+    /// The keys of `expected`, and no others, with their values.
+    fn verify(server: &Server, expected: &HashMap<Vec<u8>, Vec<u8>>) {
+        let mut c = server.connect();
+        for (key, value) in expected {
+            roundtrip(&mut c, &[b"GET", key], &bulk(value));
+        }
+        roundtrip(
+            &mut c,
+            &[b"DBSIZE"],
+            format!(":{}\r\n", expected.len()).as_bytes(),
+        );
+    }
+
+    #[test]
+    fn no_acknowledged_write_is_lost_at_the_limit_or_by_a_restart_there() {
+        const CONNECTIONS: usize = 4;
+        let dir = TempDir::new("oom-restart");
+        let Some(server) = start(dir.path(), LIMIT) else {
+            return;
+        };
+        // Overwrites and deletions of four times what fits, in pipelines,
+        // until each connection has been refused often: the shard is at
+        // its limit, with garbage all over its log.
+        let clients: Vec<_> = (0..CONNECTIONS)
+            .map(|id| {
+                let mut c = server.connect();
+                thread::spawn(move || {
+                    let mut rng = Rng::new(0x00a11 + id as u64);
+                    let mut held = HashMap::new();
+                    let mut refused = 0;
+                    while refused < 300 {
+                        let mut requests = Vec::new();
+                        let mut sent = Vec::new();
+                        for _ in 0..rng.between(1, 32) {
+                            let key = format!("c{id}:{}", rng.below(3000)).into_bytes();
+                            if rng.below(5) == 0 {
+                                requests.extend(request(&[b"DEL", &key]));
+                                sent.push((key, None));
+                            } else {
+                                let len = rng.between(300, 3000);
+                                let value = vec![b'a' + (len % 26) as u8; len];
+                                requests.extend(request(&[b"SET", &key, &value]));
+                                sent.push((key, Some(value)));
+                            }
+                        }
+                        let replies = exchange(&mut c, &requests, sent.len());
+                        for ((key, value), reply) in sent.into_iter().zip(replies) {
+                            match value {
+                                Some(value) if reply == "+OK" => {
+                                    held.insert(key, value);
+                                }
+                                Some(_) => {
+                                    assert!(reply.starts_with("-OOM "), "{reply:?}");
+                                    refused += 1;
+                                }
+                                None => {
+                                    assert!(reply == ":0" || reply == ":1", "{reply:?}");
+                                    held.remove(&key);
+                                }
+                            }
+                        }
+                    }
+                    held
+                })
+            })
+            .collect();
+        let mut expected = HashMap::new();
+        for client in clients {
+            expected.extend(client.join().expect("a client failed (see above)"));
+        }
+        assert!(expected.len() > 1000, "{} keys", expected.len());
+        verify(&server, &expected);
+        // The writes that were taken had room: the limit holds.
+        let mut c = server.connect();
+        assert!(count(&mut c, "memory", "log_segments") <= LIMIT / MIB);
+        assert!(count(&mut c, "stats", "log_cleaner_segments") > 0);
+        drop(c);
+
+        // The log is executed again, on an empty store, without the
+        // deletions and the cleaning having happened in between as they
+        // did: every key is there.
+        server.stop(libc::SIGKILL);
+        let server = start(dir.path(), LIMIT).unwrap();
+        verify(&server, &expected);
+        // And on a node with half the room: what is in the log is stored
+        // beyond the limit, and then nothing more is taken until keys go.
+        server.stop(libc::SIGTERM);
+        let server = start(dir.path(), LIMIT / 2).unwrap();
+        verify(&server, &expected);
+        let mut c = server.connect();
+        let reply = exchange(&mut c, &request(&[b"SET", b"new", b"value"]), 1);
+        assert!(reply[0].starts_with("-OOM "), "{reply:?}");
+        let key = expected.keys().next().unwrap();
+        roundtrip(&mut c, &[b"DEL", key], b":1\r\n");
+    }
+
+    /// Nothing is written to the shard and nothing reads its keys: the
+    /// leader moves the shard's time by itself, and the keys go.
+    #[test]
+    fn an_idle_shard_still_expires_its_keys() {
+        let dir = TempDir::new("idle-expiry");
+        let Some(server) = start(dir.path(), LIMIT) else {
+            return;
+        };
+        let mut c = server.connect();
+        let mut requests = request(&[b"SET", b"forever", b"v"]);
+        for i in 0..50 {
+            requests.extend(request(&[
+                b"SET",
+                format!("brief:{i}").as_bytes(),
+                b"v",
+                b"PX",
+                b"300",
+            ]));
+        }
+        assert!(
+            exchange(&mut c, &requests, 51)
+                .iter()
+                .all(|reply| reply == "+OK")
+        );
+        roundtrip(&mut c, &[b"DBSIZE"], b":51\r\n");
+        // `DBSIZE` counts what the shards hold, expired or not, and asks
+        // for no key.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let held = exchange(&mut c, &request(&[b"DBSIZE"]), 1);
+            if held[0] == ":1" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the keys stay: DBSIZE {held:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
+        roundtrip(&mut c, &[b"GET", b"forever"], b"$1\r\nv\r\n");
+
+        // After a restart the log says when the keys were set and how far
+        // the time got: they are gone again.
+        server.stop(libc::SIGTERM);
+        let server = start(dir.path(), LIMIT).unwrap();
+        let mut c = server.connect();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while exchange(&mut c, &request(&[b"DBSIZE"]), 1)[0] != ":1" {
+            assert!(Instant::now() < deadline, "the keys are back");
+            thread::sleep(Duration::from_millis(50));
+        }
+        roundtrip(&mut c, &[b"GET", b"brief:7"], b"$-1\r\n");
+    }
+}

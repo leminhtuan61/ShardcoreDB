@@ -96,8 +96,8 @@ use std::time::{Duration, Instant};
 
 use io_uring::{IoUring, squeue};
 use shardcoredb_storage::{
-    CleanerStats, Engine, KeyExpiry, LogStats, SetExpiry, SetOptions, SetOutcome, ShardStore,
-    SnapshotProgress, StoreError, Sweep,
+    ApplyError, CleanerStats, Engine, KeyExpiry, LogStats, SetExpiry, SetOptions, SetOutcome,
+    ShardStore, SnapshotProgress, StoreError, Sweep,
 };
 
 use crate::dispatch::{FinishedSave, SHARD_LAYOUT, ServerStore, ShardOutcome};
@@ -695,6 +695,29 @@ impl Shard {
         }
     }
 
+    /// Runs `write`, a write of the engine that is not refused for the
+    /// memory limit and makes room with the cleaner first. A step of the
+    /// cleaner can copy keys for a snapshot in progress, so before each
+    /// the snapshot's buffer is bounded as before any operation
+    /// ([`relieve`](Self::relieve)).
+    #[cold]
+    fn beyond_limit<T>(
+        &mut self,
+        write: impl FnOnce(&mut Engine, &mut dyn FnMut(&mut Engine)) -> T,
+    ) -> T {
+        // Relieving needs the whole shard, with its engine in its place;
+        // the write holds the engine. It is taken out for the write and
+        // put back for every relief.
+        let mut engine = std::mem::take(&mut self.engine);
+        let result = write(&mut engine, &mut |engine| {
+            std::mem::swap(engine, &mut self.engine);
+            self.relieve();
+            std::mem::swap(engine, &mut self.engine);
+        });
+        self.engine = engine;
+        result
+    }
+
     /// Tells the shard how the last iteration of the event loop went: it
     /// slept until something happened, and it found completions to handle
     /// (`work`) or not. A thread that slept and woke up to nothing is idle,
@@ -1070,6 +1093,46 @@ impl ServerStore for Shard {
     fn clean(&mut self, budget: usize, now_ms: u64) -> bool {
         self.relieve();
         self.engine.clean(budget, now_ms).pending
+    }
+
+    // A read that changes nothing copies nothing for a snapshot.
+    fn peek(&self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
+        self.engine.peek(key, now_ms)
+    }
+
+    fn peek_expiry(&self, key: &[u8], now_ms: u64) -> KeyExpiry {
+        self.engine.peek_expiry(key, now_ms)
+    }
+
+    fn apply_set(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        options: SetOptions,
+        now_ms: u64,
+    ) -> Result<SetOutcome, ApplyError> {
+        self.beyond_limit(|engine, relieve| engine.apply_set(key, value, options, now_ms, relieve))
+    }
+
+    fn apply_set_expiry(
+        &mut self,
+        key: &[u8],
+        expiry: SetExpiry,
+        now_ms: u64,
+    ) -> Result<bool, ApplyError> {
+        self.beyond_limit(|engine, relieve| engine.apply_set_expiry(key, expiry, now_ms, relieve))
+    }
+
+    fn free_bytes(&self) -> usize {
+        self.engine.free_bytes()
+    }
+
+    fn set_need(&self, key_len: usize, value_len: usize, expiry: SetExpiry) -> usize {
+        self.engine.set_need(key_len, value_len, expiry)
+    }
+
+    fn set_expiry_need(&self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> usize {
+        self.engine.set_expiry_need(key, expiry, now_ms)
     }
 
     fn begin_snapshot(&mut self, generation: u64, now_ms: u64) {
