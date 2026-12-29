@@ -205,7 +205,9 @@ a sync was still on its way, or that were written without one. Damage there is t
 interrupted write and cut off, also if the bytes had been synced, and the member comes back
 without the records from there on. A record is covered from the moment anything is appended
 behind bytes that are synced; for an entry that is usually the append that records it as
-committed. A snapshot file has no such marks at all: one that does not read back is taken
+committed. A member that does not sync every append (`ShardConfig::sync_entries` off) writes
+a mark only behind a sync that it was told of, so more of its log is in that part: all it
+wrote since. A snapshot file has no such marks at all: one that does not read back is taken
 for a write that a crash cut short and passed over, wherever the damage is. The first run
 below flips no bits in snapshot files; the second does.
 
