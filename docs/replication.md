@@ -273,8 +273,10 @@ leader_node_id:2
 cluster_nodes:3
 shards_led:0
 shards_served:0
-shard_0:role=follower,serving=0,leader=2,term=1,commit=6,applied=6,peers_connected=2
-shard_1:role=follower,serving=0,leader=2,term=1,commit=3,applied=3,peers_connected=2
+shards_ready:2
+ready:1
+shard_0:role=follower,serving=0,leader=2,term=1,commit=6,applied=6,peers_connected=2,ready=1,sending=0,loading=0
+shard_1:role=follower,serving=0,leader=2,term=1,commit=3,applied=3,peers_connected=2,ready=1,sending=0,loading=0
 peer_frames_dropped:0
 raft_frames_refused:0
 ...
@@ -290,7 +292,8 @@ max_memory_mismatches:0
 | `node_id`, `leader_node_id` | This node, and the node that leads shard 0; 0 while none is known |
 | `cluster_nodes` | Number of nodes in `--peers` |
 | `shards_led`, `shards_served` | Shards this node leads, and shards it answers commands for. The leader node serves clients fully when `shards_served` equals the number of shards: each shard elects on its own and the nodes then bring the leaders to the node that leads shard 0, so for a moment after an election a node can be `master` and still answer `-TRYAGAIN` or `-READONLY` for the keys of some shards |
-| `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), and to how many other nodes the thread is connected (2 when all three nodes are up). The figures are those of the last tick |
+| `shards_ready`, `ready` | Shards that are ready, and `1` when every shard is. A node answers `PING` as soon as it listens, before its shards know a leader. A shard is ready once it knows a leader, has executed its log up to what was committed when it first knew one after the start, and is not in the middle of being sent a snapshot; on the node that leads, once it also serves. Wait for `ready:1` after starting a node rather than sending a command until it is taken. It does not say that a follower has everything the leader has: compare `applied` with the leader's `commit` for that |
+| `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), to how many other nodes the thread is connected (2 when all three nodes are up), whether it is ready, to how many nodes it is sending a snapshot (`sending`) and whether it is loading one (`loading`). The figures are those of the last tick, except `ready` |
 | `peer_frames_dropped` | Messages for other nodes dropped because a connection's output was full; the protocol sends again what matters |
 | `raft_*` | Counters of the shards' members, added up; among them `raft_compactions` (logs cut), `raft_snapshots_sent`, `raft_loads_done` (snapshots of another node loaded), `raft_time_entries` (see [Expiry](#expiry-and-time)), `raft_writes_shed` (writes answered `-TRYAGAIN` under backlog) |
 
@@ -662,12 +665,18 @@ The details are under [A single replicated node](configuration.md#a-single-repli
 `BGSAVE`, `SAVE` and `LASTSAVE` work on every node, for that node alone: `SAVE` answers
 when every shard of the node has its snapshot, `LASTSAVE` is the oldest of the times at
 which the shards' last snapshots began. `INFO persistence` reports
-`snapshot_shards_writing`, `snapshot_apply_holds` and `snapshot_longest_iteration_usec`.
+`snapshot_shards_writing`, `snapshot_apply_holds` and, for the iterations of a thread's
+loop during which a shard wrote a snapshot or one travelled, `snapshot_longest_iteration_usec`
+(the longest by the clock), `snapshot_longest_iteration_cpu_usec` (the processor time the
+thread used in that iteration: far less than the first means the thread was kept off the
+processor) and `snapshot_longest_work_usec` (the most processor time any such iteration used).
 
 A node that was down gets what it missed from the leader's log. If the leader has cut its
-log since, it sends the snapshot file of the shard instead, in pieces of 256 KiB between
-its other messages; the node gives up what it holds of the shard, loads the keys as the
-pieces come, and goes on from the snapshot once its file is on the disk. With
+log since, it sends the snapshot file of the shard instead, in pieces of 64 KiB between
+its other messages, read through the thread's io_uring so that the disk does not hold the
+thread up; the node gives up what it holds of the shard, loads the keys as the
+pieces come, one piece per iteration of its loop, and goes on from the snapshot once its
+file is on the disk. With
 `--raft-snapshot-bytes 1048576` on every node, node 3 down, and 40,000 writes of 1 KiB on
 the other two (42 snapshots and log cuts on the leader), node 3 came back like this:
 
@@ -783,6 +792,8 @@ Not verified:
 - **Client libraries that do not follow the leader.** go-redis with the loop above is
   checked; redis-py, Jedis, Lettuce and the cluster clients are not, and none of them
   follows `-READONLY Node N` by itself.
-- **Snapshots between nodes of more than some ten megabytes**, more than one node being
-  sent a snapshot at once, and a snapshot arriving while the node writes one of its own.
+- **Snapshots between nodes of more than about half a gigabyte**, and snapshots sent
+  between hosts: two nodes sent a snapshot at once, a snapshot arriving while the node
+  writes one of its own, and either end killed in the middle are tested on one machine
+  over loopback (see [Testing](testing.md)).
 - **Long runs.** The longest cluster run is minutes.

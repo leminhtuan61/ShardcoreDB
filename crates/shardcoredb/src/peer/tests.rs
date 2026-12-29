@@ -676,6 +676,59 @@ fn a_connection_cut_in_the_middle_of_a_frame_is_made_again() {
     expect_hello(&second, &mut side);
 }
 
+/// While receives are held nothing that the other node sends reaches the
+/// shard, and nothing of it is lost: it is all there when they are no
+/// longer held. A hold that is taken back at once, with the request that
+/// ends the receive still on its way, leaves the connection receiving.
+#[test]
+fn held_receives_leave_what_arrives_in_the_kernel() {
+    let fake = Fake::new();
+    let mut side = Side::alone(1, &fake, |_| {});
+    let stream = fake.accept(&mut side);
+    let mut bytes = fake.hello_bytes();
+    bytes.extend_from_slice(&frame(1, 3000));
+    write_all(&stream, &mut side, &bytes);
+    side.until("the first frame arrives", |side| {
+        side.shard.stats().frames_refused == 1
+    });
+
+    side.peers.hold(&mut side.ring, true).unwrap();
+    assert!(side.peers.held());
+    // The receive ends before anything more is written.
+    for _ in 0..20 {
+        side.step();
+    }
+    let received = side.peers.stats().bytes_received;
+    let mut bytes = Vec::new();
+    for id in 2..12 {
+        bytes.extend_from_slice(&frame(id, 20_000));
+    }
+    write_all(&stream, &mut side, &bytes);
+    for _ in 0..200 {
+        side.step();
+    }
+    assert_eq!(side.shard.stats().frames_refused, 1);
+    assert_eq!(side.peers.stats().bytes_received, received);
+    assert!(side.peers.connected(2), "{:?}", side.events);
+
+    side.peers.hold(&mut side.ring, false).unwrap();
+    side.until("the frames that waited arrive", |side| {
+        side.shard.stats().frames_refused == 11
+    });
+
+    // Held and let go in one iteration, several times over.
+    for round in 0..5u64 {
+        side.peers.hold(&mut side.ring, true).unwrap();
+        side.peers.hold(&mut side.ring, false).unwrap();
+        write_all(&stream, &mut side, &frame(100 + round, 5000));
+        side.until("a frame arrives after a hold that was taken back", |side| {
+            side.shard.stats().frames_refused == 12 + round
+        });
+    }
+    assert!(side.downs().is_empty(), "{:?}", side.events);
+    assert_eq!(side.peers.stats().closed, 0);
+}
+
 /// A node that takes nothing off its connection costs the sender a bounded
 /// amount of memory: frames beyond it are dropped, whole, and counted.
 #[test]

@@ -147,7 +147,7 @@ account, with what was run, is in
 - **No authentication or encryption between nodes.**
 - **Not verified:** power loss; real disks; x86-64; nodes on more than one host; clocks
   that differ between nodes; `--max-memory` that differs between nodes; client libraries
-  other than go-redis with a loop that follows the leader; snapshots of more than some
-  ten megabytes sent between nodes; runs longer than minutes. The linearizability test
+  other than go-redis with a loop that follows the leader; snapshots of more than about
+  half a gigabyte sent between nodes; runs longer than minutes. The linearizability test
   with cut connections has not been run since the time and memory rules and the
   snapshots were added.

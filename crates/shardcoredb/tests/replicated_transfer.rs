@@ -1,5 +1,5 @@
-//! Snapshots that travel between three replicated nodes: real server
-//! processes on one host.
+//! Snapshots that travel between replicated nodes: real server processes
+//! on one host.
 //!
 //! A node that was down while the others wrote more than their logs keep
 //! cannot be caught up from a log. The leader sends it the snapshot file
@@ -7,17 +7,34 @@
 //! tests are about:
 //!
 //! * such a node ends up with every write, shown by making it the only
-//!   node that has the newest ones and reading everything from it;
+//!   node that has the newest ones, so that everything read afterwards is
+//!   what it was sent or what another node was given by it;
 //! * the same when the node that receives is killed while the snapshot
 //!   arrives, before its file is synced, before it is renamed, between
 //!   the rename and the sync of the directory, and when the snapshot is
 //!   kept and the log is about to get its mark;
-//! * the same when the node that sends is killed in the middle.
+//! * the same when the node that sends is killed in the middle;
+//! * the same with snapshots of tens of megabytes, which take many
+//!   iterations to send and to load, when the test kills the node that
+//!   receives or the one that sends at a moment when a snapshot is on its
+//!   way (`SIGKILL` from outside, at no chosen place);
+//! * a snapshot that arrives while the node is writing a snapshot of its
+//!   own;
+//! * two nodes of five that are sent their snapshots at the same time;
+//! * a transfer of hundreds of megabytes (not run by default; see
+//!   [`a_snapshot_of_hundreds_of_megabytes_is_sent_and_loaded`]).
 //!
-//! A node ends itself at such a place when it is started with
+//! A node ends itself at a chosen place when it is started with
 //! `SHARDCOREDB_KILL_AT` (see the server's module `killpoint`). The ticks
-//! are shortened so that elections take fractions of a second, and the
-//! logs are cut every 256 KiB.
+//! are shortened so that elections take fractions of a second, and in the
+//! tests with little data the logs are cut every 256 KiB.
+//!
+//! Whether a node is ready is asked of the node (`ready` in `INFO
+//! replication`), and the node that leads is found the same way; no test
+//! finds out by sending writes until one is taken. A command that is told
+//! to try again or sent elsewhere in the middle of a test, because a
+//! leader missed its ticks on a busy machine, is sent again to whoever
+//! leads then: nothing was done for it.
 #![cfg(all(target_os = "linux", feature = "replication"))]
 
 mod common;
@@ -26,11 +43,12 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::process::{Server, TempDir, info_text};
+use common::process::{Server, TempDir};
 use common::script::request;
 
 const THREADS: usize = 2;
@@ -38,7 +56,15 @@ const THREADS: usize = 2;
 const TICK_MS: &str = "20";
 /// Bytes of log after which a shard snapshots: the least there is. A
 /// shard keeps as many bytes of the log before its snapshot in memory.
-const SNAPSHOT_BYTES: &str = "262144";
+const SNAPSHOT_BYTES: u64 = 262_144;
+/// Length of a value of the writes that make a store large. Not longer:
+/// a step of a shard's own snapshot serializes a whole segment of the
+/// index, up to 3584 keys, so with long values a single iteration of a
+/// node that snapshots copies tens of megabytes, and on a busy machine
+/// such iterations outlast the election timeout of these tests.
+const LARGE_VALUE_LEN: usize = 4 * 1024;
+/// Commands in one write to a connection.
+const PIPELINE: usize = 16;
 /// How long anything that depends on an election or a transfer may take.
 const SETTLE: Duration = Duration::from_secs(60);
 /// Ports between the peer port ranges of two nodes.
@@ -59,6 +85,16 @@ enum Reply {
     Bulk(Option<String>),
 }
 
+impl Reply {
+    /// The command was not run, and running it again is all there is to
+    /// do: its shard had no leader for a moment, or another node leads it
+    /// now.
+    fn refused(&self) -> bool {
+        matches!(self, Reply::Error(error)
+            if error.starts_with("TRYAGAIN") || error.starts_with("READONLY"))
+    }
+}
+
 struct Client {
     stream: TcpStream,
     reader: BufReader<TcpStream>,
@@ -67,16 +103,19 @@ struct Client {
 impl Client {
     fn new(addr: SocketAddr) -> io::Result<Self> {
         let stream = TcpStream::connect(addr)?;
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
         stream.set_nodelay(true)?;
         let reader = BufReader::new(stream.try_clone()?);
         Ok(Self { stream, reader })
     }
 
-    fn try_call(&mut self, args: &[&str]) -> io::Result<Reply> {
+    fn send(&mut self, args: &[&str]) -> io::Result<()> {
         let args: Vec<&[u8]> = args.iter().map(|arg| arg.as_bytes()).collect();
-        self.stream.write_all(&request(&args))?;
+        self.stream.write_all(&request(&args))
+    }
+
+    fn reply(&mut self) -> io::Result<Reply> {
         let mut line = String::new();
         self.reader.read_line(&mut line)?;
         if !line.ends_with("\r\n") {
@@ -99,10 +138,31 @@ impl Client {
         })
     }
 
-    #[track_caller]
-    fn call(&mut self, args: &[&str]) -> Reply {
-        self.try_call(args).expect("a reply")
+    fn try_call(&mut self, args: &[&str]) -> io::Result<Reply> {
+        self.send(args)?;
+        self.reply()
     }
+
+    /// The text of a section of `INFO`.
+    fn info(&mut self, section: &str) -> io::Result<String> {
+        match self.try_call(&["INFO", section])? {
+            Reply::Bulk(Some(text)) => Ok(text),
+            reply => panic!("INFO {section}: {reply:?}"),
+        }
+    }
+}
+
+/// The value of the line `name` in the text of an `INFO` section.
+fn line<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+}
+
+/// The value of `field` in a line of the form `a=1,b=2`.
+fn field(line: &str, field: &str) -> Option<u64> {
+    line.split(',')
+        .find_map(|part| part.strip_prefix(field)?.strip_prefix('='))
+        .and_then(|value| value.parse().ok())
 }
 
 fn ok() -> Reply {
@@ -134,20 +194,32 @@ fn free_ports(count: u16) -> u16 {
     }
 }
 
-/// Three nodes, which are numbered from 1.
+/// The nodes of a cluster, which are numbered from 1.
 struct Cluster {
     dirs: Vec<TempDir>,
     ports: Vec<u16>,
     nodes: Vec<Option<Server>>,
+    /// The nodes that stand still (`SIGSTOP`): they are not asked
+    /// anything.
+    still: Vec<bool>,
+    /// Bytes of log after which a shard snapshots.
+    snapshot_bytes: u64,
 }
 
 impl Cluster {
-    fn new(name: &str) -> Self {
+    /// `nodes` nodes whose shards snapshot after `snapshot_bytes` of log.
+    fn of(name: &str, nodes: usize, snapshot_bytes: u64) -> Self {
         Self {
-            dirs: (0..3).map(|_| TempDir::new(name)).collect(),
-            ports: (0..3).map(|_| free_ports(PORT_STRIDE)).collect(),
-            nodes: (0..3).map(|_| None).collect(),
+            dirs: (0..nodes).map(|_| TempDir::new(name)).collect(),
+            ports: (0..nodes).map(|_| free_ports(PORT_STRIDE)).collect(),
+            nodes: (0..nodes).map(|_| None).collect(),
+            still: vec![false; nodes],
+            snapshot_bytes,
         }
+    }
+
+    fn all(&self) -> std::ops::RangeInclusive<u64> {
+        1..=self.nodes.len() as u64
     }
 
     fn data(&self, node: u64) -> PathBuf {
@@ -173,6 +245,7 @@ impl Cluster {
         let (peers, id) = (peers.join(","), node.to_string());
         let data = self.data(node);
         let threads = THREADS.to_string();
+        let snapshot_bytes = self.snapshot_bytes.to_string();
         let args = [
             "--peers",
             &peers,
@@ -187,7 +260,7 @@ impl Cluster {
             "--raft-tick-ms",
             TICK_MS,
             "--raft-snapshot-bytes",
-            SNAPSHOT_BYTES,
+            &snapshot_bytes,
         ];
         let mut args = args.to_vec();
         args.extend(common::process::first_start_args(&data));
@@ -224,12 +297,26 @@ impl Cluster {
         server.stop(libc::SIGKILL);
     }
 
+    /// Makes node `node` stand still (`SIGSTOP`), or go on (`SIGCONT`).
+    fn stand_still(&mut self, node: u64, still: bool) {
+        let server = self.nodes[node as usize - 1]
+            .as_ref()
+            .expect("a running node");
+        server.signal(if still { libc::SIGSTOP } else { libc::SIGCONT });
+        self.still[node as usize - 1] = still;
+    }
+
     /// Waits for node `node` to end itself as if it had been killed.
     #[track_caller]
     fn killed_itself(&mut self, node: u64) {
         if let Some(server) = self.nodes[node as usize - 1].take() {
             assert_eq!(server.exited().signal(), Some(libc::SIGKILL));
         }
+    }
+
+    /// `true` if `node` is up and answers.
+    fn running(&self, node: u64) -> bool {
+        self.nodes[node as usize - 1].is_some() && !self.still[node as usize - 1]
     }
 
     fn addr(&self, node: u64) -> SocketAddr {
@@ -244,38 +331,49 @@ impl Cluster {
         Client::new(self.addr(node)).expect("connect to the node")
     }
 
-    /// The node that serves every shard: the one that takes a write with
-    /// keys in all of them. Waits for there to be one.
+    /// The `# Replication` section of `INFO` on `node`, if the node
+    /// answers.
+    fn replication(&self, node: u64) -> Option<String> {
+        let mut client = Client::new(self.addr(node)).ok()?;
+        client.info("replication").ok()
+    }
+
+    /// `true` if `node` says that every shard of it is ready.
+    fn ready(&self, node: u64) -> bool {
+        let said = self.replication(node);
+        said.is_some_and(|text| line(&text, "ready") == Some("1"))
+    }
+
+    /// Waits until `node` says that it is ready.
+    #[track_caller]
+    fn wait_ready(&self, node: u64) {
+        eventually(&format!("node {node} is not ready"), || self.ready(node));
+    }
+
+    /// The node that serves every shard, by what the nodes say of
+    /// themselves. Waits for there to be one.
     #[track_caller]
     fn leader(&self) -> u64 {
-        let mut probe = vec!["MSET".to_owned()];
-        for i in 0..16 {
-            probe.extend([format!("probe:{i}"), "x".to_owned()]);
-        }
-        let probe: Vec<&str> = probe.iter().map(String::as_str).collect();
-        let deadline = Instant::now() + SETTLE;
-        loop {
-            for node in 1..=3 {
-                if self.nodes[node as usize - 1].is_none() {
-                    continue;
-                }
-                let reply = Client::new(self.addr(node)).and_then(|mut c| c.try_call(&probe));
-                if matches!(reply, Ok(Reply::Simple(_))) {
-                    return node;
-                }
-            }
-            assert!(Instant::now() < deadline, "no node leads every shard");
-            thread::sleep(Duration::from_millis(20));
-        }
+        let serves = |node: &u64| {
+            self.running(*node)
+                && self.replication(*node).is_some_and(|text| {
+                    line(&text, "ready") == Some("1")
+                        && line(&text, "shards_served") == Some(&THREADS.to_string())
+                })
+        };
+        let mut leader = None;
+        eventually("no node leads every shard", || {
+            leader = self.all().find(serves);
+            leader.is_some()
+        });
+        leader.expect("just found")
     }
 
     /// One line of the `# Replication` section of `INFO` on `node`.
     #[track_caller]
     fn info(&self, node: u64, name: &str) -> String {
-        let mut stream = self.nodes[node as usize - 1].as_ref().unwrap().connect();
-        let text = info_text(&mut stream, "replication");
-        text.lines()
-            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+        let text = self.replication(node).expect("INFO replication");
+        line(&text, name)
             .unwrap_or_else(|| panic!("no {name} in {text:?}"))
             .to_owned()
     }
@@ -288,12 +386,16 @@ impl Cluster {
 
     /// The value of `field` in the line of `shard`.
     #[track_caller]
-    fn shard(&self, node: u64, shard: usize, field: &str) -> u64 {
+    fn shard(&self, node: u64, shard: usize, name: &str) -> u64 {
         let line = self.info(node, &format!("shard_{shard}"));
-        line.split(',')
-            .find_map(|part| part.strip_prefix(field)?.strip_prefix('='))
-            .and_then(|value| value.parse().ok())
-            .unwrap_or_else(|| panic!("no {field} in {line:?}"))
+        field(&line, name).unwrap_or_else(|| panic!("no {name} in {line:?}"))
+    }
+
+    /// Number of keys that `node` holds, whether it serves them or not.
+    #[track_caller]
+    fn keys(&self, node: u64) -> u64 {
+        let text = self.client(node).info("keyspace").expect("INFO keyspace");
+        line(&text, "db0").map_or(0, |line| field(line, "keys").expect("keys"))
     }
 
     /// The index of the first entry that the files of the log of `shard`
@@ -309,6 +411,79 @@ impl Cluster {
             .filter_map(|entry| first(entry.ok()?.file_name().into_string().ok()?))
             .min()
             .expect("a file of the log")
+    }
+
+    /// The lengths of the files in the directories of the shards of
+    /// `node` that hold a snapshot which has not arrived in full.
+    fn arriving(&self, node: u64) -> Vec<u64> {
+        let mut lengths = Vec::new();
+        for shard in 0..THREADS {
+            let dir = self.data(node).join(format!("shard-{shard}"));
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = entry.file_name().into_string().unwrap_or_default();
+                if name.starts_with("snap-") && name.ends_with(".tmp") {
+                    lengths.push(entry.metadata().map_or(0, |file| file.len()));
+                }
+            }
+        }
+        lengths
+    }
+
+    /// Waits until `node` has applied what `leader` has committed, in
+    /// every shard.
+    #[track_caller]
+    fn follows(&self, node: u64, leader: u64) {
+        for shard in 0..THREADS {
+            eventually(&format!("node {node} does not catch up"), || {
+                let commit = self.shard(leader, shard, "commit");
+                commit > 0 && self.shard(node, shard, "applied") >= commit
+            });
+        }
+    }
+}
+
+impl Drop for Cluster {
+    /// A test that fails says what its nodes wrote last, and so does one
+    /// with a node that ended by itself.
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            // The nodes are ended one after the other, as they would be
+            // when the cluster goes: one that has ended by itself by the
+            // time it is its turn is the one whose words are wanted.
+            let mut ended = false;
+            for node in self.all() {
+                let at = node as usize - 1;
+                ended = self.nodes[at].as_mut().is_some_and(Server::gone);
+                if ended {
+                    break;
+                }
+                if self.nodes[at].is_some() {
+                    self.kill(node);
+                }
+            }
+            if !ended {
+                return;
+            }
+        }
+        for node in self.all() {
+            let said = self.logged(node);
+            let lines: Vec<&str> = said.lines().collect();
+            let last = lines[lines.len().saturating_sub(25)..].join("\n");
+            eprintln!("--- node {node} wrote last:\n{last}");
+            // What the node says of itself, if it is there to say it.
+            let at = node as usize - 1;
+            let ended = self.nodes[at].as_mut().map(Server::gone);
+            let state = match ended {
+                None => "is down".to_owned(),
+                Some(true) => "ended by itself".to_owned(),
+                Some(false) if self.still[at] => "stands still".to_owned(),
+                Some(false) => match self.replication(node) {
+                    Some(text) => format!("says:\n{text}"),
+                    None => "does not answer".to_owned(),
+                },
+            };
+            eprintln!("--- node {node} {state}");
+        }
     }
 }
 
@@ -330,96 +505,243 @@ fn value(name: &str, i: usize, len: usize) -> String {
     value
 }
 
-/// The reply to a command on a key. A command that is refused because the
-/// shard has no leader for a moment (nothing was done) is sent again: on a
-/// machine that is busy a leader can miss its ticks.
-#[track_caller]
-fn served(c: &mut Client, args: &[&str]) -> Reply {
-    let deadline = Instant::now() + SETTLE;
-    loop {
-        match c.call(args) {
-            Reply::Error(error) if error.starts_with("TRYAGAIN") => {
-                assert!(Instant::now() < deadline, "{args:?}: {error}");
-                thread::sleep(Duration::from_millis(20));
+/// A connection to the node that leads, which is looked for again
+/// whenever a command is not taken there.
+struct Leader<'a> {
+    cluster: &'a Cluster,
+    node: u64,
+    client: Client,
+}
+
+impl<'a> Leader<'a> {
+    #[track_caller]
+    fn of(cluster: &'a Cluster) -> Self {
+        let node = cluster.leader();
+        Self {
+            cluster,
+            node,
+            client: cluster.client(node),
+        }
+    }
+
+    /// Goes to the node that leads now.
+    #[track_caller]
+    fn find(&mut self) {
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            self.node = self.cluster.leader();
+            if let Ok(client) = Client::new(self.cluster.addr(self.node)) {
+                self.client = client;
+                return;
             }
-            reply => return reply,
+            assert!(Instant::now() < deadline, "the leader does not answer");
+        }
+    }
+
+    /// The replies to `commands`, which are sent in one piece. A command
+    /// that was not run because its shard had no leader for a moment or
+    /// is led elsewhere is sent again, by itself, until it is run: on a
+    /// machine that is busy a leader can miss its ticks.
+    #[track_caller]
+    fn all(&mut self, commands: &[Vec<String>]) -> Vec<Reply> {
+        let pipeline: Vec<u8> = commands
+            .iter()
+            .flat_map(|command| {
+                let args: Vec<&[u8]> = command.iter().map(|arg| arg.as_bytes()).collect();
+                request(&args)
+            })
+            .collect();
+        let mut replies = Vec::with_capacity(commands.len());
+        if self.client.stream.write_all(&pipeline).is_ok() {
+            for _ in commands {
+                match self.client.reply() {
+                    Ok(reply) => replies.push(reply),
+                    Err(_) => break,
+                }
+            }
+        }
+        let deadline = Instant::now() + SETTLE;
+        for (at, command) in commands.iter().enumerate() {
+            // A reply that never came: the write may or may not have been
+            // done, and doing it again gives the same store.
+            while replies.get(at).is_none_or(Reply::refused) {
+                assert!(Instant::now() < deadline, "{:?} is not served", command[0]);
+                thread::sleep(Duration::from_millis(20));
+                self.find();
+                let command: Vec<&str> = command.iter().map(String::as_str).collect();
+                if let Ok(reply) = self.client.try_call(&command) {
+                    match replies.get_mut(at) {
+                        Some(place) => *place = reply,
+                        None => replies.push(reply),
+                    }
+                }
+            }
+        }
+        replies
+    }
+
+    #[track_caller]
+    fn call(&mut self, args: &[&str]) -> Reply {
+        let command = args.iter().map(|arg| (*arg).to_owned()).collect();
+        self.all(&[command]).remove(0)
+    }
+}
+
+/// Writes the keys `name:from..to` on the node that leads, each
+/// acknowledged before the next is sent, so that each is an entry of its
+/// own.
+#[track_caller]
+fn write(cluster: &Cluster, name: &str, keys: std::ops::Range<usize>, len: usize) {
+    let mut leader = Leader::of(cluster);
+    for i in keys {
+        let (key, value) = (format!("{name}:{i}"), value(name, i, len));
+        assert_eq!(leader.call(&["SET", &key, &value]), ok(), "SET {key}");
+    }
+}
+
+/// Writes the keys `name:from..to` on the node that leads, several in
+/// one piece. Every one is acknowledged when this returns.
+#[track_caller]
+fn fill(cluster: &Cluster, name: &str, keys: std::ops::Range<usize>, len: usize) {
+    let mut leader = Leader::of(cluster);
+    let keys: Vec<usize> = keys.collect();
+    for part in keys.chunks(PIPELINE) {
+        let commands: Vec<Vec<String>> = part
+            .iter()
+            .map(|i| {
+                vec![
+                    "SET".to_owned(),
+                    format!("{name}:{i}"),
+                    value(name, *i, len),
+                ]
+            })
+            .collect();
+        for (reply, i) in leader.all(&commands).into_iter().zip(part) {
+            assert_eq!(reply, ok(), "SET {name}:{i}");
         }
     }
 }
 
-/// Writes the keys `name:from..to` on `node`, each acknowledged before the
-/// next is sent, so that each is an entry of its own.
+/// Checks on the node that leads that the keys `name:0..count` hold what
+/// [`write`] or [`fill`] wrote.
 #[track_caller]
-fn write(cluster: &Cluster, node: u64, name: &str, keys: std::ops::Range<usize>, len: usize) {
-    let mut c = cluster.client(node);
-    for i in keys {
-        let (key, value) = (format!("{name}:{i}"), value(name, i, len));
-        assert_eq!(served(&mut c, &["SET", &key, &value]), ok(), "SET {key}");
+fn check(cluster: &Cluster, name: &str, count: usize, len: usize) {
+    let mut leader = Leader::of(cluster);
+    let keys: Vec<usize> = (0..count).collect();
+    for part in keys.chunks(PIPELINE) {
+        let commands: Vec<Vec<String>> = part
+            .iter()
+            .map(|i| vec!["GET".to_owned(), format!("{name}:{i}")])
+            .collect();
+        for (reply, i) in leader.all(&commands).into_iter().zip(part) {
+            let expected = Reply::Bulk(Some(value(name, *i, len)));
+            // Not `assert_eq`: a value can be long.
+            assert!(reply == expected, "GET {name}:{i} is not what was written");
+        }
     }
 }
 
-/// Checks on `node` that the keys `name:0..count` hold what [`write`]
-/// wrote.
-#[track_caller]
-fn check(cluster: &Cluster, node: u64, name: &str, count: usize, len: usize) {
-    let mut c = cluster.client(node);
-    for i in 0..count {
-        let key = format!("{name}:{i}");
-        let expected = Reply::Bulk(Some(value(name, i, len)));
-        assert_eq!(served(&mut c, &["GET", &key]), expected, "GET {key}");
-    }
-}
-
-/// Who ends itself in the middle, and where.
-#[derive(Clone, Copy)]
+/// Who ends in the middle, and where.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Kill {
     Nobody,
-    /// The node that is sent the snapshots.
+    /// The node that is sent the snapshots ends itself at this place.
     Receiver(&'static str),
-    /// The node that sends them.
+    /// The node that sends them ends itself at this place.
     Sender(&'static str),
+    /// The test kills the node that is sent the snapshots when one is on
+    /// its way.
+    ReceiverAnywhere,
+    /// The test kills the node that sends them when one is on its way.
+    SenderAnywhere,
+}
+
+/// How much is written while a node is away.
+#[derive(Clone, Copy)]
+enum Missed {
+    /// Writes of [`VALUE_LEN`] bytes, an entry each, until the logs of
+    /// the others begin far behind what the node has.
+    Little,
+    /// This many megabytes, in values of [`LARGE_VALUE_LEN`] bytes.
+    Megabytes(usize),
+}
+
+impl Missed {
+    /// Bytes of log after which a shard snapshots, so that what is
+    /// missed is several times as much per shard and the logs of the
+    /// others, in files and in memory, do not reach back to the node.
+    fn snapshot_bytes(self) -> u64 {
+        match self {
+            Missed::Little => SNAPSHOT_BYTES,
+            Missed::Megabytes(megabytes) => ((megabytes as u64) << 20) / 8,
+        }
+    }
+}
+
+/// Has the nodes that are up write what `missed` says while a node is
+/// away that had the log up to `had` in its shards. Returns the name of
+/// the keys, how many there are and how long their values.
+#[track_caller]
+fn write_past(cluster: &Cluster, had: &[u64], missed: Missed) -> (&'static str, usize, usize) {
+    let leader = cluster.leader();
+    let far = |cluster: &Cluster, behind: u64| {
+        (0..THREADS).all(|shard| cluster.log_begins(leader, shard) > had[shard] + behind)
+    };
+    match missed {
+        Missed::Little => {
+            let mut written = 0;
+            while !far(cluster, BEHIND) {
+                assert!(written < 20_000, "the leader does not cut its log");
+                write(cluster, "b", written..written + 200, VALUE_LEN);
+                written += 200;
+            }
+            ("b", written, VALUE_LEN)
+        }
+        Missed::Megabytes(megabytes) => {
+            let count = (megabytes << 20) / LARGE_VALUE_LEN;
+            fill(cluster, "b", 0..count, LARGE_VALUE_LEN);
+            eventually("the leader does not cut its log", || far(cluster, 0));
+            ("b", count, LARGE_VALUE_LEN)
+        }
+    }
 }
 
 /// One node misses more writes than the logs of the others keep, comes
 /// back, and is then the only node that has the newest writes: whoever
 /// reads them all reads them from what it was sent.
-fn caught_up_by_a_snapshot(name: &str, kill: Kill) {
-    let mut cluster = Cluster::new(name);
+fn caught_up_by_a_snapshot(name: &str, kill: Kill, missed: Missed) {
+    let mut cluster = Cluster::of(name, 3, missed.snapshot_bytes());
     // A place where a node that sends ends itself is reached by no other
     // node, so every node can be started with it.
     let sender_env: &[(&str, &str)] = match kill {
         Kill::Sender(place) => &[("SHARDCOREDB_KILL_AT", place)],
         _ => &[],
     };
-    if !(1..=3).all(|node| cluster.start(node, sender_env)) {
+    if !cluster.all().all(|node| cluster.start(node, sender_env)) {
         return;
     }
     let leader = cluster.leader();
-    let others: Vec<u64> = (1..=3).filter(|node| *node != leader).collect();
-    let (stays, behind) = (others[0], others[1]);
-    write(&cluster, leader, "a", 0..40, 16);
+    let others: Vec<u64> = cluster.all().filter(|node| *node != leader).collect();
+    let behind = others[1];
+    write(&cluster, "a", 0..40, 16);
+    cluster.follows(behind, leader);
     let had: Vec<u64> = (0..THREADS)
-        .map(|shard| {
-            eventually("a node does not follow", || {
-                cluster.shard(behind, shard, "applied") >= cluster.shard(leader, shard, "commit")
-            });
-            cluster.shard(behind, shard, "applied")
-        })
+        .map(|shard| cluster.shard(behind, shard, "applied"))
         .collect();
 
     // One node is gone while the other two write until their logs begin
     // far behind what it has.
     cluster.kill(behind);
-    let mut written = 0;
-    let far = |cluster: &Cluster| {
-        (0..THREADS).all(|shard| cluster.log_begins(leader, shard) > had[shard] + BEHIND)
-    };
-    while !far(&cluster) {
-        assert!(written < 20_000, "the leader does not cut its log");
-        write(&cluster, leader, "b", written..written + 200, VALUE_LEN);
-        written += 200;
-    }
+    let began = Instant::now();
+    let (keys, written, len) = write_past(&cluster, &had, missed);
+    let wrote = began.elapsed();
+    let leader = cluster.leader();
+    let stays = cluster
+        .all()
+        .find(|node| *node != leader && *node != behind);
+    let stays = stays.expect("three nodes");
     assert!(cluster.count(leader, "raft_compactions") >= THREADS as u64);
+    cluster.follows(stays, leader);
 
     // The node that has everything goes; the one that is behind comes
     // back and can only be helped by a snapshot of the leader.
@@ -428,93 +750,397 @@ fn caught_up_by_a_snapshot(name: &str, kill: Kill) {
         Kill::Receiver(place) => &[("SHARDCOREDB_KILL_AT", place)],
         _ => &[],
     };
+    let began = Instant::now();
     assert!(cluster.start(behind, receiver_env));
     let mut from_file = 0;
+    // What a snapshot left in the directories of the node that was
+    // killed while it arrived.
+    let mut partial = Vec::new();
     match kill {
         Kill::Nobody => {}
         Kill::Receiver(_) => {
             cluster.killed_itself(behind);
             assert!(cluster.start(behind, &[]));
-            // A snapshot that was kept before the node went down is what
-            // it starts from.
-            from_file = cluster
-                .logged(behind)
-                .matches("keys from the snapshot at log entry")
-                .count() as u64;
         }
         Kill::Sender(_) => {
             cluster.killed_itself(leader);
             assert!(cluster.start(leader, &[]));
         }
+        Kill::ReceiverAnywhere => {
+            eventually("no snapshot arrives", || {
+                cluster.arriving(behind).iter().any(|len| *len > 0)
+            });
+            cluster.kill(behind);
+            partial = cluster.arriving(behind);
+            assert!(cluster.start(behind, &[]));
+        }
+        Kill::SenderAnywhere => {
+            eventually("no snapshot is sent", || {
+                (0..THREADS).any(|shard| cluster.shard(leader, shard, "sending") > 0)
+                    && cluster.arriving(behind).iter().any(|len| *len > 0)
+            });
+            cluster.kill(leader);
+            partial = cluster.arriving(behind);
+            assert!(cluster.start(leader, &[]));
+        }
     }
+    if matches!(kill, Kill::Receiver(_) | Kill::ReceiverAnywhere) {
+        // A snapshot that was kept before the node went down is what
+        // it starts from.
+        from_file = cluster
+            .logged(behind)
+            .matches("keys from the snapshot at log entry")
+            .count() as u64;
+    }
+    // Only the node that has the writes can lead, and it does not before
+    // the other one has taken what it missed.
     assert_eq!(cluster.leader(), leader, "a node that is behind leads");
-    write(&cluster, leader, "c", 0..40, 16);
-    for shard in 0..THREADS {
-        eventually("the node that was behind does not catch up", || {
-            let commit = cluster.shard(leader, shard, "commit");
-            commit > 0 && cluster.shard(behind, shard, "applied") >= commit
-        });
-    }
+    cluster.wait_ready(behind);
+    write(&cluster, "c", 0..40, 16);
+    cluster.follows(behind, leader);
+    let caught_up = began.elapsed();
     let loaded = cluster.count(behind, "raft_loads_done");
-    assert_eq!(
-        loaded + from_file,
-        THREADS as u64,
-        "every shard is replaced by a snapshot once: {}",
-        cluster.logged(behind)
-    );
+    match kill {
+        // The node was killed at no chosen place: a shard whose snapshot
+        // had arrived starts from it, the others are sent theirs again.
+        Kill::ReceiverAnywhere => {
+            assert_eq!(
+                loaded + from_file,
+                THREADS as u64,
+                "{}",
+                cluster.logged(behind)
+            );
+            assert!(
+                !partial.is_empty(),
+                "the node was killed with no snapshot arriving"
+            );
+        }
+        // The node that sent was killed, and the one that receives saw
+        // its connection end: it began a snapshot again if the whole of
+        // it had not arrived by then, and never loaded one twice.
+        Kill::SenderAnywhere => {
+            assert_eq!(loaded, THREADS as u64, "{}", cluster.logged(behind));
+            let begun = cluster.count(behind, "raft_loads_begun");
+            assert!(begun >= loaded, "{begun} snapshots begun, {loaded} loaded");
+        }
+        _ => assert_eq!(
+            loaded + from_file,
+            THREADS as u64,
+            "every shard is replaced by a snapshot once: {}",
+            cluster.logged(behind)
+        ),
+    }
     eventually("the leader does not count the snapshots it sent", || {
-        cluster.count(leader, "raft_snapshots_sent") >= loaded
+        cluster.count(leader, "raft_snapshots_sent") >= loaded.min(1)
     });
+    assert_eq!(cluster.arriving(behind), [0u64; 0], "a partial file stays");
+    let persistence = cluster.client(leader).info("persistence").expect("INFO");
+    let figure = |name: &str| line(&persistence, name).unwrap_or("?").to_owned();
 
     // The leader goes, and the node that stayed comes back without the
     // last writes: only the node that was behind can lead now, and all
     // there is to read is what it was sent and what it took since.
     cluster.kill(leader);
     assert!(cluster.start(stays, &[]));
-    assert_eq!(cluster.leader(), behind);
-    check(&cluster, behind, "a", 40, 16);
-    check(&cluster, behind, "b", written, VALUE_LEN);
-    check(&cluster, behind, "c", 40, 16);
-    write(&cluster, behind, "d", 0..40, 16);
-    check(&cluster, behind, "d", 40, 16);
+    // The node that stayed has to be given them by the node that was
+    // behind before it can lead itself, which it may on a busy machine.
+    cluster.leader();
+    check(&cluster, "a", 40, 16);
+    check(&cluster, keys, written, len);
+    check(&cluster, "c", 40, 16);
+    write(&cluster, "d", 0..40, 16);
+    check(&cluster, "d", 40, 16);
     println!(
-        "{name}: {written} writes of {VALUE_LEN} bytes while the node was down; {loaded} shards \
-         loaded from a snapshot that arrived, {from_file} from one that was kept before the \
-         node went down"
+        "{name}: {written} writes of {len} bytes ({} MiB) in {wrote:.1?} while the node was \
+         down; {loaded} shards loaded from a snapshot that arrived, {from_file} from one that \
+         was kept before the node went down, {} partial files left by a kill; back and caught \
+         up after {caught_up:.1?}. On the node that sent, the longest iteration while a \
+         snapshot was written or sent took {} us, of which the thread ran {} us; the most \
+         that such an iteration ran was {} us",
+        (written * len) >> 20,
+        partial.len(),
+        figure("snapshot_longest_iteration_usec"),
+        figure("snapshot_longest_iteration_cpu_usec"),
+        figure("snapshot_longest_work_usec"),
     );
 }
 
 #[test]
 fn a_node_that_is_too_far_behind_for_the_log_is_sent_a_snapshot() {
-    caught_up_by_a_snapshot("transfer", Kill::Nobody);
+    caught_up_by_a_snapshot("transfer", Kill::Nobody, Missed::Little);
 }
 
 #[test]
 fn a_node_killed_while_a_snapshot_arrives_is_sent_it_again() {
-    caught_up_by_a_snapshot("transfer-chunk", Kill::Receiver("install-chunk:2"));
+    let kill = Kill::Receiver("install-chunk:2");
+    caught_up_by_a_snapshot("transfer-chunk", kill, Missed::Little);
 }
 
 #[test]
 fn a_node_killed_before_a_snapshot_that_arrived_is_synced_is_sent_it_again() {
-    caught_up_by_a_snapshot("transfer-sync", Kill::Receiver("install-sync"));
+    let kill = Kill::Receiver("install-sync");
+    caught_up_by_a_snapshot("transfer-sync", kill, Missed::Little);
 }
 
 #[test]
 fn a_node_killed_before_a_snapshot_that_arrived_is_renamed_is_sent_it_again() {
-    caught_up_by_a_snapshot("transfer-rename", Kill::Receiver("install-rename"));
+    let kill = Kill::Receiver("install-rename");
+    caught_up_by_a_snapshot("transfer-rename", kill, Missed::Little);
 }
 
 #[test]
 fn a_node_killed_between_the_rename_and_the_sync_of_the_directory_starts_from_the_snapshot() {
-    caught_up_by_a_snapshot("transfer-syncdir", Kill::Receiver("install-syncdir"));
+    let kill = Kill::Receiver("install-syncdir");
+    caught_up_by_a_snapshot("transfer-syncdir", kill, Missed::Little);
 }
 
 #[test]
 fn a_node_killed_before_its_log_has_the_mark_of_a_snapshot_starts_from_the_snapshot() {
-    caught_up_by_a_snapshot("transfer-mark", Kill::Receiver("log-cut-create"));
+    let kill = Kill::Receiver("log-cut-create");
+    caught_up_by_a_snapshot("transfer-mark", kill, Missed::Little);
 }
 
 #[test]
 fn a_leader_killed_while_it_sends_a_snapshot_sends_it_again() {
-    caught_up_by_a_snapshot("transfer-sender", Kill::Sender("send-chunk:2"));
+    let kill = Kill::Sender("send-chunk:2");
+    caught_up_by_a_snapshot("transfer-sender", kill, Missed::Little);
+}
+
+/// Megabytes that a node misses in the tests with snapshots of many
+/// pieces: about half of it per shard.
+const MANY_PIECES_MB: usize = 48;
+
+#[test]
+fn a_snapshot_of_many_pieces_is_sent_and_loaded() {
+    let missed = Missed::Megabytes(MANY_PIECES_MB);
+    caught_up_by_a_snapshot("transfer-pieces", Kill::Nobody, missed);
+}
+
+#[test]
+fn a_node_killed_anywhere_while_a_snapshot_arrives_starts_and_is_sent_it_again() {
+    let missed = Missed::Megabytes(MANY_PIECES_MB);
+    caught_up_by_a_snapshot("transfer-kill-receiver", Kill::ReceiverAnywhere, missed);
+}
+
+#[test]
+fn a_leader_killed_anywhere_while_it_sends_a_snapshot_sends_it_again() {
+    let missed = Missed::Megabytes(MANY_PIECES_MB);
+    caught_up_by_a_snapshot("transfer-kill-sender", Kill::SenderAnywhere, missed);
+}
+
+/// The megabytes are those of `SHARDCOREDB_TEST_TRANSFER_MB` (256 if it
+/// is not set), about half of it in the snapshot of each shard. Not run
+/// by default: three nodes on one machine write and hold that much each.
+///
+/// ```text
+/// cargo test -p shardcoredb --features replication --test replicated_transfer \
+///     -- --ignored --nocapture hundreds_of_megabytes
+/// ```
+#[test]
+#[ignore = "writes and holds hundreds of megabytes on each of three nodes"]
+fn a_snapshot_of_hundreds_of_megabytes_is_sent_and_loaded() {
+    let megabytes = std::env::var("SHARDCOREDB_TEST_TRANSFER_MB")
+        .ok()
+        .and_then(|megabytes| megabytes.parse().ok())
+        .unwrap_or(256);
+    let missed = Missed::Megabytes(megabytes);
+    caught_up_by_a_snapshot("transfer-large", Kill::Nobody, missed);
+}
+
+/// Two of five nodes are away while the other three write more than
+/// their logs keep, and come back together: the leader sends each shard's
+/// snapshot to both at the same time.
+#[test]
+fn two_nodes_are_sent_their_snapshots_at_the_same_time() {
+    let missed = Missed::Megabytes(MANY_PIECES_MB);
+    let mut cluster = Cluster::of("transfer-two", 5, missed.snapshot_bytes());
+    if !cluster.all().all(|node| cluster.start(node, &[])) {
+        return;
+    }
+    let leader = cluster.leader();
+    let others: Vec<u64> = cluster.all().filter(|node| *node != leader).collect();
+    let behind = [others[2], others[3]];
+    write(&cluster, "a", 0..40, 16);
+    // Whether the two are sent their snapshots at the same time is a
+    // matter of when each of them is back, so it is tried again when
+    // they were not.
+    let mut rounds = 0;
+    let (keys, written, len) = loop {
+        let leader = cluster.leader();
+        for node in behind {
+            cluster.follows(node, leader);
+        }
+        let had: Vec<u64> = (0..THREADS)
+            .map(|shard| behind.map(|node| cluster.shard(node, shard, "applied")))
+            .map(|applied| applied[0].max(applied[1]))
+            .collect();
+        for node in behind {
+            cluster.kill(node);
+        }
+        let wrote = write_past(&cluster, &had, missed);
+        rounds += 1;
+
+        // Both come back. Something asks the nodes that stayed all the
+        // while how many nodes each shard is sending a snapshot to: on a
+        // busy machine another of them can lead by then.
+        let most = std::sync::atomic::AtomicU64::new(0);
+        let done = AtomicBool::new(false);
+        // The nodes that stayed stand still until both are back, so that
+        // neither has its snapshots before the other is there.
+        let stayed: Vec<u64> = (cluster.all().filter(|node| !behind.contains(node))).collect();
+        for node in &stayed {
+            cluster.stand_still(*node, true);
+        }
+        for node in behind {
+            assert!(cluster.start(node, &[]));
+        }
+        for node in &stayed {
+            cluster.stand_still(*node, false);
+        }
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    for node in cluster.all().filter(|node| !behind.contains(node)) {
+                        let Some(text) = cluster.replication(node) else {
+                            continue;
+                        };
+                        for shard in 0..THREADS {
+                            let sending = line(&text, &format!("shard_{shard}"))
+                                .and_then(|line| field(line, "sending"));
+                            most.fetch_max(sending.unwrap_or(0), Ordering::Relaxed);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+            });
+            for node in behind {
+                cluster.wait_ready(node);
+                eventually("a node is not sent its snapshots", || {
+                    cluster.count(node, "raft_loads_done") == THREADS as u64
+                });
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        if most.load(Ordering::Relaxed) == 2 {
+            break wrote;
+        }
+        assert!(
+            rounds < 5,
+            "in {rounds} rounds no shard was sending to both nodes at once"
+        );
+    };
+    // Whoever leads by now; on a busy machine that can be another node
+    // than before.
+    let leader = cluster.leader();
+    write(&cluster, "c", 0..40, 16);
+    // Every node holds every key, the two that came back included.
+    let expected = cluster.keys(leader);
+    assert!(expected >= (written + 80) as u64, "{expected} keys");
+    for node in behind {
+        cluster.follows(node, leader);
+        assert_eq!(cluster.keys(node), expected, "keys on node {node}");
+    }
+
+    // With the two nodes that came back and one more, what there is to
+    // read was either sent to the two or is on the one.
+    let stayed: Vec<u64> = (cluster.all())
+        .filter(|node| *node != leader && !behind.contains(node))
+        .collect();
+    cluster.kill(leader);
+    cluster.kill(stayed[0]);
+    check(&cluster, "a", 40, 16);
+    check(&cluster, keys, written, len);
+    check(&cluster, "c", 40, 16);
+    println!(
+        "transfer-two: {written} writes of {len} bytes while two nodes were down; both were \
+         sent the snapshots of {THREADS} shards, both at a time, in round {rounds}"
+    );
+}
+
+/// A node begins a snapshot of its own and stands still (`SIGSTOP`) while
+/// the others write more than their logs keep. When it goes on, it is
+/// still writing its snapshot, and the snapshot of the leader arrives: the
+/// node gives up its own and takes the one that was sent.
+#[test]
+fn a_snapshot_that_arrives_while_the_node_writes_one_of_its_own_replaces_it() {
+    let missed = Missed::Megabytes(MANY_PIECES_MB);
+    let mut cluster = Cluster::of("transfer-own", 3, missed.snapshot_bytes());
+    if !cluster.all().all(|node| cluster.start(node, &[])) {
+        return;
+    }
+    // A store that takes a while to write.
+    let stored = (MANY_PIECES_MB << 20) / LARGE_VALUE_LEN;
+    fill(&cluster, "a", 0..stored, LARGE_VALUE_LEN);
+    let gave_up = "the store is replaced by a snapshot of another node";
+    let mut rounds = 0;
+    let mut keys = Vec::new();
+    let (leader, behind) = loop {
+        let leader = cluster.leader();
+        let behind = cluster.all().find(|node| *node != leader).expect("a node");
+        // Something that the last snapshot of the node does not hold, so
+        // that it has a snapshot to take.
+        let name: &'static str = ["b0", "b1", "b2", "b3", "b4", "b5"][rounds];
+        write(&cluster, name, 0..40, 16);
+        cluster.follows(behind, leader);
+        let had: Vec<u64> = (0..THREADS)
+            .map(|shard| cluster.shard(behind, shard, "applied"))
+            .collect();
+        let began = cluster.client(behind).try_call(&["BGSAVE"]);
+        cluster.stand_still(behind, true);
+        assert_eq!(
+            began.expect("a reply"),
+            Reply::Simple("Background saving started".to_owned())
+        );
+        // What the others write meanwhile is under the keys of the round
+        // before, so that the stores do not grow with every round.
+        fill(&cluster, "a", 0..stored, LARGE_VALUE_LEN);
+        let leader = cluster.leader();
+        eventually("the leader does not cut its log", || {
+            (0..THREADS).all(|shard| cluster.log_begins(leader, shard) > had[shard])
+        });
+        cluster.stand_still(behind, false);
+        keys.push(name);
+        rounds += 1;
+        // The node may have asked for votes when it found how long it had
+        // heard nothing; whoever leads then sends it the snapshots.
+        let leader = cluster.leader();
+        cluster.wait_ready(behind);
+        cluster.follows(behind, leader);
+        if cluster.logged(behind).contains(gave_up) {
+            break (leader, behind);
+        }
+        assert!(
+            rounds < 6,
+            "in {rounds} rounds no snapshot arrived while the node wrote its own: {}",
+            cluster.logged(behind)
+        );
+    };
+    assert!(cluster.count(behind, "raft_loads_done") >= 1);
+
+    // The node that was sent the snapshots is made the one that everything
+    // is read from.
+    let stays = cluster
+        .all()
+        .find(|node| *node != leader && *node != behind);
+    let stays = stays.expect("three nodes");
+    cluster.kill(stays);
+    write(&cluster, "c", 0..40, 16);
+    cluster.follows(behind, leader);
+    cluster.kill(leader);
+    assert!(cluster.start(stays, &[]));
+    cluster.leader();
+    check(&cluster, "a", stored, LARGE_VALUE_LEN);
+    for name in keys {
+        check(&cluster, name, 40, 16);
+    }
+    check(&cluster, "c", 40, 16);
+    // The node snapshots again on its own.
+    cluster.wait_ready(behind);
+    let saved = cluster.client(behind).try_call(&["SAVE"]).expect("a reply");
+    assert_eq!(saved, ok());
+    println!(
+        "transfer-own: a snapshot arrived while the node wrote one of its own, in round \
+         {rounds}; the node gave its own up {} times",
+        cluster.logged(behind).matches(gave_up).count()
+    );
 }

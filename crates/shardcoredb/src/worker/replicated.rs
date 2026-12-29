@@ -187,9 +187,8 @@
 //! heartbeats and reads; writes are answered when apply goes on, and above
 //! [`ShardConfig::max_backlog`] unapplied entries they are refused
 //! (`-TRYAGAIN`). The sweep and the cleaner do nothing meanwhile.
-//! `snapshot_longest_iteration_usec` of `INFO persistence` is the longest
-//! iteration, from the completions to the next wait, of a thread whose
-//! shard was writing a snapshot.
+//! How long the iterations take meanwhile is measured; see *Bounded
+//! iterations*.
 //!
 //! **`BGSAVE`, `SAVE`, `LASTSAVE`.** The thread that takes `BGSAVE` or
 //! `SAVE` asks every shard, as on a server that stands alone, and each
@@ -212,6 +211,58 @@
 //! new, is sent the leader's snapshot file, and replaces its store by it;
 //! see the module `transfer`. Every node snapshots its shards and cuts
 //! their logs on its own, whether it leads or not.
+//!
+//! # Bounded iterations
+//!
+//! How long an iteration takes does not depend on how much there is to
+//! do, only on how much one iteration takes of it:
+//!
+//! * **Committed entries.** The writes that one iteration hands in are
+//!   cut into log entries of about 256 KiB, and an iteration executes the
+//!   committed entries that add up to as much (and one entry whatever its
+//!   length: a single request can be longer); the member says that more
+//!   is left ([`Output::more`]) and the loop goes round again without
+//!   sleeping. A member that holds apply for a snapshot therefore stops
+//!   changing the store within 256 KiB of writes.
+//! * **A snapshot that arrives.** An iteration writes and loads one piece
+//!   of it, 64 KiB, however many have arrived; see the module `transfer`.
+//! * **A snapshot that is sent.** A piece is read by the kernel while the
+//!   loop does other things, and an iteration copies one piece into its
+//!   frames.
+//! * **A snapshot that is written.** A bounded step of the walk through
+//!   the store per iteration, as on a server that stands alone.
+//!
+//! `INFO persistence` says how long the longest iteration was during
+//! which the shard of the thread was writing a snapshot or one was
+//! travelling: `snapshot_longest_iteration_usec`, from the completions to
+//! the next wait, by the clock; `snapshot_longest_iteration_cpu_usec`, the
+//! processor time the thread used in that same iteration; and
+//! `snapshot_longest_work_usec`, the most processor time that any such
+//! iteration used. The last is what the loop did. Where the first is
+//! longer than the second, the thread was not running for the difference:
+//! the machine gave its processor to something else, or the thread waited
+//! in the kernel.
+//!
+//! # Ready
+//!
+//! A node answers `PING` as soon as its threads have started, which on a
+//! node of a cluster is before it has heard from the others: a command on
+//! a key is then told to try again. `INFO replication` says when that is
+//! over. A shard is ready (`ready=1` in its line) when
+//!
+//! * it knows a leader (on the node that leads it: it serves it),
+//! * its store holds the effect of the log up to the entry that was known
+//!   to be committed when it first knew a leader after the start of the
+//!   server, so what the node had acknowledged before it went down has
+//!   been executed again, and
+//! * its store is not being replaced by a snapshot of another node.
+//!
+//! `shards_ready` counts them and `ready:1` says that all are. A shard is
+//! no longer ready while it has no leader, and while a snapshot arrives. A
+//! node that is behind the others counts as ready once it has executed
+//! what it has itself: whether it has everything the leader has is in the
+//! `commit` and `applied` of the shard's line on either node, and
+//! `loading=1` says that it is being sent a snapshot.
 //!
 //! # What is not there yet
 //!
@@ -276,6 +327,12 @@ const SNAPSHOT_BYTES: u64 = 64 << 20;
 /// entries before it in memory, and no more than a segment of the log
 /// holds.
 const KEEP_BYTES: u64 = 64 << 20;
+
+/// The writes that one iteration hands in go into log entries of about
+/// this many bytes, and an iteration executes the committed entries that
+/// add up to this many; see *Bounded iterations* in the [module](self)
+/// documentation. A single request that is longer is an entry of its own.
+const APPLY_BYTES: usize = 256 * 1024;
 
 /// The space of a log file is reserved at least this many bytes at a time.
 const MIN_RESERVE_BYTES: u64 = 1 << 20;
@@ -437,11 +494,21 @@ pub(super) struct Replication {
     /// The snapshots that travel between this node and the others.
     transfers: Transfers,
     /// When this iteration began, and when the loop was last about to wait
-    /// for completions: an iteration lasts from the one to the other.
+    /// for completions: an iteration lasts from the one to the other. With
+    /// each, the processor time the thread had used by then, if the
+    /// iteration is measured.
     began: Instant,
-    idle_at: Cell<Instant>,
-    /// The shard was writing a snapshot when this iteration began.
+    began_cpu: Duration,
+    idle_at: Cell<(Instant, Duration)>,
+    /// The shard was writing a snapshot when this iteration began, or one
+    /// was travelling: the iteration is measured.
     measured: bool,
+    /// The entry up to which the log was known to be committed when the
+    /// shard first knew a leader after the start of the server; `None`
+    /// before that. See *Ready* in the [module](self) documentation.
+    caught_up: Option<u64>,
+    /// What the shard last said about being ready.
+    ready: bool,
 }
 
 /// How shard `shard` of a server with `threads` threads is replicated
@@ -468,8 +535,25 @@ fn shard_config(
     config.snapshot_bytes = settings.snapshot_bytes.unwrap_or(SNAPSHOT_BYTES);
     config.keep_bytes = KEEP_BYTES.min(config.snapshot_bytes);
     config.snapshot_chunk_bytes = transfer::CHUNK_BYTES;
+    config.max_entry_bytes = APPLY_BYTES;
+    config.apply_bytes = APPLY_BYTES;
     config.sync_entries = settings.wal_sync != WalSync::Never;
     config
+}
+
+/// The processor time this thread has used since it started.
+fn thread_cpu_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a timespec of this thread's own; the clock is one
+    // that every thread has.
+    let failed = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } != 0;
+    if failed {
+        return Duration::ZERO;
+    }
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 fn log_failed(shard: usize, error: &dyn std::fmt::Display) -> io::Error {
@@ -555,6 +639,9 @@ impl Worker {
             store.snapshot_on_its_own(slots, restored.files);
         }
         store.set_wal(Box::new(wal));
+        // A file job for every other node, to read the snapshots they are
+        // sent.
+        store.set_lanes(settings.peers.len().saturating_sub(1));
         store
             .settle_wal()
             .map_err(|error| failed(format!("{}: {error}", wal_dir(settings, shard))))?;
@@ -601,7 +688,7 @@ impl Worker {
             status,
             links,
             peers,
-            others,
+            others: others.clone(),
             refused: Vec::new(),
             frames_dropped: 0,
             tick: settings.tick,
@@ -616,10 +703,14 @@ impl Worker {
                 shard,
                 threads,
                 max_memory / threads,
+                others,
             ),
             began: Instant::now(),
-            idle_at: Cell::new(Instant::now()),
+            began_cpu: Duration::ZERO,
+            idle_at: Cell::new((Instant::now(), Duration::ZERO)),
             measured: false,
+            caught_up: None,
+            ready: false,
         }));
         // The commit of a write already gathers the replies of a
         // connection: holding them back for each other would only add a
@@ -741,6 +832,10 @@ impl Worker {
         let now = Instant::now();
         let id = self.id as u32;
         let writing = self.dispatcher.store().own_snapshot_writing();
+        let travelling = self
+            .replication
+            .as_deref()
+            .is_some_and(|replication| replication.transfers.active());
         let Self {
             dispatcher,
             replication,
@@ -753,11 +848,17 @@ impl Worker {
             return Ok(());
         };
         if replication.measured {
-            let idle_at = replication.idle_at.get();
-            state.snapshot_iteration(idle_at.saturating_duration_since(replication.began));
+            let (idle_at, idle_cpu) = replication.idle_at.get();
+            state.snapshot_iteration(
+                idle_at.saturating_duration_since(replication.began),
+                idle_cpu.saturating_sub(replication.began_cpu),
+            );
         }
         replication.began = now;
-        replication.measured = writing;
+        replication.measured = writing || travelling;
+        if replication.measured {
+            replication.began_cpu = thread_cpu_time();
+        }
         if now < replication.next_tick {
             return Ok(());
         }
@@ -777,6 +878,8 @@ impl Worker {
             applied: replica.applied().0.index,
             peers_connected: replication.others.iter().filter(connected).count() as u32,
             frames_dropped: replication.frames_dropped,
+            sending: replica.sending() as u32,
+            loading: replica.empty() || replica.loading(),
             stats: replica.stats(),
         };
         replication.status.publish(id, &figures);
@@ -836,6 +939,20 @@ impl Worker {
             serving: replica.status() == ShardStatus::Serving,
         };
         replication.status.view.publish(id as u32, state);
+        // See *Ready* in the module documentation.
+        if replication.caught_up.is_none() && state.leader != 0 {
+            replication.caught_up = Some(group.commit_index());
+        }
+        let applied = replica.applied().0.index;
+        let ready = replication
+            .caught_up
+            .is_some_and(|commit| applied >= commit)
+            && !replica.empty()
+            && (state.serving || (!state.led && state.leader != 0));
+        if ready != replication.ready {
+            replication.ready = ready;
+            replication.status.set_ready(id as u32, ready);
+        }
 
         // The handshake of a new connection, and the frames by connection.
         replication.links.route(&mut replication.out);
@@ -866,7 +983,7 @@ impl Worker {
                 } => {
                     if let Some(node) = node.filter(|node| !peers.connected(*node)) {
                         replica.peer_lost(node);
-                        replication.transfers.lost(node);
+                        replication.transfers.lost(store, node);
                         if matched {
                             eprintln!(
                                 "shardcoredb: shard {id}: the connection to node {node} is \
@@ -907,9 +1024,12 @@ impl Worker {
         // A piece of a snapshot that is on its connection lets the member
         // ask for the next one, in an iteration of its own.
         let unsent = |node| peers.unsent(node);
-        if replication.transfers.sent(replica, unsent) {
+        if replication.transfers.sent(store, replica, unsent) {
             replication.out.more = true;
         }
+        // While more of a snapshot has arrived than the shard wants to
+        // hold, the rest waits in the kernel.
+        peers.hold(store, replication.transfers.congested())?;
         Ok(())
     }
 
@@ -932,6 +1052,11 @@ impl Worker {
             return Ok(());
         };
         let out = &mut replication.out;
+        // The pieces of a snapshot that were read for other nodes since
+        // the last iteration leave with this one.
+        if let (store, Some(replica)) = dispatcher.store_and_replica() {
+            replication.transfers.pieces(store, replica);
+        }
         dispatcher
             .finish_iteration(now_ms, out, |ticket, body| {
                 // The connection is still there: a slot is not released
@@ -954,10 +1079,14 @@ impl Worker {
         if let (store, Some(replica)) = dispatcher.store_and_replica() {
             let transfers = &mut replication.transfers;
             transfers.read(store, replica, &out.reads);
-            if let Some(file) = transfers.load(store, replica, &mut out.loads) {
+            let loaded = transfers.load(store, replica, &mut out.loads);
+            if let Some(file) = loaded.installed {
                 replication.snapshots.last = file;
                 state.shard_saved(*id, now_ms / 1000);
             }
+            // The rest of what has arrived is loaded by the iterations
+            // that follow, which do not wait for anything to happen.
+            out.more |= loaded.more;
         }
         let sync_entries = replication.sync_entries;
         if dispatcher
@@ -1159,7 +1288,11 @@ impl Worker {
     pub(super) fn tick_wait(&self) -> Option<Duration> {
         let replication = self.replication.as_deref()?;
         let now = Instant::now();
-        replication.idle_at.set(now);
+        let cpu = match replication.measured {
+            true => thread_cpu_time(),
+            false => Duration::ZERO,
+        };
+        replication.idle_at.set((now, cpu));
         let snapshots = &replication.snapshots;
         let pending = snapshots.wanted || snapshots.asked.is_some();
         let retry = snapshots

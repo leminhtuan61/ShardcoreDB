@@ -206,6 +206,11 @@ struct ShardSnapshots {
     /// The longest iteration of the loop of a thread while its shard wrote
     /// a snapshot, in microseconds.
     longest_iteration_us: AtomicU64,
+    /// The processor time the thread used in that iteration, in
+    /// microseconds,
+    longest_iteration_cpu_us: AtomicU64,
+    /// and the most that it used in any such iteration.
+    longest_work_us: AtomicU64,
     /// How often a shard stopped applying its log because the snapshot it
     /// was writing had too much waiting for the disk.
     apply_holds: AtomicU64,
@@ -251,6 +256,8 @@ impl ServerState {
             slots: SnapshotSlots::default(),
             saved_s: (0..shards).map(|_| AtomicU64::new(started_s)).collect(),
             longest_iteration_us: AtomicU64::new(0),
+            longest_iteration_cpu_us: AtomicU64::new(0),
+            longest_work_us: AtomicU64::new(0),
             apply_holds: AtomicU64::new(0),
         });
         self
@@ -283,11 +290,26 @@ impl ServerState {
     }
 
     /// Records that an iteration of the loop of a thread whose shard was
-    /// writing a snapshot took this long.
-    pub fn snapshot_iteration(&self, took: std::time::Duration) {
+    /// writing a snapshot, or sending or receiving one, took this long by
+    /// the clock, and that the thread used `cpu` of processor time in it.
+    pub fn snapshot_iteration(&self, took: std::time::Duration, cpu: std::time::Duration) {
         if let Some(shards) = &self.shard_snapshots {
-            let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
-            shards.longest_iteration_us.fetch_max(us, Ordering::Relaxed);
+            let us =
+                |time: std::time::Duration| u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
+            let (took, cpu) = (us(took), us(cpu));
+            // Two threads that both have a new longest iteration can leave
+            // the processor time of the shorter of the two; the figures
+            // are for a person to read.
+            if shards
+                .longest_iteration_us
+                .fetch_max(took, Ordering::Relaxed)
+                < took
+            {
+                shards
+                    .longest_iteration_cpu_us
+                    .store(cpu, Ordering::Relaxed);
+            }
+            shards.longest_work_us.fetch_max(cpu, Ordering::Relaxed);
         }
     }
 
@@ -478,10 +500,14 @@ impl ServerState {
                 out,
                 "snapshot_shards_writing:{}\r\n\
                  snapshot_apply_holds:{}\r\n\
-                 snapshot_longest_iteration_usec:{}\r\n",
+                 snapshot_longest_iteration_usec:{}\r\n\
+                 snapshot_longest_iteration_cpu_usec:{}\r\n\
+                 snapshot_longest_work_usec:{}\r\n",
                 shards.slots.taken(),
                 shards.apply_holds.load(Ordering::Relaxed),
                 shards.longest_iteration_us.load(Ordering::Relaxed),
+                shards.longest_iteration_cpu_us.load(Ordering::Relaxed),
+                shards.longest_work_us.load(Ordering::Relaxed),
             );
         }
     }

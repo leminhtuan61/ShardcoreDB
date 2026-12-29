@@ -35,7 +35,8 @@
 //! operation in the high half:
 //!
 //! ```text
-//!   63..32  operation: 6 accept, 7 receive, 8 send, 9 connect
+//!   63..32  operation: 6 accept, 7 receive, 8 send, 9 connect,
+//!           10 the end of a receive
 //!   31..16  generation of the connection
 //!   15..0   slot of the connection in the table
 //! ```
@@ -63,7 +64,10 @@
 //!   ring of the thread. The bytes of a completion are copied into the link
 //!   and the buffer goes back to the ring before the handler returns. When
 //!   the ring has run out of buffers the receive ends with `ENOBUFS` and is
-//!   queued again.
+//!   queued again. An owner that has more to work off than it wants to
+//!   hold stops the receives of all connections for a while
+//!   ([`Peers::hold`]): what the other nodes send then waits in the
+//!   kernel, and their own outputs fill up, which is what slows them down.
 //! * **Sending.** The bytes for a connection are appended to its output;
 //!   one send is in flight at a time. A connection whose peer does not read
 //!   stops taking frames at [`Config::max_unsent`] bytes: what is routed to
@@ -104,6 +108,9 @@ pub const OP_PEER_RECV: u64 = 7;
 pub const OP_PEER_SEND: u64 = 8;
 /// Operation code of the connect of a dialled peer connection.
 pub const OP_PEER_CONNECT: u64 = 9;
+/// Operation code of the request that ends the multishot receive of a peer
+/// connection; see [`Peers::hold`].
+pub const OP_PEER_CANCEL: u64 = 10;
 
 /// The table has at most this many slots: a slot is 16 bits of `user_data`.
 const MAX_SLOTS: usize = 1 << 16;
@@ -127,7 +134,7 @@ pub trait Submit {
 /// `true` if a completion with this `user_data` belongs to a peer
 /// connection or the peer listener.
 pub fn owns(user_data: u64) -> bool {
-    (OP_PEER_ACCEPT..=OP_PEER_CONNECT).contains(&(user_data >> 32))
+    (OP_PEER_ACCEPT..=OP_PEER_CANCEL).contains(&(user_data >> 32))
 }
 
 /// The number of the connection with this generation in this slot.
@@ -503,6 +510,8 @@ pub struct Peers {
     dials: Vec<Dial>,
     events: Vec<Event>,
     stats: Stats,
+    /// Nothing is received; see [`hold`](Self::hold).
+    held: bool,
 }
 
 fn find(slots: &mut [Slot], number: u64) -> Option<&mut Conn> {
@@ -545,6 +554,7 @@ impl Peers {
             dials,
             events: Vec::new(),
             stats: Stats::default(),
+            held: false,
         }
     }
 
@@ -587,6 +597,9 @@ impl Peers {
             }
             OP_PEER_SEND => self.on_send(queue, links, connection, result)?,
             OP_PEER_CONNECT => self.on_connect(queue, links, connection, result)?,
+            // The receive it was for says how it ended, with a completion
+            // of its own.
+            OP_PEER_CANCEL => {}
             _ => return Ok(false),
         }
         Ok(true)
@@ -666,6 +679,46 @@ impl Peers {
             self.flush(queue, connection)?;
         }
         Ok(())
+    }
+
+    /// With `held`, stops receiving on every connection, and without it
+    /// receives again. While receives are held, what the other nodes send
+    /// stays in the kernel, up to what its buffers take, and nothing of it
+    /// reaches the links or the shard; connections are still accepted,
+    /// dialled and sent on. For an owner that has more of what arrived to
+    /// work off than it wants to keep in memory, and for no longer than
+    /// that takes: a node that is not heard for long counts as gone.
+    ///
+    /// A receive that is in the kernel is ended by a request of its own,
+    /// so bytes that had arrived before that request was submitted are
+    /// still handed in.
+    pub fn hold(&mut self, queue: &mut impl Submit, held: bool) -> io::Result<()> {
+        if self.held == held {
+            return Ok(());
+        }
+        self.held = held;
+        let numbers: Vec<u64> = self
+            .conns()
+            .filter(|conn| !conn.connecting && conn.recv_armed == held)
+            .map(|conn| conn.number)
+            .collect();
+        for connection in numbers {
+            if !held {
+                self.arm_recv(queue, connection)?;
+                continue;
+            }
+            let sqe = opcode::AsyncCancel::new(user_data(OP_PEER_RECV, connection))
+                .build()
+                .user_data(user_data(OP_PEER_CANCEL, connection));
+            // SAFETY: the request carries no pointers.
+            unsafe { queue.push(sqe)? };
+        }
+        Ok(())
+    }
+
+    /// `true` while receives are held; see [`hold`](Self::hold).
+    pub fn held(&self) -> bool {
+        self.held
     }
 
     /// What happened to connections since the last call, in order.
@@ -827,7 +880,12 @@ impl Peers {
         self.arm_recv(queue, connection)
     }
 
+    /// Begins to receive on a connection, unless receives are held: then
+    /// [`hold`](Self::hold) does it when they no longer are.
     fn arm_recv(&mut self, queue: &mut impl Submit, connection: u64) -> io::Result<()> {
+        if self.held {
+            return Ok(());
+        }
         let conn = find(&mut self.slots, connection).expect("an open connection");
         let fd = types::Fd(conn.socket.as_raw_fd());
         let sqe = opcode::RecvMulti::new(fd, self.config.recv_group)
@@ -905,7 +963,9 @@ impl Peers {
                     self.stats.out_of_buffers += 1;
                     None
                 }
-                libc::EINTR | libc::EAGAIN => None,
+                // Ended by `hold`. If receives are no longer held by the
+                // time this arrives, the receive is queued again below.
+                libc::EINTR | libc::EAGAIN | libc::ECANCELED => None,
                 errno => Some(Why::Io(errno)),
             },
         };

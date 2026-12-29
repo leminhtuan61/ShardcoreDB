@@ -69,6 +69,17 @@
 //! log entries while that is over the limit, which is what copies the
 //! changes. The expiry sweep and the log cleaner, which change the store
 //! as well, do nothing during that time.
+//!
+//! # Snapshots that travel
+//!
+//! A shard of a cluster also reads its snapshot files for other nodes and
+//! writes nothing but its own; reading is a job on the ring like writing.
+//! The shard has a number of *lanes* for that ([`Shard::set_lanes`]), each
+//! a file job of its own that the loop fills and looks at
+//! ([`Shard::lane_queue`], [`Shard::lane`], [`Shard::lane_read`]). A lane
+//! can be begun anew while its request is in the kernel
+//! ([`Shard::lane_reset`]): the completion of that request carries the
+//! generation of the job it was for and is not taken for the new one.
 
 #![cfg_attr(not(feature = "replication"), allow(dead_code))]
 
@@ -76,7 +87,11 @@ use std::io;
 
 use shardcoredb_storage::Engine;
 
+#[cfg(feature = "replication")]
+use super::JOB_LANE;
 use super::{JOB_SHARD, Shard};
+#[cfg(feature = "replication")]
+use crate::filejob::{Finished, OP_FILE};
 use crate::filejob::{Job, Step, c_name};
 use crate::shardsnap::{Mark, SnapshotSlot, SnapshotSlots, file_name, position_of};
 use crate::snapshot::{ShardFile, TMP_SUFFIX};
@@ -139,6 +154,43 @@ pub(super) struct Own {
     /// The store is being filled from a snapshot of another node: nothing
     /// else changes it.
     loading: bool,
+}
+
+/// A file job of a snapshot that travels between nodes; see *Snapshots
+/// that travel* in the [module](self) documentation.
+#[cfg(feature = "replication")]
+#[derive(Debug, Default)]
+pub(super) struct Lane {
+    job: Job,
+    /// Counts the jobs the lane has had; 24 bits of it are in the
+    /// `user_data` of a request.
+    generation: u32,
+    /// The buffer of a read that has completed, until it is taken.
+    read: Option<Vec<u8>>,
+}
+
+/// The number that the requests of the job of `lane` come back with, in
+/// the low half of their `user_data`.
+#[cfg(feature = "replication")]
+fn lane_id(lane: usize, generation: u32) -> u32 {
+    ((generation & 0x00ff_ffff) << 8) | (JOB_LANE + lane as u32)
+}
+
+/// Handles the completion, with `result`, of a request of a lane's job
+/// that came back with `id`. One of a job that the lane no longer has is
+/// dropped.
+#[cfg(feature = "replication")]
+pub(super) fn lane_completed(lanes: &mut [Lane], id: u32, result: i32) {
+    let at = ((id & 0xff) - JOB_LANE) as usize;
+    let Some(lane) = lanes.get_mut(at) else {
+        return;
+    };
+    if lane_id(at, lane.generation) != id {
+        return;
+    }
+    if let Some(Finished::Read(buffer)) = lane.job.complete(result) {
+        lane.read = Some(buffer);
+    }
 }
 
 impl Own {
@@ -425,6 +477,75 @@ impl Shard {
         self.own.as_ref().is_some_and(|own| {
             own.ended.is_some() || (own.clearing && self.jobs[JOB_SHARD].current.is_none())
         })
+    }
+}
+
+#[cfg(feature = "replication")]
+impl Shard {
+    /// Gives the shard `lanes` file jobs for the snapshots that travel
+    /// between its node and the others, numbered from 0 and all empty;
+    /// see *Snapshots that travel* in the [module](self) documentation.
+    pub fn set_lanes(&mut self, lanes: usize) {
+        assert!(JOB_LANE as usize + lanes <= 0x100, "a lane is a byte");
+        self.lanes = (0..lanes).map(|_| Lane::default()).collect();
+    }
+
+    /// The job of `lane`.
+    pub fn lane(&self, lane: usize) -> &Job {
+        &self.lanes[lane].job
+    }
+
+    /// Gives `lane` a new, empty job. The one it had is dropped: its file
+    /// is closed, what it had queued is forgotten, and a request it has in
+    /// the kernel is left to itself, as is a read that completed and was
+    /// not taken.
+    pub fn lane_reset(&mut self, lane: usize) {
+        let lane = &mut self.lanes[lane];
+        lane.job = Job::default();
+        lane.generation = lane.generation.wrapping_add(1);
+        lane.read = None;
+    }
+
+    /// Queues `step` on the job of `lane`. It is started by
+    /// [`lane_start`](Self::lane_start) when the steps before it are done.
+    pub fn lane_queue(&mut self, lane: usize, step: Step) {
+        self.lanes[lane].job.steps.push_back(step);
+    }
+
+    /// Moves the place in its file that the job of `lane` reads at next.
+    /// Only while the job has no request in the kernel.
+    pub fn lane_seek(&mut self, lane: usize, offset: u64) {
+        self.lanes[lane].job.seek(offset);
+    }
+
+    /// The buffer of a read of `lane` that has completed, once.
+    pub fn lane_read(&mut self, lane: usize) -> Option<Vec<u8>> {
+        self.lanes[lane].read.take()
+    }
+
+    /// Starts the next step of the job of `lane`, if it has one and none
+    /// is in the kernel. File names are relative to the shard's directory.
+    pub fn lane_start(&mut self, lane: usize) {
+        let Some(dir) = self.dir.as_ref().map(|dir| dir.fd()) else {
+            return;
+        };
+        let at = &mut self.lanes[lane];
+        let Some(entry) = at.job.next_entry(dir) else {
+            return;
+        };
+        let id = lane_id(lane, at.generation);
+        let entry = entry.user_data((OP_FILE << 32) | u64::from(id));
+        // SAFETY: the request refers to the directory, which is open for
+        // as long as this shard exists, to the job's file, which the
+        // kernel keeps open for a request it has, and to memory of the
+        // step that is now the job's `current`: the bytes of a file name
+        // or of a buffer. `current` is not touched until the completion
+        // of this request has been reaped (`lane_completed`), and a job
+        // that is dropped with a request in flight leaks it.
+        let pushed = unsafe { self.push(entry) };
+        if let Err(error) = pushed {
+            self.lanes[lane].job.not_submitted(error);
+        }
     }
 }
 
@@ -1544,5 +1665,94 @@ mod tests {
         assert_eq!(summary.header.generation, 9);
         assert_eq!(summary.header.started_ms, APPLIED);
         assert_eq!(in_file, image);
+    }
+
+    /// Runs the job of `lane` until it has nothing in the kernel and
+    /// nothing queued, or has failed.
+    #[cfg(feature = "replication")]
+    fn run_lane(shard: &mut Shard, lane: usize) {
+        loop {
+            shard.lane_start(lane);
+            if shard.lane(lane).current.is_none() {
+                return;
+            }
+            shard.ring.submit_and_wait(1).unwrap();
+            shard.reap();
+        }
+    }
+
+    /// A lane reads a file of the shard's directory piece by piece, at
+    /// the places it is told, while the file is removed under it; a
+    /// request of a job that the lane no longer has does not count for
+    /// the job that took its place.
+    #[cfg(feature = "replication")]
+    #[test]
+    fn a_lane_reads_pieces_of_a_file_through_the_ring() {
+        const PIECE: usize = 256 * 1024;
+        let data = TempDir::new("lane");
+        let slots = SnapshotSlots::new(2);
+        let mut shard = start(&data.0, 0, &slots).shard;
+        let bytes: Vec<u8> = (0..2 * PIECE + 1000).map(|at| (at % 251) as u8).collect();
+        fs::write(shard_dir(&data.0, 0).join("piece"), &bytes).unwrap();
+        shard.set_lanes(2);
+
+        shard.lane_queue(0, Step::Open(c_name("piece")));
+        run_lane(&mut shard, 0);
+        assert_eq!(
+            shard.lane(0).file_len().unwrap().unwrap(),
+            bytes.len() as u64
+        );
+        // The file can go: the lane has it open.
+        fs::remove_file(shard_dir(&data.0, 0).join("piece")).unwrap();
+        for (offset, len) in [
+            (0, PIECE),
+            (PIECE, PIECE),
+            (2 * PIECE, 1000),
+            (PIECE / 2, 777),
+        ] {
+            assert!(shard.lane_read(0).is_none());
+            shard.lane_seek(0, offset as u64);
+            shard.lane_queue(0, Step::read(Vec::new(), PIECE.min(len)));
+            run_lane(&mut shard, 0);
+            let read = shard.lane_read(0).expect("the read has completed");
+            assert!(read == bytes[offset..offset + len], "at {offset}");
+        }
+        // Behind the end there is less than was asked for.
+        shard.lane_seek(0, 2 * PIECE as u64);
+        shard.lane_queue(0, Step::read(Vec::new(), PIECE));
+        run_lane(&mut shard, 0);
+        assert_eq!(shard.lane_read(0).unwrap().len(), 1000);
+
+        // A file that is not there fails the job, and the lane can be
+        // begun anew.
+        shard.lane_queue(1, Step::Open(c_name("gone")));
+        run_lane(&mut shard, 1);
+        let error = shard.lane(1).error.as_ref().expect("no such file");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        shard.lane_reset(1);
+        assert!(shard.lane(1).error.is_none() && shard.lane(1).is_idle());
+
+        // A read that is in the kernel when its lane is begun anew: its
+        // completion is not that of the new job, which opens a file of
+        // its own.
+        fs::write(shard_dir(&data.0, 0).join("other"), b"other").unwrap();
+        shard.lane_seek(0, 0);
+        shard.lane_queue(0, Step::read(Vec::new(), PIECE));
+        shard.lane_start(0);
+        assert!(shard.lane(0).current.is_some());
+        shard.lane_reset(0);
+        shard.lane_queue(0, Step::Open(c_name("other")));
+        shard.lane_queue(0, Step::read(Vec::new(), PIECE));
+        shard.ring.submit_and_wait(1).unwrap();
+        shard.reap();
+        assert!(shard.lane_read(0).is_none());
+        assert_eq!(
+            shard.lane(0).steps.len(),
+            2,
+            "the old read was taken for the new job"
+        );
+        run_lane(&mut shard, 0);
+        assert_eq!(shard.lane_read(0).unwrap(), b"other");
+        assert!(shard.lane(0).error.is_none());
     }
 }
