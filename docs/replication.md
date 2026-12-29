@@ -226,15 +226,21 @@ among nodes with 2 gets as far as listening, and then:
 
 ```text
 shardcoredb: shard 0: refused a connection with another node of --peers: the peer runs 2 threads, this server runs 4
+shardcoredb: this start was the first on the data directory /data/n3 and the node has taken no part in its cluster: what the start wrote there is removed
 shardcoredb: event loop failed: this node cannot join its cluster: the peer runs 2 threads, this server runs 4. No other node of --peers has accepted this one since it started, so the server stops; start it with the settings of the other nodes
 ```
 
 It exits with status 1. The other nodes log the same refusal and go on. This is the one
 refusal that comes after the data directory was written, because only another node can
-tell: when the directory was new at this start, the message goes on to say so and names
-it. Remove that directory before the node is started with the right settings. A node that has been accepted by any other node since
-it started does not stop for a later mismatch, it only logs it. Of two nodes that meet
-first and differ, both stop.
+tell. A node that stops this way has taken nothing from another node and sent nothing to
+one, so when the directory was new at this start, the node removes what it wrote there
+(`node.meta` and the directories of its shards) once its threads have ended, and leaves the
+directory as it found it: missing if the start had made it, otherwise with nothing but the
+`LOCK` file and whatever else was there before. The node can then be started with the right
+settings and `--cluster-state new`, like a node that was never started. A directory that
+was the node's before this start is not touched. A node that has been accepted by any other
+node since it started does not stop for a later mismatch, it only logs it. Of two nodes
+that meet first and differ, both stop.
 
 ## How a client finds the leader
 

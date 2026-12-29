@@ -341,8 +341,10 @@ does:
   connect. A node that finds a difference closes the connection and writes the difference
   to its error output, with its own value and the other node's. A node that has not been
   accepted by any other node since it started then stops with that message: it takes
-  itself for the one that is set up wrongly. Of two nodes that meet first and differ, both
-  stop.
+  itself for the one that is set up wrongly. If that start was the first on its data
+  directory, the node removes what it wrote there before it ends, so that the directory is
+  as it was found and the node can be started again with the right settings. Of two nodes
+  that meet first and differ, both stop.
 - **A node that was down catches up from the logs of the others** when it starts again;
   until it has heard from a leader it executes nothing of its own log and answers
   `-TRYAGAIN`.

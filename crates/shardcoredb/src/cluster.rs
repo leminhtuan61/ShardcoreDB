@@ -38,7 +38,7 @@ pub use lock::DirLock;
 #[cfg(feature = "replication")]
 mod meta;
 #[cfg(feature = "replication")]
-pub use meta::{Claim, NodeMeta, Opened};
+pub use meta::{Claim, NodeMeta, Opened, discard_first_start};
 #[cfg(feature = "replication")]
 mod status;
 #[cfg(feature = "replication")]
