@@ -53,9 +53,13 @@ Options:
                                  queues, if the kernel cannot allocate the preferred
                                  size; use it when measuring performance
 
-Replication (not available yet: with --peers the server checks these options
-and the data directory, and then refuses to run; a build without the
-'replication' feature refuses without checking):
+Replication (a single node for now: --peers names this node alone, and the
+server then keeps every shard in a log in the data directory, answers a write
+once the log is synced, and restores the shards from the logs when it starts.
+With more nodes in --peers the server checks these options and the data
+directory, and then refuses to run. A build without the 'replication' feature
+refuses --peers without checking. BGSAVE and SAVE answer with an error, and
+--max-memory cannot be used with --peers yet):
       --peers <ID>=<HOST>:<PORT>,...
                                  Every node of the cluster, this one included, each
                                  with the first port of its peer port range: thread i
@@ -68,15 +72,16 @@ and the data directory, and then refuses to run; a build without the
                                  used with --peers
       --wal-sync <always|interval:<MS>|never>
                                  When the log is synced to the disk: before a write is
-                                 answered, at most every MS milliseconds, or never
-                                 [default: always]
+                                 answered, at most every MS milliseconds, or never.
+                                 'interval' is not available yet [default: always]
       --raft-tick-ms <MS>        Length of one tick [default: 100]
       --raft-election-ticks <N>  Ticks without a leader after which a node asks to
                                  be elected [default: 10]
       --raft-heartbeat-ticks <N> Ticks between the heartbeats of a leader [default: 1]
       --raft-snapshot-bytes <BYTES>
                                  Bytes of log after which a shard writes a snapshot
-                                 [default: chosen by the server]
+                                 [default: chosen by the server]. Without effect yet:
+                                 no snapshots are taken
 
   -h, --help                     Print this help
   -V, --version                  Print the version

@@ -86,8 +86,9 @@ Options:
   -V, --version                  Print the version
 ";
 
-    /// What a server says that has checked everything and cannot replicate.
-    const UNAVAILABLE: &str = "replication is not available yet";
+    /// What a server says that has checked everything and was told of more
+    /// nodes than itself, which it cannot reach yet.
+    const UNAVAILABLE: &str = "a cluster of more than one node is not available yet";
 
     const PEERS: &str = "1=127.0.0.1:7000,2=127.0.0.1:7010,3=127.0.0.1:7020";
 
@@ -221,7 +222,11 @@ Options:
                 "{option}"
             );
         }
-        assert!(exit.stdout.contains("not available yet"), "{}", exit.stdout);
+        assert!(
+            exit.stdout.contains("a single node for now"),
+            "{}",
+            exit.stdout
+        );
     }
 
     #[test]

@@ -126,12 +126,65 @@ the thread of the connection would answer a read of `key` from a copy.
 
 ## Replication options
 
-*Status: not usable yet.* The server cannot replicate. The options below are read and
-checked, and an existing data directory is compared with them, so that the command line and
-the directory of a node are settled before replication itself arrives; a server started with
-`--peers` then **refuses to run**, with a message that says so, and writes nothing. It does
-not serve as a standalone server under the name of a cluster. Without `--peers` nothing here
-applies and the server starts as it always has.
+*Status: a single node.* The nodes of a cluster cannot talk to each other yet. A server
+whose `--peers` names it alone runs as a **single replicated node** (see below). With more
+nodes in `--peers` the options are read and checked, and an existing data directory is
+compared with them; the server then **refuses to run**, with a message that says so, and
+writes nothing. It does not serve under the name of a cluster whose other nodes it cannot
+reach. Without `--peers` nothing here applies and the server starts as it always has.
+
+### A single replicated node
+
+```sh
+shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcoredb \
+  --peers 1=127.0.0.1:7000
+```
+
+Nothing is replicated to anywhere, and no peer port is listened on. What such a server does
+differently from one without `--peers`:
+
+- **Every shard has a write-ahead log** in `<data-dir>/shard-<i>/`. A command that writes
+  is put into the log of its shard, and is executed and answered once its log entry is
+  written and synced to the disk (`fdatasync`). What several connections write while a sync
+  is under way goes out with the next one, so the cost of a sync is shared. With
+  `--wal-sync never` a write is answered once its entry is written to the file, and the
+  operating system decides when the file reaches the disk: what was answered survives the
+  end of the server process, but can be lost if the machine loses power or crashes. The
+  server says so when it starts.
+- **Reads wait their turn.** A read is answered after the writes the shard took before it,
+  never from a state that an unanswered write has not reached.
+- **A restart restores the shards from the logs**, before the server accepts connections:
+  every write that was answered is there. What a crash left of a write that was under way
+  is cut off. Keys keep the deadlines they were given.
+- **A damaged log is refused, not repaired.** The end of a log that a crash cut short is
+  cut off at the start. A log that does not read at a place that had been synced before
+  later records were written is something else: the server does not start, names the file
+  and the offset, and leaves the files as they are for an operator to look at. (With
+  `--wal-sync never` little of a log is known to have been synced, and more of it counts
+  as an end that a crash may have left.) Log files written before the log format had
+  sync marks are refused as well.
+- **A log that cannot be written stops the server**, with a message that names the shard
+  and the error. Nothing that was answered is lost; start the server again when the disk
+  can be written.
+
+What is missing for now, each refused or said rather than done halfway:
+
+- **No snapshots, so the logs only grow.** `BGSAVE` and `SAVE` answer with an error. A log
+  is never cut short: it takes disk space for every write ever made, the server keeps its
+  entries in memory as well, and a restart executes all of it. `--raft-snapshot-bytes` has
+  no effect. This makes a single replicated node a thing to test and measure, not to keep
+  data in for long.
+- `--max-memory` is refused together with `--peers`.
+- `--wal-sync interval:MS` is refused; `always` and `never` are there.
+- While a shard has more than 4096 log entries that it has not executed yet (many
+  connections with long pipelines, on a disk whose syncs are slow), further writes are
+  answered `-TRYAGAIN` instead of being made to wait.
+- A request longer than about 3.9 MiB is answered with an error: a log entry has to fit
+  into a message to another node.
+- Replies are not held back for the rest of their pipeline, and the first requests of a
+  new connection are all taken before the size of their replies is known: the
+  [soft limit](architecture.md#clients-that-do-not-read) pauses such a connection only once replies have come
+  back, and the hard limit still closes it.
 
 **The default build does not include the replication crate.** The server is built without
 it unless the `replication` feature is on:
@@ -152,11 +205,11 @@ without it.
 | `--node-id N` | This node's id, 1 or higher; one of the ids of `--peers`. Required with `--peers` |
 | `--cluster-id ID` | A number that all nodes of one cluster share, and that tells it apart from another cluster. Required with `--peers` |
 | `--data-dir DIR` | Directory for the logs and snapshots of the node; created if it does not exist. Required with `--peers`. `--snapshot-dir` is refused together with `--peers` |
-| `--wal-sync always\|interval:MS\|never` | When the log is synced to the disk: before a write is answered, at most every `MS` milliseconds, or never (default `always`) |
+| `--wal-sync always\|interval:MS\|never` | When the log is synced to the disk: before a write is answered, at most every `MS` milliseconds, or never (default `always`). `interval:MS` is not available yet |
 | `--raft-tick-ms MS` | Length of one tick, the unit of the two options below (default 100) |
 | `--raft-election-ticks N` | Ticks without a leader after which a node asks to be elected (default 10); greater than `--raft-heartbeat-ticks` |
 | `--raft-heartbeat-ticks N` | Ticks between the heartbeats of a leader (default 1) |
-| `--raft-snapshot-bytes BYTES` | Bytes of log after which a shard writes a snapshot (default: chosen by the server) |
+| `--raft-snapshot-bytes BYTES` | Bytes of log after which a shard writes a snapshot (default: chosen by the server). Without effect yet |
 
 ```sh
 shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcoredb \
@@ -189,8 +242,8 @@ the list of peers, closed by a checksum. The file is written under the name `nod
 synced and renamed, so a server that dies while writing it leaves a directory that the next
 start treats as new.
 
-A start that is refused because replication is not available yet does not write the file,
-and leaves a directory without one as it is. A `node.meta` that is there is compared with
+A start that is refused because a cluster of several nodes is not available yet does not
+write the file, and leaves a directory without one as it is. A `node.meta` that is there is compared with
 the command line and the build on every start:
 
 - **Any difference refuses the start**, with a message that names every value that differs,

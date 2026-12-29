@@ -5,6 +5,11 @@
 //!
 //! Like `server.rs`, these start the real server binary; see
 //! `common::process` for when they are skipped.
+//!
+//! A replicated server keeps no copies (`common::process` says how the
+//! tests are run against one). What a client may rely on is the same
+//! there, so the tests about that run as they are, with every read going
+//! to the thread of the key; the tests about the copies themselves do not.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -16,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::process::{Server, info};
+use common::process::{Server, info, replicated};
 use common::script::request;
 
 /// A connection that reads replies through a buffer.
@@ -107,7 +112,8 @@ fn make_hot(conns: &mut [Conn], key: &[u8]) {
             .enumerate()
             .filter(|&(core, _)| core != owner)
             .all(|(_, conn)| conn.number(&[b"DEBUG", b"COPY", key]) == 1);
-        if copied {
+        // A replicated server makes no copies: the reads are all there is.
+        if copied || replicated() {
             return;
         }
         assert!(
@@ -130,6 +136,9 @@ fn everyone_reads(conns: &mut [Conn], key: &[u8], expected: Option<&str>) {
 }
 
 fn hot_key_is_read_from_copies(threads: usize) {
+    if replicated() {
+        return;
+    }
     let Some(server) = Server::start(&["--threads", &threads.to_string()]) else {
         return;
     };
@@ -251,7 +260,7 @@ fn a_read_after_an_acknowledged_write_sees_it_on_every_thread() {
     let hits = stat(&mut writers[0], "hotkeys_copy_hits");
     let held = stat(&mut writers[0], "hotkeys_held_writes");
     eprintln!("{reads} reads, {hits} from copies, {held} writes held for copies");
-    assert!(hits > 0);
+    assert!(hits > 0 || replicated());
 }
 
 /// The copies of a hot key end with the key: deleted, expired, or given a

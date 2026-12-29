@@ -108,9 +108,6 @@
 //! shard is opened again from the files, where the records that did not
 //! make it are cut off like any other torn tail.
 
-// Nothing in the server calls this module yet.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
@@ -537,9 +534,18 @@ impl WalFile {
     }
 
     /// Does what the shard asks for at its start; see the [module](self).
-    /// The cut is made here, with a blocking call; the rest goes through
+    /// The cut is made here, with a blocking call, and so are the syncs of
+    /// the files before the one the log goes on in; the rest goes through
     /// the ring, and [`synced`](Self::synced) reaches `start.segment` and
     /// `start.end` when it is done.
+    ///
+    /// That report says that every file before is synced in full, and the
+    /// shard writes it into the log with its next sync mark. A file is
+    /// synced before the next one is created, but a start does not rely
+    /// on what a process before it did: files that were put back by hand,
+    /// or written by a process that went down over them, are synced here.
+    /// For the same reason the directory is synced between the removal of
+    /// files and the creation of a file, whose name may be one of theirs.
     ///
     /// # Panics
     ///
@@ -564,6 +570,12 @@ impl WalFile {
         let (file, create) = match known {
             Some(at) => {
                 assert_eq!(at + 1, self.segments.len(), "the log goes on in the last");
+                for earlier in &self.segments[..at] {
+                    let name = self.path.join(segment_name(earlier.first_index));
+                    File::open(&name)
+                        .and_then(|segment| segment.sync_all())
+                        .map_err(io_error(&name))?;
+                }
                 let file = self.segments[at];
                 if file.used > start.len {
                     // What a crash left of a write.
@@ -726,15 +738,25 @@ impl WalFile {
     }
 
     /// Takes what an iteration of the shard put out for its log: the
-    /// bytes, and the segments to remove.
-    pub fn output<T>(&mut self, out: &Output<T>) -> Result<(), Closed> {
-        self.append(out.wal_segment, out.wal_offset, &out.wal, out.sync)?;
+    /// bytes, and the segments to remove. With `sync_entries` the bytes
+    /// are synced whenever the shard asks for it (`out.sync`); without,
+    /// only when it holds what the shard waits for the sync of under
+    /// every setting (`out.must_sync`), and entries are left to the
+    /// kernel to write out.
+    pub fn output<T>(&mut self, out: &Output<T>, sync_entries: bool) -> Result<(), Closed> {
+        let sync = if sync_entries {
+            out.sync
+        } else {
+            out.must_sync
+        };
+        self.append(out.wal_segment, out.wal_offset, &out.wal, sync)?;
         self.remove(&out.remove_segments);
         Ok(())
     }
 
     /// The segment files of the log, in the order of their numbers,
     /// without those that are being removed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn segments(&self) -> &[Segment] {
         &self.segments
     }
@@ -758,6 +780,14 @@ impl WalFile {
     /// The error that ended the log, if one did.
     pub fn failed(&self) -> Option<&io::Error> {
         self.failed.as_ref()
+    }
+
+    /// `true` if the owner has something to do without waiting for a
+    /// completion: a request to submit ([`next_entry`](Self::next_entry)
+    /// has one), or the end of the log to act on. Its loop must not sleep
+    /// until it has done so.
+    pub fn wants_owner(&self) -> bool {
+        self.failed.is_some() || (self.job.current.is_none() && !self.job.steps.is_empty())
     }
 
     /// The next request to submit, if there is one and none is in the
@@ -846,7 +876,11 @@ impl WalFile {
                     let end = len + write.len() as u64;
                     flight.end = (file.number, end);
                     self.current = file.number;
-                    steps.extend(remove.into_iter().map(Step::Remove));
+                    if !remove.is_empty() {
+                        steps.extend(remove.into_iter().map(Step::Remove));
+                        // Before a name among them is used again.
+                        steps.push_back(Step::SyncDir);
+                    }
                     if create {
                         steps.push_back(Step::Create(file.name()));
                     } else {

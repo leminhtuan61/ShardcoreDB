@@ -20,7 +20,15 @@ development container and the CI runners do too. The server alone
 The server uses the replication crate only with its cargo feature `replication`, which is off
 by default. `make check` lints the server and runs its tests a second time with the feature
 on; the tests of the log files of a replicated shard (`crates/shardcoredb/src/walfile.rs`) are
-among them and need Linux.
+among them and need Linux. With the feature, the suites that start the server (`server`,
+`multicore`, `backpressure`, `hotkeys`) then run a third time against a single replicated
+node (`SHARDCOREDB_TEST_REPLICATED=1`; see `crates/shardcoredb/tests/common/process.rs`),
+and `make check-linux` runs the redis-cli and go-redis checks against one as well.
+`crates/shardcoredb/tests/replicated_node.rs` holds the tests of what such a node promises
+across a restart: acknowledged writes survive `SIGKILL` under load, a log cut at any byte of
+its last record loses that record only, a log damaged in a part that had been synced is
+refused with the file and the offset, a log that cannot be written stops the server, and
+a data directory of other settings is refused.
 
 The workspace builds everywhere, but the server and its integration tests need Linux. On
 other hosts `make check` covers only the portable parts; run the full set in the development

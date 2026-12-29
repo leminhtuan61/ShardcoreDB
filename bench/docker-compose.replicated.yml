@@ -1,0 +1,44 @@
+# Override that runs the `shardcoredb` target as a single replicated node:
+#
+#   COMPOSE_OVERRIDE=bench/docker-compose.replicated.yml TARGETS=shardcoredb ./bench/run.sh
+#
+# The server is built with the cargo feature `replication` and started with
+# itself as the only node of its cluster; every other flag is the one in
+# docker-compose.yml (compose replaces a `command` list as a whole, so it is
+# repeated here).
+#
+# The data directory, /data, is a tmpfs: the write-ahead logs are written and
+# synced as on a disk, but a sync costs no device time. What this measures is
+# the CPU cost of taking writes through the log and reads through the read
+# index, not the cost of making a write durable. The logs are never shortened
+# and the server keeps their entries in memory as well, so the memory a run
+# takes grows with the number of writes: keep DURATION short, and see `size`
+# below, beyond which the server stops.
+
+services:
+  shardcoredb:
+    build:
+      args:
+        FEATURES: replication
+    tmpfs:
+      - /data:size=3g
+    command:
+      - shardcoredb
+      - --port
+      - "7383"
+      - --bind
+      - "${SERVER_ADDR:-127.0.0.1}"
+      - --threads
+      - "${SHARDCOREDB_THREADS:-2}"
+      - --exact-queue-size
+      - --node-id
+      - "1"
+      - --cluster-id
+      - "1"
+      - --peers
+      - "1=127.0.0.1:7483"
+      - --data-dir
+      - /data
+      # SHARDCOREDB_WAL_SYNC=never: writes are answered without a sync.
+      - --wal-sync
+      - "${SHARDCOREDB_WAL_SYNC:-always}"

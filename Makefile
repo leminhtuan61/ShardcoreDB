@@ -14,16 +14,22 @@ bench-test:
 	python3 -m unittest discover -s bench/tests
 
 # The server is checked twice: as it is built by default, and with the
-# `replication` feature, which brings in the replication crate.
+# `replication` feature, which brings in the replication crate. With the
+# feature, the suites that start the server run once more against a single
+# replicated node (on Linux; elsewhere they hold no tests).
 check:
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
 	cargo clippy -p shardcoredb --all-targets --features replication -- -D warnings
 	cargo test -p shardcoredb --features replication
+	SHARDCOREDB_TEST_REPLICATED=1 cargo test -p shardcoredb --features replication \
+		--test server --test multicore --test backpressure --test hotkeys
 
 # The same checks inside the Linux development container, where the server and
 # its integration tests can run, followed by redis-cli and go-redis against the
-# server. Needs Docker; see docker/dev/README.md.
+# server, and against the server as a single replicated node. Needs Docker; see
+# docker/dev/README.md.
 check-linux:
-	docker/dev/run.sh sh -c 'make check && crates/shardcoredb/tests/clients/run.sh'
+	docker/dev/run.sh sh -c 'make check && crates/shardcoredb/tests/clients/run.sh \
+		&& crates/shardcoredb/tests/clients/run.sh --replicated'

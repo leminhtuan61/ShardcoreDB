@@ -27,7 +27,10 @@ of the code on `main`.
   `DEBUG SHARD key` reports it.
 - Without `--snapshot-dir` nothing is written to disk. With it, writes made after the last
   snapshot are lost when the server stops: there is no automatic save, no append-only log
-  and no replication.
+  and no replication. (A server started as a
+  [single replicated node](configuration.md#a-single-replicated-node) does keep a
+  write-ahead log, but takes no snapshots and never shortens the log; it is there to be
+  tested and measured.)
 - `SAVE` does not block other clients, unlike in Redis: it only delays its own reply until
   the snapshot is complete.
 - A snapshot is not one instant across shards (see [Snapshots](snapshots.md#what-a-snapshot-contains)).

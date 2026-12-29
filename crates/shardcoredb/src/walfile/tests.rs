@@ -836,7 +836,7 @@ fn a_segment_is_not_removed_before_the_one_behind_it_is_in_the_directory() {
     out.wal_offset = 0;
     out.sync = true;
     out.remove_segments = vec![0, 1, 2];
-    disk.wal.output(&out).unwrap();
+    disk.wal.output(&out, true).unwrap();
     assert_eq!(disk.firsts(), [first_index]);
     disk.run();
     let ops = disk.take_ops();
@@ -894,7 +894,7 @@ fn a_write_error_ends_the_log() {
     let bytes = synth.entry(10);
     assert_eq!(disk.wal.append(1, 0, &bytes, true), Err(Closed));
     assert_eq!(disk.wal.append(2, 0, &bytes, true), Err(Closed));
-    assert_eq!(disk.wal.output(&Output::<u32>::new()), Err(Closed));
+    assert_eq!(disk.wal.output(&Output::<u32>::new(), true), Err(Closed));
     assert_eq!(disk.wal.remove(&[0]), 0);
     assert!(disk.wal.next_entry().is_none());
     assert_eq!(names(&disk.dir).len(), 1);
@@ -1209,7 +1209,9 @@ fn files_the_log_does_not_consist_of_are_removed_at_the_start() {
         disk.run();
         let ops = disk.take_ops();
         assert_eq!(ops[0], "remove wal-0000000000000007.log");
-        assert!(ops[1].starts_with("reopen wal-0000000000000005.log at "));
+        // Before a name is used again.
+        assert_eq!(ops[1], "syncdir");
+        assert!(ops[2].starts_with("reopen wal-0000000000000005.log at "));
         assert_eq!(ops.last().unwrap(), "syncdir");
         assert!(!shard_dir.join(segment_name(7)).exists());
         assert!(disk.durable.listed.len() == 3);
@@ -1729,7 +1731,7 @@ impl Node {
         self.shard.finish(self.now_ms, &mut self.out).unwrap();
         self.links.route(&mut self.out);
         busy |= !self.out.is_empty();
-        let taken = self.disk.wal.output(&self.out);
+        let taken = self.disk.wal.output(&self.out, true);
         assert_eq!(taken.is_err(), self.disk.wal.failed().is_some());
         assert!(
             self.out.loads.is_empty() && self.out.reads.is_empty(),

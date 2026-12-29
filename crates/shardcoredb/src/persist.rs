@@ -110,12 +110,24 @@ use crate::snapshot::{
 
 mod replicated;
 
+#[cfg(feature = "replication")]
+use crate::walfile::{Closed, WalFile};
+
 /// The job that writes this shard's file.
 const JOB_SHARD: u32 = 0;
 /// The job that commits a snapshot, or cleans up after one that failed.
 const JOB_COMMIT: u32 = 1;
 /// Number of jobs in a shard's table.
 const JOBS: usize = 2;
+/// The job that writes the log of a replicated shard. It is not in the
+/// table: the log keeps its own job ([`WalFile`]), and this is the number
+/// its completions come back with.
+#[cfg(feature = "replication")]
+const JOB_WAL: u32 = JOBS as u32;
+
+/// The `user_data` of the requests of a shard's log.
+#[cfg(feature = "replication")]
+pub(crate) const WAL_USER_DATA: u64 = (OP_FILE << 32) | JOB_WAL as u64;
 
 /// Slots of the index one [`Shard::tick`] serializes: one segment of full
 /// size, or a few smaller ones. A segment holds at most 3584 keys, so this
@@ -276,6 +288,10 @@ pub(crate) struct Shard {
     /// What a shard that snapshots on its own keeps for that; `None` on a
     /// server that stands alone.
     own: Option<replicated::Own>,
+    /// The files of the shard's log, if the shard is replicated. Boxed:
+    /// its request in the kernel points into it.
+    #[cfg(feature = "replication")]
+    wal: Option<Box<WalFile>>,
 }
 
 impl Shard {
@@ -305,6 +321,8 @@ impl Shard {
             waits: 0,
             idle: false,
             own: None,
+            #[cfg(feature = "replication")]
+            wal: None,
         }
     }
 
@@ -322,6 +340,16 @@ impl Shard {
             // The low half is the job. Each job has at most one request in
             // the kernel, and the next one is only started after this.
             let job_id = user_data as u32;
+            #[cfg(feature = "replication")]
+            if job_id == JOB_WAL {
+                // Only recorded here: completions are also reaped in the
+                // middle of an iteration, and the event loop tells the
+                // shard's replication how far its log is at one place.
+                if let Some(wal) = &mut self.wal {
+                    wal.complete(cqe.result());
+                }
+                continue;
+            }
             let Some(Finished::Written(mut buffer)) = self.jobs.complete(job_id, cqe.result())
             else {
                 continue;
@@ -380,6 +408,87 @@ impl Shard {
         let pushed = unsafe { self.push(entry) };
         if let Err(error) = pushed {
             self.jobs[which].not_submitted(error);
+        }
+    }
+
+    /// Makes this the shard of a replicated server: `wal` is the log of
+    /// the shard, whose requests carry [`WAL_USER_DATA`]. From now on the
+    /// completions of those requests are handed to it as they are reaped.
+    #[cfg(feature = "replication")]
+    pub fn set_wal(&mut self, wal: Box<WalFile>) {
+        debug_assert!(self.wal.is_none(), "a shard has one log");
+        self.wal = Some(wal);
+    }
+
+    /// The files of the shard's log, if the shard is replicated.
+    #[cfg(feature = "replication")]
+    pub fn wal(&self) -> Option<&WalFile> {
+        self.wal.as_deref()
+    }
+
+    /// Queues the next request of the log's job, if it has one and none is
+    /// in the kernel.
+    #[cfg(feature = "replication")]
+    pub fn start_wal(&mut self) {
+        let Some(entry) = self.wal.as_mut().and_then(|wal| wal.next_entry()) else {
+            return;
+        };
+        // SAFETY: the request refers to the directory of the log and to the
+        // job's file, both open for as long as the log exists, and to
+        // memory of the job's current step. The log is boxed and stays in
+        // this shard, which keeps it until it is dropped itself; the step
+        // is not touched before the completion of this request has been
+        // reaped (`WalFile::complete`), and a job that is dropped with a
+        // request in flight leaks it.
+        let pushed = unsafe { self.push(entry) };
+        if let Err(error) = pushed
+            && let Some(wal) = &mut self.wal
+        {
+            wal.not_submitted(error);
+        }
+    }
+
+    /// Hands what an iteration of the shard's replication put out for its
+    /// log to the files, and queues the first request for it unless one is
+    /// in the kernel: then it goes out with what else waits when that
+    /// request completes.
+    #[cfg(feature = "replication")]
+    pub fn wal_output<T>(
+        &mut self,
+        out: &shardcoredb_replication::shard::Output<T>,
+        sync_entries: bool,
+    ) -> Result<(), Closed> {
+        let Some(wal) = &mut self.wal else {
+            return Err(Closed);
+        };
+        wal.output(out, sync_entries)?;
+        self.start_wal();
+        Ok(())
+    }
+
+    /// Waits until the log has nothing in the kernel and nothing queued,
+    /// or has failed. For the start of a thread, before it serves: the
+    /// completions of other requests that arrive meanwhile are kept for
+    /// the event loop.
+    #[cfg(feature = "replication")]
+    pub fn settle_wal(&mut self) -> io::Result<()> {
+        loop {
+            let Some(wal) = &self.wal else {
+                return Ok(());
+            };
+            if let Some(error) = wal.failed() {
+                return Err(io::Error::new(error.kind(), error.to_string()));
+            }
+            if wal.idle() {
+                return Ok(());
+            }
+            self.start_wal();
+            match self.ring.submit_and_wait(1) {
+                Ok(_) => {}
+                Err(error) if is_retryable(&error) => {}
+                Err(error) => return Err(error),
+            }
+            self.reap();
         }
     }
 

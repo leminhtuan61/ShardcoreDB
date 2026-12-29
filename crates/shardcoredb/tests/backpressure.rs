@@ -15,7 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::process::{
-    IO_TIMEOUT, Server, drain_until_closed, expect, expect_eof, info, roundtrip, run_script,
+    IO_TIMEOUT, Server, drain_until_closed, expect, expect_eof, info, replicated, roundtrip,
+    run_script,
 };
 use common::script::{Rng, Script, bulk, request};
 
@@ -335,8 +336,13 @@ fn clients_that_vanish_while_paused_are_released() {
     // and gone.
     let grown = server.resident_memory().saturating_sub(memory_before);
     eprintln!("vanished clients: resident memory grew by {grown} bytes");
+    // On a replicated node a connection is not charged for the size of
+    // replies it has not seen any of yet (its reads wait for the shard's
+    // log like its writes), so each of these connections held all of its
+    // replies when it was paused, and the allocator keeps some of that.
+    let bound = if replicated() { 128 } else { 32 };
     assert!(
-        grown <= 32 * MIB,
+        grown <= bound * MIB,
         "the server's memory grew by {grown} bytes"
     );
 
@@ -463,6 +469,12 @@ fn a_reply_larger_than_the_hard_limit_closes_the_connection() {
     // Replies below the hard limit are delivered however many are asked
     // for at once: the connection is paused in time, not closed.
     let mut reader = server.connect();
+    if replicated() {
+        // There the size of a reply is only known once one has come back:
+        // the first requests of a connection are all taken, whatever their
+        // replies come to.
+        roundtrip(&mut reader, &[b"GET", &big_key(3)], &bulk(&big_value(3)));
+    }
     let rounds = 500;
     reader
         .write_all(&request(&[b"GET", &big_key(3)]).repeat(rounds))

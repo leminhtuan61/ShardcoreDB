@@ -14,7 +14,7 @@ use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::process::{Server, expect, expect_eof, info, roundtrip};
+use common::process::{Server, expect, expect_eof, info, replicated, roundtrip};
 use common::script::{bulk, request};
 
 /// A pipeline of `count` SET/GET/DEL/GET rounds on distinct keys, and the
@@ -572,7 +572,10 @@ fn large_values() {
     };
     let mut c = server.connect();
 
-    let value: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    // A replicated server takes requests up to a little under 4 MiB: a log
+    // entry has to fit into a message to another node.
+    let len = if replicated() { 3 } else { 4 } * 1024 * 1024u32;
+    let value: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
     roundtrip(&mut c, &[b"SET", b"big", &value], b"+OK\r\n");
     roundtrip(&mut c, &[b"GET", b"big"], &bulk(&value));
 

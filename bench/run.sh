@@ -366,6 +366,14 @@ case " $TESTS " in
       esac
     done ;;
 esac
+# COMPOSE_OVERRIDE: one more compose file on top of these, for a server started
+# another way than docker-compose.yml starts it (docker-compose.replicated.yml
+# runs ShardcoreDB as a single replicated node). env.txt names it.
+COMPOSE_OVERRIDE="${COMPOSE_OVERRIDE:-}"
+if [ -n "$COMPOSE_OVERRIDE" ]; then
+  [ -f "$COMPOSE_OVERRIDE" ] || die "COMPOSE_OVERRIDE: no such file '$COMPOSE_OVERRIDE'"
+  COMPOSE_ARGS+=(-f "$COMPOSE_OVERRIDE")
+fi
 
 # compose on the host of this script (the client) and on the server host.
 compose() { docker compose "${COMPOSE_ARGS[@]}" -p scbench "$@"; }
@@ -1198,6 +1206,9 @@ write_env() {
     echo "perf: $PERF_NOTE"
     echo "targets: $TARGETS"
     echo "source: $(git -C "$BENCH_DIR" rev-parse HEAD 2>/dev/null || echo unknown)$(git -C "$BENCH_DIR" diff --quiet HEAD -- ../crates ../Cargo.toml ../Cargo.lock 2>/dev/null || echo ' +local changes')"
+    if [ -n "$COMPOSE_OVERRIDE" ]; then
+      echo "compose override: $COMPOSE_OVERRIDE"
+    fi
     if [ -n "${SHARDCOREDB_BINARIES:-}" ]; then
       echo "shardcoredb binaries (sha256):$SHARDCOREDB_BINARIES"
     fi
