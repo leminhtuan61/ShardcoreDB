@@ -72,7 +72,13 @@ one. A build without the 'replication' feature refuses --peers):
       --cluster-id <ID>          A number all nodes of one cluster share
       --data-dir <DIR>           Directory for the logs and snapshots of a replicated
                                  server; --snapshot-dir and --hot-keys on cannot be
-                                 used with --peers
+                                 used with --peers. One server at a time runs on it
+      --cluster-state <new|existing>
+                                 'new' at the first start of a new cluster, on every
+                                 node: the data directory is empty or missing, and
+                                 becomes this node's. Otherwise a node of several
+                                 starts only on the data directory it had; one that
+                                 lost its data cannot rejoin [default: existing]
       --wal-sync <always|interval:<MS>|never>
                                  When the log is synced to the disk: before a write is
                                  answered, at most every MS milliseconds, or never.

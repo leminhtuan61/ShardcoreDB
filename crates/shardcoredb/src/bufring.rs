@@ -59,12 +59,14 @@ pub struct BufRing {
 }
 
 impl BufRing {
-    /// Allocates `entries` zeroed buffers of `buf_len` bytes and a ring that
-    /// offers all of them to the kernel.
-    ///
-    /// `entries` must be a power of two no larger than [`MAX_ENTRIES`];
-    /// `buf_len` must be in `1..=u32::MAX`.
-    pub fn new(entries: u16, buf_len: usize) -> Result<Self, &'static str> {
+    /// Whether a ring of `entries` buffers of `buf_len` bytes can be asked
+    /// for: what [`new`](Self::new) refuses, without allocating anything.
+    pub fn check(entries: u16, buf_len: usize) -> Result<(), &'static str> {
+        Self::layouts(entries, buf_len).map(|_| ())
+    }
+
+    /// The memory of the ring and of the buffers.
+    fn layouts(entries: u16, buf_len: usize) -> Result<(Layout, Layout), &'static str> {
         if !entries.is_power_of_two() || entries > MAX_ENTRIES {
             return Err("buffer count must be a power of two between 1 and 32768");
         }
@@ -77,6 +79,17 @@ impl BufRing {
             Layout::from_size_align(count * ENTRY_SIZE, RING_ALIGN).map_err(|_| too_large)?;
         let bufs_size = count.checked_mul(buf_len).ok_or(too_large)?;
         let bufs_layout = Layout::from_size_align(bufs_size, 1).map_err(|_| too_large)?;
+        Ok((ring_layout, bufs_layout))
+    }
+
+    /// Allocates `entries` zeroed buffers of `buf_len` bytes and a ring that
+    /// offers all of them to the kernel.
+    ///
+    /// `entries` must be a power of two no larger than [`MAX_ENTRIES`];
+    /// `buf_len` must be in `1..=u32::MAX`.
+    pub fn new(entries: u16, buf_len: usize) -> Result<Self, &'static str> {
+        let (ring_layout, bufs_layout) = Self::layouts(entries, buf_len)?;
+        let count = usize::from(entries);
 
         // SAFETY: both layouts have a non-zero size (`entries >= 1` and
         // `buf_len >= 1`).

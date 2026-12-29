@@ -97,10 +97,11 @@ to get going again: `-recovery 15s`.
   the options after `--`. The default is
 
   ```
-  --port {port} --node-id {id} --peers {peers} --cluster-id {cluster} --data-dir {data} --threads {threads}
+  --port {port} --node-id {id} --peers {peers} --cluster-id {cluster} --data-dir {data} --threads {threads} --cluster-state {state}
   ```
 
-  `{threads}` is `-node-threads` (default 2), `{cluster}` is `-cluster-id` (default 1), and
+  `{threads}` is `-node-threads` (default 2), `{cluster}` is `-cluster-id` (default 1),
+  `{state}` is `new` at a node's first start and `existing` at every later one, and
   `{peers}` lists every node as `<id>=127.0.0.1:<port>`, where the port is the first of a
   range of `-node-threads` consecutive ports.
 - **Network.** In a node's `{peers}`, only its own entry is its real peer port. The entries

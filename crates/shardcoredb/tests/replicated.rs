@@ -506,34 +506,50 @@ fn a_shard_without_a_leader_refuses_local_forwarded_and_gathered_commands() {
     }
 }
 
+/// A shard that refuses its part of a command after the other shards took
+/// theirs: a read is answered with the error, which is true of a read. A
+/// write is answered with it only if no shard did its part; else no reply
+/// is true and the connection is closed.
 #[test]
-fn a_multi_key_command_with_one_refused_part_is_that_error_as_a_whole() {
+fn a_multi_key_write_that_one_shard_refused_and_another_did_has_no_reply() {
     let mut node = Node::alone(3);
     let near = keys_of(0, 3, 2);
     let far = keys_of(1, 3, 2);
-    let other = keys_of(2, 3, 1);
+    let other = keys_of(2, 3, 2);
     let conn = node.connect(0);
     for key in near.iter().chain(&far).chain(&other) {
         node.send(conn, &[b"SET", key, b"old"]);
     }
     node.settle();
-    assert_eq!(node.replies(conn), "+OK\r\n".repeat(5));
+    assert_eq!(node.replies(conn), "+OK\r\n".repeat(6));
 
     // The log of shard 1 fails: the shard takes nothing any more.
     node.replica(1).wal_failed();
-    node.send(conn, &[b"DEL", &near[0], &far[0], &other[0]]);
-    node.send(conn, &[b"MSET", &far[1], b"new", &near[1], b"new"]);
-    node.send(conn, &[b"MGET", &near[1], &far[1]]);
-    node.send(conn, &[b"EXISTS", &far[0], &far[1], &near[1]]);
+    let (del, mset, reads) = (node.connect(0), node.connect(0), node.connect(0));
+    node.send(del, &[b"PING"]);
+    node.send(del, &[b"DEL", &near[0], &far[0], &other[0]]);
+    node.send(del, &[b"PING"]);
+    node.send(mset, &[b"MSET", &far[1], b"new", &near[1], b"new"]);
+    node.send(reads, &[b"MGET", &near[1], &far[1]]);
+    node.send(reads, &[b"EXISTS", &far[0], &far[1], &near[1]]);
     // A command that needs nothing of that shard is not disturbed.
-    node.send(conn, &[b"MGET", &near[1], &other[0]]);
+    node.send(reads, &[b"MGET", &near[1], &other[0]]);
     node.settle();
     assert_eq!(
-        node.replies(conn),
-        TRY_AGAIN.repeat(4) + "*2\r\n$3\r\nnew\r\n$-1\r\n"
+        node.replies(reads),
+        TRY_AGAIN.repeat(2) + "*2\r\n$3\r\nnew\r\n$-1\r\n"
     );
-    assert!(node.conns[conn].replies.is_settled());
-    // The parts are not atomic together: the other shards did theirs.
+    assert!(node.conns[reads].replies.is_settled());
+    assert!(!node.conns[reads].replies.is_aborted());
+    // The other shards did their parts of the writes: an error would say
+    // that nothing was done. What was asked before is answered, and
+    // nothing after.
+    assert_eq!(node.replies(del), "+PONG\r\n");
+    assert_eq!(node.replies(mset), "");
+    for conn in [del, mset] {
+        let queue = &node.conns[conn].replies;
+        assert!(queue.is_aborted() && queue.is_cut_off() && queue.is_settled());
+    }
     assert_eq!(node.stored(&near[0]), "$-1\r\n");
     assert_eq!(node.stored(&other[0]), "$-1\r\n");
     assert_eq!(node.stored(&near[1]), "$3\r\nnew\r\n");
@@ -544,10 +560,26 @@ fn a_multi_key_command_with_one_refused_part_is_that_error_as_a_whole() {
     // The same from the thread whose shard refuses.
     let conn = node.connect(1);
     node.send(conn, &[b"DEL", &far[0], &near[1]]);
+    node.settle();
+    assert_eq!(node.replies(conn), "");
+    assert!(node.conns[conn].replies.is_aborted());
+    let conn = node.connect(1);
     node.send(conn, &[b"GET", &far[0]]);
     node.send(conn, &[b"GET", &near[1]]);
     node.settle();
-    assert_eq!(node.replies(conn), TRY_AGAIN.repeat(2) + "$-1\r\n");
+    assert_eq!(node.replies(conn), TRY_AGAIN.to_owned() + "$-1\r\n");
+
+    // Every shard of a write refuses its part: nothing was done, and the
+    // reply says so.
+    node.replica(2).wal_failed();
+    let conn = node.connect(0);
+    node.send(conn, &[b"DEL", &far[0], &other[1]]);
+    node.send(conn, &[b"MSET", &other[1], b"new", &far[1], b"new"]);
+    node.settle();
+    assert_eq!(node.replies(conn), TRY_AGAIN.repeat(2));
+    assert!(!node.conns[conn].replies.is_aborted());
+    assert_eq!(node.stored(&other[1]), "$3\r\nold\r\n");
+    assert_eq!(node.stored(&far[1]), "$3\r\nold\r\n");
 }
 
 #[test]
@@ -562,14 +594,22 @@ fn a_request_too_long_for_the_log_is_an_error() {
     let conn = node.connect(0);
     node.send(conn, &[b"SET", near, &long]);
     node.send(conn, &[b"SET", &far[0], &long]);
-    // One shard's part is too long, the other's is not.
+    // The part of the one shard that is asked is too long.
+    node.send(conn, &[b"MSET", &far[0], &long, &far[1], b"short"]);
+    node.send(conn, &[b"GET", &far[1]]);
+    node.settle();
+    assert_eq!(node.replies(conn), error.repeat(3) + "$-1\r\n");
+
+    // One shard's part is too long, the other's is not and is stored: the
+    // error would say that nothing was.
     node.send(
         conn,
         &[b"MSET", near, b"short", &far[0], &long, &far[1], b"short"],
     );
-    node.send(conn, &[b"GET", near]);
     node.settle();
-    assert_eq!(node.replies(conn), error.repeat(3) + "$5\r\nshort\r\n");
+    assert_eq!(node.replies(conn), "");
+    assert!(node.conns[conn].replies.is_aborted());
+    assert_eq!(node.stored(near), "$5\r\nshort\r\n");
     assert_eq!(node.stored(&far[1]), "$-1\r\n");
 }
 

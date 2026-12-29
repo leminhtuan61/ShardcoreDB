@@ -8,6 +8,17 @@
 //! the file in the data directory that records which node the directory
 //! belongs to (`NodeMeta`, in the submodule `meta`).
 //!
+//! # A directory without `node.meta`
+//!
+//! A node of a cluster of several nodes must come back with the log it
+//! had: the others count on what it acknowledged and on whom it voted for.
+//! A directory that has no `node.meta` holds none of that, so a node starts
+//! on one only when it is told that this is the first start of a new
+//! cluster ([`ClusterState::New`], `--cluster-state new`), and never when
+//! it is told so and the directory is already a node's. A node that is
+//! alone in its cluster has nobody to break a promise to, and starts on an
+//! empty directory as it is.
+//!
 //!
 //! Without the `replication` feature of this crate only the options and
 //! their checks are compiled: `node.meta` records format versions that the
@@ -21,9 +32,13 @@ use std::str::FromStr;
 use std::time::Duration;
 
 #[cfg(feature = "replication")]
+mod lock;
+#[cfg(feature = "replication")]
+pub use lock::DirLock;
+#[cfg(feature = "replication")]
 mod meta;
 #[cfg(feature = "replication")]
-pub use meta::{NodeMeta, Opened};
+pub use meta::{Claim, NodeMeta, Opened};
 #[cfg(feature = "replication")]
 mod status;
 #[cfg(feature = "replication")]
@@ -35,6 +50,9 @@ pub const META_NAME: &str = "node.meta";
 pub const META_TMP_NAME: &str = "node.meta.tmp";
 /// Version of the format of `node.meta` itself.
 pub const META_VERSION: u32 = 1;
+/// Name of the file in the data directory that a running server holds a
+/// lock on.
+pub const LOCK_NAME: &str = "LOCK";
 
 /// What a build without the `replication` feature says to `--peers`.
 pub const NOT_BUILT: &str = "this build of the server has no replication and cannot be started \
@@ -170,6 +188,30 @@ impl FromStr for WalSync {
     }
 }
 
+/// What the operator says the cluster is (`--cluster-state`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClusterState {
+    /// The cluster exists, and this node is started again: its data
+    /// directory has to be the one it had.
+    #[default]
+    Existing,
+    /// The cluster is started for the first time: the data directory of
+    /// this node is new.
+    New,
+}
+
+impl FromStr for ClusterState {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, ()> {
+        match value {
+            "existing" => Ok(Self::Existing),
+            "new" => Ok(Self::New),
+            _ => Err(()),
+        }
+    }
+}
+
 /// How a server replicates: what `--peers` and the options that go with it
 /// say.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,6 +227,8 @@ pub struct Settings {
     /// Directory of the logs, the snapshots and `node.meta`
     /// (`--data-dir`). Created if it does not exist.
     pub data_dir: PathBuf,
+    /// `--cluster-state`.
+    pub cluster_state: ClusterState,
     /// `--wal-sync`.
     pub wal_sync: WalSync,
     /// Length of one tick, the unit of the two timeouts below
@@ -344,6 +388,7 @@ pub struct Options {
     peers: Option<Vec<Peer>>,
     cluster_id: Option<u64>,
     data_dir: Option<PathBuf>,
+    cluster_state: Option<ClusterState>,
     wal_sync: Option<WalSync>,
     tick_ms: Option<u64>,
     election_ticks: Option<usize>,
@@ -356,11 +401,12 @@ pub struct Options {
 
 impl Options {
     /// The options this type takes, each with a value.
-    pub const NAMES: [&'static str; 9] = [
+    pub const NAMES: [&'static str; 10] = [
         "--node-id",
         "--peers",
         "--cluster-id",
         "--data-dir",
+        "--cluster-state",
         "--wal-sync",
         "--raft-tick-ms",
         "--raft-election-ticks",
@@ -397,6 +443,7 @@ impl Options {
             }
             "--cluster-id" => self.cluster_id = Some(parsed(&value, invalid)?),
             "--data-dir" => self.data_dir = Some(PathBuf::from(&value)),
+            "--cluster-state" => self.cluster_state = Some(parsed(&value, invalid)?),
             "--wal-sync" => self.wal_sync = Some(parsed(&value, invalid)?),
             "--raft-tick-ms" => self.tick_ms = Some(parsed(&value, invalid)?),
             "--raft-election-ticks" => self.election_ticks = Some(parsed(&value, invalid)?),
@@ -444,6 +491,7 @@ impl Options {
             node_id: self.node_id.ok_or("--peers needs --node-id")?,
             peers,
             data_dir: self.data_dir.ok_or("--peers needs --data-dir")?,
+            cluster_state: self.cluster_state.unwrap_or_default(),
             wal_sync: self.wal_sync.unwrap_or_default(),
             tick: self
                 .tick_ms
@@ -499,6 +547,41 @@ pub enum Error {
         /// Every value that differs.
         differences: Vec<Difference>,
     },
+    /// The data directory has no `node.meta`, and the node is one of
+    /// several that was not told that their cluster is new.
+    NoMeta {
+        /// The data directory.
+        path: PathBuf,
+        /// What is there in its place.
+        found: Found,
+    },
+    /// The node was told that its cluster is new, and its data directory
+    /// is a node's already.
+    NotNew {
+        /// The data directory.
+        path: PathBuf,
+        /// What says so: `node.meta`, or the directory of a shard.
+        holds: String,
+    },
+    /// Another server runs on the data directory.
+    Locked {
+        /// The lock file.
+        path: PathBuf,
+        /// What that server wrote into it: its process id.
+        holder: String,
+    },
+}
+
+/// What a start found where it looked for the `node.meta` of a data
+/// directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// No directory.
+    Missing,
+    /// A directory with nothing in it but, at most, the lock file.
+    Empty,
+    /// A directory with files, none of them `node.meta`.
+    Other,
 }
 
 /// One value of `node.meta` that is not the value the server is started
@@ -553,6 +636,39 @@ impl fmt::Display for Error {
                 }
                 Ok(())
             }
+            Self::NoMeta { path, found } => write!(
+                f,
+                "the data directory {} {}. A node of a cluster starts on such a directory only \
+                 at the first start of a new cluster, which it has to be told: start every \
+                 node of a new cluster with --cluster-state new. If this node was part of its \
+                 cluster before and has lost its data, it cannot rejoin: the nodes of a \
+                 cluster are fixed, and rejoining a node that lost its data is not supported, \
+                 because the others count on what it had acknowledged and voted for",
+                path.display(),
+                match found {
+                    Found::Missing => "does not exist",
+                    Found::Empty => "is empty",
+                    Found::Other => "has no node.meta: it is not the directory of a node",
+                }
+            ),
+            Self::NotNew { path, holds } => write!(
+                f,
+                "--cluster-state new is for the first start of a new cluster, and the data \
+                 directory {} is a node's already: it holds {holds}. Start the node without \
+                 --cluster-state new; to start a new cluster, give it a directory of its own",
+                path.display()
+            ),
+            Self::Locked { path, holder } => write!(
+                f,
+                "the data directory is in use by another server{}: it holds the lock on {}. \
+                 Two servers must never run on one data directory",
+                if holder.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (process {holder})")
+                },
+                path.display()
+            ),
         }
     }
 }
@@ -791,13 +907,34 @@ mod tests {
             if name == "--peers" {
                 continue;
             }
-            let value = if name == "--wal-sync" { "never" } else { "5" };
+            let value = match name {
+                "--wal-sync" => "never",
+                "--cluster-state" => "new",
+                _ => "5",
+            };
             refused(parse(&[name, value]), &[name, "needs --peers"]);
         }
         // The first one is named.
         refused(
             parse(&["--cluster-id", "7", "--node-id", "1"]),
             &["--cluster-id is an option of a replicated server"],
+        );
+    }
+
+    #[test]
+    fn the_first_start_of_a_new_cluster_has_to_be_said() {
+        let node = ["--node-id", "1", "--cluster-id", "7", "--data-dir", "/data"];
+        let with = |more: &[&str]| parse(&[&["--peers", PEERS], &node[..], more].concat());
+        let state = |more: &[&str]| with(more).unwrap().unwrap().cluster_state;
+        assert_eq!(state(&[]), ClusterState::Existing);
+        assert_eq!(
+            state(&["--cluster-state", "existing"]),
+            ClusterState::Existing
+        );
+        assert_eq!(state(&["--cluster-state", "new"]), ClusterState::New);
+        refused(
+            with(&["--cluster-state", "fresh"]),
+            &["invalid value 'fresh' for --cluster-state"],
         );
     }
 

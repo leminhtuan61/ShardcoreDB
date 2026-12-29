@@ -90,14 +90,18 @@
 //! | ... an entry of that term and index is applied | Completes with its real reply |
 //! | ... an entry of a later term is applied at or before that index | Fails ([`Rejection::Overwritten`]) |
 //! | ... a snapshot is installed that covers that index | Unknown ([`Rejection::Unknown`]) |
+//! | ... the caller gives up waiting ([`give_up_undecided`](CommitQueue::give_up_undecided)) | Unknown ([`Rejection::Unknown`]) |
 //!
 //! The first three kinds of failure are definite: the operation did not take
 //! effect and will not, so the sender may repeat it, and the reply is one of
 //! the two retryable errors ([`Rejection::client_error`]). Only the last is
 //! not: the write may have taken effect, the replica cannot tell, and no
 //! reply says so truthfully. A write that is still queued is undecided as
-//! well, and its sender simply waits; if the replica is cut off from the
-//! rest of the cluster, that wait lasts until it is reconnected.
+//! well, and its sender waits. The wait is the caller's to bound: a replica
+//! that is cut off from the rest of the cluster cannot learn what became of
+//! the write until it is reconnected, and
+//! [`give_up_undecided`](CommitQueue::give_up_undecided) rejects such
+//! writes as [`Rejection::Unknown`] when the caller has waited long enough.
 //!
 //! The order of the queue holds across a change of leader: operations queued
 //! after the replica leads again wait behind the writes of its earlier term
@@ -517,6 +521,17 @@ impl<T> CommitQueue<T> {
     /// may still commit them.
     pub fn abandon(&mut self) {
         self.leadership_lost();
+        self.give_up_undecided();
+    }
+
+    /// Says that the writes that were proposed and whose place in the log
+    /// is not decided will not be waited for any longer: this replica has
+    /// not led with a majority behind it for too long to keep their senders
+    /// waiting. Each is rejected as [`Rejection::Unknown`], because the
+    /// other replicas may still commit it. The entries themselves are
+    /// applied like any other when they turn out to be committed; nobody
+    /// waits for their replies then.
+    pub fn give_up_undecided(&mut self) {
         self.reject_proposals(|_| Some(Rejection::Unknown));
         if let Some(entry) = &mut self.entry {
             entry.ours = false;

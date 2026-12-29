@@ -328,8 +328,7 @@ for tests: built with the `replication` feature and started with
 `SHARDCOREDB_TEST_CLOCK_OFFSET_FILE` naming a file, it adds the number of milliseconds in
 the file to its wall clock (`crates/shardcoredb/tests/test_clock.rs`).
 
-`make check-linux` runs the short campaign with `-refused-may-apply`, because of the
-finding below.
+`make check-linux` runs the short campaign.
 
 ### What the campaigns have found
 
@@ -346,14 +345,14 @@ release build, 30 times for 60 seconds under each mix:
   was behind the logs of the others, 291 of them taken in before the next fault. 28 runs
   passed; the 2 that failed had the `multikey` workload and two threads per node.
 
-All 10 failures have the one reason below, and their histories pass once it is allowed
-for. Nothing else was found: not under slow links, kills of the leader node or of a
+All 10 failures have the one reason below, which has been fixed since, and their
+histories pass once it is allowed for. Nothing else was found: not under slow links, kills of the leader node or of a
 majority, a leader node stopped for longer than an election, stepped clocks, or catching
 up by snapshot; not with the `register`, `counter` and `expiry` workloads; not with one
 thread per node, where every key is in the same shard.
 
-**A command on several keys that is answered with an error can have been applied to some
-of its keys.** `MSET` and `DEL` with keys in several shards are refused as a whole when the
+**A command on several keys that was answered with an error could have been applied to
+some of its keys.** `MSET` and `DEL` with keys in several shards are refused as a whole when the
 node knows that it does not serve one of the shards. When a shard loses its place as the
 leader while the command is under way, the part for that shard is refused after the parts
 for the other shards were taken into their logs, and the client gets the error of the
@@ -361,9 +360,14 @@ refused part: `-TRYAGAIN The shard of the key has no leader that serves it right
 nothing was done, try again`, or the `-READONLY` reply. The other parts are committed all
 the same. A client that takes the error at its word sees values it believes were never
 written, or keys gone that it believes are there; taken per key, the history is no longer
-linearizable. [Configuration](configuration.md#a-cluster-of-nodes) and
-[Replication](replication.md#commands-on-several-keys) describe the case; the text of
-the reply contradicts it.
+linearizable.
+
+The server no longer answers such a command: an `MSET` or `DEL` of which one shard
+refused its part and another did its part gets no reply and its connection is closed, as
+for any write whose outcome is unknown, and the error is sent only when every shard
+refused ([Replication](replication.md#commands-on-several-keys)). The test then records
+an operation without a reply, which may or may not have taken effect, key by key. What
+follows is the finding as it was made.
 
 The smallest history that shows it, from a run with two threads per node in which the
 leader node was cut off from the others for 1.1 s (seed 1798548853797946838; times in
@@ -374,8 +378,8 @@ seconds since the start of the run, the partition lasted from 8.009 to 9.102):
 9.162 - 9.163  client 24, node 1   MGET key:0 key:4                                  nil, 1004036
 ```
 
-To see it again (it came up in 4 of 12 runs of 20 to 30 seconds, so it can take a few
-runs; the output names the refused command and the read that returned its value):
+The command that showed it (in 4 of 12 runs of 20 to 30 seconds before the fix; the
+output names the refused command and the read that returned its value):
 
 ```sh
 linearizability/run.sh -nodes 3 -node-threads 2 -workload multikey -keys 6 \
@@ -383,7 +387,8 @@ linearizability/run.sh -nodes 3 -node-threads 2 -workload multikey -keys 6 \
 ```
 
 With `-refused-may-apply` the test takes such a command for one whose outcome is unknown,
-and the same histories pass: nothing else is wrong in them.
+and the same histories pass: nothing else was wrong in them. The option is still there
+for histories of a server from before the fix.
 
 ## What is tested
 

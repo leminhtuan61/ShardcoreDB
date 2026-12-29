@@ -48,8 +48,8 @@ use shardcoredb_replication::{entry, wal};
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::{
-    Difference, Error, META_NAME, META_TMP_NAME, META_VERSION, Peer, Settings, parse_address,
-    peer_list,
+    ClusterState, Difference, DirLock, Error, Found, LOCK_NAME, META_NAME, META_TMP_NAME,
+    META_VERSION, Peer, Settings, parse_address, peer_list,
 };
 use crate::dispatch::SHARD_LAYOUT;
 use crate::snapshot::REPLICATED_FORMAT_VERSION;
@@ -58,17 +58,115 @@ const META_MAGIC: &str = "shardcoredb-node-meta";
 
 impl Settings {
     /// Everything a replicated server checks before it starts: the
-    /// settings, the port ranges, and that the data directory, if it has a
-    /// `node.meta`, is this node's. Nothing is written; the server that
-    /// goes on to run makes the directory its own with
-    /// [`NodeMeta::open`].
-    pub fn prepare(&self, threads: usize, client: SocketAddr) -> Result<NodeMeta, Error> {
+    /// settings, the port ranges, that no other server runs on the data
+    /// directory, that the directory, if it has a `node.meta`, is this
+    /// node's, and that a directory without one is what
+    /// [`cluster_state`](Settings::cluster_state) says it is.
+    ///
+    /// Nothing is created and nothing is written but the lock file of a
+    /// directory that exists, which is locked before anything in it is
+    /// read. The server that goes on to run makes the directory its own
+    /// with [`Claim::open`].
+    pub fn prepare(&self, threads: usize, client: SocketAddr) -> Result<Claim, Error> {
         self.validate().map_err(Error::Invalid)?;
         self.validate_ports(threads, client)
             .map_err(Error::Invalid)?;
         let meta = NodeMeta::of(self, threads);
-        meta.check(&self.data_dir)?;
-        Ok(meta)
+        let dir = &self.data_dir;
+        let lock = DirLock::acquire(dir)?;
+        let found = meta.check(dir)?;
+        let new = self.cluster_state == ClusterState::New;
+        let shard = shard_directory(dir);
+        if found && new {
+            return Err(Error::NotNew {
+                path: dir.clone(),
+                holds: format!("{META_NAME}, the file of a node that has started"),
+            });
+        }
+        if let (false, true, Some(shard)) = (found, new, &shard) {
+            return Err(Error::NotNew {
+                path: dir.clone(),
+                holds: format!("{shard}, the logs and snapshots of a shard, and no {META_NAME}"),
+            });
+        }
+        if !found && !new && self.peers.len() > 1 {
+            let found = match (&lock, shard.is_some() || holds_files(dir)) {
+                (None, _) => Found::Missing,
+                (Some(_), false) => Found::Empty,
+                (Some(_), true) => Found::Other,
+            };
+            return Err(Error::NoMeta {
+                path: dir.clone(),
+                found,
+            });
+        }
+        Ok(Claim { meta, lock, found })
+    }
+}
+
+/// The name of an entry of `dir` that is the directory of a shard, if
+/// there is one.
+fn shard_directory(dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .find(|name| name.starts_with("shard-"))
+}
+
+/// `true` if `dir` holds anything but the lock file and what a start that
+/// died before it had written `node.meta` left.
+fn holds_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .any(|name| name != LOCK_NAME && name != META_TMP_NAME)
+}
+
+/// A data directory that was checked for a start
+/// ([`Settings::prepare`]), and the lock on it if it exists.
+#[derive(Debug)]
+pub struct Claim {
+    meta: NodeMeta,
+    lock: Option<DirLock>,
+    found: bool,
+}
+
+impl Claim {
+    /// What the directory records, or will.
+    pub fn meta(&self) -> &NodeMeta {
+        &self.meta
+    }
+
+    /// `true` if the directory has no `node.meta` yet: this start is the
+    /// node's first.
+    pub fn first_start(&self) -> bool {
+        !self.found
+    }
+
+    /// Makes the directory this node's: creates it if it is missing, locks
+    /// it if that was not done yet, and writes `node.meta` if there is
+    /// none. Returns the lock, which the server holds for as long as it
+    /// runs.
+    pub fn open(self, dir: &Path) -> Result<DirLock, Error> {
+        let lock = match self.lock {
+            Some(lock) => lock,
+            None => {
+                fs::create_dir_all(dir).map_err(|error| Error::Io {
+                    action: "create the data directory",
+                    path: dir.to_owned(),
+                    error,
+                })?;
+                DirLock::acquire(dir)?.ok_or_else(|| Error::Io {
+                    action: "lock",
+                    path: dir.to_owned(),
+                    error: io::Error::from(io::ErrorKind::NotFound),
+                })?
+            }
+        };
+        self.meta.open(dir)?;
+        Ok(lock)
     }
 }
 
@@ -416,23 +514,32 @@ mod tests {
         );
         settings.election_ticks = 10;
 
-        // A directory that is not there, or has no `node.meta`, is in
-        // order, and stays as it is.
-        let meta = settings.prepare(4, client(6379)).unwrap();
+        // For the first start of a new cluster, a directory that is not
+        // there, or has no `node.meta`, is in order, and stays as it is.
+        settings.cluster_state = ClusterState::New;
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        let meta = claim.meta().clone();
         assert_eq!(meta, NodeMeta::of(&settings, 4));
+        assert!(claim.first_start());
         assert!(!settings.data_dir.exists());
+        drop(claim);
         settings.data_dir = dir.0.clone();
         meta.write_temporary(&dir.0).unwrap();
-        assert_eq!(settings.prepare(4, client(6379)).unwrap(), meta);
+        assert_eq!(settings.prepare(4, client(6379)).unwrap().meta(), &meta);
         assert!(!meta.check(&dir.0).unwrap());
         assert!(!dir.meta().exists());
         assert!(dir.0.join(META_TMP_NAME).is_file());
+        // Nothing but the lock file was added.
+        assert_eq!(names(&dir.0), [LOCK_NAME, META_TMP_NAME]);
 
         // One that is there is compared, and kept.
         assert_eq!(meta.open(&dir.0).unwrap(), Opened::Created);
         let written = fs::read(dir.meta()).unwrap();
         assert!(meta.check(&dir.0).unwrap());
-        assert_eq!(settings.prepare(4, client(6379)).unwrap(), meta);
+        settings.cluster_state = ClusterState::Existing;
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(claim.meta() == &meta && !claim.first_start());
+        drop(claim);
         let error = settings.prepare(8, client(6379)).unwrap_err();
         assert!(matches!(error, Error::Mismatch { .. }), "{error}");
         assert!(error.to_string().contains("--threads is 8"), "{error}");
@@ -441,6 +548,131 @@ mod tests {
         let error = settings.prepare(4, client(6379)).unwrap_err();
         assert!(matches!(error, Error::Damaged { .. }), "{error}");
         assert_eq!(fs::read(dir.meta()).unwrap().len(), written.len() - 2);
+    }
+
+    /// The names of the entries of `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_directory_without_node_meta_is_taken_only_for_a_new_cluster() {
+        let dir = TempDir::new();
+        let mut settings = settings();
+        // No directory, an empty one, and one with something else in it.
+        settings.data_dir = dir.0.join("data");
+        let cases = [
+            (Found::Missing, "does not exist"),
+            (Found::Empty, "is empty"),
+            (Found::Other, "has no node.meta"),
+        ];
+        for (expected, text) in cases {
+            match expected {
+                Found::Missing => {}
+                Found::Empty => fs::create_dir(&settings.data_dir).unwrap(),
+                Found::Other => fs::write(settings.data_dir.join("notes"), "x").unwrap(),
+            }
+            let error = settings.prepare(4, client(6379)).unwrap_err();
+            let Error::NoMeta { found, .. } = &error else {
+                panic!("{error}");
+            };
+            assert_eq!(*found, expected);
+            let message = error.to_string();
+            for part in [
+                text,
+                "--cluster-state new",
+                "rejoining a node that lost its data is not supported",
+            ] {
+                assert!(message.contains(part), "'{part}' is not in: {message}");
+            }
+        }
+        assert!(!settings.data_dir.join(META_NAME).exists());
+        fs::remove_file(settings.data_dir.join("notes")).unwrap();
+
+        // Told that the cluster is new, the node takes the directory, once.
+        settings.cluster_state = ClusterState::New;
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(claim.first_start());
+        let lock = claim.open(&settings.data_dir).unwrap();
+        assert_eq!(names(&settings.data_dir), [LOCK_NAME, META_NAME]);
+        drop(lock);
+        let error = settings.prepare(4, client(6379)).unwrap_err();
+        assert!(matches!(error, Error::NotNew { .. }), "{error}");
+        assert!(error.to_string().contains("without --cluster-state new"));
+        settings.cluster_state = ClusterState::Existing;
+        assert!(!settings.prepare(4, client(6379)).unwrap().first_start());
+
+        // Logs without the file are not a new directory either.
+        fs::remove_file(settings.data_dir.join(META_NAME)).unwrap();
+        fs::create_dir(settings.data_dir.join("shard-0")).unwrap();
+        settings.cluster_state = ClusterState::New;
+        let error = settings.prepare(4, client(6379)).unwrap_err();
+        assert!(matches!(error, Error::NotNew { .. }), "{error}");
+        assert!(error.to_string().contains("shard-0"), "{error}");
+        settings.cluster_state = ClusterState::Existing;
+        let error = settings.prepare(4, client(6379)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::NoMeta {
+                    found: Found::Other,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_node_that_is_alone_starts_on_an_empty_directory() {
+        let dir = TempDir::new();
+        let mut settings = with(&["--peers", "1=10.0.0.1:7000"]).unwrap().unwrap();
+        settings.data_dir = dir.0.join("data");
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(claim.first_start());
+        drop(claim.open(&settings.data_dir).unwrap());
+        assert!(!settings.prepare(4, client(6379)).unwrap().first_start());
+        // The first start of a cluster is the first start of any cluster.
+        settings.cluster_state = ClusterState::New;
+        let error = settings.prepare(4, client(6379)).unwrap_err();
+        assert!(matches!(error, Error::NotNew { .. }), "{error}");
+    }
+
+    #[test]
+    fn a_directory_is_held_by_one_server_at_a_time() {
+        let dir = TempDir::new();
+        let mut settings = settings();
+        settings.data_dir = dir.0.clone();
+        settings.cluster_state = ClusterState::New;
+        let lock = settings
+            .prepare(4, client(6379))
+            .unwrap()
+            .open(&dir.0)
+            .unwrap();
+        assert_eq!(lock.path(), dir.0.join(LOCK_NAME));
+        settings.cluster_state = ClusterState::Existing;
+        // Before anything of the directory is read: also when what is
+        // there would be refused for another reason.
+        for threads in [4, 8] {
+            let error = settings.prepare(threads, client(6379)).unwrap_err();
+            let Error::Locked { path, holder } = &error else {
+                panic!("{error}");
+            };
+            assert_eq!(path, &dir.0.join(LOCK_NAME));
+            assert_eq!(holder, &std::process::id().to_string());
+            assert!(error.to_string().contains("in use by another server"));
+        }
+        // The lock goes with its holder, the file stays.
+        drop(lock);
+        assert!(dir.0.join(LOCK_NAME).is_file());
+        drop(settings.prepare(4, client(6379)).unwrap());
+        let error = settings.prepare(8, client(6379)).unwrap_err();
+        assert!(matches!(error, Error::Mismatch { .. }), "{error}");
     }
 
     #[test]

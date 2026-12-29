@@ -69,6 +69,32 @@
 //! | `TooLarge` | an error of the server's choice: the request cannot be replicated |
 //! | `Unknown` | nothing: the write may or may not have happened, so the connection is closed |
 //!
+//! # When the majority is gone
+//!
+//! A leader that a majority does not answer cannot commit a write or
+//! confirm a read, and a member that has stopped leading learns what became
+//! of the entries it proposed only from the leader after it. Neither may
+//! take as long as the cluster needs to heal, so no operation waits here
+//! for more than a bounded time. The protocol makes a leader that a
+//! majority has not answered step down within two election timeouts. On top
+//! of that the shard counts the ticks for which operations wait while it
+//! does not lead in contact with a majority
+//! ([`Group::in_contact`](crate::group::Group::in_contact)); after
+//! [`NodeConfig::election_ticks`] of them it gives every waiting operation
+//! up:
+//!
+//! * a read, and a write that was not proposed, as [`Refusal::TryAgain`] or
+//!   [`Refusal::ReadOnly`]: nothing happened;
+//! * a write that is in the log as [`Refusal::Unknown`]. It may still be
+//!   committed, by this member when the majority is back or by the next
+//!   leader, so it is never reported as a failure; it is then applied like
+//!   an entry of another member, with no reply to send.
+//!
+//! A member that loses leadership to another and hears from the new leader
+//! within that time answers its writes as before: with their replies if
+//! their entries were committed, with `TryAgain` if their places in the log
+//! went to other entries.
+//!
 //! # Applying
 //!
 //! Committed entries are handed out from the log as they are applied, a
@@ -268,7 +294,7 @@ use raft::protocompat::PbMessage;
 
 use crate::commit::{ClientError, CommitQueue, Step};
 use crate::entry::{Entry, EntryError, EntryWriter, OpKind};
-use crate::group::{Committed, Group, Message, Role};
+use crate::group::{Behind, Committed, Group, Message, Role, StepError};
 use crate::log::{RecoverError, ShardLog};
 use crate::node::{NodeConfig, NodeView, ShardPolicy, ShardStatus};
 use crate::peer::{
@@ -737,24 +763,34 @@ impl<T> Output<T> {
     }
 }
 
-/// A committed entry that this member cannot apply. The shard must not be
-/// used any further: its store would differ from those of the other
-/// members.
+/// Why the shard must not be used any further.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fatal {
-    /// The index of the entry.
-    pub index: u64,
-    /// Why its payload does not read.
-    pub error: EntryError,
+pub enum Fatal {
+    /// A committed entry that this member cannot apply: its store would
+    /// differ from those of the other members.
+    Entry {
+        /// The index of the entry.
+        index: u64,
+        /// Why its payload does not read.
+        error: EntryError,
+    },
+    /// This member has lost entries that it had acknowledged; see
+    /// [`Behind`]. From the frame that showed it on, the shard has taken
+    /// nothing in and hands nothing out: no vote, no acknowledgement and no
+    /// record for its log, also not for what arrived earlier in the same
+    /// iteration.
+    Behind(Behind),
 }
 
 impl std::fmt::Display for Fatal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the committed log entry {} cannot be applied: {}",
-            self.index, self.error
-        )
+        match self {
+            Self::Entry { index, error } => write!(
+                f,
+                "the committed log entry {index} cannot be applied: {error}"
+            ),
+            Self::Behind(behind) => behind.fmt(f),
+        }
     }
 }
 
@@ -1078,6 +1114,9 @@ pub struct Shard<T> {
     time_entry: (u64, u64),
     /// The term this member leads and takes operations in.
     leading: Option<u64>,
+    /// Ticks for which operations have waited here while this member did
+    /// not lead in contact with a majority.
+    adrift: usize,
     /// The latest time of an entry that was proposed or applied here, or
     /// was in the log when this member began to propose in `stamp_term`.
     last_stamp: u64,
@@ -1343,6 +1382,7 @@ impl<T> Shard<T> {
             time_wanted: false,
             time_entry: (0, 0),
             leading: None,
+            adrift: 0,
             last_stamp: now_ms,
             stamp_term: 0,
             last_read: 0,
@@ -1649,9 +1689,10 @@ impl<T> Shard<T> {
     /// know of each other; the shard publishes its state there and does
     /// what the leadership policy asks of it.
     pub fn tick(&mut self, view: &NodeView) {
-        if !self.started || self.stopped {
+        if !self.started || self.stopped || self.failed.is_some() {
             return;
         }
+        self.age_undecided();
         if !self.empty {
             self.group.tick();
             if self.policy.tick(&mut self.group, view).is_some() {
@@ -1685,10 +1726,30 @@ impl<T> Shard<T> {
         }
     }
 
+    /// Counts the ticks for which this member has had operations waiting
+    /// without leading in contact with a majority, and gives them up when
+    /// that has lasted an election timeout; see
+    /// [the module](self#when-the-majority-is-gone).
+    fn age_undecided(&mut self) {
+        let leads = self.group.role() == Role::Leader && self.group.in_contact();
+        if leads || self.queue.is_empty() {
+            self.adrift = 0;
+            return;
+        }
+        self.adrift += 1;
+        // Not in the middle of an entry: the queue hands its operations
+        // out as the steps of that entry are run.
+        if self.adrift > self.config.node.election_ticks && self.applying.is_none() {
+            self.adrift = 0;
+            self.queue.leadership_lost();
+            self.queue.give_up_undecided();
+        }
+    }
+
     /// A frame arrived from another node on a connection whose handshake
     /// was accepted. `group` is the shard the frame names.
     pub fn frame(&mut self, kind: FrameKind, group: u32, payload: &[u8]) {
-        if !self.started || self.stopped {
+        if !self.started || self.stopped || self.failed.is_some() {
             // A member that has not started, or has stopped, hears
             // nothing.
             return;
@@ -1718,11 +1779,13 @@ impl<T> Shard<T> {
             // snapshot, an answer could only be that the log does not
             // reach that far, and the snapshot would be sent again.
             MessageType::MsgAppend if self.loading_whole() => {}
-            _ => {
-                if self.group.step(message).is_err() {
-                    self.stats.messages_refused += 1;
-                }
-            }
+            _ => match self.group.step(message) {
+                Ok(()) => {}
+                // The end: the next `finish` says so, and hands out
+                // nothing of what the protocol has taken in so far.
+                Err(StepError::Behind(behind)) => self.failed = Some(Fatal::Behind(behind)),
+                Err(_) => self.stats.messages_refused += 1,
+            },
         }
     }
 
@@ -2557,7 +2620,7 @@ impl<T> Shard<T> {
                     // The entry a leader begins its term with is empty.
                     if !committed.data.is_empty() {
                         let data = &committed.data;
-                        let parsed = Entry::parse(data).map_err(|error| Fatal {
+                        let parsed = Entry::parse(data).map_err(|error| Fatal::Entry {
                             index: committed.index,
                             error,
                         })?;
@@ -2832,6 +2895,16 @@ impl Links {
             .iter()
             .find(|(number, _)| *number == connection)?;
         link.peer()
+    }
+
+    /// What the node at the other end of a connection said about itself,
+    /// once its handshake has arrived and was accepted.
+    pub fn hello(&self, connection: u64) -> Option<Hello> {
+        let (_, link) = self
+            .links
+            .iter()
+            .find(|(number, _)| *number == connection)?;
+        link.theirs()
     }
 
     /// Bytes arrived on a connection. The frames that are complete are

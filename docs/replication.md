@@ -60,10 +60,16 @@ range of its own:
 
 ```sh
 PEERS=1=127.0.0.1:7000,2=127.0.0.1:7010,3=127.0.0.1:7020
-shardcoredb --port 6381 --threads 2 --node-id 1 --cluster-id 7 --data-dir /data/n1 --peers $PEERS &
-shardcoredb --port 6382 --threads 2 --node-id 2 --cluster-id 7 --data-dir /data/n2 --peers $PEERS &
-shardcoredb --port 6383 --threads 2 --node-id 3 --cluster-id 7 --data-dir /data/n3 --peers $PEERS &
+shardcoredb --port 6381 --threads 2 --node-id 1 --cluster-id 7 --data-dir /data/n1 --peers $PEERS --cluster-state new &
+shardcoredb --port 6382 --threads 2 --node-id 2 --cluster-id 7 --data-dir /data/n2 --peers $PEERS --cluster-state new &
+shardcoredb --port 6383 --threads 2 --node-id 3 --cluster-id 7 --data-dir /data/n3 --peers $PEERS --cluster-state new &
 ```
+
+`--cluster-state new` is for **the first start of a new cluster only**, on every node. It
+is what allows a node to take an empty data directory. Every later start is the same
+command without it: a node then starts only on the data directory it had, and a start with
+`--cluster-state new` on a directory that is a node's already is refused, so the option
+cannot be left in a start script.
 
 Each node prints its client address on standard output and the rest on standard error:
 
@@ -89,7 +95,8 @@ What each option is for:
 | `--node-id N` | Which of the entries of `--peers` this node is |
 | `--cluster-id ID` | A number of your choice, the same on every node. Nodes of different clusters refuse each other |
 | `--threads N` | **The same on every node.** The number of threads is the number of shards, and thread `i` replicates with thread `i` of the others. Without `--threads` a node takes one thread per core, which differs between machines that differ: always give it |
-| `--data-dir DIR` | Where the node keeps `node.meta` and, per shard, the log and the snapshot. A directory of its own for every node; created if it is missing |
+| `--data-dir DIR` | Where the node keeps `node.meta` and, per shard, the log and the snapshot. A directory of its own for every node, used by one server at a time; created at the first start of a new cluster if it is missing |
+| `--cluster-state new\|existing` | `new` at the first start of a new cluster, on every node: the data directory is empty or missing and becomes this node's. `existing` (the default) at every other start: the directory must be the one the node had. See [Membership is fixed](#membership-is-fixed) |
 | `--bind ADDR` | The peer ports listen on this address too. The default, `127.0.0.1`, only works for nodes on one machine; for nodes on several machines give each the address its entry in `--peers` names |
 | `--wal-sync always\|never` | When the log reaches the disk; see below. `always` is the default. `interval:MS` is read and refused |
 | `--raft-snapshot-bytes BYTES` | Bytes of log after which a shard writes a snapshot and cuts its log (default 67108864, 64 MiB). Also the size in which a shard's log file is reserved on the disk |
@@ -127,6 +134,7 @@ starts. Give every node the same, or the weakest setting is what the cluster has
 ### The data directory and `node.meta`
 
 ```text
+/data/n1/LOCK                                 the lock of the server that runs on the directory
 /data/n1/node.meta
 /data/n1/shard-0/wal-0000000000000001.log     the log of shard 0, named by its first entry
 /data/n1/shard-0/snap-0000000000000004-1.scdb the snapshot of shard 0: log entry and term
@@ -161,22 +169,38 @@ starts. Give every node the same, or the weakest setting is what the cluster has
   an existing directory; the order of the nodes in `--peers` does not matter. The timing
   options, `--wal-sync`, `--raft-snapshot-bytes`, `--max-memory`, `--port` and `--bind`
   are not in the file and can change between starts.
-- **Nothing locks the directory.** A second server started on a directory in use is only
-  stopped by the ports being taken. Do not rely on it.
-- **A directory belongs to the node that wrote it, as it is.** Do not start a node with an
-  emptied directory or an older copy of it; see [Membership is fixed](#membership-is-fixed).
+- **One server at a time.** A server takes an exclusive lock (`flock`) on the file `LOCK`
+  in the directory before it reads or writes anything else there, and holds it until the
+  process ends, however it ends. A second server on the same directory does not start
+  (see [the table below](#a-start-that-is-refused)). The file holds the process id of the
+  server that took the lock last; it stays when the server stops, and is not what locks:
+  do not remove it while a server runs, and there is no need to remove it afterwards. The
+  lock is as good as `flock` on the file system; on a network file system that may be
+  not at all.
+- **A directory belongs to the node that wrote it, as it is.** A node does not start on an
+  emptied directory, and **a data directory must never be put back from a copy** (a
+  backup, a file system snapshot, a copy made while the node was stopped); see
+  [Membership is fixed](#membership-is-fixed).
 
 ## A start that is refused
 
 A wrong option is reported with the usage text and exit status 2; everything else with one
-line and exit status 1. A start that is refused before the server runs writes nothing to
-the data directory.
+line and exit status 1. Every option, the data directory and its `node.meta`, the
+`io_uring` setup, the client port, the peer ports and the host names of `--peers` are
+checked before the data directory is created or written, so **a start that is refused
+leaves the data directory as it was**: a directory that does not exist is not created, and
+in one that exists nothing changes but the `LOCK` file (created if missing, and the
+process id in it).
 
 | What was wrong | Message (exit status) |
 |---|---|
 | `--threads 4` on a directory written with 2 | `the data directory was written with other settings (/data/n3/node.meta): --threads is 4 for this start and 2 in the file` (1) |
 | Another `--cluster-id`, or another port for a node in `--peers` | The same message, naming `--cluster-id` or `--peers` with both values (1) |
 | `node.meta` edited or damaged | `/data/n3/node.meta is damaged: its checksum is ..., its contents have ... (the server does not start on a data directory it cannot identify)` (1) |
+| An empty or missing directory, without `--cluster-state new` | `the data directory /data/n3 is empty. A node of a cluster starts on such a directory only at the first start of a new cluster, which it has to be told: start every node of a new cluster with --cluster-state new. If this node was part of its cluster before and has lost its data, it cannot rejoin: the nodes of a cluster are fixed, and rejoining a node that lost its data is not supported, because the others count on what it had acknowledged and voted for` (1); `does not exist` for a missing one |
+| Files but no `node.meta`, with or without `--cluster-state new` | The same message with `has no node.meta: it is not the directory of a node`, or, for a directory with `shard-N` directories and `--cluster-state new`, the next one (1) |
+| `--cluster-state new` on the directory of a node | `--cluster-state new is for the first start of a new cluster, and the data directory /data/n3 is a node's already: it holds node.meta. Start the node without --cluster-state new; to start a new cluster, give it a directory of its own` (1) |
+| A server already runs on the directory | `the data directory is in use by another server (process 4711): it holds the lock on /data/n3/LOCK. Two servers must never run on one data directory` (1) |
 | No `--node-id` | `--peers needs --node-id` (2); the same for `--cluster-id` and `--data-dir` |
 | `--node-id 4` with three nodes | `--node-id 4 is not one of the nodes of --peers (...)` (2) |
 | `--hot-keys on` | `--hot-keys on cannot be used with --peers: hot keys are not available with replication: ...` (2) |
@@ -186,7 +210,11 @@ the data directory.
 | Peer port ranges that overlap | `--peers: '1=127.0.0.1:7000' and '2=127.0.0.1:7001' are on the same host and, with 2 threads, their port ranges 7000 to 7001 and 7001 to 7002 overlap` (1) |
 | The client port inside a peer port range | `--port 7020 is one of the ports 7020 to 7021 that '3=127.0.0.1:7020' of --peers takes with 2 threads` (1) |
 | A peer port that is taken | `thread 1 cannot listen for the other nodes on 127.0.0.1:7001: Address already in use (os error 98)` (1) |
+| A host name in `--peers` that does not resolve | A message that names the entry (1) |
 | A log damaged where it had been synced | `cannot open shard 0 from its log: /data/n3/shard-0/wal-....log at offset 200: the checksum of a record does not match. The server does not start with a shard it cannot restore completely, and it does not repair one: an operator has to look at the files of the shard before this node can start` (1) |
+
+A node whose `--peers` names it alone has no other node that counts on it and starts on an
+empty directory without `--cluster-state new`.
 
 An even number of nodes is allowed, with a warning: a cluster of two stays available
 through the loss of no node, no more than a cluster of one would.
@@ -201,9 +229,10 @@ shardcoredb: shard 0: refused a connection with another node of --peers: the pee
 shardcoredb: event loop failed: this node cannot join its cluster: the peer runs 2 threads, this server runs 4. No other node of --peers has accepted this one since it started, so the server stops; start it with the settings of the other nodes
 ```
 
-It exits with status 1. The other nodes log the same refusal and go on. By then the node
-has written its data directory with the wrong settings: remove that directory before the
-node is started with the right ones. A node that has been accepted by any other node since
+It exits with status 1. The other nodes log the same refusal and go on. This is the one
+refusal that comes after the data directory was written, because only another node can
+tell: when the directory was new at this start, the message goes on to say so and names
+it. Remove that directory before the node is started with the right settings. A node that has been accepted by any other node since
 it started does not stop for a later mismatch, it only logs it. Of two nodes that meet
 first and differ, both stop.
 
@@ -251,6 +280,10 @@ shard_1:role=follower,serving=0,leader=2,term=1,commit=3,applied=3,peers_connect
 peer_frames_dropped:0
 raft_frames_refused:0
 ...
+max_memory:0
+node_2_max_memory:0
+node_3_max_memory:0
+max_memory_mismatches:0
 ```
 
 | Field | Meaning |
@@ -263,6 +296,8 @@ raft_frames_refused:0
 | `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), to how many other nodes the thread is connected (2 when all three nodes are up), whether it is ready, to how many nodes it is sending a snapshot (`sending`) and whether it is loading one (`loading`). The figures are those of the last tick, except `ready` |
 | `peer_frames_dropped` | Messages for other nodes dropped because a connection's output was full; the protocol sends again what matters |
 | `raft_*` | Counters of the shards' members, added up; among them `raft_compactions` (logs cut), `raft_snapshots_sent`, `raft_loads_done` (snapshots of another node loaded), `raft_time_entries` (see [Expiry](#expiry-and-time)), `raft_writes_shed` (writes answered `-TRYAGAIN` under backlog) |
+
+| `max_memory`, `node_N_max_memory`, `max_memory_mismatches` | The `--max-memory` of this node, that of each other node as it said when it last connected (the line is missing until it has), and how many of them differ from this node's; see [Memory](#memory) |
 
 `HELLO` adds `role`, `node_id` and `leader_node_id` to its reply; `mode` stays
 `standalone`.
@@ -392,14 +427,17 @@ nodes run and reach each other. What has been tested is under
   a majority that it still leads, and after the writes the shard took before it.
 - **An answered write is not lost.** It is in the synced log of two of the three nodes
   before the client is answered.
-- **`-READONLY`, `-TRYAGAIN` and `-OOM` mean that nothing was done** (for a command whose
-  keys are on one shard; see the next section for the others).
-- **A write without an answer is undecided.** When a leader is replaced, or stopped, while
-  a write waits for the majority, the client gets no reply for it: the connection is
-  closed, or stays open without a reply until the node learns what became of the write.
-  The write may have been executed, may never be, or may be executed after the cluster is
-  whole again. The server never answers such a write with an error that says "nothing
-  was done".
+- **`-READONLY`, `-TRYAGAIN` and `-OOM` mean that nothing was done**, also for a command
+  whose keys are on several shards (see the next section).
+- **A write without an answer is undecided, and its connection is closed.** When a leader
+  is stopped, or loses the majority or its place, while a write waits in its log, the
+  client gets no reply for it: the node closes the connection, within about two election
+  timeouts of losing the majority (some two seconds with the default timing; see
+  [When things fail](#when-things-fail)). The write may have been executed, may never be,
+  or may be executed after the cluster is whole again. The server never answers such a
+  write with an error that says "nothing was done"; a write that did not reach the log,
+  and a read that waited for the leader to be confirmed, are answered `-TRYAGAIN` (or
+  `-READONLY`) in the same time.
 - **One connection.** Replies come back in request order, and the commands one connection
   sends take effect in the order it sent them, shard by shard.
 
@@ -421,12 +459,21 @@ server without `--peers`, and each shard's part goes through that shard's log on
   (error) READONLY Node 2 leads the shard of the key; nothing was done, send the request there
   ```
 
-  The exception is a change of leader at that very moment: a part can be refused after the
-  others were taken. The reply is then the error although some shards have done their
-  part. `DEL` and `MSET` are safe to send again.
-- **`MSET` at the memory limit**: the parts of shards with room are stored, the reply is
-  `-OOM`. With the shard of `{a}` full, `MSET {a}:new ... {d}:new y` was answered `-OOM`
-  and `{d}:new` was there afterwards.
+  So a refusal means that nothing was done, on any shard.
+- **A write that is done in part has no reply.** A shard can stop leading between that
+  look and its part, and then refuses its part after the other shards have taken theirs
+  into their logs. Redis Cluster refuses a write on keys of several slots for this
+  reason; here the write is split, and it is not atomic across shards under failures.
+  What the client is told stays true: an `MSET` or `DEL` is answered with the error only
+  if **every** shard refused its part. If one shard refused and another did its part, or
+  the outcome of a part is unknown, the node sends no reply and **closes the connection**,
+  as for any write whose outcome is unknown. Some keys of the command are then written
+  (or deleted) and others are not; each key by itself stays linearizable. `DEL` and
+  `MSET` are safe to send again. `MGET` and `EXISTS` change nothing and are answered with
+  the error.
+- **`MSET` at the memory limit** is the same case: the parts of shards with room are
+  stored, the part of a full shard is refused, and the connection is closed without a
+  reply. If every shard involved is full the reply is `-OOM`.
 - **Keys with one [hash tag](commands.md#hash-tags) are on one shard**, and a command on
   them is one log entry: atomic, and linearizable like a command on one key.
 - **`MSETNX` needs all its keys on one shard**, as without `--peers`:
@@ -515,8 +562,16 @@ rules on top:
   needs room until enough is deleted: three nodes holding 19 MB started with
   `--max-memory 16777216` answered `-OOM` to every `SET`, and took writes again after
   16,000 keys were deleted.
-- **Give every node the same `--max-memory`.** The setting is not compared between nodes:
-  a node started with another limit joins without a word.
+- **Give every node the same `--max-memory`.** The nodes tell each other their limit when
+  they connect. A node with another limit is not refused, since nothing breaks: the
+  leader decides `-OOM` and every node stores what is in the log. But the limit of the
+  cluster is then that of whichever node leads, so each of the two nodes says so once on
+  its error output, and `INFO replication` shows the limits and counts the nodes that
+  differ (`max_memory_mismatches`):
+
+  ```text
+  shardcoredb: node 3 runs with --max-memory 67108864, this node with --max-memory 0 (no limit): writes are refused with -OOM by the limit of the node that leads, so the limit of the cluster changes with its leader, and a node stores what the log holds beyond its own limit. Give every node the same --max-memory
+  ```
 - **The share is per shard**: one shard can refuse writes while another has room.
 - If a node gets no memory at all for a write of its log, it stops with a message that
   names the shard.
@@ -532,16 +587,28 @@ answered are on the new leader; a write the old leader had not answered is undec
 **Another node stops.** The leader goes on; `peers_connected` of its shards falls to 1.
 A cluster of three with one node down has no node to spare: a second failure stops it.
 
-**A node is cut off from the other two** (run here by pausing processes, not by cutting
-the network). If it led, it gives up leading after about an election timeout
-(`replication: stepped down to follower since quorum is not active` on its error output)
-and answers `-TRYAGAIN` to everything on a key, reads included; `INFO` still shows what
-it holds. A write it had taken before it noticed gets **no reply, and its connection stays
-open**: the node cannot know whether the write will stand. When the node was joined to the
-others again after 6 seconds, the write was answered `+OK` a second and a half later and
-was there on the new leader. A client that gave up in between cannot tell. The other two
-nodes elect a leader and serve; a node that comes back while another leads answers
-`-READONLY` with that leader, never a value of its own.
+**A node is cut off from the other two.** If it led, it gives up leading after about an
+election timeout (`replication: stepped down to follower since quorum is not active` on
+its error output) and answers `-TRYAGAIN` to everything on a key, reads included; `INFO`
+still shows what it holds. What it had taken before it noticed is answered within a
+bounded time, and not when the cluster is whole again: once a shard has had operations
+waiting for an election timeout (`--raft-election-ticks`, one second by default) without
+leading in contact with a majority, it gives them up.
+
+- A **read** that waited for the leader to be confirmed is answered `-TRYAGAIN`.
+- A **write that had not reached the log** is answered `-TRYAGAIN` (or `-READONLY`, when
+  the node knows the next leader): nothing was done.
+- A **write that is in the node's log** gets no reply and **its connection is closed**:
+  the node cannot know whether the write will stand, and says neither that it did nor
+  that it did not. The others may still commit it. A client treats a closed connection
+  as "unknown", as it has to for a leader that was killed.
+
+A node that only loses its place and hears from the next leader within that time answers
+its writes as before, by what became of them in the log. With the default timing a client
+has its answer or its closed connection about two seconds after the majority was lost, at
+most; in the test with 20 ms ticks it is a fraction of a second. The other two nodes elect
+a leader and serve; a node that comes back while another leads answers `-READONLY` with
+that leader, never a value of its own.
 
 **No majority** (two of three nodes down). The node that is left answers `-TRYAGAIN`
 until a second node is back. Nothing can make it serve alone.
@@ -642,15 +709,31 @@ What follows from it:
 
 - **A node that is lost for good is not replaced.** The cluster goes on with two nodes
   and stops at the next failure.
-- **A node must come back with the data directory it had.** A node started with an
-  emptied directory, or with an older copy of it, has forgotten entries it had confirmed
-  to the others. The server does not notice that at its start. In the runs for this page
-  such a node stopped with a panic as soon as it heard from the leader that knew it
-  (`to_commit 13885 is out of range [last_index 0]`), every time it was started; only
-  after the leader node had been restarted and another election held was a node with an
-  empty directory sent the snapshots and caught up. That is an observation, not a
-  procedure: for as long as the node has not caught up, the cluster holds an answered
-  write on fewer nodes than it counts on.
+- **A node must come back with the data directory it had.** A node that comes back
+  without entries it had confirmed, or without the votes it gave, can make the others
+  lose an answered write or elect two leaders for one term: they count on both. The
+  server refuses what it can recognise:
+  - **An emptied or missing directory is refused at the start**, unless the node is told
+    that this is the first start of a new cluster (`--cluster-state new`; the message is
+    in [the table above](#a-start-that-is-refused)). Do not give `--cluster-state new` to
+    a node of a cluster that exists: it is the one way left to start a node that has
+    forgotten everything, and the damage is the one described here.
+  - **A node whose log ends before what the leader counts on stops**, before it votes,
+    answers another node or writes anything, and whenever it is started again:
+
+    ```text
+    shardcoredb: event loop failed: shard 0 cannot go on: member 2 (term 3) counts on this member to hold the log up to entry 85, and its log ends at entry 44: this member has lost entries that it had acknowledged. The server stops without having voted or answered another node since it found out. That is what a data directory that was emptied or put back from a copy looks like, or one whose disk lost what was written and not synced. Such a node cannot rejoin its cluster: the nodes of a cluster are fixed, and the others count on what this one had acknowledged. Do not start it again on this directory
+    ```
+
+    The other nodes go on without it. With `--wal-sync never` a node whose machine lost
+    power can come back in this state.
+  - **Never put a data directory back from a copy.** The check above needs a leader that
+    remembers how far this node's log went. After a change of leader no node remembers,
+    and an older copy of a directory is taken for the directory itself: the node rejoins
+    with entries and votes missing, and nothing tells. Nor can the node know at its start,
+    or between its start and the leader's first message, in which it may already have
+    voted. A copy of a data directory is not a backup of a node; a backup of the data is
+    what a client reads from the cluster.
 - **A lost majority is not recovered.** With two of three data directories gone, the node
   that is left cannot be made to serve.
 
@@ -698,9 +781,13 @@ Not verified:
   small `--raft-snapshot-bytes`.
 - **Membership change**: there is none.
 - **Hot keys with `--peers`**: refused, so never run.
-- **Different `--max-memory` on the nodes.** The rule (a node stores what the log says,
-  beyond its limit) is tested on a node restarted with half its limit, not on three nodes
-  with three limits.
+- **Different `--max-memory` on the nodes.** The warning and the `INFO` fields are tested
+  on three nodes of which one has another limit; the rule (a node stores what the log
+  says, beyond its limit) on a node restarted with half its limit, not on three nodes with
+  three limits.
+- **An older copy of a data directory after a change of leader**: not recognised, as said
+  under [Membership is fixed](#membership-is-fixed).
+- **A lock on a network file system.**
 - **Nodes whose clocks differ.**
 - **Client libraries that do not follow the leader.** go-redis with the loop above is
   checked; redis-py, Jedis, Lettuce and the cluster clients are not, and none of them
@@ -709,6 +796,4 @@ Not verified:
   between hosts: two nodes sent a snapshot at once, a snapshot arriving while the node
   writes one of its own, and either end killed in the middle are tested on one machine
   over loopback (see [Testing](testing.md)).
-- **Two servers on one data directory**, and a data directory with log files and no
-  `node.meta`.
 - **Long runs.** The longest cluster run is minutes.

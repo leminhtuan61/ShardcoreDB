@@ -231,6 +231,43 @@ pub enum StepError {
     /// The protocol refused it: it is not from a member of the group, or it
     /// is of a kind that peers do not send.
     Refused(raft::Error),
+    /// It shows that this member has lost entries it had acknowledged; see
+    /// [`Behind`]. The message was not handed to the protocol.
+    Behind(Behind),
+}
+
+/// A leader counts entries as held by this member that its log does not
+/// reach: the member acknowledged them once and has come back without them,
+/// from a data directory that was emptied or put back from a copy, or after
+/// a loss of what was written and not synced.
+///
+/// A heartbeat says so: it carries the commit index of the leader, or the
+/// index up to which this member has acknowledged the leader's log if that
+/// is lower. Neither can be beyond the end of this member's log unless the
+/// log has lost its end. A member that went on would count towards
+/// majorities with a log it does not hold, and could vote a second time in
+/// a term it has voted in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Behind {
+    /// The member that sent the heartbeat.
+    pub from: u64,
+    /// The term of that member.
+    pub term: u64,
+    /// The index the heartbeat says this member holds and is committed.
+    pub commit: u64,
+    /// The index of the last entry of this member's log.
+    pub last_index: u64,
+}
+
+impl std::fmt::Display for Behind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "member {} (term {}) counts on this member to hold the log up to entry {}, and \
+             its log ends at entry {}: this member has lost entries that it had acknowledged",
+            self.from, self.term, self.commit, self.last_index
+        )
+    }
 }
 
 impl std::fmt::Display for StepError {
@@ -239,6 +276,7 @@ impl std::fmt::Display for StepError {
             Self::Entry => write!(f, "the message carries an entry that is not a plain entry"),
             Self::Snapshot => write!(f, "the message is not of the kind for a snapshot"),
             Self::Refused(error) => write!(f, "the message was refused: {error}"),
+            Self::Behind(behind) => behind.fmt(f),
         }
     }
 }
@@ -452,6 +490,17 @@ impl Group {
             _ => false,
         };
         let (from, term) = (message.from, message.term);
+        // Before the protocol sees it: the protocol would take the term of
+        // the message, and then fail on the commit index.
+        let last_index = self.raw.raft.raft_log.last_index();
+        if message.get_msg_type() == MessageType::MsgHeartbeat && message.commit > last_index {
+            return Err(StepError::Behind(Behind {
+                from,
+                term,
+                commit: message.commit,
+                last_index,
+            }));
+        }
         let result = self.raw.step(message).map_err(StepError::Refused);
         if answers && result.is_ok() && term == self.raw.raft.term {
             if term != self.heard_term {
