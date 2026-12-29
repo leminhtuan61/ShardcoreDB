@@ -24,6 +24,8 @@
 //!   must all be on one shard (see [`Dispatcher::dispatch`]).
 //! - `DBSIZE` and `INFO` ask every shard for its figures and add them up.
 //! - `BGSAVE` and `SAVE` start a snapshot on every shard (see below).
+//! - A `GET` of a key that its owner has copied to this thread as a hot key
+//!   is answered from the copy (see [`crate::hot`]).
 //!
 //! # Batches
 //!
@@ -94,10 +96,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
-use shardcoredb_storage::{CleanerStats, HashMapStore, LogStats, ShardStore, Sweep};
+use shardcoredb_storage::{CleanerStats, HashMapStore, KeyExpiry, LogStats, ShardStore, Sweep};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 use crate::command::{self, Command, Engine, Routing};
+use crate::hot::{self, Held, HeldBody, HotConfig, HotKeys, Observed};
 use crate::info::{ServerState, ShardStats, StatsReply};
 use crate::replies::{Body, Elements, ReplyQueue};
 use crate::snapshot::ShardFile;
@@ -154,6 +157,26 @@ pub fn shard_of(key: &[u8], shards: usize) -> usize {
         return 0;
     }
     (xxh3_64_with_seed(hash_tag(key), SHARD_SEED) % shards as u64) as usize
+}
+
+/// The hash that identifies `key` as a hot key (see [`crate::hot`]): that of
+/// the whole key, so that keys with one hash tag are told apart. It is the
+/// hash [`shard_of`] uses for a key without a hash tag.
+pub fn key_hash(key: &[u8]) -> u64 {
+    xxh3_64_with_seed(key, SHARD_SEED)
+}
+
+/// [`shard_of`] for a key whose [`key_hash`] is `hash`: without a hash tag
+/// the key is not hashed again.
+pub fn shard_of_hashed(key: &[u8], hash: u64, shards: usize) -> usize {
+    if shards <= 1 {
+        return 0;
+    }
+    if hash_tag(key).len() == key.len() {
+        (hash % shards as u64) as usize
+    } else {
+        shard_of(key, shards)
+    }
 }
 
 /// What the server needs from the store of a shard on top of the data
@@ -315,6 +338,7 @@ fn stats_of(store: &impl ServerStore) -> ShardStats {
         cleaner_copied_items: cleaner.copied_items,
         cleaner_copied_bytes: cleaner.copied_bytes,
         cleaner_expired_keys: cleaner.expired_keys,
+        ..ShardStats::default()
     }
 }
 
@@ -341,6 +365,13 @@ enum OpKind {
     /// Start a snapshot; the bytes are its generation. There is no result:
     /// the outcome is reported much later, as a [`ShardOutcome`].
     Snapshot,
+    /// Set this thread's copy of a hot key of the sending thread's shard
+    /// ([`hot::encode_copy`]). The result is an acknowledgement; the
+    /// ticket's slot is the number of the sender's round.
+    HotSet,
+    /// Remove this thread's copy of a hot key; the bytes are the key.
+    /// Acknowledged like [`HotSet`](Self::HotSet).
+    HotDrop,
 }
 
 /// A command whose keys are split by shard.
@@ -404,6 +435,25 @@ impl<'a> KeyList<'a> {
     fn is_empty(&self) -> bool {
         self.rest.is_empty()
     }
+
+    /// The keys of the list `rest` of a `multi` command (without the
+    /// positions of `MGET` and the values of `MSET`).
+    fn keys(multi: Multi, rest: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        let mut list = KeyList { rest };
+        std::iter::from_fn(move || {
+            if list.is_empty() {
+                return None;
+            }
+            if multi == Multi::Mget {
+                list.u32();
+            }
+            let key = list.bytes();
+            if multi == Multi::Mset {
+                list.bytes();
+            }
+            Some(key)
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -429,6 +479,8 @@ enum Outcome {
     /// The figures of the shard. Boxed: they are rare and much larger
     /// than the other outcomes, which every reply in a batch pays for.
     Stats(Box<ShardStats>),
+    /// A [`OpKind::HotSet`] or [`OpKind::HotDrop`] was carried out.
+    Ack,
 }
 
 #[derive(Debug)]
@@ -489,6 +541,16 @@ impl Batch {
             bytes: start..self.data.len(),
         });
     }
+
+    fn push_ack(&mut self, round: u64) {
+        self.replies.push(Reply {
+            ticket: Ticket {
+                conn: 0,
+                slot: round,
+            },
+            outcome: Outcome::Ack,
+        });
+    }
 }
 
 /// One thread's shard, and the routing of that thread's requests.
@@ -519,6 +581,13 @@ pub struct Dispatcher<S> {
     /// The thread that coordinates the snapshot this thread's shard is part
     /// of.
     coordinator: usize,
+    /// Hot keys: copies of other shards' keys and this shard's keys copied
+    /// out. `None` if turned off, or with one shard.
+    hot: Option<HotKeys>,
+    /// Scratch space for a reply that is held back.
+    held_reply: Vec<u8>,
+    /// Replies released by completed hot-key rounds.
+    released: Vec<Held>,
 }
 
 impl<S: ServerStore> Dispatcher<S> {
@@ -550,7 +619,35 @@ impl<S: ServerStore> Dispatcher<S> {
             state,
             saving: None,
             coordinator: id,
+            hot: (shards > 1).then(|| HotKeys::new(HotConfig::default(), shards)),
+            held_reply: Vec::new(),
+            released: Vec::new(),
         }
+    }
+
+    /// Turns hot-key copies on with `config`, or off with `None`. Only
+    /// before the first request: all threads of a server must agree.
+    pub fn set_hot_keys(&mut self, config: Option<HotConfig>) {
+        self.hot = config
+            .filter(|_| self.shards > 1)
+            .map(|config| HotKeys::new(config, self.shards));
+    }
+
+    /// The hot-key figures of this thread.
+    pub fn hot_stats(&self) -> hot::HotStats {
+        self.hot.as_ref().map(HotKeys::stats).unwrap_or_default()
+    }
+
+    /// The figures of this thread's shard, with its hot-key figures.
+    fn stats(&self) -> ShardStats {
+        let mut stats = stats_of(self.engine.store());
+        let hot = self.hot_stats();
+        stats.hot_keys = hot.keys;
+        stats.hot_copies = hot.copies;
+        stats.hot_copy_bytes = hot.copy_bytes;
+        stats.hot_hits = hot.hits;
+        stats.hot_writes = hot.writes;
+        stats
     }
 
     pub fn id(&self) -> usize {
@@ -631,16 +728,34 @@ impl<S: ServerStore> Dispatcher<S> {
             // Includes arity errors and unknown commands.
             Routing::Anywhere => self.engine.execute(request, queue.local()),
             Routing::Key => {
-                let shard = shard_of(request.get(1).unwrap_or_default(), self.shards);
-                self.execute_on(shard, conn, queue, request, raw);
+                let key = request.get(1).unwrap_or_default();
+                let hash = key_hash(key);
+                let shard = shard_of_hashed(key, hash, self.shards);
+                if shard == self.id {
+                    return self.execute_here(conn, queue, request, command, Some(hash));
+                }
+                // A copy is used only if the connection waits for no result
+                // from another thread: an earlier write or read of the key
+                // still on its way to the owner must not be overtaken.
+                if command == Command::Get
+                    && queue.outstanding() == 0
+                    && let Some(hot) = &mut self.hot
+                    && hot.has_copies()
+                    && let Some(value) = hot.read_copy(hash, key, self.engine.now_ms())
+                {
+                    return encode::bulk_string(queue.local(), value);
+                }
+                self.forward(shard, conn, queue, raw);
             }
             Routing::OneShard => {
                 let mut keys = request.args().skip(1).step_by(2);
                 let shard = shard_of(keys.next().unwrap_or_default(), self.shards);
-                if keys.all(|key| shard_of(key, self.shards) == shard) {
-                    self.execute_on(shard, conn, queue, request, raw);
-                } else {
+                if !keys.all(|key| shard_of(key, self.shards) == shard) {
                     encode::error(queue.local(), CROSS_SHARD);
+                } else if shard == self.id {
+                    self.execute_here(conn, queue, request, command, None);
+                } else {
+                    self.forward(shard, conn, queue, raw);
                 }
             }
             Routing::EachKey => match Multi::of(command) {
@@ -653,25 +768,244 @@ impl<S: ServerStore> Dispatcher<S> {
         }
     }
 
-    /// Executes a whole command on `shard`: at once if that is this
-    /// thread's, else by sending it there.
-    fn execute_on(
+    /// Executes a command whose keys all belong to this thread's shard, for
+    /// one of its connections. `hash` is the [`key_hash`] of its key if it
+    /// has a single key.
+    ///
+    /// A write to a key that is copied out is answered only once every
+    /// copy has the result.
+    fn execute_here(
         &mut self,
-        shard: usize,
         conn: u32,
         queue: &mut ReplyQueue,
         request: Request<'_, '_>,
-        raw: &[u8],
+        command: Command,
+        hash: Option<u64>,
     ) {
-        if shard == self.id {
-            self.engine.execute(request, queue.local());
-        } else {
-            let ticket = Ticket {
-                conn,
-                slot: queue.pending(),
-            };
-            self.send(shard, OpKind::Command, ticket, raw);
+        if !command.is_read() && self.hot.as_ref().is_some_and(HotKeys::has_replicated) {
+            let keys = self.written_keys(request, command);
+            if !keys.is_empty() {
+                return self.execute_held(conn, queue, request, &keys);
+            }
         }
+        self.engine.execute(request, queue.local());
+        if command == Command::Get
+            && let Some(hash) = hash
+        {
+            let key = request.get(1).unwrap_or_default();
+            self.observe_read(|| hash, key, true);
+        }
+    }
+
+    /// Executes `request` for connection `conn` of this thread and holds the
+    /// reply until the copies of `keys`, which it writes, have the result.
+    fn execute_held(
+        &mut self,
+        conn: u32,
+        queue: &mut ReplyQueue,
+        request: Request<'_, '_>,
+        keys: &[(u64, &[u8])],
+    ) {
+        let mut reply = std::mem::take(&mut self.held_reply);
+        reply.clear();
+        self.engine.execute(request, &mut reply);
+        let ticket = Ticket {
+            conn,
+            slot: queue.pending(),
+        };
+        let held = Held::Local {
+            ticket,
+            body: HeldBody::Bytes(reply),
+        };
+        self.update_copies(keys, held);
+    }
+
+    /// Sends a whole command to `shard`, which answers it.
+    fn forward(&mut self, shard: usize, conn: u32, queue: &mut ReplyQueue, raw: &[u8]) {
+        let ticket = Ticket {
+            conn,
+            slot: queue.pending(),
+        };
+        self.send(shard, OpKind::Command, ticket, raw);
+    }
+
+    /// The keys of `keys` that this shard has copied out, with their
+    /// [`key_hash`].
+    fn copied_among<'k>(&self, keys: impl IntoIterator<Item = &'k [u8]>) -> Vec<(u64, &'k [u8])> {
+        let Some(hot) = &self.hot else {
+            return Vec::new();
+        };
+        keys.into_iter()
+            .map(|key| (key_hash(key), key))
+            .filter(|&(hash, key)| hot.is_replicated(hash, key))
+            .collect()
+    }
+
+    /// The keys copied out that `command`, executed as a whole by this
+    /// shard, writes.
+    fn written_keys<'k>(&self, request: Request<'_, 'k>, command: Command) -> Vec<(u64, &'k [u8])> {
+        match command {
+            Command::Mset | Command::Msetnx => self.copied_among(request.args().skip(1).step_by(2)),
+            _ => self.copied_among(request.get(1)),
+        }
+    }
+
+    /// Counts a `GET` of `key`, of this shard, for hot-key detection, and
+    /// acts on what it finds.
+    ///
+    /// `hash` is the key's [`key_hash`], computed only for the reads that are
+    /// sampled.
+    fn observe_read(&mut self, hash: impl FnOnce() -> u64, key: &[u8], local: bool) {
+        let Some(hot) = &mut self.hot else {
+            return;
+        };
+        if hot.skip_read() {
+            return;
+        }
+        let hash = hash();
+        let Observed {
+            promote,
+            window_ended,
+        } = hot.observe_sample(hash, key, local);
+        if window_ended {
+            let rounds: Vec<_> = hot
+                .cold_keys()
+                .into_iter()
+                .map(|(hash, key)| (hot.begin_round(vec![hash], Vec::new()), key))
+                .collect();
+            for (round, key) in rounds {
+                self.send_copy_update(round, &key, None);
+            }
+        }
+        if promote {
+            self.promote(hash, key);
+        }
+    }
+
+    /// Copies `key` of this shard to every other thread.
+    fn promote(&mut self, hash: u64, key: &[u8]) {
+        let Some((value, deadline)) = self.copyable(key) else {
+            return;
+        };
+        let Some(hot) = &mut self.hot else {
+            return;
+        };
+        if !hot.add_replicated(hash, key) {
+            return;
+        }
+        let round = hot.begin_round(vec![hash], Vec::new());
+        self.send_copy_update(round, key, Some((&value, deadline)));
+    }
+
+    /// The value and deadline (0: none) of `key` if a copy of it may be
+    /// made: it exists and its value is not too large.
+    fn copyable(&mut self, key: &[u8]) -> Option<(Vec<u8>, u64)> {
+        let max_value = self.hot.as_ref()?.config().max_value;
+        let now_ms = self.engine.now_ms();
+        let store = self.engine.store_mut();
+        let deadline = match store.expiry(key, now_ms) {
+            KeyExpiry::Missing => return None,
+            KeyExpiry::Never => 0,
+            KeyExpiry::At(deadline) => deadline,
+        };
+        let value = store.get(key, now_ms)?;
+        (value.len() <= max_value).then(|| (value.to_vec(), deadline))
+    }
+
+    /// Sends every other thread the new state of its copy of `key`: `value`
+    /// and deadline, or `None` to remove it.
+    fn send_copy_update(&mut self, round: u64, key: &[u8], value: Option<(&[u8], u64)>) {
+        let ticket = Ticket {
+            conn: 0,
+            slot: round,
+        };
+        let mut message = Vec::new();
+        let (kind, bytes) = match value {
+            Some((value, deadline)) => {
+                hot::encode_copy(&mut message, key, value, deadline);
+                (OpKind::HotSet, &message[..])
+            }
+            None => (OpKind::HotDrop, key),
+        };
+        for shard in (0..self.shards).filter(|&shard| shard != self.id) {
+            self.outgoing[shard].push_op(kind, ticket, bytes);
+        }
+    }
+
+    /// After a write to the copied keys `keys` of this shard: sends every
+    /// other thread their new state and holds `held`, the reply to the
+    /// write, until all have acknowledged it.
+    fn update_copies(&mut self, keys: &[(u64, &[u8])], held: Held) {
+        let mut states = Vec::with_capacity(keys.len());
+        for &(hash, key) in keys {
+            let copyable = self.copyable(key);
+            let Some(hot) = &mut self.hot else {
+                return;
+            };
+            let dropping = hot.note_write(hash);
+            let state = copyable.filter(|_| !dropping);
+            if state.is_none() {
+                hot.mark_dropping(hash);
+            }
+            states.push(state);
+        }
+        let Some(hot) = &mut self.hot else {
+            return;
+        };
+        let round = hot.begin_round(keys.iter().map(|&(hash, _)| hash).collect(), vec![held]);
+        for (&(_, key), state) in keys.iter().zip(&states) {
+            let value = state
+                .as_ref()
+                .map(|(value, deadline)| (&value[..], *deadline));
+            self.send_copy_update(round, key, value);
+        }
+    }
+
+    /// Releases the replies of completed hot-key rounds: to this thread's
+    /// connections through `deliver`, to other threads in their batches.
+    fn release(&mut self, deliver: &mut impl FnMut(Ticket, Body<'_>)) {
+        let mut released = std::mem::take(&mut self.released);
+        for held in released.drain(..) {
+            match held {
+                Held::Local { ticket, body } => match body {
+                    HeldBody::Bytes(bytes) => {
+                        deliver(ticket, Body::Bytes(&bytes));
+                        self.held_reply = bytes;
+                    }
+                    HeldBody::Count { found, keys } => deliver(ticket, Body::Count { found, keys }),
+                    HeldBody::Status { error, keys } => {
+                        deliver(
+                            ticket,
+                            Body::Status {
+                                error: &error,
+                                keys,
+                            },
+                        );
+                    }
+                },
+                Held::Remote { to, ticket, body } => {
+                    let back = &mut self.outgoing[to];
+                    let start = back.data.len();
+                    let outcome = match body {
+                        HeldBody::Bytes(bytes) => {
+                            back.data.extend_from_slice(&bytes);
+                            self.held_reply = bytes;
+                            Outcome::Bytes(start..back.data.len())
+                        }
+                        HeldBody::Count { found, keys } => Outcome::Count { found, keys },
+                        HeldBody::Status { error, keys } => {
+                            back.data.extend_from_slice(&error);
+                            Outcome::Status {
+                                error: start..back.data.len(),
+                                keys,
+                            }
+                        }
+                    };
+                    back.replies.push(Reply { ticket, outcome });
+                }
+            }
+        }
+        self.released = released;
     }
 
     /// Starts loading, for the keys among `keys` that belong to this
@@ -728,7 +1062,15 @@ impl<S: ServerStore> Dispatcher<S> {
             all_local &= shard == self.id;
             self.owners.push(shard as u32);
         }
+        let writes_copies = matches!(multi, Multi::Del | Multi::Mset)
+            && self.hot.as_ref().is_some_and(HotKeys::has_replicated);
         if all_local {
+            if writes_copies {
+                let keys = self.copied_among(request.args().skip(1).step_by(step));
+                if !keys.is_empty() {
+                    return self.execute_held(conn, queue, request, &keys);
+                }
+            }
             return self.engine.execute(request, queue.local());
         }
 
@@ -737,6 +1079,8 @@ impl<S: ServerStore> Dispatcher<S> {
         // all be open at the same time.
         // The keys of this shard, and how many of them count.
         let (mut local, mut found) = (0u32, 0u32);
+        // The keys of this shard that are copied out, if the command writes.
+        let mut copied: Vec<(u64, &[u8])> = Vec::new();
         self.element.clear();
         let mut args = request.args().skip(1);
         for (position, &shard) in self.owners.iter().enumerate() {
@@ -749,6 +1093,16 @@ impl<S: ServerStore> Dispatcher<S> {
             let shard = shard as usize;
             if shard == self.id {
                 local += 1;
+                if writes_copies {
+                    let hash = key_hash(key);
+                    if self
+                        .hot
+                        .as_ref()
+                        .is_some_and(|hot| hot.is_replicated(hash, key))
+                    {
+                        copied.push((hash, key));
+                    }
+                }
                 match multi {
                     Multi::Mget => {
                         let start = Elements::begin(&mut self.element, position as u32);
@@ -801,7 +1155,17 @@ impl<S: ServerStore> Dispatcher<S> {
             });
             self.awaiting += 1;
         }
-        if local > 0 {
+        if local > 0 && !copied.is_empty() {
+            // The part of this shard waits for the copies.
+            let body = match multi {
+                Multi::Del => HeldBody::Count { found, keys: local },
+                _ => HeldBody::Status {
+                    error: self.element.clone(),
+                    keys: local,
+                },
+            };
+            self.update_copies(&copied, Held::Local { ticket, body });
+        } else if local > 0 {
             let body = match multi {
                 Multi::Mget => Body::Elements(&self.element),
                 Multi::Del | Multi::Exists => Body::Count { found, keys: local },
@@ -905,7 +1269,7 @@ impl<S: ServerStore> Dispatcher<S> {
     /// instant across shards: each shard answers when the question reaches
     /// it.
     fn gather(&mut self, conn: u32, queue: &mut ReplyQueue, reply: StatsReply) {
-        let own = stats_of(self.engine.store());
+        let own = self.stats();
         if self.shards == 1 {
             return reply.render(&own, queue.local());
         }
@@ -1048,6 +1412,16 @@ impl<S: ServerStore> Dispatcher<S> {
                 let key = request.get(2).unwrap_or_default();
                 encode::integer(out, shard_of(key, self.shards) as i64);
             }
+            (Some(sub), 3) if sub.eq_ignore_ascii_case(b"COPY") => {
+                let key = request.get(2).unwrap_or_default();
+                let now_ms = self.engine.now_ms();
+                let copied = self
+                    .hot
+                    .as_ref()
+                    .and_then(|hot| hot.copy(key_hash(key), key, now_ms))
+                    .is_some();
+                encode::integer(out, i64::from(copied));
+            }
             (Some(sub), _) => command::unknown_subcommand(out, "DEBUG", sub),
         }
     }
@@ -1065,6 +1439,7 @@ impl<S: ServerStore> Dispatcher<S> {
         batch: &mut Batch,
         mut deliver: impl FnMut(Ticket, Body<'_>),
     ) {
+        let mut results = 0;
         for reply in &batch.replies {
             let body = match &reply.outcome {
                 Outcome::Bytes(bytes) => Body::Bytes(&batch.data[bytes.clone()]),
@@ -1075,10 +1450,20 @@ impl<S: ServerStore> Dispatcher<S> {
                     keys: *keys,
                 },
                 Outcome::Stats(stats) => Body::Stats(**stats),
+                Outcome::Ack => {
+                    if let Some(hot) = &mut self.hot {
+                        hot.acknowledge(reply.ticket.slot, &mut self.released);
+                    }
+                    continue;
+                }
             };
+            results += 1;
             deliver(reply.ticket, body);
         }
-        self.awaiting = self.awaiting.saturating_sub(batch.replies.len());
+        self.awaiting = self.awaiting.saturating_sub(results);
+        if !self.released.is_empty() {
+            self.release(&mut deliver);
+        }
         for outcome in batch.saved.drain(..) {
             self.record(from, outcome);
         }
@@ -1105,6 +1490,8 @@ impl<S: ServerStore> Dispatcher<S> {
                     // A list of keys, often more than one batch holds;
                     // its keys are read one after another anyway.
                     OpKind::Keys(_) | OpKind::Stats | OpKind::Snapshot => None,
+                    // Copies of hot keys of another shard: nothing to load.
+                    OpKind::HotSet | OpKind::HotDrop => None,
                 };
                 if let Some(key) = key {
                     keys[n] = key;
@@ -1113,25 +1500,66 @@ impl<S: ServerStore> Dispatcher<S> {
             }
             self.prefetch(&keys[..n]);
         }
-        let back = &mut self.outgoing[from];
+        // Taken out for the loop: a request it parses borrows it.
+        let mut parser = std::mem::take(&mut self.parser);
         for op in ops {
             let bytes = &data[op.bytes.clone()];
-            let start = back.data.len();
+            let start = self.outgoing[from].data.len();
             let outcome = match op.kind {
                 OpKind::Command => {
-                    match self.parser.parse(bytes) {
+                    match parser.parse(bytes) {
                         Ok(Parsed::Request(request)) => {
-                            self.engine.execute(request, &mut back.data);
+                            self.execute_for(from, op.ticket, request);
+                            continue;
                         }
                         // The sending thread parsed these very bytes.
-                        _ => encode::error(&mut back.data, "ERR internal error: bad request"),
+                        _ => encode::error(
+                            &mut self.outgoing[from].data,
+                            "ERR internal error: bad request",
+                        ),
                     }
-                    Outcome::Bytes(start..back.data.len())
+                    Outcome::Bytes(start..self.outgoing[from].data.len())
                 }
                 OpKind::Keys(multi) => {
-                    Self::execute_keys(&mut self.engine, multi, bytes, &mut back.data)
+                    let copied = match multi {
+                        Multi::Del | Multi::Mset
+                            if self.hot.as_ref().is_some_and(HotKeys::has_replicated) =>
+                        {
+                            self.copied_among(KeyList::keys(multi, bytes))
+                        }
+                        _ => Vec::new(),
+                    };
+                    if copied.is_empty() {
+                        Self::execute_keys(
+                            &mut self.engine,
+                            multi,
+                            bytes,
+                            &mut self.outgoing[from].data,
+                        )
+                    } else {
+                        // The part of this shard waits for the copies.
+                        let mut out = std::mem::take(&mut self.held_reply);
+                        out.clear();
+                        let body =
+                            match Self::execute_keys(&mut self.engine, multi, bytes, &mut out) {
+                                Outcome::Count { found, keys } => HeldBody::Count { found, keys },
+                                Outcome::Status { error, keys } => HeldBody::Status {
+                                    error: out[error].to_vec(),
+                                    keys,
+                                },
+                                _ => unreachable!("only DEL and MSET write"),
+                            };
+                        self.held_reply = out;
+                        let held = Held::Remote {
+                            to: from,
+                            ticket: op.ticket,
+                            body,
+                        };
+                        self.update_copies(&copied, held);
+                        continue;
+                    }
                 }
-                OpKind::Stats => Outcome::Stats(Box::new(stats_of(self.engine.store()))),
+                OpKind::Stats => Outcome::Stats(Box::new(self.stats())),
                 OpKind::Snapshot => {
                     let generation = <[u8; 8]>::try_from(bytes).map(u64::from_le_bytes);
                     debug_assert!(generation.is_ok(), "malformed snapshot request");
@@ -1142,17 +1570,70 @@ impl<S: ServerStore> Dispatcher<S> {
                     }
                     continue;
                 }
+                OpKind::HotSet | OpKind::HotDrop => {
+                    if let Some(hot) = &mut self.hot {
+                        if op.kind == OpKind::HotDrop {
+                            hot.remove_copy(key_hash(bytes), bytes);
+                        } else if let Some((key, value, deadline)) = hot::decode_copy(bytes) {
+                            hot.store_copy(key_hash(key), key, value, deadline);
+                        } else {
+                            debug_assert!(false, "malformed hot-key copy");
+                        }
+                    }
+                    self.outgoing[from].push_ack(op.ticket.slot);
+                    continue;
+                }
             };
-            back.replies.push(Reply {
+            self.outgoing[from].replies.push(Reply {
                 ticket: op.ticket,
                 outcome,
             });
+        }
+        self.parser = parser;
+    }
+
+    /// Executes a command thread `from` sent and appends the reply to the
+    /// batch bound for `from`, unless it writes a copied key: then the reply
+    /// is held until the copies have the result.
+    fn execute_for(&mut self, from: usize, ticket: Ticket, request: Request<'_, '_>) {
+        let command = request.name().and_then(Command::parse);
+        if let Some(command) = command
+            && !command.is_read()
+            && self.hot.as_ref().is_some_and(HotKeys::has_replicated)
+        {
+            let keys = self.written_keys(request, command);
+            if !keys.is_empty() {
+                let mut reply = std::mem::take(&mut self.held_reply);
+                reply.clear();
+                self.engine.execute(request, &mut reply);
+                let held = Held::Remote {
+                    to: from,
+                    ticket,
+                    body: HeldBody::Bytes(reply),
+                };
+                return self.update_copies(&keys, held);
+            }
+        }
+        let back = &mut self.outgoing[from];
+        let start = back.data.len();
+        self.engine.execute(request, &mut back.data);
+        back.replies.push(Reply {
+            ticket,
+            outcome: Outcome::Bytes(start..back.data.len()),
+        });
+        // After the reply is complete: a copy made now goes into the same
+        // batch.
+        if command == Some(Command::Get) {
+            let key = request.get(1).unwrap_or_default();
+            self.observe_read(|| key_hash(key), key, false);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use shardcoredb_storage::HashMapStore;
 
     use super::*;
@@ -1819,6 +2300,466 @@ mod tests {
         batch.clear();
         assert!(batch.is_empty());
         assert_eq!(batch.allocated_bytes(), allocated);
+    }
+
+    /// Detection that copies a key after a few reads, for tests.
+    const EAGER: HotConfig = HotConfig {
+        sample: 1,
+        window: 64,
+        promote: 4,
+        keep: 1,
+        max_keys: 4,
+        max_value: 64,
+        write_share: 4,
+        cooldown: 0,
+    };
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    /// `n` dispatchers with eager hot-key detection, one connection queue
+    /// each (all connections are number 7).
+    fn hot_cluster(n: usize) -> (Vec<Dispatcher<HashMapStore>>, Vec<ReplyQueue>) {
+        let dispatchers = (0..n)
+            .map(|id| {
+                let mut d = Dispatcher::new(id, n, HashMapStore::new());
+                d.set_hot_keys(Some(EAGER));
+                d.set_now_ms(NOW);
+                d
+            })
+            .collect();
+        (dispatchers, (0..n).map(|_| ReplyQueue::new()).collect())
+    }
+
+    /// Hands the open batch of `from` for `to` over; results go to the
+    /// connection of `to`.
+    fn pass(d: &mut [Dispatcher<HashMapStore>], queues: &mut [ReplyQueue], from: usize, to: usize) {
+        let mut batch = std::mem::take(d[from].outgoing_mut(to));
+        let queue = &mut queues[to];
+        d[to].receive(from, &mut batch, |ticket, body| {
+            assert_eq!(ticket.conn, 7);
+            queue.complete(ticket.slot, body);
+        });
+    }
+
+    /// Hands batches around until none is left.
+    fn settle(d: &mut [Dispatcher<HashMapStore>], queues: &mut [ReplyQueue]) {
+        loop {
+            let mut moved = false;
+            for from in 0..d.len() {
+                for to in 0..d.len() {
+                    if from != to && !d[from].outgoing_mut(to).is_empty() {
+                        pass(d, queues, from, to);
+                        moved = true;
+                    }
+                }
+            }
+            if !moved {
+                return;
+            }
+        }
+    }
+
+    fn run(
+        d: &mut [Dispatcher<HashMapStore>],
+        queues: &mut [ReplyQueue],
+        at: usize,
+        argv: &[&[u8]],
+    ) {
+        dispatch(&mut d[at], &mut queues[at], argv);
+    }
+
+    /// Makes `key` of shard `owner` hot by reading it on the owner, and
+    /// lets the copies reach every thread.
+    fn make_hot(
+        d: &mut [Dispatcher<HashMapStore>],
+        queues: &mut [ReplyQueue],
+        owner: usize,
+        key: &[u8],
+    ) {
+        for _ in 0..EAGER.promote {
+            run(d, queues, owner, &[b"GET", key]);
+        }
+        ready(&mut queues[owner]);
+        settle(d, queues);
+        assert_eq!(d[owner].hot_stats().keys, 1, "the key was copied");
+        for (id, dispatcher) in d.iter().enumerate() {
+            if id != owner {
+                assert_eq!(dispatcher.hot_stats().copies, 1, "thread {id} has a copy");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hot_key_is_read_from_the_copy_without_a_round_trip() {
+        let (mut d, mut q) = hot_cluster(2);
+        let key = keys_by_shard(2)[1][0].clone();
+        let key = key.as_bytes();
+        run(&mut d, &mut q, 1, &[b"SET", key, b"v1"]);
+        make_hot(&mut d, &mut q, 1, key);
+        run(&mut d, &mut q, 0, &[b"GET", key]);
+        assert_eq!(d[0].awaiting(), 0);
+        assert!(d[0].outgoing_mut(1).is_empty());
+        assert_eq!(ready(&mut q[0]), "$2\r\nv1\r\n");
+        assert_eq!(d[0].hot_stats().hits, 1);
+    }
+
+    #[test]
+    fn multi_key_writes_of_a_hot_key_reach_the_copies() {
+        let (mut d, mut q) = hot_cluster(3);
+        let keys = keys_by_shard(3);
+        let (hot, hot2) = (keys[2][0].as_bytes(), keys[2][1].as_bytes());
+        let other = keys[0][0].as_bytes();
+        run(&mut d, &mut q, 2, &[b"SET", hot, b"v1"]);
+        make_hot(&mut d, &mut q, 2, hot);
+
+        // MSET over two shards, from a thread that owns neither of them
+        // for the hot key: the owner's part waits for the copies.
+        run(&mut d, &mut q, 0, &[b"MSET", hot, b"v2", other, b"x"]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[0]), "+OK\r\n");
+        assert_eq!(d[2].hot_stats().writes, 1);
+        run(&mut d, &mut q, 1, &[b"GET", hot]);
+        assert_eq!(ready(&mut q[1]), "$2\r\nv2\r\n");
+        assert_eq!(d[1].hot_stats().hits, 1);
+
+        // MSET of keys of the owner's shard only, from the owner.
+        run(&mut d, &mut q, 2, &[b"MSET", hot, b"v3", hot2, b"y"]);
+        assert_eq!(ready(&mut q[2]), "", "held for the copies");
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[2]), "+OK\r\n");
+        run(&mut d, &mut q, 0, &[b"GET", hot]);
+        assert_eq!(ready(&mut q[0]), "$2\r\nv3\r\n");
+        assert_eq!(d[0].hot_stats().hits, 1);
+
+        // DEL over two shards removes the copies before it is answered.
+        run(&mut d, &mut q, 1, &[b"DEL", hot, other]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[1]), ":2\r\n");
+        for id in [0, 1] {
+            assert_eq!(d[id].hot_stats().copies, 0, "thread {id}");
+        }
+        run(&mut d, &mut q, 0, &[b"GET", hot]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[0]), "$-1\r\n");
+    }
+
+    #[test]
+    fn a_hot_key_with_a_hash_tag_is_copied_and_written_through_its_owner() {
+        let (mut d, mut q) = hot_cluster(3);
+        let tagged = |shard: usize| {
+            (0..)
+                .map(|i| format!("{{tag{i}}}:key"))
+                .find(|key| shard_of(key.as_bytes(), 3) == shard)
+                .unwrap()
+        };
+        let key = tagged(1);
+        let key = key.as_bytes();
+        // Another key with the same tag belongs to the same shard.
+        let mut sibling = key.to_vec();
+        sibling.extend_from_slice(b"2");
+        assert_eq!(shard_of(&sibling, 3), 1, "one tag, one shard");
+        run(&mut d, &mut q, 0, &[b"SET", key, b"v1"]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[0]), "+OK\r\n");
+        make_hot(&mut d, &mut q, 1, key);
+
+        run(&mut d, &mut q, 2, &[b"SET", key, b"v2"]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[2]), "+OK\r\n");
+        run(&mut d, &mut q, 0, &[b"GET", key]);
+        assert_eq!(ready(&mut q[0]), "$2\r\nv2\r\n");
+        assert_eq!(d[0].hot_stats().hits, 1);
+
+        // MSETNX on the tag's shard writes nothing here (the key exists),
+        // but is answered only after the copies were refreshed.
+        run(&mut d, &mut q, 0, &[b"MSETNX", key, b"v3", &sibling, b"z"]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[0]), ":0\r\n");
+        assert_eq!(d[1].hot_stats().writes, 2);
+        run(&mut d, &mut q, 2, &[b"GET", key]);
+        assert_eq!(ready(&mut q[2]), "$2\r\nv2\r\n");
+    }
+
+    #[test]
+    fn a_pipelined_read_after_a_write_on_the_same_thread_sees_the_write() {
+        let (mut d, mut q) = hot_cluster(2);
+        let key = keys_by_shard(2)[1][0].clone();
+        let key = key.as_bytes();
+        run(&mut d, &mut q, 1, &[b"SET", key, b"v1"]);
+        make_hot(&mut d, &mut q, 1, key);
+
+        run(&mut d, &mut q, 0, &[b"SET", key, b"v2"]);
+        // The copy still holds v1, but a write is in flight from here.
+        run(&mut d, &mut q, 0, &[b"GET", key]);
+        assert_eq!(d[0].hot_stats().hits, 0);
+        pass(&mut d, &mut q, 0, 1);
+        // The owner holds the reply to the write until the copy has it.
+        assert_eq!(d[1].outgoing_mut(0).replies.len(), 1, "only the GET");
+        pass(&mut d, &mut q, 1, 0);
+        assert_eq!(ready(&mut q[0]), "", "the SET is not acknowledged yet");
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[0]), "+OK\r\n$2\r\nv2\r\n");
+        // Now the copy holds v2 and is used again.
+        run(&mut d, &mut q, 0, &[b"GET", key]);
+        assert_eq!(ready(&mut q[0]), "$2\r\nv2\r\n");
+        assert_eq!(d[0].hot_stats().hits, 1);
+        assert_eq!(d[1].hot_stats().writes, 1);
+    }
+
+    #[test]
+    fn a_write_is_acknowledged_only_once_every_copy_has_it() {
+        let (mut d, mut q) = hot_cluster(3);
+        let key = keys_by_shard(3)[2][0].clone();
+        let key = key.as_bytes();
+        run(&mut d, &mut q, 2, &[b"SET", key, b"old"]);
+        make_hot(&mut d, &mut q, 2, key);
+
+        // A write from a connection of the owner.
+        run(&mut d, &mut q, 2, &[b"SET", key, b"new"]);
+        run(&mut d, &mut q, 2, &[b"GET", key]);
+        assert_eq!(ready(&mut q[2]), "");
+        pass(&mut d, &mut q, 2, 0);
+        pass(&mut d, &mut q, 0, 2);
+        // Thread 0 has the new value; thread 1 has not seen the write yet,
+        // so it is not acknowledged.
+        assert_eq!(ready(&mut q[2]), "");
+        run(&mut d, &mut q, 0, &[b"GET", key]);
+        assert_eq!(ready(&mut q[0]), "$3\r\nnew\r\n");
+        run(&mut d, &mut q, 1, &[b"GET", key]);
+        assert_eq!(
+            ready(&mut q[1]),
+            "$3\r\nold\r\n",
+            "the write is in progress"
+        );
+        pass(&mut d, &mut q, 2, 1);
+        pass(&mut d, &mut q, 1, 2);
+        assert_eq!(ready(&mut q[2]), "+OK\r\n$3\r\nnew\r\n");
+        // Acknowledged: every thread reads the new value.
+        for at in 0..2 {
+            run(&mut d, &mut q, at, &[b"GET", key]);
+            assert_eq!(ready(&mut q[at]), "$3\r\nnew\r\n", "thread {at}");
+        }
+        assert_eq!(d[0].hot_stats().hits + d[1].hot_stats().hits, 4);
+    }
+
+    #[test]
+    fn del_and_expiry_of_a_hot_key_reach_the_copies() {
+        let (mut d, mut q) = hot_cluster(3);
+        let keys = keys_by_shard(3);
+        let (key, other) = (keys[1][0].as_bytes(), keys[0][0].as_bytes());
+        run(&mut d, &mut q, 1, &[b"SET", key, b"v", b"EX", b"100"]);
+        make_hot(&mut d, &mut q, 1, key);
+        run(&mut d, &mut q, 0, &[b"GET", key]);
+        assert_eq!(ready(&mut q[0]), "$1\r\nv\r\n");
+        assert_eq!(d[0].hot_stats().hits, 1);
+
+        // A deadline closer than the margin: the copy is no longer used.
+        run(&mut d, &mut q, 2, &[b"PEXPIRE", key, b"500"]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[2]), ":1\r\n");
+        run(&mut d, &mut q, 0, &[b"GET", key]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[0]), "$1\r\nv\r\n");
+        assert_eq!(d[0].hot_stats().hits, 1, "read on the owner");
+        // Past the deadline the owner answers that the key is gone.
+        for dispatcher in &mut d {
+            dispatcher.set_now_ms(NOW + 600);
+        }
+        run(&mut d, &mut q, 0, &[b"GET", key]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[0]), "$-1\r\n");
+
+        // DEL, split over shards, removes the copies before it is answered.
+        run(&mut d, &mut q, 1, &[b"SET", key, b"w"]);
+        make_hot_again(&mut d, &mut q, key);
+        run(&mut d, &mut q, 0, &[b"SET", other, b"x"]);
+        run(&mut d, &mut q, 0, &[b"DEL", key, other]);
+        run(&mut d, &mut q, 0, &[b"GET", key]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[0]), "+OK\r\n:2\r\n$-1\r\n");
+        run(&mut d, &mut q, 2, &[b"GET", key]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[2]), "$-1\r\n");
+        assert_eq!(d[0].hot_stats().copies + d[2].hot_stats().copies, 0);
+        // Once the drop is acknowledged, the owner forgets the key.
+        assert_eq!(d[1].hot_stats().keys, 0);
+    }
+
+    /// [`make_hot`] for a key whose copies may already exist.
+    fn make_hot_again(d: &mut [Dispatcher<HashMapStore>], q: &mut [ReplyQueue], key: &[u8]) {
+        for _ in 0..EAGER.promote * 2 {
+            run(d, q, 1, &[b"GET", key]);
+        }
+        ready(&mut q[1]);
+        settle(d, q);
+        assert_eq!(d[0].hot_stats().copies, 1);
+    }
+
+    #[test]
+    fn a_key_read_no_more_loses_its_copies() {
+        let (mut d, mut q) = hot_cluster(2);
+        let key = keys_by_shard(2)[1][0].clone();
+        let key = key.as_bytes();
+        run(&mut d, &mut q, 1, &[b"SET", key, b"v"]);
+        make_hot(&mut d, &mut q, 1, key);
+        // A window of reads of other keys of the shard, each read once.
+        let others = (0..)
+            .map(|i| format!("other:{i}"))
+            .filter(|other| shard_of(other.as_bytes(), 2) == 1)
+            .take(EAGER.window as usize);
+        for other in others {
+            run(&mut d, &mut q, 0, &[b"GET", other.as_bytes()]);
+            settle(&mut d, &mut q);
+        }
+        ready(&mut q[0]);
+        assert_eq!(d[0].hot_stats().copies, 0);
+        assert_eq!(d[1].hot_stats().keys, 0);
+    }
+
+    #[test]
+    fn copies_are_not_keys_of_the_server() {
+        let (mut d, mut q) = hot_cluster(2);
+        let key = keys_by_shard(2)[1][0].clone();
+        let key = key.as_bytes();
+        run(&mut d, &mut q, 1, &[b"SET", key, b"v"]);
+        make_hot(&mut d, &mut q, 1, key);
+        run(&mut d, &mut q, 0, &[b"DBSIZE"]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[0]), ":1\r\n");
+        assert_eq!(d[0].store().len(), 0);
+    }
+
+    #[test]
+    fn without_hot_keys_reads_always_go_to_the_owner() {
+        let (mut d, mut q) = hot_cluster(2);
+        for dispatcher in &mut d {
+            dispatcher.set_hot_keys(None);
+        }
+        let key = keys_by_shard(2)[1][0].clone();
+        let key = key.as_bytes();
+        run(&mut d, &mut q, 1, &[b"SET", key, b"v"]);
+        for _ in 0..100 {
+            run(&mut d, &mut q, 1, &[b"GET", key]);
+        }
+        settle(&mut d, &mut q);
+        assert_eq!(d[1].hot_stats(), hot::HotStats::default());
+        run(&mut d, &mut q, 0, &[b"GET", key]);
+        assert_eq!(d[0].awaiting(), 1);
+    }
+
+    /// Random interleavings of one writer and many readers of one hot key:
+    /// a read dispatched after a write was acknowledged never returns an
+    /// older value, and each reader sees values in order.
+    #[test]
+    fn no_read_after_an_acknowledged_write_returns_an_older_value() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut hits = 0;
+        for seed in 0..200 {
+            let threads = 2 + seed % 4;
+            let (mut d, _) = hot_cluster(threads);
+            let owner = seed % threads;
+            let key = keys_by_shard(threads)[owner][0].clone();
+            let key = key.as_bytes();
+            // Connection 0 of each thread writes, connection 1 reads.
+            let mut queues: Vec<[ReplyQueue; 2]> = (0..threads)
+                .map(|_| [ReplyQueue::new(), ReplyQueue::new()])
+                .collect();
+            let send =
+                |d: &mut Dispatcher<HashMapStore>, queue: &mut ReplyQueue, conn, argv: &[&[u8]]| {
+                    let mut raw = Vec::new();
+                    encode::command(&mut raw, argv);
+                    let mut parser = Parser::new();
+                    let Parsed::Request(request) = parser.parse(&raw).unwrap() else {
+                        panic!("incomplete request");
+                    };
+                    d.dispatch(conn, queue, request, &raw);
+                };
+            send(
+                &mut d[owner],
+                &mut queues[owner][0],
+                0,
+                &[b"SET", key, b"0"],
+            );
+            // The value written last, whether a write is in flight and on
+            // which thread, and the value acknowledged last.
+            let (mut written, mut writing, mut acknowledged) = (0u64, None, 0u64);
+            // Per thread: the lowest value each outstanding read may return,
+            // in order, and the last value that thread's reader saw.
+            let mut floors: Vec<VecDeque<u64>> = vec![VecDeque::new(); threads];
+            let mut seen = vec![0u64; threads];
+            for _ in 0..400 {
+                match below(10) {
+                    0 if writing.is_none() => {
+                        let at = below(threads);
+                        written += 1;
+                        let value = written.to_string();
+                        send(
+                            &mut d[at],
+                            &mut queues[at][0],
+                            0,
+                            &[b"SET", key, value.as_bytes()],
+                        );
+                        writing = Some(at);
+                    }
+                    0..=4 => {
+                        let at = below(threads);
+                        send(&mut d[at], &mut queues[at][1], 1, &[b"GET", key]);
+                        floors[at].push_back(acknowledged);
+                    }
+                    _ => {
+                        let (from, to) = (below(threads), below(threads));
+                        if from != to {
+                            let mut batch = std::mem::take(d[from].outgoing_mut(to));
+                            let queues = &mut queues[to];
+                            d[to].receive(from, &mut batch, |ticket, body| {
+                                queues[ticket.conn as usize].complete(ticket.slot, body);
+                            });
+                        }
+                    }
+                }
+                for at in 0..threads {
+                    let writes = ready(&mut queues[at][0]);
+                    if !writes.is_empty() {
+                        assert!(writes.ends_with("+OK\r\n"), "{writes}");
+                        if writing == Some(at) {
+                            writing = None;
+                            acknowledged = written;
+                        }
+                    }
+                    let reads = ready(&mut queues[at][1]);
+                    for value in reads
+                        .split("\r\n")
+                        .filter(|line| !line.starts_with('$') && !line.is_empty())
+                    {
+                        let value: u64 = value.parse().unwrap();
+                        let floor = floors[at].pop_front().unwrap();
+                        assert!(
+                            value >= floor,
+                            "seed {seed}: read {value} after {floor} was acknowledged"
+                        );
+                        assert!(
+                            value >= seen[at],
+                            "seed {seed}: thread {at} of {threads}, owner {owner}: read {value} after {}",
+                            seen[at]
+                        );
+                        seen[at] = value;
+                    }
+                }
+                // Keep the key hot: reads on its owner.
+                if below(3) == 0 {
+                    send(&mut d[owner], &mut queues[owner][1], 1, &[b"GET", key]);
+                    floors[owner].push_back(acknowledged);
+                }
+            }
+            hits += d.iter().map(|d| d.hot_stats().hits).sum::<u64>();
+        }
+        assert!(hits > 1000, "copies were used {hits} times");
     }
 
     /// A store that records the prefetch hints it is given.

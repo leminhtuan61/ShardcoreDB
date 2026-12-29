@@ -563,7 +563,7 @@ impl Worker {
             }
         }
         let shard = Shard::new(engine, ring, setup.id, threads, setup.snapshot_dir);
-        let worker = Self {
+        let mut worker = Self {
             id: setup.id,
             listener: setup.listener,
             bufs,
@@ -591,6 +591,9 @@ impl Worker {
             cleaned_at_ms: 0,
             clean_pending: false,
         };
+        if !config.hot_keys {
+            worker.dispatcher.set_hot_keys(None);
+        }
         Ok((worker, loaded))
     }
 

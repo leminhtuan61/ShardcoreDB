@@ -110,6 +110,7 @@ A few commands exist only so that clients can connect without errors:
 | Command | Behaviour |
 |---|---|
 | `DEBUG CORE`, `DEBUG SHARD key` | The number of the thread serving the connection, and of the shard (thread) that owns `key`. |
+| `DEBUG COPY key` | `1` if the thread serving the connection would answer a read of `key` from a [hot-key copy](configuration.md#hot-keys), `0` otherwise. |
 
 ## Usage patterns
 

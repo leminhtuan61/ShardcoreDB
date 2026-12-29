@@ -25,6 +25,11 @@
 //! server has waited long enough. Whatever the interleaving, every reply
 //! must still arrive.
 //!
+//! Every interleaving is also run with hot-key copies that are made after a
+//! few reads (`HotConfig` below): reads are then answered from copies on
+//! the connection's own thread, and must still see every write the
+//! connection made before them.
+//!
 //! A failure names its seed, and replays exactly.
 
 mod common;
@@ -33,6 +38,7 @@ use std::collections::VecDeque;
 
 use common::script::{Rng, Script, key_name};
 use shardcoredb::dispatch::{Batch, Dispatcher, shard_of};
+use shardcoredb::hot::HotConfig;
 use shardcoredb::replies::{OutputLimits, ReplyQueue};
 use shardcoredb::session::{Flow, ProtocolError, Session};
 use shardcoredb_resp::Parser;
@@ -113,10 +119,11 @@ enum Action {
 }
 
 /// Runs one interleaving; returns how often ready replies were found
-/// waiting for the rest of their pipeline.
-fn run(seed: u64, threads: usize) -> usize {
+/// waiting for the rest of their pipeline, and how many reads were answered
+/// from hot-key copies and writes held for them.
+fn run(seed: u64, threads: usize, hot: bool) -> (usize, u64, u64) {
     let mut rng = Rng::new(seed ^ (threads as u64) << 48);
-    let context = format!("seed {seed}, {threads} threads");
+    let context = format!("seed {seed}, {threads} threads, hot keys {hot}");
     let ring_capacity = rng.between(1, 4);
     let max_chunk = [1, 7, 64, 4096][rng.below(4)];
     let limits = OutputLimits {
@@ -131,6 +138,18 @@ fn run(seed: u64, threads: usize) -> usize {
     let mut nodes: Vec<Node> = (0..threads)
         .map(|id| {
             let mut dispatcher = Dispatcher::new(id, threads, Engine::new());
+            // Copies made after a few reads and given up after a short
+            // window, so that both happen many times in one script.
+            dispatcher.set_hot_keys(hot.then_some(HotConfig {
+                sample: 1,
+                window: 32,
+                promote: 3,
+                keep: 1,
+                max_keys: 4,
+                max_value: 32 * 1024,
+                write_share: 4,
+                cooldown: 0,
+            }));
             // Any time after the deadlines "in the past" of the scripts.
             dispatcher.set_now_ms(1_700_000_000_000 + id as u64);
             Node {
@@ -390,7 +409,15 @@ fn run(seed: u64, threads: usize) -> usize {
     // Nothing else is stored (expired keys may still be counted).
     let stored: usize = nodes.iter().map(|node| node.dispatcher.store().len()).sum();
     assert!(stored <= conns.len() * MAX_KEYS, "{context}: {stored} keys");
-    held
+    let hits = nodes
+        .iter()
+        .map(|node| node.dispatcher.hot_stats().hits)
+        .sum();
+    let writes = nodes
+        .iter()
+        .map(|node| node.dispatcher.hot_stats().writes)
+        .sum();
+    (held, hits, writes)
 }
 
 #[test]
@@ -404,9 +431,33 @@ fn replies_match_the_model_under_random_interleavings() {
     let mut counts = vec![1, 2, 3, 5, 8];
     counts.extend(common::many_threads());
     for threads in counts {
-        let held: usize = (0..seeds).map(|seed| run(seed, threads)).sum();
-        // With one thread nothing is ever outstanding; with more, replies
-        // do wait for the rest of their pipeline.
-        assert_eq!(held == 0, threads == 1 || seeds == 0, "{threads} threads");
+        for hot in [false, true] {
+            let (mut held, mut hits, mut writes) = (0, 0, 0);
+            for seed in 0..seeds {
+                let run = run(seed, threads, hot);
+                held += run.0;
+                hits += run.1;
+                writes += run.2;
+            }
+            // With one thread nothing is ever outstanding; with more,
+            // replies do wait for the rest of their pipeline.
+            assert_eq!(held == 0, threads == 1 || seeds == 0, "{threads} threads");
+            // Copies are made, used and written through whenever there is
+            // more than one thread.
+            let used = hot && threads > 1 && seeds > 0;
+            assert_eq!(
+                hits > 0,
+                used,
+                "{threads} threads, hot keys {hot}: {hits} hits"
+            );
+            assert_eq!(
+                writes > 0,
+                used,
+                "{threads} threads, hot keys {hot}: {writes} writes"
+            );
+            if hot {
+                eprintln!("{threads} threads: {hits} reads from copies, {writes} held writes");
+            }
+        }
     }
 }

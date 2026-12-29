@@ -38,6 +38,12 @@ of the code on `main`.
   per thread). Beyond that the thread waits for the disk and serves nothing from its shard
   or its connections while it waits. `INFO` counts the copies and the waits.
 - `DBSIZE` can count expired keys that have not been removed yet.
+- While a write to a [hot key](configuration.md#hot-keys) is in progress (not yet answered),
+  a read on one thread can already return the new value while a read on another thread
+  still returns the old one. Once the write is answered, every thread returns the new
+  value or a later one.
+- Hot-key copies take memory outside `--max-memory`, at most 16 values of up to 4 KiB per
+  other thread on each thread.
 - `SET ... GET` and the `IFEQ` family of `SET` options are not supported.
 - Deleted, replaced and expired items leave dead bytes in a shard's log until the cleaner
   has collected them. The cleaner starts only when dead bytes exceed a fifth of the memory
