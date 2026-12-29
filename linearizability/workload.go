@@ -20,6 +20,8 @@ import (
 // effect. The client waits a little, moves on to the next node after
 // -READONLY, and issues a new operation.
 type workload struct {
+	// Which commands the clients issue; one of the workload names.
+	kind string
 	// The client address of every node; node i+1 is at addrs[i].
 	addrs   []string
 	keys    []string
@@ -33,19 +35,33 @@ type workload struct {
 	nextClient atomic.Int64
 	// Values written by SET are unique in a run, which lets the checker
 	// tell every write apart. They are integers so that INCR applies to
-	// whatever a key holds.
+	// whatever a key holds; see value.
 	nextValue atomic.Int64
 	// Connection attempts that failed. No operation is invoked without a
 	// connection, so these are not part of the history.
 	dialFailures atomic.Int64
 }
 
-func newWorkload(addrs []string, keys int, history *History, opTimeout, think time.Duration) *workload {
-	w := &workload{addrs: addrs, history: history, opTimeout: opTimeout, think: think}
+// The workloads.
+const (
+	// GET, SET, SET NX, INCR and DEL, each on one key.
+	workloadRegister = "register"
+	// MGET, MSET and DEL on two or three keys at once, which are spread
+	// over the shards, and GET and SET on one key.
+	workloadMultiKey = "multikey"
+	// INCR and GET only: every key is a counter.
+	workloadCounter = "counter"
+	// SET with a time to live, SET without, GET and DEL.
+	workloadExpiry = "expiry"
+)
+
+var workloadNames = []string{workloadRegister, workloadMultiKey, workloadCounter, workloadExpiry}
+
+func newWorkload(kind string, addrs []string, keys int, history *History, opTimeout, think time.Duration) *workload {
+	w := &workload{kind: kind, addrs: addrs, history: history, opTimeout: opTimeout, think: think}
 	for i := 0; i < keys; i++ {
 		w.keys = append(w.keys, "key:"+strconv.Itoa(i))
 	}
-	w.nextValue.Store(1_000_000)
 	return w
 }
 
@@ -53,27 +69,80 @@ func (w *workload) newClientID() int {
 	return int(w.nextClient.Add(1) - 1)
 }
 
+// value returns a value that no other write of the run has. The values are
+// valueStep apart, so that what INCR makes of one is still told apart from
+// every other: a number belongs to the value below it.
+func (w *workload) value() string {
+	return strconv.FormatInt(w.nextValue.Add(1)*valueStep, 10)
+}
+
+// The distance between two values written by SET. A key is incremented far
+// fewer times than this in a run.
+const valueStep = 1_000_000
+
 // generate picks the next operation; for a reader it is always a read.
 func (w *workload) generate(rng *rand.Rand, reader bool) Op {
 	op := Op{Key: w.keys[rng.Intn(len(w.keys))]}
-	if reader {
+	n := rng.Intn(100)
+	switch {
+	case reader:
 		op.Kind = opGet
-		return op
-	}
-	switch n := rng.Intn(100); {
-	case n < 35:
-		op.Kind = opGet
-	case n < 60:
-		op.Kind = opSet
-	case n < 70:
-		op.Kind = opSetNX
-	case n < 85:
+	case w.kind == workloadCounter:
 		op.Kind = opIncr
+		if n < 30 {
+			op.Kind = opGet
+		}
+	case w.kind == workloadExpiry:
+		switch {
+		case n < 50:
+			op.Kind = opGet
+		case n < 70:
+			op.Kind = opSetPX
+			op.TTL = int64(100 + rng.Intn(1401))
+		case n < 85:
+			op.Kind = opSet
+		default:
+			op.Kind = opDel
+		}
+	case w.kind == workloadMultiKey && n < 85 && len(w.keys) > 1:
+		switch {
+		case n < 35:
+			op.Kind = opMGet
+		case n < 70:
+			op.Kind = opMSet
+		default:
+			op.Kind = opMDel
+		}
+		// Two or three keys, each once.
+		count := min(2+rng.Intn(2), len(w.keys))
+		op.Key = ""
+		for _, i := range rng.Perm(len(w.keys))[:count] {
+			op.Keys = append(op.Keys, w.keys[i])
+			if op.Kind == opMSet {
+				op.Args = append(op.Args, w.value())
+			}
+		}
+	case w.kind == workloadMultiKey:
+		op.Kind = opGet
+		if n >= 92 {
+			op.Kind = opSet
+		}
 	default:
-		op.Kind = opDel
+		switch {
+		case n < 35:
+			op.Kind = opGet
+		case n < 60:
+			op.Kind = opSet
+		case n < 70:
+			op.Kind = opSetNX
+		case n < 85:
+			op.Kind = opIncr
+		default:
+			op.Kind = opDel
+		}
 	}
-	if op.Kind == opSet || op.Kind == opSetNX {
-		op.Arg = strconv.FormatInt(w.nextValue.Add(1), 10)
+	if op.Kind == opSet || op.Kind == opSetNX || op.Kind == opSetPX {
+		op.Arg = w.value()
 	}
 	return op
 }
@@ -86,10 +155,22 @@ func command(op Op) []string {
 		return []string{"SET", op.Key, op.Arg}
 	case opSetNX:
 		return []string{"SET", op.Key, op.Arg, "NX"}
+	case opSetPX:
+		return []string{"SET", op.Key, op.Arg, "PX", strconv.FormatInt(op.TTL, 10)}
 	case opIncr:
 		return []string{"INCR", op.Key}
 	case opDel:
 		return []string{"DEL", op.Key}
+	case opMGet:
+		return append([]string{"MGET"}, op.Keys...)
+	case opMDel:
+		return append([]string{"DEL"}, op.Keys...)
+	case opMSet:
+		args := []string{"MSET"}
+		for i, key := range op.Keys {
+			args = append(args, key, op.Args[i])
+		}
+		return args
 	}
 	panic("unknown operation " + op.Kind)
 }

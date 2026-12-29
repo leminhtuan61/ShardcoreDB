@@ -1,9 +1,10 @@
 // A black-box linearizability test of the server.
 //
-// It starts the server binary, lets concurrent clients run GET, SET, SET NX,
-// INCR and DEL on a few keys while a nemesis disturbs the server, records
-// when every operation was sent and answered, and checks with Porcupine that
-// the history of every key is one that a single register could have produced.
+// It starts the server binary, lets concurrent clients run commands on a few
+// keys (GET, SET, SET NX, INCR and DEL, or one of the other workloads) while
+// a nemesis disturbs the server, records when every operation was sent and
+// answered, and checks that the history of every key is one that a single
+// register could have produced.
 //
 //	go run . -bin path/to/shardcoredb [options] [-- server options]
 //	go run . -bin path/to/shardcoredb -nodes 3 [options] [-- server options]
@@ -26,6 +27,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -47,6 +50,11 @@ type options struct {
 	nodeThreads  int
 	nodeArgs     string
 	clusterID    int
+	workload     string
+	election     time.Duration
+	clockSkew    time.Duration
+	clockBound   time.Duration
+	refusedApply bool
 	check        string
 	duration     time.Duration
 	clients      int
@@ -74,11 +82,16 @@ func main() {
 	flag.DurationVar(&o.duration, "duration", 20*time.Second, "how long the clients and the nemesis run")
 	flag.IntVar(&o.clients, "clients", 8, "number of concurrent clients")
 	flag.IntVar(&o.readers, "readers", -1, "number of further clients that only read; -1 means 2 for a cluster and none for a single server")
+	flag.StringVar(&o.workload, "workload", workloadRegister, "what the clients do: "+strings.Join(workloadNames, ", "))
 	flag.IntVar(&o.keys, "keys", 4, "number of keys the clients work on")
 	flag.Float64Var(&o.rate, "rate", 500, "operations per second of one client; 0 for no limit")
 	flag.StringVar(&o.nemeses, "nemesis", "pause", "comma-separated faults to inject: none, "+nemesisNames())
 	flag.DurationVar(&o.faultEvery, "fault-every", 2*time.Second, "mean time between the end of one fault and the start of the next")
 	flag.DurationVar(&o.faultFor, "fault-for", time.Second, "mean length of a fault")
+	flag.DurationVar(&o.election, "election-timeout", 2*time.Second, "the longest the nodes wait for word from a leader before they elect another; pause-leader and delay go beyond it")
+	flag.DurationVar(&o.clockSkew, "clock-skew", 3*time.Second, "the farthest the clock-skew nemesis moves a node's clock from the real time")
+	flag.DurationVar(&o.clockBound, "clock-bound", 0, "how far the end of a time to live may be from where the test expects it; 0 means 500ms, plus twice -clock-skew if that nemesis runs")
+	flag.BoolVar(&o.refusedApply, "refused-may-apply", false, "accept that a command on several keys that was answered with an error was applied to some of its keys")
 	flag.DurationVar(&o.opTimeout, "op-timeout", time.Second, "how long a client waits for a reply")
 	flag.DurationVar(&o.recovery, "recovery", 5*time.Second, "how long the servers may take to answer after a start or after a fault is healed")
 	flag.DurationVar(&o.checkTimeout, "check-timeout", 2*time.Minute, "how long the checker may search")
@@ -98,12 +111,19 @@ func main() {
 
 // checkFile checks a history that an earlier run wrote.
 func checkFile(o options) int {
-	_, ops, _, err := readHistory(o.check)
+	info, ops, _, err := readHistory(o.check)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return exitError
 	}
-	return report(ops, o.checkTimeout, filepath.Join(filepath.Dir(o.check), "violation.html"))
+	check := checkOptions{
+		timeout: o.checkTimeout, clockBound: time.Duration(info.ClockBoundMs) * time.Millisecond,
+		refusedMayApply: o.refusedApply,
+	}
+	if o.clockBound > 0 {
+		check.clockBound = o.clockBound
+	}
+	return report(ops, check, filepath.Join(filepath.Dir(o.check), "violation.html"))
 }
 
 func run(o options) int {
@@ -113,6 +133,10 @@ func run(o options) int {
 	}
 	if o.clients < 1 || o.keys < 1 || o.rate < 0 || o.nodes < 1 || o.nodeThreads < 1 {
 		fmt.Fprintln(os.Stderr, "error: -clients, -keys, -nodes and -node-threads must be at least 1 and -rate at least 0")
+		return exitError
+	}
+	if !slices.Contains(workloadNames, o.workload) {
+		fmt.Fprintf(os.Stderr, "error: unknown -workload %q; the choices are: %s\n", o.workload, strings.Join(workloadNames, ", "))
 		return exitError
 	}
 	if o.readers < 0 {
@@ -142,7 +166,15 @@ func run(o options) int {
 	defer servers.Close()
 	// The faults draw from a source of their own, so that the choice of
 	// node or links does not depend on how many faults there were before.
-	targets := faultTargets{nodes: servers.Nodes(), network: servers.network, rng: rand.New(rand.NewSource(o.seed ^ 0x6e656d65))}
+	history := newHistory()
+	targets := faultTargets{
+		nodes:           servers.Nodes(),
+		network:         servers.network,
+		rng:             rand.New(rand.NewSource(o.seed ^ 0x6e656d65)),
+		note:            func(nemesis, detail string) { history.AddFault(nemesis, "step", detail, nil) },
+		electionTimeout: o.election,
+		clockSkew:       o.clockSkew,
+	}
 	nemeses, err := parseNemeses(o.nemeses, targets)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -153,31 +185,43 @@ func run(o options) int {
 		return exitError
 	}
 
-	info := RunInfo{Seed: o.seed, Clients: o.clients, Readers: o.readers, Keys: o.keys, Nodes: o.nodes, Server: o.bin, ServerArgs: o.serverArgs}
+	info := RunInfo{
+		Seed: o.seed, Workload: o.workload, Clients: o.clients, Readers: o.readers, Keys: o.keys,
+		Nodes: o.nodes, Server: o.bin, ServerArgs: o.serverArgs,
+	}
+	if o.nodes > 1 {
+		info.NodeThreads = o.nodeThreads
+	}
+	if o.clockBound == 0 {
+		o.clockBound = 500 * time.Millisecond
+	}
 	for _, nemesis := range nemeses {
 		info.Nemeses = append(info.Nemeses, nemesis.Name())
+		if nemesis.Name() == "clock-skew" && o.clockBound == 500*time.Millisecond {
+			o.clockBound += 2 * o.clockSkew
+		}
 	}
+	info.ClockBoundMs = o.clockBound.Milliseconds()
 	// The seed fixes which operations each client issues and which faults
 	// are injected for how long. How they interleave depends on timing, so
 	// a run cannot be replayed exactly; the history file is the record.
 	if o.nodes == 1 {
-		fmt.Printf("seed %d, %d clients, %d keys, nemesis %v, %v, server at %s\n",
-			o.seed, o.clients, o.keys, info.Nemeses, o.duration, servers.Addrs()[0])
+		fmt.Printf("seed %d, workload %s, %d clients, %d keys, nemesis %v, %v, server at %s\n",
+			o.seed, o.workload, o.clients, o.keys, info.Nemeses, o.duration, servers.Addrs()[0])
 	} else {
-		fmt.Printf("seed %d, %d clients and %d readers, %d keys, nemesis %v, %v, %d nodes at %v\n",
-			o.seed, o.clients, o.readers, o.keys, info.Nemeses, o.duration, o.nodes, servers.Addrs())
+		fmt.Printf("seed %d, workload %s, %d clients and %d readers, %d keys, nemesis %v, %v, %d nodes of %d threads at %v\n",
+			o.seed, o.workload, o.clients, o.readers, o.keys, info.Nemeses, o.duration, o.nodes, o.nodeThreads, servers.Addrs())
 	}
 
 	// An interrupt ends the run early; what was recorded is still checked.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	history := newHistory()
 	think := time.Duration(0)
 	if o.rate > 0 {
 		think = time.Duration(float64(time.Second) / o.rate)
 	}
-	load := newWorkload(servers.Addrs(), o.keys, history, o.opTimeout, think)
+	load := newWorkload(o.workload, servers.Addrs(), o.keys, history, o.opTimeout, think)
 	// A cluster needs a moment to agree on who serves clients. In a single
 	// server a reply to PING, which the start waited for, says it all.
 	serving := func() error {
@@ -191,6 +235,11 @@ func run(o options) int {
 			fmt.Fprintln(os.Stderr, "error: starting the cluster:", err)
 			return exitError
 		}
+	}
+
+	var counters *counterWatch
+	if o.nodes > 1 {
+		counters = watchCounters(servers.Addrs())
 	}
 
 	clientsCtx, stopClients := context.WithCancel(context.Background())
@@ -221,6 +270,10 @@ func run(o options) int {
 	if faultErr == nil && !load.finalReads(time.Now().Add(o.recovery)) {
 		faultErr = fmt.Errorf("%w: the keys could not be read within %v of the clients stopping", errNoProgress, o.recovery)
 	}
+	// A server that ended by itself has failed, whatever the history says.
+	if gone := servers.Gone(); gone != nil && !errors.Is(faultErr, errNodeGone) {
+		faultErr = gone
+	}
 
 	ops, faults := history.Ops(), history.Faults()
 	if err := writeHistory(historyPath, info, ops, faults); err != nil {
@@ -231,12 +284,23 @@ func run(o options) int {
 	for _, op := range ops {
 		counts[op.Outcome]++
 	}
+	injected := 0
+	for _, fault := range faults {
+		if fault.Action == "inject" {
+			injected++
+		}
+	}
 	fmt.Printf("%d operations (%d ok, %d refused, %d unknown), %d faults injected, %d failed connection attempts\n",
-		len(ops), counts[outcomeOK], counts[outcomeFail], counts[outcomeUnknown], len(faults)/2, load.dialFailures.Load())
+		len(ops), counts[outcomeOK], counts[outcomeFail], counts[outcomeUnknown], injected, load.dialFailures.Load())
+	if counters != nil {
+		total := counters.Stop()
+		fmt.Printf("%d snapshots written and logs cut, %d snapshots sent to nodes behind the logs, %d taken in, %d not\n",
+			total["compactions"], total["snapshots_sent"], total["loads_done"], total["loads_failed"])
+	}
 	fmt.Println("history:", historyPath)
 
 	if faultErr != nil {
-		if errors.Is(faultErr, errNoProgress) {
+		if errors.Is(faultErr, errNoProgress) || errors.Is(faultErr, errNodeGone) {
 			fmt.Fprintln(os.Stderr, "FAIL:", faultErr)
 			return exitViolation
 		}
@@ -247,7 +311,8 @@ func run(o options) int {
 		fmt.Fprintln(os.Stderr, "error: no operation was answered, so nothing was tested")
 		return exitError
 	}
-	return report(ops, o.checkTimeout, filepath.Join(o.out, "violation.html"))
+	check := checkOptions{timeout: o.checkTimeout, clockBound: o.clockBound, refusedMayApply: o.refusedApply}
+	return report(ops, check, filepath.Join(o.out, "violation.html"))
 }
 
 // runFaults injects one fault after the other until the context ends, and
@@ -267,12 +332,16 @@ func runFaults(ctx context.Context, nemeses []Nemesis, history *History, rng *ra
 			return nil
 		}
 		nemesis := nemeses[rng.Intn(len(nemeses))]
+		length := around(length)
+		if chooser, ok := nemesis.(lengthChooser); ok {
+			length = chooser.Length(length)
+		}
 		detail, err := nemesis.Inject()
 		history.AddFault(nemesis.Name(), "inject", detail, err)
 		if err != nil {
 			return fmt.Errorf("nemesis %s: inject: %w", nemesis.Name(), err)
 		}
-		sleep(ctx, around(length))
+		sleep(ctx, length)
 		err = nemesis.Heal()
 		history.AddFault(nemesis.Name(), "heal", detail, err)
 		if err != nil {
@@ -283,24 +352,58 @@ func runFaults(ctx context.Context, nemeses []Nemesis, history *History, rng *ra
 
 // report checks the operations, prints the verdict and returns the exit
 // status. For a violation it writes Porcupine's view of the history.
-func report(ops []Op, timeout time.Duration, visualization string) int {
+func report(ops []Op, options checkOptions, visualization string) int {
 	started := time.Now()
-	verdict := checkHistory(ops, timeout)
+	verdict := checkHistory(ops, options)
 	elapsed := time.Since(started).Round(time.Millisecond)
 	switch verdict.Result {
 	case porcupine.Ok:
 		fmt.Printf("PASS: the history of every key is linearizable (checked in %v)\n", elapsed)
 		return exitOK
 	case porcupine.Illegal:
+		for _, problem := range verdict.Problems {
+			fmt.Fprintln(os.Stderr, "FAIL:", problem)
+		}
+		if len(verdict.IllegalKeys) == 0 {
+			return exitViolation
+		}
 		fmt.Fprintf(os.Stderr, "FAIL: the history is not linearizable for %v (checked in %v)\n", verdict.IllegalKeys, elapsed)
+		for _, found := range verdict.Stuck {
+			fmt.Fprintln(os.Stderr, "FAIL:", found)
+		}
 		if err := verdict.writeVisualization(visualization); err != nil {
-			fmt.Fprintln(os.Stderr, "error:", err)
+			fmt.Fprintln(os.Stderr, "note:", err)
 		} else {
 			fmt.Fprintln(os.Stderr, "view of the violation:", visualization)
 		}
+		explain(ops, options, verdict)
 		return exitViolation
 	default:
-		fmt.Fprintf(os.Stderr, "error: the checker did not finish within %v; the result is unknown\n", timeout)
+		fmt.Fprintf(os.Stderr, "error: the checker did not finish within %v; the result is unknown\n", options.timeout)
 		return exitError
+	}
+}
+
+// explain says more about a history that is not linearizable where a second
+// check under a weaker rule can: whether commands on several keys that were
+// refused and applied in part account for it, and whether keys with a time to
+// live that went away at another time than expected do.
+func explain(ops []Op, options checkOptions, verdict Verdict) {
+	weaker := func(change func(*checkOptions)) bool {
+		changed := options
+		change(&changed)
+		again := checkHistory(ops, changed)
+		return again.Result == porcupine.Ok
+	}
+	refused, volatile := false, false
+	for _, op := range ops {
+		refused = refused || (op.Outcome == outcomeFail && (op.Kind == opMSet || op.Kind == opMDel))
+		volatile = volatile || op.Kind == opSetPX
+	}
+	if refused && weaker(func(o *checkOptions) { o.refusedMayApply = true }) {
+		fmt.Fprintln(os.Stderr, "the history is linearizable if the commands on several keys that were refused with an error are taken to have been applied to some of their keys")
+	}
+	if volatile && weaker(func(o *checkOptions) { o.clockBound = 1000 * time.Hour }) {
+		fmt.Fprintf(os.Stderr, "the history is linearizable if a key with a time to live may go away at any time: a key went away, or stayed, more than %v from the end of its time to live\n", options.clockBound)
 	}
 }

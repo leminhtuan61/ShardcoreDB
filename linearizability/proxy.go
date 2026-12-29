@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math/rand"
 	"net"
 	"strconv"
 	"sync"
@@ -20,7 +21,9 @@ import (
 //     hangs and fails when the link heals.
 //   - Drop breaks the link: the connections between the two nodes are closed,
 //     what was in flight is lost, and new connections are closed at once.
-//   - Delay delivers everything late by at least the given time.
+//   - Delay delivers everything late by at least the given time, and each
+//     piece by a random time up to the jitter on top of it. Order is kept, as
+//     TCP keeps it.
 //   - Heal ends all three.
 //
 // A link has a direction. The traffic from node a to node b is everything a
@@ -52,15 +55,18 @@ type link struct {
 	mu    sync.Mutex
 	mode  int
 	delay time.Duration
+	// Every piece of traffic is late by the delay and a random part of the
+	// jitter.
+	jitter time.Duration
 	// Closed and replaced whenever the state changes.
 	changed chan struct{}
 	// Bytes delivered so far.
 	bytes atomic.Int64
 }
 
-func (l *link) set(mode int, delay time.Duration) {
+func (l *link) set(mode int, delay, jitter time.Duration) {
 	l.mu.Lock()
-	l.mode, l.delay = mode, delay
+	l.mode, l.delay, l.jitter = mode, delay, jitter
 	close(l.changed)
 	l.changed = make(chan struct{})
 	l.mu.Unlock()
@@ -72,13 +78,24 @@ func (l *link) state() (int, time.Duration, <-chan struct{}) {
 	return l.mode, l.delay, l.changed
 }
 
-// pass waits while the link is cut. It returns the link's delay, and false if
-// the link is broken or the connection is gone.
+// timing returns the link's delay and jitter.
+func (l *link) timing() (time.Duration, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.delay, l.jitter
+}
+
+// pass waits while the link is cut. It returns how late the next piece of
+// traffic is to be, and false if the link is broken or the connection is
+// gone.
 func (l *link) pass(done <-chan struct{}) (time.Duration, bool) {
 	for {
 		mode, delay, changed := l.state()
 		switch mode {
 		case linkOpen:
+			if _, jitter := l.timing(); jitter > 0 {
+				delay += time.Duration(rand.Int63n(int64(jitter) + 1))
+			}
 			return delay, true
 		case linkDrop:
 			return 0, false
@@ -134,28 +151,29 @@ func localAddr(port int) string {
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 }
 
+// The ports of the nodes and of the Network are taken from this range, at
+// random. It lies below the ports that Linux and macOS hand out to outgoing
+// connections: a node that is killed must find its ports free when it is
+// started again, and a port from the system's own range can be the source
+// port of somebody's connection by then.
+const (
+	firstPort = 10000
+	lastPort  = 32000
+)
+
 // reservePorts finds `count` consecutive free local ports and returns the
 // first one together with listeners that hold all of them.
 func reservePorts(count int) (int, []net.Listener, error) {
 	var lastErr error
-	for attempt := 0; attempt < 100; attempt++ {
-		first, err := net.Listen("tcp", localAddr(0))
-		if err != nil {
-			return 0, nil, err
-		}
-		base := first.Addr().(*net.TCPAddr).Port
-		listeners := []net.Listener{first}
-		for i := 1; i < count; i++ {
+	for attempt := 0; attempt < 200; attempt++ {
+		base := firstPort + rand.Intn(lastPort-firstPort-count)
+		var listeners []net.Listener
+		var err error
+		for i := 0; i < count && err == nil; i++ {
 			var next net.Listener
-			if base+i > 65535 {
-				err = fmt.Errorf("port %d is out of range", base+i)
-			} else {
-				next, err = net.Listen("tcp", localAddr(base+i))
+			if next, err = net.Listen("tcp", localAddr(base+i)); err == nil {
+				listeners = append(listeners, next)
 			}
-			if err != nil {
-				break
-			}
-			listeners = append(listeners, next)
 		}
 		if err == nil {
 			return base, listeners, nil
@@ -231,16 +249,16 @@ func (n *Network) link(from, to int) *link {
 // Cut holds back the traffic from one node to another until Heal.
 func (n *Network) Cut(from, to int) {
 	l := n.link(from, to)
-	_, delay, _ := l.state()
-	l.set(linkCut, delay)
+	delay, jitter := l.timing()
+	l.set(linkCut, delay, jitter)
 }
 
 // Drop breaks the link from one node to another until Heal, and with it
 // every connection between the two.
 func (n *Network) Drop(from, to int) {
 	l := n.link(from, to)
-	_, delay, _ := l.state()
-	l.set(linkDrop, delay)
+	delay, jitter := l.timing()
+	l.set(linkDrop, delay, jitter)
 	n.mu.Lock()
 	var broken []*proxyConn
 	for c := range n.conns {
@@ -255,22 +273,23 @@ func (n *Network) Drop(from, to int) {
 }
 
 // Delay makes the traffic from one node to another arrive late by at least
-// the given time, until Heal. It does not end a Cut or a Drop.
-func (n *Network) Delay(from, to int, delay time.Duration) {
+// the given time, and each piece of it by a random time up to `jitter` more,
+// until Heal. It does not end a Cut or a Drop.
+func (n *Network) Delay(from, to int, delay, jitter time.Duration) {
 	l := n.link(from, to)
 	mode, _, _ := l.state()
-	l.set(mode, delay)
+	l.set(mode, delay, jitter)
 }
 
 // Heal lets the traffic from one node to another pass again, undelayed.
 func (n *Network) Heal(from, to int) {
-	n.link(from, to).set(linkOpen, 0)
+	n.link(from, to).set(linkOpen, 0, 0)
 }
 
 // HealAll heals every link.
 func (n *Network) HealAll() {
 	for _, l := range n.links {
-		l.set(linkOpen, 0)
+		l.set(linkOpen, 0, 0)
 	}
 }
 

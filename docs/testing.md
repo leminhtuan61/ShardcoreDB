@@ -74,16 +74,16 @@ another `--threads` or `--cluster-id` stops with both values in its message whil
 others go on, keys with a deadline go on every node of a cluster that gets no commands and
 are gone on the node that leads next, and a full leader answers `-OOM` while the node that
 leads after it holds every acknowledged write and is as full. `make check-linux` also runs a go-redis client against three nodes whose
-leader it kills (`crates/shardcoredb/tests/clients/run.sh --cluster`). The
-[linearizability test](../linearizability/README.md) runs against three real nodes with
-`-nodes 3`; it is not part of `make check`.
+leader it kills (`crates/shardcoredb/tests/clients/run.sh --cluster`), and ends with a
+short campaign of the [linearizability test](../linearizability/README.md) against three
+real nodes ([below](#linearizability-campaigns-against-a-cluster)).
 
 The workspace builds everywhere, but the server and its integration tests need Linux. On
 other hosts `make check` covers only the portable parts; run the full set in the development
 container (see [`docker/dev/`](../docker/dev/README.md)):
 
 ```sh
-make check-linux   # make check, plus redis-cli and go-redis against the server, in the container
+make check-linux   # make check, redis-cli and go-redis against the server, and the short campaign, in the container
 ```
 
 ## Differential test against Redis
@@ -287,6 +287,85 @@ panics when the leader tells the member to commit an entry it no longer holds, a
 a committed entry is lost and the checks report it. `one_seed` knows the two runs as
 `corruption` and `corruption-unguarded`.
 
+## Linearizability campaigns against a cluster
+
+The [linearizability test](../linearizability/README.md) starts three real nodes that reach
+each other through the test program, lets clients work on a few keys while faults are
+injected, and checks the recorded history. `linearizability/campaign.sh` repeats that under
+one mix of faults, with one, two and four threads per node and four workloads in turn
+(single-key commands, `MGET`/`MSET`/`DEL` across shards, counters, keys with a time to
+live):
+
+```sh
+linearizability/campaign.sh -mix kill-leader     # 30 runs of 60 s; see the README for the mixes
+linearizability/campaign.sh -short               # 4 runs of 15 s under every fault, about 75 s
+```
+
+The faults are slow links (latency and jitter), partitions in one direction, the leader
+node cut off, partitions that come and go, the leader node killed, two of three nodes
+killed at once, the leader node stopped for longer than an election takes, wall clocks
+stepped by seconds, and nodes that come back behind the logs of the others and are sent a
+snapshot (`--raft-snapshot-bytes 16384`). For the stepped clocks the server has an offset
+for tests: built with the `replication` feature and started with
+`SHARDCOREDB_TEST_CLOCK_OFFSET_FILE` naming a file, it adds the number of milliseconds in
+the file to its wall clock (`crates/shardcoredb/tests/test_clock.rs`).
+
+`make check-linux` runs the short campaign with `-refused-may-apply`, because of the
+finding below.
+
+### What the campaigns have found
+
+One campaign ran three nodes on one arm64 machine in the development container, with a
+release build, 30 times for 60 seconds under each mix:
+
+- Nine mixes at commit 56be2c3 with the clock offset, before the nodes of a cluster took
+  snapshots: 270 runs, 20.4 million operations, 4394 faults. 262 runs passed. The 8 that
+  failed all had the `multikey` workload and two or four threads per node, under the mixes
+  `asymmetric`, `leader-partition`, `flap` and `all`.
+- The mix `snapshot` at commit e626112, with nodes killed and cut off for seconds while
+  every shard snapshots after 16 KiB of log: 30 runs, 1.9 million operations, 439 faults,
+  20124 snapshots written with the log cut behind them, 351 snapshots sent to a node that
+  was behind the logs of the others, 291 of them taken in before the next fault. 28 runs
+  passed; the 2 that failed had the `multikey` workload and two threads per node.
+
+All 10 failures have the one reason below, and their histories pass once it is allowed
+for. Nothing else was found: not under slow links, kills of the leader node or of a
+majority, a leader node stopped for longer than an election, stepped clocks, or catching
+up by snapshot; not with the `register`, `counter` and `expiry` workloads; not with one
+thread per node, where every key is in the same shard.
+
+**A command on several keys that is answered with an error can have been applied to some
+of its keys.** `MSET` and `DEL` with keys in several shards are refused as a whole when the
+node knows that it does not serve one of the shards. When a shard loses its place as the
+leader while the command is under way, the part for that shard is refused after the parts
+for the other shards were taken into their logs, and the client gets the error of the
+refused part: `-TRYAGAIN The shard of the key has no leader that serves it right now;
+nothing was done, try again`, or the `-READONLY` reply. The other parts are committed all
+the same. A client that takes the error at its word sees values it believes were never
+written, or keys gone that it believes are there; taken per key, the history is no longer
+linearizable. [Configuration](configuration.md#a-cluster-of-nodes) describes the case; the text of
+the reply contradicts it.
+
+The smallest history that shows it, from a run with two threads per node in which the
+leader node was cut off from the others for 1.1 s (seed 1798548853797946838; times in
+seconds since the start of the run, the partition lasted from 8.009 to 9.102):
+
+```
+8.996 - 9.129  client 25, node 1   MSET key:3 1004034 key:0 1004035 key:4 1004036   -TRYAGAIN ... nothing was done, try again
+9.162 - 9.163  client 24, node 1   MGET key:0 key:4                                  nil, 1004036
+```
+
+To see it again (it came up in 4 of 12 runs of 20 to 30 seconds, so it can take a few
+runs; the output names the refused command and the read that returned its value):
+
+```sh
+linearizability/run.sh -nodes 3 -node-threads 2 -workload multikey -keys 6 \
+    -nemesis partition-leader -duration 30s -recovery 20s
+```
+
+With `-refused-may-apply` the test takes such a command for one whose outcome is unknown,
+and the same histories pass: nothing else is wrong in them.
+
 ## What is tested
 
 Each layer of the server has its own kind of test. Status labels are defined in
@@ -302,6 +381,7 @@ Each layer of the server has its own kind of test. Status labels are defined in
 | Memory limit | Engine: a log with a limit refuses writes when it is full of live data and takes them again after deletes; large items count; a refused write succeeds once the cleaner has released a segment. Server: bursts of overwrites from several connections against a small limit must all succeed (the cleaner runs on demand); a server full of live data refuses writes with `-OOM`, keeps serving reads and takes writes again after deletes; a limit that is too small is a startup error | Implemented |
 | Multi-core | A deterministic simulation of several dispatchers with a seeded scheduler, and tests against the real server: random pipelines mixing local, cross-shard and multi-key commands from concurrent connections, compared reply by reply with a model, over many seeds and thread counts (including 16 threads, more than the cores of the CI machine, pinned and not); pipelines, multi-key commands, `DBSIZE`, `INFO` and a snapshot with a restart over 16 shards; clients disconnecting with results pending; signals; the SPSC ring under Miri with several schedules | Implemented |
 | Replication (not yet part of the server) | Unit tests of the per-shard driver on hand-driven nodes. A deterministic simulation of a group of replicas that runs that driver: the consensus protocol, write-ahead log, recovery, peer handshake and frames and request queue as they are, on simulated clocks, disks (lost unsynced data, torn writes, renames lost without a directory sync) and network (delay, loss, duplication, partitions), under crashes, power losses, stalls, clock jumps and disks that fail, write short and cannot be read, with one or several shards per node and their leaders kept on one node. Election safety, log matching, commit safety, leader completeness and state machine safety are checked for every shard after every step, convergence and the linearizability of the client history at the end. Log compaction and catching a member up with a snapshot run in most seeds, with the state of every store compared across replicas at every index, also after it was loaded from a snapshot. Bits flipped in a log file before its last sync mark: the member refuses to start and the others violate nothing; from the last sync mark on is the stated limit ([above](#flipped-bits-in-a-log-file)). Bounded apply, apply held by the owner, entries of the time alone and logs synced late run in part of the seeds, with every vote looked for on the disk when it is said; replicas with one rule left out show that the checks fire | Implemented |
+| Cluster of nodes | Black box: three server processes whose links go through the linearizability test program, under slow links, partitions (also in one direction, of the leader node, and coming and going), kills of the leader node and of a majority, a leader node stopped for longer than an election, stepped clocks, and nodes caught up by a snapshot; clients on single keys, on several shards at once, on counters and on keys with a time to live; every key's history checked for linearizability, counters for lost and doubled increments, refused commands for effects. One finding is open ([above](#what-the-campaigns-have-found)) | Implemented |
 | Hot keys | Unit tests of the sketch (a key read far more than others is found; uniform reads over 250,000 keys promote nothing) and of the rounds that hold a write's reply. Dispatcher tests with hand-overs in a chosen order: a read from a copy needs no round trip; a write is answered only once every copy has it, while a thread that has not seen it may still return the old value; a pipelined read behind a write or a read of the same connection goes to the owner; `DEL`, `PEXPIRE` and a deadline closer than the margin reach the copies; `MSET` and `DEL` over several shards and `MSET` on the owner's shard alone are answered after the copies have the result; a key with a hash tag is copied and written through the shard of its tag; a key read no more loses its copies; copies are not counted by `DBSIZE`. A randomized dispatcher test: one write at a time from random threads, reads from every thread, batches handed over in random order, over 200 seeds; no read dispatched after a write was answered returns an older value, and no reader sees a value go back. The multi-core simulation runs every interleaving a second time with copies made after three reads. Against the server: the same property with readers in pipelines on 4 threads while 2,000 writes come from every thread; `DEL`, `PEXPIRE`, `SET ... PX`, `PERSIST` and `INCR` of hot keys seen on every thread; a snapshot after writes to hot keys restores each key once with its last value; `--hot-keys off` | Implemented |
 | Semantics | Differential test: the same seeded random command stream on a pinned Redis and on ShardcoreDB with 4 threads, every reply compared; run in CI with a fresh seed each time | Implemented |
 | Snapshot | Engine: random writes, deletes, expiry changes, sweeps, cleaner steps and snapshot steps interleaved over many seeds, the loaded snapshot compared with the model as it was when the snapshot began; a bound on the engine's extra memory during a snapshot. Server: connections writing during `BGSAVE` on several thread counts, restart (also with a different thread count), comparison with a model per connection; the server killed in the middle of a snapshot; heavy writes during a snapshot. Files: truncation at every length and a flipped bit at every position are detected; wrong version and missing files are startup errors | Implemented |
