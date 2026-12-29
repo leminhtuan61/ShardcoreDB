@@ -64,8 +64,9 @@ linearizability/results/harness -check linearizability/results/history.jsonl
 linearizability/run.sh -nodes 3 -nemesis partition,kill,pause -duration 1m
 ```
 
-The server has no replicated mode yet, so today this works only against the stand-in that
-the tests use (see [Tests](#tests)).
+`run.sh` builds the server with its `replication` feature when `-nodes` is given. The
+election timeouts of the server's defaults are a second or more, so give the cluster time
+to get going again: `-recovery 15s`.
 
 - **Nodes.** Every node is a process of its own, numbered from 1, with a directory
   `results/node-<id>/` that holds its log (`server.log`) and its data directory (`data/`,
@@ -215,9 +216,10 @@ Replies are written as `nil` (no value), `$text` (a value), `+text` (a status), 
 
 ## Limits
 
-- The cluster mode has only met the stand-in. What the real replicated server needs beyond
-  the options above (start order, time to the first election, how it reports a node that is
-  not ready) is not known yet.
+- Against the real server the cluster mode has run with three nodes of two threads each.
+  The server takes no snapshots yet, so a node that is killed always catches up from the
+  logs of the others, and the commands of the test set no deadlines, so expiry is not
+  exercised.
 - One fault at a time, and `kill` and `pause` hit one node at a time, so a majority is
   never down at once.
 - A random run finds a fault only if the fault's moment comes up. In a handful of runs of

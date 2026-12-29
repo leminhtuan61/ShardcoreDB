@@ -24,6 +24,10 @@ use std::time::Duration;
 mod meta;
 #[cfg(feature = "replication")]
 pub use meta::{NodeMeta, Opened};
+#[cfg(feature = "replication")]
+mod status;
+#[cfg(feature = "replication")]
+pub use status::{NodeStatus, ShardFigures};
 
 /// Name of the file in the data directory.
 pub const META_NAME: &str = "node.meta";

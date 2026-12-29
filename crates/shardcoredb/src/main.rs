@@ -53,18 +53,22 @@ Options:
                                  queues, if the kernel cannot allocate the preferred
                                  size; use it when measuring performance
 
-Replication (a single node for now: --peers names this node alone, and the
-server then keeps every shard in a log in the data directory, answers a write
-once the log is synced, snapshots each shard on its own to cut its log short,
-and restores the shards from their snapshots and logs when it starts. With
-more nodes in --peers the server checks these options and the data directory,
-and then refuses to run. A build without the 'replication' feature refuses
---peers without checking. --max-memory cannot be used with --peers yet):
+Replication (--peers names every node of the cluster, this one included. The
+server keeps every shard in a log in the data directory, replicates it to the
+other nodes, answers a write once a majority of the nodes has it in its log,
+snapshots each shard on its own to cut its log short, and restores the shards
+from their snapshots and logs when it starts. A node that is too far behind
+for the logs of the others is sent a snapshot. One node serves clients at a
+time; the others answer -READONLY with the id of that node, or -TRYAGAIN
+while they know none. With --peers naming this node alone it is a cluster of
+one. A build without the 'replication' feature refuses --peers.
+--max-memory cannot be used with --peers yet):
       --peers <ID>=<HOST>:<PORT>,...
                                  Every node of the cluster, this one included, each
                                  with the first port of its peer port range: thread i
-                                 of a node listens for the other nodes on PORT + i.
-                                 Giving this option turns replication on
+                                 of a node listens for the other nodes on PORT + i,
+                                 on the address of --bind. Giving this option turns
+                                 replication on
       --node-id <N>              This node's id among --peers, 1 or higher
       --cluster-id <ID>          A number all nodes of one cluster share
       --data-dir <DIR>           Directory for the logs and snapshots of a replicated

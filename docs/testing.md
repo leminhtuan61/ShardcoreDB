@@ -44,6 +44,28 @@ time it is about to start the file operation of that name (`snapshot-syncdir`,
 signal from outside does not hit the moment between two file operations on purpose. The
 variable has no effect unless it is set, and is not an option of the server.
 
+`crates/shardcoredb/tests/replicated_transfer.rs` is about snapshots that travel between
+three nodes: a node that was down while the other two wrote more than their logs keep is
+sent the snapshot of each shard, and is then made the only node that has the newest
+writes, so that everything read afterwards is read from what it was sent. The same with
+that node ending itself while a snapshot arrives, before its file is synced, before it is
+renamed, between the rename and the sync of the directory, and before its log has the
+mark of the snapshot (`install-chunk`, `install-sync`, `install-rename`,
+`install-syncdir`, `log-cut-create`), and with the leader ending itself in the middle of
+sending (`send-chunk`).
+
+`crates/shardcoredb/tests/replicated_cluster.rs` starts three server processes on one host
+as one cluster: what was written on the leader is there on the node that leads after the
+leader is killed, a node that was down catches up from the logs of the others (shown by
+killing the node that never was down), a node that does not lead answers `-READONLY` with
+the leader's id and one that knows no leader `-TRYAGAIN`, for a command on several shards
+as a whole, `HELLO` and `INFO replication` say what the node is, and a node started with
+another `--threads` or `--cluster-id` stops with both values in its message while the
+others go on. `make check-linux` also runs a go-redis client against three nodes whose
+leader it kills (`crates/shardcoredb/tests/clients/run.sh --cluster`). The
+[linearizability test](../linearizability/README.md) runs against three real nodes with
+`-nodes 3`; it is not part of `make check`.
+
 The workspace builds everywhere, but the server and its integration tests need Linux. On
 other hosts `make check` covers only the portable parts; run the full set in the development
 container (see [`docker/dev/`](../docker/dev/README.md)):

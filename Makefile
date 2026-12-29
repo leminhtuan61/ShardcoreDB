@@ -28,8 +28,10 @@ check:
 
 # The same checks inside the Linux development container, where the server and
 # its integration tests can run, followed by redis-cli and go-redis against the
-# server, and against the server as a single replicated node. Needs Docker; see
+# server, against the server as a single replicated node, and go-redis against
+# a cluster of three nodes whose leader is killed. Needs Docker; see
 # docker/dev/README.md.
 check-linux:
 	docker/dev/run.sh sh -c 'make check && crates/shardcoredb/tests/clients/run.sh \
-		&& crates/shardcoredb/tests/clients/run.sh --replicated'
+		&& crates/shardcoredb/tests/clients/run.sh --replicated \
+		&& crates/shardcoredb/tests/clients/run.sh --cluster'

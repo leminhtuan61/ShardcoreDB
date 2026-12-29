@@ -74,9 +74,11 @@
 
 use std::io;
 
+use shardcoredb_storage::Engine;
+
 use super::{JOB_SHARD, Shard};
 use crate::filejob::{Job, Step, c_name};
-use crate::shardsnap::{Mark, SnapshotSlot, SnapshotSlots, file_name};
+use crate::shardsnap::{Mark, SnapshotSlot, SnapshotSlots, file_name, position_of};
 use crate::snapshot::{ShardFile, TMP_SUFFIX};
 
 /// A snapshot of the shard that is durable.
@@ -134,6 +136,9 @@ pub(super) struct Own {
     /// The generation of a snapshot of every shard (`BGSAVE`, `SAVE`) that
     /// this shard was asked to take part in, until the owner takes it.
     asked: Option<u64>,
+    /// The store is being filled from a snapshot of another node: nothing
+    /// else changes it.
+    loading: bool,
 }
 
 impl Own {
@@ -163,6 +168,7 @@ impl Shard {
             clearing: false,
             ended: None,
             asked: None,
+            loading: false,
         }));
     }
 
@@ -206,10 +212,91 @@ impl Shard {
     /// `true` while a shard that snapshots on its own has more waiting for
     /// the disk than it may: nothing that changes the store is to run.
     pub(super) fn own_backlog_over(&self) -> bool {
-        self.own.is_some()
-            && self
-                .snapshot_backlog()
-                .is_some_and(|(waiting, limit)| waiting > limit)
+        self.own.as_deref().is_some_and(|own| own.loading)
+            || (self.own.is_some()
+                && self
+                    .snapshot_backlog()
+                    .is_some_and(|(waiting, limit)| waiting > limit))
+    }
+
+    /// The name of the shard's snapshot file that ends at the log entry
+    /// `index`, if the shard has one.
+    pub fn own_snapshot_file(&self, index: u64) -> Option<&str> {
+        let ends_there = |name: &&String| position_of(name).is_some_and(|at| at.0 == index);
+        let own = self.own.as_deref()?;
+        own.files.iter().find(ends_there).map(String::as_str)
+    }
+
+    /// Gives up the snapshot that the shard is writing, if any, so that
+    /// its store can be replaced. `true` once nothing of a snapshot is
+    /// under way: giving one up takes until the request in the kernel has
+    /// completed and the outcome was taken
+    /// ([`take_own_snapshot`](Self::take_own_snapshot)), a few iterations
+    /// of the event loop.
+    pub fn give_up_own_snapshot(&mut self) -> bool {
+        let Some(own) = self.own.as_deref() else {
+            return true;
+        };
+        if self.saving.is_some() {
+            let job = &mut self.jobs[JOB_SHARD];
+            if job.error.is_none() {
+                job.error = Some(io::Error::other(
+                    "the store is replaced by a snapshot of another node",
+                ));
+            }
+            return false;
+        }
+        own.writing.is_none()
+            && !own.clearing
+            && own.ended.is_none()
+            && !self.engine.snapshot_active()
+    }
+
+    /// Replaces the store of the shard by `engine` and returns the one it
+    /// had. With `loading`, the store is about to be filled from a
+    /// snapshot of another node ([`loading_store`](Self::loading_store)):
+    /// until it is replaced again or the snapshot is kept
+    /// ([`own_snapshot_installed`](Self::own_snapshot_installed)), the
+    /// expiry sweep and the log cleaner leave it alone. Only when
+    /// [`give_up_own_snapshot`](Self::give_up_own_snapshot) has said that
+    /// no snapshot of the store is under way.
+    pub fn replace_store(&mut self, engine: Engine, loading: bool) -> Engine {
+        debug_assert!(self.saving.is_none() && !self.engine.snapshot_active());
+        if let Some(own) = self.own.as_deref_mut() {
+            own.loading = loading;
+        }
+        std::mem::replace(&mut self.engine, engine)
+    }
+
+    /// The store, for the keys of a snapshot of another node.
+    pub fn loading_store(&mut self) -> &mut Engine {
+        &mut self.engine
+    }
+
+    /// The store was filled from the snapshot file `name`, which another
+    /// node sent and which is durable in the shard's directory: the older
+    /// snapshot files of the shard are removed, as after a snapshot of
+    /// its own.
+    pub fn own_snapshot_installed(&mut self, name: String) {
+        let Some(own) = self.own.as_deref_mut() else {
+            return;
+        };
+        own.loading = false;
+        // If the shard is busy removing files, these go after its next
+        // snapshot.
+        if !own.clearing && self.jobs[JOB_SHARD].is_idle() {
+            let mut job = Job::default();
+            for old in own.files.drain(..).filter(|old| *old != name) {
+                job.steps.push_back(Step::Remove(c_name(&old)));
+            }
+            if !job.steps.is_empty() {
+                self.jobs.set(JOB_SHARD, job);
+                own.clearing = true;
+            }
+        }
+        if !own.files.contains(&name) {
+            own.files.push(name);
+        }
     }
 
     /// Names the file operation that the snapshot job of a shard that
@@ -1361,6 +1448,69 @@ mod tests {
         );
         assert_eq!(shard.take_committed(), Some(None));
         assert_eq!(names(&data.0, 0), Vec::<String>::new());
+    }
+
+    /// What the owner does to the store when another node sends a
+    /// snapshot of the shard.
+    #[test]
+    fn the_store_is_replaced_by_a_snapshot_that_another_node_sent() {
+        let data = TempDir::new("replaced");
+        let slots = SnapshotSlots::default();
+        let mut started = start(&data.0, 0, &slots);
+        let shard = &mut started.shard;
+        fill(shard, "a", 2_000, APPLIED);
+        snapshot(shard, 10);
+        assert_eq!(shard.own_snapshot_file(10), Some(name_of(10).as_str()));
+        assert_eq!(shard.own_snapshot_file(11), None);
+        assert!(shard.give_up_own_snapshot());
+
+        // In the middle of a snapshot of its own the shard cannot let go
+        // of its store at once: the snapshot is given up, which is
+        // reported like any failure, and what it has written is removed.
+        fill(shard, "b", 2_000, APPLIED);
+        shard.begin_own_snapshot(mark(20)).unwrap();
+        tick(shard);
+        assert!(shard.jobs[JOB_SHARD].current.is_some());
+        assert!(!shard.give_up_own_snapshot());
+        let ended = loop {
+            pump(shard, go);
+            tick(shard);
+            if let Some(ended) = shard.take_own_snapshot() {
+                break ended;
+            }
+        };
+        assert_eq!(ended.unwrap_err().mark, mark(20));
+        while !shard.give_up_own_snapshot() {
+            pump(shard, go);
+            tick(shard);
+        }
+        assert_eq!(slots.taken(), 0);
+        assert_eq!(names(&data.0, 0), [name_of(10)]);
+
+        // The store goes, and nothing but the snapshot that arrives fills
+        // the new one.
+        let old = shard.replace_store(Engine::new(), true);
+        assert_eq!((old.len(), shard.len()), (4_000, 0));
+        assert!(shard.own_backlog_over());
+        let options = SetOptions {
+            condition: SetCondition::Always,
+            expiry: SetExpiry::Never,
+        };
+        shard
+            .loading_store()
+            .set(b"sent", b"1", options, APPLIED)
+            .unwrap();
+        assert_eq!(shard.len(), 1);
+
+        // Once its file is kept, the files before it are removed.
+        fs::write(shard_dir(&data.0, 0).join(name_of(30)), b"kept").unwrap();
+        shard.own_snapshot_installed(name_of(30));
+        assert!(!shard.own_backlog_over());
+        assert_eq!(names(&data.0, 0), [name_of(10), name_of(30)]);
+        settle(shard);
+        assert_eq!(names(&data.0, 0), [name_of(30)]);
+        assert_eq!(shard.own_snapshot_file(30), Some(name_of(30).as_str()));
+        assert_eq!(shard.own_snapshot_file(10), None);
     }
 
     #[test]

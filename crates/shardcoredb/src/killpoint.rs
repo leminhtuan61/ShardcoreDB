@@ -30,6 +30,12 @@
 //!   (`remove`, `syncdir`);
 //! * `log-append-<operation>` and `log-start-<operation>`: the others of
 //!   the log.
+//! * `send-chunk`: a piece of a snapshot is about to be handed to the
+//!   shard's member for another node;
+//! * `install-chunk`, `install-sync`, `install-rename` and
+//!   `install-syncdir`: a piece of a snapshot that another node sends is
+//!   about to be written and loaded, and the file operations that make the
+//!   snapshot durable once it has arrived.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};

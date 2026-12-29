@@ -311,7 +311,7 @@ pub(crate) struct Setup {
     /// What the shards of a replicated server know of each other; `None`
     /// on a server that is not replicated.
     #[cfg(feature = "replication")]
-    pub view: Option<Arc<shardcoredb_replication::node::NodeView>>,
+    pub view: Option<Arc<crate::cluster::NodeStatus>>,
 }
 
 struct Conn {
@@ -680,7 +680,7 @@ impl Worker {
         {
             // Opens the shard from its log; what it then holds is what was
             // "loaded".
-            loaded.keys = worker.replicate(settings, view, restored)?;
+            loaded.keys = worker.replicate(settings, view, config.addr.ip(), restored)?;
         }
         Ok((worker, loaded))
     }
@@ -757,6 +757,10 @@ impl Worker {
                     OP_SEND => self.on_send(slot, result),
                     OP_WAKE => self.on_wake(result)?,
                     OP_CANCEL => self.on_cancel(slot, result),
+                    #[cfg(feature = "replication")]
+                    crate::peer::OP_PEER_ACCEPT..=crate::peer::OP_PEER_CONNECT => {
+                        self.on_peer((user_data, result, flags))?;
+                    }
                     // Completions of file operations (`OP_FILE`) are handled
                     // by the shard when they are reaped.
                     op => unreachable!("completion for unknown operation {op}"),
@@ -1441,6 +1445,12 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        // The connections to other nodes go before the ring their requests
+        // are on, which the dispatcher holds.
+        #[cfg(feature = "replication")]
+        {
+            self.replication = None;
+        }
         // The kernel may still read a buffer whose send is in flight: tearing
         // down the ring cancels requests asynchronously. Leak those buffers
         // rather than free memory the kernel can still touch.

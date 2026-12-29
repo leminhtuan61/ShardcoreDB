@@ -137,6 +137,18 @@ impl Server {
         Self::spawn(extra_args, Some(log))
     }
 
+    /// Like [`start_logging_to`](Self::start_logging_to) for a server whose
+    /// options say all there is to say, with the variables `envs` in its
+    /// environment.
+    pub fn start_logging_with(
+        extra_args: &[&str],
+        envs: &[(&str, &str)],
+        log: &Path,
+    ) -> Option<Self> {
+        let log = File::create(log).expect("create the log file");
+        Self::spawn_with(extra_args, Some(log), None, envs)
+    }
+
     fn spawn(extra_args: &[&str], log: Option<File>) -> Option<Self> {
         // What a replicated server refuses to be started with.
         let alone = |args: &[&str]| {

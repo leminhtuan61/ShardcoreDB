@@ -126,12 +126,12 @@ the thread of the connection would answer a read of `key` from a copy.
 
 ## Replication options
 
-*Status: a single node.* The nodes of a cluster cannot talk to each other yet. A server
-whose `--peers` names it alone runs as a **single replicated node** (see below). With more
-nodes in `--peers` the options are read and checked, and an existing data directory is
-compared with them; the server then **refuses to run**, with a message that says so, and
-writes nothing. It does not serve under the name of a cluster whose other nodes it cannot
-reach. Without `--peers` nothing here applies and the server starts as it always has.
+*Status: a cluster of nodes, with snapshots.* A server started with `--peers` is a node
+of a replicated cluster: every shard is kept in a write-ahead log that is replicated to
+the other nodes of `--peers` (see [A cluster of nodes](#a-cluster-of-nodes)). A server
+whose `--peers` names it alone is a cluster of one, a **single replicated node** (next
+section); what is said there about the log holds for every node of a larger cluster too.
+Without `--peers` nothing here applies and the server starts as it always has.
 
 ### A single replicated node
 
@@ -209,6 +209,85 @@ What is missing for now, each refused or said rather than done halfway:
   [soft limit](architecture.md#clients-that-do-not-read) pauses such a connection only once replies have come
   back, and the hard limit still closes it.
 
+### A cluster of nodes
+
+```sh
+shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcoredb \
+  --bind 10.0.0.1 --peers 1=10.0.0.1:7000,2=10.0.0.2:7000,3=10.0.0.3:7000
+```
+
+Every node is started with the same `--peers`, `--cluster-id` and `--threads`, and its own
+`--node-id` and data directory. What a node does on top of what a single replicated node
+does:
+
+- **Every shard is replicated on its own.** Thread `i` of a node keeps shard `i`, and talks
+  to thread `i` of every other node over connections of its own: it listens on the node's
+  peer port plus `i`, **on the address of `--bind`** (the default, `127.0.0.1`, is for nodes
+  on one machine), and of every two nodes the one with the lower id makes the connection.
+  A connection that fails is made again, after a wait that grows up to 16 ticks.
+- **A write is answered once a majority of the nodes has it in its log**, synced under
+  `--wal-sync always`, and the node has executed it. A cluster of three goes on through the
+  loss of one node; a node that cannot reach a majority answers neither writes nor reads.
+- **One node serves clients at a time.** Each shard elects its leader on its own, and the
+  nodes then bring the leaders of all shards to the node that leads shard 0, the *leader
+  node*. For a moment after an election the leaders can be on different nodes.
+- **A node that does not lead a shard says so**, for reads as for writes:
+  - `-READONLY Node 2 leads the shard of the key; ...` when another node leads the shard.
+    The reply names that node **by its id**, not by an address: `--peers` lists the ports
+    the nodes use among themselves, and a client port in it would have to be told to every
+    node and kept the same in every data directory. A client that knows the nodes by their
+    ids goes to the one named; one that does not tries the next node it knows.
+  - `-TRYAGAIN ...` while the node knows no leader for the shard that serves it: during an
+    election, on a leader that has lost touch with the majority, on a node that has just
+    started.
+
+  Both mean that nothing was done. A command with keys in several shards (`MGET`, `MSET`,
+  `DEL`, `EXISTS`) is refused as a whole, before any shard is handed its part, if one of
+  its shards is not served by the node. (A part can still be refused after the others were
+  taken, when leadership changes at that moment; the reply is then the error, and `DEL`
+  and `MSET` are safe to send again.) Commands without a key, `DBSIZE` and `INFO` are
+  answered by every node, from what that node holds.
+- **A write whose outcome the node cannot know closes the connection.** A leader that is
+  replaced while a write waits for the majority cannot tell whether the write will stand;
+  it sends no reply for it, and the client has to treat the write as it treats a timeout.
+- **`HELLO`** reports `role` `master` on the leader node and `replica` elsewhere, with
+  `node_id` and `leader_node_id` (0 while none is known). **`INFO replication`** (also part
+  of `INFO` without arguments) has `role` (`master` or `slave`), `node_id`,
+  `leader_node_id`, `cluster_nodes`, `shards_led`, `shards_served`, one line per shard
+  (`shard_0:role=leader,serving=1,leader=1,term=3,commit=120,applied=120,peers_connected=2`),
+  `peer_frames_dropped`, and what the members of the shards have counted, added up over
+  the shards, as `raft_*` lines. The per-shard figures are those of the last tick.
+- **A node that is set up differently is refused.** Nodes compare their cluster id, their
+  number of threads, the rule that assigns keys to shards and the snapshot format when they
+  connect. A node that finds a difference closes the connection and writes the difference
+  to its error output, with its own value and the other node's. A node that has not been
+  accepted by any other node since it started then stops with that message: it takes
+  itself for the one that is set up wrongly. Of two nodes that meet first and differ, both
+  stop.
+- **A node that was down catches up from the logs of the others** when it starts again;
+  until it has heard from a leader it executes nothing of its own log and answers
+  `-TRYAGAIN`.
+- **A node that is too far behind for the logs is sent a snapshot.** Every node snapshots
+  its shards and cuts their logs short on its own (see
+  [A single replicated node](#a-single-replicated-node)), so the leader may no longer have
+  the entries that a node needs which was down for long, or which starts with an empty
+  data directory. It then sends that node the snapshot file of the shard, in pieces of
+  256 KiB between its other messages and only as fast as the node takes them. The node
+  gives up its store for the shard when the first piece arrives, loads the keys as the
+  pieces come, and goes on from the snapshot once its file is on the disk (synced,
+  renamed, directory synced; that part runs on a thread of its own, so the shard's thread
+  does not wait for the disk). Its older snapshot and log stay until then: a node that
+  goes down in the middle starts from what it had and is sent the snapshot again, and a
+  leader that goes down in the middle sends it again when it is back. A snapshot that
+  does not arrive whole, or is not this shard's, is dropped and asked for again.
+  `raft_snapshots_sent`, `raft_sends_failed`, `raft_loads_begun`, `raft_loads_done` and
+  `raft_loads_failed` of `INFO replication` count them. The pieces a leader sends are
+  read from the file with a read that blocks, one piece per iteration of the thread.
+- **Expiry is not yet the same on every node.** Each node still removes expired keys by
+  its own clock. A key with a deadline can therefore be gone on one node and still there
+  on another for a moment around its deadline, and a change of leader at that moment can
+  show the difference. Keys without a deadline are not affected.
+
 **The default build does not include the replication crate.** The server is built without
 it unless the `replication` feature is on:
 
@@ -224,7 +303,7 @@ without it.
 
 | Option | Meaning |
 |---|---|
-| `--peers ID=HOST:PORT,...` | Every node of the cluster, this one included. `HOST` is a host name or an IP address (an IPv6 address in brackets: `2=[::1]:7000`). `PORT` is the first port of the node's peer port range: thread `i` of a node listens for the other nodes on `PORT + i` |
+| `--peers ID=HOST:PORT,...` | Every node of the cluster, this one included. `HOST` is a host name or an IP address (an IPv6 address in brackets: `2=[::1]:7000`). `PORT` is the first port of the node's peer port range: thread `i` of a node listens for the other nodes on `PORT + i`, on the address of `--bind`. Host names are looked up once, when the server starts |
 | `--node-id N` | This node's id, 1 or higher; one of the ids of `--peers`. Required with `--peers` |
 | `--cluster-id ID` | A number that all nodes of one cluster share, and that tells it apart from another cluster. Required with `--peers` |
 | `--data-dir DIR` | Directory for the logs and snapshots of the node; created if it does not exist. Required with `--peers`. `--snapshot-dir` is refused together with `--peers` |
@@ -265,8 +344,8 @@ the list of peers, closed by a checksum. The file is written under the name `nod
 synced and renamed, so a server that dies while writing it leaves a directory that the next
 start treats as new.
 
-A start that is refused because a cluster of several nodes is not available yet does not
-write the file, and leaves a directory without one as it is. A `node.meta` that is there is compared with
+A start that is refused does not write the file, and leaves a directory without one as it
+is. A `node.meta` that is there is compared with
 the command line and the build on every start:
 
 - **Any difference refuses the start**, with a message that names every value that differs,
