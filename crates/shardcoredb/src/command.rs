@@ -3,7 +3,7 @@
 //! Supported commands:
 //!
 //! - strings: `GET`, `MGET`, `SET` (with `NX`/`XX`, `EX`/`PX`/`EXAT`/`PXAT`
-//!   and `KEEPTTL`), `SETEX`, `PSETEX`, `DEL`, `EXISTS`;
+//!   and `KEEPTTL`), `SETEX`, `PSETEX`, `MSET`, `MSETNX`, `DEL`, `EXISTS`;
 //! - counters: `INCR`, `DECR`, `INCRBY`, `DECRBY`;
 //! - expiry: `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT` (with
 //!   `NX`/`XX`/`GT`/`LT`), `TTL`, `PTTL`, `PERSIST`;
@@ -38,7 +38,7 @@ use shardcoredb_storage::{
 const SYNTAX: &str = "ERR syntax error";
 
 /// The error reply for a write the store refused.
-fn store_error(out: &mut Vec<u8>, error: StoreError) {
+pub(crate) fn store_error(out: &mut Vec<u8>, error: StoreError) {
     match error {
         // The prefix Redis uses when it is out of memory, which clients
         // recognise.
@@ -57,6 +57,8 @@ pub(crate) enum Command {
     Psetex,
     Del,
     Mget,
+    Mset,
+    Msetnx,
     Exists,
     Incr,
     Decr,
@@ -83,8 +85,12 @@ pub(crate) enum Routing {
     Anywhere,
     /// Executed as a whole by the shard that owns the first argument.
     Key,
-    /// Every argument is a key and is handled by the shard that owns it.
+    /// Every argument is a key (`MSET`: every other argument, each followed
+    /// by its value) and is handled by the shard that owns it.
     EachKey,
+    /// Several keys that must all belong to one shard, which executes the
+    /// command as a whole (`MSETNX`).
+    OneShard,
 }
 
 impl Command {
@@ -101,6 +107,8 @@ impl Command {
             b"PSETEX" => Self::Psetex,
             b"DEL" => Self::Del,
             b"MGET" => Self::Mget,
+            b"MSET" => Self::Mset,
+            b"MSETNX" => Self::Msetnx,
             b"EXISTS" => Self::Exists,
             b"INCR" => Self::Incr,
             b"DECR" => Self::Decr,
@@ -130,6 +138,8 @@ impl Command {
             Self::Psetex => "psetex",
             Self::Del => "del",
             Self::Mget => "mget",
+            Self::Mset => "mset",
+            Self::Msetnx => "msetnx",
             Self::Exists => "exists",
             Self::Incr => "incr",
             Self::Decr => "decr",
@@ -162,6 +172,8 @@ impl Command {
                 args >= 3
             }
             Self::Del | Self::Mget | Self::Exists => args >= 2,
+            // Pairs of key and value.
+            Self::Mset | Self::Msetnx => args >= 3 && args % 2 == 1,
             Self::Ping => args <= 2,
             Self::Client => args >= 2,
             Self::Hello | Self::Introspect => true,
@@ -178,6 +190,8 @@ impl Command {
         match self {
             Self::Ping | Self::Hello | Self::Introspect | Self::Client => Routing::Anywhere,
             Self::Del | Self::Mget | Self::Exists if args > 2 => Routing::EachKey,
+            Self::Mset if args > 3 => Routing::EachKey,
+            Self::Msetnx if args > 3 => Routing::OneShard,
             _ => Routing::Key,
         }
     }
@@ -262,6 +276,28 @@ impl<S: ShardStore> Engine<S> {
                 for key in request.args().skip(1) {
                     self.mget_element(key, out);
                 }
+            }
+            Command::Mset => {
+                let mut args = request.args().skip(1);
+                while let (Some(key), Some(value)) = (args.next(), args.next()) {
+                    if let Err(error) = self.mset_pair(key, value) {
+                        return store_error(out, error);
+                    }
+                }
+                encode::simple_string(out, "OK");
+            }
+            Command::Msetnx => {
+                let mut keys = request.args().skip(1).step_by(2);
+                if keys.any(|key| self.exists_key(key)) {
+                    return encode::integer(out, 0);
+                }
+                let mut args = request.args().skip(1);
+                while let (Some(key), Some(value)) = (args.next(), args.next()) {
+                    if let Err(error) = self.mset_pair(key, value) {
+                        return store_error(out, error);
+                    }
+                }
+                encode::integer(out, 1);
             }
             Command::Exists => {
                 let found = request
@@ -421,6 +457,14 @@ impl<S: ShardStore> Engine<S> {
     /// `DEL`.
     pub fn del_key(&mut self, key: &[u8]) -> bool {
         self.store.del(key, self.now_ms)
+    }
+
+    /// Stores `value` at `key` without a deadline, whatever was there: one
+    /// pair of an `MSET`.
+    pub fn mset_pair(&mut self, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+        self.store
+            .set(key, value, SetOptions::new(), self.now_ms)
+            .map(|_| ())
     }
 
     /// `true` if `key` exists. This is one key's share of an `EXISTS`.
@@ -1445,6 +1489,62 @@ mod tests {
         assert_eq!(Command::Exists.routing(3), Routing::EachKey);
         assert_eq!(Command::Mget.routing(1), Routing::Anywhere);
         assert_eq!(Command::Ping.routing(2), Routing::Anywhere);
+        assert_eq!(Command::parse(b"msetnx"), Some(Command::Msetnx));
+        assert_eq!(Command::Mset.routing(3), Routing::Key);
+        assert_eq!(Command::Mset.routing(5), Routing::EachKey);
+        assert_eq!(Command::Mset.routing(4), Routing::Anywhere);
+        assert_eq!(Command::Msetnx.routing(3), Routing::Key);
+        assert_eq!(Command::Msetnx.routing(5), Routing::OneShard);
+        assert_eq!(Command::Msetnx.routing(2), Routing::Anywhere);
+    }
+
+    #[test]
+    fn mset_stores_every_pair_and_drops_deadlines() {
+        let mut e = engine();
+        assert_eq!(
+            run(&mut e, &[b"SET", b"a", b"old", b"EX", b"100"]),
+            "+OK\r\n"
+        );
+        assert_eq!(
+            run(&mut e, &[b"MSET", b"a", b"1", b"b", b"2", b"a", b"3"]),
+            "+OK\r\n"
+        );
+        // The last value of a repeated key counts; the deadline is gone.
+        assert_eq!(
+            run(&mut e, &[b"MGET", b"a", b"b"]),
+            "*2\r\n$1\r\n3\r\n$1\r\n2\r\n"
+        );
+        assert_eq!(run(&mut e, &[b"TTL", b"a"]), ":-1\r\n");
+        for argv in [
+            &[&b"MSET"[..]][..],
+            &[b"MSET", b"a"],
+            &[b"mset", b"a", b"1", b"b"],
+        ] {
+            assert_eq!(
+                run(&mut e, argv),
+                "-ERR wrong number of arguments for 'mset' command\r\n"
+            );
+        }
+    }
+
+    #[test]
+    fn msetnx_stores_all_pairs_or_none() {
+        let mut e = engine();
+        assert_eq!(run(&mut e, &[b"MSETNX", b"a", b"1", b"b", b"2"]), ":1\r\n");
+        assert_eq!(run(&mut e, &[b"MSETNX", b"c", b"3", b"b", b"x"]), ":0\r\n");
+        assert_eq!(
+            run(&mut e, &[b"MGET", b"a", b"b", b"c"]),
+            "*3\r\n$1\r\n1\r\n$1\r\n2\r\n$-1\r\n"
+        );
+        // A key that has run out does not count as present.
+        assert_eq!(run(&mut e, &[b"SET", b"t", b"v", b"PX", b"10"]), "+OK\r\n");
+        e.set_now_ms(NOW + 11);
+        assert_eq!(run(&mut e, &[b"MSETNX", b"t", b"1", b"t", b"2"]), ":1\r\n");
+        assert_eq!(run(&mut e, &[b"GET", b"t"]), "$1\r\n2\r\n");
+        assert_eq!(
+            run(&mut e, &[b"MSETNX", b"t", b"1", b"u"]),
+            "-ERR wrong number of arguments for 'msetnx' command\r\n"
+        );
     }
 
     #[test]

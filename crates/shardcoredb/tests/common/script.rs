@@ -134,6 +134,23 @@ impl Model {
         }
     }
 
+    /// `MSET key value [key value ...]`.
+    pub fn mset(&mut self, pairs: &[(&[u8], &[u8])]) -> Vec<u8> {
+        for (key, value) in pairs {
+            self.set(key, value);
+        }
+        OK.to_vec()
+    }
+
+    /// `MSETNX key value [key value ...]`.
+    pub fn msetnx(&mut self, pairs: &[(&[u8], &[u8])]) -> Vec<u8> {
+        if pairs.iter().any(|(key, _)| self.map.contains_key(*key)) {
+            return integer(0);
+        }
+        self.mset(pairs);
+        integer(1)
+    }
+
     pub fn del(&mut self, keys: &[&[u8]]) -> Vec<u8> {
         let removed = keys
             .iter()
@@ -219,14 +236,25 @@ pub struct Script {
     pub model: Model,
 }
 
+/// The name of key `n` of a script whose keys are named after `tag`:
+/// `<tag>:<n>`, and for every third key `{<tag>}:<n>`. The keys of the second
+/// kind share a hash tag and are therefore all on one shard.
+pub fn key_name(tag: &str, n: usize) -> Vec<u8> {
+    if n % 3 == 2 {
+        format!("{{{tag}}}:{n}").into_bytes()
+    } else {
+        format!("{tag}:{n}").into_bytes()
+    }
+}
+
 impl Script {
-    /// Generates `len` commands on `keys` keys named `<tag>:<n>`. With few
-    /// keys and several shards, almost every multi-key command spans shards
-    /// and commands on the same key follow each other closely.
+    /// Generates `len` commands on `keys` keys named by [`key_name`]. With
+    /// few keys and several shards, almost every multi-key command spans
+    /// shards and commands on the same key follow each other closely.
     pub fn generate(rng: &mut Rng, tag: &str, keys: usize, len: usize) -> Self {
-        let names: Vec<Vec<u8>> = (0..keys)
-            .map(|n| format!("{tag}:{n}").into_bytes())
-            .collect();
+        let names: Vec<Vec<u8>> = (0..keys).map(|n| key_name(tag, n)).collect();
+        // The keys that share a hash tag.
+        let tagged: Vec<&[u8]> = (2..keys).step_by(3).map(|n| names[n].as_slice()).collect();
         let mut model = Model::default();
         let mut steps = Vec::with_capacity(len);
         let mut counter = 0u64;
@@ -257,7 +285,7 @@ impl Script {
                 request(&args)
             };
 
-            let (request, reply) = match rng.below(140) {
+            let (request, reply) = match rng.below(152) {
                 0..20 => (request(&[b"GET", key]), model.get(key)),
                 20..40 => (request(&[b"SET", key, &value]), model.set(key, &value)),
                 40..44 => (
@@ -360,6 +388,46 @@ impl Script {
                 ),
                 132..134 => (request(&[b"PEXPIRE", key, b"0"]), model.del(&[key])),
                 134..137 => (request(&[b"PERSIST", key]), model.persist(key)),
+                // Values that differ from one pair to the next, so that the
+                // order in which the pairs of a repeated key are stored
+                // shows.
+                140..146 => {
+                    let keys = several(rng, 6);
+                    let values: Vec<Vec<u8>> = (0..keys.len())
+                        .map(|i| {
+                            let mut value = value.clone();
+                            value.extend_from_slice(i.to_string().as_bytes());
+                            value
+                        })
+                        .collect();
+                    let pairs: Vec<(&[u8], &[u8])> = keys
+                        .iter()
+                        .copied()
+                        .zip(values.iter().map(Vec::as_slice))
+                        .collect();
+                    let mut args: Vec<&[u8]> = vec![b"MSET"];
+                    for (key, value) in &pairs {
+                        args.extend([*key, *value]);
+                    }
+                    (request(&args), model.mset(&pairs))
+                }
+                // Keys on one shard: the tagged ones, or one key, repeated.
+                146..152 => {
+                    let keys: Vec<&[u8]> = if tagged.is_empty() || rng.below(4) == 0 {
+                        vec![key; rng.between(1, 2)]
+                    } else {
+                        (0..rng.between(1, 3))
+                            .map(|_| tagged[rng.below(tagged.len())])
+                            .collect()
+                    };
+                    let pairs: Vec<(&[u8], &[u8])> =
+                        keys.iter().map(|&key| (key, value.as_slice())).collect();
+                    let mut args: Vec<&[u8]> = vec![b"MSETNX"];
+                    for (key, value) in &pairs {
+                        args.extend([*key, *value]);
+                    }
+                    (request(&args), model.msetnx(&pairs))
+                }
                 _ => {
                     let name: &[u8] = if rng.below(2) == 0 { b"TTL" } else { b"PTTL" };
                     match model.ttl(key) {

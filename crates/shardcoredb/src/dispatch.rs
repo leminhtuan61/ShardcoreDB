@@ -2,8 +2,12 @@
 //!
 //! The keyspace is split into as many shards as there are threads:
 //! `shard = xxh3(key) % threads` (see [`shard_of`]), and shard `i` is only
-//! ever touched by thread `i`. A [`Dispatcher`] is the part of one thread that owns its shard
-//! and decides, for every request, where it is executed:
+//! ever touched by thread `i`. A key that contains a *hash tag*, a non-empty
+//! part between the first `{` and the next `}`, goes by that part alone, as
+//! in Redis Cluster: `{user:1}:name` and `{user:1}:mail` are on one shard.
+//!
+//! A [`Dispatcher`] is the part of one thread that owns its shard and
+//! decides, for every request, where it is executed:
 //!
 //! - A request without a key, or whose key belongs to this thread's shard, is
 //!   executed at once.
@@ -11,9 +15,13 @@
 //!   [`Batch`] bound for that thread, and a slot is reserved for its reply in
 //!   the connection's [`ReplyQueue`]. The owning thread executes it and sends
 //!   the reply back in a batch of its own.
-//! - `MGET`, multi-key `DEL` and multi-key `EXISTS` are split per key. Keys
-//!   of this shard are handled at once, the others travel as single-key
-//!   operations, and the connection's reply slot gathers the parts.
+//! - `MGET`, `MSET`, multi-key `DEL` and multi-key `EXISTS` are split by
+//!   shard. Keys of this shard are handled at once; each other shard gets
+//!   one operation that carries all of its keys, executes them in one go
+//!   and sends back one result. The connection's reply slot gathers one
+//!   part per shard.
+//! - `MSETNX` is executed as a whole by the shard that owns its keys, which
+//!   must all be on one shard (see [`Dispatcher::dispatch`]).
 //! - `DBSIZE` and `INFO` ask every shard for its figures and add them up.
 //! - `BGSAVE` and `SAVE` start a snapshot on every shard (see below).
 //!
@@ -41,10 +49,13 @@
 //! There is no ordering between shards, so **a multi-key command is not
 //! atomic across shards**: each shard handles its keys when the operation
 //! reaches it, each at its own time. Other connections can observe an
-//! `MGET`, `DEL` or `EXISTS` half done (some keys deleted and others not
-//! yet, or values read at different moments), and a key that expires while
-//! the command is under way may count for one shard's part and not for
-//! another's. Within one shard the keys of a command are handled together.
+//! `MGET`, `MSET`, `DEL` or `EXISTS` half done (some keys deleted and others
+//! not yet, or values read at different moments), and a key that expires
+//! while the command is under way may count for one shard's part and not for
+//! another's. **Within one shard a command is atomic**: the keys of that
+//! shard travel in one operation, which its thread executes from start to
+//! end without anything in between. Keys that share a hash tag are on one
+//! shard, so a command on such keys alone is atomic as a whole.
 //!
 //! # Snapshots
 //!
@@ -88,7 +99,7 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 use crate::command::{self, Command, Engine, Routing};
 use crate::info::{ServerState, ShardStats, StatsReply};
-use crate::replies::{Body, ReplyQueue};
+use crate::replies::{Body, Elements, ReplyQueue};
 use crate::snapshot::ShardFile;
 
 /// Seed of the hash that assigns keys to shards.
@@ -100,13 +111,43 @@ use crate::snapshot::ShardFile;
 /// seed makes the two hashes independent.
 pub const SHARD_SEED: u64 = 0x6f76_6572_6b69_6c6c;
 
+/// Identifies how keys are assigned to shards, for the snapshot manifest:
+/// the hash, its seed and the hash-tag rule. A snapshot taken with another
+/// assignment is loaded by reading every file and placing every key anew
+/// (see [`crate::snapshot::load_shard`]).
+///
+/// Snapshots written before hash tags were introduced carry [`SHARD_SEED`]
+/// here; this value differs from it, so such a snapshot is placed key by key,
+/// and a key with a hash tag lands on the shard that owns it now.
+pub const SHARD_LAYOUT: u64 = SHARD_SEED ^ (1 << 63);
+
+/// The part of `key` that decides its shard: the hash tag if it has one,
+/// else the whole key.
+///
+/// The rule is that of Redis Cluster: if the key contains a `{`, and a `}`
+/// follows it with at least one byte in between, the bytes between the
+/// first `{` and the first `}` after it are the tag. `{a}x` and `{a}y` have
+/// the tag `a`; `{}a`, `a{` and `a}b{` have none; in `{a}{b}` it is `a`, in
+/// `{{a}}` it is `{a`.
+pub fn hash_tag(key: &[u8]) -> &[u8] {
+    if let Some(open) = key.iter().position(|&byte| byte == b'{') {
+        let rest = &key[open + 1..];
+        if let Some(close) = rest.iter().position(|&byte| byte == b'}')
+            && close > 0
+        {
+            return &rest[..close];
+        }
+    }
+    key
+}
+
 /// The shard that owns `key` when there are `shards` shards:
-/// `xxh3(key) % shards`.
+/// `xxh3(hash_tag(key)) % shards` (see [`hash_tag`]).
 pub fn shard_of(key: &[u8], shards: usize) -> usize {
     if shards <= 1 {
         return 0;
     }
-    (xxh3_64_with_seed(key, SHARD_SEED) % shards as u64) as usize
+    (xxh3_64_with_seed(hash_tag(key), SHARD_SEED) % shards as u64) as usize
 }
 
 /// What the server needs from the store of a shard on top of the data
@@ -212,6 +253,10 @@ struct Saving {
     waiters: Vec<Ticket>,
 }
 
+/// The reply to an `MSETNX` whose keys are on more than one shard.
+const CROSS_SHARD: &str = "CROSSSLOT Keys in request don't hash to the same shard; give them \
+     the same hash tag, as in {user1}:a and {user1}:b";
+
 /// The commands that are about the server as a whole, not about a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServerCommand {
@@ -273,8 +318,6 @@ fn stats_of(store: &impl ServerStore) -> ShardStats {
 pub struct Ticket {
     /// The connection, as numbered by the thread that owns it.
     pub conn: u32,
-    /// Part of the slot; always 0 except for multi-key commands.
-    pub part: u32,
     /// Slot number in the connection's [`ReplyQueue`].
     pub slot: u64,
 }
@@ -284,17 +327,77 @@ enum OpKind {
     /// A complete command, as the request bytes received from the client.
     /// The result is its encoded reply.
     Command,
-    /// One key of an `MGET`. The result is the encoded element.
-    MgetKey,
-    /// One key of a `DEL`. The result says whether the key existed.
-    DelKey,
-    /// One key of an `EXISTS`. The result says whether the key exists.
-    ExistsKey,
+    /// The keys of one shard of a multi-key command, as a [`KeyList`]. The
+    /// result is one part of the reply, see [`Multi`].
+    Keys(Multi),
     /// The figures of the shard, for a `DBSIZE` or `INFO`.
     Stats,
     /// Start a snapshot; the bytes are its generation. There is no result:
     /// the outcome is reported much later, as a [`ShardOutcome`].
     Snapshot,
+}
+
+/// A command whose keys are split by shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Multi {
+    /// The result is the elements of the keys, see [`Elements`].
+    Mget,
+    /// The result is the number of keys removed.
+    Del,
+    /// The result is the number of keys found.
+    Exists,
+    /// The list holds a value after each key. The result is empty if every
+    /// pair was stored, or the error reply for the first that was not.
+    Mset,
+}
+
+impl Multi {
+    fn of(command: Command) -> Option<Self> {
+        match command {
+            Command::Mget => Some(Self::Mget),
+            Command::Del => Some(Self::Del),
+            Command::Exists => Some(Self::Exists),
+            Command::Mset => Some(Self::Mset),
+            _ => None,
+        }
+    }
+}
+
+/// The keys (and for `MSET` the values) one shard is sent of a multi-key
+/// command: each preceded by its length (4 bytes, little-endian), and for
+/// `MGET` each key also by its position in the command (4 bytes,
+/// little-endian), before the length.
+struct KeyList<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> KeyList<'a> {
+    fn push(out: &mut Vec<u8>, bytes: &[u8]) {
+        let len = u32::try_from(bytes.len()).expect("an argument of 4 GiB or more");
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+
+    fn u32(&mut self) -> u32 {
+        let Some((head, rest)) = self.rest.split_first_chunk::<4>() else {
+            debug_assert!(false, "a key list ends early");
+            self.rest = &[];
+            return 0;
+        };
+        self.rest = rest;
+        u32::from_le_bytes(*head)
+    }
+
+    fn bytes(&mut self) -> &'a [u8] {
+        let len = (self.u32() as usize).min(self.rest.len());
+        let (bytes, rest) = self.rest.split_at(len);
+        self.rest = rest;
+        bytes
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rest.is_empty()
+    }
 }
 
 #[derive(Debug)]
@@ -309,8 +412,14 @@ struct Op {
 enum Outcome {
     /// Encoded reply bytes, in the batch's `data`.
     Bytes(Range<usize>),
-    /// Whether the key counts towards the reply of a `DEL` or `EXISTS`.
-    Counted(bool),
+    /// Elements of an `MGET`, in the batch's `data`.
+    Elements(Range<usize>),
+    /// How many of the `keys` keys of a `DEL` or `EXISTS` count towards its
+    /// reply.
+    Count { found: u32, keys: u32 },
+    /// Whether the `keys` pairs of an `MSET` were stored: an empty range if
+    /// they were, else the error reply, in the batch's `data`.
+    Status { error: Range<usize>, keys: u32 },
     /// The figures of the shard. Boxed: they are rare and much larger
     /// than the other outcomes, which every reply in a batch pays for.
     Stats(Box<ShardStats>),
@@ -389,8 +498,14 @@ pub struct Dispatcher<S> {
     outgoing: Vec<Batch>,
     /// Operations sent to other threads whose results have not come back.
     awaiting: usize,
-    /// Scratch space for one `MGET` element.
+    /// Scratch space for the elements of the keys of this shard of an
+    /// `MGET`, or the error of this shard's part of an `MSET`.
     element: Vec<u8>,
+    /// Scratch space for a multi-key command: the shard of each key.
+    owners: Vec<u32>,
+    /// Scratch space for a multi-key command: for each shard, where its
+    /// operation starts in the shard's batch, if it has keys.
+    starts: Vec<Option<usize>>,
     /// What all threads of the server share.
     state: Arc<ServerState>,
     /// The snapshot this thread coordinates, if any.
@@ -424,6 +539,8 @@ impl<S: ServerStore> Dispatcher<S> {
             outgoing: (0..shards).map(|_| Batch::new()).collect(),
             awaiting: 0,
             element: Vec::new(),
+            owners: Vec::new(),
+            starts: vec![None; shards],
             state,
             saving: None,
             coordinator: id,
@@ -497,11 +614,11 @@ impl<S: ServerStore> Dispatcher<S> {
         let Some(name) = request.name() else {
             return;
         };
-        let routing = match Command::parse(name) {
-            Some(command) => command.routing(request.len()),
+        let (command, routing) = match Command::parse(name) {
+            Some(command) => (command, command.routing(request.len())),
             None => match ServerCommand::parse(name) {
                 Some(command) => return self.server_command(command, conn, queue, request),
-                None => Routing::Anywhere,
+                None => (Command::Ping, Routing::Anywhere),
             },
         };
         match routing {
@@ -509,18 +626,45 @@ impl<S: ServerStore> Dispatcher<S> {
             Routing::Anywhere => self.engine.execute(request, queue.local()),
             Routing::Key => {
                 let shard = shard_of(request.get(1).unwrap_or_default(), self.shards);
-                if shard == self.id {
-                    self.engine.execute(request, queue.local());
+                self.execute_on(shard, conn, queue, request, raw);
+            }
+            Routing::OneShard => {
+                let mut keys = request.args().skip(1).step_by(2);
+                let shard = shard_of(keys.next().unwrap_or_default(), self.shards);
+                if keys.all(|key| shard_of(key, self.shards) == shard) {
+                    self.execute_on(shard, conn, queue, request, raw);
                 } else {
-                    let ticket = Ticket {
-                        conn,
-                        part: 0,
-                        slot: queue.pending(),
-                    };
-                    self.send(shard, OpKind::Command, ticket, raw);
+                    encode::error(queue.local(), CROSS_SHARD);
                 }
             }
-            Routing::EachKey => self.each_key(conn, queue, request),
+            Routing::EachKey => match Multi::of(command) {
+                Some(multi) => self.each_key(conn, queue, request, multi),
+                None => {
+                    debug_assert!(false, "{command:?} is not split by key");
+                    self.engine.execute(request, queue.local());
+                }
+            },
+        }
+    }
+
+    /// Executes a whole command on `shard`: at once if that is this
+    /// thread's, else by sending it there.
+    fn execute_on(
+        &mut self,
+        shard: usize,
+        conn: u32,
+        queue: &mut ReplyQueue,
+        request: Request<'_, '_>,
+        raw: &[u8],
+    ) {
+        if shard == self.id {
+            self.engine.execute(request, queue.local());
+        } else {
+            let ticket = Ticket {
+                conn,
+                slot: queue.pending(),
+            };
+            self.send(shard, OpKind::Command, ticket, raw);
         }
     }
 
@@ -529,50 +673,164 @@ impl<S: ServerStore> Dispatcher<S> {
         self.awaiting += 1;
     }
 
-    /// `MGET`, `DEL` or `EXISTS` with several keys: every key is handled by
-    /// the shard that owns it and the reply is put together from the parts.
+    /// `MGET`, `MSET`, `DEL` or `EXISTS` with several keys, split by shard:
+    /// the keys of this thread's shard are handled at once, and every other
+    /// shard that owns some of the keys gets one operation with all of them.
+    /// The reply is put together from one part per shard.
     ///
     /// The command is **not atomic across shards**: each shard handles its
     /// keys at its own time, in between whatever else it is doing. Other
     /// connections can see some keys of a `DEL` gone and others still there,
     /// and an `MGET` or `EXISTS` can combine states of different moments.
-    /// When all keys belong to this thread's shard the command is executed
-    /// in one go.
-    fn each_key(&mut self, conn: u32, queue: &mut ReplyQueue, request: Request<'_, '_>) {
-        let all_local = self.shards == 1
-            || request
-                .args()
-                .skip(1)
-                .all(|key| shard_of(key, self.shards) == self.id);
+    /// It is atomic within each shard, and when all keys belong to this
+    /// thread's shard the command is executed in one go.
+    fn each_key(
+        &mut self,
+        conn: u32,
+        queue: &mut ReplyQueue,
+        request: Request<'_, '_>,
+        multi: Multi,
+    ) {
+        // `MSET` names a key in every other argument.
+        let step = if multi == Multi::Mset { 2 } else { 1 };
+        self.owners.clear();
+        let mut all_local = true;
+        for key in request.args().skip(1).step_by(step) {
+            let shard = shard_of(key, self.shards);
+            all_local &= shard == self.id;
+            self.owners.push(shard as u32);
+        }
         if all_local {
             return self.engine.execute(request, queue.local());
         }
-        let keys = request.len() - 1;
-        let name = request.name().unwrap_or_default();
-        let (kind, slot) = if name.eq_ignore_ascii_case(b"MGET") {
-            (OpKind::MgetKey, queue.mget(keys))
-        } else if name.eq_ignore_ascii_case(b"DEL") {
-            (OpKind::DelKey, queue.count(keys))
-        } else {
-            (OpKind::ExistsKey, queue.count(keys))
-        };
-        for (part, key) in request.args().skip(1).enumerate() {
-            let part = part as u32;
-            let shard = shard_of(key, self.shards);
-            if shard != self.id {
-                self.send(shard, kind, Ticket { conn, part, slot }, key);
+
+        // One pass over the keys appends each to the operation of its
+        // shard. Every shard has a batch of its own, so the operations can
+        // all be open at the same time.
+        // The keys of this shard, and how many of them count.
+        let (mut local, mut found) = (0u32, 0u32);
+        self.element.clear();
+        let mut args = request.args().skip(1);
+        for (position, &shard) in self.owners.iter().enumerate() {
+            let key = args.next().unwrap_or_default();
+            let value = if multi == Multi::Mset {
+                args.next().unwrap_or_default()
+            } else {
+                &[]
+            };
+            let shard = shard as usize;
+            if shard == self.id {
+                local += 1;
+                match multi {
+                    Multi::Mget => {
+                        let start = Elements::begin(&mut self.element, position as u32);
+                        self.engine.mget_element(key, &mut self.element);
+                        Elements::end(&mut self.element, start);
+                    }
+                    Multi::Del => found += u32::from(self.engine.del_key(key)),
+                    Multi::Exists => found += u32::from(self.engine.exists_key(key)),
+                    Multi::Mset => {
+                        // A shard that fails to store a pair stores none of
+                        // the pairs after it.
+                        if self.element.is_empty()
+                            && let Err(error) = self.engine.mset_pair(key, value)
+                        {
+                            command::store_error(&mut self.element, error);
+                        }
+                    }
+                }
                 continue;
             }
-            let body = match kind {
-                OpKind::MgetKey => {
-                    self.element.clear();
-                    self.engine.mget_element(key, &mut self.element);
-                    Body::Bytes(&self.element)
-                }
-                OpKind::DelKey => Body::Counted(self.engine.del_key(key)),
-                _ => Body::Counted(self.engine.exists_key(key)),
+            let data = &mut self.outgoing[shard].data;
+            if self.starts[shard].is_none() {
+                self.starts[shard] = Some(data.len());
+            }
+            if multi == Multi::Mget {
+                data.extend_from_slice(&(position as u32).to_le_bytes());
+            }
+            KeyList::push(data, key);
+            if multi == Multi::Mset {
+                KeyList::push(data, value);
+            }
+        }
+
+        let keys = self.owners.len();
+        let slot = match multi {
+            Multi::Mget => queue.mget(keys),
+            Multi::Del | Multi::Exists => queue.count(keys),
+            Multi::Mset => queue.status(keys),
+        };
+        let ticket = Ticket { conn, slot };
+        for (shard, start) in self.starts.iter_mut().enumerate() {
+            let Some(start) = start.take() else {
+                continue;
             };
-            queue.complete(slot, part, body);
+            let batch = &mut self.outgoing[shard];
+            batch.ops.push(Op {
+                ticket,
+                kind: OpKind::Keys(multi),
+                bytes: start..batch.data.len(),
+            });
+            self.awaiting += 1;
+        }
+        if local > 0 {
+            let body = match multi {
+                Multi::Mget => Body::Elements(&self.element),
+                Multi::Del | Multi::Exists => Body::Count { found, keys: local },
+                Multi::Mset => Body::Status {
+                    error: &self.element,
+                    keys: local,
+                },
+            };
+            queue.complete(slot, body);
+        }
+    }
+
+    /// Executes the keys of one shard of a multi-key command, listed in
+    /// `keys`, and appends the result to `out`.
+    fn execute_keys(
+        engine: &mut Engine<S>,
+        multi: Multi,
+        keys: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Outcome {
+        let mut keys = KeyList { rest: keys };
+        let start = out.len();
+        let (mut handled, mut found) = (0u32, 0u32);
+        while !keys.is_empty() {
+            handled += 1;
+            match multi {
+                Multi::Mget => {
+                    let position = keys.u32();
+                    let key = keys.bytes();
+                    let element = Elements::begin(out, position);
+                    engine.mget_element(key, out);
+                    Elements::end(out, element);
+                }
+                Multi::Del => found += u32::from(engine.del_key(keys.bytes())),
+                Multi::Exists => found += u32::from(engine.exists_key(keys.bytes())),
+                Multi::Mset => {
+                    let (key, value) = (keys.bytes(), keys.bytes());
+                    // A shard that fails to store a pair stores none of the
+                    // pairs after it.
+                    if out.len() == start
+                        && let Err(error) = engine.mset_pair(key, value)
+                    {
+                        command::store_error(out, error);
+                    }
+                }
+            }
+        }
+        match multi {
+            Multi::Mget => Outcome::Elements(start..out.len()),
+            Multi::Del | Multi::Exists => Outcome::Count {
+                found,
+                keys: handled,
+            },
+            Multi::Mset => Outcome::Status {
+                error: start..out.len(),
+                keys: handled,
+            },
         }
     }
 
@@ -625,11 +883,10 @@ impl<S: ServerStore> Dispatcher<S> {
         }
         let slot = queue.stats(self.shards, reply);
         for shard in 0..self.shards {
-            let part = shard as u32;
             if shard == self.id {
-                queue.complete(slot, part, Body::Stats(own));
+                queue.complete(slot, Body::Stats(own));
             } else {
-                self.send(shard, OpKind::Stats, Ticket { conn, part, slot }, &[]);
+                self.send(shard, OpKind::Stats, Ticket { conn, slot }, &[]);
             }
         }
     }
@@ -661,7 +918,6 @@ impl<S: ServerStore> Dispatcher<S> {
         if wait {
             let ticket = Ticket {
                 conn,
-                part: 0,
                 slot: queue.pending(),
             };
             saving.waiters.push(ticket);
@@ -673,11 +929,7 @@ impl<S: ServerStore> Dispatcher<S> {
         // The other shards start when this reaches them: behind everything
         // this thread has sent them so far, ahead of everything it sends
         // from now on.
-        let ticket = Ticket {
-            conn: 0,
-            part: 0,
-            slot: 0,
-        };
+        let ticket = Ticket { conn: 0, slot: 0 };
         for shard in (0..self.shards).filter(|&shard| shard != self.id) {
             self.outgoing[shard].push_op(OpKind::Snapshot, ticket, &generation.to_le_bytes());
         }
@@ -788,7 +1040,12 @@ impl<S: ServerStore> Dispatcher<S> {
         for reply in &batch.replies {
             let body = match &reply.outcome {
                 Outcome::Bytes(bytes) => Body::Bytes(&batch.data[bytes.clone()]),
-                Outcome::Counted(counted) => Body::Counted(*counted),
+                Outcome::Elements(bytes) => Body::Elements(&batch.data[bytes.clone()]),
+                &Outcome::Count { found, keys } => Body::Count { found, keys },
+                Outcome::Status { error, keys } => Body::Status {
+                    error: &batch.data[error.clone()],
+                    keys: *keys,
+                },
                 Outcome::Stats(stats) => Body::Stats(**stats),
             };
             deliver(reply.ticket, body);
@@ -813,12 +1070,9 @@ impl<S: ServerStore> Dispatcher<S> {
                     }
                     Outcome::Bytes(start..back.data.len())
                 }
-                OpKind::MgetKey => {
-                    self.engine.mget_element(bytes, &mut back.data);
-                    Outcome::Bytes(start..back.data.len())
+                OpKind::Keys(multi) => {
+                    Self::execute_keys(&mut self.engine, multi, bytes, &mut back.data)
                 }
-                OpKind::DelKey => Outcome::Counted(self.engine.del_key(bytes)),
-                OpKind::ExistsKey => Outcome::Counted(self.engine.exists_key(bytes)),
                 OpKind::Stats => Outcome::Stats(Box::new(stats_of(self.engine.store()))),
                 OpKind::Snapshot => {
                     let generation = <[u8; 8]>::try_from(bytes).map(u64::from_le_bytes);
@@ -885,7 +1139,7 @@ mod tests {
         let mut batch = std::mem::take(from.outgoing_mut(to.id()));
         to.receive(from.id(), &mut batch, |ticket, body| {
             assert_eq!(ticket.conn, 7);
-            queue.complete(ticket.slot, ticket.part, body);
+            queue.complete(ticket.slot, body);
         });
         assert!(batch.is_empty());
     }
@@ -1003,6 +1257,139 @@ mod tests {
     }
 
     #[test]
+    fn hash_tags_decide_the_shard() {
+        assert_eq!(hash_tag(b"{user:1}:name"), b"user:1");
+        assert_eq!(hash_tag(b"x{a}y{b}"), b"a");
+        assert_eq!(hash_tag(b"{{a}}"), b"{a");
+        for key in [&b"plain"[..], b"{}a", b"a{", b"a}b{", b"{", b"}{", b""] {
+            assert_eq!(hash_tag(key), key);
+        }
+        for shards in [2, 3, 8, 13] {
+            let owner = shard_of(b"user:1", shards);
+            for key in [
+                &b"{user:1}"[..],
+                b"{user:1}:name",
+                b"a{user:1}b",
+                b"{user:1}{x}",
+            ] {
+                assert_eq!(shard_of(key, shards), owner, "{shards} shards");
+            }
+        }
+        // Keys without a tag keep their shard: see
+        // `shards_are_stable_and_in_range`.
+    }
+
+    /// The operations in the open batch from `from` to `to`, by kind.
+    fn kinds(from: &mut Dispatcher<HashMapStore>, to: usize) -> Vec<OpKind> {
+        from.outgoing_mut(to).ops.iter().map(|op| op.kind).collect()
+    }
+
+    #[test]
+    fn a_multi_key_command_sends_one_operation_per_shard() {
+        let keys = keys_by_shard(3);
+        let mut d: Vec<_> = (0..3)
+            .map(|id| Dispatcher::new(id, 3, HashMapStore::new()))
+            .collect();
+        let mut queue = ReplyQueue::new();
+        let (d0, rest) = d.split_first_mut().unwrap();
+        let (d1, rest) = rest.split_first_mut().unwrap();
+        let d2 = &mut rest[0];
+        let [a0, a1, b0, b1, c0, c1] = [
+            &keys[0][0],
+            &keys[0][1],
+            &keys[1][0],
+            &keys[1][1],
+            &keys[2][0],
+            &keys[2][1],
+        ]
+        .map(|key| key.as_bytes());
+
+        dispatch(
+            d0,
+            &mut queue,
+            &[b"MSET", b0, b"1", a0, b"2", c0, b"3", b1, b"4", a1, b"5"],
+        );
+        dispatch(d0, &mut queue, &[b"MGET", b1, c1, a0, b0, c0, a1, b0]);
+        dispatch(d0, &mut queue, &[b"EXISTS", b0, b1, c0, c1, a0]);
+        dispatch(d0, &mut queue, &[b"DEL", b0, b1, c1, a1]);
+        // This shard's keys were handled at once.
+        assert_eq!(d0.store().len(), 1);
+        let ops = [Multi::Mset, Multi::Mget, Multi::Exists, Multi::Del].map(OpKind::Keys);
+        assert_eq!(kinds(d0, 1), ops);
+        assert_eq!(kinds(d0, 2), ops);
+        assert_eq!(d0.awaiting(), 8);
+
+        for other in [&mut *d2, &mut *d1] {
+            hand_over(d0, other, &mut queue);
+            // One result per operation.
+            assert_eq!(other.outgoing_mut(0).replies.len(), 4);
+            hand_over(other, d0, &mut queue);
+        }
+        assert_eq!(
+            ready(&mut queue),
+            "+OK\r\n\
+             *7\r\n$1\r\n4\r\n$-1\r\n$1\r\n2\r\n$1\r\n1\r\n$1\r\n3\r\n$1\r\n5\r\n$1\r\n1\r\n\
+             :4\r\n:3\r\n"
+        );
+        assert_eq!(
+            (d0.store().len(), d1.store().len(), d2.store().len()),
+            (1, 0, 1)
+        );
+        assert!(queue.is_settled());
+        assert_eq!(d0.awaiting(), 0);
+    }
+
+    #[test]
+    fn keys_with_one_hash_tag_need_no_other_shard() {
+        let mut d0 = Dispatcher::new(0, 4, HashMapStore::new());
+        let mut queue = ReplyQueue::new();
+        // A tag of this shard.
+        let tag = (0..)
+            .map(|i| format!("{{t{i}}}"))
+            .find(|tag| shard_of(tag.as_bytes(), 4) == 0)
+            .unwrap();
+        let key = |name: &str| format!("{tag}{name}").into_bytes();
+        let [a, b, c] = [key("a"), key(":b"), key("c")];
+        dispatch(
+            &mut d0,
+            &mut queue,
+            &[b"MSET", &a, b"1", &b, b"2", &c, b"3"],
+        );
+        dispatch(&mut d0, &mut queue, &[b"MSETNX", &a, b"x", &c, b"y"]);
+        dispatch(&mut d0, &mut queue, &[b"MGET", &c, &b, &a]);
+        dispatch(&mut d0, &mut queue, &[b"DEL", &a, &b]);
+        dispatch(&mut d0, &mut queue, &[b"EXISTS", &a, &b, &c]);
+        assert_eq!(d0.awaiting(), 0);
+        assert!((1..4).all(|to| d0.outgoing_mut(to).is_empty()));
+        assert_eq!(
+            ready(&mut queue),
+            "+OK\r\n:0\r\n*3\r\n$1\r\n3\r\n$1\r\n2\r\n$1\r\n1\r\n:2\r\n:1\r\n"
+        );
+    }
+
+    #[test]
+    fn msetnx_runs_on_the_one_shard_of_its_keys() {
+        let keys = keys_by_shard(2);
+        let mut d0 = Dispatcher::new(0, 2, HashMapStore::new());
+        let mut d1 = Dispatcher::new(1, 2, HashMapStore::new());
+        let mut queue = ReplyQueue::new();
+        let [a0, b0, b1] = [&keys[0][0], &keys[1][0], &keys[1][1]].map(|key| key.as_bytes());
+
+        // Keys of two shards: refused, nothing stored.
+        dispatch(&mut d0, &mut queue, &[b"MSETNX", a0, b"1", b0, b"2"]);
+        assert!(ready(&mut queue).starts_with("-CROSSSLOT "));
+        // All keys on the other shard: executed there as a whole.
+        dispatch(&mut d0, &mut queue, &[b"MSETNX", b0, b"1", b1, b"2"]);
+        dispatch(&mut d0, &mut queue, &[b"MSETNX", b1, b"3", b0, b"4"]);
+        dispatch(&mut d0, &mut queue, &[b"MSETNX", a0, b"5"]);
+        assert_eq!(kinds(&mut d0, 1), [OpKind::Command, OpKind::Command]);
+        hand_over(&mut d0, &mut d1, &mut queue);
+        hand_over(&mut d1, &mut d0, &mut queue);
+        assert_eq!(ready(&mut queue), ":1\r\n:0\r\n:1\r\n");
+        assert_eq!((d0.store().len(), d1.store().len()), (1, 2));
+    }
+
+    #[test]
     fn exists_is_split_per_key_and_counts_duplicates() {
         let keys = keys_by_shard(3);
         let mut d: Vec<_> = (0..3)
@@ -1021,7 +1408,8 @@ mod tests {
         dispatch(d0, &mut queue, &[b"EXISTS", a, b, missing, c, b, a, a]);
         dispatch(d0, &mut queue, &[b"exists", b]);
         dispatch(d0, &mut queue, &[b"EXISTS", missing, missing]);
-        assert_eq!(d0.awaiting(), 2 + 4 + 1 + 2);
+        // One operation per other shard a command has keys on.
+        assert_eq!(d0.awaiting(), 2 + 2 + 1 + 1);
         for other in [d1, d2] {
             hand_over(d0, other, &mut queue);
             hand_over(other, d0, &mut queue);
@@ -1347,7 +1735,7 @@ mod tests {
         assert_eq!((finished.generation, finished.files), (2, None));
         let (reply, waiters) = d1.save_committed(None);
         for ticket in waiters {
-            other.complete(ticket.slot, ticket.part, Body::Bytes(reply));
+            other.complete(ticket.slot, Body::Bytes(reply));
         }
         assert_eq!(
             ready(&mut other),
@@ -1362,12 +1750,8 @@ mod tests {
     fn a_batch_keeps_its_memory_when_cleared() {
         let mut batch = Batch::new();
         assert_eq!(batch.allocated_bytes(), 0);
-        let ticket = Ticket {
-            conn: 0,
-            part: 0,
-            slot: 0,
-        };
-        batch.push_op(OpKind::DelKey, ticket, b"some key");
+        let ticket = Ticket { conn: 0, slot: 0 };
+        batch.push_op(OpKind::Keys(Multi::Del), ticket, b"some key");
         assert_eq!(batch.len(), 1);
         let allocated = batch.allocated_bytes();
         assert!(allocated >= 8 + size_of::<Op>());

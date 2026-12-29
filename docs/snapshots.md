@@ -57,5 +57,10 @@ place. Files carry checksums; the server refuses to start on a damaged or incomp
 snapshot rather than load part of it, and names the file in the error. A snapshot can be
 loaded by a server with a different `--threads`. The format is ShardcoreDB's own, not RDB.
 
+The manifest records how keys were assigned to shards. When the assignment differs from the
+running server's (another `--threads`, or a snapshot from before [hash tags](commands.md#hash-tags)
+were introduced, which moved keys with braces), every thread reads all files and keeps the
+keys it owns now; this takes longer than reading its own file, once.
+
 Differences from Redis and other limits are listed under [Limitations](limitations.md); the
 design is under [Architecture](architecture.md#snapshot-without-fork).

@@ -92,7 +92,7 @@ use shardcoredb_storage::{
     SnapshotProgress, StoreError, Sweep,
 };
 
-use crate::dispatch::{FinishedSave, SHARD_SEED, ServerStore, ShardOutcome};
+use crate::dispatch::{FinishedSave, SHARD_LAYOUT, ServerStore, ShardOutcome};
 use crate::snapshot::{
     self, MANIFEST_NAME, Manifest, ShardFile, ShardHeader, TMP_SUFFIX, shard_file_name,
 };
@@ -918,7 +918,7 @@ impl Shard {
         };
         let manifest = Manifest {
             generation: finished.generation,
-            seed: SHARD_SEED,
+            seed: SHARD_LAYOUT,
             started_ms: finished.started_ms,
             files,
         };
@@ -1077,7 +1077,7 @@ impl ServerStore for Shard {
         ShardHeader {
             shard: self.id as u32,
             shards: self.shards as u32,
-            seed: SHARD_SEED,
+            seed: SHARD_LAYOUT,
             generation,
             started_ms: now_ms,
         }
