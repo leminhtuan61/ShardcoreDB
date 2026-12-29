@@ -4,12 +4,16 @@
 //!   model gives to them. Portable.
 //! - [`process`]: starting the server binary and talking to it over TCP.
 //!   Linux only, like the server.
+//! - [`replicated`]: members of replication groups for dispatchers of
+//!   replicated shards. Portable; only with the `replication` feature.
 
 // Each test binary uses its own part of this module.
 #![allow(dead_code)]
 
 #[cfg(target_os = "linux")]
 pub mod process;
+#[cfg(feature = "replication")]
+pub mod replicated;
 pub mod script;
 
 /// Thread counts far above the handful most tests use, which the tests of
