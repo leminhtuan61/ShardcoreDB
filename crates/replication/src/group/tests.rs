@@ -9,29 +9,31 @@ use super::*;
 use crate::wal::{Identity, LogState, Replay, SegmentHeader, SnapshotMark, Stop};
 
 /// One member, its disk, and the shard it applies entries to.
-struct Node {
-    id: u64,
+pub(crate) struct Node {
+    pub(crate) id: u64,
     /// `None` while the member is down.
-    group: Option<Group>,
+    pub(crate) group: Option<Group>,
     /// The write-ahead log, one segment: everything written, synced or not.
-    segment: Vec<u8>,
-    wal: RecordWriter,
+    pub(crate) segment: Vec<u8>,
+    pub(crate) wal: RecordWriter,
     /// How much of `segment` is on disk.
-    synced: usize,
+    pub(crate) synced: usize,
     /// Sync after every ready, as a disk without latency would.
-    auto_sync: bool,
+    pub(crate) auto_sync: bool,
     /// The last ready whose records are not on disk yet.
-    unsynced: Option<u64>,
+    pub(crate) unsynced: Option<u64>,
     /// The shard: the entries applied since the member started.
-    applied: Vec<Committed>,
-    reads: Vec<Read>,
+    pub(crate) applied: Vec<Committed>,
+    pub(crate) reads: Vec<Read>,
+    /// Contexts of the read requests that were reported lost.
+    pub(crate) reads_lost: Vec<u64>,
     /// Role and leader as last reported by a ready.
-    role: (Role, u64),
-    seed: u64,
+    pub(crate) role: (Role, u64),
+    pub(crate) seed: u64,
 }
 
 impl Node {
-    fn identity(id: u64) -> Identity {
+    pub(crate) fn identity(id: u64) -> Identity {
         Identity {
             cluster: 9,
             node: id,
@@ -40,18 +42,18 @@ impl Node {
         }
     }
 
-    fn group(&mut self) -> &mut Group {
+    pub(crate) fn group(&mut self) -> &mut Group {
         self.group.as_mut().expect("the member is up")
     }
 
-    fn is_leader(&self) -> bool {
+    pub(crate) fn is_leader(&self) -> bool {
         self.group
             .as_ref()
             .is_some_and(|g| g.role() == Role::Leader)
     }
 
     /// Indices and payloads of the entries applied that carry a payload.
-    fn payloads(&self) -> Vec<(u64, Vec<u8>)> {
+    pub(crate) fn payloads(&self) -> Vec<(u64, Vec<u8>)> {
         self.applied
             .iter()
             .filter(|entry| !entry.data.is_empty())
@@ -59,38 +61,53 @@ impl Node {
             .collect()
     }
 
-    fn last_applied(&self) -> u64 {
+    pub(crate) fn last_applied(&self) -> u64 {
         self.applied.last().map_or(0, |entry| entry.index)
     }
 }
 
-struct Cluster {
-    voters: Vec<u64>,
-    nodes: Vec<Node>,
+pub(crate) struct Cluster {
+    pub(crate) voters: Vec<u64>,
+    pub(crate) nodes: Vec<Node>,
     /// Messages sent and not yet delivered, in the order they were sent.
-    network: VecDeque<Message>,
+    pub(crate) network: VecDeque<Message>,
     /// Members whose messages, in both directions, are lost.
-    cut: Vec<u64>,
+    pub(crate) cut: Vec<u64>,
     /// While set, messages stay in `network`.
-    hold: bool,
+    pub(crate) hold: bool,
     /// Every message delivered, for comparing two runs.
-    trace: Vec<String>,
+    pub(crate) trace: Vec<String>,
     /// Every entry any member ever applied. Two members, or one member
     /// before and after a restart, must never apply different entries at
     /// one index.
-    ledger: BTreeMap<u64, (u64, Vec<u8>)>,
+    pub(crate) ledger: BTreeMap<u64, (u64, Vec<u8>)>,
     /// The leader of every term in which a member was seen to lead.
-    leaders: BTreeMap<u64, u64>,
+    pub(crate) leaders: BTreeMap<u64, u64>,
+    /// Election timeout of the members, in ticks.
+    pub(crate) election_ticks: usize,
+    /// Pairs of members between which messages are lost, in addition to
+    /// `cut`.
+    pub(crate) cut_links: Vec<(u64, u64)>,
+    /// The read requests that were taken and not answered yet, by member
+    /// and context, each with the highest index any member had applied
+    /// when the request was made: the answer must not be below it.
+    pub(crate) reading: BTreeMap<(u64, u64), u64>,
+    pub(crate) read_contexts: u64,
 }
 
 impl Cluster {
     /// `members` members with the ids 1, 2, ..., none of them started
     /// before. Their election timeouts follow from `seed`.
-    fn new(members: u64, seed: u64) -> Self {
+    pub(crate) fn new(members: u64, seed: u64) -> Self {
         Self::with_seeds(members, Some(seed))
     }
 
-    fn with_seeds(members: u64, seed: Option<u64>) -> Self {
+    pub(crate) fn with_seeds(members: u64, seed: Option<u64>) -> Self {
+        Self::build(members, seed, GroupConfig::new(1).election_ticks)
+    }
+
+    /// As `with_seeds`, with an election timeout of `election_ticks`.
+    pub(crate) fn build(members: u64, seed: Option<u64>, election_ticks: usize) -> Self {
         let voters: Vec<u64> = (1..=members).collect();
         let mut cluster = Self {
             voters: voters.clone(),
@@ -101,6 +118,10 @@ impl Cluster {
             trace: Vec::new(),
             ledger: BTreeMap::new(),
             leaders: BTreeMap::new(),
+            election_ticks,
+            cut_links: Vec::new(),
+            reading: BTreeMap::new(),
+            read_contexts: 0,
         };
         for id in voters {
             let mut segment = Vec::new();
@@ -121,10 +142,12 @@ impl Cluster {
                 unsynced: None,
                 applied: Vec::new(),
                 reads: Vec::new(),
+                reads_lost: Vec::new(),
                 role: (Role::Follower, 0),
                 seed: seed.map_or(0, |seed| seed.wrapping_mul(1000).wrapping_add(id)),
             };
             let mut config = GroupConfig::new(id);
+            config.election_ticks = election_ticks;
             config.election_seed = seed.map(|_| node.seed);
             let log = ShardLog::new(&cluster.voters);
             node.group = Some(Group::new(&config, log, &silent()).unwrap());
@@ -133,18 +156,18 @@ impl Cluster {
         cluster
     }
 
-    fn node(&mut self, id: u64) -> &mut Node {
+    pub(crate) fn node(&mut self, id: u64) -> &mut Node {
         &mut self.nodes[(id - 1) as usize]
     }
 
-    fn group(&mut self, id: u64) -> &mut Group {
+    pub(crate) fn group(&mut self, id: u64) -> &mut Group {
         self.node(id).group()
     }
 
     /// Takes the readies of member `id` until it has none: queues its
     /// messages, applies its committed entries, leaves its records in its
     /// segment. Returns whether there was a ready.
-    fn process(&mut self, id: u64) -> bool {
+    pub(crate) fn process(&mut self, id: u64) -> bool {
         let mut any = false;
         loop {
             let node = &mut self.nodes[(id - 1) as usize];
@@ -172,7 +195,21 @@ impl Cluster {
                 group.applied(entry.index);
                 node.applied.push(entry);
             }
+            for read in &ready.reads {
+                let floor = self.reading.remove(&(id, read.context));
+                let floor = floor.expect("an answer to a read that is open");
+                assert!(
+                    read.index >= floor,
+                    "member {id} may read at {} what was applied up to {floor} before",
+                    read.index
+                );
+            }
+            for context in &ready.reads_lost {
+                let open = self.reading.remove(&(id, *context));
+                assert!(open.is_some(), "a read is lost that is not open");
+            }
             node.reads.extend(ready.reads);
+            node.reads_lost.extend(ready.reads_lost);
             if let Some(role) = ready.role {
                 node.role = role;
             }
@@ -190,7 +227,7 @@ impl Cluster {
     }
 
     /// The disk of member `id` has everything written so far.
-    fn sync(&mut self, id: u64) {
+    pub(crate) fn sync(&mut self, id: u64) {
         let node = self.node(id);
         node.synced = node.segment.len();
         if let Some(number) = node.unsynced.take() {
@@ -199,13 +236,16 @@ impl Cluster {
         }
     }
 
-    fn lost(&self, message: &Message) -> bool {
-        self.cut.contains(&message.from)
-            || self.cut.contains(&message.to)
+    pub(crate) fn lost(&self, message: &Message) -> bool {
+        let (from, to) = (message.from, message.to);
+        self.cut.contains(&from)
+            || self.cut.contains(&to)
+            || self.cut_links.contains(&(from, to))
+            || self.cut_links.contains(&(to, from))
             || self.nodes[(message.to - 1) as usize].group.is_none()
     }
 
-    fn deliver(&mut self, message: Message) {
+    pub(crate) fn deliver(&mut self, message: Message) {
         if self.lost(&message) {
             return;
         }
@@ -215,7 +255,7 @@ impl Cluster {
     }
 
     /// Delivers the queued messages that `wanted` picks; the others stay.
-    fn deliver_where(&mut self, wanted: impl Fn(&Message) -> bool) {
+    pub(crate) fn deliver_where(&mut self, wanted: impl Fn(&Message) -> bool) {
         let queued = std::mem::take(&mut self.network);
         for message in queued {
             if wanted(&message) {
@@ -227,7 +267,7 @@ impl Cluster {
     }
 
     /// Lets the members work and their messages arrive until nothing moves.
-    fn pump(&mut self) {
+    pub(crate) fn pump(&mut self) {
         loop {
             let mut moved = false;
             for id in self.voters.clone() {
@@ -246,7 +286,7 @@ impl Cluster {
     }
 
     /// One tick on every member that is up, and what follows from it.
-    fn tick(&mut self) {
+    pub(crate) fn tick(&mut self) {
         for node in &mut self.nodes {
             if let Some(group) = node.group.as_mut() {
                 group.tick();
@@ -255,14 +295,26 @@ impl Cluster {
         self.pump();
     }
 
-    fn ticks(&mut self, count: usize) {
+    /// Asks member `id` for a read index, with a context of its own.
+    pub(crate) fn read(&mut self, id: u64) -> Result<u64, NotLeader> {
+        self.read_contexts += 1;
+        let context = self.read_contexts;
+        self.group(id).read_index(context)?;
+        // What any member has applied was committed, and a write is
+        // acknowledged no earlier than that.
+        let floor = self.ledger.keys().next_back().copied().unwrap_or(0);
+        self.reading.insert((id, context), floor);
+        Ok(context)
+    }
+
+    pub(crate) fn ticks(&mut self, count: usize) {
         for _ in 0..count {
             self.tick();
         }
     }
 
     /// The member that leads the highest term among those not cut off.
-    fn leader(&self) -> Option<u64> {
+    pub(crate) fn leader(&self) -> Option<u64> {
         self.nodes
             .iter()
             .filter(|node| node.is_leader() && !self.cut.contains(&node.id))
@@ -272,7 +324,7 @@ impl Cluster {
 
     /// `true` if `id` leads and every member that is up and reachable
     /// follows it in its term.
-    fn settled_on(&self, id: u64) -> bool {
+    pub(crate) fn settled_on(&self, id: u64) -> bool {
         let term = self.nodes[(id - 1) as usize].group.as_ref().unwrap().term();
         self.nodes
             .iter()
@@ -282,7 +334,7 @@ impl Cluster {
     }
 
     /// Ticks until the reachable members agree on a leader, and returns it.
-    fn elect(&mut self) -> u64 {
+    pub(crate) fn elect(&mut self) -> u64 {
         for _ in 0..200 {
             self.pump();
             if let Some(id) = self.leader()
@@ -296,13 +348,13 @@ impl Cluster {
     }
 
     /// Proposes on member `id` and returns the index.
-    fn propose(&mut self, id: u64, data: &[u8]) -> u64 {
+    pub(crate) fn propose(&mut self, id: u64, data: &[u8]) -> u64 {
         self.group(id).propose(data.to_vec()).unwrap()
     }
 
     /// Member `id` stops. Of what it wrote and did not sync, `kept` bytes
     /// happen to have reached the disk.
-    fn crash(&mut self, id: u64, kept: usize) {
+    pub(crate) fn crash(&mut self, id: u64, kept: usize) {
         let node = self.node(id);
         node.group = None;
         let unsynced = node.segment.len() - node.synced;
@@ -310,10 +362,13 @@ impl Cluster {
         node.unsynced = None;
         node.applied.clear();
         node.reads.clear();
+        node.reads_lost.clear();
+        // Whoever asked the member is gone with it.
+        self.reading.retain(|(member, _), _| *member != id);
     }
 
     /// What is on the disk of member `id`, read back.
-    fn replay(&mut self, id: u64) -> LogState {
+    pub(crate) fn replay(&mut self, id: u64) -> LogState {
         let node = self.node(id);
         let mut replay = Replay::new(Node::identity(id));
         let report = replay.segment(&node.segment).unwrap();
@@ -326,12 +381,14 @@ impl Cluster {
     }
 
     /// Member `id` starts again from its disk, with an empty shard.
-    fn restart(&mut self, id: u64) {
+    pub(crate) fn restart(&mut self, id: u64) {
         let state = self.replay(id);
         let voters = self.voters.clone();
+        let election_ticks = self.election_ticks;
         let node = self.node(id);
         let log = ShardLog::recover(&voters, &state, SnapshotMark::default()).unwrap();
         let mut config = GroupConfig::new(id);
+        config.election_ticks = election_ticks;
         // Another sequence than before the restart, as a real member's
         // would be.
         node.seed = node.seed.wrapping_add(0x1_0000);
@@ -340,7 +397,7 @@ impl Cluster {
     }
 
     /// Every member that is up has applied the same entries, up to `index`.
-    fn assert_applied_alike(&self, index: u64) {
+    pub(crate) fn assert_applied_alike(&self, index: u64) {
         let up: Vec<&Node> = self.nodes.iter().filter(|n| n.group.is_some()).collect();
         for node in &up {
             assert_eq!(node.last_applied(), index, "member {}", node.id);
@@ -349,7 +406,7 @@ impl Cluster {
     }
 }
 
-fn kinds(messages: &[Message]) -> Vec<MessageType> {
+pub(crate) fn kinds(messages: &[Message]) -> Vec<MessageType> {
     messages.iter().map(|m| m.get_msg_type()).collect()
 }
 
@@ -900,7 +957,7 @@ fn a_read_is_answered_after_a_majority_confirmed_the_leader() {
     cluster.pump();
 
     cluster.hold = true;
-    assert!(cluster.group(leader).read_index(77));
+    let context = cluster.read(leader).unwrap();
     cluster.pump();
     // The request went out with heartbeats; there is no answer yet.
     assert_eq!(
@@ -914,64 +971,65 @@ fn a_read_is_answered_after_a_majority_confirmed_the_leader() {
     let later = cluster.propose(leader, b"later");
     cluster.hold = false;
     cluster.pump();
-    assert_eq!(cluster.node(leader).reads, [Read { context: 77, index }]);
+    assert_eq!(cluster.node(leader).reads, [Read { context, index }]);
+    assert!(cluster.node(leader).reads_lost.is_empty());
     assert_eq!(cluster.group(leader).commit_index(), later);
 }
 
 #[test]
-fn a_leader_that_is_cut_off_answers_no_read() {
+fn a_leader_that_is_cut_off_reports_its_reads_lost_when_it_steps_down() {
     let mut cluster = Cluster::new(3, 17);
     let leader = cluster.elect();
     cluster.cut = vec![leader];
-    // It still believes it leads, and takes the request.
-    assert!(cluster.group(leader).read_index(1));
-    cluster.ticks(9);
+    // It still believes it leads, and takes the requests.
+    let first = cluster.read(leader).unwrap();
+    cluster.ticks(5);
+    let second = cluster.read(leader).unwrap();
+    cluster.ticks(4);
     assert_eq!(cluster.group(leader).role(), Role::Leader);
     assert!(cluster.node(leader).reads.is_empty());
-    // After it has stepped down it drops requests at once.
-    cluster.ticks(30);
+    assert!(cluster.node(leader).reads_lost.is_empty());
+    // A leader that a majority does not answer steps down within two
+    // election timeouts. That is when the requests get their answer.
+    cluster.ticks(11);
     assert_ne!(cluster.group(leader).role(), Role::Leader);
     assert!(cluster.node(leader).reads.is_empty());
-    assert!(!cluster.group(leader).read_index(2));
+    assert_eq!(cluster.node(leader).reads_lost, [first, second]);
+    assert!(cluster.reading.is_empty());
+    // From then on it refuses at once.
+    let refused = cluster.group(leader).read_index(99);
+    assert_eq!(refused, Err(NotLeader { leader: 0 }));
+    cluster.ticks(30);
+    assert_eq!(cluster.node(leader).reads_lost, [first, second]);
 }
 
 #[test]
-fn a_follower_passes_a_read_on_to_the_leader() {
+fn only_the_leader_takes_a_read() {
     let mut cluster = Cluster::new(3, 18);
+    // Without a leader.
+    assert_eq!(cluster.group(1).read_index(1), Err(NotLeader { leader: 0 }));
     let leader = cluster.elect();
     let follower = if leader == 1 { 2 } else { 1 };
-    let index = cluster.propose(leader, b"w");
-    cluster.pump();
-
+    // A follower names the leader, and sends nothing.
     cluster.hold = true;
-    assert!(cluster.group(follower).read_index(5));
-    cluster.pump();
     assert_eq!(
-        kinds(cluster.network.make_contiguous()),
-        [MessageType::MsgReadIndex]
+        cluster.group(follower).read_index(5),
+        Err(NotLeader { leader })
     );
-    assert_eq!(cluster.network[0].to, leader);
-    cluster.hold = false;
-    cluster.pump();
-    assert_eq!(cluster.node(follower).reads, [Read { context: 5, index }]);
-    assert!(cluster.node(leader).reads.is_empty());
-}
-
-#[test]
-fn a_member_without_a_leader_drops_a_read() {
-    let mut cluster = Cluster::new(3, 19);
-    assert!(!cluster.group(1).read_index(1));
     cluster.pump();
     assert!(cluster.network.is_empty());
-    cluster.ticks(50);
-    assert!(cluster.node(1).reads.is_empty());
+    cluster.hold = false;
+    cluster.ticks(30);
+    for node in &cluster.nodes {
+        assert!(node.reads.is_empty());
+        assert!(node.reads_lost.is_empty());
+    }
 }
 
-#[test]
-fn a_new_leader_answers_reads_only_after_its_first_commit() {
-    let mut cluster = Cluster::new(3, 20);
-    // Elect a leader, but keep the followers' acknowledgements of its
-    // first entry from it.
+/// Elects a leader whose first entry is not committed yet: the followers'
+/// acknowledgements of it are still in the network, which is held.
+fn leader_before_its_first_commit(seed: u64) -> (Cluster, u64) {
+    let mut cluster = Cluster::new(3, seed);
     cluster.hold = true;
     let mut leader = None;
     for _ in 0..200 {
@@ -986,43 +1044,161 @@ fn a_new_leader_answers_reads_only_after_its_first_commit() {
     let leader = leader.unwrap();
     cluster.deliver_where(|m| m.get_msg_type() != MessageType::MsgAppendResponse);
     cluster.pump();
-    let follower = if leader == 1 { 2 } else { 1 };
-    assert_eq!(cluster.group(follower).leader(), leader);
     assert_eq!(cluster.group(leader).commit_index(), 0);
+    (cluster, leader)
+}
 
-    // The leader's own request is dropped, and the leader says so.
-    assert!(!cluster.group(leader).read_index(1));
-    // A follower's request is taken by the follower and kept by the leader.
-    assert!(cluster.group(follower).read_index(2));
+#[test]
+fn a_read_on_a_new_leader_waits_for_its_first_commit() {
+    let (mut cluster, leader) = leader_before_its_first_commit(20);
+    // The leader cannot say yet what is committed. It takes the requests
+    // all the same, and sends nothing for them.
+    let first = cluster.read(leader).unwrap();
+    let second = cluster.read(leader).unwrap();
     cluster.pump();
-    cluster.deliver_where(|m| m.get_msg_type() == MessageType::MsgReadIndex);
+    cluster.deliver_where(|m| m.get_msg_type() != MessageType::MsgAppendResponse);
     cluster.pump();
-    assert!(cluster.node(follower).reads.is_empty());
+    assert!(cluster.node(leader).reads.is_empty());
+    assert!(cluster.node(leader).reads_lost.is_empty());
+    assert!(!cluster.group(leader).serving());
 
-    // With the first entry of the term committed, the kept request is
-    // answered; the dropped one never is.
+    // With the first entry of the term committed, they are asked and
+    // answered.
     cluster.hold = false;
     cluster.pump();
     assert_eq!(cluster.group(leader).commit_index(), 1);
-    assert_eq!(
-        cluster.node(follower).reads,
-        [Read {
-            context: 2,
-            index: 1
-        }]
-    );
-    cluster.ticks(20);
+    assert!(cluster.group(leader).serving());
+    let mut reads = cluster.node(leader).reads.clone();
+    reads.sort_by_key(|read| read.context);
+    let at = |context| Read { context, index: 1 };
+    assert_eq!(reads, [at(first), at(second)]);
+    assert!(cluster.node(leader).reads_lost.is_empty());
+    assert!(cluster.reading.is_empty());
+}
+
+#[test]
+fn a_read_that_waits_on_a_new_leader_is_lost_with_its_leadership() {
+    let (mut cluster, leader) = leader_before_its_first_commit(22);
+    let context = cluster.read(leader).unwrap();
+    // The acknowledgements never arrive, and nothing else does.
+    cluster.network.clear();
+    cluster.cut = vec![leader];
+    cluster.hold = false;
+    cluster.ticks(9);
+    assert!(cluster.node(leader).reads_lost.is_empty());
+    cluster.ticks(11);
+    assert_ne!(cluster.group(leader).role(), Role::Leader);
+    assert_eq!(cluster.node(leader).reads_lost, [context]);
     assert!(cluster.node(leader).reads.is_empty());
-    // From now on the leader takes its own.
-    assert!(cluster.group(leader).read_index(3));
+
+    // The others elect a leader. Back among them, the old one does not
+    // come up with an answer to the old request.
+    let new = cluster.elect();
+    cluster.cut.clear();
+    cluster.ticks(30);
+    assert_eq!(cluster.leader(), Some(new));
+    assert!(cluster.node(leader).reads.is_empty());
+    assert_eq!(cluster.node(leader).reads_lost, [context]);
+}
+
+#[test]
+fn a_read_is_lost_when_leadership_is_handed_over() {
+    let mut cluster = Cluster::new(3, 23);
+    let leader = cluster.elect();
+    let target = if leader == 1 { 2 } else { 1 };
+    cluster.hold = true;
+    let context = cluster.read(leader).unwrap();
     cluster.pump();
+    // The heartbeats that would confirm the read are lost; the hand-over
+    // goes through.
+    cluster.network.clear();
+    cluster.hold = false;
+    cluster.group(leader).transfer_leader(target);
+    assert_eq!(cluster.group(leader).transferring(), Some(target));
+    assert!(!cluster.group(leader).serving());
+    cluster.pump();
+    assert_eq!(cluster.leader(), Some(target));
+    assert_eq!(cluster.node(leader).reads_lost, [context]);
+    assert!(cluster.node(leader).reads.is_empty());
+    assert!(cluster.group(target).serving());
+}
+
+#[test]
+fn a_leader_serves_only_while_a_majority_answers_it() {
+    // An election timeout of 25 ticks, so that the leader does not give up
+    // while this looks at it; contact is asked for within 10.
+    let mut cluster = Cluster::build(3, Some(25), 25);
+    let leader = cluster.elect();
+    let (a, b) = match leader {
+        1 => (2, 3),
+        2 => (1, 3),
+        _ => (1, 2),
+    };
+    cluster.ticks(30);
+    assert!(cluster.group(leader).serving());
+    assert!(!cluster.group(a).in_contact());
+    assert!(!cluster.group(a).serving());
+
+    // One follower is enough for a majority of three.
+    cluster.cut = vec![a];
+    cluster.ticks(40);
+    assert!(cluster.group(leader).serving());
+
+    // Without either, the leader serves for ten more ticks and then not,
+    // long before it stops being the leader.
+    cluster.cut = vec![a, b];
+    cluster.ticks(10);
+    assert!(cluster.group(leader).serving());
+    cluster.tick();
+    assert!(!cluster.group(leader).serving());
+    assert!(!cluster.group(leader).in_contact());
+    assert_eq!(cluster.group(leader).role(), Role::Leader);
+    // It still takes a write and a read; neither gets anywhere.
+    let index = cluster.propose(leader, b"w");
+    let context = cluster.read(leader).unwrap();
+    cluster.ticks(3);
+    assert!(cluster.group(leader).commit_index() < index);
+    assert!(cluster.node(leader).reads.is_empty());
+
+    // An answer from one follower brings it back, and both through.
+    cluster.cut = vec![a];
+    cluster.tick();
+    assert_eq!(cluster.group(leader).role(), Role::Leader);
+    assert!(cluster.group(leader).serving());
+    assert_eq!(cluster.group(leader).commit_index(), index);
     assert_eq!(
         cluster.node(leader).reads,
         [Read {
-            context: 3,
-            index: 1
+            context,
+            index: index - 1
         }]
     );
+}
+
+#[test]
+fn a_new_leader_is_in_contact_through_the_votes_it_got() {
+    let (mut cluster, leader) = leader_before_its_first_commit(26);
+    // Elected, and nothing else has reached it yet.
+    assert!(cluster.group(leader).in_contact());
+    assert!(!cluster.group(leader).serving());
+    cluster.hold = false;
+    cluster.pump();
+    assert!(cluster.group(leader).serving());
+    // Contact with the followers of an earlier term does not count.
+    let next = if leader == 1 { 2 } else { 1 };
+    cluster.group(next).take_over();
+    cluster.pump();
+    assert!(cluster.group(next).serving());
+    assert!(!cluster.group(leader).in_contact());
+}
+
+#[test]
+fn a_group_of_one_is_always_in_contact() {
+    let mut cluster = Cluster::new(1, 27);
+    let leader = cluster.elect();
+    cluster.ticks(100);
+    assert!(cluster.group(leader).in_contact());
+    assert!(cluster.group(leader).serving());
 }
 
 #[test]
@@ -1030,17 +1206,40 @@ fn a_group_of_one_answers_a_read_at_once() {
     let mut cluster = Cluster::new(1, 21);
     let leader = cluster.elect();
     let index = cluster.propose(leader, b"w");
-    assert!(cluster.group(leader).read_index(9));
+    let context = cluster.read(leader).unwrap();
     cluster.pump();
     // The index is the commit index at the time of the request, which the
     // proposal made just before has not moved yet.
     assert_eq!(
         cluster.node(leader).reads,
         [Read {
-            context: 9,
+            context,
             index: index - 1
         }]
     );
+}
+
+#[test]
+fn a_member_takes_leadership_from_a_leader_that_is_alive() {
+    let mut cluster = Cluster::new(3, 24);
+    let leader = cluster.elect();
+    let other = if leader == 1 { 2 } else { 1 };
+    // An election that is merely asked for is ignored by members that
+    // hear the leader.
+    cluster.group(other).campaign();
+    cluster.pump();
+    assert_eq!(cluster.leader(), Some(leader));
+    assert_eq!(cluster.group(leader).term(), 1);
+    // Taking over is not.
+    cluster.group(other).take_over();
+    cluster.pump();
+    assert_eq!(cluster.leader(), Some(other));
+    assert!(cluster.settled_on(other));
+    assert_eq!(cluster.group(other).term(), 2);
+    // On the leader it changes nothing.
+    cluster.group(other).take_over();
+    cluster.ticks(5);
+    assert_eq!(cluster.group(other).term(), 2);
 }
 
 // ---------------------------------------------------------------------
@@ -1137,7 +1336,12 @@ fn random_run(seed: u64) -> (usize, usize, usize) {
                 cluster.network.pop_front();
             }
             64..80 if up => cluster.sync(id),
-            80..92 if up => {
+            80..83 if up => {
+                // Taken or refused; an answer that is too low, or two
+                // answers, fail in `Cluster::process`.
+                let _ = cluster.read(id);
+            }
+            83..92 if up => {
                 writes += 1;
                 let data = writes.to_le_bytes().to_vec();
                 let group = cluster.group(id);
@@ -1178,6 +1382,9 @@ fn random_run(seed: u64) -> (usize, usize, usize) {
     let last = cluster.node(leader).last_applied();
     cluster.assert_applied_alike(last);
     assert_eq!(cluster.node(leader).applied.last().unwrap().data, b"last");
+    // Every read that a member took and that did not go down with it was
+    // answered or reported lost.
+    assert_eq!(cluster.reading, BTreeMap::new(), "seed {seed}");
 
     // A proposal was committed exactly if the entry at its index has its
     // term; then it is that entry, and every member has applied it.
