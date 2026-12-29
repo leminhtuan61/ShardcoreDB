@@ -2,11 +2,14 @@
 
 ShardcoreDB is in early development and is not ready for production. This page lists what it
 does not do: first what is deliberately left out of the first release, then the known limits
-of the code on `main`.
+of the code on `main`, then those of a [replicated cluster](#replication).
 
 ## Out of scope for the first release
 
-- `MULTI`/`EXEC`, Lua scripting, replication, cluster mode, eviction.
+- `MULTI`/`EXEC`, Lua scripting, eviction, and a cluster mode in the sense of Redis
+  Cluster (slots, `-MOVED`, keys spread over nodes).
+- Replication in the default build. It exists behind the cargo feature `replication`, to
+  be tested and measured, with limits of its own ([below](#replication)).
 - Atomic multi-key operations across shards: `MGET`, `MSET`, multi-key `DEL` and multi-key
   `EXISTS` are split by shard and are **not atomic across shards**, only within each shard.
   Another client can see some keys of a `DEL` gone and others still present, and an `MGET`
@@ -15,7 +18,8 @@ of the code on `main`.
 - `MSETNX` with keys on more than one shard (it is refused with a `CROSSSLOT` error).
 - Data types other than strings.
 - RESP3.
-- Durability beyond point-in-time snapshots (no append-only file or write-ahead log).
+- Durability beyond point-in-time snapshots, without `--peers` (no append-only file; the
+  write-ahead log belongs to replication).
 - Authentication and TLS.
 
 ## Current limitations of the code on `main`
@@ -78,7 +82,7 @@ of the code on `main`.
   written. It covers the log and the large items, not the index, the connections or
   the process as a whole, and every shard has a fixed, equal share of it: one shard can be
   full while others are not.
-- On a [single replicated node](configuration.md#a-single-replicated-node) the memory
+- On a node started with `--peers` the memory
   limit refuses a write before it is logged, by an estimate that errs on the side of
   refusing: three segments of a shard's share are set aside instead of one (the smallest
   share of 4 MiB takes 1 MiB of items), every write counts as a new item even when it
@@ -106,3 +110,43 @@ of the code on `main`.
 - At most 256 threads. The rings between the threads grow with the square of their number
   (see [Number of threads](configuration.md#number-of-threads)), and more threads than
   cores share cores.
+
+## Replication
+
+What a cluster started with `--peers` does not do, and what nobody has checked. The full
+account, with what was run, is in
+[Replication](replication.md#limits-and-what-has-not-been-verified).
+
+- **Off by default.** The server has to be built with the cargo feature `replication`.
+- **Membership is fixed.** No node can be added, removed or replaced. A node must come
+  back with the data directory it had: one started with an emptied directory, or an older
+  copy of it, has been seen to stop with a panic when the leader reaches it. A lost
+  majority cannot be recovered.
+- **One node serves all clients**, reads included; the others answer `-READONLY` with the
+  id of the leader, not its address, or `-TRYAGAIN`. Ordinary client libraries do not
+  follow that by themselves.
+- **A write can stay without an answer.** A leader that loses the other nodes while a
+  write waits does not answer it, and keeps the connection open, until it knows what
+  became of the write. Clients need a timeout, and such a write may still take effect
+  later.
+- **Commands with keys on several shards are not atomic**, as without `--peers`, and after
+  a change of leader in the middle of one the reply can be an error although some shards
+  have done their part.
+- **Hot keys are off**, and `--hot-keys on` is refused.
+- **A request longer than 4,128,768 bytes (about 3.9 MiB) is refused** with an error.
+- **`--wal-sync interval:MS` is refused.** With `never`, writes that were answered can be
+  lost when a machine crashes or loses power.
+- **`--max-memory` is not compared between nodes.** A node with a smaller limit stores
+  what the log says, beyond its limit.
+- **Expired keys are removed up to a second later** than without `--peers`, and are
+  counted by `DBSIZE` until then.
+- **Disk.** Every shard reserves its log file in steps of `--raft-snapshot-bytes`: 64 MiB
+  per thread with the default, from the first start. A node whose disk is full stops.
+  Nothing locks a data directory against a second server.
+- **No authentication or encryption between nodes.**
+- **Not verified:** power loss; real disks; x86-64; nodes on more than one host; clocks
+  that differ between nodes; `--max-memory` that differs between nodes; client libraries
+  other than go-redis with a loop that follows the leader; snapshots of more than some
+  ten megabytes sent between nodes; runs longer than minutes. The linearizability test
+  with cut connections has not been run since the time and memory rules and the
+  snapshots were added.

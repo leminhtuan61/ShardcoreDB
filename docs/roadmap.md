@@ -30,12 +30,17 @@ the on-disk format and the command set can all change.
 | Output buffer limits per connection: pausing clients that do not read, closing them at a hard limit | Implemented | [`crates/shardcoredb`](../crates/shardcoredb) |
 | Memory limit (`--max-memory`): a full shard refuses writes with `-OOM`; writes clean the log on demand before they are refused | Implemented | [`crates/shardcoredb`](../crates/shardcoredb), [`crates/storage`](../crates/storage) |
 | Automatic snapshots, configuration file, graceful shutdown | Planned | — |
-| Write-ahead log, replication, cluster mode, eviction, more data types, transactions, RESP3, TLS and ACLs, tiering | Future | — |
+| [Replication](replication.md), behind the cargo feature `replication` (off by default): a write-ahead log per shard, Raft per shard over three nodes, one leader node, per-shard snapshots and log cuts, snapshots sent to a node that is behind | Implemented | [`crates/replication`](../crates/replication), [`crates/shardcoredb`](../crates/shardcoredb) |
+| Replication: membership change, nodes on more than one machine, `--wal-sync interval` | Future | — |
+| A write-ahead log without replication, cluster mode, eviction, more data types, transactions, RESP3, TLS and ACLs, tiering | Future | — |
 
 ## Roadmap
 
-Directions after the first release. These are planned designs, not commitments, and none of
-them is started.
+Directions after the first release. These are planned designs, not commitments. Of them
+only replication is started, and it took another form than the one drawn here: every shard
+is replicated synchronously by Raft, with a write-ahead log of its own, behind the cargo
+feature `replication` ([Replication](replication.md)). The durability and replication
+entries below are the earlier design for a server without that feature.
 
 ```mermaid
 flowchart TB

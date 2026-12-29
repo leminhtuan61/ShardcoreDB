@@ -12,7 +12,7 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 |---|---|
 | `PING [message]` | |
 | `GET key` | |
-| `MGET key [key ...]` | Keys on several shards are read by their owning threads and gathered into one reply. |
+| `MGET key [key ...]` | Keys on several shards are read by their owning threads and gathered into one reply. On a node started with `--peers`, see [On a replicated node](#on-a-replicated-node). |
 | `MSET key value [key value ...]` | Split by shard like `MGET`; atomic within each shard, not across shards. Under memory pressure some pairs can be stored and the reply is the error. |
 | `MSETNX key value [key value ...]` | All keys must be on one shard: give them one [hash tag](#hash-tags). Otherwise the reply is a `CROSSSLOT` error. |
 | `SET key value [NX \| XX] [EX seconds \| PX milliseconds \| EXAT unix-seconds \| PXAT unix-milliseconds \| KEEPTTL]` | `GET` and the `IFEQ` family are not supported and are answered with a syntax error. |
@@ -33,6 +33,8 @@ Replies, error messages and corner cases follow Redis; a
 An expired key is treated as missing and is removed when it is next touched; keys that
 nobody touches again are removed by a background sweep on each thread. The server reads its
 clock once per event-loop iteration, so expiry is accurate to about a millisecond under load.
+On a node started with `--peers` a read removes nothing, and expired keys are removed by
+the time of the shard's log; see [Expiry and time](replication.md#expiry-and-time).
 
 ## Hash tags
 
@@ -54,6 +56,34 @@ of the tag modulo the number of threads, and `DEBUG SHARD key` reports it.
 Keys with braces were placed by their whole name before hash tags existed; a snapshot taken
 then still loads correctly, each key going to the shard that owns it now (see
 [Snapshots](snapshots.md#files)).
+
+## On a replicated node
+
+On a node started with `--peers` ([Replication](replication.md)) the commands are the same,
+and who answers them differs. One node of the cluster, the leader node, executes commands
+on keys; the others refuse them.
+
+| Commands | On the leader node | On the other nodes |
+|---|---|---|
+| Every command on a key, reads included | Executed once the shard's log allows: a write when a majority of the nodes has it, a read after the writes before it | `-READONLY Node N leads the shard of the key; ...` with the id of the leader node, or `-TRYAGAIN ...` while none is known. Nothing was done |
+| `MGET`, `MSET`, `DEL`, `EXISTS` with keys on several shards | Split by shard, each part through its shard's log; not atomic across shards | Refused as a whole, before any shard gets its part |
+| `DBSIZE` | A read of every shard, after the writes before it | Refused like a command on a key |
+| `INFO` (sections `memory`, `persistence`, `stats`, `keyspace`), `DEBUG KEYS` | After the writes before them | Answered from what the node holds: diagnostics, not a read of the cluster |
+| `INFO` (sections `server`, `clients`, `replication`), `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `COMMAND`, `CLIENT` | Answered at once | Answered at once |
+| `BGSAVE`, `SAVE` | A snapshot of every shard of that node | The same |
+
+Replies a server without `--peers` never gives:
+
+| Reply | Meaning |
+|---|---|
+| `-READONLY Node N leads the shard of the key; nothing was done, send the request there` | Another node leads; `N` is its node id |
+| `-TRYAGAIN The shard of the key has no leader that serves it right now; nothing was done, try again` | No leader is known to this node, or the shard has more than 4096 log entries waiting to be executed |
+| `-OOM the shard is out of memory` | The same text as without `--peers`, but decided before the write is logged and by an estimate; see [Memory](replication.md#memory) |
+| `-ERR the request is too long to be replicated: more than 4128768 bytes` | A request has to fit into a log entry |
+| No reply | The outcome of a write is not known to the node; see [Guarantees](replication.md#reads-and-writes-of-one-key) |
+
+`INFO replication` is described under
+[How a client finds the leader](replication.md#how-a-client-finds-the-leader).
 
 ## INFO fields
 
@@ -110,7 +140,7 @@ A few commands exist only so that clients can connect without errors:
 | Command | Behaviour |
 |---|---|
 | `DEBUG CORE`, `DEBUG SHARD key` | The number of the thread serving the connection, and of the shard (thread) that owns `key`. |
-| `DEBUG KEYS` | The number of keys the shard of the thread serving the connection holds, expired keys that have not been removed yet included. |
+| `DEBUG KEYS` | The number of keys the shard of the thread serving the connection holds, expired keys that have not been removed yet included. Answered by every node of a cluster, from what that node holds. |
 | `DEBUG COPY key` | `1` if the thread serving the connection would answer a read of `key` from a [hot-key copy](configuration.md#hot-keys), `0` otherwise. |
 
 ## Usage patterns
@@ -148,5 +178,7 @@ DEL lock:{resource}
 `SET NX PX` and `DEL` are Implemented. Releasing a lock safely (delete only if the token still
 matches) needs a compare-and-delete command, which is Future.
 
-Data is durable only up to the last [snapshot](snapshots.md), and snapshots are taken only on
-request. Do not use ShardcoreDB as a system of record.
+Without `--peers`, data is durable only up to the last [snapshot](snapshots.md), and
+snapshots are taken only on request. A [replicated cluster](replication.md) keeps every
+answered write in the logs of a majority of its nodes, but is there to be tested, not
+relied on. Do not use ShardcoreDB as a system of record.

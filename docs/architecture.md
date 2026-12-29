@@ -17,6 +17,7 @@ proposals are marked as planned designs. The labels are defined in
 - [Storage engine](#storage-engine)
 - [TTL and expiry](#ttl-and-expiry)
 - [Snapshot without fork](#snapshot-without-fork)
+- [Replication](#replication)
 - [Observability and operations](#observability-and-operations)
 - [Design notes and open questions](#design-notes-and-open-questions)
 
@@ -901,6 +902,104 @@ the thread as before. Earlier versions serialised a whole index segment ahead of
 change to it, and a thread whose 1 MiB buffer was full waited for the disk: on a laptop VM
 at 10 million keys that stopped the server for most of a second or two.
 
+## Replication
+
+*Status: Implemented, behind the cargo feature `replication` (off by default). Membership
+change is Future.*
+
+A server started with `--peers` is one node of a cluster, and the shared-nothing layout
+carries over to it: **every shard is replicated on its own**, by a Raft group with one
+member per node, and the thread that owns shard `i` is the only one that touches the
+shard's member, its log files and its connections to thread `i` of the other nodes. How
+to run a cluster and what it guarantees is in [Replication](replication.md).
+
+```mermaid
+flowchart LR
+  C([Client]) -->|"commands"| L
+  subgraph N1["Node 1 (leader node)"]
+    direction TB
+    L["Thread 0<br/>dispatcher"] --> M0["Member of shard 0"]
+    M0 --> W0[("wal + snapshot<br/>shard-0/")]
+    M0 --> S0[("Shard 0")]
+    L1["Thread 1"] --> M1["Member of shard 1"]
+    M1 --> W1[("shard-1/")]
+  end
+  subgraph N2["Node 2"]
+    direction TB
+    F0["Thread 0<br/>member of shard 0"]
+    F1["Thread 1<br/>member of shard 1"]
+  end
+  subgraph N3["Node 3"]
+    direction TB
+    G0["Thread 0<br/>member of shard 0"]
+    G1["Thread 1<br/>member of shard 1"]
+  end
+  M0 <-->|"peer port + 0"| F0
+  M0 <-->|"peer port + 0"| G0
+  M1 <-->|"peer port + 1"| F1
+  M1 <-->|"peer port + 1"| G1
+```
+
+- **A member that does no I/O.** The consensus protocol is the `raft` crate of TiKV
+  (raft-rs), wrapped per shard by `crates/replication` (`shard.rs`): a state machine that
+  is told what happened (a request arrived, bytes of another node arrived, the log file
+  was written or synced, a tick passed) and says what follows (bytes for the log, frames
+  for other nodes, writes to execute, reads that may run, refusals). It reads no clock and
+  opens no file, which is what lets a [simulation](testing.md#simulation-of-a-replicated-shard)
+  run a whole group in one thread on simulated disks and networks.
+- **The loop drives it.** Each iteration of a replicated thread's event loop reports the
+  completions of the log file to the member, ticks it from a monotonic clock, feeds it
+  what arrived from other nodes and from clients, and then asks it once what follows. The
+  bytes for the log go out as one write and at most one sync per iteration, on the
+  thread's own io_uring; what further iterations want written while that write is in the
+  kernel goes out together when it completes, which is all the group commit there is. A
+  write is therefore answered at the earliest in the iteration after the one that took it.
+- **Commands wait in reply slots.** A command on a key is not executed when it arrives:
+  its reply slot stays open, exactly as for a command another thread executes, until the
+  member says it may run. A write is logged as the request the client sent (the part of a
+  multi-key command for one shard is turned back into a request of its own), and every
+  node executes those bytes. A read is never logged: it is parked until the member has
+  confirmed with a majority that it still leads (the read index of Raft) and the writes
+  taken before it have been executed.
+- **One leader node.** Every group elects on its own, which would leave the leaders of the
+  shards on different nodes and a client looking for the right node per key. A policy
+  brings them together: the group of shard 0 is the anchor, a member that leads another
+  shard hands it to the node that leads the anchor, and the anchor's node asks for the
+  shards that have no leader. The other shards wait longer before they elect (25 to 49
+  ticks against 10 to 19), so that after a failure the anchor's new leader has taken them
+  before their own timers split them at random. The policy only asks for what any member
+  may ask for, so a wrong picture costs time, not correctness. The threads of a node see
+  each other's shards through one small structure of atomics, the only state they share.
+- **The same on every node.** The copies of a shard must end up identical, so nothing that
+  changes a store depends on the node: a write runs at the time its log entry carries,
+  the expiry sweep and the log cleaner go by the time the log has been executed up to (a
+  leader moves it with an entry of its own on an idle shard), and reads remove nothing.
+  The memory limit is enforced before a write is logged, on the leader, with a
+  reservation for the writes on their way; what is in the log is stored by every node
+  whatever its limit says.
+- **Log files and snapshots.** The log of a shard is a sequence of files with chained
+  checksums and sync marks, which tell the torn end of an interrupted write from damage
+  in a part that had been synced ([testing](testing.md#flipped-bits-in-a-log-file)). Each
+  shard writes a snapshot of its own with the [fork-less snapshot](#snapshot-without-fork)
+  when its log file is full, and then cuts the log. A replicated thread never waits for
+  the disk during a snapshot; it stops executing its log instead. A node that is too far
+  behind for the leader's log is sent the snapshot file in pieces over the peer
+  connection.
+- **Peer transport.** Thread `i` listens on the node's peer port plus `i`; of two nodes
+  the one with the lower id connects. A connection starts with a handshake (cluster id,
+  number of threads, shard layout, snapshot format) and then carries length-prefixed,
+  checksummed frames. A frame for a node that is not connected is dropped, and the
+  protocol sends again what matters.
+
+Where the code is: `crates/replication` (the member, the log format, the policy, the
+simulation), and in the server `worker/replicated.rs` (the loop), `dispatch/replicated.rs`
+(commands, time and memory rules), `walfile.rs` (log files through io_uring), `peer.rs`
+(connections), `persist/replicated.rs` and `worker/replicated/transfer.rs` (snapshots and
+their transfer), `cluster.rs` (options, `node.meta`, `INFO replication`).
+
+Not there: membership change, reads served by followers, hot keys on a replicated node,
+`--wal-sync interval`, and any run on more than one machine.
+
 ## Observability and operations
 
 *Status: Planned and Future.*
@@ -934,4 +1033,4 @@ Today the server takes its options from the command line (see
 | io_uring in containers | Ring setup has been seen to fail with `ENOMEM` in a Docker Desktop VM (cause not established); recent Docker releases block io_uring in the default seccomp profile | Fallback to smaller queues with a warning; `--exact-queue-size` makes it an error; `docker/dev` runs with seccomp unconfined |
 | Differences from Redis | Stricter parsing, missing options | The differential test covers the supported commands; document every intentional difference |
 | Log cleaning | The cleaner's step per loop iteration is fixed, so writers can outrun it; and a step, like a sweep step, reads items that are probably not in the cache | **Open.** Under a memory limit a write that finds the shard full cleans on demand, so a burst is paced instead of refused; a soak test holds the server to that. Without a limit the log still grows during a burst. A budget that follows the garbage produced is the next step if it shows up in measurements |
-| Durability expectations | Users may expect no data loss, or `SAVE` to block as in Redis | Snapshots on request only, stated clearly; automatic snapshots are planned and a write-ahead log is on the roadmap |
+| Durability expectations | Users may expect no data loss, or `SAVE` to block as in Redis | Snapshots on request only, stated clearly; automatic snapshots are planned. A write-ahead log exists only as part of [replication](#replication), behind its feature |
