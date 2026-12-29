@@ -11,7 +11,7 @@ make baseline
 Published results, with the raw CSV behind every number, are in
 [`bench/baselines/`](../bench/baselines/).
 
-Five sets of results are published. All come from one laptop, not from real Linux hardware:
+Seven sets of results are published. All come from one laptop, not from real Linux hardware:
 
 | Results | Section |
 |---|---|
@@ -19,6 +19,8 @@ Five sets of results are published. All come from one laptop, not from real Linu
 | Storage microbenchmarks at 10,000,000 keys, and the cost of a snapshot under load against Valkey's `BGSAVE` | [Storage microbenchmarks and snapshot cost, 2026-12-24](#storage-microbenchmarks-and-snapshot-cost-2026-12-24) |
 | Skewed and hot keys, 1 to 4 KB values, multi-key commands, up to 10,000 connections, mass expiry, restart from a snapshot, the snapshot under load after its fix, and the cells missing from 2026-12-23 | [Other workloads, 2026-12-28](#other-workloads-2026-12-28) |
 | Multi-key commands before and after one operation per shard, with `MSET` and hash tags | [Multi-key commands: one operation per shard, 2026-12-28](#multi-key-commands-one-operation-per-shard-2026-12-28) |
+| Where the server's time goes on `get`, and the io_uring network path before and after deferred task running, on 1, 2 and 4 cores and with 1,002 connections | [The io_uring network path, 2026-12-29](#the-io_uring-network-path-2026-12-29) |
+| Faster index lookups: the lookup path profiled, prefetch hints for batches, before and after at 10,000,000 keys and against Valkey on 2 and 4 cores | [Faster index lookups, 2026-12-28](#faster-index-lookups-2026-12-28) |
 | Memory per key and after deletes, against Valkey and Dragonfly | [Memory](#memory) |
 
 Earlier throughput runs (2026-12-20 to 2026-12-22, on 2 cores, with an older harness and an
@@ -1032,6 +1034,334 @@ committed files:
 ```sh
 python3 bench/compare.py --threads bench/baselines/2026-12-28-docker-desktop-multikey-shards/multikey-*/
 ```
+
+## The io_uring network path, 2026-12-29
+
+**What this is:** where ShardcoreDB's server spends its time on `get`, what was changed in the
+io_uring network path because of it, and the throughput and CPU per request before and after
+the change, against Valkey 9.2.2. **These are laptop VM figures**, measured as in
+[Other workloads](#other-workloads-2026-12-28) (same laptop, same VM, `hw` profile, 6 memtier
+threads × 25 connections, 3 runs per server interleaved, 30 s per test, `STRICT=1`
+preflight, one database server at a time, `caffeinate -s -i`; `pmset -g log` showed no sleep
+in the range of any invocation, but the 1-core and churn invocations of the morning ran in
+a maintenance wake, see the [README](../bench/baselines/2026-12-29-docker-desktop-io/README.md)). Each invocation ran three servers interleaved: this branch
+(`shardcoredb`), `main` built by the harness's `shardcoredb-base` target, and Valkey at its
+best `io-threads` for the core count.
+
+### What the network path already had
+
+Before this round, the server already used multishot accept, multishot receive into a
+provided buffer ring, one send per connection per loop iteration with all its ready replies,
+one `io_uring_enter` per iteration for every submission and the wait,
+`IORING_SETUP_SINGLE_ISSUER` with `COOP_TASKRUN` and `TASKRUN_FLAG`, and an eventfd read in
+the ring for wake-ups from other threads ([Network I/O](architecture.md#network-io-io_uring)).
+Most of the ideas this round set out to try were already in place.
+
+### Where the time goes
+
+`perf record -g` (CPU clock; the VM has no hardware counters) of the server on 2 cores under
+`get` with 150 connections, 10 s in the middle of a 25 s load, with `main` and this branch alike:
+
+| Share of the server's samples | pipeline 1 | pipeline 16 |
+|---|---:|---:|
+| Kernel | 86% | 50% |
+| User space (parsing, the store, building replies) | 13% | 47% |
+| `send` (`io_send` → `tcp_sendmsg`), inclusive | 65% | 24% |
+| … of it, loopback delivery to the client (`net_rx_action` softirq) | 36% | |
+| … of it, waking the client (`__wake_up_sync_key`) | about 10% | |
+| `recv` (`io_recv` → `tcp_recvmsg`) | 15% | 7% |
+| Idle (`do_idle`) | | 14 to 16% |
+| Looking up the socket's file (`fget` / `fput`) | 0.6% | |
+| Formatting reply lengths through `core::fmt` | 3.3% | 15% |
+| RESP parsing | 2.5% | |
+| Expiry sweep | 2% | |
+
+- **At pipeline 1 the request is a TCP send on loopback.** Two thirds of the server's time is
+  the send of one small reply, and over half of that is the kernel delivering the packet to
+  the client's socket and waking the client, on the server's core: loopback runs the
+  receiver's network stack in the sender's context. One send per reply is the minimum when
+  the client waits for each reply; io_uring options do not change the TCP work.
+- **At pipeline 16 user space is half the time** and the server is idle 14 to 16% of the
+  time while memtier uses about 40% of its vCPUs, so neither side is saturated; what limits
+  that cell was not found.
+- **The profile overstated `core::fmt`.** On macOS a microbenchmark of the reply encoder took
+  about 18 ns per 32-byte bulk string through `core::fmt` and about 10 ns with the digits
+  written by hand: about 1% of a request's CPU at pipeline 16, not 15%. The same change was
+  merged with the multi-key work (#41) and is in `main` now.
+
+### What changed
+
+- **Deferred task running** (`IORING_SETUP_DEFER_TASKRUN`, Linux 6.1): the kernel queues the
+  ring's completion work for the thread that owns it and runs it in one batch when that
+  thread enters the kernel to wait, instead of interrupting it while it works in user space.
+  It is what the io_uring documentation recommends for a server with one thread per ring
+  ([io_uring_setup(2)](https://man7.org/linux/man-pages/man2/io_uring_setup.2.html),
+  [io_uring and networking in 2023](https://github.com/axboe/liburing/wiki/io_uring-and-networking-in-2023)).
+  On Linux 6.0, where ring setup refuses the flag with `EINVAL`, the server falls back to
+  `COOP_TASKRUN` as before, so the kernel requirement stays 6.0. `INFO server` reports which
+  one the threads got (`io_uring_task_run`).
+
+### Tried and not kept
+
+Each was tried on 2 cores, `get`, one or three runs, against the same build without it:
+
+| Idea | Result on this machine | Why it was left out |
+|---|---|---|
+| `IORING_SETUP_SQPOLL` | 238,000 requests/s at pipeline 1 (−28%), 1.30 M against 2.01 M at pipeline 16 (−35%) | the kernel's polling thread of each ring competes with the server's threads for the same 2 cores |
+| Registered (fixed) files for the sockets | not built: the file lookups it saves are 0.6% of the server's time | a socket removed from the fixed table is released only when the requests issued before its removal complete, so a send stuck on a client that does not read would keep closed sockets open |
+| Registered (fixed) buffers | not applicable | a plain `send` cannot use them (only zero-copy send can), and receives already use the provided buffer ring |
+| Polling the ring for 50 µs before sleeping | 1.96 M against 2.01 M at pipeline 16 | no gain |
+| Sending early, every 32 queued replies, instead of once per loop iteration | 1.46 M against 2.01 M at pipeline 16 (−27%) | more, smaller sends |
+| `COOP_TASKRUN` instead of deferred task running, 3 interleaved runs | 1.63, 1.90, 1.79 M against 1.80, 2.00, 1.98 M at pipeline 16 | the deferred mode was ahead in every pair |
+
+Batching the replies of one connection into one send and one submission per loop iteration
+were already in `main`; nothing further was found to remove there.
+
+### Before and after
+
+Median of 3 runs, lowest and highest run in brackets. **†**: memtier used 70% or more of its
+vCPUs in at least one run of that server (**client-bound**, a lower bound). The CPU per
+request is the server's CPU time divided by the requests it served (the median of the
+runs).
+
+Against `main` at `c56622c`, which still formatted reply lengths through `core::fmt` (the
+branch's build had them written by hand, see below):
+
+| cores | pipeline | test | this branch ops/s | `main` ops/s | change | Valkey ops/s | µs of server CPU per request: branch / `main` / Valkey |
+|---:|---:|---|---:|---:|---:|---:|---|
+| 1 | 1 | get | 189,604 [181,977..190,409] | 183,034 [181,248..187,107] | +3.6% | 129,177 [126,130..132,084] | 5.22 / 5.41 / 7.66 |
+| 1 | 1 | mixed | 189,517 [188,254..191,104] | 185,300 [183,314..185,534] | +2.3% | 130,337 [129,327..133,367] | 5.22 / 5.34 / 7.52 |
+| 1 | 1 | set | 188,852 [186,347..191,426] | 183,144 [180,529..193,032] | +3.1% | 120,097 [118,170..122,320] | 5.24 / 5.41 / 8.24 |
+| 1 | 16 | get | 1,279,697 [1,276,963..1,286,983] | 1,211,414 [1,202,014..1,220,102] | +5.6% | 1,179,879 [1,173,462..1,197,424] | 0.77 / 0.82 / 0.84 |
+| 1 | 16 | mixed | 1,252,406 [1,249,196..1,258,873] | 1,239,957 [1,216,309..1,250,014] | +1.0% | 1,107,136 [1,099,682..1,110,148] | 0.79 / 0.80 / 0.89 |
+| 1 | 16 | set | 1,239,792 [1,213,023..1,263,503] | 1,159,940 [1,146,544..1,210,851] | +6.9% | 742,078 [741,033..745,478] | 0.80 / 0.85 / 1.33 |
+| 2 | 1 | get | 323,977 [247,575..326,186] † | 326,961 [314,234..331,141] † | -0.9% | 129,478 [120,525..140,774] | 5.90 / 5.90 / 15.29 |
+| 2 | 1 | mixed | 313,198 [292,860..326,863] † | 305,496 [300,925..334,008] † | +2.5% | 141,835 [140,192..144,969] | 5.97 / 6.19 / 13.96 |
+| 2 | 1 | set | 317,241 [293,277..322,186] † | 323,003 [322,772..329,958] † | -1.8% | 134,410 [118,467..144,651] | 5.93 / 5.95 / 14.73 |
+| 2 | 16 | get | 1,806,787 [1,497,945..1,865,484] | 1,790,534 [1,709,085..1,842,204] | +0.9% | 1,727,679 [1,514,393..1,730,184] | 0.93 / 0.93 / 1.15 |
+| 2 | 16 | mixed | 1,841,324 [1,819,995..1,956,281] | 1,867,952 [1,559,749..1,952,402] | -1.4% | 1,622,080 [1,617,158..1,698,375] | 0.91 / 0.89 / 1.22 |
+| 2 | 16 | set | 1,741,965 [1,674,251..1,905,326] | 1,815,049 [1,571,410..1,858,122] | -4.0% | 1,125,056 [1,021,645..1,263,947] | 0.97 / 0.92 / 1.76 |
+| 2 | 1 | get, reconnect every 4 requests | 170,422 [169,381..198,416] † | 174,691 [161,806..193,275] † | -2.4% | 98,574 [74,878..112,605] | 9.80 / 9.96 / 18.87 |
+
+Against `main` at `c471d1c`, which writes reply lengths by hand: deferred task running alone.
+`io-1c-p16-b` repeats the 1-core `get` at pipeline 16:
+
+| cores | pipeline | test | this branch ops/s | `main` ops/s | change | Valkey ops/s | µs of server CPU per request: branch / `main` / Valkey |
+|---:|---:|---|---:|---:|---:|---:|---|
+| 1 | 16 | get | 1,419,478 [1,412,533..1,422,927] | 1,389,441 [1,379,325..1,400,450] | +2.2% | 1,266,549 [1,265,802..1,272,630] | 0.70 / 0.71 / 0.78 |
+| 4 | 1 | get | 364,578 [363,834..364,982] † | 361,646 [354,784..363,268] † | +0.8% | 282,166 [279,881..285,553] † | 9.19 / 9.33 / 10.56 |
+| 4 | 1 | mixed | 359,798 [356,860..361,820] † | 355,165 [354,762..356,266] † | +1.3% | 282,457 [282,039..283,334] † | 9.20 / 9.40 / 10.59 |
+| 4 | 1 | set | 356,491 [355,211..358,624] † | 354,479 [345,353..358,443] † | +0.6% | 278,237 [277,035..280,541] † | 9.40 / 9.47 / 10.71 |
+| 4 | 16 | get | 2,830,862 [2,787,816..2,952,512] † | 2,757,682 [2,748,575..2,784,814] † | +2.7% | 2,856,661 [2,754,321..2,879,676] † | 1.07 / 1.05 / 1.05 |
+| 4 | 16 | mixed | 2,789,158 [2,635,841..2,826,269] † | 2,632,188 [2,606,857..2,718,550] † | +6.0% | 2,545,065 [2,369,246..2,555,082] † | 1.12 / 1.11 / 1.17 |
+| 4 | 16 | set | 2,561,943 [2,511,513..2,610,418] † | 2,492,685 [2,478,260..2,585,663] † | +2.8% | 1,365,670 [1,359,155..1,366,328] | 1.14 / 1.11 / 2.19 |
+| 2 | 1 | get, 1,002 connections | 327,226 [325,812..330,996] † | 327,115 [326,996..328,450] † | +0.0% | 148,313 [147,998..148,392] | 6.02 / 6.02 / 13.42 |
+
+- **The gain is small, and only clear on 1 core.** At pipeline 16, `get` gains 6% and `set`
+  7% with the runs of the two builds not overlapping; `mixed` gains 1%, within the noise. At
+  pipeline 1 the gain is 2 to 4%, with the runs overlapping except for `mixed`. The CPU per
+  request falls by the same amount (5.41 to 5.22 µs for `get` at pipeline 1, 0.82 to 0.77 µs
+  at pipeline 16). About 1% of it is the reply lengths, which `main` has now.
+- **On 2 cores there is no measurable change.** Every 2-core cell is within the spread of the
+  runs, from −4% (`set`, pipeline 16, runs overlapping) to +2.5%. At pipeline 1 memtier is
+  the limit (72 to 75% of its vCPUs), so a gain there would be hidden; the CPU per request at
+  pipeline 1 is the same, 5.9 µs.
+- **On 4 cores memtier is the limit in every cell** (80 to 94% of its 4 vCPUs), for
+  ShardcoreDB and for Valkey alike, so these rows show no more than that nothing got worse.
+  The branch is 1% ahead at pipeline 1 and 3 to 6% ahead at pipeline 16, but its CPU per
+  request is the same or slightly higher (1.07 against 1.05 µs for `get`), so this round claims no gain on 4 cores.
+- **Against the newer `main`, deferred task running alone gives 2%** on 1 core, `get`,
+  pipeline 16 (1.42 M against 1.39 M, runs not overlapping; 0.70 against 0.71 µs per
+  request). All three servers are faster in it than in the first table (Valkey by 7%): the
+  first 1-core invocations ran while the Mac was in a maintenance wake with the display off,
+  just after it had woken from sleep; why that makes a difference was not looked into.
+- **1,002 connections are unchanged**: 327,226 against 327,115 requests/s, 6.02 µs per request
+  for both, client-bound (memtier at 74 to 75%); Valkey 148,313. p99 5.9 against 5.8 ms
+  (Valkey 7.8 ms).
+- Churn (connections closed and opened again every 4 requests) is client-bound for both
+  builds (memtier at 77 to 82%), and unchanged (−2.4%, runs overlapping). Its level is lower
+  than on [2026-12-28](#many-connections-and-connection-churn) (220,000) for both builds
+  and for Valkey: the Mac was busier (macOS load average up to 20 during the invocation).
+- Against Valkey nothing changes in kind. ShardcoreDB uses 1.5 times (1 core) and 2.6 times
+  (2 cores, ShardcoreDB client-bound) less CPU per request at pipeline 1, and 1.1 to 1.8
+  times less on 1 and 2 cores at pipeline 16; on 4 cores at pipeline 16, `get` needs the same CPU per
+  request as Valkey (1.07 against 1.05 µs).
+- The CPU per request at pipeline 1 grows with the cores: 5.2 µs on 1 core, 5.9 µs on 2 and
+  9.2 µs on 4. With more shards more requests go to a shard on another thread (3 in 4 on 4
+  cores), which costs a hop and a wake-up; this round did not measure how the 9.2 µs split.
+
+**Which `main` the "before" is.** The 1-core, 2-core and churn invocations measured this
+branch against `main` at `c56622c` (its crates are those of `83d3e5b`), which did not yet
+write reply lengths by hand; that change reached `main` with #41 while this round ran, and
+this branch now sits on `c471d1c`, which has it. So those "before" figures lack a change of about 1% that the "after" figures have (the 2-core
+invocations ran a build of this branch that also reserved space before each length, about
+1 ns per reply, removed afterwards). The 4-core, connection and `1c-p16-b` invocations
+measured against `c471d1c`, so they show deferred task running alone. Each `env.txt` names the
+source and the sha256 of both binaries.
+
+### Reproducing these results
+
+The exact commands, in the order they ran, and the conditions of each invocation are in the
+[README](../bench/baselines/2026-12-29-docker-desktop-io/README.md) of
+`bench/baselines/2026-12-29-docker-desktop-io/`. The tables come from:
+
+```sh
+for d in bench/baselines/2026-12-29-docker-desktop-io/*/; do python3 bench/compare.py --threads "$d"; done
+```
+
+(one directory at a time: `1c-p16` and `1c-p16-b` are the same cell against different
+builds of `main`, and `compare.py` would merge them). How the profile was taken, and the
+`perf report` output behind its table, are in
+[`profile.md`](../bench/baselines/2026-12-29-docker-desktop-io/profile.md).
+
+## Faster index lookups, 2026-12-28
+
+**What this is:** where a lookup of the storage engine spends its time, a change meant to
+shorten it, and that change measured before and after: with the storage microbenchmarks at
+10,000,000 keys, and with the server against Valkey 9.2.2 on 2 and 4 cores. **These are
+laptop figures** (the Docker Desktop Linux VM and macOS on the Apple M1 Pro of the earlier
+sections); nothing here is a result on real Linux hardware or on more than 4 server cores.
+Raw data and the exact commands are in
+[`bench/baselines/2026-12-28-docker-desktop-index/`](../bench/baselines/2026-12-28-docker-desktop-index/README.md).
+The design is described in
+[Lookups and prefetching](architecture.md#lookups-and-prefetching).
+
+### Where a lookup spends its time
+
+perf in the VM (a software clock at 9,999 Hz, as the VM has no hardware counters), 25 s of
+`get_hit` at 10,000,000 keys on `main`, 244,000 samples:
+
+| Where | Share of the samples |
+|---|---:|
+| first read of the item in the log (its flags byte) | about 42% |
+| the control word of the home group (7-bit tags) | about 13% |
+| the slot word whose tag matched (item reference and 24 hash bits) | about 13% |
+| hashing the key (xxh3) | about 3% |
+| comparing the key (`memcmp`) | about 1% |
+| the rest: parsing the item, the deadline, the benchmark loop | about 28% |
+
+The samples gather on the instructions that wait for a load, so these are three cache
+misses, one after the other, each needing the one before: the control word, then the slot
+word it points into, then the item. Bounds checks do not show. The first two are the
+index, the third is the log; fingerprints already keep a lookup from reading the wrong
+item (a miss reads only the control word, which is why `get_miss` costs a quarter of
+`get_hit`). A sampling profile on macOS (Instruments, Time Profiler) gave too few samples
+at the instruction level to say more and is not used.
+
+### What was changed
+
+- **Prefetch hints for batches**: before the requests of a pipeline, or a batch of
+  operations from another thread, are executed, the server starts loading the control word
+  and the slot words of the home group of every key (both follow from the hash), then the
+  item of every key, 16 requests at a time. The misses of the 16 requests overlap.
+- **Tried and not kept: one cache line per group** (MICA, CLHT, Dash), so that a hit reads
+  one line of the index instead of two. Measured below as variant A.
+
+### Storage microbenchmarks
+
+The benchmarks of [2026-12-24](#storage-microbenchmarks), plus `get_hit_batch16`: `get` of
+loaded keys 16 at a time, with both prefetch hints for all 16 keys first, as the server
+handles a pipeline of 16; time per key. Three versions, built from the same commit of
+`main` (`9a944f8`; the storage crate has not changed since `b3ee5f0`):
+
+| Version | |
+|---|---|
+| before | `main` |
+| A | one cache line per index group (7 slots and the control word), and the prefetch hints |
+| B | the index layout of `main`, and the prefetch hints: **what this change ships** |
+
+Two sessions, each with 3 runs per version and system, interleaved (Linux before, A, B,
+then macOS before, A, B, then run 2, ...): session 1 measured before and A, session 2
+before, A and B. The VM runs are pinned to one vCPU. Median of the three runs' medians, ns
+per operation, lowest and highest run in brackets:
+
+Session 2 (2026-12-28, 20:20 to 20:42, macOS load average 3 to 7):
+
+| benchmark | VM before | VM A | VM B | macOS before | macOS A | macOS B |
+|---|---:|---:|---:|---:|---:|---:|
+| `get_hit` | 305.1 [290.9..305.1] | 247.8 [243.9..251.3] | 318.6 [305.7..329.0] | 208.1 [194.9..215.1] | 166.5 [161.0..170.0] | 209.3 [198.8..211.8] |
+| `get_hit_batch16` | | 137.8 [137.7..142.2] | **159.9** [158.5..160.2] | | 101.7 [101.2..102.2] | **112.2** [107.2..113.0] |
+| `get_miss` | 78.7 [78.2..85.3] | 127.4 [126.5..128.3] | 73.8 [71.8..77.1] | 58.0 [56.5..61.2] | 114.8 [108.6..117.1] | 61.2 [54.1..63.4] |
+| `set_same_size` | 396.9 [385.7..403.6] | 275.8 [271.1..278.8] | 426.2 [424.7..430.2] | 276.0 [257.1..276.9] | 285.2 [274.1..609.7] | 275.4 [266.4..308.6] |
+| `insert` | 205.4 [195.6..210.1] | 269.4 [269.1..274.6] | 197.6 [192.6..200.0] | 129.9 [124.5..132.7] | 207.5 [203.5..210.8] | 127.0 [123.4..134.1] |
+
+Session 1 (2026-12-28, 19:43 to 19:57, macOS load average 2 to 4):
+
+| benchmark | VM before | VM A | macOS before | macOS A |
+|---|---:|---:|---:|---:|
+| `get_hit` | 262.3 [257.5..271.1] | 227.7 [223.5..234.8] | 192.5 [186.3..192.7] | 163.1 [157.7..163.6] |
+| `get_hit_batch16` | | 132.0 [130.8..140.8] | | **94.0** [90.4..94.1] |
+| `get_miss` | 66.0 [64.4..70.1] | 117.8 [116.1..118.4] | 51.0 [49.1..52.5] | 106.1 [105.6..107.6] |
+| `set_same_size` | 328.4 [327.0..335.1] | 256.3 [251.5..257.2] | 242.9 [238.6..244.7] | 268.9 [259.2..273.1] |
+| `insert` | 169.9 [168.3..170.0] | 235.7 [234.6..236.6] | 115.7 [112.8..115.8] | 192.1 [191.7..192.9] |
+
+`before` has no `get_hit_batch16`: without the hints, a batch of gets is 16 `get_hit`s.
+
+Memory per key after the load, engine accounting: before and B 75.02 B (index 10.94), A
+75.44 B (index 11.37); process RSS in the VM 77.16 B (before) and 77.38 to 77.40 B (A).
+
+What the figures say:
+
+- **The 100 ns target is met only by batched lookups on macOS with variant A** (94.0 ns in
+  session 1, 101.7 in session 2), **and by no version in the VM** (132 to 160 ns). A single
+  lookup does not come near it: 163 to 319 ns. Three dependent misses into a store of
+  750 MB cannot be made much shorter one at a time; what prefetching buys is overlap.
+- **B, what ships, halves a batched lookup** against 16 single ones: 305 → 160 ns in the
+  VM, 208 → 112 ns on macOS. It leaves everything else as it was: `get_miss`, `insert` and
+  `set_same_size` on macOS are within the spread of `main`. In the VM `get_hit` is 4% and
+  `set_same_size` 7% slower than `main` in this session, with ranges that do not or barely
+  overlap; the code those two run is the same as on `main` (B adds functions, it changes
+  none on these paths), so this is either noise or a change of code placement, and it is
+  reported as a loss.
+- **A** makes a single hit 13 to 20% faster and a batched one 9 to 14% faster than B, but a
+  lookup of a missing key 1.6 to 2.1 times slower and an insert 31 to 66% slower: with one
+  line per group the control words, which `main` keeps together in 1/9 of the index
+  (about 12 MB here), are spread over all 110 MB of it, and a miss or the probe of an
+  insert no longer finds them in the M1 Pro's caches. That is why A was not kept.
+- The two sessions differ by up to 15% for the same binary (`get_hit` before: 262 and
+  305 ns in the VM): the second ran with more other work on the laptop. Compare versions
+  within a session only.
+
+### Throughput against Valkey
+
+The harness's `hw` profile as on [2026-12-23](#setup), with these differences: 3 runs of
+20 s per test after a 5 s warm-up (not 5 of 60 s), only `get` and `mixed`, and the base
+build as a target of its own (`shardcoredb-base`, built from `main`), so that before and
+after are interleaved in one invocation: run 1 measures this change, `main` and Valkey,
+each in a fresh server with its own load of 1,000,000 keys, then run 2, and so on. Valkey
+runs at the `io-threads` value that was fastest at that core count on 2026-12-23 (2 on 2
+cores, 3 on 4). Session: 2026-12-29, 02:33 to 03:10, macOS load average 3.7 to 9, no other
+container running, no sleep.
+
+ops/s, median of 3 runs with the lowest and highest in brackets. † = client-bound (memtier
+at 70% or more of its vCPUs in at least one run). "ranked" says whether the runs of this
+change and of `main` do not overlap.
+
+| cores | pipeline | test | ShardcoreDB `main` | ShardcoreDB, this change | this change / `main` | Valkey | ranked |
+|---:|---:|---|---:|---:|---:|---:|---|
+| 2 | 1 | `get` | 316,762 [313,797..329,005] † | 327,393 [325,525..327,745] † | 1.03 | 150,766 [150,173..151,412] (`valkey-io2`) | no (runs overlap) |
+| 2 | 1 | `mixed` | 315,123 [313,452..317,116] † | 324,512 [323,679..326,561] † | 1.03 | 150,954 [147,858..151,063] (`valkey-io2`) | yes |
+| 2 | 16 | `get` | 1,919,569 [1,852,677..1,958,152] | 2,693,159 [2,574,841..2,710,970] | 1.40 | 1,685,661 [1,675,956..1,699,849] (`valkey-io2`) | yes |
+| 2 | 16 | `mixed` | 1,858,089 [1,812,323..1,864,427] | 2,596,516 [2,594,998..2,599,575] | 1.40 | 1,640,848 [1,629,064..1,660,824] (`valkey-io2`) | yes |
+| 4 | 1 | `get` | 336,605 [330,577..339,486] † | 346,377 [331,882..355,995] † | 1.03 | 259,220 [258,545..259,752] † (`valkey-io3`) | no (runs overlap) |
+| 4 | 1 | `mixed` | 333,619 [329,283..336,155] † | 342,037 [341,587..347,225] † | 1.03 | 252,457 [252,267..261,711] † (`valkey-io3`) | yes |
+| 4 | 16 | `get` | 2,640,334 [2,640,157..2,662,007] † | 2,878,504 [2,782,024..2,930,155] † | 1.09 | 2,632,575 [2,619,747..2,694,002] † (`valkey-io3`) | yes |
+| 4 | 16 | `mixed` | 2,453,936 [2,438,795..2,489,279] † | 2,663,132 [2,634,483..2,693,099] † | 1.09 | 2,292,070 [2,258,442..2,326,538] † (`valkey-io3`) | yes |
+
+What the figures say:
+
+- **Pipeline 16 on 2 cores: 1.40 times `main`** for `get` and for `mixed`, and neither row
+  is client-bound (memtier at up to 60%). Against Valkey at the same core count this
+  change moves ShardcoreDB from 1.14 to 1.60 times Valkey's `get` throughput in this
+  session.
+- **Pipeline 16 on 4 cores: 1.09 times `main`**, ranked, but every row is client-bound
+  (memtier at 80 to 86% of its 4 vCPUs): the server could do more than this shows, so the
+  gain is a lower bound, and the order against Valkey is the order in which memtier gets
+  requests through.
+- **Pipeline 1: 1.03 times `main`** on 2 and 4 cores, client-bound in every row; ranked for
+  `mixed`, not for `get`. A connection then sends one request at a time, so the look-ahead
+  of a pipeline does nothing; what is left is the prefetch of the batches that threads
+  send each other (half the keys on 2 cores, three quarters on 4 are another thread's).
 
 ## Memory
 

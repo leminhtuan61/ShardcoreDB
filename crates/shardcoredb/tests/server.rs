@@ -704,3 +704,18 @@ fn client_disconnects() {
     let mut newcomer = server.connect();
     roundtrip(&mut newcomer, &[b"PING"], b"+PONG\r\n");
 }
+
+/// `INFO` names how the kernel runs the completion work of the threads'
+/// rings: deferred to the thread on Linux 6.1 and later, cooperative on 6.0.
+#[test]
+fn info_names_how_completion_work_is_run() {
+    let Some(server) = Server::start(&[]) else {
+        return;
+    };
+    let mut c = server.connect();
+    let task_run = info(&mut c, "server", "io_uring_task_run");
+    assert!(
+        matches!(task_run.as_str(), "deferred" | "cooperative"),
+        "unexpected io_uring_task_run: {task_run}"
+    );
+}

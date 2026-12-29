@@ -141,6 +141,12 @@ pub fn hash_tag(key: &[u8]) -> &[u8] {
     key
 }
 
+/// Requests whose keys are prefetched together (see
+/// [`Dispatcher::prefetch`]): a pipeline of 16, as in the benchmark harness.
+/// More would gain little, as a core keeps only so many cache misses in
+/// flight, and would load lines that may be evicted again before use.
+pub const PREFETCH_BATCH: usize = 16;
+
 /// The shard that owns `key` when there are `shards` shards:
 /// `xxh3(hash_tag(key)) % shards` (see [`hash_tag`]).
 pub fn shard_of(key: &[u8], shards: usize) -> usize {
@@ -668,6 +674,28 @@ impl<S: ServerStore> Dispatcher<S> {
         }
     }
 
+    /// Starts loading, for the keys among `keys` that belong to this
+    /// thread's shard, the parts of the store that requests on them will
+    /// read: first the index for all of them, then the items. Requests
+    /// handled together, as a pipeline or a batch from another thread, then
+    /// wait for memory once or twice in all instead of up to three times
+    /// each. Changes nothing; see [`ShardStore::prefetch_index`].
+    pub fn prefetch(&self, keys: &[&[u8]]) {
+        let store = self.engine.store();
+        let mut local = 0u64;
+        for (i, key) in keys.iter().take(64).enumerate() {
+            if self.shards == 1 || shard_of(key, self.shards) == self.id {
+                store.prefetch_index(key);
+                local |= 1 << i;
+            }
+        }
+        for (i, key) in keys.iter().take(64).enumerate() {
+            if local >> i & 1 != 0 {
+                store.prefetch_item(key);
+            }
+        }
+    }
+
     fn send(&mut self, shard: usize, kind: OpKind, ticket: Ticket, bytes: &[u8]) {
         self.outgoing[shard].push_op(kind, ticket, bytes);
         self.awaiting += 1;
@@ -1055,9 +1083,39 @@ impl<S: ServerStore> Dispatcher<S> {
             self.record(from, outcome);
         }
 
+        for chunk in batch.ops.chunks(PREFETCH_BATCH) {
+            self.receive_ops(from, chunk, &batch.data);
+        }
+        batch.clear();
+    }
+
+    /// Executes operations received from thread `from`, after starting to
+    /// load what they will read (see [`prefetch`](Self::prefetch)).
+    fn receive_ops(&mut self, from: usize, ops: &[Op], data: &[u8]) {
+        if ops.len() > 1 {
+            let mut keys: [&[u8]; PREFETCH_BATCH] = [&[]; PREFETCH_BATCH];
+            let mut n = 0;
+            for op in ops {
+                let bytes = &data[op.bytes.clone()];
+                let key = match op.kind {
+                    OpKind::Command => match self.parser.parse(bytes) {
+                        Ok(Parsed::Request(request)) => request.get(1),
+                        _ => None,
+                    },
+                    // A list of keys, often more than one batch holds;
+                    // its keys are read one after another anyway.
+                    OpKind::Keys(_) | OpKind::Stats | OpKind::Snapshot => None,
+                };
+                if let Some(key) = key {
+                    keys[n] = key;
+                    n += 1;
+                }
+            }
+            self.prefetch(&keys[..n]);
+        }
         let back = &mut self.outgoing[from];
-        for op in &batch.ops {
-            let bytes = &batch.data[op.bytes.clone()];
+        for op in ops {
+            let bytes = &data[op.bytes.clone()];
             let start = back.data.len();
             let outcome = match op.kind {
                 OpKind::Command => {
@@ -1090,7 +1148,6 @@ impl<S: ServerStore> Dispatcher<S> {
                 outcome,
             });
         }
-        batch.clear();
     }
 }
 
@@ -1119,7 +1176,11 @@ mod tests {
             .collect()
     }
 
-    fn dispatch(dispatcher: &mut Dispatcher<HashMapStore>, queue: &mut ReplyQueue, argv: &[&[u8]]) {
+    fn dispatch<S: ServerStore>(
+        dispatcher: &mut Dispatcher<S>,
+        queue: &mut ReplyQueue,
+        argv: &[&[u8]],
+    ) {
         let mut raw = Vec::new();
         encode::command(&mut raw, argv);
         let mut parser = Parser::new();
@@ -1131,9 +1192,9 @@ mod tests {
 
     /// Moves the open batch from `from` to `to` and lets `to` handle it,
     /// delivering results to `queue` (the only connection in these tests).
-    fn hand_over(
-        from: &mut Dispatcher<HashMapStore>,
-        to: &mut Dispatcher<HashMapStore>,
+    fn hand_over<S: ServerStore>(
+        from: &mut Dispatcher<S>,
+        to: &mut Dispatcher<S>,
         queue: &mut ReplyQueue,
     ) {
         let mut batch = std::mem::take(from.outgoing_mut(to.id()));
@@ -1758,5 +1819,145 @@ mod tests {
         batch.clear();
         assert!(batch.is_empty());
         assert_eq!(batch.allocated_bytes(), allocated);
+    }
+
+    /// A store that records the prefetch hints it is given.
+    #[derive(Default)]
+    struct Recording {
+        store: HashMapStore,
+        hints: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Recording {
+        fn take_hints(&self) -> Vec<String> {
+            std::mem::take(&mut self.hints.borrow_mut())
+        }
+    }
+
+    impl ShardStore for Recording {
+        fn prefetch_index(&self, key: &[u8]) {
+            let key = String::from_utf8_lossy(key);
+            self.hints.borrow_mut().push(format!("index {key}"));
+        }
+        fn prefetch_item(&self, key: &[u8]) {
+            let key = String::from_utf8_lossy(key);
+            self.hints.borrow_mut().push(format!("item {key}"));
+        }
+        fn get(&mut self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
+            self.store.get(key, now_ms)
+        }
+        fn set(
+            &mut self,
+            key: &[u8],
+            value: &[u8],
+            options: shardcoredb_storage::SetOptions,
+            now_ms: u64,
+        ) -> Result<shardcoredb_storage::SetOutcome, shardcoredb_storage::StoreError> {
+            self.store.set(key, value, options, now_ms)
+        }
+        fn del(&mut self, key: &[u8], now_ms: u64) -> bool {
+            self.store.del(key, now_ms)
+        }
+        fn expiry(&mut self, key: &[u8], now_ms: u64) -> shardcoredb_storage::KeyExpiry {
+            self.store.expiry(key, now_ms)
+        }
+        fn set_expiry(
+            &mut self,
+            key: &[u8],
+            expiry: shardcoredb_storage::SetExpiry,
+            now_ms: u64,
+        ) -> Result<bool, shardcoredb_storage::StoreError> {
+            self.store.set_expiry(key, expiry, now_ms)
+        }
+        fn sweep(&mut self, budget: usize, now_ms: u64) -> Sweep {
+            self.store.sweep(budget, now_ms)
+        }
+        fn expiring(&self) -> usize {
+            self.store.expiring()
+        }
+        fn len(&self) -> usize {
+            self.store.len()
+        }
+    }
+
+    impl ServerStore for Recording {}
+
+    /// The first `n` keys `key:<i>` of shard `shard` out of `shards`.
+    fn keys_of_shard(shard: usize, shards: usize, n: usize) -> Vec<String> {
+        (0..)
+            .map(|i| format!("key:{i}"))
+            .filter(|key| shard_of(key.as_bytes(), shards) == shard)
+            .take(n)
+            .collect()
+    }
+
+    /// The hints `prefetch` gives for `keys`: all index hints, then all
+    /// item hints.
+    fn hints(keys: &[String]) -> Vec<String> {
+        let index = keys.iter().map(|key| format!("index {key}"));
+        index
+            .chain(keys.iter().map(|key| format!("item {key}")))
+            .collect()
+    }
+
+    #[test]
+    fn prefetch_hints_only_the_local_keys_index_first() {
+        let local = keys_of_shard(0, 3, 3);
+        let remote = keys_of_shard(2, 3, 2);
+        let d0 = Dispatcher::new(0, 3, Recording::default());
+        let keys =
+            [&local[0], &remote[0], &local[1], &remote[1], &local[2]].map(|key| key.as_bytes());
+        d0.prefetch(&keys);
+        assert_eq!(d0.store().take_hints(), hints(&local));
+        d0.prefetch(&[]);
+        assert!(d0.store().take_hints().is_empty());
+    }
+
+    #[test]
+    fn a_received_batch_is_prefetched_in_chunks_and_answered_as_before() {
+        let remote = keys_of_shard(1, 2, 2 * PREFETCH_BATCH + 3);
+        let mut d0 = Dispatcher::new(0, 2, Recording::default());
+        let mut d1 = Dispatcher::new(1, 2, Recording::default());
+        let mut queue = ReplyQueue::new();
+
+        for key in &remote {
+            dispatch(
+                &mut d0,
+                &mut queue,
+                &[b"SET", key.as_bytes(), key.as_bytes()],
+            );
+        }
+        hand_over(&mut d0, &mut d1, &mut queue);
+        hand_over(&mut d1, &mut d0, &mut queue);
+        assert_eq!(ready(&mut queue), "+OK\r\n".repeat(remote.len()));
+        let expected: Vec<String> = remote.chunks(PREFETCH_BATCH).flat_map(hints).collect();
+        assert_eq!(d1.store().take_hints(), expected);
+
+        // GET, and MGET, whose list of keys gets no hint; a lone operation
+        // gets none either.
+        for key in &remote {
+            dispatch(&mut d0, &mut queue, &[b"GET", key.as_bytes()]);
+        }
+        let local = keys_of_shard(0, 2, 1);
+        dispatch(
+            &mut d0,
+            &mut queue,
+            &[b"MGET", remote[0].as_bytes(), local[0].as_bytes()],
+        );
+        hand_over(&mut d0, &mut d1, &mut queue);
+        hand_over(&mut d1, &mut d0, &mut queue);
+        let mut expected = String::new();
+        for key in &remote {
+            expected += &format!("${}\r\n{key}\r\n", key.len());
+        }
+        expected += &format!("*2\r\n${}\r\n{}\r\n$-1\r\n", remote[0].len(), remote[0]);
+        assert_eq!(ready(&mut queue), expected);
+        let expected: Vec<String> = remote.chunks(PREFETCH_BATCH).flat_map(hints).collect();
+        assert_eq!(d1.store().take_hints(), expected);
+        assert!(d0.store().take_hints().is_empty());
+
+        dispatch(&mut d0, &mut queue, &[b"GET", remote[0].as_bytes()]);
+        hand_over(&mut d0, &mut d1, &mut queue);
+        assert!(d1.store().take_hints().is_empty());
     }
 }

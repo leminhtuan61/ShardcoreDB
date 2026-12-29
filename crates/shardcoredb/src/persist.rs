@@ -12,8 +12,10 @@
 //!
 //! Nothing here calls `write`, `fsync` or `rename`: every file operation is
 //! a request on the thread's io_uring, and its completion arrives in the
-//! event loop like any other. The operations on one file form a [`Job`]: a
-//! queue of steps of which one at a time is in the kernel.
+//! event loop like any other. The operations on one file form a
+//! [`Job`](crate::filejob::Job): a queue of steps of which one at a time is
+//! in the kernel. The shard keeps its jobs in a table, by the number that
+//! comes back in the completions of their requests.
 //!
 //! ```text
 //! create "snapshot-<generation>-<shard>.scdb.tmp"
@@ -76,34 +78,33 @@
 //! persistence` counts these waits (`snapshot_backpressure_waits`) and the
 //! keys copied ahead of a change (`snapshot_copied_keys`).
 
-use std::collections::VecDeque;
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::io;
 use std::mem;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use io_uring::{IoUring, opcode, squeue, types};
+use io_uring::{IoUring, squeue};
 use shardcoredb_storage::{
     CleanerStats, Engine, KeyExpiry, LogStats, SetExpiry, SetOptions, SetOutcome, ShardStore,
     SnapshotProgress, StoreError, Sweep,
 };
 
 use crate::dispatch::{FinishedSave, SHARD_LAYOUT, ServerStore, ShardOutcome};
+pub(crate) use crate::filejob::OP_FILE;
+use crate::filejob::{Finished, Job, JobTable, Step, c_name};
 use crate::snapshot::{
     self, MANIFEST_NAME, Manifest, ShardFile, ShardHeader, TMP_SUFFIX, shard_file_name,
 };
 
-/// The operation, in the high half of `user_data`, of requests that belong
-/// to a [`Job`]; the low half says which one.
-pub(crate) const OP_FILE: u64 = 4;
 /// The job that writes this shard's file.
 const JOB_SHARD: u32 = 0;
 /// The job that commits a snapshot, or cleans up after one that failed.
 const JOB_COMMIT: u32 = 1;
+/// Number of jobs in a shard's table.
+const JOBS: usize = 2;
 
 /// Slots of the index one [`Shard::tick`] serializes: one segment of full
 /// size, or a few smaller ones. A segment holds at most 3584 keys, so this
@@ -143,14 +144,6 @@ const WALK_SHARE_INV: u32 = 40;
 /// step of the event loop.
 const ROOM_STEP_BYTES: usize = 64 * 1024;
 
-/// Most bytes passed to one write request; the kernel refuses more than
-/// `i32::MAX`.
-const MAX_WRITE: usize = 1 << 30;
-
-fn user_data(job: u32) -> u64 {
-    (OP_FILE << 32) | u64::from(job)
-}
-
 pub(crate) fn is_retryable(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
@@ -186,171 +179,10 @@ impl SnapshotDir {
     }
 }
 
-/// One file operation. Names are relative to the snapshot directory.
-#[derive(Debug)]
-enum Step {
-    /// Creates (or empties) a file and makes it the job's file.
-    Create(CString),
-    /// Appends to the job's file.
-    Write(Vec<u8>),
-    /// Syncs the job's file.
-    Sync,
-    /// Starts writing back the job's file to the disk, without waiting for
-    /// it: `sync_file_range` with `SYNC_FILE_RANGE_WRITE` over the whole
-    /// file.
-    StartWriteback,
-    Rename(CString, CString),
-    /// Syncs the directory, which makes renames in it durable.
-    SyncDir,
-    /// Removes a file. Failing to is not an error: the file may not exist,
-    /// and a file left behind is removed at the next start.
-    Remove(CString),
-}
-
-/// A sequence of file operations, executed one at a time through the ring.
-#[derive(Debug, Default)]
-struct Job {
-    steps: VecDeque<Step>,
-    /// The step in the kernel. The request points into it, so it stays here,
-    /// untouched, until its completion has arrived.
-    current: Option<Step>,
-    file: Option<File>,
-    /// Where the next write goes in the file.
-    offset: u64,
-    /// How much of the `Write` in `current` earlier requests have written.
-    written: usize,
-    /// Steps completed.
-    done: usize,
-    /// The first error. Once set, no further step is started.
-    error: Option<io::Error>,
-}
-
-impl Job {
-    /// `true` if nothing is in the kernel and nothing is queued.
-    fn is_idle(&self) -> bool {
-        self.current.is_none() && self.steps.is_empty()
-    }
-
-    /// The request for the next step, if one can be started now. The step
-    /// becomes `current`.
-    fn next_entry(&mut self, dir: RawFd) -> Option<squeue::Entry> {
-        if self.current.is_some() || self.error.is_some() {
-            return None;
-        }
-        let step = self.steps.pop_front()?;
-        let dir = types::Fd(dir);
-        let file = self.file.as_ref().map(|file| types::Fd(file.as_raw_fd()));
-        let entry = match (&step, file) {
-            (Step::Create(name), _) => opcode::OpenAt::new(dir, name.as_ptr())
-                .flags(libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC)
-                .mode(0o644)
-                .build(),
-            (Step::Write(buffer), Some(file)) => {
-                let rest = &buffer[self.written..];
-                let len = rest.len().min(MAX_WRITE) as u32;
-                opcode::Write::new(file, rest.as_ptr(), len)
-                    .offset(self.offset)
-                    .build()
-            }
-            (Step::Sync, Some(file)) => opcode::Fsync::new(file).build(),
-            (Step::StartWriteback, Some(file)) => opcode::SyncFileRange::new(file, 0)
-                .flags(libc::SYNC_FILE_RANGE_WRITE)
-                .build(),
-            (Step::Rename(from, to), _) => {
-                opcode::RenameAt::new(dir, from.as_ptr(), dir, to.as_ptr()).build()
-            }
-            (Step::SyncDir, _) => opcode::Fsync::new(dir).build(),
-            (Step::Remove(name), _) => opcode::UnlinkAt::new(dir, name.as_ptr()).build(),
-            (Step::Write(_) | Step::Sync | Step::StartWriteback, None) => {
-                self.fail(io::Error::other("no file has been created"));
-                return None;
-            }
-        };
-        // Moving the step does not move the heap memory the request points
-        // to (the bytes of a name or of a buffer).
-        self.current = Some(step);
-        Some(entry)
-    }
-
-    /// The request built by [`next_entry`](Self::next_entry) never reached
-    /// the kernel.
-    fn not_submitted(&mut self, error: io::Error) {
-        self.current = None;
-        self.fail(error);
-    }
-
-    fn fail(&mut self, error: io::Error) {
-        self.steps.clear();
-        self.file = None;
-        self.error.get_or_insert(error);
-    }
-
-    /// Handles the completion of the current step. Returns the buffer of a
-    /// write that is now complete, for reuse.
-    fn complete(&mut self, result: i32) -> Option<Vec<u8>> {
-        let step = self.current.take()?;
-        let error = || io::Error::from_raw_os_error(-result);
-        match step {
-            Step::Write(buffer) => {
-                if result < 0 {
-                    if matches!(-result, libc::EINTR | libc::EAGAIN) {
-                        self.steps.push_front(Step::Write(buffer));
-                    } else {
-                        self.fail(error());
-                    }
-                    return None;
-                }
-                if result == 0 {
-                    self.fail(io::ErrorKind::WriteZero.into());
-                    return None;
-                }
-                self.written += result as usize;
-                self.offset += result as u64;
-                if self.written < buffer.len() {
-                    // A short write: go on where it stopped.
-                    self.steps.push_front(Step::Write(buffer));
-                    return None;
-                }
-                self.written = 0;
-                self.done += 1;
-                return Some(buffer);
-            }
-            Step::Create(_) if result >= 0 => {
-                // SAFETY: `result` is a file descriptor the kernel just
-                // opened for this request; nothing else owns it.
-                self.file = Some(unsafe { File::from_raw_fd(result) });
-            }
-            Step::Remove(_) => {}
-            _ if result < 0 => {
-                self.fail(error());
-                return None;
-            }
-            _ => {}
-        }
-        self.done += 1;
-        None
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        // The kernel may still read the memory of a request in flight (the
-        // ring is torn down asynchronously): leak it rather than free it.
-        if let Some(step) = self.current.take() {
-            mem::forget(step);
-        }
-    }
-}
-
-fn c_name(name: &str) -> CString {
-    CString::new(name).expect("file names have no NUL bytes")
-}
-
-/// The snapshot file of this shard, being written.
+/// The snapshot file of this shard, being written by job [`JOB_SHARD`].
 #[derive(Debug)]
 struct Saving {
     generation: u64,
-    job: Job,
     /// The final name of the file, for messages.
     name: String,
     /// Blocks written or queued so far.
@@ -386,10 +218,10 @@ impl Saving {
     }
 }
 
-/// The last steps of a snapshot, on the thread that coordinates it.
+/// The last steps of a snapshot, on the thread that coordinates it, done by
+/// job [`JOB_COMMIT`].
 #[derive(Debug)]
 struct Commit {
-    job: Job,
     generation: u64,
     /// Number of keys of the snapshot if the job writes the manifest;
     /// `None` if it only cleans up after a failure.
@@ -412,6 +244,9 @@ pub(crate) struct Shard {
     id: usize,
     shards: usize,
     dir: Option<Arc<SnapshotDir>>,
+    /// The file jobs of this thread. Those of `saving` and `commit` are
+    /// empty when there is none.
+    jobs: JobTable<JOBS>,
     saving: Option<Saving>,
     /// How writing this shard's file ended, until the event loop takes it.
     outcome: Option<ShardOutcome>,
@@ -446,6 +281,7 @@ impl Shard {
             id,
             shards,
             dir,
+            jobs: JobTable::new(),
             saving: None,
             outcome: None,
             commit: None,
@@ -461,25 +297,18 @@ impl Shard {
     /// operations are handled here and now; the others are appended to
     /// [`completions`](Self::completions) for the event loop.
     pub fn reap(&mut self) {
-        // Each job has at most one request in the kernel.
-        let mut files = [(0u32, 0i32); 2];
-        let mut count = 0;
         for cqe in self.ring.completion() {
             let user_data = cqe.user_data();
-            if user_data >> 32 == OP_FILE && count < files.len() {
-                files[count] = (user_data as u32, cqe.result());
-                count += 1;
-            } else {
+            if user_data >> 32 != OP_FILE {
                 self.completions
                     .push((user_data, cqe.result(), cqe.flags()));
+                continue;
             }
-        }
-        for &(job_id, result) in &files[..count] {
-            let job = match job_id {
-                JOB_SHARD => self.saving.as_mut().map(|saving| &mut saving.job),
-                _ => self.commit.as_mut().map(|commit| &mut commit.job),
-            };
-            let Some(mut buffer) = job.and_then(|job| job.complete(result)) else {
+            // The low half is the job. Each job has at most one request in
+            // the kernel, and the next one is only started after this.
+            let job_id = user_data as u32;
+            let Some(Finished::Written(mut buffer)) = self.jobs.complete(job_id, cqe.result())
+            else {
                 continue;
             };
             if job_id == JOB_SHARD
@@ -523,29 +352,19 @@ impl Shard {
         let Some(dir) = self.dir.as_ref().map(|dir| dir.fd()) else {
             return;
         };
-        let job = match which {
-            JOB_SHARD => self.saving.as_mut().map(|saving| &mut saving.job),
-            _ => self.commit.as_mut().map(|commit| &mut commit.job),
-        };
-        let Some(entry) = job.and_then(|job| job.next_entry(dir)) else {
+        let Some(entry) = self.jobs.next_entry(which, dir) else {
             return;
         };
         // SAFETY: the request refers to the directory, which is open for as
         // long as this shard exists, to the job's file, which is only closed
         // when the job has no request in flight, and to memory of the step
         // that is now the job's `current`: the bytes of a file name or of a
-        // write buffer. `current` is not touched until the completion of
-        // this request has been reaped (`Job::complete`), and a job that is
+        // buffer. `current` is not touched until the completion of this
+        // request has been reaped (`JobTable::complete`), and a job that is
         // dropped with a request in flight leaks it.
-        let pushed = unsafe { self.push(entry.user_data(user_data(which))) };
+        let pushed = unsafe { self.push(entry) };
         if let Err(error) = pushed {
-            let job = match which {
-                JOB_SHARD => self.saving.as_mut().map(|saving| &mut saving.job),
-                _ => self.commit.as_mut().map(|commit| &mut commit.job),
-            };
-            if let Some(job) = job {
-                job.not_submitted(error);
-            }
+            self.jobs[which].not_submitted(error);
         }
     }
 
@@ -555,6 +374,7 @@ impl Shard {
         let Some(saving) = &mut self.saving else {
             return;
         };
+        let job = &mut self.jobs[JOB_SHARD];
         let mut buffer = mem::take(&mut self.spare);
         buffer.clear();
         if !last {
@@ -579,18 +399,16 @@ impl Shard {
         saving.unsynced += buffer.len();
         if !buffer.is_empty() {
             saving.queued += buffer.capacity();
-            saving.job.steps.push_back(Step::Write(buffer));
+            job.steps.push_back(Step::Write(buffer));
         }
         if !last && saving.unsynced >= WRITEBACK_EVERY {
             saving.unsynced = 0;
-            saving.job.steps.push_back(Step::StartWriteback);
+            job.steps.push_back(Step::StartWriteback);
         }
         if last {
             let tmp = format!("{}{TMP_SUFFIX}", saving.name);
-            saving.job.steps.push_back(Step::Sync);
-            saving
-                .job
-                .steps
+            job.steps.push_back(Step::Sync);
+            job.steps
                 .push_back(Step::Rename(c_name(&tmp), c_name(&saving.name)));
             saving.sealed = true;
         }
@@ -599,17 +417,17 @@ impl Shard {
     /// Gives up the snapshot file being written and records the failure.
     /// Only called when the job has no request in flight.
     fn fail_saving(&mut self) {
-        let Some(mut saving) = self.saving.take() else {
+        let Some(saving) = self.saving.take() else {
             return;
         };
         self.copied += self.engine.snapshot_copied();
         self.engine.snapshot_end();
         self.spare = Vec::new();
-        let error = saving
-            .job
+        let error = self.jobs[JOB_SHARD]
             .error
             .take()
             .unwrap_or_else(|| io::Error::other("unknown error"));
+        self.jobs.clear(JOB_SHARD);
         eprintln!(
             "shardcoredb: thread {}: cannot write the snapshot file {}: {error}",
             self.id, saving.name
@@ -634,12 +452,12 @@ impl Shard {
     /// loop* in the module documentation.
     #[cold]
     fn queue_buffer(&mut self) {
-        let Some(saving) = &self.saving else {
+        if self.saving.is_none() {
             // No file to write to: nothing can be done with the records.
             self.engine.snapshot_end();
             return;
-        };
-        if saving.job.error.is_some() {
+        }
+        if self.jobs[JOB_SHARD].error.is_some() {
             // The file is lost; `tick` reports it once the job has nothing
             // in flight. The records are of no use any more.
             self.engine.snapshot_end();
@@ -664,7 +482,8 @@ impl Shard {
         loop {
             match &self.saving {
                 Some(saving)
-                    if saving.job.error.is_none() && saving.queued > saving.backlog_limit => {}
+                    if self.jobs[JOB_SHARD].error.is_none()
+                        && saving.queued > saving.backlog_limit => {}
                 _ => return,
             }
             self.start_next(JOB_SHARD);
@@ -674,9 +493,7 @@ impl Shard {
                 Err(error) => {
                     // The ring itself failed; the event loop will find out
                     // and stop the server.
-                    if let Some(saving) = &mut self.saving {
-                        saving.job.error.get_or_insert(error);
-                    }
+                    self.jobs[JOB_SHARD].error.get_or_insert(error);
                 }
             }
             self.reap();
@@ -766,13 +583,14 @@ impl Shard {
     /// module documentation.
     pub fn tick(&mut self) {
         if let Some(saving) = &mut self.saving {
-            if saving.job.error.is_some() {
-                if saving.job.current.is_none() {
+            let job = &self.jobs[JOB_SHARD];
+            if job.error.is_some() {
+                if job.current.is_none() {
                     self.fail_saving();
                 }
             } else {
                 if !saving.walked
-                    && saving.job.steps.is_empty()
+                    && job.steps.is_empty()
                     && self.engine.snapshot_buffered() <= BUFFER_LIMIT
                 {
                     let now = Instant::now();
@@ -784,7 +602,7 @@ impl Shard {
                         saving.walked = progress == SnapshotProgress::Complete;
                     }
                 }
-                if saving.job.is_idle() {
+                if job.is_idle() {
                     if saving.sealed {
                         self.outcome = Some(ShardOutcome {
                             generation: saving.generation,
@@ -794,6 +612,7 @@ impl Shard {
                             }),
                         });
                         self.saving = None;
+                        self.jobs.clear(JOB_SHARD);
                         self.spare = Vec::new();
                     } else if saving.walked {
                         self.flush(true);
@@ -808,31 +627,34 @@ impl Shard {
             }
         }
 
-        if let Some(commit) = &mut self.commit {
-            if commit.job.error.is_some() && commit.job.current.is_none() {
-                let error = commit.job.error.take();
+        if let Some(commit) = &self.commit {
+            let job = &mut self.jobs[JOB_COMMIT];
+            if job.error.is_some() && job.current.is_none() {
+                let error = job.error.take();
                 eprintln!(
                     "shardcoredb: cannot commit snapshot {}: {}",
                     commit.generation,
                     error.map_or_else(String::new, |error| error.to_string())
                 );
-                if commit.keys.is_some() && commit.job.done < COMMIT_STEPS {
+                if commit.keys.is_some() && job.done < COMMIT_STEPS {
                     // The manifest was not replaced, so the previous
                     // snapshot is still the current one: remove the files of
                     // this one.
                     let generation = commit.generation;
-                    self.commit = Some(self.cleanup_job(generation));
+                    self.begin_cleanup(generation);
                 } else {
                     // Either this was the cleanup, or the manifest is in
                     // place and only syncing the directory failed; then the
                     // files must stay, and the save is reported as failed
                     // because it may not survive a power failure.
                     self.commit = None;
+                    self.jobs.clear(JOB_COMMIT);
                     self.committed = Some(None);
                 }
-            } else if commit.job.is_idle() {
+            } else if job.is_idle() {
                 self.committed = Some(commit.keys);
                 self.commit = None;
+                self.jobs.clear(JOB_COMMIT);
             }
             self.start_next(JOB_COMMIT);
         }
@@ -842,26 +664,24 @@ impl Shard {
     /// waiting for a completion: the event loop must not block.
     pub fn busy(&self) -> bool {
         let saving = self.saving.as_ref().is_some_and(|saving| {
-            if saving.job.error.is_some() {
-                return saving.job.current.is_none();
+            let job = &self.jobs[JOB_SHARD];
+            if job.error.is_some() {
+                return job.current.is_none();
             }
             let buffered = self.engine.snapshot_buffered();
-            let write = (saving.job.current.is_none()
-                && (!saving.job.steps.is_empty()
+            let write = (job.current.is_none()
+                && (!job.steps.is_empty()
                     || saving.sealed
                     || saving.walked
                     || buffered >= saving.block_at + MIN_BLOCK))
                 || (!saving.walked && buffered > BUFFER_LIMIT);
             let walk = !saving.walked
-                && saving.job.steps.is_empty()
+                && job.steps.is_empty()
                 && buffered <= BUFFER_LIMIT
                 && (self.idle || saving.walk_delay(Instant::now()).is_zero());
             write || walk
         });
-        let commit = self
-            .commit
-            .as_ref()
-            .is_some_and(|commit| commit.job.current.is_none());
+        let commit = self.commit.is_some() && self.jobs[JOB_COMMIT].current.is_none();
         saving || commit || self.outcome.is_some() || self.committed.is_some()
     }
 
@@ -871,9 +691,10 @@ impl Shard {
     /// is none).
     pub fn snapshot_wait(&self) -> Option<Duration> {
         let saving = self.saving.as_ref()?;
-        if saving.job.error.is_some()
+        let job = &self.jobs[JOB_SHARD];
+        if job.error.is_some()
             || saving.walked
-            || !saving.job.steps.is_empty()
+            || !job.steps.is_empty()
             || self.engine.snapshot_buffered() > BUFFER_LIMIT
         {
             return None;
@@ -887,8 +708,8 @@ impl Shard {
         self.outcome.take()
     }
 
-    /// A job that removes every file of a snapshot that failed.
-    fn cleanup_job(&self, generation: u64) -> Commit {
+    /// Starts a commit that removes every file of a snapshot that failed.
+    fn begin_cleanup(&mut self, generation: u64) {
         let mut job = Job::default();
         for shard in 0..self.shards {
             let name = shard_file_name(generation, shard);
@@ -899,11 +720,11 @@ impl Shard {
         job.steps.push_back(Step::Remove(c_name(&format!(
             "{MANIFEST_NAME}{TMP_SUFFIX}"
         ))));
-        Commit {
-            job,
+        self.jobs.set(JOB_COMMIT, job);
+        self.commit = Some(Commit {
             generation,
             keys: None,
-        }
+        });
     }
 
     /// On the coordinating thread, when every shard has reported: makes the
@@ -913,7 +734,7 @@ impl Shard {
     /// available from [`take_committed`](Self::take_committed) later.
     pub fn begin_commit(&mut self, finished: FinishedSave, previous: Option<(u64, usize)>) {
         let Some(files) = finished.files else {
-            self.commit = Some(self.cleanup_job(finished.generation));
+            self.begin_cleanup(finished.generation);
             return;
         };
         let manifest = Manifest {
@@ -938,8 +759,8 @@ impl Shard {
                     .push_back(Step::Remove(c_name(&shard_file_name(generation, shard))));
             }
         }
+        self.jobs.set(JOB_COMMIT, job);
         self.commit = Some(Commit {
-            job,
             generation: finished.generation,
             keys: Some(manifest.records()),
         });
@@ -953,6 +774,16 @@ impl Shard {
 }
 
 impl ShardStore for Shard {
+    #[inline]
+    fn prefetch_index(&self, key: &[u8]) {
+        self.engine.prefetch_index(key);
+    }
+
+    #[inline]
+    fn prefetch_item(&self, key: &[u8]) {
+        self.engine.prefetch_item(key);
+    }
+
     fn get(&mut self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
         // A read can remove an expired key, which is a change.
         self.relieve();
@@ -1018,22 +849,12 @@ impl ServerStore for Shard {
     fn used_memory(&self) -> usize {
         // The buffers queued or being written are not the engine's any
         // more, and the spare one is not yet.
-        let in_flight = |job: &Job| {
-            job.current
-                .iter()
-                .chain(&job.steps)
-                .map(|step| match step {
-                    Step::Write(buffer) => buffer.capacity(),
-                    _ => 0,
-                })
-                .sum::<usize>()
-        };
         self.engine.memory_usage().total()
             + self.spare.capacity()
             + self
                 .saving
                 .as_ref()
-                .map_or(0, |saving| in_flight(&saving.job))
+                .map_or(0, |_| self.jobs[JOB_SHARD].write_memory())
     }
 
     fn snapshot_copied(&self) -> u64 {
@@ -1091,9 +912,9 @@ impl ServerStore for Shard {
         let mut job = Job::default();
         job.steps
             .push_back(Step::Create(c_name(&format!("{name}{TMP_SUFFIX}"))));
+        self.jobs.set(JOB_SHARD, job);
         self.saving = Some(Saving {
             generation,
-            job,
             name,
             blocks: 0,
             block_at,
@@ -1107,153 +928,5 @@ impl ServerStore for Shard {
             queued: 0,
             backlog_limit: (self.engine.memory_usage().total() / BACKLOG_FRACTION).max(MIN_BACKLOG),
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Runs a job to its end against a fake kernel that completes every
-    /// request with the result `kernel` gives for it.
-    fn run(job: &mut Job, mut kernel: impl FnMut(&Step, usize) -> i32) -> Vec<String> {
-        let mut log = Vec::new();
-        while job.next_entry(-1).is_some() {
-            let step = job.current.as_ref().unwrap();
-            let rest = match step {
-                Step::Write(buffer) => buffer.len() - job.written,
-                _ => 0,
-            };
-            let result = kernel(step, rest);
-            log.push(match step {
-                Step::Create(name) => format!("create {}", name.to_str().unwrap()),
-                Step::Write(_) => format!("write {rest} at {} -> {result}", job.offset),
-                Step::Sync => "sync".to_owned(),
-                Step::StartWriteback => "writeback".to_owned(),
-                Step::Rename(from, to) => {
-                    format!("rename {} {}", from.to_str().unwrap(), to.to_str().unwrap())
-                }
-                Step::SyncDir => "syncdir".to_owned(),
-                Step::Remove(name) => format!("remove {}", name.to_str().unwrap()),
-            });
-            if matches!(step, Step::Create(_)) && result >= 0 {
-                // Stand in for the descriptor the kernel would return: a
-                // real one, because the job owns and closes it.
-                let file = File::open("/dev/null").unwrap();
-                job.current = None;
-                job.file = Some(file);
-                job.done += 1;
-            } else {
-                job.complete(result);
-            }
-        }
-        log
-    }
-
-    fn job(steps: Vec<Step>) -> Job {
-        let mut job = Job::default();
-        job.steps = steps.into();
-        job
-    }
-
-    fn file_steps() -> Vec<Step> {
-        vec![
-            Step::Create(c_name("f.tmp")),
-            Step::Write(vec![1; 100]),
-            Step::Write(vec![2; 50]),
-            Step::StartWriteback,
-            Step::Sync,
-            Step::Rename(c_name("f.tmp"), c_name("f")),
-            Step::SyncDir,
-            Step::Remove(c_name("old")),
-        ]
-    }
-
-    #[test]
-    fn steps_run_in_order() {
-        let mut job = job(file_steps());
-        let log = run(&mut job, |_, rest| rest as i32);
-        assert_eq!(
-            log,
-            [
-                "create f.tmp",
-                "write 100 at 0 -> 100",
-                "write 50 at 100 -> 50",
-                "writeback",
-                "sync",
-                "rename f.tmp f",
-                "syncdir",
-                "remove old",
-            ]
-        );
-        assert!(job.is_idle() && job.error.is_none());
-        assert_eq!((job.offset, job.done), (150, 8));
-    }
-
-    #[test]
-    fn short_and_interrupted_writes_continue_where_they_stopped() {
-        let mut job = job(file_steps());
-        let mut calls = 0;
-        let log = run(&mut job, |step, rest| {
-            calls += 1;
-            match step {
-                Step::Write(_) if calls % 3 == 0 => -libc::EINTR,
-                Step::Write(_) => rest.min(40) as i32,
-                _ => 0,
-            }
-        });
-        assert_eq!(
-            log[1..7],
-            [
-                "write 100 at 0 -> 40",
-                "write 60 at 40 -> -4",
-                "write 60 at 40 -> 40",
-                "write 20 at 80 -> 20",
-                "write 50 at 100 -> -4",
-                "write 50 at 100 -> 40",
-            ]
-        );
-        assert!(job.is_idle() && job.error.is_none());
-        assert_eq!((job.offset, job.done), (150, 8));
-    }
-
-    #[test]
-    fn the_first_error_stops_the_job() {
-        for failing in 0..7 {
-            let mut job = job(file_steps());
-            let mut calls = 0;
-            let log = run(&mut job, |_, rest| {
-                calls += 1;
-                if calls == failing + 1 {
-                    -libc::ENOSPC
-                } else {
-                    rest as i32
-                }
-            });
-            assert_eq!(log.len(), failing + 1, "{log:?}");
-            assert_eq!(
-                job.error.as_ref().and_then(io::Error::raw_os_error),
-                Some(libc::ENOSPC)
-            );
-            assert_eq!(job.done, failing);
-            assert!(job.is_idle() && job.file.is_none());
-        }
-        // A write that writes nothing would never end.
-        let mut job = job(file_steps());
-        run(&mut job, |step, _| {
-            i32::from(!matches!(step, Step::Write(_)))
-        });
-        assert_eq!(
-            job.error.as_ref().map(io::Error::kind),
-            Some(io::ErrorKind::WriteZero)
-        );
-    }
-
-    #[test]
-    fn a_file_that_cannot_be_removed_is_not_an_error() {
-        let mut job = job(vec![Step::Remove(c_name("a")), Step::Remove(c_name("b"))]);
-        let log = run(&mut job, |_, _| -libc::ENOENT);
-        assert_eq!(log, ["remove a", "remove b"]);
-        assert!(job.is_idle() && job.error.is_none());
     }
 }

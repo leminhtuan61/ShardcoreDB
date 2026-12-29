@@ -23,6 +23,8 @@
 //! - [`bufring`]: memory for the io_uring provided buffer ring.
 //! - `server` (Linux only): starts and stops the threads.
 //! - `worker` (Linux only): the io_uring event loop of one thread.
+//! - `filejob` (Linux only): file operations as requests on a thread's
+//!   io_uring.
 //! - `persist` (Linux only): a thread's shard together with its io_uring,
 //!   and the writing of snapshot files through it.
 //! - `sys` (Linux only): the few system calls made directly.
@@ -31,14 +33,16 @@
 //! from `shardcoredb-spsc`, and each shard is a
 //! [`ShardStore`](shardcoredb_storage::ShardStore) from `shardcoredb-storage`.
 //!
-//! Everything except `server`, `worker`, `persist` and `sys` is portable, so
-//! its tests run on any host. `unsafe` is confined to [`bufring`], `worker`,
-//! `persist` and `sys` (and, outside this crate, to the ring in
-//! `shardcoredb-spsc`).
+//! Everything except `server`, `worker`, `filejob`, `persist` and `sys` is
+//! portable, so its tests run on any host. `unsafe` is confined to
+//! [`bufring`], `worker`, `filejob`, `persist` and `sys` (and, outside this
+//! crate, to the ring in `shardcoredb-spsc`).
 
 pub mod bufring;
 pub mod command;
 pub mod dispatch;
+#[cfg(target_os = "linux")]
+mod filejob;
 pub mod info;
 #[cfg(target_os = "linux")]
 mod persist;

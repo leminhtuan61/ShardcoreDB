@@ -1,0 +1,38 @@
+== macos-after-1 start
+time 2026-12-28T19:32:41
+macos loadavg { 69.92 69.56 53.76 }
+vm loadavg 20.16 12.79 6.90 36/767 36382
+container scdb-commit-queue shardcoredb-dev Up 3 minutes
+container scdb-sim-harness shardcoredb-dev Up 4 minutes
+stats scdb-commit-queue 426.02% 297.1MiB / 7.667GiB
+stats scdb-sim-harness 1021.26% 708.6MiB / 7.667GiB
+    Finished `bench` profile [optimized + debuginfo] target(s) in 0.60s
+     Running benches/store.rs (target/release/build/shardcoredb-storage/bf9071f80da6270e/out/store-bf9071f80da6270e)
+store: 10000000 keys of 16 bytes, values of 32 bytes, each with a deadline
+load: 11.85 s, 1185.4 ns per key on average (from an empty store)
+bytes per key, engine accounting: 75.44 (log 64.07, index 11.37, large items 0.00)
+bytes per key, process RSS after the load minus before: 52.03 (1474560 -> 521748480 bytes)
+Benchmarking store/get_hit/10000000
+Benchmarking store/get_hit/10000000: Warming up for 3.0000 s
+Benchmarking store/get_hit/10000000: Collecting 100 samples in estimated 10.004 s (6.7M iterations)
+Benchmarking store/get_hit/10000000: Analyzing
+store/get_hit/10000000  time:   [559.61 ns 697.44 ns 873.91 ns]
+Found 16 outliers among 100 measurements (16.00%)
+  6 (6.00%) high mild
+  10 (10.00%) high severe
+Benchmarking store/get_hit_batch16/10000000
+Benchmarking store/get_hit_batch16/10000000: Warming up for 3.0000 s
+Benchmarking store/get_hit_batch16/10000000: Collecting 100 samples in estimated 10.004 s (8.9M iterations)
+Benchmarking store/get_hit_batch16/10000000: Analyzing
+store/get_hit_batch16/10000000
+                        time:   [454.97 ns 608.72 ns 816.50 ns]
+Found 7 outliers among 100 measurements (7.00%)
+  5 (5.00%) high mild
+  2 (2.00%) high severe
+Benchmarking store/get_miss/10000000
+Benchmarking store/get_miss/10000000: Warming up for 3.0000 s
+Benchmarking store/get_miss/10000000: Collecting 100 samples in estimated 10.001 s (18M iterations)
+error: bench failed, to rerun pass `-p shardcoredb-storage --bench store`
+
+Caused by:
+  process didn't exit successfully: `<checkout>/target/release/build/shardcoredb-storage/bf9071f80da6270e/out/store-bf9071f80da6270e --bench` (signal: 15, SIGTERM: termination signal)

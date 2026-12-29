@@ -126,14 +126,18 @@ This is a sketch, not the code.
 | Multishot accept | One submission yields a completion per new connection | Implemented |
 | Multishot receive with a provided buffer ring | The kernel picks a buffer per chunk; no buffers posted per connection. Requests are parsed in place and only an incomplete tail is copied | Implemented |
 | Batched send, one `io_uring_enter` per iteration | Amortises system calls across connections; pipelined requests share a send | Implemented |
-| `IORING_SETUP_SINGLE_ISSUER` (with cooperative task running) | Kernel fast path for a single submitting thread | Implemented |
+| `IORING_SETUP_SINGLE_ISSUER` | Kernel fast path for a single submitting thread | Implemented |
+| Deferred task running (`IORING_SETUP_DEFER_TASKRUN`, Linux 6.1) | The kernel queues a ring's completion work (receiving into a buffer, posting the completion) for the thread that owns it, which runs it in one batch when it enters the kernel to wait; nothing interrupts the thread while it works in user space. On Linux 6.0 the ring falls back to cooperative task running (`COOP_TASKRUN`), so the kernel requirement stays 6.0. `INFO` says which one the threads got (`io_uring_task_run`). Recommended for networking servers in the io_uring documentation ([io_uring_setup(2)](https://man7.org/linux/man-pages/man2/io_uring_setup.2.html), [io_uring and networking in 2023](https://github.com/axboe/liburing/wiki/io_uring-and-networking-in-2023)) | Implemented |
 | Smaller queues when ring setup fails with `ENOMEM` | The server starts with halved queue sizes instead of failing and prints a warning naming the size it got; `--exact-queue-size` makes it a startup error | Implemented |
 | Thread pinning and one `SO_REUSEPORT` listener per core | The kernel spreads connections over cores. For a non-zero port the server first binds a probe socket without `SO_REUSEPORT`, so a second server cannot start on a port already in use and split its connections | Implemented |
 | Wake-up through an eventfd read queued in each thread's io_uring | A thread blocked in the kernel sees a batch from another thread as an ordinary completion (see [Sharding and cross-core dispatch](#sharding-and-cross-core-dispatch)) | Implemented |
 | Stop on `SIGINT` / `SIGTERM`; a thread that fails stops the others | Clean exit | Implemented |
 | Output buffer limits: pausing a connection by cancelling its multishot receive, closing it at a hard limit | Bound memory per connection (see [Clients that do not read](#clients-that-do-not-read)) | Implemented |
 | Graceful shutdown: draining in-flight requests and replies before closing | Operability | Planned |
-| Registered files, fixed buffers, zero-copy send for large values | Fewer copies and less per-operation overhead | Future |
+| Registered (fixed) files for the sockets | Saves looking up the socket's file on every send (`fget`/`fput`). Measured at about 0.6% of the server's CPU time (profile of `get` on 2 cores); not worth it, because on the kernels the server supports a socket removed from the fixed table is only released once the requests that were issued before its removal have completed, so one send stuck on a client that does not read would keep closed sockets open | Not done |
+| Fixed (registered) buffers | A plain `send` cannot use them (only `SEND_ZC` can); receives already use the provided buffer ring | Not applicable |
+| `IORING_SETUP_SQPOLL` | A kernel thread per ring takes the submissions. Tried on 2 cores: 28% (pipeline 1) and 35% (pipeline 16) fewer requests per second, because the polling threads compete with the server's own threads for the same cores | Not done |
+| Zero-copy send for large values | Fewer copies for values of many KiB; small replies are slower with it (a second completion per send) | Future |
 
 ### Clients that do not read
 
@@ -424,6 +428,58 @@ flowchart LR
   its own heap block. See [Log and cleaner](#log-and-cleaner).
 - **No `unsafe` code** in the crate, and no locks: one log and one index per shard. Items
   are read through byte slices, which is why they need no alignment.
+- **Lookups** read a control word, a slot word and the item; a batch of requests can
+  overlap these cache misses with prefetch hints. See
+  [Lookups and prefetching](#lookups-and-prefetching).
+
+### Lookups and prefetching
+
+A lookup of a key hashes it (xxh3), reads the directory and the segment's header (small,
+and in the caches), then the control word of the key's home group, then the slot word
+whose tag matched, then the item in the log: two cache lines for a 64-byte item that does
+not start on a line boundary. The control words of a segment are stored together, apart
+from the slot words, so they take 1/9 of the index (about 12 MB at 10 million keys) and
+are the part most likely to be in a cache; a lookup of a key that is not there, and the
+probe of an insert, read nothing else. In a store much larger than the caches the slot
+word and the item are cache misses, and each depends on the one before it.
+
+A profile of `get_hit` at 10,000,000 keys in the Linux VM (perf with a software clock,
+as the VM has no hardware counters) put about 42% of the samples on the first read of the
+item, about 13% on the control word, about 13% on the slot word, 3% on hashing and 1% on
+comparing the key; bounds checks did not show.
+
+**Prefetch hints for batches.** `ShardStore::prefetch_index(key)` starts loading the
+control word and the slot words of a key's home group: both addresses follow from the hash
+alone, so the two misses overlap. `prefetch_item(key)` then reads them, takes the first
+entry whose tag and hash bits match and starts loading the first two cache lines of its
+item. Neither changes anything. A caller with several requests in hand calls the first for
+every key, then the second for every key, then executes the requests, so that the misses
+of different requests overlap instead of following one another. The server does this for
+up to 16 requests at a time: for a pipeline, it parses the requests that have arrived
+ahead of the one it executes (a lone request is parsed once, as before), and for the
+single-key operations another thread sends it in a batch (the list of keys of a
+multi-key command is not hinted). Only keys of the thread's own shard are prefetched. The hints are plain loads whose value is thrown away (`std::hint::black_box`),
+not prefetch instructions, so the crate keeps its `#![forbid(unsafe_code)]`.
+
+**Tried and not kept: one cache line per group.** Storing each group's control word with
+its 8 slot words (7 slots and a spare byte, to fit 64 bytes), as MICA, CLHT and Dash do,
+makes a lookup that finds its key read one line of the index instead of two. It cut
+`get_hit` by 13 to 20% and the batched lookup by another 9 to 14%, but the control words
+were then spread over the whole index, about 110 MB instead of 12 MB: a lookup of a
+missing key took 1.6 to 2.1 times as long and an insert 31 to 66% longer, at 0.4 more
+bytes per key.
+See [Faster index lookups](benchmarks.md#faster-index-lookups-2026-12-28) for the figures.
+The code is not on `main`.
+
+**Prior art.** The bucket of one cache line with short fingerprints next to the
+references, tried above, is that of MICA (Lim, Han, Andersen and Kaminsky, NSDI '14),
+CLHT (David, Guerraoui and Trigonakis, *Asynchronized Concurrency*, ASPLOS '15) and Dash
+(Lu, Hao, Wang and Lo, *Dash: Scalable Hashing on Persistent Memory*, VLDB '20); the tag
+bits kept in the index entry are those of FASTER's hash index (Chandramouli et al.,
+SIGMOD '18). MICA also prefetches the index buckets and then the items of all requests of
+a batch before it processes them; the same two stages are the group prefetching of Chen,
+Ailamaki, Gibbons and Mowry, *Improving Hash Join Performance through Prefetching*
+(ICDE '04). No code was taken from any of them.
 
 ### Item format
 

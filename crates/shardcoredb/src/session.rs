@@ -11,6 +11,8 @@
 
 use shardcoredb_resp::{ParseError, Parsed, Parser, Request};
 
+use crate::dispatch::PREFETCH_BATCH;
+
 /// Upper bound on buffered, not yet executable input per connection, matching
 /// Redis' default `client-query-buffer-limit`.
 const MAX_PENDING_INPUT: usize = 1024 * 1024 * 1024;
@@ -30,6 +32,15 @@ pub enum Flow {
     Continue,
     /// Stop: keep the rest of the input, unparsed, for a later call.
     Stop,
+}
+
+/// What [`Session::feed_ahead`] passes to its caller.
+pub enum Input<'a, 'p, 'b> {
+    /// A complete request to handle, and the bytes it was parsed from.
+    Request(Request<'p, 'b>, &'b [u8]),
+    /// Argument 1 (the key, for most commands) of each of the next requests
+    /// that has one, in order: a hint of what they will read.
+    Ahead(&'a [&'b [u8]]),
 }
 
 #[derive(Debug, Default)]
@@ -85,9 +96,33 @@ impl Session {
         parser: &mut Parser,
         on_request: impl FnMut(Request<'_, '_>, &[u8]) -> Flow,
     ) -> Result<(), ProtocolError> {
+        let mut on_request = on_request;
+        self.feed_ahead(data, parser, |input| match input {
+            Input::Request(request, raw) => on_request(request, raw),
+            Input::Ahead(_) => Flow::Continue,
+        })
+    }
+
+    /// The same as [`feed`](Self::feed), with one more kind of call: before
+    /// the requests of a pipeline are handled, the keys of up to
+    /// [`PREFETCH_BATCH`] of them are passed in one [`Input::Ahead`]. That
+    /// is where the caller can start loading what the requests will read,
+    /// so that their cache misses overlap. What `handle` returns for it is
+    /// ignored.
+    ///
+    /// Keys are only passed ahead when more than one complete request is
+    /// buffered; a lone request is handled as by `feed`, parsed once. The
+    /// requests of a pipeline are parsed twice: once to look ahead, once to
+    /// be handled.
+    pub fn feed_ahead(
+        &mut self,
+        data: &[u8],
+        parser: &mut Parser,
+        mut handle: impl FnMut(Input<'_, '_, '_>) -> Flow,
+    ) -> Result<(), ProtocolError> {
         let result = if self.buffered() == 0 {
             self.release();
-            drain(data, parser, on_request).map(|(consumed, missing)| {
+            drain(data, parser, &mut handle).map(|(consumed, missing)| {
                 self.pending.extend_from_slice(&data[consumed..]);
                 missing
             })
@@ -96,7 +131,7 @@ impl Session {
             if self.buffered() < self.needed {
                 return self.check_limit();
             }
-            drain(&self.pending[self.head..], parser, on_request).map(|(consumed, missing)| {
+            drain(&self.pending[self.head..], parser, &mut handle).map(|(consumed, missing)| {
                 self.head += consumed;
                 missing
             })
@@ -174,14 +209,26 @@ impl Session {
 fn drain(
     buf: &[u8],
     parser: &mut Parser,
-    mut on_request: impl FnMut(Request<'_, '_>, &[u8]) -> Flow,
+    handle: &mut impl FnMut(Input<'_, '_, '_>) -> Flow,
 ) -> Result<(usize, usize), ParseError> {
     let mut pos = 0;
+    // End of the requests whose keys have been passed ahead.
+    let mut looked_at = 0;
     loop {
-        match parser.parse(&buf[pos..])? {
+        let mut parsed = parser.parse(&buf[pos..])?;
+        if let Parsed::Request(request) = &parsed
+            && pos >= looked_at
+            && pos + request.consumed() < buf.len()
+        {
+            // More input follows this request: look ahead, then parse this
+            // one again (the parser's argument table was reused).
+            looked_at = look_ahead(&buf[pos..], parser, handle) + pos;
+            parsed = parser.parse(&buf[pos..])?;
+        }
+        match parsed {
             Parsed::Request(request) => {
                 let end = pos + request.consumed();
-                let flow = on_request(request, &buf[pos..end]);
+                let flow = handle(Input::Request(request, &buf[pos..end]));
                 pos = end;
                 if flow == Flow::Stop {
                     return Ok((pos, 0));
@@ -190,6 +237,34 @@ fn drain(
             Parsed::Incomplete { at_least } => return Ok((pos, at_least)),
         }
     }
+}
+
+/// Parses up to [`PREFETCH_BATCH`] complete requests at the front of `buf`
+/// and passes their keys to `ahead` if there are at least two. Returns the
+/// length of the requests looked at. Invalid input ends the look ahead; it
+/// is reported when it is reached by `drain`.
+fn look_ahead(
+    buf: &[u8],
+    parser: &mut Parser,
+    handle: &mut impl FnMut(Input<'_, '_, '_>) -> Flow,
+) -> usize {
+    let mut keys: [&[u8]; PREFETCH_BATCH] = [&[]; PREFETCH_BATCH];
+    let (mut pos, mut requests, mut n) = (0, 0, 0);
+    while requests < PREFETCH_BATCH {
+        let Ok(Parsed::Request(request)) = parser.parse(&buf[pos..]) else {
+            break;
+        };
+        if let Some(key) = request.get(1) {
+            keys[n] = key;
+            n += 1;
+        }
+        pos += request.consumed();
+        requests += 1;
+    }
+    if requests > 1 {
+        handle(Input::Ahead(&keys[..n]));
+    }
+    pos
 }
 
 #[cfg(test)]
@@ -452,5 +527,107 @@ mod tests {
         }
         assert_eq!(handled, 10_000 + 29_999);
         assert!(session.pending.capacity() <= MAX_IDLE_CAPACITY);
+    }
+
+    /// Feeds `chunks` with `feed_ahead` and records, in order, what was
+    /// passed: `ahead:k1,k2` for keys passed ahead, the command and key for
+    /// a request.
+    fn feed_ahead_all(chunks: &[&[u8]], stop_every: usize) -> Vec<String> {
+        let mut session = Session::new();
+        let mut parser = Parser::new();
+        let mut events = Vec::new();
+        let mut handled = 0;
+        let mut feed = |session: &mut Session, chunk: &[u8]| {
+            session
+                .feed_ahead(chunk, &mut parser, |input| match input {
+                    Input::Request(request, _) => {
+                        let args: Vec<_> = request
+                            .args()
+                            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                            .collect();
+                        events.push(args.join(" "));
+                        handled += 1;
+                        if handled % stop_every == 0 {
+                            Flow::Stop
+                        } else {
+                            Flow::Continue
+                        }
+                    }
+                    Input::Ahead(keys) => {
+                        let keys: Vec<_> = keys
+                            .iter()
+                            .map(|key| String::from_utf8_lossy(key).into_owned())
+                            .collect();
+                        events.push(format!("ahead:{}", keys.join(",")));
+                        Flow::Continue
+                    }
+                })
+                .unwrap();
+        };
+        for chunk in chunks {
+            feed(&mut session, chunk);
+        }
+        while session.buffered() > 0 {
+            feed(&mut session, b"");
+        }
+        events
+    }
+
+    fn get(key: &str) -> Vec<u8> {
+        format!("*2\r\n$3\r\nGET\r\n${}\r\n{key}\r\n", key.len()).into_bytes()
+    }
+
+    #[test]
+    fn a_lone_request_is_not_looked_ahead_of() {
+        let events = feed_ahead_all(&[&get("a"), &get("b")], usize::MAX);
+        assert_eq!(events, ["GET a", "GET b"]);
+    }
+
+    #[test]
+    fn keys_of_a_pipeline_are_passed_ahead_in_batches() {
+        let keys: Vec<String> = (0..40).map(|i| format!("k{i}")).collect();
+        let mut input: Vec<u8> = keys.iter().flat_map(|key| get(key)).collect();
+        // A request without a key and an incomplete one at the end.
+        input.extend_from_slice(b"PING\r\n*2\r\n$3\r\nGET\r\n$2\r\nk");
+        let events = feed_ahead_all(&[&input, b"x\r\n"], usize::MAX);
+
+        let mut expected = Vec::new();
+        // The last batch looked at also holds PING, which has no key, and
+        // stops at the incomplete request.
+        for chunk in keys.chunks(PREFETCH_BATCH) {
+            expected.push(format!("ahead:{}", chunk.join(",")));
+            expected.extend(chunk.iter().map(|key| format!("GET {key}")));
+        }
+        expected.push("PING".into());
+        // Completed by the second read, alone: not looked ahead of.
+        expected.push("GET kx".into());
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    fn looking_ahead_changes_nothing_with_stops_and_any_split() {
+        let input: Vec<u8> = (0..50).flat_map(|i| get(&format!("key{i}"))).collect();
+        let requests: Vec<String> = (0..50).map(|i| format!("GET key{i}")).collect();
+        for split in [1, 7, 23, 100, input.len()] {
+            for stop_every in [1, 3, 16, usize::MAX] {
+                let chunks: Vec<&[u8]> = input.chunks(split).collect();
+                let events = feed_ahead_all(&chunks, stop_every);
+                let handled: Vec<&String> =
+                    events.iter().filter(|e| !e.starts_with("ahead:")).collect();
+                assert_eq!(handled, requests.iter().collect::<Vec<_>>());
+                // Every key passed ahead is that of a request not yet handled.
+                for (at, event) in events.iter().enumerate() {
+                    if let Some(keys) = event.strip_prefix("ahead:") {
+                        let next: Vec<&str> = events[at + 1..]
+                            .iter()
+                            .filter(|e| !e.starts_with("ahead:"))
+                            .take(keys.split(',').count())
+                            .map(|e| e.strip_prefix("GET ").unwrap())
+                            .collect();
+                        assert_eq!(keys.split(',').collect::<Vec<_>>(), next);
+                    }
+                }
+            }
+        }
     }
 }
