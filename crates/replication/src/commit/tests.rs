@@ -769,6 +769,10 @@ fn the_command_table_is_well_formed() {
     }
     assert_eq!(classify(b"set"), Some(Class::Write));
     assert_eq!(classify(b"mGeT"), Some(Class::Read));
+    // Multi-key writes are writes like a `DEL` of several keys.
+    for name in [&b"DEL"[..], b"mset", b"MSETNX"] {
+        assert_eq!(classify(name), Some(Class::Write));
+    }
     assert_eq!(classify(b"PING"), Some(Class::Local));
     assert_eq!(classify(b"bgsave"), Some(Class::Server));
     assert_eq!(classify(b"SETNX"), None);
