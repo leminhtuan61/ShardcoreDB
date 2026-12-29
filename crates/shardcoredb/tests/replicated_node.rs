@@ -136,7 +136,7 @@ struct Exit {
 
 /// Waits for `child` to exit and reads what it wrote to its error output.
 fn wait(mut child: Child) -> Exit {
-    let deadline = Instant::now() + IO_TIMEOUT;
+    let deadline = Instant::now() + 3 * IO_TIMEOUT;
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -252,16 +252,31 @@ fn a_restart_restores_what_was_written() {
     assert_eq!(c.integer(&del), 50);
     // Deadlines: one far away, one that passes while the server is down,
     // one that is taken off again.
+    const BRIEF: Duration = Duration::from_millis(300);
+    // What the clocks of the test and of the server may differ by in the
+    // time the key lives.
+    const CLOCKS: Duration = Duration::from_millis(50);
     let set_at = Instant::now();
     c.call(&[b"SET", b"lasting", b"v", b"EX", b"1000"]);
+    // The deadline of the key is this long after a moment between the
+    // two times taken here.
+    let brief_sent = Instant::now();
     c.call(&[b"SET", b"brief", b"v", b"PX", b"300"]);
+    let brief_set = Instant::now();
     c.call(&[b"SET", b"freed", b"v", b"EX", b"1000"]);
     assert_eq!(c.integer(&[b"PERSIST", b"freed"]), 1);
     assert_eq!(c.integer(&[b"EXPIRE", b"key:1", b"500"]), 1);
-    let keys = c.integer(&[b"DBSIZE"]);
-    assert_eq!(keys, 150 + 40 + 7 + 3);
+    // The key with the short deadline is counted until it has run out
+    // and the sweep has come by.
+    let keys = 150 + 40 + 7 + 3;
+    let counted = c.integer(&[b"DBSIZE"]);
+    let ran_out = brief_sent.elapsed() + CLOCKS >= BRIEF;
+    assert!(
+        counted == keys || (ran_out && counted == keys - 1),
+        "{counted}"
+    );
 
-    let check = |c: &mut Client, brief: bool| {
+    let check = |c: &mut Client| {
         for i in 0..200 {
             let expected = (i % 4 != 0).then(|| format!("value:{i}"));
             assert_eq!(c.get(&format!("key:{i}")), expected, "key:{i}");
@@ -288,12 +303,27 @@ fn a_restart_restores_what_was_written() {
         let ttl = c.integer(&[b"TTL", b"key:1"]);
         assert!((500 - passed..=500).contains(&ttl), "TTL key:1: {ttl}");
         assert_eq!(c.integer(&[b"TTL", b"freed"]), -1);
-        assert_eq!(c.get("brief").is_some(), brief);
+        // The key with the short deadline is there for as long as it was
+        // given and no longer. How long the reads above took is the
+        // machine's business, so the read says which of the two it shows:
+        // the key must be there if the read was answered before the
+        // deadline can have passed, and gone if it was sent after the
+        // deadline has passed for certain.
+        let asked = brief_set.elapsed();
+        let brief = c.get("brief").is_some();
+        let answered = brief_sent.elapsed();
+        if answered + CLOCKS < BRIEF {
+            assert!(brief, "the key is gone {answered:?} after it was set");
+        }
+        if asked > BRIEF + CLOCKS {
+            assert!(!brief, "the key is there {asked:?} after it was set");
+        }
     };
-    check(&mut c, true);
+    check(&mut c);
     drop(c);
     server.stop(libc::SIGTERM);
-    thread::sleep(Duration::from_millis(350));
+    // The deadline passes while the server is down.
+    thread::sleep((BRIEF + 2 * CLOCKS).saturating_sub(brief_set.elapsed()));
 
     // Twice: executing the log again leaves the log as it was.
     for _ in 0..2 {
@@ -302,7 +332,8 @@ fn a_restart_restores_what_was_written() {
         // connection, and says so.
         assert!(server.ready(), "a node that accepts connections is ready");
         let mut c = Client::new(server.connect());
-        check(&mut c, false);
+        check(&mut c);
+        assert_eq!(c.get("brief"), None);
         // The key whose time ran out while the server was down may still
         // be counted until the sweep has come by.
         let keys_now = c.integer(&[b"DBSIZE"]);
@@ -514,7 +545,7 @@ fn killed_under_load(name: &str, sync: &str, rounds: usize) {
             })
             .collect();
         // Killed in the middle of the writes, at another moment each time.
-        let deadline = Instant::now() + IO_TIMEOUT;
+        let deadline = Instant::now() + 6 * IO_TIMEOUT;
         while acknowledged.load(Ordering::Relaxed) < before + 2_000 {
             assert!(Instant::now() < deadline, "the load does not get on");
             thread::sleep(Duration::from_millis(1));

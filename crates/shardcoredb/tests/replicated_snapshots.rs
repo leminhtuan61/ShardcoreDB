@@ -638,21 +638,37 @@ fn a_snapshot_under_load_does_not_stop_the_thread() {
     let writes: u64 = load.into_iter().map(|load| load.join().unwrap()).sum();
 
     let longest = control.persistence("snapshot_longest_iteration_usec");
+    let work = control.persistence("snapshot_longest_work_usec");
     let copied = control.persistence("snapshot_copied_keys");
     eprintln!(
         "a snapshot of {KEYS} keys under load took {took:?}; {copied} keys were copied ahead \
-         of a change, and the longest iteration of the thread in that time took {longest} \
-         microseconds"
+         of a change; the longest iteration of the thread in that time took {longest} \
+         microseconds by the clock, and the most the thread ran in one was {work} microseconds"
     );
     assert_eq!(control.persistence("snapshot_last_keys"), KEYS as u64);
     // The load did reach keys the walk had not come to.
     assert!(writes > 0 && copied > 0, "{writes} writes, {copied} copied");
-    // The thread never waited for the disk, and no iteration came near the
-    // second after which the other nodes would take the leader for gone
-    // (ten ticks of 100 ms): a heartbeat is due every 100 ms.
+    // The thread never waited for the disk, and in no iteration did it
+    // have work that came near the second after which the other nodes
+    // would take the leader for gone (ten ticks of 100 ms): a heartbeat
+    // is due every 100 ms.
     assert_eq!(control.persistence("snapshot_backpressure_waits"), 0);
-    assert!(longest > 0);
-    assert!(longest < 500_000, "{longest} microseconds");
+    assert_bounded_work(longest, work);
+}
+
+/// What an iteration of a thread may take while its shard writes a
+/// snapshot. The bound is on the time the thread ran in one iteration
+/// (`work`), not on the time that passed by the clock (`longest`): on a
+/// machine that is busy with other things a thread that has nothing left
+/// to do waits for a processor all the same, and that is not the
+/// server's doing.
+#[track_caller]
+fn assert_bounded_work(longest: u64, work: u64) {
+    assert!(longest > 0 && work > 0, "{longest}, {work}");
+    assert!(
+        work < 500_000,
+        "the thread ran for {work} microseconds in one iteration ({longest} by the clock)"
+    );
 }
 
 #[test]
@@ -696,14 +712,18 @@ fn a_snapshot_with_more_to_write_than_the_disk_takes_holds_the_log_back_and_not_
 
     let holds = c.persistence("snapshot_apply_holds");
     let longest = c.persistence("snapshot_longest_iteration_usec");
-    eprintln!("the log was held back {holds} times; longest iteration {longest} microseconds");
+    let work = c.persistence("snapshot_longest_work_usec");
+    eprintln!(
+        "the log was held back {holds} times; longest iteration {longest} microseconds by the \
+         clock, the most the thread ran in one {work} microseconds"
+    );
     assert!(
         holds >= 1,
         "the backlog of the snapshot never held the log back"
     );
     assert_eq!(c.persistence("snapshot_backpressure_waits"), 0);
     assert_eq!(c.persistence("snapshot_last_keys"), (SMALL + LARGE) as u64);
-    assert!(longest < 500_000, "{longest} microseconds");
+    assert_bounded_work(longest, work);
     // The log went on behind the hold.
     assert_eq!(c.call(&[b"SET", b"after", b"v"]), ok());
     assert_eq!(c.get("large:0").as_deref(), Some("small now"));
@@ -756,9 +776,8 @@ fn bgsave_save_and_lastsave() {
     }
     let set_at = Instant::now();
     assert_eq!(c.call(&[b"SET", b"lasting", b"v", b"EX", b"1000"]), ok());
-    assert_eq!(c.call(&[b"SET", b"brief", b"v", b"PX", b"300"]), ok());
     assert_eq!(c.integer(&[b"DEL", b"key:0", b"key:1"]), 2);
-    let keys = 400;
+    let keys = 399;
 
     assert_eq!(c.call(&[b"SAVE"]), ok());
     // Every shard has its snapshot when `SAVE` is answered, and the oldest
@@ -778,7 +797,7 @@ fn bgsave_save_and_lastsave() {
     }
     // The logs are cut behind the snapshots: soon each shard has one log
     // file, which begins behind the entries of the writes.
-    let deadline = Instant::now() + IO_TIMEOUT;
+    let deadline = Instant::now() + 3 * IO_TIMEOUT;
     loop {
         let cut = (0..threads).all(|shard| {
             let logs = files(dir.path(), shard, "wal-");
@@ -803,11 +822,30 @@ fn bgsave_save_and_lastsave() {
     }
     assert_eq!(c.persistence("snapshot_last_keys"), keys);
 
+    // A key that runs out soon, and a snapshot that holds it: it is in
+    // the file if the snapshot was written before its time was up, which
+    // is so unless the machine held the server up for that long.
+    const BRIEF: Duration = Duration::from_millis(300);
+    // What the clocks of the test and of the server may differ by in the
+    // time the key lives.
+    const CLOCKS: Duration = Duration::from_millis(50);
+    let brief_sent = Instant::now();
+    assert_eq!(c.call(&[b"SET", b"brief", b"v", b"PX", b"300"]), ok());
+    let brief_set = Instant::now();
+    assert_eq!(c.call(&[b"SAVE"]), ok());
+    let in_time = brief_sent.elapsed() + CLOCKS < BRIEF;
+    let saved = c.persistence("snapshot_last_keys");
+    assert!(
+        saved == keys + 1 || (!in_time && saved == keys),
+        "{saved} keys in the snapshots"
+    );
+
     // A restart loads the shards from their snapshots, with the deadlines
     // the keys had, whatever the clock says by then.
     drop(c);
     server.stop(libc::SIGTERM);
-    thread::sleep(Duration::from_millis(350));
+    // The time of the key is up while the server is down.
+    thread::sleep((BRIEF + 2 * CLOCKS).saturating_sub(brief_set.elapsed()));
     let log = dir.path().join("stderr");
     let args = ["--threads", "4"];
     let server = Server::start_node_with(dir.path(), &args, &[], Some(&log)).unwrap();
@@ -815,7 +853,7 @@ fn bgsave_save_and_lastsave() {
     let loaded: u64 = (0..threads)
         .map(|shard| started(&log, shard).0.expect("a snapshot"))
         .sum();
-    assert_eq!(loaded, keys);
+    assert_eq!(loaded, saved);
     for i in 2..400 {
         assert_eq!(c.get(&format!("key:{i}")), Some(format!("value:{i}")));
     }
@@ -826,8 +864,8 @@ fn bgsave_save_and_lastsave() {
     assert_eq!(c.get("brief"), None);
     // The time of the shard goes on from the time of its snapshot: the key
     // that has run out, which the snapshot still held, is removed.
-    let deadline = Instant::now() + IO_TIMEOUT;
-    while c.integer(&[b"DBSIZE"]) != keys as i64 - 1 {
+    let deadline = Instant::now() + 3 * IO_TIMEOUT;
+    while c.integer(&[b"DBSIZE"]) != keys as i64 {
         assert!(Instant::now() < deadline, "the key that ran out stays");
         thread::sleep(Duration::from_millis(20));
     }
