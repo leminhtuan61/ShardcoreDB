@@ -57,6 +57,11 @@ pub struct ShardFigures {
     /// Frames for other nodes that were dropped because the output of
     /// their connection was full.
     pub frames_dropped: u64,
+    /// Other nodes that the shard is sending a snapshot to.
+    pub sending: u32,
+    /// A snapshot of another node is arriving or being loaded, or the
+    /// shard waits for one because its store holds nothing to go on from.
+    pub loading: bool,
     /// What the shard's member counted.
     pub stats: Stats,
 }
@@ -67,6 +72,10 @@ struct Slot {
     applied: AtomicU64,
     peers_connected: AtomicU32,
     frames_dropped: AtomicU64,
+    sending: AtomicU32,
+    loading: AtomicBool,
+    /// See [`NodeStatus::set_ready`].
+    ready: AtomicBool,
     counters: [AtomicU64; COUNTERS],
 }
 
@@ -129,6 +138,8 @@ impl NodeStatus {
             .store(figures.peers_connected, Ordering::Relaxed);
         slot.frames_dropped
             .store(figures.frames_dropped, Ordering::Relaxed);
+        slot.sending.store(figures.sending, Ordering::Relaxed);
+        slot.loading.store(figures.loading, Ordering::Relaxed);
         for (counter, (_, value)) in slot.counters.iter().zip(counted(&figures.stats)) {
             counter.store(value, Ordering::Relaxed);
         }
@@ -145,6 +156,32 @@ impl NodeStatus {
         self.view.report().leader
     }
 
+    /// Says whether `shard` is ready: it knows a leader, its store holds
+    /// the effect of the log up to the entry that was known to be
+    /// committed when it first knew one after the start of the server,
+    /// and it is not waiting for a snapshot of another node. On the node
+    /// that leads the shard, also that it serves it. The thread of the
+    /// shard says so whenever it changes, not only at its ticks.
+    pub fn set_ready(&self, shard: u32, ready: bool) {
+        self.slots[shard as usize]
+            .ready
+            .store(ready, Ordering::Relaxed);
+    }
+
+    /// Number of shards that are ready; see [`set_ready`](Self::set_ready).
+    pub fn shards_ready(&self) -> usize {
+        let ready = |slot: &&Slot| slot.ready.load(Ordering::Relaxed);
+        self.slots.iter().filter(ready).count()
+    }
+
+    /// `true` if every shard of the node is ready: a command on any key
+    /// is then served here or answered with the node that serves it, and
+    /// neither waits for the log of a restart to be executed nor is told
+    /// to try again for that reason.
+    pub fn ready(&self) -> bool {
+        self.shards_ready() == self.slots.len()
+    }
+
     /// Appends the `# Replication` section of `INFO`: what the node is,
     /// one line per shard, and the sums of what the members counted.
     pub fn info_section(&self, out: &mut String) {
@@ -157,13 +194,17 @@ impl NodeStatus {
              leader_node_id:{}\r\n\
              cluster_nodes:{}\r\n\
              shards_led:{}\r\n\
-             shards_served:{}\r\n",
+             shards_served:{}\r\n\
+             shards_ready:{}\r\n\
+             ready:{}\r\n",
             if report.leads { "master" } else { "slave" },
             self.node,
             report.leader,
             self.nodes,
             report.shards_led,
             report.shards_served,
+            self.shards_ready(),
+            u8::from(self.ready()),
         );
         let mut sums = [0u64; COUNTERS];
         let mut dropped = 0;
@@ -172,7 +213,7 @@ impl NodeStatus {
             let _ = write!(
                 out,
                 "shard_{shard}:role={},serving={},leader={},term={},commit={},applied={},\
-                 peers_connected={}\r\n",
+                 peers_connected={},ready={},sending={},loading={}\r\n",
                 if state.led { "leader" } else { "follower" },
                 u8::from(state.serving),
                 state.leader,
@@ -180,6 +221,9 @@ impl NodeStatus {
                 slot.commit.load(Ordering::Relaxed),
                 slot.applied.load(Ordering::Relaxed),
                 slot.peers_connected.load(Ordering::Relaxed),
+                u8::from(slot.ready.load(Ordering::Relaxed)),
+                slot.sending.load(Ordering::Relaxed),
+                u8::from(slot.loading.load(Ordering::Relaxed)),
             );
             dropped += slot.frames_dropped.load(Ordering::Relaxed);
             for (sum, counter) in sums.iter_mut().zip(&slot.counters) {
@@ -261,6 +305,8 @@ mod tests {
             applied: 39,
             peers_connected: 2,
             frames_dropped: 1,
+            sending: 1,
+            loading: false,
             stats: Stats::default(),
         };
         figures.stats.holds = 3;
@@ -271,12 +317,14 @@ mod tests {
         figures.peers_connected = 1;
         status.publish(1, &figures);
         status.set_matched();
+        status.set_ready(1, true);
+        assert!(!status.ready());
 
         let mut text = String::new();
         status.info_section(&mut text);
         let lines: Vec<&str> = text.split("\r\n").collect();
         assert_eq!(
-            &lines[..9],
+            &lines[..11],
             [
                 "# Replication",
                 "role:master",
@@ -285,17 +333,21 @@ mod tests {
                 "cluster_nodes:3",
                 "shards_led:1",
                 "shards_served:1",
+                "shards_ready:1",
+                "ready:0",
                 "shard_0:role=leader,serving=1,leader=2,term=7,commit=40,applied=39,\
-                 peers_connected=2",
+                 peers_connected=2,ready=0,sending=1,loading=0",
                 "shard_1:role=follower,serving=0,leader=3,term=5,commit=11,applied=11,\
-                 peers_connected=1",
+                 peers_connected=1,ready=1,sending=1,loading=0",
             ]
         );
+        status.set_ready(0, true);
+        assert!(status.ready());
         assert!(lines.contains(&"peer_frames_dropped:2"));
         assert!(lines.contains(&"raft_holds:6"));
         assert!(lines.contains(&"raft_writes_shed:8"));
         assert!(lines.contains(&"raft_frames_refused:0"));
-        assert_eq!(lines.len(), 9 + 1 + COUNTERS + 1);
+        assert_eq!(lines.len(), 11 + 1 + COUNTERS + 1);
         assert!(status.leads() && status.leader() == 2 && status.matched());
     }
 }
