@@ -185,7 +185,7 @@ fn a_node_that_cannot_read_its_files_does_not_start() {
     let mut world: World<ShardNode> = World::new(5, quiet(5, 3, node(Fault::None)));
     world.run_for(3 * SECOND).unwrap();
     world.crash(1, Crash::Process);
-    let held = world.disk(1).read(&file(0)).unwrap().to_vec();
+    let held = world.disk(1).read(&segment_file(0, 0)).unwrap().to_vec();
     world.disk_mut(1).set_config(DiskConfig {
         read_error_permille: 1000,
         ..DiskConfig::default()
@@ -193,7 +193,7 @@ fn a_node_that_cannot_read_its_files_does_not_start() {
     world.restart(1).unwrap();
     assert!(!world.is_up(1), "the node started without its files");
     world.run_for(SECOND).unwrap();
-    assert_eq!(world.disk(1).read(&file(0)).unwrap(), held);
+    assert_eq!(world.disk(1).read(&segment_file(0, 0)).unwrap(), held);
 
     world.disk_mut(1).set_config(DiskConfig::default());
     world.restart(1).unwrap();
@@ -363,7 +363,7 @@ fn a_flipped_bit_in_a_log_is_noticed_wherever_it_is() {
         shard: 0,
         shards: 1,
     };
-    let whole = world.disk(0).read(&file(0)).unwrap().to_vec();
+    let whole = world.disk(0).read(&segment_file(0, 0)).unwrap().to_vec();
     let (valid, stop, entries) = read_back(identity, &whole).expect("a log");
     assert_eq!((valid, stop), (whole.len(), Stop::End));
     assert!(entries.len() > 10, "{} entries", entries.len());
@@ -482,7 +482,10 @@ fn forgotten_entry(seed: u64) -> Result<(), Violation> {
     world.crash(absent, Crash::Power);
     world.run_for(SECOND)?;
 
-    let written = world.disk(keeper).read(&file(0)).map_or(0, <[u8]>::len);
+    let written = world
+        .disk(keeper)
+        .read(&segment_file(0, 0))
+        .map_or(0, <[u8]>::len);
     let mut request = Vec::new();
     let action = Action::Append {
         key: b"key0".to_vec(),
@@ -501,7 +504,11 @@ fn forgotten_entry(seed: u64) -> Result<(), Violation> {
 
     // The first bit of what the keeper wrote for the append.
     world.crash(keeper, Crash::Process);
-    assert!(world.disk_mut(keeper).flip(&file(0), written as u64 * 8));
+    assert!(
+        world
+            .disk_mut(keeper)
+            .flip(&segment_file(0, 0), written as u64 * 8)
+    );
     world.crash(leader, Crash::Power);
     world.restart(keeper)?;
     world.restart(absent)?;

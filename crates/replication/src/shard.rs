@@ -15,6 +15,10 @@
 //! | The tick interval has passed | [`tick`](Shard::tick) |
 //! | A frame arrived from another node | [`frame`](Shard::frame), or bytes through [`Links`] |
 //! | Bytes of the write-ahead log reached the file, or the disk | [`wal_written`](Shard::wal_written), [`wal_synced`](Shard::wal_synced) |
+//! | A snapshot of the store is kept, or could not be made | [`snapshot_durable`](Shard::snapshot_durable), [`snapshot_failed`](Shard::snapshot_failed) |
+//! | Bytes of a snapshot were read for another node, or left for it | [`snapshot_bytes`](Shard::snapshot_bytes), [`snapshot_sent`](Shard::snapshot_sent), [`snapshot_unread`](Shard::snapshot_unread) |
+//! | The store was loaded from a snapshot that arrived, or could not be | [`snapshot_loaded`](Shard::snapshot_loaded), [`snapshot_load_failed`](Shard::snapshot_load_failed) |
+//! | The connection to another node ended | [`peer_lost`](Shard::peer_lost) |
 //! | A write or a sync of the write-ahead log failed | [`wal_failed`](Shard::wal_failed) |
 //!
 //! Once per iteration of its loop, after it has reported everything that
@@ -27,21 +31,26 @@
 //! * the frames to send, one buffer per destination;
 //! * the [steps](Do) to run against the shard's store, in this order:
 //!   operations of committed entries, each with the ticket of the client
-//!   that waits for its reply if there is one here, and reads that may now
-//!   run;
+//!   that waits for its reply if there is one here, reads that may now
+//!   run, and the moment to take a snapshot;
 //! * the operations that will not run here, each with what to tell its
-//!   client ([`Refusal`]).
+//!   client ([`Refusal`]);
+//! * what to do about snapshots: the files of the log that can go, the
+//!   bytes of a snapshot to read for another node, and the steps of
+//!   replacing the store by a snapshot that arrives.
 //!
 //! # Operations
 //!
 //! A ticket is a value of the owner's choice that says where a reply goes.
 //! The writes of one iteration become one log entry (more if they are
 //! large; see [`ShardConfig::max_entry_bytes`]), stamped with the time
-//! [`finish`](Shard::finish) is given, or with the latest time this member
-//! has proposed or applied if that is later, so that time does not go back
-//! along the log. The reads of one iteration share one request for a read
-//! index. Writes and reads complete as if they had been executed one after
-//! another in the order they were handed in; see [`crate::commit`].
+//! [`finish`](Shard::finish) is given, or with the latest time of an entry
+//! this member has proposed, applied or holds in its log if that is later.
+//! A leader holds every committed entry, so time does not go back along
+//! the log, whoever leads. The reads of one iteration share one request
+//! for a read index. Writes and reads complete as if they had been
+//! executed one after another in the order they were handed in; see
+//! [`crate::commit`].
 //!
 //! An operation is taken while this member serves the shard
 //! ([`Shard::status`]) and refused otherwise. What is refused, and what is
@@ -57,22 +66,29 @@
 //!
 //! # The write-ahead log
 //!
-//! The shard keeps its log in one segment file, which the owner reads and
-//! writes. [`Shard::open`] takes what the file holds and says what to do
-//! with it first ([`Start`]): cut off what a crash left behind the last
-//! whole record, or write the header of a new file, and sync. **Until the
-//! owner reports that sync, the shard does nothing**: it takes no frame,
-//! no tick and no operation. After a crash of the process alone the file
-//! may hold records that were written and never synced, and a member that
-//! acknowledged them again from memory would have promised what a power
-//! loss can still take.
+//! The shard keeps its log in segment files, numbered in the order they
+//! were begun, which the owner reads and writes. [`Shard::open`] takes
+//! what the files hold and says what to do first ([`Start`]): cut off what
+//! a crash left behind the last whole record, or write the header of a new
+//! file, and sync. **Until the owner reports that sync, the shard does
+//! nothing**: it takes no frame, no tick and no operation. After a crash
+//! of the process alone the file may hold records that were written and
+//! never synced, and a member that acknowledged them again from memory
+//! would have promised what a power loss can still take.
 //!
-//! From then on [`Output::wal`] is appended at [`Output::wal_offset`], and
-//! the owner reports how far the file is written and how far it is synced.
-//! Offsets are those of the file. What the protocol may only say once its
-//! records are safe (an acknowledgement, a vote) is held back until then
-//! and leaves with the [`Output`] of the iteration in which the report
-//! arrived.
+//! From then on [`Output::wal`] is appended at [`Output::wal_offset`] of
+//! the segment [`Output::wal_segment`], and the owner reports how far that
+//! file is written and how far it is synced. Offsets are those of the
+//! file. What the protocol may only say once its records are safe (an
+//! acknowledgement, a vote) is held back until then and leaves with the
+//! [`Output`] of the iteration in which the report arrived.
+//!
+//! A new segment begins when the log is cut short behind a snapshot (see
+//! below): [`Output::wal_segment`] is then one more than before and
+//! [`Output::wal_offset`] is 0. The owner creates the file, empty, and
+//! **syncs the segment before it, and the directory, before it reports the
+//! new one as synced**: a report for a segment says that all segments
+//! before it are whole.
 //!
 //! A write that fails or ends early, or a sync that fails, leaves a file
 //! of which the shard no longer knows what it holds. The owner reports it
@@ -88,32 +104,76 @@
 //!
 //! # Snapshots and compaction
 //!
-//! Not here yet. The log of a shard grows without bound, a member that is
-//! too far behind for the entries the others still hold cannot be brought
-//! up to date, and a restart applies the log from the beginning unless the
-//! owner has a snapshot of its own. The places where they belong:
+//! The shard does not look into its store. A snapshot of the store is
+//! bytes that the owner writes, keeps, reads and loads; the shard says
+//! when, and what the snapshot stands for ([`SnapshotMeta`]): the entry it
+//! ends at, the members of the group, and the time of the last entry
+//! applied.
 //!
-//! * **Loading.** [`Shard::open`] takes the [`SnapshotMark`] of the
-//!   snapshot the store was loaded from; entries up to it are not handed
-//!   out again.
-//! * **Producing.** A snapshot of the store is consistent with the log
-//!   right after a [`Do::Applied`] step, at that entry's index. Nothing
-//!   here asks for one.
-//! * **Truncating.** Once a snapshot at an index is durable, the entries up
-//!   to it can go: [`Group::compact`] drops them from memory, and the
-//!   write-ahead log continues in a new segment that begins with a
-//!   snapshot record ([`RecordWriter::snapshot`]). [`Shard`] writes a
-//!   single segment and never calls either.
-//! * **Installing.** A member that is sent a snapshot would take it as
-//!   frames of the kinds [`FrameKind::SnapshotBegin`] and following, which
-//!   [`Shard::frame`] refuses today, and would then call
-//!   [`ShardLog::install_snapshot`](crate::log::ShardLog::install_snapshot)
-//!   and [`CommitQueue::snapshot_installed`]. The protocol's own snapshot
-//!   messages are refused by [`Group::step`].
+//! * **Loading.** [`Shard::open`] takes the [`SnapshotMeta`] of the
+//!   snapshot the store was loaded from. The applied index and time begin
+//!   there, and the entries behind it are handed out to be applied.
+//! * **Producing.** A snapshot is wanted when the segment of the log has
+//!   grown to [`ShardConfig::snapshot_bytes`], or when the protocol needs
+//!   one for a member that is too far behind for the log. The owner is
+//!   told with a [`Do::Snapshot`] step, right behind a [`Do::Applied`]:
+//!   at that point of the steps the store holds exactly what the snapshot
+//!   has to. The owner writes it in its own time and reports
+//!   [`snapshot_durable`](Shard::snapshot_durable) when no crash can take
+//!   it any more. One snapshot is asked for at a time. Between two
+//!   iterations [`Shard::applied_mark`] says whether the store is at the
+//!   end of an entry, and of which, and [`Shard::begin_snapshot`] lets the
+//!   owner take the snapshot there instead.
+//! * **Truncating.** Only after that report: the log goes on in a new
+//!   segment, which begins with the snapshot's mark, the entries behind it
+//!   and the hard state, so that it does not need the segments before it.
+//!   Those are named in [`Output::remove_segments`] once the new segment
+//!   is synced. In memory the entries before the snapshot are dropped as
+//!   well, except the last [`ShardConfig::keep_bytes`] of them, from which
+//!   a member that is a little behind is still served.
+//! * **Sending.** The message with which the protocol tells a member to go
+//!   on from the snapshot is held back. [`Output::reads`] asks the owner
+//!   for the snapshot's bytes, one piece of at most
+//!   [`ShardConfig::snapshot_chunk_bytes`] at a time, and the shard sends
+//!   them as frames: [`FrameKind::SnapshotBegin`], the chunks,
+//!   [`FrameKind::SnapshotEnd`], then the message. The next piece is asked
+//!   for when the owner says that the one before has left
+//!   ([`snapshot_sent`](Shard::snapshot_sent)), so other frames travel in
+//!   between. The protocol is told how it ended, also when the bytes could
+//!   not be read or the connection ended in the middle
+//!   ([`peer_lost`](Shard::peer_lost)), and then sends again. A snapshot
+//!   that is on its way ([`Shard::snapshots_sending`]) has to stay
+//!   readable when a later one is kept.
+//! * **Installing.** A member that is sent a snapshot which its log does
+//!   not reach gives its store up at the first frame: [`Output::loads`]
+//!   tells the owner to drop the store, takes it through the chunks in
+//!   order and waits for [`snapshot_loaded`](Shard::snapshot_loaded). Only
+//!   then is the held message handed to the protocol. The log gets the
+//!   snapshot's mark, in a new segment, the applied index and time are set
+//!   to the snapshot's, and a write that waited here for an entry the
+//!   snapshot covers is given up as [`Refusal::Unknown`].
+//!
+//!   From the first frame until then **the shard is empty**
+//!   ([`Shard::empty`]): no step for the store is handed out, no operation
+//!   is taken, and the member does not ask to be elected. While a snapshot
+//!   that arrived in full is being loaded, entries that the leader sends
+//!   are not answered and another snapshot is not begun: the answer could
+//!   only make the leader send the snapshot again. If the frames do
+//!   not arrive in order, the connection ends, the load fails or the
+//!   protocol does not go on from the snapshot after all, the owner is
+//!   told to drop what it loaded ([`Load::Abort`]) and the shard stays
+//!   empty; it asks the leader for another snapshot until one is in.
+//!
+//!   What is on disk stays usable throughout. The owner keeps the snapshot
+//!   it had until the new one is whole and synced; after a crash it loads
+//!   the newest whole one, and [`Shard::open`] takes it with the log as it
+//!   is: with the mark, or without it, as the log of a member that had the
+//!   new snapshot and not yet the mark.
 
 use std::collections::VecDeque;
 use std::ops::Range;
 
+use raft::eraftpb::MessageType;
 use raft::protocompat::PbMessage;
 
 use crate::commit::{ClientError, CommitQueue, Step};
@@ -124,11 +184,16 @@ use crate::node::{NodeConfig, NodeView, ShardPolicy, ShardStatus};
 use crate::peer::{
     Event, Frame, FrameKind, Hello, Inbound, InboundError, MAX_PAYLOAD_LEN, Mismatch, encode_frame,
 };
-use crate::wal::{Identity, RecordWriter, Replay, ReplayError, SegmentHeader, SnapshotMark};
+use crate::wal::{
+    Identity, RecordWriter, Replay, ReplayError, SegmentHeader, SegmentReport, SnapshotMark,
+};
 
 /// The longest request [`Shard::write`] takes: a log entry with one such
 /// request still fits into a frame, with room for what the protocol adds.
 pub const MAX_REQUEST_LEN: usize = MAX_PAYLOAD_LEN - (64 << 10);
+
+/// The most bytes of a snapshot that travel in one frame.
+pub const MAX_SNAPSHOT_CHUNK_LEN: usize = 256 << 10;
 
 /// How a shard of a node is replicated.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,12 +224,23 @@ pub struct ShardConfig {
     /// reads inside the group until the first entry of the term is
     /// committed, the writes for their entry like any other.
     pub admit_leading: bool,
+    /// A snapshot of the store is asked for when the segment of the log
+    /// that was begun after the last one has this many bytes.
+    pub snapshot_bytes: u64,
+    /// After a snapshot, this many bytes of the entries before its end
+    /// stay in memory, for members that are a little behind.
+    pub keep_bytes: u64,
+    /// The most bytes of a snapshot that are read and sent at a time; at
+    /// most [`MAX_SNAPSHOT_CHUNK_LEN`], and not 0.
+    pub snapshot_chunk_bytes: usize,
 }
 
 impl ShardConfig {
     /// The settings of `shard` on a node, with cluster 0, no layout or
     /// snapshot format to compare, no memory limit, 1 MiB per message and
-    /// per entry, and operations taken only while the shard is served.
+    /// per entry, operations taken only while the shard is served, a
+    /// snapshot after 1 GiB of log, 64 MiB of entries kept before it, and
+    /// snapshots sent 256 KiB at a time.
     pub fn new(node: NodeConfig, shard: u32) -> Self {
         assert!(shard < node.shards, "the node has no such shard");
         Self {
@@ -177,6 +253,9 @@ impl ShardConfig {
             max_message_bytes: 1 << 20,
             max_entry_bytes: 1 << 20,
             admit_leading: false,
+            snapshot_bytes: 1 << 30,
+            keep_bytes: 64 << 20,
+            snapshot_chunk_bytes: MAX_SNAPSHOT_CHUNK_LEN,
         }
     }
 
@@ -205,20 +284,37 @@ impl ShardConfig {
     }
 }
 
+/// What a snapshot of a shard's store stands for, apart from the store's
+/// contents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotMeta {
+    /// The last entry whose effect the snapshot holds.
+    pub mark: SnapshotMark,
+    /// The members of the shard's group.
+    pub voters: Vec<u64>,
+    /// The time of the last entry applied that carried one, in
+    /// milliseconds since the Unix epoch: the store's time.
+    pub now_ms: u64,
+}
+
 /// Why a shard cannot be opened.
 #[derive(Debug)]
 pub enum OpenError {
-    /// The file does not begin with the header of a segment. A file whose
-    /// header was written and never synced looks like this after a power
-    /// loss, and so does a file that is not a log at all; only the owner
-    /// can tell which. If the header never reached the disk, the shard has
-    /// never acknowledged anything and may be opened as new.
+    /// The first file does not begin with the header of a segment. A file
+    /// whose header was written and never synced looks like this after a
+    /// power loss, and so does a file that is not a log at all; only the
+    /// owner can tell which. If the header never reached the disk, the
+    /// shard has never acknowledged anything and may be opened as new.
     Header(ReplayError),
-    /// The file is the log of another shard, or is damaged before its end.
+    /// A file is the log of another shard, or is damaged before its end,
+    /// or the files are not the segments of one log in order.
     Replay(ReplayError),
     /// The log does not fit the snapshot the store was loaded from, or
     /// contradicts itself.
     Recover(RecoverError),
+    /// The snapshot the store was loaded from is of a group with other
+    /// members than this shard is set up with.
+    Members,
     /// The settings are not usable.
     Settings(raft::Error),
 }
@@ -228,6 +324,7 @@ impl std::fmt::Display for OpenError {
         match self {
             Self::Header(error) | Self::Replay(error) => error.fmt(f),
             Self::Recover(error) => error.fmt(f),
+            Self::Members => write!(f, "the snapshot is of a group with other members"),
             Self::Settings(error) => error.fmt(f),
         }
     }
@@ -235,19 +332,30 @@ impl std::fmt::Display for OpenError {
 
 impl std::error::Error for OpenError {}
 
-/// What the owner does with the shard's log file before anything else, in
-/// this order: set the file's length to `len` (creating it if there is
-/// none), write `write` at that offset, sync the file and its directory
-/// entry, and report [`Shard::wal_synced`] with `end`.
+/// What the owner does with the shard's log files before anything else, in
+/// this order: remove the files of `remove`, set the length of the file of
+/// `segment` to `len` (creating it if there is none), write `write` at
+/// that offset, sync the file and its directory entry, and report
+/// [`Shard::wal_synced`] with `segment` and `end`. The snapshot that was
+/// handed to [`Shard::open`] is synced before that report as well.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Start {
+    /// The segment the log goes on in: the last one that was handed in and
+    /// is part of the log, or 0 for a new log.
+    pub segment: u64,
     /// The length up to which the file holds whole records: 0 for a new
     /// file.
     pub len: u64,
-    /// The header of a new file; empty for a file that was read back.
+    /// The header of a new file. For a file that was read back, nothing,
+    /// or the mark of the snapshot the store was loaded from if the log
+    /// did not lead up to it.
     pub write: Vec<u8>,
     /// The length of the file after `write`.
     pub end: u64,
+    /// Segments that were handed in and are not part of the log: files
+    /// that were begun and never synced, and files from before a snapshot
+    /// whose removal a crash interrupted.
+    pub remove: Vec<u64>,
 }
 
 /// What to tell the client of an operation that will not run here.
@@ -306,20 +414,74 @@ pub enum Do<T> {
         /// The entry: its place in [`Output::entries`].
         entry: usize,
     },
+    /// Take a snapshot of the store as it is at this step, to stand for
+    /// what is given here. It need not be written before the next step;
+    /// when it is kept, report [`Shard::snapshot_durable`], and if it
+    /// cannot be, [`Shard::snapshot_failed`]. An owner that cannot begin a
+    /// snapshot in the middle of the steps begins it after them, where
+    /// [`Shard::begin_snapshot`] says what it then stands for.
+    Snapshot(SnapshotMeta),
+}
+
+/// One step of replacing the shard's store by a snapshot that another node
+/// sends. The steps of an [`Output`] are done in their order, behind its
+/// [`Do`] steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Load {
+    /// Drop the store, and what an earlier load has left. A snapshot of
+    /// `len` bytes follows that stands for `meta`.
+    Begin {
+        /// What the snapshot stands for.
+        meta: SnapshotMeta,
+        /// The length of the snapshot.
+        len: u64,
+    },
+    /// The next bytes of the snapshot.
+    Chunk(Vec<u8>),
+    /// The snapshot is complete. When it is kept and the store holds its
+    /// contents, report [`Shard::snapshot_loaded`]; if that cannot be,
+    /// drop what was loaded and report [`Shard::snapshot_load_failed`].
+    End,
+    /// The snapshot will not be used: drop what was loaded of it. The
+    /// store stays empty.
+    Abort,
+}
+
+/// Bytes of a snapshot that the shard wants to send: those of the snapshot
+/// that ends at `index`, from `offset`, at most `len` of them. The owner
+/// answers with [`Shard::snapshot_bytes`], or with
+/// [`Shard::snapshot_unread`] if it does not have them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotRead {
+    /// The node the bytes are for.
+    pub to: u64,
+    /// The index the snapshot ends at.
+    pub index: u64,
+    /// Where in the snapshot.
+    pub offset: u64,
+    /// The most bytes to read.
+    pub len: usize,
 }
 
 /// What a shard has to be done for it after one iteration; see the
 /// [module](self).
 #[derive(Debug)]
 pub struct Output<T> {
-    /// Bytes to append to the write-ahead log file at `wal_offset`.
+    /// Bytes to append to the write-ahead log, at `wal_offset` of the file
+    /// of `wal_segment`.
     pub wal: Vec<u8>,
+    /// The segment `wal` goes to. One more than in the output before: a
+    /// new file; see the [module](self).
+    pub wal_segment: u64,
     /// Where `wal` goes: the length of the file before it.
     pub wal_offset: u64,
     /// `true` if the file has to be synced once `wal` is written, and
     /// [`Shard::wal_synced`] reported. Otherwise it is enough to report
     /// [`Shard::wal_written`].
     pub sync: bool,
+    /// Segments whose files can be removed: the log does not need them
+    /// any more.
+    pub remove_segments: Vec<u64>,
     /// Frames to send, by the node they are for: whole frames, one after
     /// another. [`Links::route`] turns them into `sends`.
     pub frames: Vec<(u64, Vec<u8>)>,
@@ -331,19 +493,27 @@ pub struct Output<T> {
     pub steps: Vec<Do<T>>,
     /// Operations that will not run here.
     pub rejected: Vec<(T, Refusal)>,
+    /// What to do about a snapshot that arrives, in this order.
+    pub loads: Vec<Load>,
+    /// Bytes of a snapshot to read for another node.
+    pub reads: Vec<SnapshotRead>,
 }
 
 impl<T> Default for Output<T> {
     fn default() -> Self {
         Self {
             wal: Vec::new(),
+            wal_segment: 0,
             wal_offset: 0,
             sync: false,
+            remove_segments: Vec::new(),
             frames: Vec::new(),
             sends: Vec::new(),
             entries: Vec::new(),
             steps: Vec::new(),
             rejected: Vec::new(),
+            loads: Vec::new(),
+            reads: Vec::new(),
         }
     }
 }
@@ -357,23 +527,30 @@ impl<T> Output<T> {
     /// Empties the output and keeps its buffers.
     pub fn clear(&mut self) {
         self.wal.clear();
+        self.wal_segment = 0;
         self.wal_offset = 0;
         self.sync = false;
+        self.remove_segments.clear();
         self.frames.clear();
         self.sends.clear();
         self.entries.clear();
         self.steps.clear();
         self.rejected.clear();
+        self.loads.clear();
+        self.reads.clear();
     }
 
     /// `true` if there is nothing to do.
     pub fn is_empty(&self) -> bool {
         self.wal.is_empty()
             && !self.sync
+            && self.remove_segments.is_empty()
             && self.frames.is_empty()
             && self.sends.is_empty()
             && self.steps.is_empty()
             && self.rejected.is_empty()
+            && self.loads.is_empty()
+            && self.reads.is_empty()
     }
 
     /// The bytes of an operation: the `bytes` of a [`Do::Write`] within
@@ -382,7 +559,7 @@ impl<T> Output<T> {
         &self.entries[entry].data[bytes.clone()]
     }
 
-    /// Where the write-ahead log file ends once `wal` is written: what to
+    /// Where the file of `wal_segment` ends once `wal` is written: what to
     /// report with [`Shard::wal_written`] or [`Shard::wal_synced`].
     pub fn wal_end(&self) -> u64 {
         self.wal_offset + self.wal.len() as u64
@@ -415,7 +592,8 @@ impl std::error::Error for Fatal {}
 /// What a shard counts of what it did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    /// Frames that were not a message of the protocol for this shard.
+    /// Frames that were not a message of the protocol or a part of a
+    /// snapshot for this shard.
     pub frames_refused: u64,
     /// Messages the protocol refused.
     pub messages_refused: u64,
@@ -425,14 +603,27 @@ pub struct Stats {
     pub early_reads: u64,
     /// Read index requests that the group reported as lost.
     pub reads_lost: u64,
-    /// Entries applied whose time is before that of the entry before
-    /// them.
-    pub time_went_back: u64,
     /// Operations of an entry that had to wait for a read queued before
     /// them.
     pub holds: u64,
     /// What the leadership policy did; see [`crate::node::Action`].
     pub policy_actions: u64,
+    /// Snapshots of the store that were asked for.
+    pub snapshots_asked: u64,
+    /// Times the log was cut short behind a snapshot.
+    pub compactions: u64,
+    /// Snapshots sent to another member in full.
+    pub snapshots_sent: u64,
+    /// Snapshots whose sending ended before the end.
+    pub sends_failed: u64,
+    /// Snapshots another member began to send that were of no use here.
+    pub snapshots_declined: u64,
+    /// Times the store was given up for a snapshot that arrived.
+    pub loads_begun: u64,
+    /// Times the store was replaced by a snapshot.
+    pub loads_done: u64,
+    /// Times a snapshot that arrived was given up.
+    pub loads_failed: u64,
 }
 
 impl Stats {
@@ -443,19 +634,29 @@ impl Stats {
         self.messages_too_long += other.messages_too_long;
         self.early_reads += other.early_reads;
         self.reads_lost += other.reads_lost;
-        self.time_went_back += other.time_went_back;
         self.holds += other.holds;
         self.policy_actions += other.policy_actions;
+        self.snapshots_asked += other.snapshots_asked;
+        self.compactions += other.compactions;
+        self.snapshots_sent += other.snapshots_sent;
+        self.sends_failed += other.sends_failed;
+        self.snapshots_declined += other.snapshots_declined;
+        self.loads_begun += other.loads_begun;
+        self.loads_done += other.loads_done;
+        self.loads_failed += other.loads_failed;
     }
 }
+
+/// A place in the write-ahead log: a segment and an offset of its file.
+type Place = (u64, u64);
 
 /// A ready whose records are on their way to the disk.
 #[derive(Clone, Copy, Debug)]
 struct Unpersisted {
     number: u64,
-    /// Where its records end in the file.
-    end: u64,
-    /// `true`: the file has to be synced up to `end`. `false`: written.
+    /// Where its records end.
+    end: Place,
+    /// `true`: the log has to be synced up to `end`. `false`: written.
     sync: bool,
 }
 
@@ -469,6 +670,174 @@ struct Applying {
     next: usize,
 }
 
+/// How far a snapshot that is being sent has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sending {
+    /// The next bytes are to be asked for.
+    Wanted,
+    /// The owner was asked for them.
+    Reading,
+    /// Frames with them wait for the owner to say that they left.
+    Leaving,
+    /// As `Leaving`, for the frames that end the snapshot.
+    Ending,
+}
+
+/// A snapshot on its way to another member.
+#[derive(Clone, Debug)]
+struct Transfer {
+    to: u64,
+    meta: SnapshotMeta,
+    /// The message that is held back until the snapshot has left.
+    message: Message,
+    /// The length of the snapshot, once the owner has said.
+    len: u64,
+    /// Bytes handed to frames.
+    sent: u64,
+    stage: Sending,
+}
+
+/// How far a snapshot that arrives has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Loading {
+    /// Chunks are still to come.
+    Receiving,
+    /// The owner has all of it and loads.
+    Stored,
+    /// The store holds it.
+    Loaded,
+}
+
+/// A snapshot that arrives.
+#[derive(Clone, Debug)]
+struct Install {
+    from: u64,
+    meta: SnapshotMeta,
+    len: u64,
+    received: u64,
+    stage: Loading,
+    /// The message that waits for the store to hold the snapshot.
+    held: Option<Box<Message>>,
+    /// Ticks without a frame of it.
+    idle: usize,
+}
+
+/// A frame of a snapshot, or the message that follows them.
+#[derive(Clone, Debug)]
+enum Incoming {
+    Begin {
+        from: u64,
+        meta: SnapshotMeta,
+        len: u64,
+    },
+    Chunk {
+        from: u64,
+        index: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    End {
+        from: u64,
+        index: u64,
+        len: u64,
+    },
+    Message(Box<Message>),
+}
+
+fn put(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn take(bytes: &mut &[u8]) -> Option<u64> {
+    let (value, rest) = bytes.split_first_chunk::<8>()?;
+    *bytes = rest;
+    Some(u64::from_le_bytes(*value))
+}
+
+impl Incoming {
+    /// The payload of a [`FrameKind::SnapshotBegin`]: the sender, the
+    /// index and the term the snapshot ends at, its time, its length, the
+    /// number of members (each 8 bytes, little-endian) and the members.
+    fn encode_begin(from: u64, meta: &SnapshotMeta, len: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(48 + 8 * meta.voters.len());
+        for value in [from, meta.mark.index, meta.mark.term, meta.now_ms, len] {
+            put(&mut out, value);
+        }
+        put(&mut out, meta.voters.len() as u64);
+        for voter in &meta.voters {
+            put(&mut out, *voter);
+        }
+        out
+    }
+
+    /// The payload of a [`FrameKind::SnapshotChunk`]: the sender, the
+    /// index the snapshot ends at, the offset of the bytes, the bytes.
+    fn encode_chunk(from: u64, index: u64, offset: u64, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + bytes.len());
+        for value in [from, index, offset] {
+            put(&mut out, value);
+        }
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    /// The payload of a [`FrameKind::SnapshotEnd`]: the sender, the index
+    /// the snapshot ends at, and its length.
+    fn encode_end(from: u64, index: u64, len: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24);
+        for value in [from, index, len] {
+            put(&mut out, value);
+        }
+        out
+    }
+
+    fn decode(kind: FrameKind, mut payload: &[u8]) -> Option<Self> {
+        let bytes = &mut payload;
+        let from = take(bytes)?;
+        let index = take(bytes)?;
+        match kind {
+            FrameKind::SnapshotBegin => {
+                let (term, now_ms, len) = (take(bytes)?, take(bytes)?, take(bytes)?);
+                let count = take(bytes)?;
+                if count.checked_mul(8) != Some(bytes.len() as u64) {
+                    return None;
+                }
+                let voters = (0..count).map(|_| take(bytes)).collect::<Option<_>>()?;
+                let meta = SnapshotMeta {
+                    mark: SnapshotMark { index, term },
+                    voters,
+                    now_ms,
+                };
+                Some(Self::Begin { from, meta, len })
+            }
+            FrameKind::SnapshotChunk => {
+                let offset = take(bytes)?;
+                let bytes = bytes.to_vec();
+                Some(Self::Chunk {
+                    from,
+                    index,
+                    offset,
+                    bytes,
+                })
+            }
+            FrameKind::SnapshotEnd => {
+                let len = take(bytes)?;
+                bytes.is_empty().then_some(Self::End { from, index, len })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn same_members(a: &[u64], b: &[u64]) -> bool {
+    let sorted = |members: &[u64]| {
+        let mut members = members.to_vec();
+        members.sort_unstable();
+        members
+    };
+    sorted(a) == sorted(b)
+}
+
 /// One replicated shard on one node; see the [module](self).
 ///
 /// `T` is the ticket of an operation.
@@ -478,18 +847,24 @@ pub struct Shard<T> {
     policy: ShardPolicy,
 
     wal: RecordWriter,
-    /// Bytes of the file that were handed out to be written, or were there
-    /// at the start.
+    /// The segment that is written to, and the segments before it whose
+    /// files are still there, oldest first.
+    segment: u64,
+    segments: Vec<u64>,
+    /// Bytes of the segment's file that were handed out to be written, or
+    /// were there at the start.
     wal_len: u64,
-    written: u64,
-    synced: u64,
-    /// The shard does nothing until the file is synced up to here.
-    start: u64,
+    written: Place,
+    synced: Place,
+    /// The shard does nothing until the log is synced up to here.
+    start: Place,
     started: bool,
     unpersisted: VecDeque<Unpersisted>,
     /// The number of the last ready that had something for the disk or
     /// for the protocol to be told about.
     last_ready: u64,
+    /// Segments that can go once the log is synced up to a place.
+    removals: VecDeque<(Place, Vec<u64>)>,
 
     queue: CommitQueue<T>,
     /// The entry that the writes of this iteration go into, and how many
@@ -502,10 +877,37 @@ pub struct Shard<T> {
     applying: Option<Applying>,
     /// The term this member leads and takes operations in.
     leading: Option<u64>,
-    /// The latest time an entry was proposed or applied with.
+    /// The latest time of an entry that was proposed or applied here, or
+    /// was in the log when this member began to propose in `stamp_term`.
     last_stamp: u64,
-    /// The time of the entry applied last.
+    stamp_term: u64,
+    /// The last entry applied in full, and the time of the last one that
+    /// carried a time.
+    applied: SnapshotMark,
     applied_stamp: u64,
+
+    /// The latest snapshot of the store that is kept.
+    durable: Option<SnapshotMeta>,
+    /// The snapshot the owner was asked to take.
+    taking: Option<SnapshotMeta>,
+    /// A snapshot that is kept and that the log is still to be cut short
+    /// behind.
+    compact: Option<SnapshotMeta>,
+    /// The index at or above which the protocol wants a snapshot; 0 if it
+    /// wants none.
+    want: u64,
+    /// The store does not hold the contents the log goes on from.
+    empty: bool,
+    install: Option<Install>,
+    /// The snapshot whose message the protocol took and whose mark the
+    /// next ready writes.
+    installing: Option<SnapshotMeta>,
+    inbox: Vec<Incoming>,
+    loads: Vec<Load>,
+    transfers: Vec<Transfer>,
+    /// Frames of snapshots that leave with the next output.
+    outbox: Vec<(u64, Vec<u8>)>,
+
     failed: Option<Fatal>,
     /// The owner reported that the log file failed.
     stopped: bool,
@@ -515,72 +917,151 @@ pub struct Shard<T> {
 impl<T> Shard<T> {
     /// Opens the shard of `config`.
     ///
-    /// `base` is where the snapshot ends that the shard's store was loaded
-    /// from; the default if there was none. `segment` is what the shard's
-    /// log file holds, or `None` if there is no file, or if the owner
-    /// knows that the file's header never reached the disk (see
+    /// `base` is what the snapshot stands for that the shard's store was
+    /// loaded from; `None` if there was none and the store is empty. That
+    /// snapshot has to be kept, synced, before the sync of the returned
+    /// [`Start`] is reported: the log goes on from it.
+    /// `segments` is what the files of the shard's log hold, in the order
+    /// of their numbers; none if there is no file, or if the owner knows
+    /// that the header of the only one never reached the disk (see
     /// [`OpenError::Header`]). `logger` gets what the protocol has to say.
     ///
-    /// Returns the shard and what to do with the file before the shard
+    /// Returns the shard and what to do with the files before the shard
     /// does anything; see [`Start`].
     pub fn open(
         config: ShardConfig,
-        base: SnapshotMark,
-        segment: Option<&[u8]>,
+        base: Option<&SnapshotMeta>,
+        segments: &[&[u8]],
         logger: &slog::Logger,
     ) -> Result<(Self, Start), OpenError> {
+        assert!(
+            (1..=MAX_SNAPSHOT_CHUNK_LEN).contains(&config.snapshot_chunk_bytes),
+            "a chunk of a snapshot has 1 to {MAX_SNAPSHOT_CHUNK_LEN} bytes"
+        );
+        if base.is_some_and(|base| !same_members(&base.voters, &config.node.voters)) {
+            return Err(OpenError::Members);
+        }
+        let durable = base.filter(|base| base.mark.index > 0).cloned();
+        let mark = base.map_or(SnapshotMark::default(), |base| base.mark);
+        let now_ms = base.map_or(0, |base| base.now_ms);
         let identity = config.identity();
-        let (log, wal, start) = match segment {
-            Some(bytes) => {
-                let mut replay = Replay::new(identity);
-                let report = replay.segment(bytes).map_err(|error| match error {
-                    ReplayError::Header(_) => OpenError::Header(error),
-                    error => OpenError::Replay(error),
-                })?;
-                let log = ShardLog::recover(&config.node.voters, replay.state(), base)
-                    .map_err(OpenError::Recover)?;
+
+        let mut replay = Replay::new(identity);
+        let mut last = None;
+        let mut before = Vec::new();
+        let mut remove = Vec::new();
+        for (at, bytes) in segments.iter().enumerate() {
+            let report = match replay.segment(bytes) {
+                Ok(report) => report,
+                Err(error @ ReplayError::Header(_)) if at == 0 => {
+                    return Err(OpenError::Header(error));
+                }
+                // A file that does not begin with a header was begun and
+                // never synced, and so was one behind a file that ends in
+                // what a crash left of a write: a file is synced before
+                // anything is said about the next one. Nothing was done
+                // about what such files hold, and the log ends before
+                // them.
+                Err(ReplayError::Header(_) | ReplayError::DamagedBefore) => {
+                    let previous: &SegmentReport = last.as_ref().expect("not the first");
+                    let next = previous.header.sequence + 1;
+                    remove.extend((next..).take(segments.len() - at));
+                    break;
+                }
+                // Segments are missing before this one: it is behind a
+                // snapshot, where a segment begins with all that the log
+                // needs, and the files before it were being removed when
+                // the member went down. Of those some are left.
+                Err(ReplayError::Sequence { expected, found }) if found > expected => {
+                    remove.append(&mut before);
+                    let previous: SegmentReport = last.take().expect("not the first");
+                    remove.push(previous.header.sequence);
+                    replay = Replay::new(identity);
+                    replay.segment(bytes).map_err(OpenError::Replay)?
+                }
+                Err(error) => return Err(OpenError::Replay(error)),
+            };
+            if let Some(previous) = last.replace(report) {
+                before.push(previous.header.sequence);
+            }
+        }
+        let state = replay.state();
+        let (mut wal, segment, mut start) = match last {
+            Some(report) => {
+                // A log without entries says where it begins only in its
+                // header.
+                let first = report.header.first_index;
+                if state.is_empty() && state.snapshot().is_none() && first > mark.index + 1 {
+                    return Err(OpenError::Recover(RecoverError::Gap {
+                        expected: mark.index + 1,
+                        found: first,
+                    }));
+                }
                 // What follows the last whole record is what a crash left
                 // of a write.
                 let len = report.valid_len as u64;
+                let segment = report.header.sequence;
                 let start = Start {
+                    segment,
                     len,
                     write: Vec::new(),
                     end: len,
+                    remove,
                 };
-                (log, RecordWriter::new(report.chain), start)
+                (RecordWriter::new(report.chain), segment, start)
             }
             None => {
                 let header = SegmentHeader {
                     identity,
                     sequence: 0,
-                    first_index: base.index + 1,
+                    first_index: mark.index + 1,
                 };
                 let mut write = Vec::new();
                 let wal = RecordWriter::new(header.encode(&mut write));
-                let log =
-                    ShardLog::recover(&config.node.voters, Replay::new(identity).state(), base)
-                        .map_err(OpenError::Recover)?;
                 let end = write.len() as u64;
-                (log, wal, Start { len: 0, write, end })
+                let start = Start {
+                    segment: 0,
+                    len: 0,
+                    write,
+                    end,
+                    remove,
+                };
+                (wal, 0, start)
             }
         };
+        let log =
+            ShardLog::recover(&config.node.voters, state, mark).map_err(OpenError::Recover)?;
+        // A snapshot that the entries of the files do not lead up to was
+        // kept when the member went down, before the log said so. The log
+        // goes on behind the snapshot, and says so now.
+        let next = state
+            .last_index()
+            .or(state.snapshot().map(|mark| mark.index))
+            .map(|last| last + 1);
+        if log.last_index() == mark.index && next.is_some_and(|next| next != mark.index + 1) {
+            wal.snapshot(&mut start.write, mark);
+            start.end = start.len + start.write.len() as u64;
+        }
         let mut group_config = config.node.group(config.shard);
         group_config.max_message_bytes = config.max_message_bytes;
-        group_config.applied = base.index;
+        group_config.applied = mark.index;
         let group = Group::new(&group_config, log, logger).map_err(OpenError::Settings)?;
         let shard = Self {
             policy: ShardPolicy::new(&config.node, config.shard),
             config,
             group,
             wal,
+            segment,
+            segments: before,
             wal_len: start.end,
-            written: 0,
-            synced: 0,
-            start: start.end,
+            written: (0, 0),
+            synced: (0, 0),
+            start: (segment, start.end),
             started: false,
             unpersisted: VecDeque::new(),
             last_ready: 0,
-            queue: CommitQueue::new(base.index),
+            removals: VecDeque::new(),
+            queue: CommitQueue::new(mark.index),
             entry: Vec::new(),
             entry_ops: 0,
             full: Vec::new(),
@@ -588,8 +1069,21 @@ impl<T> Shard<T> {
             committed: VecDeque::new(),
             applying: None,
             leading: None,
-            last_stamp: 0,
-            applied_stamp: 0,
+            last_stamp: now_ms,
+            stamp_term: 0,
+            applied: mark,
+            applied_stamp: now_ms,
+            durable,
+            taking: None,
+            compact: None,
+            want: 0,
+            empty: false,
+            install: None,
+            installing: None,
+            inbox: Vec::new(),
+            loads: Vec::new(),
+            transfers: Vec::new(),
+            outbox: Vec::new(),
             failed: None,
             stopped: false,
             stats: Stats::default(),
@@ -642,6 +1136,88 @@ impl<T> Shard<T> {
         self.queue.len()
     }
 
+    /// The last entry whose effect the store holds, and the time of the
+    /// last entry applied that carried one.
+    pub fn applied(&self) -> (SnapshotMark, u64) {
+        (self.applied, self.applied_stamp)
+    }
+
+    /// The entry that the store is exactly at, once the steps of the last
+    /// [`Output`] are run: its effect is in the store in full, and nothing
+    /// of the entry behind it. `None` while an entry is applied in part
+    /// (its remaining steps come with a later iteration), while the shard
+    /// is [empty](Self::empty), and before it has started.
+    pub fn applied_mark(&self) -> Option<SnapshotMark> {
+        let whole = self.started && !self.stopped && !self.empty && self.applying.is_none();
+        whole.then_some(self.applied)
+    }
+
+    /// The owner begins a snapshot of the store between two iterations,
+    /// with the steps of the last [`Output`] run: of its own accord, or
+    /// because it could not take the one a [`Do::Snapshot`] asked for at
+    /// that step. Returns what the snapshot stands for, which is reported
+    /// with [`snapshot_durable`](Self::snapshot_durable) or
+    /// [`snapshot_failed`](Self::snapshot_failed) like one that was asked
+    /// for, and which takes the place of one that was asked for and not
+    /// reported. `None` if the store is not at the end of an entry (see
+    /// [`applied_mark`](Self::applied_mark)) or holds nothing that the
+    /// latest snapshot does not: there is no snapshot to take now.
+    pub fn begin_snapshot(&mut self) -> Option<SnapshotMeta> {
+        let mark = self.applied_mark()?;
+        let have = self
+            .durable
+            .as_ref()
+            .map_or(0, |durable| durable.mark.index);
+        if mark.index <= have || self.compact.is_some() {
+            return None;
+        }
+        let meta = SnapshotMeta {
+            mark,
+            voters: self.config.node.voters.clone(),
+            now_ms: self.applied_stamp,
+        };
+        self.taking = Some(meta.clone());
+        Some(meta)
+    }
+
+    /// What the latest snapshot of the store that is kept stands for.
+    pub fn snapshot(&self) -> Option<&SnapshotMeta> {
+        self.durable.as_ref()
+    }
+
+    /// `true` while the store does not hold the contents the log goes on
+    /// from: from the first frame of a snapshot that arrives until one is
+    /// loaded and the protocol has taken it. See the [module](self).
+    pub fn empty(&self) -> bool {
+        self.empty
+    }
+
+    /// `true` while a snapshot is arriving or being loaded.
+    pub fn loading(&self) -> bool {
+        self.install.is_some() || self.installing.is_some()
+    }
+
+    /// Number of snapshots that are on their way to other members.
+    pub fn sending(&self) -> usize {
+        self.transfers.len()
+    }
+
+    /// The indexes at which the snapshots end that are on their way to
+    /// other members. The owner keeps these readable, also when a later
+    /// snapshot is kept; a snapshot that it cannot read any more is
+    /// reported with [`snapshot_unread`](Self::snapshot_unread).
+    pub fn snapshots_sending(&self) -> Vec<u64> {
+        self.transfers
+            .iter()
+            .map(|transfer| transfer.meta.mark.index)
+            .collect()
+    }
+
+    /// The segment of the log that is written to.
+    pub fn segment(&self) -> u64 {
+        self.segment
+    }
+
     /// What the shard counted.
     pub fn stats(&self) -> Stats {
         self.stats
@@ -649,6 +1225,9 @@ impl<T> Shard<T> {
 
     /// Whether an operation is taken now, or what its client is told.
     fn admits(&self) -> Result<(), Refusal> {
+        if self.empty {
+            return Err(Refusal::TryAgain);
+        }
         match self.status() {
             ShardStatus::Serving => Ok(()),
             ShardStatus::ChangingLeader
@@ -706,9 +1285,36 @@ impl<T> Shard<T> {
         if !self.started || self.stopped {
             return;
         }
-        self.group.tick();
-        if self.policy.tick(&mut self.group, view).is_some() {
-            self.stats.policy_actions += 1;
+        if !self.empty {
+            self.group.tick();
+            if self.policy.tick(&mut self.group, view).is_some() {
+                self.stats.policy_actions += 1;
+            }
+            return;
+        }
+        // A member without the contents of its shard is in no state to
+        // lead.
+        self.group.tick_behind();
+        self.policy.publish(&self.group, view);
+        let patience = 2 * self.config.node.election_ticks;
+        let overdue = match &mut self.install {
+            // The owner is busy with it.
+            Some(install) if install.stage == Loading::Stored => false,
+            Some(install) if install.stage == Loading::Loaded && install.held.is_some() => false,
+            // Frames of it are still to come.
+            Some(install) => {
+                install.idle += 1;
+                install.idle > patience
+            }
+            None => {
+                if self.installing.is_none() {
+                    self.group.request_snapshot();
+                }
+                false
+            }
+        };
+        if overdue {
+            self.abort_install();
         }
     }
 
@@ -720,38 +1326,231 @@ impl<T> Shard<T> {
             // nothing.
             return;
         }
-        // The frames of a snapshot would be taken here.
-        if kind != FrameKind::Message || group != self.config.shard {
+        if group != self.config.shard {
             self.stats.frames_refused += 1;
+            return;
+        }
+        if kind != FrameKind::Message {
+            match Incoming::decode(kind, payload) {
+                Some(incoming) => self.inbox.push(incoming),
+                None => self.stats.frames_refused += 1,
+            }
             return;
         }
         let Ok(message) = Message::decode(payload) else {
             self.stats.frames_refused += 1;
             return;
         };
-        if self.group.step(message).is_err() {
-            self.stats.messages_refused += 1;
+        match message.get_msg_type() {
+            // It waits for the store to hold the snapshot it names.
+            MessageType::MsgSnapshot => self.inbox.push(Incoming::Message(Box::new(message))),
+            // Leadership is not handed to a member without contents.
+            MessageType::MsgTimeoutNow if self.empty => self.stats.messages_refused += 1,
+            // The sender of a snapshot goes on with the entries behind it
+            // as soon as the snapshot has left. Until the store holds the
+            // snapshot, an answer could only be that the log does not
+            // reach that far, and the snapshot would be sent again.
+            MessageType::MsgAppend if self.loading_whole() => {}
+            _ => {
+                if self.group.step(message).is_err() {
+                    self.stats.messages_refused += 1;
+                }
+            }
         }
     }
 
-    /// The log file is written up to `offset`: what it held at the start
-    /// and every [`Output::wal`] before that offset.
-    pub fn wal_written(&mut self, offset: u64) {
+    /// The file of `segment` is written up to `offset`: what it held at
+    /// the start and every [`Output::wal`] for it before that offset.
+    pub fn wal_written(&mut self, segment: u64, offset: u64) {
         if self.stopped {
             return;
         }
-        self.written = self.written.max(offset);
+        self.written = self.written.max((segment, offset));
     }
 
-    /// The log file is synced up to `offset`, and so also written.
-    pub fn wal_synced(&mut self, offset: u64) {
+    /// The file of `segment` is synced up to `offset`, and so also
+    /// written, and the segments before it are synced in full.
+    pub fn wal_synced(&mut self, segment: u64, offset: u64) {
         if self.stopped {
             return;
         }
-        self.synced = self.synced.max(offset);
-        self.written = self.written.max(offset);
+        self.synced = self.synced.max((segment, offset));
+        self.written = self.written.max(self.synced);
         if self.synced >= self.start {
             self.started = true;
+        }
+    }
+
+    /// `true` while a snapshot that arrived in full is being loaded, or
+    /// was loaded and is not yet what the log goes on from.
+    fn loading_whole(&self) -> bool {
+        let whole = |install: &Install| install.stage != Loading::Receiving;
+        self.installing.is_some() || self.install.as_ref().is_some_and(whole)
+    }
+
+    /// The snapshot that a [`Do::Snapshot`] asked for and that ends at
+    /// `index` is kept: no crash takes it any more. The log is cut short
+    /// behind it with the next [`finish`](Self::finish).
+    pub fn snapshot_durable(&mut self, index: u64) {
+        if self
+            .taking
+            .as_ref()
+            .is_some_and(|meta| meta.mark.index == index)
+        {
+            self.compact = self.taking.take();
+        }
+    }
+
+    /// The snapshot that a [`Do::Snapshot`] asked for and that ends at
+    /// `index` was not made. Another is asked for when one is wanted.
+    pub fn snapshot_failed(&mut self, index: u64) {
+        if self
+            .taking
+            .as_ref()
+            .is_some_and(|meta| meta.mark.index == index)
+        {
+            self.taking = None;
+        }
+    }
+
+    /// The answer to a [`SnapshotRead`]: `bytes` are those of the snapshot
+    /// that ends at `index` from `offset`, as many as were asked for or
+    /// all up to its end, and the snapshot has `len` bytes.
+    pub fn snapshot_bytes(&mut self, to: u64, index: u64, offset: u64, len: u64, bytes: &[u8]) {
+        let from = self.config.node.id;
+        let chunk = self.config.snapshot_chunk_bytes;
+        let shard = self.config.shard;
+        let asked = |transfer: &&mut Transfer| {
+            transfer.to == to
+                && transfer.meta.mark.index == index
+                && transfer.stage == Sending::Reading
+                && transfer.sent == offset
+        };
+        let Some(transfer) = self.transfers.iter_mut().find(asked) else {
+            return;
+        };
+        let end = offset + bytes.len() as u64;
+        let short = bytes.len() < chunk && end < len;
+        if bytes.len() > chunk || end > len || short || (offset > 0 && len != transfer.len) {
+            self.fail_transfer(to);
+            return;
+        }
+        let mut frames = Vec::new();
+        let mut fits = true;
+        if offset == 0 {
+            transfer.len = len;
+            let begin = Incoming::encode_begin(from, &transfer.meta, len);
+            fits &= encode_frame(&mut frames, FrameKind::SnapshotBegin, shard, &begin).is_ok();
+        }
+        if !bytes.is_empty() {
+            let chunk = Incoming::encode_chunk(from, index, offset, bytes);
+            fits &= encode_frame(&mut frames, FrameKind::SnapshotChunk, shard, &chunk).is_ok();
+        }
+        if !fits {
+            self.fail_transfer(to);
+            return;
+        }
+        transfer.sent = end;
+        transfer.stage = Sending::Leaving;
+        self.outbox.push((to, frames));
+    }
+
+    /// The frames of a snapshot for `to` that the last output held have
+    /// left: they are on the connection, or wherever nothing more can be
+    /// done for them.
+    pub fn snapshot_sent(&mut self, to: u64) {
+        let from = self.config.node.id;
+        let shard = self.config.shard;
+        let Some(transfer) = self.transfers.iter_mut().find(|transfer| transfer.to == to) else {
+            return;
+        };
+        match transfer.stage {
+            Sending::Wanted | Sending::Reading => {}
+            Sending::Leaving if transfer.sent < transfer.len => transfer.stage = Sending::Wanted,
+            Sending::Leaving => {
+                let mut frames = Vec::new();
+                let index = transfer.meta.mark.index;
+                let end = Incoming::encode_end(from, index, transfer.len);
+                let message = transfer.message.encode_to_vec();
+                let fits = encode_frame(&mut frames, FrameKind::SnapshotEnd, shard, &end).is_ok()
+                    && encode_frame(&mut frames, FrameKind::Message, shard, &message).is_ok();
+                if !fits {
+                    self.fail_transfer(to);
+                    return;
+                }
+                transfer.stage = Sending::Ending;
+                self.outbox.push((to, frames));
+            }
+            Sending::Ending => {
+                self.transfers.retain(|transfer| transfer.to != to);
+                self.group.report_snapshot(to, true);
+                self.stats.snapshots_sent += 1;
+            }
+        }
+    }
+
+    /// The bytes that a [`SnapshotRead`] for `to` asked for cannot be
+    /// read: the snapshot is gone, or the disk fails.
+    pub fn snapshot_unread(&mut self, to: u64) {
+        self.fail_transfer(to);
+    }
+
+    /// The connection to `node` has ended. A snapshot that was on its way
+    /// to that node or from it is given up; frames of it may be lost.
+    pub fn peer_lost(&mut self, node: u64) {
+        self.fail_transfer(node);
+        self.outbox.retain(|(to, _)| *to != node);
+        // What the owner holds in full does not depend on the connection,
+        // unless the message that goes with it is still to come.
+        let waits =
+            |install: &Install| install.stage == Loading::Receiving || install.held.is_none();
+        if self
+            .install
+            .as_ref()
+            .is_some_and(|install| install.from == node && waits(install))
+        {
+            self.abort_install();
+        }
+    }
+
+    /// The store holds the contents of the snapshot that ends at `index`
+    /// and that [`Output::loads`] took the owner through, and the snapshot
+    /// is kept.
+    pub fn snapshot_loaded(&mut self, index: u64) {
+        if let Some(install) = &mut self.install
+            && install.meta.mark.index == index
+            && install.stage == Loading::Stored
+        {
+            install.stage = Loading::Loaded;
+        }
+    }
+
+    /// The snapshot that ends at `index` could not be kept or loaded. The
+    /// owner has dropped what it had of it.
+    pub fn snapshot_load_failed(&mut self, index: u64) {
+        if self
+            .install
+            .as_ref()
+            .is_some_and(|install| install.meta.mark.index == index)
+        {
+            self.install = None;
+            self.stats.loads_failed += 1;
+        }
+    }
+
+    fn fail_transfer(&mut self, to: u64) {
+        let before = self.transfers.len();
+        self.transfers.retain(|transfer| transfer.to != to);
+        if self.transfers.len() < before {
+            self.group.report_snapshot(to, false);
+            self.stats.sends_failed += 1;
+        }
+    }
+
+    fn abort_install(&mut self) {
+        if self.install.take().is_some() {
+            self.loads.push(Load::Abort);
+            self.stats.loads_failed += 1;
         }
     }
 
@@ -777,6 +1576,7 @@ impl<T> Shard<T> {
         if let Some(fatal) = self.failed {
             return Err(fatal);
         }
+        out.wal_segment = self.segment;
         out.wal_offset = self.wal_len;
         if self.stopped {
             // Nothing is written, sent or applied any more. The writes of
@@ -789,6 +1589,12 @@ impl<T> Shard<T> {
             self.take_rejected();
             out.rejected.append(&mut self.refused);
             return Ok(());
+        }
+        if self.started {
+            // Both begin a segment, which the records of this iteration
+            // then go to.
+            self.cut_log(out);
+            self.step_loaded(out);
         }
         self.propose(now_ms);
         if self.started {
@@ -807,10 +1613,298 @@ impl<T> Shard<T> {
                     break;
                 }
             }
+            self.take_snapshot_frames();
+            self.want_snapshot(out);
+            while let Some((_, segments)) = self.removals.pop_front_if(|(at, _)| *at <= self.synced)
+            {
+                out.remove_segments.extend(segments);
+            }
+            self.move_transfers(out);
         }
+        out.loads.append(&mut self.loads);
         self.take_rejected();
         out.rejected.append(&mut self.refused);
         Ok(())
+    }
+
+    /// Begins the next segment of the log in `out`, which has no bytes
+    /// yet.
+    fn begin_segment(&mut self, first_index: u64, out: &mut Output<T>) {
+        debug_assert!(out.wal.is_empty(), "a segment begins an iteration");
+        self.segments.push(self.segment);
+        self.segment += 1;
+        let header = SegmentHeader {
+            identity: self.config.identity(),
+            sequence: self.segment,
+            first_index,
+        };
+        self.wal = RecordWriter::new(header.encode(&mut out.wal));
+        out.wal_segment = self.segment;
+        out.wal_offset = 0;
+    }
+
+    /// Cuts the log short behind a snapshot that was reported as kept.
+    fn cut_log(&mut self, out: &mut Output<T>) {
+        let Some(meta) = self.compact.take() else {
+            return;
+        };
+        let mark = meta.mark;
+        let have = self
+            .durable
+            .as_ref()
+            .map_or(0, |durable| durable.mark.index);
+        if mark.index <= have || mark.index < self.group.log().base().index {
+            return;
+        }
+        self.begin_segment(mark.index + 1, out);
+        self.group.snapshot_made(&mut self.wal, &mut out.wal, mark);
+        let keep = self
+            .group
+            .log()
+            .keep_before(mark.index, self.config.keep_bytes);
+        self.group.compact(keep);
+        self.wal_len = out.wal.len() as u64;
+        out.sync = true;
+        let before = std::mem::take(&mut self.segments);
+        self.removals
+            .push_back(((self.segment, self.wal_len), before));
+        self.durable = Some(meta);
+        self.stats.compactions += 1;
+    }
+
+    /// Hands the message of a snapshot to the protocol once the store
+    /// holds the snapshot.
+    fn step_loaded(&mut self, out: &mut Output<T>) {
+        let loaded = |install: &Install| install.stage == Loading::Loaded && install.held.is_some();
+        if !self.install.as_ref().is_some_and(loaded) {
+            return;
+        }
+        let Some(Install {
+            meta,
+            held: Some(message),
+            ..
+        }) = self.install.take()
+        else {
+            return;
+        };
+        if !self.group.step_snapshot(*message).unwrap_or(false) {
+            // The store holds what the protocol does not go on from.
+            self.loads.push(Load::Abort);
+            self.stats.loads_failed += 1;
+            return;
+        }
+        self.begin_segment(meta.mark.index + 1, out);
+        let hard_state = self.group.log().hard_state();
+        self.wal.hard_state(&mut out.wal, hard_state);
+        self.wal_len = out.wal.len() as u64;
+        self.installing = Some(meta);
+    }
+
+    /// The protocol goes on from the snapshot whose message it was handed,
+    /// and its mark is among the records of this iteration.
+    fn installed(&mut self, mark: SnapshotMark) {
+        let meta = self.installing.take().expect("a snapshot that was loaded");
+        assert_eq!(meta.mark, mark, "the snapshot that was loaded");
+        // A member that leads is not sent a snapshot, and nothing was
+        // applied since the store was given up.
+        self.applying = None;
+        self.committed.retain(|entry| entry.index > mark.index);
+        self.queue.snapshot_installed(mark.term, mark.index);
+        self.group.applied(mark.index);
+        self.applied = mark;
+        self.applied_stamp = meta.now_ms;
+        self.last_stamp = self.last_stamp.max(meta.now_ms);
+        self.empty = false;
+        self.taking = None;
+        self.compact = None;
+        let before = std::mem::take(&mut self.segments);
+        self.removals
+            .push_back(((self.segment, self.wal_len), before));
+        self.durable = Some(meta);
+        self.stats.loads_done += 1;
+    }
+
+    /// Takes the frames of snapshots that arrived, in their order.
+    fn take_snapshot_frames(&mut self) {
+        for incoming in std::mem::take(&mut self.inbox) {
+            match incoming {
+                Incoming::Begin { from, meta, len } => self.begin_install(from, meta, len),
+                Incoming::Chunk {
+                    from,
+                    index,
+                    offset,
+                    bytes,
+                } => {
+                    let Some(install) = &mut self.install else {
+                        continue;
+                    };
+                    if install.from != from || install.meta.mark.index != index {
+                        continue;
+                    }
+                    if install.stage != Loading::Receiving {
+                        // All of it is here; this is of one sent again.
+                        continue;
+                    }
+                    let end = offset + bytes.len() as u64;
+                    let next = offset == install.received && end <= install.len;
+                    if next {
+                        install.received = end;
+                        install.idle = 0;
+                        self.loads.push(Load::Chunk(bytes));
+                    } else {
+                        // One is missing, or came twice.
+                        self.abort_install();
+                    }
+                }
+                Incoming::End { from, index, len } => {
+                    let Some(install) = &mut self.install else {
+                        continue;
+                    };
+                    if install.from != from || install.meta.mark.index != index {
+                        continue;
+                    }
+                    if install.stage != Loading::Receiving {
+                        continue;
+                    }
+                    let whole = install.received == len && install.len == len;
+                    if whole {
+                        install.stage = Loading::Stored;
+                        install.idle = 0;
+                        self.loads.push(Load::End);
+                    } else {
+                        self.abort_install();
+                    }
+                }
+                Incoming::Message(message) => {
+                    let metadata = message.get_snapshot().get_metadata();
+                    let mark = SnapshotMark {
+                        index: metadata.index,
+                        term: metadata.term,
+                    };
+                    match &mut self.install {
+                        Some(install)
+                            if install.from == message.from
+                                && install.meta.mark == mark
+                                && install.stage != Loading::Receiving =>
+                        {
+                            install.idle = 0;
+                            install.held = Some(message);
+                        }
+                        // The snapshot it names is not here. The protocol
+                        // must not go on from it.
+                        _ => self.stats.snapshots_declined += 1,
+                    }
+                }
+            }
+        }
+    }
+
+    /// The first frame of a snapshot: gives the store up for it if the
+    /// protocol will go on from it.
+    fn begin_install(&mut self, from: u64, meta: SnapshotMeta, len: u64) {
+        let mark = meta.mark;
+        let commit = self.group.commit_index();
+        // The protocol does not go back, and it keeps a log that holds
+        // the entry the snapshot ends at. A member without contents has
+        // asked for a snapshot whatever its log holds.
+        let useful = if self.empty {
+            mark.index >= commit
+        } else {
+            mark.index > commit && self.group.log().term(mark.index) != Some(mark.term)
+        };
+        // A snapshot that is being loaded is not given up for another.
+        let fits = self.group.role() == Role::Follower
+            && self.applying.is_none()
+            && !self.loading_whole()
+            && mark.index > 0
+            && same_members(&meta.voters, &self.config.node.voters);
+        if !(useful && fits) {
+            self.stats.snapshots_declined += 1;
+            return;
+        }
+        self.abort_install();
+        self.empty = true;
+        self.taking = None;
+        self.compact = None;
+        self.loads.push(Load::Begin {
+            meta: meta.clone(),
+            len,
+        });
+        self.install = Some(Install {
+            from,
+            meta,
+            len,
+            received: 0,
+            stage: Loading::Receiving,
+            held: None,
+            idle: 0,
+        });
+        self.stats.loads_begun += 1;
+    }
+
+    /// Asks the owner for a snapshot of the store if one is wanted and the
+    /// store is at the end of an entry.
+    fn want_snapshot(&mut self, out: &mut Output<T>) {
+        if let Some(index) = self.group.snapshot_wanted() {
+            self.want = self.want.max(index);
+        }
+        let have = self
+            .durable
+            .as_ref()
+            .map_or(0, |durable| durable.mark.index);
+        if self.want <= have {
+            self.want = 0;
+        }
+        let busy = self.taking.is_some() || self.compact.is_some();
+        if self.empty || busy || self.applying.is_some() || self.applied.index <= have {
+            return;
+        }
+        let long = self.wal_len >= self.config.snapshot_bytes;
+        let asked = self.want > 0 && self.applied.index >= self.want;
+        if !(long || asked) {
+            return;
+        }
+        let meta = SnapshotMeta {
+            mark: self.applied,
+            voters: self.config.node.voters.clone(),
+            now_ms: self.applied_stamp,
+        };
+        self.taking = Some(meta.clone());
+        out.steps.push(Do::Snapshot(meta));
+        self.stats.snapshots_asked += 1;
+    }
+
+    /// Asks for the next bytes of the snapshots that are being sent, and
+    /// hands out the frames that are ready.
+    fn move_transfers(&mut self, out: &mut Output<T>) {
+        for transfer in &mut self.transfers {
+            if transfer.stage == Sending::Wanted {
+                transfer.stage = Sending::Reading;
+                out.reads.push(SnapshotRead {
+                    to: transfer.to,
+                    index: transfer.meta.mark.index,
+                    offset: transfer.sent,
+                    len: self.config.snapshot_chunk_bytes,
+                });
+            }
+        }
+        for (to, bytes) in self.outbox.drain(..) {
+            match out.frames.iter_mut().find(|(node, _)| *node == to) {
+                Some((_, frames)) => frames.extend_from_slice(&bytes),
+                None => out.frames.push((to, bytes)),
+            }
+        }
+    }
+
+    /// The time of the last entry of the log that carries one.
+    fn last_time_in_log(&self) -> u64 {
+        let log = self.group.log();
+        (log.first_index()..=log.last_index())
+            .rev()
+            .filter_map(|index| log.entry(index))
+            .filter(|entry| !entry.data.is_empty())
+            .find_map(|entry| Entry::parse(&entry.data).ok())
+            .map_or(0, |entry| entry.now_ms())
     }
 
     /// Hands the writes and reads of this iteration to the group.
@@ -821,8 +1915,15 @@ impl<T> Shard<T> {
             self.entry_ops = 0;
         }
         if !self.full.is_empty() {
-            let stamp = now_ms.max(self.last_stamp);
             let term = self.group.term();
+            if term != self.stamp_term {
+                // The first entry of a term: the log may hold entries of
+                // other leaders that are not applied here yet, and they
+                // come before it.
+                self.stamp_term = term;
+                self.last_stamp = self.last_stamp.max(self.last_time_in_log());
+            }
+            let stamp = now_ms.max(self.last_stamp);
             for (mut entry, ops) in std::mem::take(&mut self.full) {
                 EntryWriter::resume(&mut entry).set_now_ms(stamp);
                 match self.group.propose(entry) {
@@ -878,6 +1979,10 @@ impl<T> Shard<T> {
 
     fn send(&mut self, messages: Vec<Message>, out: &mut Output<T>) {
         for message in messages {
+            if message.get_msg_type() == MessageType::MsgSnapshot {
+                self.hold_snapshot(message);
+                continue;
+            }
             let to = message.to;
             let payload = message.encode_to_vec();
             let at = match out.frames.iter().position(|(node, _)| *node == to) {
@@ -896,6 +2001,35 @@ impl<T> Shard<T> {
         out.frames.retain(|(_, frames)| !frames.is_empty());
     }
 
+    /// Holds the message that tells a member to go on from a snapshot
+    /// back, and begins to send that snapshot.
+    fn hold_snapshot(&mut self, message: Message) {
+        let to = message.to;
+        let metadata = message.get_snapshot().get_metadata();
+        let mark = SnapshotMark {
+            index: metadata.index,
+            term: metadata.term,
+        };
+        // One at a time for a member; the protocol names a snapshot again
+        // only after it was told how the one before ended.
+        self.transfers.retain(|transfer| transfer.to != to);
+        self.outbox.retain(|(node, _)| *node != to);
+        match &self.durable {
+            Some(meta) if meta.mark == mark => self.transfers.push(Transfer {
+                to,
+                meta: meta.clone(),
+                message,
+                len: 0,
+                sent: 0,
+                stage: Sending::Wanted,
+            }),
+            _ => {
+                self.group.report_snapshot(to, false);
+                self.stats.sends_failed += 1;
+            }
+        }
+    }
+
     /// Takes everything the protocol has to do. Returns `false` if there
     /// was nothing.
     fn take_readies(&mut self, out: &mut Output<T>) -> bool {
@@ -907,6 +2041,9 @@ impl<T> Shard<T> {
             };
             any = true;
             self.wal_len += (out.wal.len() - before) as u64;
+            if let Some(mark) = ready.snapshot {
+                self.installed(mark);
+            }
             self.send(ready.messages, out);
             self.committed.extend(ready.committed);
             for read in ready.reads {
@@ -928,7 +2065,7 @@ impl<T> Shard<T> {
             out.sync |= ready.must_sync;
             self.unpersisted.push_back(Unpersisted {
                 number: ready.number,
-                end: self.wal_len,
+                end: (self.segment, self.wal_len),
                 sync: ready.must_sync,
             });
         }
@@ -955,6 +2092,11 @@ impl<T> Shard<T> {
     /// Hands out committed entries until none is left or the queue holds
     /// the next operation back. Returns `false` if nothing was done.
     fn apply(&mut self, out: &mut Output<T>) -> Result<bool, Fatal> {
+        if self.empty {
+            // There is no store to apply to. What is committed meanwhile
+            // is in the snapshot that ends this.
+            return Ok(false);
+        }
         let mut any = false;
         loop {
             // Reads that became free without an entry.
@@ -980,9 +2122,6 @@ impl<T> Shard<T> {
                             error,
                         })?;
                         now_ms = parsed.now_ms();
-                        if now_ms < self.applied_stamp {
-                            self.stats.time_went_back += 1;
-                        }
                         self.applied_stamp = now_ms;
                         self.last_stamp = self.last_stamp.max(now_ms);
                         for op in parsed.ops() {
@@ -1000,7 +2139,10 @@ impl<T> Shard<T> {
                 }
             };
             let place = out.entries.len();
-            let index = entry.entry.index;
+            let mark = SnapshotMark {
+                index: entry.entry.index,
+                term: entry.entry.term,
+            };
             let mut held = false;
             while entry.next < entry.ops.len() {
                 match self.queue.next_op() {
@@ -1034,7 +2176,9 @@ impl<T> Shard<T> {
             self.queue.end_entry();
             out.entries.push(entry.entry);
             out.steps.push(Do::Applied { entry: place });
-            self.group.applied(index);
+            self.group.applied(mark.index);
+            self.applied = mark;
+            self.want_snapshot(out);
             any = true;
         }
     }
@@ -1051,7 +2195,18 @@ impl<T> std::fmt::Debug for Shard<T> {
             .field("commit", &self.group.commit_index())
             .field("applied", &self.queue.applied())
             .field("queued", &self.queue.len())
+            .field("segment", &self.segment)
             .field("wal_len", &self.wal_len)
+            .field(
+                "snapshot",
+                &self.durable.as_ref().map(|meta| meta.mark.index),
+            )
+            .field("empty", &self.empty)
+            .field(
+                "loading",
+                &self.install.as_ref().map(|install| install.stage),
+            )
+            .field("sending", &self.transfers.len())
             .finish()
     }
 }
@@ -1363,6 +2518,13 @@ impl<T> NodeShards<T> {
     pub fn received(&mut self, shard: u32, connection: u64, bytes: &[u8]) -> Result<(), LinkError> {
         let (shard, links) = &mut self.shards[shard as usize];
         links.received(connection, bytes, shard)
+    }
+
+    /// The connection of a shard to `node` has ended; see
+    /// [`Shard::peer_lost`]. The owner still closes it with
+    /// [`Links::close`].
+    pub fn peer_lost(&mut self, shard: u32, node: u64) {
+        self.shards[shard as usize].0.peer_lost(node);
     }
 
     /// Ends an iteration of a shard ([`Shard::finish`]) and says on which

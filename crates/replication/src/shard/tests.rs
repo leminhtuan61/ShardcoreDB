@@ -4,7 +4,7 @@
 //! The simulation ([`crate::sim::shards`]) drives the same code under
 //! faults; these tests pin down what an owner sees.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use super::*;
 use crate::group::silent;
@@ -22,12 +22,42 @@ enum Reply {
     Refused(Refusal),
 }
 
+/// A store as the bytes of a snapshot: the index of the last entry applied
+/// (8 bytes), then every request with its length (4 bytes) before it.
+fn store_bytes(applied: u64, store: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = applied.to_le_bytes().to_vec();
+    for request in store {
+        out.extend_from_slice(&(request.len() as u32).to_le_bytes());
+        out.extend_from_slice(request);
+    }
+    out
+}
+
+fn store_from(bytes: &[u8]) -> (u64, Vec<Vec<u8>>) {
+    let (applied, mut rest) = bytes.split_first_chunk::<8>().unwrap();
+    let mut store = Vec::new();
+    while let Some((len, after)) = rest.split_first_chunk::<4>() {
+        let (request, after) = after.split_at(u32::from_le_bytes(*len) as usize);
+        store.push(request.to_vec());
+        rest = after;
+    }
+    (u64::from_le_bytes(*applied), store)
+}
+
+/// A snapshot: what it stands for, and its bytes.
+type Kept = (SnapshotMeta, Vec<u8>);
+
 /// One node: its shards, their files and what was done to their stores.
 struct Host {
     id: u64,
     node: NodeShards<u32>,
+    /// Per shard: the file of the segment that is written to.
     files: Vec<Vec<u8>>,
-    /// The end each shard has to be synced up to before it starts.
+    /// Per shard: the number of that segment, and the files of the
+    /// segments before it that were not removed.
+    segments: Vec<u64>,
+    old: Vec<BTreeMap<u64, Vec<u8>>>,
+    /// The place each shard has to be synced up to before it starts.
     starts: Vec<u64>,
     /// Per shard: the requests executed, in order.
     stores: Vec<Vec<Vec<u8>>>,
@@ -39,6 +69,19 @@ struct Host {
     syncs: usize,
     /// The time every write was executed with.
     times: Vec<u64>,
+    /// Per shard: the latest snapshot that is kept, and the one that was
+    /// asked for and is not reported as kept.
+    snapshots: Vec<Option<Kept>>,
+    taken: Vec<Option<Kept>>,
+    /// Snapshots are reported as kept by the test, not at once.
+    hold_snapshots: bool,
+    /// Per shard: the snapshot that arrives.
+    arriving: Vec<Option<Kept>>,
+    /// Snapshots that arrived are reported as loaded by the test.
+    hold_loads: bool,
+    /// Per shard: how often a load was begun and given up.
+    begun: Vec<usize>,
+    aborted: Vec<usize>,
 }
 
 fn settings(id: u64, shards: u32, shard: u32) -> ShardConfig {
@@ -56,42 +99,111 @@ impl Host {
     /// Opens the shards of node `id` from `files` (empty for none) and
     /// does what their starts say, apart from reporting the sync.
     fn open(id: u64, files: Vec<Option<Vec<u8>>>, tune: fn(&mut ShardConfig)) -> Self {
-        let shards = files.len() as u32;
-        let mut opened = Vec::new();
-        let mut held = Vec::new();
-        let mut starts = Vec::new();
-        for (shard, file) in files.into_iter().enumerate() {
-            let mut config = settings(id, shards, shard as u32);
-            tune(&mut config);
-            let base = SnapshotMark::default();
-            let (shard, start) = Shard::open(config, base, file.as_deref(), &silent()).unwrap();
-            let mut file = file.unwrap_or_default();
-            file.truncate(start.len as usize);
-            file.extend_from_slice(&start.write);
-            assert_eq!(file.len() as u64, start.end);
-            opened.push(shard);
-            held.push(file);
-            starts.push(start.end);
-        }
-        Self {
+        let files = files
+            .into_iter()
+            .map(|file| (None, file.into_iter().collect()))
+            .collect();
+        Self::open_with(id, files, tune)
+    }
+
+    /// As [`open`](Self::open), with the snapshot each store is loaded
+    /// from and the segments of each log, oldest first.
+    fn open_with(
+        id: u64,
+        files: Vec<(Option<Kept>, Vec<Vec<u8>>)>,
+        tune: fn(&mut ShardConfig),
+    ) -> Self {
+        let shards = files.len();
+        let mut host = Self {
             id,
-            node: NodeShards::new(opened),
-            stores: vec![Vec::new(); held.len()],
-            applied: vec![0; held.len()],
-            files: held,
-            starts,
+            node: NodeShards::new(Vec::new()),
+            files: Vec::new(),
+            segments: Vec::new(),
+            old: Vec::new(),
+            starts: Vec::new(),
+            stores: Vec::new(),
+            applied: Vec::new(),
             replies: Vec::new(),
             writes: 0,
             syncs: 0,
             times: Vec::new(),
+            snapshots: Vec::new(),
+            taken: vec![None; shards],
+            hold_snapshots: false,
+            arriving: vec![None; shards],
+            hold_loads: false,
+            begun: vec![0; shards],
+            aborted: vec![0; shards],
+        };
+        let mut opened = Vec::new();
+        for (shard, (snapshot, segments)) in files.into_iter().enumerate() {
+            let mut config = settings(id, shards as u32, shard as u32);
+            tune(&mut config);
+            let base = snapshot.as_ref().map(|(meta, _)| meta);
+            let held: Vec<&[u8]> = segments.iter().map(Vec::as_slice).collect();
+            let (shard, start) = Shard::open(config, base, &held, &silent()).unwrap();
+            // The files are numbered from where the first one says.
+            let first =
+                start.segment + 1 + start.remove.len() as u64 - segments.len().max(1) as u64;
+            let mut old: BTreeMap<u64, Vec<u8>> = (first..).zip(segments).collect();
+            for segment in &start.remove {
+                old.remove(segment).expect("a file that was handed in");
+            }
+            let mut file = old.remove(&start.segment).unwrap_or_default();
+            file.truncate(start.len as usize);
+            file.extend_from_slice(&start.write);
+            assert_eq!(file.len() as u64, start.end);
+            opened.push(shard);
+            host.files.push(file);
+            host.segments.push(start.segment);
+            host.old.push(old);
+            host.starts.push(start.end);
+            let (applied, store) = match &snapshot {
+                Some((meta, bytes)) => {
+                    let (applied, store) = store_from(bytes);
+                    assert_eq!(applied, meta.mark.index);
+                    (applied, store)
+                }
+                None => (0, Vec::new()),
+            };
+            host.applied.push(applied);
+            host.stores.push(store);
+            host.snapshots.push(snapshot);
         }
+        host.node = NodeShards::new(opened);
+        host
     }
 
     /// Reports the sync every shard waits for at its start.
     fn start(&mut self) {
         for (shard, end) in self.starts.iter().enumerate() {
-            self.node.shard_mut(shard as u32).wal_synced(*end);
+            let segment = self.segments[shard];
+            self.node.shard_mut(shard as u32).wal_synced(segment, *end);
         }
+    }
+
+    /// Reports the snapshot that a shard asked for as kept.
+    fn keep_snapshot(&mut self, shard: u32) -> u64 {
+        let at = shard as usize;
+        let (meta, bytes) = self.taken[at].take().expect("a snapshot was asked for");
+        let index = meta.mark.index;
+        self.snapshots[at] = Some((meta, bytes));
+        self.node.shard_mut(shard).snapshot_durable(index);
+        index
+    }
+
+    /// Loads the snapshot that arrived for a shard and reports it.
+    fn load_snapshot(&mut self, shard: u32) -> u64 {
+        let at = shard as usize;
+        let (meta, bytes) = self.arriving[at].take().expect("a snapshot has arrived");
+        let (applied, store) = store_from(&bytes);
+        let index = meta.mark.index;
+        assert_eq!(applied, index);
+        self.applied[at] = applied;
+        self.stores[at] = store;
+        self.snapshots[at] = Some((meta, bytes));
+        self.node.shard_mut(shard).snapshot_loaded(index);
+        index
     }
 
     /// Ends an iteration of a shard and does what it asks for. Returns
@@ -101,6 +213,14 @@ impl Host {
         self.node.finish(shard, now_ms, &mut out).unwrap();
         let busy = !out.is_empty();
         let at = shard as usize;
+        if out.wal_segment != self.segments[at] {
+            assert_eq!(out.wal_segment, self.segments[at] + 1, "the next segment");
+            assert_eq!(out.wal_offset, 0);
+            let before = std::mem::take(&mut self.files[at]);
+            self.old[at].insert(self.segments[at], before);
+            self.segments[at] = out.wal_segment;
+        }
+        let segment = self.segments[at];
         let file = &mut self.files[at];
         if !out.wal.is_empty() {
             assert_eq!(out.wal_offset as usize, file.len(), "appended at the end");
@@ -109,9 +229,16 @@ impl Host {
         }
         if out.sync {
             self.syncs += 1;
-            self.node.shard_mut(shard).wal_synced(out.wal_end());
+            self.node
+                .shard_mut(shard)
+                .wal_synced(segment, out.wal_end());
         } else if !out.wal.is_empty() {
-            self.node.shard_mut(shard).wal_written(out.wal_end());
+            self.node
+                .shard_mut(shard)
+                .wal_written(segment, out.wal_end());
+        }
+        for segment in &out.remove_segments {
+            self.old[at].remove(segment).expect("a file that is there");
         }
         for step in &out.steps {
             match step {
@@ -139,6 +266,56 @@ impl Host {
                     assert_eq!(index, self.applied[at] + 1, "entries in order");
                     self.applied[at] = index;
                 }
+                Do::Snapshot(meta) => {
+                    assert_eq!(meta.mark.index, self.applied[at], "right behind an entry");
+                    assert!(self.taken[at].is_none(), "one at a time");
+                    let bytes = store_bytes(self.applied[at], &self.stores[at]);
+                    self.taken[at] = Some((meta.clone(), bytes));
+                    if !self.hold_snapshots {
+                        self.keep_snapshot(shard);
+                    }
+                }
+            }
+        }
+        for load in out.loads.drain(..) {
+            match load {
+                Load::Begin { meta, len } => {
+                    self.stores[at].clear();
+                    self.taken[at] = None;
+                    self.arriving[at] = Some((meta, Vec::with_capacity(len as usize)));
+                    self.begun[at] += 1;
+                }
+                Load::Chunk(bytes) => {
+                    let (_, arrived) = self.arriving[at].as_mut().expect("a load was begun");
+                    arrived.extend_from_slice(&bytes);
+                }
+                Load::End => {
+                    assert!(self.arriving[at].is_some(), "a load was begun");
+                    if !self.hold_loads {
+                        self.load_snapshot(shard);
+                    }
+                }
+                Load::Abort => {
+                    self.stores[at].clear();
+                    self.arriving[at] = None;
+                    self.aborted[at] += 1;
+                }
+            }
+        }
+        // Between two iterations the shard knows where the store is.
+        if let Some(mark) = self.node.shard(shard).applied_mark() {
+            assert_eq!(mark.index, self.applied[at], "the end of an entry");
+        }
+        for read in out.reads.drain(..) {
+            let driver = self.node.shard_mut(shard);
+            match &self.snapshots[at] {
+                Some((meta, bytes)) if meta.mark.index == read.index => {
+                    let from = (read.offset as usize).min(bytes.len());
+                    let to = (from + read.len).min(bytes.len());
+                    let len = bytes.len() as u64;
+                    driver.snapshot_bytes(read.to, read.index, read.offset, len, &bytes[from..to]);
+                }
+                _ => driver.snapshot_unread(read.to),
             }
         }
         for (ticket, refusal) in out.rejected.drain(..) {
@@ -222,6 +399,11 @@ impl Cluster {
             for at in 0..self.hosts.len() {
                 let id = self.hosts[at].id;
                 for shard in 0..self.hosts[at].files.len() as u32 {
+                    // What was sent of a snapshot has left.
+                    let driver = self.hosts[at].node.shard_mut(shard);
+                    if driver.sending() > 0 {
+                        (1..=3).for_each(|peer| driver.snapshot_sent(peer));
+                    }
                     let (sends, did) = self.hosts[at].finish(shard, self.now_ms);
                     busy |= did;
                     for (to, bytes) in sends {
@@ -284,7 +466,7 @@ fn a_shard_does_nothing_before_its_file_is_synced() {
     assert_eq!(host.take_replies(), [(1, refused.clone()), (2, refused)]);
 
     // Written is not synced.
-    host.shard(0).wal_written(SEGMENT_HEADER_LEN as u64);
+    host.shard(0).wal_written(0, SEGMENT_HEADER_LEN as u64);
     assert!(!host.shard(0).started());
     host.start();
     assert!(host.shard(0).started());
@@ -293,7 +475,7 @@ fn a_shard_does_nothing_before_its_file_is_synced() {
     for _ in 0..100 {
         host.node.tick();
         host.node.shard_mut(0).finish(0, &mut out).unwrap();
-        host.node.shard_mut(0).wal_synced(out.wal_end());
+        host.node.shard_mut(0).wal_synced(0, out.wal_end());
         asked |= !out.frames.is_empty();
     }
     assert!(asked, "it asked to be elected");
@@ -362,7 +544,6 @@ fn the_time_of_an_entry_is_the_time_of_its_iteration_and_never_goes_back() {
     // The clock of the node went back.
     assert_eq!(write_at(60_000), [70_000, 70_000]);
     assert_eq!(write_at(70_001), [70_000, 70_000, 70_001]);
-    assert_eq!(cluster.host(leader).shard(0).stats().time_went_back, 0);
 }
 
 #[test]
@@ -480,7 +661,7 @@ fn a_restart_reads_the_log_back_and_applies_it_again() {
 fn a_file_that_is_not_a_log_is_not_opened() {
     let open = |file: &[u8], shard: u32| {
         let config = settings(1, 2, shard);
-        Shard::<u32>::open(config, SnapshotMark::default(), Some(file), &silent())
+        Shard::<u32>::open(config, None, &[file], &silent())
     };
     assert!(matches!(open(b"", 0), Err(OpenError::Header(_))));
     assert!(matches!(open(&[7; 200], 0), Err(OpenError::Header(_))));
@@ -649,9 +830,8 @@ fn a_link_fails_for_good_on_a_node_it_cannot_replicate_with() {
 
 #[test]
 fn frames_go_out_on_the_newest_connection_to_their_node() {
-    let (mut shard, start) =
-        Shard::<u32>::open(settings(1, 1, 0), SnapshotMark::default(), None, &silent()).unwrap();
-    shard.wal_synced(start.end);
+    let (mut shard, start) = Shard::<u32>::open(settings(1, 1, 0), None, &[], &silent()).unwrap();
+    shard.wal_synced(0, start.end);
     let mut links = Links::new(hello(1));
     let mut out = Output::<u32>::new();
     let frames = |out: &mut Output<u32>| {
@@ -715,16 +895,598 @@ fn frames_go_out_on_the_newest_connection_to_their_node() {
 
 #[test]
 fn frames_that_are_not_messages_of_the_shard_are_counted() {
-    let (mut shard, start) =
-        Shard::<u32>::open(settings(1, 2, 1), SnapshotMark::default(), None, &silent()).unwrap();
+    let (mut shard, start) = Shard::<u32>::open(settings(1, 2, 1), None, &[], &silent()).unwrap();
     // Before the start nothing is even looked at.
     shard.frame(FrameKind::NodeState, 1, b"");
     assert_eq!(shard.stats(), Stats::default());
-    shard.wal_synced(start.end);
+    shard.wal_synced(0, start.end);
     shard.frame(FrameKind::NodeState, 1, b"");
     shard.frame(FrameKind::SnapshotBegin, 1, b"");
     shard.frame(FrameKind::Message, 0, b"");
     shard.frame(FrameKind::Message, 1, &[0xff; 9]);
     assert_eq!(shard.stats().frames_refused, 4);
     assert_eq!(shard.stats().messages_refused, 0);
+}
+
+// ---- snapshots ----
+
+/// A log that asks for a snapshot every few entries and keeps nothing
+/// before one, and snapshots that travel in small pieces.
+fn small(config: &mut ShardConfig) {
+    config.snapshot_bytes = 400;
+    config.keep_bytes = 0;
+    config.snapshot_chunk_bytes = 16;
+}
+
+impl Cluster {
+    /// Hands a write of some length to a node and lets it be done.
+    fn write(&mut self, id: u64, ticket: u32) {
+        let request = format!("SET key-{ticket:04} {:040}", ticket);
+        self.host(id).shard(0).write(ticket, request.as_bytes());
+        self.settle();
+    }
+
+    /// Puts a node that was opened again in the place of the one before,
+    /// with connections at both ends.
+    fn replace(&mut self, host: Host) {
+        let id = host.id;
+        self.hosts[id as usize - 1] = host;
+        self.connect(id);
+        for other in (1..=3).filter(|&other| other != id) {
+            let expected = (other < id).then_some(id);
+            self.host(other).node.links_mut(0).open(id, expected);
+        }
+        self.host(id).start();
+    }
+
+    /// The node that serves shard 0 and the two that do not.
+    fn roles(&mut self) -> (u64, u64, u64) {
+        let leader = self.serving(0);
+        let mut others = (1..=3).filter(|&id| id != leader);
+        (leader, others.next().unwrap(), others.next().unwrap())
+    }
+}
+
+#[test]
+fn a_log_is_cut_only_behind_a_snapshot_that_is_kept() {
+    let mut cluster = Cluster::with(1, small);
+    let (leader, ..) = cluster.roles();
+    cluster.host(leader).hold_snapshots = true;
+    let mut ticket = 0;
+    while cluster.host(leader).taken[0].is_none() {
+        cluster.write(leader, ticket);
+        ticket += 1;
+        assert!(ticket < 50, "no snapshot was asked for");
+    }
+    // The snapshot was asked for right behind an entry, of the store as
+    // it is then.
+    let (meta, bytes) = cluster.host(leader).taken[0].clone().unwrap();
+    let now_ms = cluster.now_ms;
+    let host = cluster.host(leader);
+    assert_eq!(meta.voters, [1, 2, 3]);
+    assert_eq!(meta.now_ms, now_ms);
+    let (applied, store) = store_from(&bytes);
+    assert_eq!(applied, meta.mark.index);
+    assert!(!store.is_empty() && store.len() <= ticket as usize);
+    let asked = meta.mark.index;
+    let term = host.shard(0).group().term();
+    assert_eq!(meta.mark.term, term);
+
+    // Until it is kept, nothing changes about the log, and no other one
+    // is asked for.
+    for more in 0..5 {
+        cluster.write(leader, ticket + more);
+    }
+    let host = cluster.host(leader);
+    let shard = host.node.shard(0);
+    assert_eq!((shard.segment(), shard.snapshot()), (0, None));
+    assert_eq!(shard.group().log().first_index(), 1);
+    assert_eq!(shard.stats().snapshots_asked, 1);
+    assert_eq!(shard.stats().compactions, 0);
+    assert!(host.old[0].is_empty());
+    // One that was not made is forgotten, and the next is asked for.
+    host.taken[0] = None;
+    host.shard(0).snapshot_failed(asked);
+    cluster.write(leader, ticket + 5);
+    let host = cluster.host(leader);
+    let (meta, _) = host.taken[0].clone().unwrap();
+    assert!(meta.mark.index > asked);
+    assert_eq!(host.shard(0).stats().snapshots_asked, 2);
+
+    // Kept: a new segment begins, and the one before it goes once the
+    // new one is synced.
+    let files = host.files[0].len();
+    let kept = host.keep_snapshot(0);
+    assert_eq!(host.shard(0).segment(), 0, "not before the next iteration");
+    host.finish(0, 2_000);
+    assert_eq!(host.segments[0], 1);
+    assert_eq!(host.old[0].len(), 1, "named with the next iteration");
+    assert_eq!(host.old[0][&0].len(), files);
+    let shard = host.node.shard(0);
+    assert_eq!(shard.snapshot().map(|meta| meta.mark.index), Some(kept));
+    assert_eq!(shard.group().log().first_index(), kept + 1);
+    assert_eq!(shard.stats().compactions, 1);
+    host.finish(0, 2_000);
+    assert!(host.old[0].is_empty());
+    cluster.settle();
+
+    // The node starts again from the snapshot and the segment.
+    let host = cluster.host(leader);
+    host.hold_snapshots = false;
+    let store = host.stores[0].clone();
+    let applied = host.applied[0];
+    let snapshot = host.snapshots[0].clone();
+    let file = host.files[0].clone();
+    let mut again = Host::open_with(leader, vec![(snapshot, vec![file])], small);
+    assert_eq!(again.segments[0], 1);
+    assert_eq!(again.applied[0], kept);
+    assert_eq!(again.shard(0).applied().0.index, kept);
+    assert_eq!(again.shard(0).applied().1, now_ms);
+    again.start();
+    again.finish(0, 0);
+    assert_eq!(again.stores[0][..], store[..again.stores[0].len()]);
+    cluster.replace(again);
+    for _ in 0..40 {
+        cluster.tick();
+    }
+    assert_eq!(cluster.host(leader).stores[0], store);
+    // A leader was elected in the meantime, with an entry of its own.
+    assert!(cluster.host(leader).applied[0] >= applied);
+    assert_eq!(cluster.host(leader).take_replies(), []);
+}
+
+#[test]
+fn the_owner_takes_a_snapshot_between_two_iterations() {
+    fn large(config: &mut ShardConfig) {
+        config.keep_bytes = 0;
+    }
+    let mut host = Host::open(1, vec![None], large);
+    // Before the shard has started the store is nowhere.
+    assert_eq!(host.shard(0).applied_mark(), None);
+    assert_eq!(host.shard(0).begin_snapshot(), None);
+    drop(host);
+
+    let mut cluster = Cluster::with(1, large);
+    let (leader, ..) = cluster.roles();
+    for ticket in 0..4 {
+        cluster.write(leader, ticket);
+    }
+    let host = cluster.host(leader);
+    let applied = host.applied[0];
+    let mark = host
+        .shard(0)
+        .applied_mark()
+        .expect("at the end of an entry");
+    assert_eq!(mark.index, applied);
+    // The shard has asked for none: the log is short.
+    assert_eq!(host.shard(0).stats().snapshots_asked, 0);
+    let meta = host.shard(0).begin_snapshot().expect("a snapshot to take");
+    assert_eq!(meta.mark, mark);
+    let bytes = store_bytes(applied, &host.stores[0]);
+    host.taken[0] = Some((meta.clone(), bytes));
+    assert_eq!(host.keep_snapshot(0), applied);
+    host.finish(0, 0);
+    let shard = host.node.shard(0);
+    assert_eq!(shard.snapshot(), Some(&meta));
+    assert_eq!((shard.segment(), shard.stats().compactions), (1, 1));
+    assert_eq!(shard.group().log().first_index(), applied + 1);
+    // The store holds nothing that the snapshot does not.
+    assert_eq!(host.shard(0).begin_snapshot(), None);
+    cluster.write(leader, 9);
+    assert!(cluster.host(leader).shard(0).begin_snapshot().is_some());
+}
+
+#[test]
+fn a_start_reads_the_segments_that_a_crash_left() {
+    let mut cluster = Cluster::with(1, small);
+    let (leader, ..) = cluster.roles();
+    cluster.host(leader).hold_snapshots = true;
+    let mut ticket = 0;
+    while cluster.host(leader).taken[0].is_none() {
+        cluster.write(leader, ticket);
+        ticket += 1;
+    }
+    cluster.write(leader, ticket);
+    let host = cluster.host(leader);
+    let old = host.files[0].clone();
+    let store = host.stores[0].clone();
+    let before = host.snapshots[0].clone();
+    assert!(before.is_none());
+    host.keep_snapshot(0);
+    host.finish(0, 2_000);
+    let new = host.files[0].clone();
+    let snapshot = host.snapshots[0].clone();
+    assert_eq!(host.segments[0], 1);
+    let header = SEGMENT_HEADER_LEN;
+
+    // Whatever the node finds of the new segment next to the old one,
+    // with the snapshot or (if the new segment does not say that the log
+    // goes on from it) without, it has the log that it had.
+    let check = |snapshot: &Option<Kept>, segments: Vec<Vec<u8>>, what: &str| {
+        let count = segments.len();
+        let mut again = Host::open_with(leader, vec![(snapshot.clone(), segments)], small);
+        again.start();
+        again.finish(0, 0);
+        assert_eq!(again.stores[0], store, "{what}");
+        assert_eq!(again.files[0].len() as u64, again.starts[0], "{what}");
+        (again.segments[0], again.old[0].len() + 1 == count)
+    };
+    for len in 0..=new.len() {
+        let segments = vec![old.clone(), new[..len].to_vec()];
+        let (segment, all) = check(&snapshot, segments, &format!("{len} bytes, snapshot"));
+        // A file without a header is not part of the log.
+        assert_eq!((segment, all), (u64::from(len >= header), len >= header));
+    }
+    for len in 0..=header {
+        let segments = vec![old.clone(), new[..len].to_vec()];
+        check(&before, segments, &format!("{len} bytes, no snapshot"));
+    }
+    check(&snapshot, vec![new.clone()], "the new segment alone");
+    check(&snapshot, vec![old.clone()], "the old segment alone");
+    check(&before, vec![old.clone()], "the old segment, no snapshot");
+
+    // A file from before an earlier snapshot that is still there, with
+    // the ones between it and the last gone, is not part of the log.
+    let config = settings(leader, 1, 0);
+    let (meta, _) = snapshot.clone().unwrap();
+    let mut later = Vec::new();
+    let header = SegmentHeader {
+        identity: config.identity(),
+        sequence: 3,
+        first_index: meta.mark.index + 1,
+    };
+    let mut writer = RecordWriter::new(header.encode(&mut later));
+    writer.snapshot(&mut later, meta.mark);
+    let (shard, start) =
+        Shard::<u32>::open(config, Some(&meta), &[&old, &later], &silent()).unwrap();
+    assert_eq!((start.segment, &start.remove[..]), (3, &[0][..]));
+    assert_eq!(shard.group().log().first_index(), meta.mark.index + 1);
+    // Segments in another order are not a log.
+    let config = settings(leader, 1, 0);
+    let error = Shard::<u32>::open(config, Some(&meta), &[&later, &old], &silent()).unwrap_err();
+    assert!(matches!(error, OpenError::Replay(_)), "{error}");
+
+    // The log does not go on from an earlier state of the store than the
+    // one its first segment begins behind.
+    let config = settings(leader, 1, 0);
+    let error = Shard::<u32>::open(config, None, &[&new], &silent()).unwrap_err();
+    assert!(matches!(error, OpenError::Recover(_)), "{error}");
+    // A snapshot of another group is not one of this shard.
+    let (mut meta, _) = snapshot.clone().unwrap();
+    meta.voters = vec![1, 2];
+    let config = settings(leader, 1, 0);
+    let error = Shard::<u32>::open(config, Some(&meta), &[&new], &silent()).unwrap_err();
+    assert!(matches!(error, OpenError::Members), "{error}");
+}
+
+/// As [`small`], with a few entries kept before a snapshot: a member
+/// that is one entry behind gets the entry.
+fn small_with_some_kept(config: &mut ShardConfig) {
+    small(config);
+    config.keep_bytes = 200;
+}
+
+#[test]
+fn a_member_behind_the_log_is_sent_a_snapshot_in_chunks() {
+    let mut cluster = Cluster::with(1, small_with_some_kept);
+    let (leader, behind, _) = cluster.roles();
+    cluster.write(leader, 0);
+    cluster.tick();
+    cluster.cut.push(behind);
+    for ticket in 1..30 {
+        cluster.write(leader, ticket);
+    }
+    let host = cluster.host(leader);
+    assert!(host.node.shard(0).stats().compactions >= 1);
+    let first = host.node.shard(0).group().log().first_index();
+    assert!(first > cluster.host(behind).applied[0] + 1);
+    let store = cluster.host(leader).stores[0].clone();
+    let applied = cluster.host(leader).applied[0];
+
+    // The member loads the snapshot when the test says so.
+    cluster.host(behind).hold_loads = true;
+    cluster.cut.clear();
+    for _ in 0..30 {
+        cluster.tick();
+        if cluster.host(leader).node.shard(0).stats().snapshots_sent == 1 {
+            break;
+        }
+    }
+    let sender = cluster.host(leader).node.shard(0).stats();
+    assert_eq!((sender.snapshots_sent, sender.sends_failed), (1, 0));
+    let host = cluster.host(behind);
+    assert_eq!((host.begun[0], host.aborted[0]), (1, 0));
+    let (meta, bytes) = host.arriving[0].clone().unwrap();
+    let len = bytes.len();
+    assert!(len > 20 * 16, "more than a few chunks: {len} bytes");
+    assert_eq!(store_from(&bytes).0, meta.mark.index);
+
+    // Until then it is a member without contents: it executes nothing,
+    // serves nothing, and does not ask to be elected.
+    let term = host.shard(0).group().term();
+    assert!(host.stores[0].is_empty());
+    assert!(host.shard(0).empty() && host.shard(0).loading());
+    host.shard(0).read(900);
+    host.shard(0).write(901, b"SET a 1");
+    for _ in 0..100 {
+        cluster.tick();
+    }
+    let host = cluster.host(behind);
+    let refused = Reply::Refused(Refusal::TryAgain);
+    assert_eq!(
+        host.take_replies(),
+        [(900, refused.clone()), (901, refused)]
+    );
+    assert!(host.stores[0].is_empty());
+    assert_eq!(host.shard(0).group().term(), term);
+    assert_eq!(host.shard(0).stats().loads_done, 0);
+
+    // Loaded: the log goes on behind the snapshot, in a new segment.
+    let index = host.load_snapshot(0);
+    assert_eq!(index, meta.mark.index);
+    for ticket in 30..33 {
+        cluster.write(leader, ticket);
+    }
+    cluster.tick();
+    let host = cluster.host(behind);
+    let shard = host.node.shard(0);
+    assert!(!shard.empty() && !shard.loading());
+    assert_eq!(shard.stats().loads_done, 1);
+    // It takes snapshots of its own from here on.
+    assert!(shard.snapshot().unwrap().mark.index >= meta.mark.index);
+    assert!(shard.segment() >= 1);
+    assert!(host.old[0].is_empty());
+    assert_eq!(host.stores[0][..store.len()], store[..]);
+    assert_eq!(host.stores[0].len(), store.len() + 3);
+    assert_eq!(host.applied[0], applied + 3);
+    assert_eq!(host.take_replies(), []);
+
+    // It starts again from that snapshot and that segment.
+    let snapshot = host.snapshots[0].clone();
+    let file = host.files[0].clone();
+    let whole = host.stores[0].clone();
+    let tune = small_with_some_kept;
+    let mut again = Host::open_with(behind, vec![(snapshot, vec![file])], tune);
+    again.start();
+    again.finish(0, 0);
+    assert_eq!(again.stores[0][..], whole[..again.stores[0].len()]);
+    assert!(again.stores[0].len() >= store.len());
+}
+
+/// A cluster in which one member is cut off, far enough behind to need a
+/// snapshot; returns the cluster, the leader and that member.
+fn one_behind() -> (Cluster, u64, u64) {
+    let mut cluster = Cluster::with(1, small);
+    let (leader, behind, _) = cluster.roles();
+    cluster.cut.push(behind);
+    for ticket in 0..30 {
+        cluster.write(leader, ticket);
+    }
+    (cluster, leader, behind)
+}
+
+#[test]
+fn a_transfer_that_ends_early_is_begun_again() {
+    let (mut cluster, leader, behind) = one_behind();
+    // A connection that ends in the middle: the sender gives up, and the
+    // receiver drops what it has when nothing more arrives.
+    cluster.cut.clear();
+    cluster.host(behind).hold_loads = true;
+    let failed = cluster.host(leader).node.shard(0).stats().sends_failed;
+    let mut sending = false;
+    for _ in 0..200 {
+        cluster.now_ms += 100;
+        for id in 1..=3 {
+            cluster.host(id).node.tick();
+            cluster.iterate(id, 0, 0);
+        }
+        while let Some((to, shard, from, bytes)) = cluster.wire.pop_front() {
+            cluster.host(to).node.received(shard, from, &bytes).unwrap();
+        }
+        let host = cluster.host(leader);
+        if host.node.shard(0).sending() > 0 && cluster.host(behind).begun[0] > 0 {
+            sending = true;
+            break;
+        }
+        let driver = cluster.host(leader).node.shard_mut(0);
+        (1..=3).for_each(|peer| driver.snapshot_sent(peer));
+    }
+    assert!(sending, "no transfer was begun");
+    cluster.host(leader).node.shard_mut(0).peer_lost(behind);
+    assert_eq!(cluster.host(leader).node.shard(0).sending(), 0);
+    let sender = cluster.host(leader).node.shard(0).stats();
+    assert_eq!(sender.sends_failed, failed + 1);
+    cluster.cut.push(behind);
+    for _ in 0..30 {
+        cluster.tick();
+    }
+    let host = cluster.host(behind);
+    assert_eq!((host.begun[0], host.aborted[0]), (1, 1));
+    assert!(host.arriving[0].is_none());
+    assert!(host.shard(0).empty() && !host.shard(0).loading());
+    assert_eq!(host.shard(0).stats().loads_failed, 1);
+
+    // It stays without contents until another one arrives in full.
+    cluster.cut.clear();
+    cluster.host(behind).hold_loads = false;
+    for _ in 0..60 {
+        cluster.tick();
+    }
+    let store = cluster.host(leader).stores[0].clone();
+    let host = cluster.host(behind);
+    assert_eq!(host.stores[0], store);
+    assert!(!host.shard(0).empty());
+    assert_eq!(host.shard(0).stats().loads_done, 1);
+}
+
+#[test]
+fn a_start_from_a_snapshot_that_the_log_does_not_reach_goes_on_behind_it() {
+    let (mut cluster, leader, behind) = one_behind();
+    // The member went down with a snapshot that had arrived and was kept,
+    // before its log said anything about it.
+    let snapshot = cluster.host(leader).snapshots[0].clone();
+    let index = snapshot.as_ref().unwrap().0.mark.index;
+    let file = cluster.host(behind).files[0].clone();
+    assert!(cluster.host(behind).applied[0] < index);
+    let again = Host::open_with(behind, vec![(snapshot.clone(), vec![file.clone()])], small);
+    // The log says so first of all.
+    assert!(again.files[0].len() > file.len());
+    assert_eq!(again.starts[0], again.files[0].len() as u64);
+    assert_eq!(again.applied[0], index);
+    cluster.replace(again);
+    cluster.cut.clear();
+    for _ in 0..40 {
+        cluster.tick();
+    }
+    cluster.write(leader, 500);
+    cluster.tick();
+    let store = cluster.host(leader).stores[0].clone();
+    assert_eq!(cluster.host(behind).stores[0], store);
+
+    // What it wrote from there on reads back.
+    let host = cluster.host(behind);
+    let files: Vec<Vec<u8>> = host.old[0]
+        .values()
+        .cloned()
+        .chain([host.files[0].clone()])
+        .collect();
+    let snapshot = host.snapshots[0].clone();
+    let mut again = Host::open_with(behind, vec![(snapshot, files)], small);
+    again.start();
+    again.finish(0, 0);
+    assert_eq!(again.stores[0][..], store[..again.stores[0].len()]);
+}
+
+#[test]
+fn a_snapshot_that_cannot_be_read_or_loaded_is_given_up() {
+    let (mut cluster, leader, behind) = one_behind();
+    // The sender cannot read its snapshot: the protocol is told, and
+    // tries again.
+    let kept = cluster.host(leader).snapshots[0].take();
+    cluster.cut.clear();
+    for _ in 0..20 {
+        cluster.tick();
+    }
+    let sender = cluster.host(leader).node.shard(0).stats();
+    assert!(sender.sends_failed >= 1, "{sender:?}");
+    assert_eq!(sender.snapshots_sent, 0);
+    assert_eq!(cluster.host(behind).begun[0], 0);
+    cluster.host(leader).snapshots[0] = kept;
+
+    // The receiver cannot load what arrived.
+    cluster.host(behind).hold_loads = true;
+    for _ in 0..40 {
+        cluster.tick();
+        if cluster.host(behind).arriving[0].is_some() {
+            break;
+        }
+    }
+    let host = cluster.host(behind);
+    let (meta, _) = host.arriving[0].take().expect("a snapshot arrived");
+    host.shard(0).snapshot_load_failed(meta.mark.index);
+    host.hold_loads = false;
+    host.finish(0, 0);
+    // The owner has dropped what it had; it is not told to.
+    assert_eq!(host.aborted[0], 0);
+    assert_eq!(host.shard(0).stats().loads_failed, 1);
+    assert!(host.shard(0).empty() && !host.shard(0).loading());
+    for _ in 0..80 {
+        cluster.tick();
+    }
+    let store = cluster.host(leader).stores[0].clone();
+    let host = cluster.host(behind);
+    assert_eq!(host.stores[0], store);
+    assert_eq!(host.shard(0).stats().loads_done, 1);
+    assert!(host.begun[0] >= 2);
+}
+
+#[test]
+fn a_write_that_a_snapshot_covers_has_no_reply() {
+    let mut cluster = Cluster::with(1, small);
+    let (leader, ..) = cluster.roles();
+    cluster.write(leader, 0);
+    cluster.tick();
+    assert_eq!(cluster.host(leader).take_replies().len(), 1);
+    // The leader is cut off with a write that it has proposed.
+    cluster.cut.push(leader);
+    cluster.host(leader).shard(0).write(1, b"SET lost 1");
+    cluster.iterate(leader, 0, 5_000);
+    cluster.wire.clear();
+    assert_eq!(cluster.host(leader).shard(0).queued(), 1);
+    // The others go on without it, far enough to cut their logs.
+    let mut next = None;
+    for _ in 0..300 {
+        cluster.tick();
+        let serving =
+            |host: &Host| host.id != leader && host.node.shard(0).status() == ShardStatus::Serving;
+        next = cluster
+            .hosts
+            .iter()
+            .find(|host| serving(host))
+            .map(|host| host.id);
+        if next.is_some() {
+            break;
+        }
+    }
+    let next = next.expect("another node leads");
+    for ticket in 100..130 {
+        cluster.write(next, ticket);
+    }
+    assert!(cluster.host(next).node.shard(0).stats().compactions >= 1);
+    assert_eq!(cluster.host(leader).take_replies(), []);
+
+    // Back, it is sent a snapshot that ends behind the place of its write.
+    cluster.cut.clear();
+    for _ in 0..60 {
+        cluster.tick();
+    }
+    let store = cluster.host(next).stores[0].clone();
+    let host = cluster.host(leader);
+    assert_eq!(host.shard(0).stats().loads_done, 1);
+    assert_eq!(host.stores[0], store);
+    assert!(!store.iter().any(|request| request == b"SET lost 1"));
+    assert_eq!(host.take_replies(), [(1, Reply::Refused(Refusal::Unknown))]);
+    assert_eq!(host.shard(0).queued(), 0);
+}
+
+#[test]
+fn a_leader_stamps_entries_no_earlier_than_the_last_of_its_log() {
+    fn early(config: &mut ShardConfig) {
+        config.admit_leading = true;
+    }
+    let mut cluster = Cluster::with(1, early);
+    let (leader, other, third) = cluster.roles();
+    cluster.now_ms = 90_000;
+    cluster.write(leader, 0);
+    // An entry with a late time reaches one member and is not committed
+    // there: the third member is away.
+    cluster.cut.push(third);
+    cluster.now_ms = 95_000;
+    cluster.write(leader, 1);
+    cluster.cut.clear();
+    cluster.cut.push(leader);
+    cluster.now_ms = 1_000;
+    // That member leads next, with a clock that is behind, and takes a
+    // write before it has applied the entry.
+    let mut led = false;
+    for _ in 0..300 {
+        cluster.now_ms += 100;
+        for id in [other, third] {
+            cluster.host(id).node.tick();
+        }
+        if cluster.host(other).node.shard(0).group().role() == Role::Leader {
+            cluster.host(other).shard(0).write(7, b"SET late 1");
+            led = true;
+            break;
+        }
+        cluster.settle();
+    }
+    assert!(led, "the member with the longer log leads");
+    cluster.settle();
+    for _ in 0..5 {
+        cluster.tick();
+    }
+    let host = cluster.host(other);
+    assert_eq!(host.take_replies(), [(7, Reply::Wrote(3))]);
+    assert_eq!(host.times, [90_000, 95_000, 95_000]);
 }
