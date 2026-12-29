@@ -1,0 +1,2 @@
+shardcoredb: loaded 10000000 keys from snapshot 1 in /data (written with 2 shards; 0 expired keys left out)
+shardcoredb 0.0.0 with 2 threads listening on 127.0.0.1:7383
