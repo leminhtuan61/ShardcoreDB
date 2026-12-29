@@ -74,7 +74,9 @@ line per error reply; `run.sh` counts them for the cluster), the node that led a
 it in the same terms from its start to its end, no write was refused under backlog and
 apply was never held (`nodes.csv`).
 
-Source: `main` at `e626112` (`crates/` is the same at `10885bf`) with the harness of this
-directory's commit; `env.txt` of every
+Source: `main` at `e626112` with the harness of this directory's commit. `main` moved after
+these runs: up to `44be198` the only change to the server is a clock offset for tests in
+builds with the `replication` feature (one more check per reading of the wall clock when
+its environment variable is not set), which was not measured again; `env.txt` of every
 invocation recorded the sha256 of the server binary: `8bdada45…` without the `replication`
 feature (A), `8b2317d1…` with it (B0, C).

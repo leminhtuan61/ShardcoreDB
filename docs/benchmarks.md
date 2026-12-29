@@ -1551,7 +1551,7 @@ on three machines does.
 
 | | |
 |---|---|
-| Server | `main` at `e626112`. One thread on vCPU `0`, or four threads on vCPUs `0-3`, `--threads` the same on every node |
+| Server | `main` at `e626112` (the only change to the server since, up to `44be198`, is a clock offset for tests in builds with the `replication` feature; not measured again). One thread on vCPU `0`, or four threads on vCPUs `0-3`, `--threads` the same on every node |
 | Cores of the three nodes | **One thread: each node on a core of its own** (vCPUs `0`, `1`, `2`). **Four threads: all three nodes on the same four cores** (`0-3`), because the VM has 8 vCPUs and the load generator needs four: thread `i` of every node is pinned to core `i`, so each core runs one thread of the leader and one of each follower. The four-thread rows of C are what three nodes do on the CPU budget of one, which is less than three machines would give |
 | Load generator | memtier 2.6.2 on vCPUs `4-7`, 4 threads × 25 connections = 100, pipeline 1 and 16, loopback, against the leader only |
 | Tests | `get`, `set` (`SET key value EX 3600`) and `mixed` (1 `SET` to 10 `GET`) on 1,000,000 loaded keys, 16-byte keys, 32-byte values, 10 s per test after 3 s of warm-up |
