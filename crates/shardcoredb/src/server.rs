@@ -10,6 +10,12 @@
 //! With a snapshot directory, the server loads the snapshot found there
 //! before it serves anything: each thread reads the keys of its shard. A
 //! snapshot that cannot be read completely is a failure to start.
+//!
+//! A server started with `--peers` (and built with the feature
+//! `replication`) makes the data directory its own, and each thread opens
+//! its shard from the shard's log there before the server serves anything;
+//! see the module `replicated` of the worker. For now the list may name
+//! this node only.
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -129,9 +135,18 @@ pub enum StartError {
     Snapshot(SnapshotError),
     /// The replication settings or the data directory cannot be used.
     Replication(crate::cluster::Error),
-    /// The settings and the data directory are in order, but this server
-    /// cannot replicate.
+    /// The settings and the data directory are in order, but `--peers`
+    /// names more nodes than this one, and the nodes of a cluster cannot
+    /// talk to each other yet.
     ReplicationUnavailable,
+    /// A thread could not open its shard from the shard's log in the data
+    /// directory.
+    ReplicatedShard {
+        /// The shard, which is the number of the thread.
+        shard: usize,
+        /// What is wrong, with the file or directory it is about.
+        reason: String,
+    },
 }
 
 impl StartError {
@@ -171,9 +186,15 @@ impl std::fmt::Display for StartError {
             Self::Replication(error) => write!(f, "{error}"),
             Self::ReplicationUnavailable => write!(
                 f,
-                "replication is not available yet: the options and the data directory were \
-                 checked, but this server cannot replicate. Start it without --peers to run \
-                 a server that stands alone"
+                "a cluster of more than one node is not available yet: the options and the \
+                 data directory were checked, but the nodes cannot talk to each other yet. \
+                 Name this node alone in --peers to run a single replicated node, or start \
+                 the server without --peers to run one that stands alone"
+            ),
+            Self::ReplicatedShard { shard, reason } => write!(
+                f,
+                "cannot open shard {shard} from its log: {reason} (the server does not start \
+                 with a shard it cannot restore completely)"
             ),
         }
     }
@@ -280,6 +301,8 @@ impl Server {
             ));
         }
 
+        #[cfg(feature = "replication")]
+        let mut view = None;
         #[cfg(not(feature = "replication"))]
         if config.replication.is_some() {
             return Err(StartError::InvalidConfig(crate::cluster::NOT_BUILT));
@@ -299,15 +322,40 @@ impl Server {
                 eprintln!("shardcoredb: {warning}");
             }
             // Reads the data directory and writes nothing.
-            replication
+            let meta = replication
                 .prepare(threads, config.addr)
                 .map_err(StartError::Replication)?;
-            // The server cannot replicate yet, and must not serve as a node
-            // that stands alone under the name of a cluster. This is the one
-            // place that refuses. What makes the threads replicate replaces
-            // this return, and first makes the data directory this node's
-            // with `NodeMeta::open`.
-            return Err(StartError::ReplicationUnavailable);
+            // A node of a cluster that cannot reach the others must not
+            // serve under the name of that cluster.
+            if replication.peers.len() > 1 {
+                return Err(StartError::ReplicationUnavailable);
+            }
+            if replication.wal_sync != crate::cluster::WalSync::Always {
+                return Err(StartError::InvalidConfig(
+                    "--wal-sync: only 'always' is available yet. The log is synced before a \
+                     write is answered; 'interval' and 'never' are refused rather than run as \
+                     'always' under another name",
+                ));
+            }
+            if config.max_memory != 0 {
+                return Err(StartError::InvalidConfig(
+                    "--max-memory is not available with --peers yet: a write that is refused \
+                     for lack of memory when it is first executed could be accepted when the \
+                     log is executed again after a restart, or the other way round",
+                ));
+            }
+            if replication.snapshot_bytes.is_some() {
+                eprintln!(
+                    "shardcoredb: --raft-snapshot-bytes has no effect yet: a replicated server \
+                     takes no snapshots yet, and its logs are never cut short"
+                );
+            }
+            // From here on the directory is this node's.
+            meta.open(&replication.data_dir)
+                .map_err(StartError::Replication)?;
+            view = Some(Arc::new(shardcoredb_replication::node::NodeView::new(
+                threads as u32,
+            )));
         }
 
         // Before anything else is set up: a snapshot that cannot be read is
@@ -381,6 +429,8 @@ impl Server {
                 state: Arc::clone(&state),
                 snapshot_dir: snapshot_dir.clone(),
                 manifest: manifest.clone(),
+                #[cfg(feature = "replication")]
+                view: view.clone(),
             };
             let core = (config.pin && !cores.is_empty()).then(|| cores[id % cores.len()]);
             let config = config.clone();
@@ -396,7 +446,8 @@ impl Server {
                     }
                     // The ring is created here, not by the caller: it only
                     // takes submissions from the thread that created it.
-                    // The thread also loads its shard from the snapshot.
+                    // The thread also loads its shard from the snapshot, or
+                    // opens it from its log.
                     let (mut worker, loaded) = match Worker::new(setup, &config) {
                         Ok(worker) => worker,
                         Err(error) => {
@@ -443,6 +494,17 @@ impl Server {
                 manifest.shards(),
                 if manifest.shards() == 1 { "" } else { "s" },
                 loaded.expired,
+            );
+        }
+        #[cfg(feature = "replication")]
+        if let Some(replication) = &config.replication {
+            eprintln!(
+                "shardcoredb: node {} of cluster {}, alone in its cluster: {} keys restored \
+                 from the logs in {}",
+                replication.node_id,
+                replication.cluster_id,
+                loaded.keys,
+                replication.data_dir.display(),
             );
         }
         Ok(server)

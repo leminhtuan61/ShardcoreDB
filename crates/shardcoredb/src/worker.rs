@@ -166,6 +166,13 @@
 //! in-flight send buffer is never freed. A connection that fails or is closed
 //! by its peer while results are outstanding lingers, without its socket
 //! being read or written, until they have come back.
+//!
+//! # A replicated shard
+//!
+//! On a server started with `--peers` the commands on keys wait for the
+//! shard's log, and the loop does a few things more in every iteration;
+//! see the child module `replicated` (only with the feature
+//! `replication`). A server that is not replicated runs none of it.
 
 use std::io;
 use std::mem;
@@ -175,7 +182,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
-use shardcoredb_resp::{Parser, encode};
+use shardcoredb_resp::{Parser, Request, encode};
 use shardcoredb_spsc::{Consumer, Producer};
 use shardcoredb_storage::{Engine, SetCondition, SetExpiry, SetOptions, ShardStore};
 
@@ -187,6 +194,9 @@ use crate::replies::{Body, OutputLimits, ReplyQueue};
 use crate::server::{Config, Shared, StartError};
 use crate::session::{Flow, Input, ProtocolError, Session};
 use crate::snapshot::{self, Loaded, Manifest, SnapshotError};
+
+#[cfg(feature = "replication")]
+mod replicated;
 
 /// Preferred submission queue size. Requests beyond this within one
 /// iteration force an early submit, so this bounds batching, not the number
@@ -298,6 +308,10 @@ pub(crate) struct Setup {
     pub snapshot_dir: Option<Arc<SnapshotDir>>,
     /// The snapshot found there at startup, to load this shard from.
     pub manifest: Option<Arc<Manifest>>,
+    /// What the shards of a replicated server know of each other; `None`
+    /// on a server that is not replicated.
+    #[cfg(feature = "replication")]
+    pub view: Option<Arc<shardcoredb_replication::node::NodeView>>,
 }
 
 struct Conn {
@@ -342,11 +356,13 @@ struct Conn {
 }
 
 impl Conn {
-    fn new(stream: TcpStream, limits: &OutputLimits) -> Self {
+    /// A connection that takes each result it waits for to be `estimate`
+    /// bytes long until it has seen some.
+    fn new(stream: TcpStream, estimate: usize) -> Self {
         Self {
             stream,
             session: Session::new(),
-            replies: ReplyQueue::with_estimate(limits.initial_estimate()),
+            replies: ReplyQueue::with_estimate(estimate),
             sending: Vec::new(),
             sent: 0,
             send_in_flight: false,
@@ -388,11 +404,50 @@ impl Conn {
         limits: &OutputLimits,
         state: &ServerState,
     ) {
+        // Which of the two ways a request goes is decided once for all the
+        // requests of this input, not for each of them.
+        #[cfg(feature = "replication")]
+        if dispatcher.is_replicated() {
+            return self.feed_with(
+                slot,
+                data,
+                dispatcher,
+                parser,
+                limits,
+                state,
+                Dispatcher::dispatch_replicated,
+            );
+        }
+        self.feed_with(
+            slot,
+            data,
+            dispatcher,
+            parser,
+            limits,
+            state,
+            Dispatcher::dispatch,
+        );
+    }
+
+    /// [`feed`](Self::feed), with the function of the dispatcher that
+    /// takes a request.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn feed_with(
+        &mut self,
+        slot: u32,
+        data: &[u8],
+        dispatcher: &mut Dispatcher<Shard>,
+        parser: &mut Parser,
+        limits: &OutputLimits,
+        state: &ServerState,
+        dispatch: impl Fn(&mut Dispatcher<Shard>, u32, &mut ReplyQueue, Request<'_, '_>, &[u8]),
+    ) {
         let unsent = self.unsent();
         let replies = &mut self.replies;
         let fed = self.session.feed_ahead(data, parser, |input| match input {
             Input::Request(request, raw) => {
-                dispatcher.dispatch(slot, replies, request, raw);
+                dispatch(dispatcher, slot, replies, request, raw);
                 // Beyond the hard limit the connection is about to be closed
                 // (by `advance`): no point in taking more of its requests.
                 if limits.is_over(replies, unsent) || limits.is_exceeded(replies, unsent) {
@@ -480,6 +535,16 @@ pub(crate) struct Worker {
     cleaned_at_ms: u64,
     /// The last step of the log cleaner left work to do right away.
     clean_pending: bool,
+    /// How long replies may be held back for the rest of their pipeline,
+    /// in milliseconds; see [`HOLD_MS`]. 0: they never are.
+    hold_ms: u64,
+    /// What a new connection takes the size of a result to be that it
+    /// waits for; see [`ReplyQueue::with_estimate`].
+    result_estimate: usize,
+    /// What the loop of a replicated shard keeps; `None` on a server that
+    /// is not replicated.
+    #[cfg(feature = "replication")]
+    replication: Option<Box<replicated::Replication>>,
 }
 
 impl Worker {
@@ -563,6 +628,7 @@ impl Worker {
             }
         }
         let shard = Shard::new(engine, ring, setup.id, threads, setup.snapshot_dir);
+        let limits = OutputLimits::new(config.output_buffer_limit, config.output_buffer_hard_limit);
         let mut worker = Self {
             id: setup.id,
             listener: setup.listener,
@@ -581,7 +647,7 @@ impl Worker {
             backlog: false,
             shared: setup.shared,
             state: setup.state,
-            limits: OutputLimits::new(config.output_buffer_limit, config.output_buffer_hard_limit),
+            limits,
             wake_buf: Box::leak(Box::new(0u64)),
             accept_armed: false,
             accept_paused: false,
@@ -590,9 +656,19 @@ impl Worker {
             sweep_found: false,
             cleaned_at_ms: 0,
             clean_pending: false,
+            hold_ms: HOLD_MS,
+            result_estimate: limits.initial_estimate(),
+            #[cfg(feature = "replication")]
+            replication: None,
         };
         if !config.hot_keys {
             worker.dispatcher.set_hot_keys(None);
+        }
+        #[cfg(feature = "replication")]
+        if let (Some(settings), Some(view)) = (&config.replication, setup.view) {
+            // Opens the shard from its log; what it then holds is what was
+            // "loaded".
+            loaded.keys = worker.replicate(settings, view)?;
         }
         Ok((worker, loaded))
     }
@@ -620,6 +696,7 @@ impl Worker {
                 && !self.backlog
                 && !self.clean_pending
                 && !self.dispatcher.store().busy()
+                && !self.log_wants_loop()
                 && self.prepare_to_block();
             let result = match self.wait_limit().filter(|_| block) {
                 // Keys with a deadline are stored, replies are being held
@@ -654,6 +731,10 @@ impl Worker {
             let now_ms = unix_time_ms();
             self.now_ms = now_ms;
             self.dispatcher.set_now_ms(now_ms);
+            #[cfg(feature = "replication")]
+            if self.replication.is_some() {
+                self.begin_replicated()?;
+            }
 
             let mut batch = mem::take(&mut self.shard().completions);
             for (user_data, result, flags) in batch.drain(..) {
@@ -675,6 +756,10 @@ impl Worker {
             }
 
             self.drain_inboxes();
+            #[cfg(feature = "replication")]
+            if self.replication.is_some() {
+                self.end_replicated()?;
+            }
             self.sweep(now_ms);
             self.clean(now_ms);
             self.snapshot();
@@ -754,19 +839,36 @@ impl Worker {
     }
 
     /// How long the thread may sleep at most: until the next sweep step is
-    /// due, no longer than [`HOLD_WAIT`] while replies are held back, and
-    /// until the walk of a snapshot in progress may go on. `None` if nothing
-    /// sets a limit.
+    /// due, no longer than [`HOLD_WAIT`] while replies are held back,
+    /// until the walk of a snapshot in progress may go on, and on a
+    /// replicated shard until the next tick of its replication is due.
+    /// `None` if nothing sets a limit.
     fn wait_limit(&self) -> Option<Duration> {
         let hold = (!self.holding.is_empty()).then_some(HOLD_WAIT);
         [
             self.sweep_wait(),
             hold,
             self.dispatcher.store().snapshot_wait(),
+            #[cfg(feature = "replication")]
+            self.tick_wait(),
         ]
         .into_iter()
         .flatten()
         .min()
+    }
+
+    /// `true` if the log of a replicated shard keeps the loop from
+    /// sleeping; never on a server that is not replicated.
+    #[inline]
+    fn log_wants_loop(&self) -> bool {
+        #[cfg(feature = "replication")]
+        {
+            self.replication.is_some() && self.wal_wants_loop()
+        }
+        #[cfg(not(feature = "replication"))]
+        {
+            false
+        }
     }
 
     /// Looks at the connections whose replies are being held back and
@@ -778,6 +880,7 @@ impl Worker {
             return;
         }
         let now_ms = self.now_ms;
+        let hold_ms = self.hold_ms;
         let mut holding = mem::take(&mut self.holding);
         holding.retain(|&slot| {
             // The connection may have been released, and its slot reused.
@@ -785,7 +888,7 @@ impl Worker {
                 return false;
             };
             match conn.held_since_ms {
-                Some(since) if !expire || now_ms.abs_diff(since) < HOLD_MS => true,
+                Some(since) if !expire || now_ms.abs_diff(since) < hold_ms => true,
                 Some(_) => {
                     conn.holding = false;
                     if !conn.dirty {
@@ -928,7 +1031,7 @@ impl Worker {
             // Replies are written in one send per batch, so there is nothing
             // for Nagle's algorithm to coalesce; it would only add latency.
             let _ = stream.set_nodelay(true);
-            let slot = self.insert(Conn::new(stream, &self.limits));
+            let slot = self.insert(Conn::new(stream, self.result_estimate));
             self.arm_recv(slot)?;
         } else {
             match -result {
@@ -1134,6 +1237,7 @@ impl Worker {
     /// idle.
     fn advance(&mut self, slot: u32) -> io::Result<()> {
         let now_ms = self.now_ms;
+        let hold_ms = self.hold_ms;
         let Self {
             conns,
             dispatcher,
@@ -1225,7 +1329,7 @@ impl Worker {
                 // long or there is a lot to send already.
                 let ready = conn.replies.ready_mut().len();
                 let waited = conn.held_since_ms.map_or(0, |since| now_ms.abs_diff(since));
-                if ready > 0 && ready < HOLD_BYTES && waited < HOLD_MS && conn.replies.hold_back() {
+                if ready > 0 && ready < HOLD_BYTES && waited < hold_ms && conn.replies.hold_back() {
                     conn.held_since_ms.get_or_insert(now_ms);
                     if !conn.holding {
                         conn.holding = true;
@@ -1410,6 +1514,33 @@ fn with_fallback<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server holds one `Conn` per connection: what a replicated shard
+    /// needs is kept out of it.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_connection_is_240_bytes() {
+        assert_eq!(size_of::<Conn>(), 240);
+    }
+
+    /// There is one `Worker` per thread. Replication adds a pointer to it,
+    /// one to its dispatcher and one to its shard, whether or not the
+    /// server is replicated; everything else is behind them.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn replication_adds_three_pointers_to_a_worker() {
+        #[cfg(feature = "replication")]
+        assert_eq!(
+            size_of::<Option<Box<replicated::Replication>>>(),
+            size_of::<usize>()
+        );
+        let pointers = if cfg!(feature = "replication") { 3 } else { 0 };
+        assert!(
+            size_of::<Worker>() <= 2368 + pointers * size_of::<usize>(),
+            "{}",
+            size_of::<Worker>()
+        );
+    }
 
     fn out_of_memory() -> io::Error {
         io::Error::from_raw_os_error(libc::ENOMEM)

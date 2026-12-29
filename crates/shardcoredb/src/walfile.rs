@@ -103,9 +103,6 @@
 //! shard is opened again from the files, where the records that did not
 //! make it are cut off like any other torn tail.
 
-// Nothing in the server calls this module yet.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
@@ -709,6 +706,7 @@ impl WalFile {
 
     /// The segment files of the log, in the order of their numbers,
     /// without those that are being removed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn segments(&self) -> &[Segment] {
         &self.segments
     }
@@ -732,6 +730,14 @@ impl WalFile {
     /// The error that ended the log, if one did.
     pub fn failed(&self) -> Option<&io::Error> {
         self.failed.as_ref()
+    }
+
+    /// `true` if the owner has something to do without waiting for a
+    /// completion: a request to submit ([`next_entry`](Self::next_entry)
+    /// has one), or the end of the log to act on. Its loop must not sleep
+    /// until it has done so.
+    pub fn wants_owner(&self) -> bool {
+        self.failed.is_some() || (self.job.current.is_none() && !self.job.steps.is_empty())
     }
 
     /// The next request to submit, if there is one and none is in the

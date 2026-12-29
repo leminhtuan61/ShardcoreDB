@@ -113,11 +113,13 @@ number of shards; `--no-pin` leaves them unpinned. `SIGINT` or
 
 Configuration is command-line flags only. `shardcoredb --help` prints
 them, and [docs/configuration.md](docs/configuration.md) explains each
-one, including the output buffer limits per connection. The options
-of a replicated server (`--peers` and the ones that go with it) are
-read and checked but cannot be used yet: with `--peers` the server
-refuses to run. The default build does not include the replication
-crate (`--features replication` adds it).
+one, including the output buffer limits per connection. With
+`--peers` naming the server alone it runs as a single replicated node:
+every shard is kept in a write-ahead log, a write is answered once its
+log entry is synced, and a restart restores the shards from the logs.
+The nodes of a cluster cannot talk to each other yet, so with more
+nodes in `--peers` the server refuses to run. The default build does
+not include the replication crate (`--features replication` adds it).
 
 ### Snapshots
 

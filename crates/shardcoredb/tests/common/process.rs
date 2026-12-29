@@ -5,13 +5,29 @@
 //! and the test is skipped with a message, unless
 //! `SHARDCOREDB_REQUIRE_IO_URING` is set, in which case it fails; CI sets it
 //! so that a silent skip cannot pass for a green run.
+//!
+//! # The same tests against a replicated node
+//!
+//! With `SHARDCOREDB_TEST_REPLICATED=1` in the environment (and the server
+//! built with the feature `replication`), [`Server::start`] starts the
+//! server as a single replicated node: with `--peers` naming it alone and a
+//! data directory of its own, which is removed with the [`Server`]. A test
+//! then runs against a server that keeps every shard in a log and answers
+//! commands on keys through it. Tests that start the server with an option
+//! a replicated server refuses (`--snapshot-dir`, `--max-memory`,
+//! `--hot-keys on`) get the server that stands alone, as without the
+//! variable, and a test whose subject does not exist on a replicated node
+//! asks [`replicated`] and returns. [`Server::start_node`] starts a
+//! replicated node whatever the environment says, on a data directory the
+//! test keeps.
 
 use super::script::{Rng, Script, request};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,11 +35,66 @@ use std::time::{Duration, Instant};
 const EXIT_URING_UNAVAILABLE: i32 = 3;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// `true` if the tests of this run are to start the server as a single
+/// replicated node; see the [module](self).
+pub fn replicated() -> bool {
+    cfg!(feature = "replication")
+        && std::env::var("SHARDCOREDB_TEST_REPLICATED").is_ok_and(|value| value == "1")
+}
+
+/// A directory of its own for one server or test, removed when dropped.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn new(name: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "scdb-test-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create a directory for the test");
+        Self(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The options that make the server a single replicated node with its data
+/// in `data_dir`. The peer port is never listened on: a node that is alone
+/// has nobody to listen for.
+pub fn node_args(data_dir: &Path) -> Vec<String> {
+    [
+        "--peers",
+        "1=127.0.0.1:1",
+        "--node-id",
+        "1",
+        "--cluster-id",
+        "1",
+        "--data-dir",
+        data_dir.to_str().expect("a path that is text"),
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 pub struct Server {
     child: Child,
     pub addr: SocketAddr,
     /// The test stops the server itself.
     exit_expected: bool,
+    /// The data directory of a server that [`Server::start`] made a
+    /// replicated node; removed with the server.
+    _data_dir: Option<TempDir>,
 }
 
 impl Server {
@@ -31,6 +102,16 @@ impl Server {
     /// skipped because io_uring is unavailable.
     pub fn start(extra_args: &[&str]) -> Option<Self> {
         Self::spawn(extra_args, None)
+    }
+
+    /// Starts the server as a single replicated node with its data in
+    /// `data_dir`, which stays when the server is gone. Returns `None` if
+    /// the test should be skipped because io_uring is unavailable.
+    pub fn start_node(data_dir: &Path, extra_args: &[&str]) -> Option<Self> {
+        let node = node_args(data_dir);
+        let mut args: Vec<&str> = node.iter().map(String::as_str).collect();
+        args.extend_from_slice(extra_args);
+        Self::spawn_with(&args, None, None)
     }
 
     /// Like [`start`](Self::start), with the server's error output written
@@ -41,6 +122,27 @@ impl Server {
     }
 
     fn spawn(extra_args: &[&str], log: Option<File>) -> Option<Self> {
+        // What a replicated server refuses to be started with.
+        let alone = |args: &[&str]| {
+            args.iter()
+                .any(|arg| ["--snapshot-dir", "--max-memory", "--peers"].contains(arg))
+                || args.windows(2).any(|pair| pair == ["--hot-keys", "on"])
+        };
+        if !replicated() || alone(extra_args) {
+            return Self::spawn_with(extra_args, log, None);
+        }
+        let data_dir = TempDir::new("node");
+        let node = node_args(data_dir.path());
+        let mut args: Vec<&str> = node.iter().map(String::as_str).collect();
+        args.extend_from_slice(extra_args);
+        Self::spawn_with(&args, log, Some(data_dir))
+    }
+
+    fn spawn_with(
+        extra_args: &[&str],
+        log: Option<File>,
+        data_dir: Option<TempDir>,
+    ) -> Option<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_shardcoredb"));
         command
             .args(["--port", "0"])
@@ -74,6 +176,7 @@ impl Server {
             child,
             addr,
             exit_expected: false,
+            _data_dir: data_dir,
         })
     }
 
