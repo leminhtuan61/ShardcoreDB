@@ -25,6 +25,10 @@
 //!   committed entries to apply.
 //! * [`node`]: what makes the groups of all shards of a node choose the
 //!   same node as their leader, and what a node tells clients meanwhile.
+//! * [`shard`]: all of the above for one shard, put together the way the
+//!   thread that owns the shard drives it: operations, ticks, frames and
+//!   disk completions in; log bytes, frames, steps for the store and
+//!   refusals out.
 //!
 //! ```
 //! use shardcoredb_replication::entry::{Entry, EntryWriter, OpKind};
@@ -66,5 +70,6 @@ pub mod group;
 pub mod log;
 pub mod node;
 pub mod peer;
+pub mod shard;
 pub mod sim;
 pub mod wal;

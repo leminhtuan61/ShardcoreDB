@@ -23,9 +23,9 @@
 //!   other and with what was seen before, and the run stops at the first
 //!   [`Violation`] of a safety property of a replicated log.
 //! * [`store`]: a small state machine to replicate.
-//! * [`group`]: a member of a real group ([`Group`](crate::group::Group))
-//!   as a node of the simulation, with clients whose requests go through
-//!   the [`CommitQueue`](crate::commit::CommitQueue).
+//! * [`shards`]: the shards of a node as the server will drive them
+//!   ([`Shard`](crate::shard::Shard)) as a node of the simulation, with
+//!   clients.
 //! * [`history`]: the requests of clients and their replies, and whether
 //!   the replies are those of a store that took one request at a time.
 //!
@@ -85,10 +85,10 @@
 pub mod check;
 pub mod clock;
 pub mod disk;
-pub mod group;
 pub mod history;
 pub mod net;
 pub mod rng;
+pub mod shards;
 pub mod store;
 pub mod world;
 

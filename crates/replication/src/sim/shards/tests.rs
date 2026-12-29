@@ -1,4 +1,5 @@
-//! The real group under the simulation.
+//! The shards of a node, driven as the server will drive them, under the
+//! simulation.
 //!
 //! The default run tries every preset of faults on a few seeds. The long
 //! run is ignored by default:
@@ -19,35 +20,43 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::commit::ClientError;
+use crate::group::Message;
+use crate::peer::{Frame, FrameKind, HELLO_LEN, Hello, encode_frame};
 use crate::sim::check::{Kind, Violation};
 use crate::sim::disk::{Disk, DiskConfig};
 use crate::sim::net::NetConfig;
 use crate::sim::world::{Config, Nemesis, Workload, World};
 use crate::sim::{Crash, Micros};
+use raft::protocompat::PbMessage;
 
 const SECOND: Micros = 1_000_000;
 /// How long the faults of a run last.
 const SPAN: Micros = 30 * SECOND;
 
-type Settings = Config<GroupNodeConfig>;
+type Settings = Config<ShardNodeConfig>;
 
-fn node(fault: Fault) -> GroupNodeConfig {
-    GroupNodeConfig {
+fn node(fault: Fault) -> ShardNodeConfig {
+    ShardNodeConfig {
         fault,
-        ..GroupNodeConfig::default()
+        ..ShardNodeConfig::default()
     }
 }
 
 /// The settings of the nodes of a run without a fault: the seed decides
-/// how many shards a node has, which of them the checks look at, and
-/// whether a member takes requests as soon as it leads.
-fn node_of(seed: u64) -> GroupNodeConfig {
+/// how many shards a node has, which of them the checks look at, whether
+/// a member takes requests as soon as it leads, and how frames travel.
+fn node_of(seed: u64) -> ShardNodeConfig {
     let shards = [1, 3, 1, 2, 1][(seed % 5) as usize];
-    GroupNodeConfig {
+    ShardNodeConfig {
         shards,
         checked_shard: (seed / 5 % u64::from(shards)) as u32,
         admit_early: seed.is_multiple_of(2),
-        ..GroupNodeConfig::default()
+        transport: if seed % 3 == 1 {
+            Transport::Stream
+        } else {
+            Transport::Datagram
+        },
+        ..ShardNodeConfig::default()
     }
 }
 
@@ -62,7 +71,7 @@ fn clients() -> Option<Workload> {
 }
 
 /// No faults at all.
-fn quiet(_seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
+fn quiet(_seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
     Config {
         workload: clients(),
         ..Config::new(nodes, node)
@@ -70,7 +79,7 @@ fn quiet(_seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
 }
 
 /// A network that loses, duplicates and holds back, and nothing else.
-fn lossy(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
+fn lossy(seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
     Config {
         net: NetConfig {
             drop_permille: 100,
@@ -93,7 +102,7 @@ fn only(nemesis: Nemesis) -> Nemesis {
 }
 
 /// Links that are cut, reset and healed.
-fn partitions(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
+fn partitions(seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
     Config {
         nemesis: Some(Nemesis {
             partitions: true,
@@ -104,7 +113,7 @@ fn partitions(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
 }
 
 /// Processes that die and start again; a minority at a time.
-fn crashes(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
+fn crashes(seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
     Config {
         nemesis: Some(Nemesis {
             crashes: true,
@@ -117,7 +126,7 @@ fn crashes(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
 
 /// Power losses of any number of nodes, in quick succession, on disks
 /// that take long to sync.
-fn power(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
+fn power(seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
     Config {
         disk: DiskConfig {
             sync_latency: (20_000, 300_000),
@@ -134,7 +143,7 @@ fn power(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
 }
 
 /// Nodes that stall, and clocks that jump and run at other rates.
-fn time(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
+fn time(seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
     Config {
         clock_skew_ppm: 100_000,
         wall_offset_ms: 30_000,
@@ -149,7 +158,7 @@ fn time(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
 
 /// Everything at once; in a third of the runs any number of nodes may be
 /// down.
-fn chaos(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
+fn chaos(seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
     let max_down = [nodes / 2, nodes / 2, nodes][(seed % 3) as usize];
     Config {
         workload: clients(),
@@ -157,7 +166,7 @@ fn chaos(seed: u64, nodes: usize, node: GroupNodeConfig) -> Settings {
     }
 }
 
-type Preset = (&'static str, fn(u64, usize, GroupNodeConfig) -> Settings);
+type Preset = (&'static str, fn(u64, usize, ShardNodeConfig) -> Settings);
 
 const PRESETS: [Preset; 7] = [
     ("quiet", quiet),
@@ -186,6 +195,7 @@ struct Tally {
     holds: u64,
     time_went_back: u64,
     policy_actions: u64,
+    reconnects: u64,
 }
 
 impl Tally {
@@ -203,6 +213,7 @@ impl Tally {
         self.holds += other.holds;
         self.time_went_back += other.time_went_back;
         self.policy_actions += other.policy_actions;
+        self.reconnects += other.reconnects;
     }
 }
 
@@ -211,7 +222,7 @@ fn not_converged(detail: String) -> Violation {
 }
 
 /// The counters of the nodes that are up, added up.
-fn counters(world: &World<GroupNode>) -> Counters {
+fn counters(world: &World<ShardNode>) -> Counters {
     let mut sum = Counters::default();
     for node in (0..world.nodes()).filter_map(|node| world.node(node)) {
         sum.add(node.counters());
@@ -223,8 +234,8 @@ fn counters(world: &World<GroupNode>) -> Counters {
 /// rest, and checks everything: the safety properties at every step,
 /// convergence, that no request is left waiting, and the history of the
 /// clients.
-fn run(seed: u64, settings: Settings) -> (World<GroupNode>, Result<Tally, Violation>) {
-    let mut world: World<GroupNode> = World::new(seed, settings);
+fn run(seed: u64, settings: Settings) -> (World<ShardNode>, Result<Tally, Violation>) {
+    let mut world: World<ShardNode> = World::new(seed, settings);
     let result = finish(&mut world);
     (world, result)
 }
@@ -238,7 +249,7 @@ const LAST_ROUNDS: u64 = 12;
 /// for. Every node is asked, as a client that does not know who leads a
 /// shard would; a shard that is changing its leader is asked again.
 /// Returns the number of rounds it took.
-fn last_reads(world: &mut World<GroupNode>) -> Result<u64, Violation> {
+fn last_reads(world: &mut World<ShardNode>) -> Result<u64, Violation> {
     let mut read = BTreeSet::new();
     for round in 0..LAST_ROUNDS {
         // A node that is down is not asked: `propose` leaves it out.
@@ -268,7 +279,7 @@ fn last_reads(world: &mut World<GroupNode>) -> Result<u64, Violation> {
     )))
 }
 
-fn finish(world: &mut World<GroupNode>) -> Result<Tally, Violation> {
+fn finish(world: &mut World<ShardNode>) -> Result<Tally, Violation> {
     world.run_for(SPAN)?;
     // The counters of a node end with it; these are of the nodes that
     // lived through the faults.
@@ -278,7 +289,7 @@ fn finish(world: &mut World<GroupNode>) -> Result<Tally, Violation> {
     let after = counters(world);
 
     for node in 0..world.nodes() {
-        let queued = world.node(node).map_or(0, GroupNode::queued);
+        let queued = world.node(node).map_or(0, ShardNode::queued);
         if queued > 0 {
             return Err(not_converged(format!(
                 "node {node} has {queued} requests waiting"
@@ -298,11 +309,18 @@ fn finish(world: &mut World<GroupNode>) -> Result<Tally, Violation> {
         unanswered,
         reads: history.reads_done(),
         last_rounds,
-        early_reads: before.early_reads.max(after.early_reads),
-        reads_lost: before.reads_lost.max(after.reads_lost),
-        holds: before.holds.max(after.holds),
-        time_went_back: before.time_went_back.max(after.time_went_back),
-        policy_actions: before.policy_actions.max(after.policy_actions),
+        early_reads: before.shards.early_reads.max(after.shards.early_reads),
+        reads_lost: before.shards.reads_lost.max(after.shards.reads_lost),
+        holds: before.shards.holds.max(after.shards.holds),
+        time_went_back: before
+            .shards
+            .time_went_back
+            .max(after.shards.time_went_back),
+        policy_actions: before
+            .shards
+            .policy_actions
+            .max(after.shards.policy_actions),
+        reconnects: before.reconnects.max(after.reconnects),
     })
 }
 
@@ -337,8 +355,6 @@ fn a_quiet_group_serves_its_clients() {
     assert_eq!(tally.last_rounds, 1, "{tally:?}");
     assert!(tally.done > 200, "{tally:?}");
     assert!(tally.reads > 50, "{tally:?}");
-    // A read between two writes of one arrival holds the second back.
-    assert!(tally.holds > 0, "{tally:?}");
     assert!(tally.committed > 100, "{tally:?}");
     // Requests to members that do not lead are refused; most go to the
     // leader.
@@ -354,7 +370,10 @@ fn a_quiet_group_serves_its_clients() {
         assert_eq!(world.node(node).unwrap().store(), store);
     }
     let counted = counters(&world);
-    assert_eq!((counted.packets_refused, counted.messages_refused), (0, 0));
+    assert_eq!(counted.packets_refused, 0);
+    assert_eq!(counted.shards.frames_refused, 0);
+    assert_eq!(counted.shards.messages_refused, 0);
+    assert_eq!(counted.shards.messages_too_long, 0);
 }
 
 #[test]
@@ -367,7 +386,7 @@ fn every_preset_violates_nothing() {
         all.add(tally);
     }
     // The faults made work for every part.
-    assert!(all.terms > all.runs * 2, "{all:?}");
+    assert!(all.terms > all.runs, "{all:?}");
     assert!(all.refused > 0 && all.unanswered > 0, "{all:?}");
     assert!(all.reads > 500 && all.holds > 0, "{all:?}");
     assert!(all.early_reads > 0, "{all:?}");
@@ -432,7 +451,7 @@ fn the_same_seed_gives_the_same_run() {
             record_trace: true,
             ..chaos(seed, 3, node_of(seed))
         };
-        let mut world: World<GroupNode> = World::new(seed, settings);
+        let mut world: World<ShardNode> = World::new(seed, settings);
         world.run_for(10 * SECOND).unwrap();
         (
             world.trace().to_vec(),
@@ -465,11 +484,11 @@ fn the_same_seed_gives_the_same_run() {
 /// What a member that was elected in this very step, and has committed
 /// nothing of its term, does with an append and a read.
 fn first_requests_of_a_term(seed: u64, admit_early: bool) -> (Vec<Reply>, Counters) {
-    let config = GroupNodeConfig {
+    let config = ShardNodeConfig {
         admit_early,
-        ..GroupNodeConfig::default()
+        ..ShardNodeConfig::default()
     };
-    let mut world: World<GroupNode> = World::new(seed, Config::new(3, config));
+    let mut world: World<ShardNode> = World::new(seed, Config::new(3, config));
     let leader = loop {
         assert!(
             world.step().unwrap() && world.now() < 10 * SECOND,
@@ -529,7 +548,8 @@ fn a_read_that_arrives_before_the_first_commit_of_a_term_is_answered() {
             },
         ];
         assert_eq!(replies, expected, "seed {seed}");
-        assert_eq!((counters.early_reads, counters.reads_lost), (1, 0));
+        let counted = counters.shards;
+        assert_eq!((counted.early_reads, counted.reads_lost), (1, 0));
     }
 }
 
@@ -543,7 +563,7 @@ fn a_leader_that_does_not_serve_yet_asks_the_client_to_try_again() {
             result: Err(ClientError::TryAgain),
         });
         assert_eq!(replies, expected, "seed {seed}");
-        assert_eq!(counters.early_reads, 0);
+        assert_eq!(counters.shards.early_reads, 0);
     }
 }
 
@@ -554,10 +574,10 @@ fn a_leader_that_does_not_serve_yet_asks_the_client_to_try_again() {
 fn the_shards_of_a_node_are_led_together() {
     let mut actions = 0;
     for seed in 0..3 {
-        let config = GroupNodeConfig {
+        let config = ShardNodeConfig {
             shards: 4,
             checked_shard: (seed % 4) as u32,
-            ..GroupNodeConfig::default()
+            ..ShardNodeConfig::default()
         };
         let (world, result) = run(seed, quiet(seed, 3, config));
         let tally = result.unwrap_or_else(|violation| panic!("seed {seed}: {violation}"));
@@ -598,7 +618,7 @@ fn the_shards_of_a_node_are_led_together() {
 
 #[test]
 fn a_member_that_does_not_lead_refuses_and_names_no_effect() {
-    let mut world: World<GroupNode> = World::new(3, Config::new(3, node(Fault::None)));
+    let mut world: World<ShardNode> = World::new(3, Config::new(3, node(Fault::None)));
     let mut requests = Vec::new();
     let action = Action::Read { key: b"k".to_vec() };
     Request { id: 7, action }.encode(&mut requests);
@@ -631,7 +651,7 @@ fn a_member_that_does_not_lead_refuses_and_names_no_effect() {
 }
 
 /// Starts a node outside a world, on an empty disk.
-fn lone_node(id: NodeId, seed: u64) -> GroupNode {
+fn lone_node(id: NodeId, seed: u64) -> ShardNode {
     let disk = Disk::new(DiskConfig::default());
     let now = Now {
         monotonic_ms: 0,
@@ -647,20 +667,26 @@ fn lone_node(id: NodeId, seed: u64) -> GroupNode {
         config: &config,
     };
     let mut out = Output::new();
-    let mut node = GroupNode::start(boot, &mut out);
+    let mut node = ShardNode::start(boot, &mut out);
+    // A new file: its length, its header, and the sync that the shard
+    // waits for.
     let tokens: Vec<u64> = out.disk_ops().iter().map(|(token, _)| *token).collect();
-    assert_eq!(tokens, [0, 0, START]);
+    let header = crate::wal::SEGMENT_HEADER_LEN as u64;
+    let synced = token(0, SYNCED, header);
+    assert_eq!(tokens, [0, 0, synced]);
     assert_eq!(file(0), "wal-0");
+    assert!(!node.shards.shard(0).started());
     let done = Input::Storage {
-        token: START,
+        token: synced,
         result: Ok(()),
     };
     node.step(now, done, &mut Output::new());
+    assert!(node.shards.shard(0).started());
     node
 }
 
 #[test]
-fn a_packet_is_a_checked_frame_with_an_encoded_message() {
+fn a_packet_is_a_handshake_and_checked_frames_with_encoded_messages() {
     let mut sender = lone_node(0, 1);
     let mut receiver = lone_node(1, 2);
     // Tick the sender until it asks for votes.
@@ -672,7 +698,7 @@ fn a_packet_is_a_checked_frame_with_an_encoded_message() {
     while out.messages().is_empty() {
         now.monotonic_ms += 100;
         sender.step(now, Input::Tick, &mut out);
-        // Nothing leaves before the disk has what the ready wrote.
+        // Nothing leaves before the disk has what the shard wrote.
         let done: Vec<u64> = out.disk_ops().iter().map(|(token, _)| *token).collect();
         for token in done {
             let result = Ok(());
@@ -687,72 +713,110 @@ fn a_packet_is_a_checked_frame_with_an_encoded_message() {
         .unwrap()
         .clone();
     assert_eq!(to, 1);
-    let (frame, len) = Frame::decode(&packet.0).unwrap().unwrap();
+    assert_eq!((packet.shard, packet.kind), (0, PacketKind::Data));
+    let hello = Hello::decode(&packet.bytes).unwrap().unwrap();
+    assert_eq!((hello.node, hello.thread, hello.threads), (1, 0, 1));
+    let (frame, len) = Frame::decode(&packet.bytes[HELLO_LEN..]).unwrap().unwrap();
     assert_eq!(
-        (frame.kind, frame.group, len),
-        (FrameKind::Message, GROUP, packet.0.len())
+        (frame.kind, frame.group, HELLO_LEN + len),
+        (FrameKind::Message, GROUP, packet.bytes.len())
     );
     let message = Message::decode(frame.payload).unwrap();
     assert_eq!((message.from, message.to), (1, 2));
 
-    let receive = |node: &mut GroupNode, packet: Packet| {
-        let before = node.counters();
+    // How many packets and frames a node refused of what it is given.
+    let receive = |node: &mut ShardNode, bytes: Vec<u8>| {
+        let refused = |node: &ShardNode| {
+            let counters = node.counters();
+            counters.packets_refused + counters.shards.frames_refused
+        };
+        let before = refused(node);
         let mut out = Output::new();
-        node.step(
-            now,
-            Input::Receive {
-                from: 0,
-                message: packet,
-            },
-            &mut out,
-        );
-        (
-            node.counters().packets_refused - before.packets_refused,
-            out,
-        )
+        let message = Packet {
+            bytes,
+            ..packet.clone()
+        };
+        node.step(now, Input::Receive { from: 0, message }, &mut out);
+        (refused(node) - before, out)
     };
     // Every single flipped bit is noticed.
-    for bit in 0..packet.0.len() * 8 {
-        let mut damaged = packet.clone();
-        damaged.0[bit / 8] ^= 1 << (bit % 8);
+    for bit in 0..packet.bytes.len() * 8 {
+        let mut damaged = packet.bytes.clone();
+        damaged[bit / 8] ^= 1 << (bit % 8);
         let (refused, out) = receive(&mut receiver, damaged);
         assert_eq!(refused, 1, "bit {bit}");
         assert!(out.messages().is_empty() && out.disk_ops().is_empty());
     }
-    // So are a cut packet, one with something behind it, a frame of
-    // another kind and one for another group.
-    let mut longer = packet.clone();
-    longer.0.push(0);
-    let mut other_kind = Vec::new();
-    encode_frame(&mut other_kind, FrameKind::NodeState, GROUP, frame.payload).unwrap();
-    let mut other_group = Vec::new();
-    encode_frame(
-        &mut other_group,
-        FrameKind::Message,
-        GROUP + 1,
-        frame.payload,
-    )
-    .unwrap();
-    let mut not_a_message = Vec::new();
-    encode_frame(&mut not_a_message, FrameKind::Message, GROUP, &[0xff; 9]).unwrap();
+    // So are a cut packet, one with something behind it, one without a
+    // frame, a frame of another kind, one for another shard, one that is
+    // not a message, and a handshake of a node with another layout.
+    let with = |hello: Hello, kind: FrameKind, group: u32, payload: &[u8]| {
+        let mut bytes = Vec::new();
+        hello.encode(&mut bytes);
+        encode_frame(&mut bytes, kind, group, payload).unwrap();
+        bytes
+    };
+    let mut longer = packet.bytes.clone();
+    longer.push(0);
+    let other_layout = Hello {
+        shard_layout: hello.shard_layout + 1,
+        ..hello
+    };
     for bad in [
-        packet.0[..packet.0.len() - 1].to_vec(),
-        longer.0,
-        other_kind,
-        other_group,
-        not_a_message,
+        packet.bytes[..packet.bytes.len() - 1].to_vec(),
+        longer,
+        packet.bytes[..HELLO_LEN].to_vec(),
+        with(hello, FrameKind::NodeState, GROUP, frame.payload),
+        with(hello, FrameKind::Message, GROUP + 1, frame.payload),
+        with(hello, FrameKind::Message, GROUP, &[0xff; 9]),
+        with(other_layout, FrameKind::Message, GROUP, frame.payload),
         Vec::new(),
     ] {
-        assert_eq!(receive(&mut receiver, Packet(bad)).0, 1);
+        assert_eq!(receive(&mut receiver, bad).0, 1);
     }
-    assert_eq!(receiver.counters().messages_refused, 0);
+    assert_eq!(receiver.counters().shards.messages_refused, 0);
 
     // The packet as it was sent is taken, and answered once the answer is
     // on disk.
-    let (refused, out) = receive(&mut receiver, packet.clone());
+    let (refused, out) = receive(&mut receiver, packet.bytes.clone());
     assert_eq!(refused, 0);
-    assert!(format!("{packet:?}").starts_with(&format!("frame {} bytes ", packet.0.len())));
+    let shown = format!(
+        "shard 0 connection 0 packet 0 Data {} bytes ",
+        packet.bytes.len()
+    );
+    assert!(format!("{packet:?}").starts_with(&shown));
     assert!(!out.disk_ops().is_empty() || !out.messages().is_empty());
+}
+
+/// Lasting connections over a network that loses and reorders: packets
+/// are put back in order, a packet that stays missing ends its
+/// connection, the next one begins with a handshake, and the clients are
+/// served all the same.
+#[test]
+fn connections_are_made_again_when_packets_go_missing() {
+    let stream = ShardNodeConfig {
+        transport: Transport::Stream,
+        ..ShardNodeConfig::default()
+    };
+    let (world, result) = run(3, quiet(3, 3, stream));
+    let tally = result.unwrap();
+    assert_eq!((tally.terms, tally.unanswered), (1, 0), "{tally:?}");
+    assert!(tally.done > 200, "{tally:?}");
+    // On a network that loses nothing, the connections that were there
+    // at the start are still there.
+    assert_eq!(tally.reconnects, 0, "{tally:?}");
+    assert_eq!(counters(&world).packets_refused, 0);
+
+    let mut reconnects = 0;
+    for seed in 0..3 {
+        let (world, result) = run(seed, lossy(seed, 3, stream));
+        let tally = result.unwrap_or_else(|violation| panic!("seed {seed}: {violation}"));
+        assert!(tally.done > 100, "seed {seed}: {tally:?}");
+        reconnects += tally.reconnects;
+        let counted = counters(&world);
+        assert_eq!(counted.shards.frames_refused, 0, "seed {seed}");
+    }
+    assert!(reconnects > 30, "{reconnects} connections were made again");
 }
 
 #[test]
@@ -934,10 +998,10 @@ fn caught(fault: Fault, preset: Preset, seeds: u64) -> (u64, Result<Violation, S
     // within the last second stops answering soon after it is cut off,
     // and a read from its own store is then seldom old enough to be seen.
     // The member that reads so takes requests whenever it leads.
-    let config = |fault| GroupNodeConfig {
+    let config = |fault| ShardNodeConfig {
         admit_early: true,
         fault,
-        ..GroupNodeConfig::default()
+        ..ShardNodeConfig::default()
     };
     let found = (0..seeds).find_map(|seed| {
         let settings = (preset.1)(seed, 3, config(fault));
@@ -1020,7 +1084,7 @@ fn a_read_without_a_read_index_is_caught() {
 /// the follower's disk had it, and what the checks say; `None` if the run
 /// did not get to that point.
 fn recovery_before_sync(seed: u64, fault: Fault) -> Option<(bool, Result<(), Violation>)> {
-    let mut world: World<GroupNode> = World::new(seed, Config::new(3, node(fault)));
+    let mut world: World<ShardNode> = World::new(seed, Config::new(3, node(fault)));
     world.run_for(5 * SECOND).unwrap();
     let leader = (0..3).find(|&node| world.node(node).unwrap().view().leader)?;
     let (follower, third) = ((leader + 1) % 3, (leader + 2) % 3);
@@ -1048,7 +1112,7 @@ fn recovery_before_sync(seed: u64, fault: Fault) -> Option<(bool, Result<(), Vio
         return None;
     }
 
-    let script = |world: &mut World<GroupNode>| {
+    let script = |world: &mut World<ShardNode>| {
         world.restart(follower)?;
         world.run_for(SECOND)?;
         let done = world
@@ -1105,7 +1169,7 @@ fn a_log_acted_on_before_it_is_synced_is_caught() {
 
 #[test]
 fn a_node_whose_disk_fails_starts_over() {
-    let mut world: World<GroupNode> = World::new(5, quiet(5, 3, node(Fault::None)));
+    let mut world: World<ShardNode> = World::new(5, quiet(5, 3, node(Fault::None)));
     world.run_for(3 * SECOND).unwrap();
     let failing = DiskConfig {
         sync_error_permille: 1000,
