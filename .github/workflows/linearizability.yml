@@ -38,8 +38,10 @@ jobs:
           go-version-file: linearizability/go.mod
           cache-dependency-path: linearizability/go.sum
       - run: shellcheck linearizability/run.sh
-      # Among them: histories that are not linearizable must be rejected.
-      - name: Tests of the checker
+      # The checker must reject histories that are not linearizable, the
+      # network between nodes must cut and heal, and cluster runs against a
+      # stand-in for a replicated server must pass or fail as its mode says.
+      - name: Tests of the test program
         run: make -C linearizability test
       - name: Build the server
         run: cargo build --release --package shardcoredb --locked

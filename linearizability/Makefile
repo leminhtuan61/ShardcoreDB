@@ -1,7 +1,9 @@
 .PHONY: test run run-kill run-linux run-kill-linux
 
-# Static checks and the tests of the checker and the history file. Needs Go
-# only, and runs on any host.
+# Static checks and the test program's own tests: the checker, the network
+# between the nodes of a cluster, and cluster runs against a stand-in for a
+# replicated server. Needs Go only, runs on any host, and takes about a
+# minute and a half.
 test:
 	test -z "$$(gofmt -l .)"
 	go vet ./...

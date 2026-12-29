@@ -6,7 +6,11 @@
 // the history of every key is one that a single register could have produced.
 //
 //	go run . -bin path/to/shardcoredb [options] [-- server options]
+//	go run . -bin path/to/shardcoredb -nodes 3 [options] [-- server options]
 //	go run . -check results/history.jsonl
+//
+// With -nodes above 1 it starts a cluster of servers that reach each other
+// through the harness, which can then cut the links between them.
 //
 // Exit status: 0 if the history is linearizable, 1 if it is not or if the
 // server did not come back after a fault, 2 if the test itself failed or the
@@ -39,9 +43,14 @@ type options struct {
 	bin          string
 	serverArgs   []string
 	out          string
+	nodes        int
+	nodeThreads  int
+	nodeArgs     string
+	clusterID    int
 	check        string
 	duration     time.Duration
 	clients      int
+	readers      int
 	keys         int
 	rate         float64
 	nemeses      string
@@ -57,16 +66,21 @@ func main() {
 	var o options
 	flag.StringVar(&o.bin, "bin", "", "the server binary to test")
 	flag.StringVar(&o.out, "out", "results", "directory for the history, the server's log and the view of a violation")
+	flag.IntVar(&o.nodes, "nodes", 1, "number of servers; above 1 they are started as one cluster")
+	flag.IntVar(&o.nodeThreads, "node-threads", 2, "threads of every node of a cluster, which is also the number of its peer ports")
+	flag.StringVar(&o.nodeArgs, "node-args", defaultNodeArgs, "arguments of every node of a cluster, with placeholders filled in per node")
+	flag.IntVar(&o.clusterID, "cluster-id", 1, "the number that the nodes of the cluster share")
 	flag.StringVar(&o.check, "check", "", "check the history in this file instead of running a test")
 	flag.DurationVar(&o.duration, "duration", 20*time.Second, "how long the clients and the nemesis run")
 	flag.IntVar(&o.clients, "clients", 8, "number of concurrent clients")
+	flag.IntVar(&o.readers, "readers", -1, "number of further clients that only read; -1 means 2 for a cluster and none for a single server")
 	flag.IntVar(&o.keys, "keys", 4, "number of keys the clients work on")
 	flag.Float64Var(&o.rate, "rate", 500, "operations per second of one client; 0 for no limit")
 	flag.StringVar(&o.nemeses, "nemesis", "pause", "comma-separated faults to inject: none, "+nemesisNames())
 	flag.DurationVar(&o.faultEvery, "fault-every", 2*time.Second, "mean time between the end of one fault and the start of the next")
 	flag.DurationVar(&o.faultFor, "fault-for", time.Second, "mean length of a fault")
 	flag.DurationVar(&o.opTimeout, "op-timeout", time.Second, "how long a client waits for a reply")
-	flag.DurationVar(&o.recovery, "recovery", 5*time.Second, "how long the server may take to answer after a start or after a fault is healed")
+	flag.DurationVar(&o.recovery, "recovery", 5*time.Second, "how long the servers may take to answer after a start or after a fault is healed")
 	flag.DurationVar(&o.checkTimeout, "check-timeout", 2*time.Minute, "how long the checker may search")
 	flag.Int64Var(&o.seed, "seed", 0, "seed of the random choices; 0 picks one")
 	flag.Usage = func() {
@@ -97,9 +111,15 @@ func run(o options) int {
 		flag.Usage()
 		return exitError
 	}
-	if o.clients < 1 || o.keys < 1 || o.rate < 0 {
-		fmt.Fprintln(os.Stderr, "error: -clients and -keys must be at least 1 and -rate at least 0")
+	if o.clients < 1 || o.keys < 1 || o.rate < 0 || o.nodes < 1 || o.nodeThreads < 1 {
+		fmt.Fprintln(os.Stderr, "error: -clients, -keys, -nodes and -node-threads must be at least 1 and -rate at least 0")
 		return exitError
+	}
+	if o.readers < 0 {
+		o.readers = 0
+		if o.nodes > 1 {
+			o.readers = 2
+		}
 	}
 	if o.seed == 0 {
 		o.seed = time.Now().UnixNano()
@@ -109,33 +129,44 @@ func run(o options) int {
 		return exitError
 	}
 	historyPath := filepath.Join(o.out, "history.jsonl")
-	logPath := filepath.Join(o.out, "server.log")
 
-	node, err := newProcessNode(o.bin, o.serverArgs, logPath, o.recovery)
+	newServers := newStandalone
+	if o.nodes > 1 {
+		newServers = newCluster
+	}
+	servers, err := newServers(o)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return exitError
 	}
-	defer node.Close()
-	nemeses, err := parseNemeses(o.nemeses, node)
+	defer servers.Close()
+	// The faults draw from a source of their own, so that the choice of
+	// node or links does not depend on how many faults there were before.
+	targets := faultTargets{nodes: servers.Nodes(), network: servers.network, rng: rand.New(rand.NewSource(o.seed ^ 0x6e656d65))}
+	nemeses, err := parseNemeses(o.nemeses, targets)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return exitError
 	}
-	if err := node.Start(); err != nil {
+	if err := servers.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "error: starting the server:", err)
 		return exitError
 	}
 
-	info := RunInfo{Seed: o.seed, Clients: o.clients, Keys: o.keys, Server: o.bin, ServerArgs: o.serverArgs}
+	info := RunInfo{Seed: o.seed, Clients: o.clients, Readers: o.readers, Keys: o.keys, Nodes: o.nodes, Server: o.bin, ServerArgs: o.serverArgs}
 	for _, nemesis := range nemeses {
 		info.Nemeses = append(info.Nemeses, nemesis.Name())
 	}
 	// The seed fixes which operations each client issues and which faults
 	// are injected for how long. How they interleave depends on timing, so
 	// a run cannot be replayed exactly; the history file is the record.
-	fmt.Printf("seed %d, %d clients, %d keys, nemesis %v, %v, server at %s\n",
-		o.seed, o.clients, o.keys, info.Nemeses, o.duration, node.Addr())
+	if o.nodes == 1 {
+		fmt.Printf("seed %d, %d clients, %d keys, nemesis %v, %v, server at %s\n",
+			o.seed, o.clients, o.keys, info.Nemeses, o.duration, servers.Addrs()[0])
+	} else {
+		fmt.Printf("seed %d, %d clients and %d readers, %d keys, nemesis %v, %v, %d nodes at %v\n",
+			o.seed, o.clients, o.readers, o.keys, info.Nemeses, o.duration, o.nodes, servers.Addrs())
+	}
 
 	// An interrupt ends the run early; what was recorded is still checked.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -146,15 +177,29 @@ func run(o options) int {
 	if o.rate > 0 {
 		think = time.Duration(float64(time.Second) / o.rate)
 	}
-	load := newWorkload(node.Addr(), o.keys, history, o.opTimeout, think)
+	load := newWorkload(servers.Addrs(), o.keys, history, o.opTimeout, think)
+	// A cluster needs a moment to agree on who serves clients. In a single
+	// server a reply to PING, which the start waited for, says it all.
+	serving := func() error {
+		if o.nodes == 1 {
+			return ping(servers.Addrs()[0], o.recovery)
+		}
+		return load.waitServing(time.Now().Add(o.recovery))
+	}
+	if o.nodes > 1 {
+		if err := serving(); err != nil {
+			fmt.Fprintln(os.Stderr, "error: starting the cluster:", err)
+			return exitError
+		}
+	}
 
 	clientsCtx, stopClients := context.WithCancel(context.Background())
 	var clients sync.WaitGroup
-	for i := 0; i < o.clients; i++ {
+	for i := 0; i < o.clients+o.readers; i++ {
 		clients.Add(1)
 		go func(seed int64) {
 			defer clients.Done()
-			load.runClient(clientsCtx, seed)
+			load.runClient(clientsCtx, seed, i >= o.clients)
 		}(o.seed + int64(i) + 1)
 	}
 
@@ -164,8 +209,8 @@ func run(o options) int {
 	faultErr := runFaults(faultsCtx, nemeses, history, rand.New(rand.NewSource(o.seed)), o.faultEvery, o.faultFor)
 	stopFaults()
 	if faultErr == nil {
-		if err := ping(node.Addr(), o.recovery); err != nil {
-			faultErr = fmt.Errorf("%w: no reply to PING within %v of the last fault being healed: %v", errNoProgress, o.recovery, err)
+		if err := serving(); err != nil {
+			faultErr = fmt.Errorf("%w: not serving within %v of the last fault being healed: %v", errNoProgress, o.recovery, err)
 		}
 	}
 	if faultErr == nil {
@@ -173,8 +218,8 @@ func run(o options) int {
 	}
 	stopClients()
 	clients.Wait()
-	if faultErr == nil {
-		load.finalReads()
+	if faultErr == nil && !load.finalReads(time.Now().Add(o.recovery)) {
+		faultErr = fmt.Errorf("%w: the keys could not be read within %v of the clients stopping", errNoProgress, o.recovery)
 	}
 
 	ops, faults := history.Ops(), history.Faults()
@@ -222,14 +267,14 @@ func runFaults(ctx context.Context, nemeses []Nemesis, history *History, rng *ra
 			return nil
 		}
 		nemesis := nemeses[rng.Intn(len(nemeses))]
-		err := nemesis.Inject()
-		history.AddFault(nemesis.Name(), "inject", err)
+		detail, err := nemesis.Inject()
+		history.AddFault(nemesis.Name(), "inject", detail, err)
 		if err != nil {
 			return fmt.Errorf("nemesis %s: inject: %w", nemesis.Name(), err)
 		}
 		sleep(ctx, around(length))
 		err = nemesis.Heal()
-		history.AddFault(nemesis.Name(), "heal", err)
+		history.AddFault(nemesis.Name(), "heal", detail, err)
 		if err != nil {
 			return fmt.Errorf("nemesis %s: heal: %w", nemesis.Name(), err)
 		}
