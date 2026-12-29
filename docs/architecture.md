@@ -404,8 +404,10 @@ windows, so a key that is read and written a lot is not copied and given up over
 The write limit is strict because a write to a copied key waits a round trip through every
 other thread before it is answered, and in a pipeline every read that follows the write on
 that connection goes to the owner. With one write per 10 reads of one hot key (`mixed-hot`)
-and a limit of one write per 4 reads, 4 cores at pipeline 16 lost 16% against the build
-without copies; see [benchmarks](benchmarks.md#hot-keys-2026-12-28).
+and a first limit of one write per 4 reads, a first measurement at 4 cores and pipeline 16
+was slower than the build without copies; that measurement was of code changed since and is
+not published. With the limit of one write per 32 reads, `mixed-hot` keeps no copies and
+matches the build without them; see [benchmarks](benchmarks.md#hot-keys-2026-12-29).
 
 **Copies.** A thread's copies are a hash table keyed by the 64-bit hash of the whole key,
 which is also the routing hash of a key without a hash tag, so a hit costs one lookup with no
@@ -445,7 +447,7 @@ and `--max-memory` do not see them. A thread holds at most `16 × (N − 1)` cop
 **Cost when no key is hot.** A local `GET` pays a countdown, and one in 8 a sketch update
 (4 counters). A remote `GET` checks whether the thread has any copy at all. A write to a key
 of the thread's shard checks whether the shard has copied any key out. See
-[benchmarks](benchmarks.md#hot-keys-2026-12-28) for the measured cost.
+[benchmarks](benchmarks.md#hot-keys-2026-12-29) for the measured cost.
 
 **Borrowed ideas.** No code was taken from any of these.
 

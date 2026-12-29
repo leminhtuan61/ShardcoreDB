@@ -11,7 +11,7 @@ make baseline
 Published results, with the raw CSV behind every number, are in
 [`bench/baselines/`](../bench/baselines/).
 
-Seven sets of results are published. All come from one laptop, not from real Linux hardware:
+Eight sets of results are published. All come from one laptop, not from real Linux hardware:
 
 | Results | Section |
 |---|---|
@@ -21,6 +21,7 @@ Seven sets of results are published. All come from one laptop, not from real Lin
 | Multi-key commands before and after one operation per shard, with `MSET` and hash tags | [Multi-key commands: one operation per shard, 2026-12-28](#multi-key-commands-one-operation-per-shard-2026-12-28) |
 | Where the server's time goes on `get`, and the io_uring network path before and after deferred task running, on 1, 2 and 4 cores and with 1,002 connections | [The io_uring network path, 2026-12-29](#the-io_uring-network-path-2026-12-29) |
 | Faster index lookups: the lookup path profiled, prefetch hints for batches, before and after at 10,000,000 keys and against Valkey on 2 and 4 cores | [Faster index lookups, 2026-12-28](#faster-index-lookups-2026-12-28) |
+| Hot keys: reads of the most read keys answered from copies on every thread, against the same server without them | [Hot keys, 2026-12-29](#hot-keys-2026-12-29) |
 | Memory per key and after deletes, against Valkey and Dragonfly | [Memory](#memory) |
 
 Earlier throughput runs (2026-12-20 to 2026-12-22, on 2 cores, with an older harness and an
@@ -1362,6 +1363,96 @@ What the figures say:
   `mixed`, not for `get`. A connection then sends one request at a time, so the look-ahead
   of a pipeline does nothing; what is left is the prefetch of the batches that threads
   send each other (half the keys on 2 cores, three quarters on 4 are another thread's).
+
+## Hot keys, 2026-12-29
+
+**What this is:** reads of the most read keys answered from read-only copies on every thread
+([how it works](architecture.md#hot-keys)), against the same server without copies and
+against Valkey, on uniform keys, on keys from a Zipf distribution and on one key that every
+request goes to. Three servers interleaved in every invocation: `shardcoredb` (with hot
+keys), `shardcoredb-base` (`main` without them) and Valkey 9.2.2. **These are laptop VM
+figures**, from the same laptop and VM as [Other workloads](#other-workloads-2026-12-28);
+nothing here says anything about more than 4 cores or about real Linux hardware. The
+figures before this change, without a base build in the same session, are in
+[Skewed and hot keys](#skewed-and-hot-keys).
+
+| | |
+|---|---|
+| Server | 2 cores (vCPUs `0-1`) and 4 cores (vCPUs `0-3`); ShardcoreDB with one thread per core and hot keys at their defaults; Valkey with `io-threads` 2 and 3, persistence off |
+| Load generator | memtier 2.6.2 on the other vCPUs, 6 threads × 25 connections = 150, **pipeline 1**, every connection with a random key sequence of its own (`hw` profile), loopback |
+| Tests | `get` and `mixed` (1 `SET` to 10 `GET`) on 1,000,000 keys drawn uniformly; `get-zipf-e1.5` (the hottest key takes about 38% of the requests); `get-hot` and `mixed-hot`: every request to one key. Keys of 16 bytes, values of 32 |
+| Runs | 3 per server and test, servers interleaved, each in a fresh server with its own load; 30 s per test |
+| Machine | 2 cores on 2026-12-29 from 08:59 to 09:26, 4 cores from 09:26 to 09:53. The bench lock kept every other benchmark off the machine; one database server at a time; `STRICT=1` preflight without warnings; no sleep or wake in `pmset -g log`. The Mac was not idle (load average 3 to 8 from other applications, 6 to 7 GB of swap), so compare servers within one table only |
+| Build | `shardcoredb`: this change on `main` at `c471d1c` (source `de1f891`); `shardcoredb-base`: `main` at `c471d1c`. `env.txt` records the sha256 of both binaries. `main` moved after these runs (snapshot file format, io_uring file jobs and deferred task running, prefetch hints for index lookups, the replication crate); the hot-key code is the same |
+
+Commands per second, **median of the runs with the lowest and the highest run in
+brackets**; two servers are ranked only where their runs do not overlap. **†** marks a
+server whose memtier used 70% or more of its vCPUs in at least one run (client-bound: a
+lower bound for that server).
+
+### 2 cores, pipeline 1
+
+| test | after (`shardcoredb`) | before (`shardcoredb-base`) | `valkey-io2` | after / before | ranked | after / Valkey | ranked |
+|---|---:|---:|---:|---:|---|---:|---|
+| get, uniform | 344,813 [343,761..345,387] † | 341,661 [340,486..343,685] † | 154,708 [153,825..155,550] | 1.01 | after | 2.23 | `shardcoredb` |
+| mixed, uniform | 341,255 [337,981..344,612] † | 343,508 [340,689..344,220] † | 154,883 [153,421..155,430] | 0.99 | no (overlap) | 2.20 | `shardcoredb` |
+| get, Zipf 1.5 | 390,548 [389,580..391,708] † | 364,650 [358,756..371,381] † | 153,391 [152,572..156,093] | 1.07 | after | 2.55 | `shardcoredb` |
+| get, one hot key | 409,304 [408,922..410,516] † | 315,734 [308,716..345,699] † | 156,214 [155,346..156,315] | 1.30 | after | 2.62 | `shardcoredb` |
+| mixed, one hot key | 315,612 [314,197..329,935] | 319,703 [319,488..321,939] | 155,156 [153,766..155,579] | 0.99 | no (overlap) | 2.03 | `shardcoredb` |
+
+### 4 cores, pipeline 1
+
+| test | after (`shardcoredb`) | before (`shardcoredb-base`) | `valkey-io3` | after / before | ranked | after / Valkey | ranked |
+|---|---:|---:|---:|---:|---|---:|---|
+| get, uniform | 360,025 [358,075..361,478] † | 357,982 [355,711..358,610] † | 280,911 [279,056..282,726] † | 1.01 | no (overlap) | 1.28 | `shardcoredb` |
+| mixed, uniform | 357,060 [356,025..357,590] † | 357,104 [356,670..357,205] † | 281,266 [279,887..282,248] † | 1.00 | no (overlap) | 1.27 | `shardcoredb` |
+| get, Zipf 1.5 | 420,834 [419,172..422,055] † | 364,230 [362,727..370,830] † | 278,468 [277,232..280,782] † | 1.16 | after | 1.51 | `shardcoredb` |
+| get, one hot key | 431,913 [422,507..432,958] † | 387,049 [380,374..388,260] † | 280,867 [280,391..280,927] † | 1.12 | after | 1.54 | `shardcoredb` |
+| mixed, one hot key | 384,695 [372,237..387,830] † | 384,449 [376,367..387,980] † | 279,210 [278,346..280,367] † | 1.00 | no (overlap) | 1.38 | `shardcoredb` |
+
+### Pipeline 16
+
+**To be measured again.** The pipeline-16 cells (2 and 4 cores) were measured on this change
+before it was moved onto the reworked multi-key dispatch of `main`; that move changed the
+path the held replies take, so those figures are not published. They follow in a separate
+change.
+
+### What hot keys did and did not do
+
+- **One hot key: 1.30 times the build without copies at 2 cores and 1.12 times at 4 cores,
+  ranked both times.** Without copies, the owning thread works at 99% (2 cores) or 95%
+  (4 cores) of its core while the others wait for it (76%, and 74 to 82%); with copies
+  every thread answers the key itself and all run at 87 to 99% (`threads.csv`).
+- **Zipf 1.5: 1.07 times at 2 cores and 1.16 times at 4 cores, ranked**: the hottest keys
+  are copied, the rest is as before.
+- **No measurable cost on uniform keys**: `get` and `mixed` are at 0.99 to 1.01 times the
+  build without copies, inside the noise except 2-core `get` (1.01, ranked, both
+  client-bound). Hot keys stay on by default.
+- **A hot key that is also written is not copied.** `mixed-hot` writes its one key once per
+  10 reads, more than the limit of one write per 32 reads, so the copies are given up and
+  it runs at 0.99 and 1.00 times the build without copies; the owning thread is back at
+  99% at 2 cores. Such a key gains nothing.
+- **Tail latency rises where the client is saturated.** At 4 cores, `get-hot` has a median
+  latency of 0.175 ms against 0.271 ms without copies, but a p99 of 4.4 ms against 2.0 ms
+  (p99.9 13.3 ms against 4.0 ms); `get-zipf-e1.5` is alike. In these runs memtier used 98%
+  of its vCPUs, against 94 to 95% without copies, so queueing in the load generator is the
+  likely cause; these runs do not prove it. At 2 cores p99 is about the same (0.88 ms
+  against 0.92 ms).
+- Against Valkey, ShardcoreDB was ahead in every cell before this change and still is
+  (2.03 to 2.62 times at 2 cores, 1.27 to 1.54 at 4 cores).
+- Not measured here: pipeline 16 (above), latency at a fixed rate, values larger than 32
+  bytes, several hot keys at once.
+
+### Reproducing these results
+
+The exact commands, the base commit and the machine conditions are in the
+[README of the results](../bench/baselines/2026-12-29-docker-desktop-hotkeys/README.md).
+The full tables, with latency, memory and the CPU of every server thread, come from the
+committed files:
+
+```sh
+python3 bench/compare.py --threads bench/baselines/2026-12-29-docker-desktop-hotkeys/hotkeys-*/
+```
 
 ## Memory
 
