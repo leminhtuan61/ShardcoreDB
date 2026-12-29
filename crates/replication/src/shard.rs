@@ -12,6 +12,8 @@
 //! | What happened | Call |
 //! |---|---|
 //! | A client's operation arrived | [`write`](Shard::write), [`read`](Shard::read) |
+//! | The store's time should move without a write | [`advance_time`](Shard::advance_time) |
+//! | The store cannot take more for now, or can again | [`hold_apply`](Shard::hold_apply), [`release_apply`](Shard::release_apply) |
 //! | The tick interval has passed | [`tick`](Shard::tick) |
 //! | A frame arrived from another node | [`frame`](Shard::frame), or bytes through [`Links`] |
 //! | Bytes of the write-ahead log reached the file, or the disk | [`wal_written`](Shard::wal_written), [`wal_synced`](Shard::wal_synced) |
@@ -26,8 +28,9 @@
 //! [`Output`] with what follows from all of it together:
 //!
 //! * the bytes to append to the write-ahead log, as one piece, and whether
-//!   the file has to be synced after them: one write and at most one sync
-//!   per iteration, however many operations and messages it took;
+//!   the file has to be synced after them ([`Output::sync`],
+//!   [`Output::must_sync`]): one write and at most one sync per iteration,
+//!   however many operations and messages it took;
 //! * the frames to send, one buffer per destination;
 //! * the [steps](Do) to run against the shard's store, in this order:
 //!   operations of committed entries, each with the ticket of the client
@@ -37,7 +40,9 @@
 //!   client ([`Refusal`]);
 //! * what to do about snapshots: the files of the log that can go, the
 //!   bytes of a snapshot to read for another node, and the steps of
-//!   replacing the store by a snapshot that arrives.
+//!   replacing the store by a snapshot that arrives;
+//! * whether more is to be applied than this iteration handed out
+//!   ([`Output::more`]): the owner then does not wait before the next.
 //!
 //! # Operations
 //!
@@ -64,6 +69,47 @@
 //! | `TooLarge` | an error of the server's choice: the request cannot be replicated |
 //! | `Unknown` | nothing: the write may or may not have happened, so the connection is closed |
 //!
+//! # Applying
+//!
+//! Committed entries are handed out from the log as they are applied, a
+//! bounded number per iteration: [`finish`](Shard::finish) begins at most
+//! [`ShardConfig::apply_entries`] entries and none once those it has begun
+//! add up to [`ShardConfig::apply_bytes`]. A member that starts with a
+//! long log, or was behind, therefore applies it over many iterations,
+//! between which it answers the other members and its clients, and only
+//! the entries of one iteration are copied out of the log. While entries
+//! are left, [`Output::more`] is set.
+//!
+//! The owner can hold apply ([`Shard::hold_apply`]), for instance while a
+//! snapshot it is writing has more changes waiting than it wants to keep.
+//! Until [`Shard::release_apply`] no operation of an entry is handed out:
+//! the store does not change. Everything else goes on: the member takes
+//! and acknowledges entries, votes, answers heartbeats and, as the leader,
+//! commits. Reads whose read index the store has reached are still handed
+//! out; a read that waits for an entry, or behind a write, waits.
+//!
+//! Either way the leader may come to hold many entries that it has not
+//! applied, with a client waiting for each write in them. Above
+//! [`ShardConfig::max_backlog`] such entries ([`Shard::backlog`]) a write
+//! is refused with [`Refusal::TryAgain`], and nothing is proposed for it.
+//! Reads are taken as before. An owner that would rather make its clients
+//! wait than refuse them stops reading requests while the backlog is near
+//! that bound.
+//!
+//! # Time
+//!
+//! The store has a time: that of the last entry applied
+//! ([`Shard::applied_time`]). It is the same on every member at the same
+//! place of the log, so what depends on it and changes the store (keys
+//! that expire) is done at that time and not at a clock's. A read on the
+//! leader may see a later time, that of [`Shard::read_time`], which never
+//! goes back and which no later entry is stamped before. On a shard
+//! without writes the store's time stands still;
+//! [`Shard::advance_time`] proposes an entry that holds nothing but the
+//! time. Such an entry has no operation to hand out and takes no place
+//! among the operations that clients wait for: it is applied with a
+//! [`Do::Applied`] alone.
+//!
 //! # The write-ahead log
 //!
 //! The shard keeps its log in segment files, numbered in the order they
@@ -82,6 +128,16 @@
 //! file. What the protocol may only say once its records are safe (an
 //! acknowledgement, a vote) is held back until then and leaves with the
 //! [`Output`] of the iteration in which the report arrived.
+//!
+//! By default safe means synced. With [`ShardConfig::sync_entries`] off,
+//! entries count as safe when they are written, so that the owner can
+//! sync them later, or never: writes are then acknowledged that a power
+//! loss on enough members takes back, and a member that comes back
+//! without entries it had acknowledged can leave the group unable to
+//! agree. What keeps the protocol from electing two leaders in a term
+//! is never left to that choice: a new term or vote, like the mark of a
+//! snapshot and the beginning of a segment, is acted on only after its
+//! sync, and [`Output::must_sync`] tells the owner to sync now.
 //!
 //! A new segment begins when the log is cut short behind a snapshot (see
 //! below): [`Output::wal_segment`] is then one more than before and
@@ -233,14 +289,36 @@ pub struct ShardConfig {
     /// The most bytes of a snapshot that are read and sent at a time; at
     /// most [`MAX_SNAPSHOT_CHUNK_LEN`], and not 0.
     pub snapshot_chunk_bytes: usize,
+    /// The most committed entries that one [`Shard::finish`] begins to
+    /// hand out; at least 1. See [the module](self#applying).
+    pub apply_entries: usize,
+    /// One [`Shard::finish`] begins no further committed entry once the
+    /// entries it has handed out have this many bytes. The first entry is
+    /// handed out whatever its size.
+    pub apply_bytes: usize,
+    /// Writes are refused ([`Refusal::TryAgain`]) and
+    /// [`Shard::advance_time`] does nothing while the log holds more than
+    /// this many entries that are not applied here
+    /// ([`Shard::backlog`]).
+    pub max_backlog: u64,
+    /// `true`: what the protocol says on the strength of entries it has
+    /// written (an acknowledgement, the leader's own count towards a
+    /// commit) waits until the owner reports them synced. `false`: it
+    /// waits until they are reported written, and an acknowledged write
+    /// can be lost if enough members lose power; a new term or vote, a
+    /// snapshot's mark and a new segment wait for their sync all the same
+    /// ([`Output::must_sync`]).
+    pub sync_entries: bool,
 }
 
 impl ShardConfig {
     /// The settings of `shard` on a node, with cluster 0, no layout or
     /// snapshot format to compare, no memory limit, 1 MiB per message and
     /// per entry, operations taken only while the shard is served, a
-    /// snapshot after 1 GiB of log, 64 MiB of entries kept before it, and
-    /// snapshots sent 256 KiB at a time.
+    /// snapshot after 1 GiB of log, 64 MiB of entries kept before it,
+    /// snapshots sent 256 KiB at a time, up to 1024 entries or 1 MiB
+    /// applied per iteration, writes refused above 4096 entries that are
+    /// not applied, and entries synced before they are acknowledged.
     pub fn new(node: NodeConfig, shard: u32) -> Self {
         assert!(shard < node.shards, "the node has no such shard");
         Self {
@@ -256,6 +334,10 @@ impl ShardConfig {
             snapshot_bytes: 1 << 30,
             keep_bytes: 64 << 20,
             snapshot_chunk_bytes: MAX_SNAPSHOT_CHUNK_LEN,
+            apply_entries: 1024,
+            apply_bytes: 1 << 20,
+            max_backlog: 4096,
+            sync_entries: true,
         }
     }
 
@@ -388,7 +470,8 @@ impl Refusal {
 
 /// One thing to do to the shard's store. The steps of an [`Output`] are
 /// done in their order, all of them, before the shard is told anything
-/// else.
+/// else. An operation of kind [`OpKind::Tick`] is not a step: it does
+/// nothing to the store but move its time ([`Shard::applied_time`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Do<T> {
     /// Execute an operation of a committed entry.
@@ -475,10 +558,19 @@ pub struct Output<T> {
     pub wal_segment: u64,
     /// Where `wal` goes: the length of the file before it.
     pub wal_offset: u64,
-    /// `true` if the file has to be synced once `wal` is written, and
-    /// [`Shard::wal_synced`] reported. Otherwise it is enough to report
-    /// [`Shard::wal_written`].
+    /// `true` if `wal` holds what an owner that syncs everything syncs:
+    /// entries, or what `must_sync` is about. Such an owner syncs the file
+    /// once `wal` is written and reports [`Shard::wal_synced`]. Otherwise
+    /// it is enough to report [`Shard::wal_written`].
     pub sync: bool,
+    /// `true` if `wal` holds what the shard waits for the sync of under
+    /// every setting: a new term or vote, the mark of a snapshot, or the
+    /// beginning of a segment. Never without `sync`. An owner that runs
+    /// with [`ShardConfig::sync_entries`] off looks at this flag in the
+    /// place of `sync`: it syncs the file and reports
+    /// [`Shard::wal_synced`] when it is set, and otherwise reports
+    /// [`Shard::wal_written`] and syncs when it chooses to.
+    pub must_sync: bool,
     /// Segments whose files can be removed: the log does not need them
     /// any more.
     pub remove_segments: Vec<u64>,
@@ -497,6 +589,13 @@ pub struct Output<T> {
     pub loads: Vec<Load>,
     /// Bytes of a snapshot to read for another node.
     pub reads: Vec<SnapshotRead>,
+    /// `true` if committed entries were left for the next
+    /// [`Shard::finish`] because this one had handed out as many as one
+    /// may ([`ShardConfig::apply_entries`], [`ShardConfig::apply_bytes`]):
+    /// the owner calls `finish` again without waiting for anything to
+    /// happen. Not set while the owner holds apply
+    /// ([`Shard::hold_apply`]).
+    pub more: bool,
 }
 
 impl<T> Default for Output<T> {
@@ -506,6 +605,7 @@ impl<T> Default for Output<T> {
             wal_segment: 0,
             wal_offset: 0,
             sync: false,
+            must_sync: false,
             remove_segments: Vec::new(),
             frames: Vec::new(),
             sends: Vec::new(),
@@ -514,6 +614,7 @@ impl<T> Default for Output<T> {
             rejected: Vec::new(),
             loads: Vec::new(),
             reads: Vec::new(),
+            more: false,
         }
     }
 }
@@ -530,6 +631,7 @@ impl<T> Output<T> {
         self.wal_segment = 0;
         self.wal_offset = 0;
         self.sync = false;
+        self.must_sync = false;
         self.remove_segments.clear();
         self.frames.clear();
         self.sends.clear();
@@ -538,6 +640,7 @@ impl<T> Output<T> {
         self.rejected.clear();
         self.loads.clear();
         self.reads.clear();
+        self.more = false;
     }
 
     /// `true` if there is nothing to do.
@@ -551,6 +654,7 @@ impl<T> Output<T> {
             && self.rejected.is_empty()
             && self.loads.is_empty()
             && self.reads.is_empty()
+            && !self.more
     }
 
     /// The bytes of an operation: the `bytes` of a [`Do::Write`] within
@@ -624,6 +728,15 @@ pub struct Stats {
     pub loads_done: u64,
     /// Times a snapshot that arrived was given up.
     pub loads_failed: u64,
+    /// Iterations that left committed entries for the next one
+    /// ([`Output::more`]).
+    pub applies_cut: u64,
+    /// Entries of nothing but the time that were proposed
+    /// ([`Shard::advance_time`]).
+    pub time_entries: u64,
+    /// Writes that were refused because too much of the log is not
+    /// applied ([`ShardConfig::max_backlog`]).
+    pub writes_shed: u64,
 }
 
 impl Stats {
@@ -644,6 +757,9 @@ impl Stats {
         self.loads_begun += other.loads_begun;
         self.loads_done += other.loads_done;
         self.loads_failed += other.loads_failed;
+        self.applies_cut += other.applies_cut;
+        self.time_entries += other.time_entries;
+        self.writes_shed += other.writes_shed;
     }
 }
 
@@ -873,14 +989,28 @@ pub struct Shard<T> {
     entry_ops: usize,
     full: Vec<(Vec<u8>, usize)>,
     refused: Vec<(T, Refusal)>,
-    committed: VecDeque<Committed>,
+    /// The last entry that may be applied: it is committed and in the
+    /// log. The next one to apply is the one behind `applied`.
+    commit_to: u64,
     applying: Option<Applying>,
+    /// The owner holds apply.
+    apply_held: bool,
+    /// Entries that this iteration may still begin, and the bytes of
+    /// those it has begun.
+    apply_left: usize,
+    apply_bytes: usize,
+    /// The owner asked for an entry of nothing but the time.
+    time_wanted: bool,
+    /// The term and the index of the last such entry proposed.
+    time_entry: (u64, u64),
     /// The term this member leads and takes operations in.
     leading: Option<u64>,
     /// The latest time of an entry that was proposed or applied here, or
     /// was in the log when this member began to propose in `stamp_term`.
     last_stamp: u64,
     stamp_term: u64,
+    /// The latest time a read was given ([`Shard::read_time`]).
+    last_read: u64,
     /// The last entry applied in full, and the time of the last one that
     /// carried a time.
     applied: SnapshotMark,
@@ -938,6 +1068,7 @@ impl<T> Shard<T> {
             (1..=MAX_SNAPSHOT_CHUNK_LEN).contains(&config.snapshot_chunk_bytes),
             "a chunk of a snapshot has 1 to {MAX_SNAPSHOT_CHUNK_LEN} bytes"
         );
+        assert!(config.apply_entries > 0, "an iteration applies an entry");
         if base.is_some_and(|base| !same_members(&base.voters, &config.node.voters)) {
             return Err(OpenError::Members);
         }
@@ -1045,6 +1176,8 @@ impl<T> Shard<T> {
         let mut group_config = config.node.group(config.shard);
         group_config.max_message_bytes = config.max_message_bytes;
         group_config.applied = mark.index;
+        // Entries are taken from the log as they are applied.
+        group_config.committed_in_ready = false;
         let group = Group::new(&group_config, log, logger).map_err(OpenError::Settings)?;
         let shard = Self {
             policy: ShardPolicy::new(&config.node, config.shard),
@@ -1066,11 +1199,17 @@ impl<T> Shard<T> {
             entry_ops: 0,
             full: Vec::new(),
             refused: Vec::new(),
-            committed: VecDeque::new(),
+            commit_to: mark.index,
             applying: None,
+            apply_held: false,
+            apply_left: 0,
+            apply_bytes: 0,
+            time_wanted: false,
+            time_entry: (0, 0),
             leading: None,
             last_stamp: now_ms,
             stamp_term: 0,
+            last_read: 0,
             applied: mark,
             applied_stamp: now_ms,
             durable,
@@ -1140,6 +1279,62 @@ impl<T> Shard<T> {
     /// last entry applied that carried one.
     pub fn applied(&self) -> (SnapshotMark, u64) {
         (self.applied, self.applied_stamp)
+    }
+
+    /// The time of the store, in milliseconds since the Unix epoch: that
+    /// of the last entry handed out to be applied that carried one, or of
+    /// the snapshot the store was loaded from. It is the same on every
+    /// member after the same entry, and it is the time at which the owner
+    /// lets keys expire and runs whatever else depends on the store's
+    /// time, between the steps of two entries or after all of them.
+    pub fn applied_time(&self) -> u64 {
+        self.applied_stamp
+    }
+
+    /// The time a read sees that the owner runs now on this member as
+    /// the leader, in milliseconds since the Unix epoch, where `now_ms` is
+    /// this node's clock: not before the store's time, not before the
+    /// time of an entry this member has proposed, and not before the time
+    /// an earlier read was given. Entries proposed from here on carry
+    /// this time or a later one, so that a write does not see a key that
+    /// a read before it saw expired.
+    pub fn read_time(&mut self, now_ms: u64) -> u64 {
+        let time = now_ms
+            .max(self.last_stamp)
+            .max(self.last_read)
+            .max(self.applied_stamp);
+        self.last_read = time;
+        time
+    }
+
+    /// Number of entries of the log that are not applied here in full,
+    /// committed or not. See [`ShardConfig::max_backlog`].
+    pub fn backlog(&self) -> u64 {
+        self.group
+            .log()
+            .last_index()
+            .saturating_sub(self.applied.index)
+    }
+
+    /// Holds apply: from the next [`finish`](Self::finish) on, no
+    /// operation of a committed entry is handed out, also not the rest of
+    /// an entry that is applied in part, until
+    /// [`release_apply`](Self::release_apply). See
+    /// [the module](self#applying).
+    pub fn hold_apply(&mut self) {
+        self.apply_held = true;
+    }
+
+    /// Ends [`hold_apply`](Self::hold_apply). What waited is handed out
+    /// from the next [`finish`](Self::finish) on, which the owner calls
+    /// without waiting for anything else to happen.
+    pub fn release_apply(&mut self) {
+        self.apply_held = false;
+    }
+
+    /// `true` while the owner holds apply.
+    pub fn apply_held(&self) -> bool {
+        self.apply_held
     }
 
     /// The entry that the store is exactly at, once the steps of the last
@@ -1253,6 +1448,11 @@ impl<T> Shard<T> {
             self.refused.push((ticket, Refusal::TooLarge));
             return;
         }
+        if self.backlog() > self.config.max_backlog {
+            self.stats.writes_shed += 1;
+            self.refused.push((ticket, Refusal::TryAgain));
+            return;
+        }
         if self.entry_ops > 0 && self.entry.len() + request.len() > self.config.max_entry_bytes {
             let entry = std::mem::take(&mut self.entry);
             self.full.push((entry, self.entry_ops));
@@ -1267,6 +1467,35 @@ impl<T> Shard<T> {
         writer.command(request);
         self.entry_ops += 1;
         self.queue.push_write(ticket);
+    }
+
+    /// Asks for the store's time to move without a write: the next
+    /// [`finish`](Self::finish) proposes an entry that holds nothing but
+    /// its time, so that on a shard that gets no writes
+    /// [`applied_time`](Self::applied_time) moves on every member and
+    /// keys with a deadline expire. The owner decides when: say, while
+    /// the shard has such keys and its time is a second behind the
+    /// clock.
+    ///
+    /// Returns `false`, and nothing is proposed, if this member does not
+    /// take writes now, if a write is on its way that moves the time as
+    /// well (handed in in this iteration, or proposed and not applied),
+    /// if the last entry asked for in this way is not applied yet, or if
+    /// [`backlog`](Self::backlog) is above
+    /// [`ShardConfig::max_backlog`]. A `true` is given up in favour of a
+    /// write that is handed in before the iteration ends, and if the
+    /// clock given to `finish` is not ahead of the time of the last entry
+    /// proposed.
+    pub fn advance_time(&mut self) -> bool {
+        let (term, index) = self.time_entry;
+        let on_its_way = term == self.group.term() && index > self.applied.index;
+        let writes = self.entry_ops > 0 || !self.full.is_empty() || self.queue.undecided() > 0;
+        let taken = self.admits().is_ok()
+            && !on_its_way
+            && !writes
+            && self.backlog() <= self.config.max_backlog;
+        self.time_wanted |= taken;
+        taken
     }
 
     /// Takes a read. The ticket comes back as a [`Do::Read`] when the read
@@ -1578,6 +1807,8 @@ impl<T> Shard<T> {
         }
         out.wal_segment = self.segment;
         out.wal_offset = self.wal_len;
+        self.apply_left = self.config.apply_entries;
+        self.apply_bytes = 0;
         if self.stopped {
             // Nothing is written, sent or applied any more. The writes of
             // this iteration were never proposed; those that were may
@@ -1585,6 +1816,7 @@ impl<T> Shard<T> {
             self.entry.clear();
             self.entry_ops = 0;
             self.full.clear();
+            self.time_wanted = false;
             self.queue.abandon();
             self.take_rejected();
             out.rejected.append(&mut self.refused);
@@ -1620,6 +1852,11 @@ impl<T> Shard<T> {
                 out.remove_segments.extend(segments);
             }
             self.move_transfers(out);
+            // Whatever else keeps an entry back is waited for: a read
+            // index, the owner, a snapshot.
+            let waits = self.apply_held || self.empty || self.applying.is_some();
+            out.more = !waits && self.commit_to > self.applied.index;
+            self.stats.applies_cut += u64::from(out.more);
         }
         out.loads.append(&mut self.loads);
         self.take_rejected();
@@ -1665,6 +1902,7 @@ impl<T> Shard<T> {
         self.group.compact(keep);
         self.wal_len = out.wal.len() as u64;
         out.sync = true;
+        out.must_sync = true;
         let before = std::mem::take(&mut self.segments);
         self.removals
             .push_back(((self.segment, self.wal_len), before));
@@ -1708,7 +1946,9 @@ impl<T> Shard<T> {
         // A member that leads is not sent a snapshot, and nothing was
         // applied since the store was given up.
         self.applying = None;
-        self.committed.retain(|entry| entry.index > mark.index);
+        // The protocol hands out no committed entry together with a
+        // snapshot, and only entries behind it from here on.
+        self.commit_to = mark.index;
         self.queue.snapshot_installed(mark.term, mark.index);
         self.group.applied(mark.index);
         self.applied = mark;
@@ -1914,7 +2154,8 @@ impl<T> Shard<T> {
             self.full.push((entry, self.entry_ops));
             self.entry_ops = 0;
         }
-        if !self.full.is_empty() {
+        let time_only = std::mem::take(&mut self.time_wanted) && self.full.is_empty();
+        if time_only || !self.full.is_empty() {
             let term = self.group.term();
             if term != self.stamp_term {
                 // The first entry of a term: the log may hold entries of
@@ -1923,7 +2164,18 @@ impl<T> Shard<T> {
                 self.stamp_term = term;
                 self.last_stamp = self.last_stamp.max(self.last_time_in_log());
             }
-            let stamp = now_ms.max(self.last_stamp);
+            let stamp = now_ms.max(self.last_stamp).max(self.last_read);
+            if time_only && now_ms > self.last_stamp {
+                // No operation of a client is in it, so the queue is not
+                // told: no place in it is for this entry.
+                let mut entry = Vec::new();
+                EntryWriter::new(&mut entry, stamp).tick();
+                if let Ok(index) = self.group.propose(entry) {
+                    self.last_stamp = stamp;
+                    self.time_entry = (term, index);
+                    self.stats.time_entries += 1;
+                }
+            }
             for (mut entry, ops) in std::mem::take(&mut self.full) {
                 EntryWriter::resume(&mut entry).set_now_ms(stamp);
                 match self.group.propose(entry) {
@@ -2045,7 +2297,9 @@ impl<T> Shard<T> {
                 self.installed(mark);
             }
             self.send(ready.messages, out);
-            self.committed.extend(ready.committed);
+            if let Some(index) = ready.committed_to {
+                self.commit_to = self.commit_to.max(index);
+            }
             for read in ready.reads {
                 self.queue.read_confirmed(read.context, read.index);
             }
@@ -2063,10 +2317,14 @@ impl<T> Shard<T> {
             }
             self.last_ready = ready.number;
             out.sync |= ready.must_sync;
+            out.must_sync |= ready.sync_state;
+            // Entries wait for their sync unless the owner has chosen
+            // otherwise; a term, a vote and a snapshot always do.
+            let sync = ready.sync_state || (ready.must_sync && self.config.sync_entries);
             self.unpersisted.push_back(Unpersisted {
                 number: ready.number,
                 end: (self.segment, self.wal_len),
-                sync: ready.must_sync,
+                sync,
             });
         }
         any
@@ -2089,8 +2347,10 @@ impl<T> Shard<T> {
         true
     }
 
-    /// Hands out committed entries until none is left or the queue holds
-    /// the next operation back. Returns `false` if nothing was done.
+    /// Hands out committed entries until none is left, the queue holds
+    /// the next operation back, the owner holds apply, or this iteration
+    /// has handed out as many as one may. Returns `false` if nothing was
+    /// done.
     fn apply(&mut self, out: &mut Output<T>) -> Result<bool, Fatal> {
         if self.empty {
             // There is no store to apply to. What is committed meanwhile
@@ -2106,12 +2366,29 @@ impl<T> Shard<T> {
                     any = true;
                 }
             }
+            if self.apply_held {
+                return Ok(any);
+            }
             let mut entry = match self.applying.take() {
                 Some(entry) => entry,
                 None => {
-                    let Some(committed) = self.committed.pop_front() else {
+                    let index = self.applied.index + 1;
+                    // The first entry of an iteration goes whatever its size.
+                    let begun = self.apply_left < self.config.apply_entries;
+                    let full = begun && self.apply_bytes >= self.config.apply_bytes;
+                    let spent = self.apply_left == 0 || full;
+                    if index > self.commit_to || spent {
                         return Ok(any);
+                    }
+                    let stored = self.group.log().entry(index);
+                    let stored = stored.expect("an entry that is not applied is in the log");
+                    let committed = Committed {
+                        index,
+                        term: stored.term,
+                        data: stored.data.clone(),
                     };
+                    self.apply_left -= 1;
+                    self.apply_bytes += committed.data.len();
                     let mut ops = Vec::new();
                     let mut now_ms = self.applied_stamp;
                     // The entry a leader begins its term with is empty.
@@ -2145,6 +2422,13 @@ impl<T> Shard<T> {
             };
             let mut held = false;
             while entry.next < entry.ops.len() {
+                if entry.ops[entry.next].0 == OpKind::Tick {
+                    // Nothing to do to the store, and nothing a client
+                    // waits for: the queue has no place for it.
+                    entry.next += 1;
+                    any = true;
+                    continue;
+                }
                 match self.queue.next_op() {
                     Step::Read(ticket) => out.steps.push(Do::Read(ticket)),
                     Step::Apply(ticket) => {
@@ -2202,6 +2486,8 @@ impl<T> std::fmt::Debug for Shard<T> {
                 &self.durable.as_ref().map(|meta| meta.mark.index),
             )
             .field("empty", &self.empty)
+            .field("commit_to", &self.commit_to)
+            .field("apply_held", &self.apply_held)
             .field(
                 "loading",
                 &self.install.as_ref().map(|install| install.stage),

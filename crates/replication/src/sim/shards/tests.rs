@@ -16,7 +16,9 @@
 //! SIM_PRESET=chaos SIM_SEED=17 cargo test -p shardcoredb-replication -- --ignored one_seed --nocapture
 //! ```
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use super::*;
 use crate::commit::ClientError;
@@ -30,7 +32,9 @@ use crate::sim::world::{Config, Nemesis, Workload, World};
 use crate::sim::{Crash, Micros};
 use raft::protocompat::PbMessage;
 
+mod driving;
 mod faults;
+mod votes;
 
 const SECOND: Micros = 1_000_000;
 /// How long the faults of a run last.
@@ -49,7 +53,12 @@ fn node(fault: Fault) -> ShardNodeConfig {
 /// how many shards a node has, which of them the checks look at, whether
 /// a member takes requests as soon as it leads, how frames travel, and
 /// how much log a shard keeps: in three of four runs so little that it
-/// takes snapshots and a member that was away is caught up with one.
+/// takes snapshots and a member that was away is caught up with one. It
+/// also decides how the node drives its shards: how many entries it
+/// applies per iteration (in three of four runs a few), whether it holds
+/// apply now and then, how much may wait to be applied before writes are
+/// refused, whether it asks for entries of nothing but the time, and, in
+/// one run of four, that it syncs its log only now and then.
 fn node_of(seed: u64) -> ShardNodeConfig {
     let shards = [1, 3, 1, 2, 1][(seed % 5) as usize];
     ShardNodeConfig {
@@ -63,8 +72,30 @@ fn node_of(seed: u64) -> ShardNodeConfig {
         },
         snapshot_bytes: [1 << 30, 700, 6_000, 2_000][(seed / 2 % 4) as usize],
         keep_bytes: [0, 400, 3_000][(seed / 8 % 3) as usize],
+        apply_entries: [1, 1024, 3, 2][(seed % 4) as usize],
+        apply_bytes: [1 << 20, 0, 200][(seed / 4 % 3) as usize],
+        max_backlog: [4096, 6, 4096][((seed + 2) % 3) as usize],
+        hold_permille: [0, 150, 400][(seed % 3) as usize],
+        time_entries: !seed.is_multiple_of(4),
+        lazy_sync: seed % 4 == 2,
         ..ShardNodeConfig::default()
     }
+}
+
+/// The settings of a run of `preset` on `seed`. A node that syncs its
+/// log only now and then loses what it acknowledged when the power
+/// fails, and the group with it what it committed, so such a run has
+/// crashes of the process in the place of power losses; what a power
+/// loss leaves of such a node is looked at in `driving`.
+fn settings_of(preset: Preset, seed: u64) -> Settings {
+    let node = node_of(seed);
+    let mut settings = (preset.1)(seed, nodes_of(seed), node);
+    if let Some(nemesis) = &mut settings.nemesis
+        && node.lazy_sync
+    {
+        nemesis.power_loss = false;
+    }
+    settings
 }
 
 /// The group that the frames of a node with one shard are for.
@@ -230,6 +261,14 @@ struct Tally {
     holds: u64,
     policy_actions: u64,
     reconnects: u64,
+    /// Iterations that left entries to apply for the next, times apply
+    /// was held, writes refused for what waited to be applied, entries
+    /// of nothing but the time, and syncs of a log written earlier.
+    applies_cut: u64,
+    holds_begun: u64,
+    writes_shed: u64,
+    time_entries: u64,
+    late_syncs: u64,
     /// Snapshots that were kept and the log cut behind, snapshots sent
     /// in full, and stores loaded from one that arrived.
     compactions: u64,
@@ -262,6 +301,11 @@ impl Tally {
         self.holds += other.holds;
         self.policy_actions += other.policy_actions;
         self.reconnects += other.reconnects;
+        self.applies_cut += other.applies_cut;
+        self.holds_begun += other.holds_begun;
+        self.writes_shed += other.writes_shed;
+        self.time_entries += other.time_entries;
+        self.late_syncs += other.late_syncs;
         self.compactions += other.compactions;
         self.snapshots_sent += other.snapshots_sent;
         self.loads_done += other.loads_done;
@@ -291,11 +335,24 @@ fn counters(world: &World<ShardNode>) -> Counters {
 /// Runs the groups under the faults of `settings`, lets them come to
 /// rest, and checks everything: the safety properties of every shard at
 /// every step, convergence of every shard, that no request is left
-/// waiting, and the history of the clients.
+/// waiting, and the history of the clients. Of nodes that keep the rules
+/// about the log, on disks whose bits stay as written, every vote is
+/// looked for on the disk when it is said (see `votes`).
 fn run(seed: u64, settings: Settings) -> (World<ShardNode>, Result<Tally, Violation>) {
     let shards = settings.node.shards;
+    let sound = matches!(settings.node.fault, Fault::None | Fault::VoteBeforeSync);
+    let flips = settings.nemesis.is_some_and(|nemesis| nemesis.corruption);
     let mut world: World<ShardNode> = World::new(seed, settings);
-    let checkers = ShardCheckers::watch(&mut world, shards);
+    let checkers = Rc::new(RefCell::new(ShardCheckers::new(world.nodes(), shards)));
+    let watching = Rc::clone(&checkers);
+    let mut votes = votes::Votes::new(world.nodes(), shards);
+    world.watch(move |world| {
+        watching.borrow_mut().observe(world)?;
+        if sound && !flips {
+            votes.observe(world)?;
+        }
+        Ok(())
+    });
     let result = finish(&mut world).and_then(|tally| {
         ShardCheckers::come_to_rest(&checkers, &mut world, 5 * SECOND)?;
         Ok(tally)
@@ -403,6 +460,11 @@ fn finish(world: &mut World<ShardNode>) -> Result<Tally, Violation> {
             .policy_actions
             .max(after.shards.policy_actions),
         reconnects: before.reconnects.max(after.reconnects),
+        applies_cut: before.shards.applies_cut.max(after.shards.applies_cut),
+        holds_begun: before.holds_begun.max(after.holds_begun),
+        writes_shed: before.shards.writes_shed.max(after.shards.writes_shed),
+        time_entries: before.shards.time_entries.max(after.shards.time_entries),
+        late_syncs: before.late_syncs.max(after.late_syncs),
         compactions: before.shards.compactions.max(after.shards.compactions),
         snapshots_sent: before
             .shards
@@ -428,7 +490,7 @@ fn sweep(preset: Preset, seeds: std::ops::Range<u64>) -> Tally {
     let mut tally = Tally::default();
     for seed in seeds {
         let nodes = nodes_of(seed);
-        match run(seed, settings(seed, nodes, node_of(seed))).1 {
+        match run(seed, settings_of((name, settings), seed)).1 {
             Ok(one) => tally.add(one),
             Err(violation) => panic!(
                 "preset {name}, seed {seed}, {nodes} nodes, {:?}: {violation}",
@@ -485,6 +547,10 @@ fn every_preset_violates_nothing() {
     assert!(all.early_reads > 0, "{all:?}");
     // Leaders of shards were moved to where the first shard's leader is.
     assert!(all.policy_actions > 0, "{all:?}");
+    // Entries were applied over several iterations and held back, the
+    // time moved without a write, and logs were synced late.
+    assert!(all.applies_cut > 0 && all.holds_begun > 0, "{all:?}");
+    assert!(all.time_entries > 0 && all.late_syncs > 0, "{all:?}");
 }
 
 fn seeds_from_env() -> std::ops::Range<u64> {
@@ -514,14 +580,14 @@ fn one_seed() {
         .expect("SIM_SEED")
         .parse()
         .unwrap();
-    let (_, settings) = PRESETS
+    let preset = PRESETS
         .into_iter()
         .chain([faults::CORRUPTION])
         .find(|preset| preset.0 == name)
         .expect("a preset");
     let settings = Config {
         record_trace: true,
-        ..settings(seed, nodes_of(seed), node_of(seed))
+        ..settings_of(preset, seed)
     };
     let (world, result) = run(seed, settings);
     let trace = world.trace();
@@ -543,7 +609,7 @@ fn the_same_seed_gives_the_same_run() {
     let trace = |seed: u64| {
         let settings = Config {
             record_trace: true,
-            ..chaos(seed, 3, node_of(seed))
+            ..settings_of(CHAOS, seed)
         };
         let mut world: World<ShardNode> = World::new(seed, settings);
         world.run_for(10 * SECOND).unwrap();
@@ -1100,9 +1166,11 @@ fn caught(fault: Fault, preset: Preset, seeds: u64) -> (u64, Result<Violation, S
             | Fault::AckCoveredWrite
             | Fault::ReadWhileLoading
     );
+    let lazy_sync = fault == Fault::VoteBeforeSync;
     let config = |fault| ShardNodeConfig {
         admit_early: true,
         snapshot_bytes: if small { 400 } else { 1 << 30 },
+        lazy_sync,
         fault,
         ..ShardNodeConfig::default()
     };
