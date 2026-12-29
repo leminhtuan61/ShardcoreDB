@@ -24,10 +24,13 @@ use crate::group::Message;
 use crate::peer::{Frame, FrameKind, HELLO_LEN, Hello, encode_frame};
 use crate::sim::check::{Kind, Violation};
 use crate::sim::disk::{Disk, DiskConfig};
+use crate::sim::every_shard::ShardCheckers;
 use crate::sim::net::NetConfig;
 use crate::sim::world::{Config, Nemesis, Workload, World};
 use crate::sim::{Crash, Micros};
 use raft::protocompat::PbMessage;
+
+mod faults;
 
 const SECOND: Micros = 1_000_000;
 /// How long the faults of a run last.
@@ -168,7 +171,7 @@ fn chaos(seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
 
 type Preset = (&'static str, fn(u64, usize, ShardNodeConfig) -> Settings);
 
-const PRESETS: [Preset; 7] = [
+const PRESETS: [Preset; 8] = [
     ("quiet", quiet),
     ("lossy", lossy),
     ("partitions", partitions),
@@ -176,6 +179,7 @@ const PRESETS: [Preset; 7] = [
     ("power", power),
     ("time", time),
     ("chaos", chaos),
+    faults::DISK_ERRORS,
 ];
 
 /// What a run that violated nothing did.
@@ -231,12 +235,17 @@ fn counters(world: &World<ShardNode>) -> Counters {
 }
 
 /// Runs the groups under the faults of `settings`, lets them come to
-/// rest, and checks everything: the safety properties at every step,
-/// convergence, that no request is left waiting, and the history of the
-/// clients.
+/// rest, and checks everything: the safety properties of every shard at
+/// every step, convergence of every shard, that no request is left
+/// waiting, and the history of the clients.
 fn run(seed: u64, settings: Settings) -> (World<ShardNode>, Result<Tally, Violation>) {
+    let shards = settings.node.shards;
     let mut world: World<ShardNode> = World::new(seed, settings);
-    let result = finish(&mut world);
+    let checkers = ShardCheckers::watch(&mut world, shards);
+    let result = finish(&mut world).and_then(|tally| {
+        ShardCheckers::come_to_rest(&checkers, &mut world, 5 * SECOND)?;
+        Ok(tally)
+    });
     (world, result)
 }
 
@@ -423,6 +432,7 @@ fn one_seed() {
         .unwrap();
     let (_, settings) = PRESETS
         .into_iter()
+        .chain([faults::CORRUPTION])
         .find(|preset| preset.0 == name)
         .expect("a preset");
     let settings = Config {

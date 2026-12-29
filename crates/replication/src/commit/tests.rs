@@ -672,6 +672,37 @@ fn a_snapshot_leaves_the_writes_it_covers_unknown() {
 }
 
 #[test]
+fn a_queue_that_is_abandoned_gives_every_operation_back() {
+    let mut queue = CommitQueue::new(0);
+    for ticket in ["w1", "w2", "w3"] {
+        queue.push_write(ticket);
+    }
+    queue.proposed(1, 1, 2);
+    queue.proposed(1, 2, 1);
+    queue.push_read("r1");
+    queue.seal_reads().unwrap();
+    queue.push_write("w4");
+    queue.push_read("r2");
+    // The first entry is half applied.
+    queue.begin_entry(1, 1);
+    assert_eq!(queue.next_op(), Step::Apply(Some("w1")));
+
+    queue.abandon();
+    assert_eq!(
+        rejected(&mut queue),
+        [
+            ("r1", Rejection::ReadAbandoned),
+            ("w4", Rejection::NotProposed),
+            ("r2", Rejection::ReadAbandoned),
+            ("w2", Rejection::Unknown),
+            ("w3", Rejection::Unknown),
+        ]
+    );
+    assert!(queue.is_empty());
+    assert_eq!(queue.undecided(), 0);
+}
+
+#[test]
 fn rejections_map_to_client_errors() {
     use ClientError::{ReadOnly, TryAgain};
     for (rejection, leader_known, error) in [

@@ -15,6 +15,7 @@
 //! | The tick interval has passed | [`tick`](Shard::tick) |
 //! | A frame arrived from another node | [`frame`](Shard::frame), or bytes through [`Links`] |
 //! | Bytes of the write-ahead log reached the file, or the disk | [`wal_written`](Shard::wal_written), [`wal_synced`](Shard::wal_synced) |
+//! | A write or a sync of the write-ahead log failed | [`wal_failed`](Shard::wal_failed) |
 //!
 //! Once per iteration of its loop, after it has reported everything that
 //! happened, the owner calls [`finish`](Shard::finish), which fills an
@@ -72,6 +73,18 @@
 //! records are safe (an acknowledgement, a vote) is held back until then
 //! and leaves with the [`Output`] of the iteration in which the report
 //! arrived.
+//!
+//! A write that fails or ends early, or a sync that fails, leaves a file
+//! of which the shard no longer knows what it holds. The owner reports it
+//! with [`Shard::wal_failed`], and **the shard stops for good**: it takes
+//! no frame, no tick, no operation and no report about the file, so that a
+//! later sync that succeeds does not vouch for bytes that are not there.
+//! Nothing was acknowledged for the records that failed, because nothing
+//! is before their sync is reported, and nothing will be. The next
+//! [`finish`](Shard::finish) hands back the operations that waited
+//! ([`Output::rejected`]) and nothing else. The owner then gives the shard
+//! up and opens it again from what the file holds, where the records that
+//! did not make it are cut off like any other torn tail.
 //!
 //! # Snapshots and compaction
 //!
@@ -494,6 +507,8 @@ pub struct Shard<T> {
     /// The time of the entry applied last.
     applied_stamp: u64,
     failed: Option<Fatal>,
+    /// The owner reported that the log file failed.
+    stopped: bool,
     stats: Stats,
 }
 
@@ -576,6 +591,7 @@ impl<T> Shard<T> {
             last_stamp: 0,
             applied_stamp: 0,
             failed: None,
+            stopped: false,
             stats: Stats::default(),
         };
         Ok((shard, start))
@@ -601,9 +617,15 @@ impl<T> Shard<T> {
         self.started
     }
 
+    /// `true` once [`wal_failed`](Self::wal_failed) was reported: the shard
+    /// does nothing any more.
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
     /// What a client with a key of this shard is told on this node.
     pub fn status(&self) -> ShardStatus {
-        if self.started {
+        if self.started && !self.stopped {
             crate::node::status(&self.group)
         } else {
             ShardStatus::NoLeader
@@ -681,7 +703,7 @@ impl<T> Shard<T> {
     /// know of each other; the shard publishes its state there and does
     /// what the leadership policy asks of it.
     pub fn tick(&mut self, view: &NodeView) {
-        if !self.started {
+        if !self.started || self.stopped {
             return;
         }
         self.group.tick();
@@ -693,8 +715,9 @@ impl<T> Shard<T> {
     /// A frame arrived from another node on a connection whose handshake
     /// was accepted. `group` is the shard the frame names.
     pub fn frame(&mut self, kind: FrameKind, group: u32, payload: &[u8]) {
-        if !self.started {
-            // A member that has not started hears nothing.
+        if !self.started || self.stopped {
+            // A member that has not started, or has stopped, hears
+            // nothing.
             return;
         }
         // The frames of a snapshot would be taken here.
@@ -714,16 +737,32 @@ impl<T> Shard<T> {
     /// The log file is written up to `offset`: what it held at the start
     /// and every [`Output::wal`] before that offset.
     pub fn wal_written(&mut self, offset: u64) {
+        if self.stopped {
+            return;
+        }
         self.written = self.written.max(offset);
     }
 
     /// The log file is synced up to `offset`, and so also written.
     pub fn wal_synced(&mut self, offset: u64) {
+        if self.stopped {
+            return;
+        }
         self.synced = self.synced.max(offset);
         self.written = self.written.max(offset);
         if self.synced >= self.start {
             self.started = true;
         }
+    }
+
+    /// A write of the log file failed or ended early, or a sync of it
+    /// failed: any of what [`Start`] asked for, or of an
+    /// [`Output::wal`]. The shard stops for good; see the
+    /// [module](self#the-write-ahead-log). Reports about the file that
+    /// come after this one, of operations that were on their way, are not
+    /// taken.
+    pub fn wal_failed(&mut self) {
+        self.stopped = true;
     }
 
     /// Ends an iteration: proposes the writes and asks for the read index
@@ -739,6 +778,18 @@ impl<T> Shard<T> {
             return Err(fatal);
         }
         out.wal_offset = self.wal_len;
+        if self.stopped {
+            // Nothing is written, sent or applied any more. The writes of
+            // this iteration were never proposed; those that were may
+            // still be committed by the other members.
+            self.entry.clear();
+            self.entry_ops = 0;
+            self.full.clear();
+            self.queue.abandon();
+            self.take_rejected();
+            out.rejected.append(&mut self.refused);
+            return Ok(());
+        }
         self.propose(now_ms);
         if self.started {
             loop {
@@ -994,6 +1045,7 @@ impl<T> std::fmt::Debug for Shard<T> {
         f.debug_struct("Shard")
             .field("shard", &self.config.shard)
             .field("started", &self.started)
+            .field("stopped", &self.stopped)
             .field("role", &self.group.role())
             .field("term", &self.group.term())
             .field("commit", &self.group.commit_index())

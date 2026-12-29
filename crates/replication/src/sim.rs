@@ -10,8 +10,10 @@
 //!   can jump.
 //! * [`disk`]: every node has files with a synced part and an unsynced
 //!   part. Writes and syncs complete later; a power loss keeps the synced
-//!   part and some beginning of the rest, possibly cut inside a write;
-//!   writes and syncs can fail, and a bit can flip.
+//!   part and some beginning of the rest, possibly cut inside a write, and
+//!   undoes renames and removals that the directory was not synced after;
+//!   writes, syncs and reads can fail, a write can end early, and a bit
+//!   can flip.
 //! * [`net`]: messages between nodes are delayed, lost, duplicated and
 //!   overtaken; links are cut in one or both directions, reset and healed.
 //! * [`world`]: the scheduler. It keeps the pending events (timer ticks,
@@ -26,6 +28,8 @@
 //! * [`shards`]: the shards of a node as the server will drive them
 //!   ([`Shard`](crate::shard::Shard)) as a node of the simulation, with
 //!   clients.
+//! * [`every_shard`]: the checks of [`check`] for every log of a node that
+//!   has one per shard.
 //! * [`history`]: the requests of clients and their replies, and whether
 //!   the replies are those of a store that took one request at a time.
 //!
@@ -85,6 +89,7 @@
 pub mod check;
 pub mod clock;
 pub mod disk;
+pub mod every_shard;
 pub mod history;
 pub mod net;
 pub mod rng;
@@ -278,6 +283,19 @@ impl<M> Output<M> {
     pub fn remove(&mut self, token: u64, file: &str) {
         let file = file.to_owned();
         self.disk.push((token, DiskOp::Remove { file }));
+    }
+
+    /// Starts giving the file `from` the name `to`, in the place of a file
+    /// that has that name.
+    pub fn rename(&mut self, token: u64, from: &str, to: &str) {
+        let (from, to) = (from.to_owned(), to.to_owned());
+        self.disk.push((token, DiskOp::Rename { from, to }));
+    }
+
+    /// Starts a sync of the directory: when it completes, the renames and
+    /// removals before it survive a power loss.
+    pub fn sync_dir(&mut self, token: u64) {
+        self.disk.push((token, DiskOp::SyncDir));
     }
 
     /// Reports that the node's state machine has applied the entry
