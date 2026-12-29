@@ -29,6 +29,20 @@ across a restart: acknowledged writes survive `SIGKILL` under load, a log cut at
 its last record loses that record only, a log damaged in a part that had been synced is
 refused with the file and the offset, a log that cannot be written stops the server, and
 a data directory of other settings is refused.
+`crates/shardcoredb/tests/replicated_snapshots.rs` holds those of its snapshots: a write
+load of a hundred segments keeps the log files and the resident memory bounded; a server
+that ends in the middle of a snapshot, between the rename of the file and the sync of its
+directory, or at any file operation of cutting the log and removing its old files has
+every acknowledged write after a restart and goes on from there; a restart executes the
+log behind the last snapshot and no more; a snapshot under load does not stop the thread
+(the longest iteration of its loop is measured), also when it has more to write than the
+disk takes, which holds the log back and never the thread; and `BGSAVE`, `SAVE` and
+`LASTSAVE`. For the kills the server ends itself: started with
+`SHARDCOREDB_KILL_AT=<place>[:<n>]` in its environment it sends itself `SIGKILL` the `n`th
+time it is about to start the file operation of that name (`snapshot-syncdir`,
+`log-cut-write`, `log-remove-remove`, ...; see `crates/shardcoredb/src/killpoint.rs`). A
+signal from outside does not hit the moment between two file operations on purpose. The
+variable has no effect unless it is set, and is not an option of the server.
 
 The workspace builds everywhere, but the server and its integration tests need Linux. On
 other hosts `make check` covers only the portable parts; run the full set in the development

@@ -51,9 +51,26 @@
 //!   refused ([`Refused::NoSlot`]) and asks again later, with the mark it
 //!   has then.
 //!
-//! Nothing in the server calls this yet.
+//!
+//! # The owner of the shard
+//!
+//! The thread's loop decides when a snapshot begins: when the shard's log
+//! has grown long enough, and when `BGSAVE` or `SAVE` asks every shard for
+//! one. The latter reaches the shard as it reaches the shard of a server
+//! that stands alone, and is only kept here until the loop takes note of it
+//! ([`Shard::take_snapshot_request`]): the snapshot has to begin at the end
+//! of a log entry, which the loop knows and the shard does not.
+//!
+//! **The thread never waits for the disk.** A server that stands alone
+//! makes an operation wait when the changes copied for the snapshot pile up
+//! faster than the disk takes them. The thread of a replicated shard has a
+//! log to write and other nodes to answer, so it must not: its loop asks
+//! how much is waiting ([`Shard::snapshot_backlog`]) and stops applying
+//! log entries while that is over the limit, which is what copies the
+//! changes. The expiry sweep and the log cleaner, which change the store
+//! as well, do nothing during that time.
 
-#![cfg_attr(not(test), allow(dead_code))]
+#![cfg_attr(not(feature = "replication"), allow(dead_code))]
 
 use std::io;
 
@@ -114,6 +131,9 @@ pub(super) struct Own {
     clearing: bool,
     /// How the last snapshot ended, until the caller takes it.
     ended: Option<Result<Written, Failed>>,
+    /// The generation of a snapshot of every shard (`BGSAVE`, `SAVE`) that
+    /// this shard was asked to take part in, until the owner takes it.
+    asked: Option<u64>,
 }
 
 impl Own {
@@ -135,14 +155,77 @@ impl Shard {
     /// are removed once a newer snapshot is durable; `slots` is shared by
     /// the shards of the node.
     pub fn snapshot_on_its_own(&mut self, slots: SnapshotSlots, files: Vec<String>) {
-        self.own = Some(Own {
+        self.own = Some(Box::new(Own {
             slots,
             files,
             writing: None,
             error: None,
             clearing: false,
             ended: None,
-        });
+            asked: None,
+        }));
+    }
+
+    /// `true` while the shard writes a snapshot of its own.
+    pub fn own_snapshot_writing(&self) -> bool {
+        self.own.as_deref().is_some_and(Own::is_writing)
+    }
+
+    /// Keeps the request to take part in the snapshot of every shard with
+    /// this generation, if this is a shard that snapshots on its own;
+    /// `false` if it is not.
+    pub(super) fn ask_own_snapshot(&mut self, generation: u64) -> bool {
+        match &mut self.own {
+            Some(own) => {
+                own.asked = Some(generation);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The generation of the snapshot of every shard that this shard was
+    /// asked to take part in, once. The owner begins a snapshot at the next
+    /// end of a log entry and reports how it ended under this generation
+    /// ([`Dispatcher::shard_saved`](crate::dispatch::Dispatcher::shard_saved)).
+    pub fn take_snapshot_request(&mut self) -> Option<u64> {
+        self.own.as_mut()?.asked.take()
+    }
+
+    /// The bytes of the snapshot being written that wait for the disk
+    /// (blocks queued behind the write in the kernel, and what the engine
+    /// has in its buffer), and the limit they are to stay under; `None` if
+    /// no snapshot is being written. See *The owner of the shard* in the
+    /// [module](self) documentation.
+    pub fn snapshot_backlog(&self) -> Option<(usize, usize)> {
+        let saving = self.saving.as_ref()?;
+        let waiting = saving.queued + self.engine.snapshot_buffered();
+        Some((waiting, saving.backlog_limit))
+    }
+
+    /// `true` while a shard that snapshots on its own has more waiting for
+    /// the disk than it may: nothing that changes the store is to run.
+    pub(super) fn own_backlog_over(&self) -> bool {
+        self.own.is_some()
+            && self
+                .snapshot_backlog()
+                .is_some_and(|(waiting, limit)| waiting > limit)
+    }
+
+    /// Names the file operation that the snapshot job of a shard that
+    /// snapshots on its own starts next; see
+    /// [`killpoint`](crate::killpoint).
+    pub(super) fn own_kill_point(&self) {
+        if !crate::killpoint::armed() || self.own.is_none() {
+            return;
+        }
+        let job = &self.jobs[JOB_SHARD];
+        if job.current.is_none()
+            && job.error.is_none()
+            && let Some(step) = job.steps.front()
+        {
+            crate::killpoint::reached(&format!("snapshot-{}", step.name()));
+        }
     }
 
     /// Starts a snapshot of the shard as it is now, which is the state
@@ -277,9 +360,9 @@ mod tests {
     use shardcoredb_storage::{Engine, KeyExpiry, SetCondition, SetExpiry, SetOptions, ShardStore};
 
     use super::*;
-    use crate::dispatch::{SHARD_LAYOUT, ServerStore, shard_of};
+    use crate::dispatch::{FinishedSave, SHARD_LAYOUT, ServerStore, shard_of};
     use crate::filejob::OP_FILE;
-    use crate::persist::SnapshotDir;
+    use crate::persist::{JOB_COMMIT, SnapshotDir};
     use crate::shardsnap::{Restored, recover_engine, shard_dir_name};
     use crate::snapshot::{
         LastIncluded, REPLICATED_FORMAT_VERSION, ShardSummary, SnapshotError, read_shard_file,
@@ -1131,6 +1214,153 @@ mod tests {
         assert_eq!(again.passed_over[0].path(), blocker);
         assert_eq!(again.snapshot.as_ref().unwrap().mark, mark(10));
         assert_holds(&mut again.shard, &first, mark(10).applied_ms);
+    }
+
+    /// Keys of shard `id` with values large enough that a few thousand
+    /// changes copy more for a snapshot than the backlog limit.
+    fn fill_large(shard: &mut Shard, count: usize) -> Image {
+        let mut image = Image::new();
+        for (i, key) in keys(shard.id, "large", count).iter().enumerate() {
+            let value = vec![b'a' + (i % 26) as u8; 2_000];
+            put(shard, &mut image, key, &value, None, APPLIED);
+        }
+        image
+    }
+
+    #[test]
+    fn a_disk_that_does_not_keep_up_never_makes_the_thread_wait() {
+        let data = TempDir::new("backlog");
+        let slots = SnapshotSlots::default();
+
+        // What a shard of a server that stands alone does when the changes
+        // copy keys faster than the disk takes them: the operation waits.
+        // Here the disk takes nothing unless it is waited for.
+        let dir = Arc::new(SnapshotDir::open(&data.0.join("alone")).unwrap());
+        let ring = IoUring::new(8).unwrap();
+        let mut alone = Shard::new(Engine::new(), ring, 0, SHARDS, Some(dir));
+        let image = fill_large(&mut alone, 12_000);
+        alone.begin_snapshot(1, APPLIED);
+        for key in image.keys() {
+            alone
+                .set(key, b"changed", SetOptions::default(), APPLIED + 1)
+                .unwrap();
+        }
+        assert!(
+            alone.snapshot_waits() > 0,
+            "the scenario makes a shard wait"
+        );
+        drop(alone);
+
+        // The same on a replicated shard: no operation waits, whatever
+        // piles up, and the shard says how much does.
+        let mut started = start(&data.0, 0, &slots);
+        let shard = &mut started.shard;
+        let at_mark = fill_large(shard, 12_000);
+        assert_eq!(shard.snapshot_backlog(), None);
+        let mark = mark(7);
+        shard.begin_own_snapshot(mark.clone()).unwrap();
+        let (waiting, limit) = shard.snapshot_backlog().unwrap();
+        assert!(waiting <= limit && !shard.own_backlog_over());
+        let mut now_holds = at_mark.clone();
+        for key in at_mark.keys() {
+            put(shard, &mut now_holds, key, b"changed", None, APPLIED + 1);
+        }
+        assert_eq!(shard.snapshot_waits(), 0);
+        let (waiting, limit) = shard.snapshot_backlog().unwrap();
+        assert!(
+            waiting > limit,
+            "{waiting} bytes wait, the limit is {limit}"
+        );
+        assert!(shard.own_backlog_over());
+        // Nothing of it has reached the kernel: the thread never entered it.
+        assert!(matches!(
+            shard.jobs[JOB_SHARD].current,
+            Some(Step::Create(_))
+        ));
+
+        // While that lasts, the sweep and the cleaner leave the store
+        // alone: a key they removed would be copied first.
+        let expired = keys(0, "expired", 50);
+        for key in &expired {
+            put(
+                shard,
+                &mut now_holds,
+                key,
+                b"v",
+                Some(APPLIED + 2),
+                APPLIED + 1,
+            );
+        }
+        let len = shard.len();
+        assert_eq!(shard.sweep(1 << 20, APPLIED + 10).removed, 0);
+        assert!(!shard.clean(1 << 20, APPLIED + 10));
+        assert_eq!(shard.len(), len);
+
+        // The disk catches up. The backlog falls under the limit long
+        // before the file is complete, and the sweep goes on.
+        let mut relieved = false;
+        let written = loop {
+            tick(shard);
+            if let Some(ended) = shard.take_own_snapshot() {
+                settle(shard);
+                break ended.unwrap();
+            }
+            relieved |= shard
+                .snapshot_backlog()
+                .is_some_and(|(waiting, limit)| waiting <= limit / 2);
+            pump(shard, go);
+        };
+        assert!(relieved);
+        assert_eq!(shard.snapshot_backlog(), None);
+        assert_eq!(shard.snapshot_waits(), 0);
+        assert_eq!(shard.sweep(1 << 20, APPLIED + 10).removed, 50);
+        // The file is the state at the mark all the same.
+        assert_eq!(written.mark, mark);
+        let (_, in_file) = read(&shard_dir(&data.0, 0).join(&written.name));
+        assert!(in_file == at_mark, "the image is not the state at the mark");
+    }
+
+    #[test]
+    fn a_snapshot_of_every_shard_is_kept_for_the_owner_and_needs_no_manifest() {
+        let data = TempDir::new("asked");
+        let slots = SnapshotSlots::default();
+        let mut started = start(&data.0, 0, &slots);
+        let shard = &mut started.shard;
+        fill(shard, "k", 100, APPLIED);
+
+        // `BGSAVE` reaches the store of every thread like this. A
+        // replicated shard does not begin a file: its owner knows where a
+        // log entry ends.
+        assert_eq!(shard.take_snapshot_request(), None);
+        shard.begin_snapshot(4, APPLIED);
+        assert!(shard.saving.is_none() && !shard.engine.snapshot_active());
+        assert!(!shard.busy());
+        assert_eq!(shard.take_snapshot_request(), Some(4));
+        assert_eq!(shard.take_snapshot_request(), None);
+
+        // When every shard has reported, the thread that was asked has
+        // nothing to write: the files are committed.
+        let file = |records| ShardFile { len: 1, records };
+        shard.begin_commit(
+            FinishedSave {
+                generation: 4,
+                started_ms: APPLIED,
+                files: Some(vec![file(100), file(0), file(7), file(1)]),
+            },
+            None,
+        );
+        assert!(shard.jobs[JOB_COMMIT].is_idle());
+        assert_eq!(shard.take_committed(), Some(Some(108)));
+        shard.begin_commit(
+            FinishedSave {
+                generation: 5,
+                started_ms: APPLIED,
+                files: None,
+            },
+            Some((4, SHARDS)),
+        );
+        assert_eq!(shard.take_committed(), Some(None));
+        assert_eq!(names(&data.0, 0), Vec::<String>::new());
     }
 
     #[test]

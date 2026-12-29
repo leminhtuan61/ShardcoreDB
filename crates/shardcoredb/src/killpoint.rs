@@ -1,0 +1,83 @@
+//! Places at which a test has the server end as if it had been killed.
+//!
+//! What a snapshot and the cutting of a log promise is about the moments
+//! between two file operations: a snapshot file that has its name and whose
+//! directory is not synced yet, a new log segment that exists while the old
+//! ones do too. A signal sent from outside does not hit such a moment on
+//! purpose. So the code that starts those file operations names the place
+//! it is at ([`reached`]) before each of them, and a server started with
+//!
+//! ```text
+//! SHARDCOREDB_KILL_AT=<place>[:<n>]
+//! ```
+//!
+//! in its environment sends itself `SIGKILL` when the place is reached for
+//! the `n`th time (the first, without `n`), on whichever thread gets there:
+//! the operation named is never started, and nothing else of the process
+//! runs either. Without the variable this does nothing; the variable is
+//! read once.
+//!
+//! The places are named `<what>-<operation>`:
+//!
+//! * `snapshot-create`, `snapshot-write`, `snapshot-sync`, `snapshot-rename`,
+//!   `snapshot-syncdir` and `snapshot-remove`: the file operations of a
+//!   snapshot of a replicated shard, the last being the removal of the
+//!   files before it;
+//! * `log-cut-<operation>`: those that begin a new segment of a shard's log
+//!   behind a snapshot (`syncdata` of the segment before, `create`,
+//!   `fallocate`, `write`, `sync`, `syncdir`);
+//! * `log-remove-<operation>`: those that remove the segments before it
+//!   (`remove`, `syncdir`);
+//! * `log-append-<operation>` and `log-start-<operation>`: the others of
+//!   the log.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct Armed {
+    place: String,
+    /// How many more times the place is reached before the process ends.
+    left: AtomicU64,
+}
+
+fn armed_at() -> Option<&'static Armed> {
+    static ARMED: OnceLock<Option<Armed>> = OnceLock::new();
+    ARMED
+        .get_or_init(|| {
+            let value = std::env::var("SHARDCOREDB_KILL_AT").ok()?;
+            let (place, times) = match value.split_once(':') {
+                Some((place, times)) => (place, times.parse().ok()?),
+                None => (value.as_str(), 1),
+            };
+            Some(Armed {
+                place: place.to_owned(),
+                left: AtomicU64::new(times),
+            })
+        })
+        .as_ref()
+}
+
+/// `true` if the server was started with a place to end at: only then is
+/// it worth putting the name of a place together.
+pub(crate) fn armed() -> bool {
+    armed_at().is_some()
+}
+
+/// The server is at `place`. Does not return if this is where it ends.
+pub(crate) fn reached(place: &str) {
+    let Some(armed) = armed_at() else {
+        return;
+    };
+    if armed.place == place && armed.left.fetch_sub(1, Ordering::SeqCst) == 1 {
+        // SAFETY: no pointers; the signal goes to this process, which does
+        // not handle it.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGKILL);
+        }
+        // The signal ends the process before or shortly after `kill`
+        // returns; nothing of it may run on.
+        loop {
+            std::thread::park();
+        }
+    }
+}

@@ -55,11 +55,11 @@ Options:
 
 Replication (a single node for now: --peers names this node alone, and the
 server then keeps every shard in a log in the data directory, answers a write
-once the log is synced, and restores the shards from the logs when it starts.
-With more nodes in --peers the server checks these options and the data
-directory, and then refuses to run. A build without the 'replication' feature
-refuses --peers without checking. BGSAVE and SAVE answer with an error, and
---max-memory cannot be used with --peers yet):
+once the log is synced, snapshots each shard on its own to cut its log short,
+and restores the shards from their snapshots and logs when it starts. With
+more nodes in --peers the server checks these options and the data directory,
+and then refuses to run. A build without the 'replication' feature refuses
+--peers without checking. --max-memory cannot be used with --peers yet):
       --peers <ID>=<HOST>:<PORT>,...
                                  Every node of the cluster, this one included, each
                                  with the first port of its peer port range: thread i
@@ -80,8 +80,8 @@ refuses --peers without checking. BGSAVE and SAVE answer with an error, and
       --raft-heartbeat-ticks <N> Ticks between the heartbeats of a leader [default: 1]
       --raft-snapshot-bytes <BYTES>
                                  Bytes of log after which a shard writes a snapshot
-                                 [default: chosen by the server]. Without effect yet:
-                                 no snapshots are taken
+                                 and cuts its log short behind it; BGSAVE and SAVE ask
+                                 every shard for one at once [default: 67108864]
 
   -h, --help                     Print this help
   -V, --version                  Print the version

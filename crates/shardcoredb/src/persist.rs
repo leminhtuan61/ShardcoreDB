@@ -66,7 +66,9 @@
 //!   clients in one go.
 //!
 //! So the memory a snapshot needs is what the writes copied while the disk
-//! was busy, plus about two buffers. Only if writes copy keys faster than
+//! was busy, plus about two buffers. (What follows is a shard of a server
+//! that stands alone; the thread of a replicated shard never waits, see
+//! [`replicated`].) Only if writes copy keys faster than
 //! the disk takes them for long enough that the queued and buffered bytes
 //! exceed the *backlog limit* (a 32nd of the store's memory when the
 //! snapshot began, and at least [`MIN_BACKLOG`]) does an operation wait,
@@ -108,7 +110,7 @@ use crate::snapshot::{
     shard_file_name,
 };
 
-mod replicated;
+pub(crate) mod replicated;
 
 #[cfg(feature = "replication")]
 use crate::walfile::{Closed, WalFile};
@@ -286,8 +288,9 @@ pub(crate) struct Shard {
     /// See [`note_iteration`](Self::note_iteration).
     idle: bool,
     /// What a shard that snapshots on its own keeps for that; `None` on a
-    /// server that stands alone.
-    own: Option<replicated::Own>,
+    /// server that stands alone. Boxed: a shard that stands alone does not
+    /// pay for it.
+    own: Option<Box<replicated::Own>>,
     /// The files of the shard's log, if the shard is replicated. Boxed:
     /// its request in the kernel points into it.
     #[cfg(feature = "replication")]
@@ -395,6 +398,9 @@ impl Shard {
         let Some(dir) = self.dir.as_ref().map(|dir| dir.fd()) else {
             return;
         };
+        if which == JOB_SHARD {
+            self.own_kill_point();
+        }
         let Some(entry) = self.jobs.next_entry(which, dir) else {
             return;
         };
@@ -534,7 +540,7 @@ impl Shard {
             job.steps.push_back(Step::Sync);
             job.steps
                 .push_back(Step::Rename(c_name(&tmp), c_name(&saving.name)));
-            if self.own.as_ref().is_some_and(replicated::Own::is_writing) {
+            if self.own.as_deref().is_some_and(replicated::Own::is_writing) {
                 // No manifest commits this file: the shard is done with it
                 // when its own rename is durable.
                 job.steps.push_back(Step::SyncDir);
@@ -597,10 +603,15 @@ impl Shard {
         }
         self.flush(false);
         self.start_next(JOB_SHARD);
-        if self
-            .saving
-            .as_ref()
-            .is_some_and(|saving| saving.queued > saving.backlog_limit)
+        // A replicated shard never waits here: its thread has a log to
+        // write and other nodes to answer. Its owner stops applying entries
+        // while the backlog is over the limit
+        // ([`snapshot_backlog`](Self::snapshot_backlog)).
+        if self.own.is_none()
+            && self
+                .saving
+                .as_ref()
+                .is_some_and(|saving| saving.queued > saving.backlog_limit)
         {
             self.wait_for_disk();
         }
@@ -610,6 +621,10 @@ impl Shard {
     /// the file has failed.
     #[cold]
     fn wait_for_disk(&mut self) {
+        assert!(
+            self.own.is_none(),
+            "the thread of a replicated shard does not wait for the disk"
+        );
         self.waits += 1;
         loop {
             match &self.saving {
@@ -927,6 +942,13 @@ impl Shard {
     /// shard failed, removes the files of this snapshot. The outcome is
     /// available from [`take_committed`](Self::take_committed) later.
     pub fn begin_commit(&mut self, finished: FinishedSave, previous: Option<(u64, usize)>) {
+        if self.own.is_some() {
+            // Every shard has committed its own file: there is no manifest
+            // to write and nothing to clean up.
+            let keys = |files: Vec<ShardFile>| files.iter().map(|file| file.records).sum();
+            self.committed = Some(finished.files.map(keys));
+            return;
+        }
         let Some(files) = finished.files else {
             self.begin_cleanup(finished.generation);
             return;
@@ -1026,6 +1048,10 @@ impl ShardStore for Shard {
     }
 
     fn sweep(&mut self, budget: usize, now_ms: u64) -> Sweep {
+        if self.own_backlog_over() {
+            // Removing a key copies it for the snapshot first.
+            return Sweep::default();
+        }
         self.relieve();
         self.engine.sweep(budget, now_ms)
     }
@@ -1068,11 +1094,17 @@ impl ServerStore for Shard {
     }
 
     fn clean(&mut self, budget: usize, now_ms: u64) -> bool {
+        if self.own_backlog_over() {
+            return false;
+        }
         self.relieve();
         self.engine.clean(budget, now_ms).pending
     }
 
     fn begin_snapshot(&mut self, generation: u64, now_ms: u64) {
+        if self.ask_own_snapshot(generation) {
+            return;
+        }
         let failed = ShardOutcome {
             generation,
             file: None,

@@ -153,9 +153,37 @@ differently from one without `--peers`:
   server says so when it starts.
 - **Reads wait their turn.** A read is answered after the writes the shard took before it,
   never from a state that an unanswered write has not reached.
-- **A restart restores the shards from the logs**, before the server accepts connections:
-  every write that was answered is there. What a crash left of a write that was under way
-  is cut off. Keys keep the deadlines they were given.
+- **Every shard snapshots on its own**, into the same directory, as
+  `snap-<log entry>-<term>.scdb`: when the segment of its log that it writes to has
+  `--raft-snapshot-bytes` bytes, and when `BGSAVE` or `SAVE` asks every shard. Once a
+  snapshot is on the disk (file synced, renamed, directory synced), the shard goes on in a
+  new log file, removes the files of the log before it and the snapshot before, and drops
+  the entries before the snapshot from memory except the last `--raft-snapshot-bytes` of
+  them (64 MiB at most). So the disk holds a snapshot of the shard and the log since, and
+  both that log and the memory for it are bounded by the setting, not by the number of
+  writes. At most two shards of a node write a snapshot at the same time. `SAVE` is
+  answered when every shard has its snapshot; a shard that holds nothing its last snapshot
+  does not answers at once. `LASTSAVE` is the oldest of the times at which the shards'
+  last snapshots began (the start of the server before the first).
+- **A snapshot does not make the thread wait for the disk.** A server without `--peers`
+  makes a write wait when writes change keys faster than the disk takes the copies of their
+  old values ([limitations](limitations.md)). A replicated shard stops executing its log
+  instead while more than the limit is waiting (a 32nd of the store, at least 8 MiB): the
+  thread goes on taking requests, writing the log and answering reads, the writes it has
+  taken are answered when the disk has caught up, and beyond 4096 entries that wait to be
+  executed further writes are answered `-TRYAGAIN`. `INFO persistence` counts those stops
+  (`snapshot_apply_holds`) and gives the longest iteration of a thread's loop while its
+  shard wrote a snapshot (`snapshot_longest_iteration_usec`);
+  `snapshot_backpressure_waits` stays 0. One iteration still executes what it has begun:
+  up to 1024 log entries or 1 MiB of them, whatever they copy.
+- **A restart restores each shard from its newest snapshot and the log behind it**, before
+  the server accepts connections: every write that was answered is there, and the time a
+  restart takes follows the log since the last snapshot, not the number of writes ever
+  made. What a crash left of a write that was under way is cut off, and so is a snapshot
+  file that was not completed. Keys keep the deadlines they were given. The server says per
+  shard what it loaded and how many log entries it executed. A snapshot file that does not
+  read is passed over for the one before it, with a message; since the log is cut behind
+  the newest, the start is then usually refused.
 - **A damaged log is refused, not repaired.** The end of a log that a crash cut short is
   cut off at the start. A log that does not read at a place that had been synced before
   later records were written is something else: the server does not start, names the file
@@ -169,11 +197,6 @@ differently from one without `--peers`:
 
 What is missing for now, each refused or said rather than done halfway:
 
-- **No snapshots, so the logs only grow.** `BGSAVE` and `SAVE` answer with an error. A log
-  is never cut short: it takes disk space for every write ever made, the server keeps its
-  entries in memory as well, and a restart executes all of it. `--raft-snapshot-bytes` has
-  no effect. This makes a single replicated node a thing to test and measure, not to keep
-  data in for long.
 - `--max-memory` is refused together with `--peers`.
 - `--wal-sync interval:MS` is refused; `always` and `never` are there.
 - While a shard has more than 4096 log entries that it has not executed yet (many
@@ -209,7 +232,7 @@ without it.
 | `--raft-tick-ms MS` | Length of one tick, the unit of the two options below (default 100) |
 | `--raft-election-ticks N` | Ticks without a leader after which a node asks to be elected (default 10); greater than `--raft-heartbeat-ticks` |
 | `--raft-heartbeat-ticks N` | Ticks between the heartbeats of a leader (default 1) |
-| `--raft-snapshot-bytes BYTES` | Bytes of log after which a shard writes a snapshot (default: chosen by the server). Without effect yet |
+| `--raft-snapshot-bytes BYTES` | Bytes of log after which a shard writes a snapshot and cuts its log short behind it (default 67108864, 64 MiB). Also the most a shard keeps in memory of the log before its last snapshot, and, below 64 MiB, the step in which the space of a log file is reserved (1 MiB at least) |
 
 ```sh
 shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcoredb \

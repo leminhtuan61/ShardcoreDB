@@ -111,7 +111,23 @@ impl Server {
         let node = node_args(data_dir);
         let mut args: Vec<&str> = node.iter().map(String::as_str).collect();
         args.extend_from_slice(extra_args);
-        Self::spawn_with(&args, None, None)
+        Self::spawn_with(&args, None, None, &[])
+    }
+
+    /// Like [`start_node`](Self::start_node), with the variables `envs` in
+    /// the server's environment and, with `log`, its error output written
+    /// to that file.
+    pub fn start_node_with(
+        data_dir: &Path,
+        extra_args: &[&str],
+        envs: &[(&str, &str)],
+        log: Option<&Path>,
+    ) -> Option<Self> {
+        let node = node_args(data_dir);
+        let mut args: Vec<&str> = node.iter().map(String::as_str).collect();
+        args.extend_from_slice(extra_args);
+        let log = log.map(|log| File::create(log).expect("create the log file"));
+        Self::spawn_with(&args, log, None, envs)
     }
 
     /// Like [`start`](Self::start), with the server's error output written
@@ -129,24 +145,26 @@ impl Server {
                 || args.windows(2).any(|pair| pair == ["--hot-keys", "on"])
         };
         if !replicated() || alone(extra_args) {
-            return Self::spawn_with(extra_args, log, None);
+            return Self::spawn_with(extra_args, log, None, &[]);
         }
         let data_dir = TempDir::new("node");
         let node = node_args(data_dir.path());
         let mut args: Vec<&str> = node.iter().map(String::as_str).collect();
         args.extend_from_slice(extra_args);
-        Self::spawn_with(&args, log, Some(data_dir))
+        Self::spawn_with(&args, log, Some(data_dir), &[])
     }
 
     fn spawn_with(
         extra_args: &[&str],
         log: Option<File>,
         data_dir: Option<TempDir>,
+        envs: &[(&str, &str)],
     ) -> Option<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_shardcoredb"));
         command
             .args(["--port", "0"])
             .args(extra_args)
+            .envs(envs.iter().copied())
             .stdout(Stdio::piped());
         if let Some(log) = log {
             command.stderr(log);
@@ -224,6 +242,19 @@ impl Server {
                 Instant::now() < deadline,
                 "the server did not stop after signal {signal}"
             );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits for the server to end by itself, which the test expects.
+    pub fn exited(mut self) -> ExitStatus {
+        self.exit_expected = true;
+        let deadline = Instant::now() + 3 * IO_TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("query the server process") {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the server keeps running");
             thread::sleep(Duration::from_millis(5));
         }
     }
