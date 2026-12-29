@@ -260,6 +260,39 @@ impl Server {
             * 1024
     }
 
+    /// Sends `signal` to the server, which is expected to go on running
+    /// or to stand still (`SIGSTOP`, `SIGCONT`).
+    pub fn signal(&self, signal: i32) {
+        // SAFETY: `kill` takes no pointers; the process is this test's own
+        // child, which has not been waited for, so the id is still its own.
+        let sent = unsafe { libc::kill(self.child.id() as i32, signal) };
+        assert_eq!(sent, 0, "signal the server");
+    }
+
+    /// `true` if the server says that every shard of it is ready (`ready`
+    /// in `INFO replication`): commands on keys are served, or answered
+    /// with the node that serves them, and not told to try again because
+    /// the server has just started. Only on a server started with
+    /// `--peers`.
+    pub fn ready(&self) -> bool {
+        let Ok(mut stream) = TcpStream::connect(self.addr) else {
+            return false;
+        };
+        stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        info(&mut stream, "replication", "ready") == "1"
+    }
+
+    /// Waits until the server says that it is ready; see
+    /// [`ready`](Self::ready).
+    #[track_caller]
+    pub fn wait_ready(&self) {
+        let deadline = Instant::now() + 6 * IO_TIMEOUT;
+        while !self.ready() {
+            assert!(Instant::now() < deadline, "the server is not ready");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Sends `signal` to the server and waits for it to exit.
     pub fn stop(mut self, signal: i32) -> ExitStatus {
         self.exit_expected = true;
@@ -278,6 +311,14 @@ impl Server {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// `true` when the server has ended by itself, which no test expects
+    /// that still holds it.
+    #[allow(dead_code)]
+    pub fn gone(&mut self) -> bool {
+        let exited = self.child.try_wait().expect("query the server process");
+        exited.is_some() && !self.exit_expected
     }
 
     /// Waits for the server to end by itself, which the test expects.
