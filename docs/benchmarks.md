@@ -1007,6 +1007,27 @@ lower bound for that server).
   round had 157,829 against 222,125 (0.71), this one 143,581 (base) and 176,646 (after)
   against 217,988 (0.66 and 0.81). During `mget16` the ShardcoreDB threads ran at 77 to 83%
   of their cores in both builds: they still wait for each other.
+- **Checked on 2026-12-29: the 18% between the two sessions is not the snapshot fix, nor any
+  other change to the server.** Exact commits were measured again at 2 cores (3 runs per
+  server, interleaved, the sha256 of every binary recorded; no row client-bound). On a
+  freshly loaded server `1c7d3ee` ran 116,375 to 127,343 `mget16` commands per second and
+  `b3ee5f0` 121,438 to 122,483: they overlap. The binary of `1c7d3ee` alone covers both
+  levels of the two sessions on a freshly loaded server: 116,375 to 127,343 over six runs
+  in one hour, 95,984 to 118,518 over six runs two hours later with a busier host. Valkey's
+  runs spanned 126,606 to 140,059 over the same invocations. So the 97,199 of the base
+  build is within what this machine does to one binary from one hour to the next, and
+  ShardcoreDB's `mget16` moves more with it than Valkey's.
+  The sessions also differ in the order of the tests: here `mget16` ran after `del1`, `del4`
+  and `del16`, each of which loads 2,400,000 keys and deletes them; in the earlier round it
+  ran on a freshly loaded server. After those deletes the index is 3.3 times as large for
+  the same keys (per shard 512 segments at 25% load against 256 at 81%, 36.5 against 11.1
+  bytes per key), because a segment gives memory back only below a quarter of its capacity.
+  What that costs `mget16` is not settled: for `1c7d3ee`, after the deletes against fresh,
+  0.79 (ranked) in the first hour and 0.99 (overlap) in the second; for `main` at `1fd85e7`
+  0.94 (overlap). On a freshly loaded server `main` at `1fd85e7` ran 135,458 to 143,126
+  against Valkey's 126,606 to 135,223 in one invocation (ranked, 1.03) and 116,280 to
+  145,436 against 131,823 to 140,059 in another (overlap). These runs are not committed as
+  a baseline.
 - **`del1` and `del4` gain 1.10 and 1.15 times at 2 cores (ranked); at 4 cores
   every non-tag test other than `mget16` lands at 1.00 to 1.03 times, inside the noise.** `del16`
   shows no gain at either core count (0.97 and 1.00), and its runs last about 2 s. Several
