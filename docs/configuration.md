@@ -31,7 +31,7 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | `--exact-queue-size` | Fail to start instead of running with smaller io_uring queues when the kernel cannot allocate the preferred size; use it when measuring |
 
 `shardcoredb --help` prints the same list, and the [replication options](#replication-options),
-which cannot be used yet.
+which need a build with the `replication` feature.
 
 ## Number of threads
 
@@ -87,8 +87,9 @@ equal share, rounded down to whole megabytes, and at least 4 MiB per thread is r
 `INFO` reports the limit as `maxmemory` and what is used as `used_memory` and the `log_*`
 fields ([INFO fields](commands.md#info-fields)).
 
-On a [single replicated node](#a-single-replicated-node) the limit is enforced earlier and
-by an estimate; see there.
+On a node started with `--peers` the limit is enforced earlier and by an estimate; see
+[A single replicated node](#a-single-replicated-node) and
+[Replication: memory](replication.md#memory).
 
 ## Running on macOS or an older kernel
 
@@ -135,6 +136,11 @@ the other nodes of `--peers` (see [A cluster of nodes](#a-cluster-of-nodes)). A 
 whose `--peers` names it alone is a cluster of one, a **single replicated node** (next
 section); what is said there about the log holds for every node of a larger cluster too.
 Without `--peers` nothing here applies and the server starts as it always has.
+
+This section is the reference for the options and for what a node does.
+[Replication](replication.md) is the guide: how to start three nodes, what a client has to
+do, what the cluster guarantees, what happens when a node fails, and what has not been
+verified.
 
 ### A single replicated node
 
@@ -238,7 +244,8 @@ shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcore
 ```
 
 Every node is started with the same `--peers`, `--cluster-id` and `--threads`, and its own
-`--node-id` and data directory. What a node does on top of what a single replicated node
+`--node-id` and data directory. The nodes of a cluster are fixed: none can be added,
+removed or replaced while it runs or afterwards. What a node does on top of what a single replicated node
 does:
 
 - **Every shard is replicated on its own.** Thread `i` of a node keeps shard `i`, and talks
@@ -277,9 +284,13 @@ does:
   lead a shard, from what it holds of it, without waiting. The sections of `INFO` that
   hold no figure of a shard (`server`, `clients`, `replication`) and the other commands
   without a key (`PING`, `HELLO`, `LASTSAVE`, ...) are answered at once by every node.
-- **A write whose outcome the node cannot know closes the connection.** A leader that is
-  replaced while a write waits for the majority cannot tell whether the write will stand;
-  it sends no reply for it, and the client has to treat the write as it treats a timeout.
+- **A write whose outcome the node cannot know gets no reply.** A leader that is replaced
+  while a write waits for the majority cannot tell whether the write will stand; it sends
+  no reply for it and closes the connection. A leader that has lost the other nodes and
+  has not been replaced yet keeps the connection open, without a reply, until it learns
+  what became of the write: when it is joined to the others again the write is answered
+  if it stood. Either way the client has to treat the write as it treats a timeout, and
+  needs a timeout of its own.
 - **`HELLO`** reports `role` `master` on the leader node and `replica` elsewhere, with
   `node_id` and `leader_node_id` (0 while none is known). **`INFO replication`** (also part
   of `INFO` without arguments) has `role` (`master` or `slave`), `node_id`,
@@ -300,9 +311,12 @@ does:
 - **A node that is too far behind for the logs is sent a snapshot.** Every node snapshots
   its shards and cuts their logs short on its own (see
   [A single replicated node](#a-single-replicated-node)), so the leader may no longer have
-  the entries that a node needs which was down for long, or which starts with an empty
-  data directory. It then sends that node the snapshot file of the shard, in pieces of
-  256 KiB between its other messages and only as fast as the node takes them. The node
+  the entries that a node needs which was down for long, or which starts for the first
+  time when the others have run for a while. (A node that had been part of the cluster
+  and comes back with an emptied data directory is another matter, and is not supported:
+  see [Membership is fixed](replication.md#membership-is-fixed).) It then sends that node
+  the snapshot file of the shard, in pieces of 256 KiB between its other messages and
+  only as fast as the node takes them. The node
   gives up its store for the shard when the first piece arrives, loads the keys as the
   pieces come, and goes on from the snapshot once its file is on the disk (synced,
   renamed, directory synced; that part runs on a thread of its own, so the shard's thread
@@ -343,7 +357,7 @@ without it.
 | `--node-id N` | This node's id, 1 or higher; one of the ids of `--peers`. Required with `--peers` |
 | `--cluster-id ID` | A number that all nodes of one cluster share, and that tells it apart from another cluster. Required with `--peers` |
 | `--data-dir DIR` | Directory for the logs and snapshots of the node; created if it does not exist. Required with `--peers`. `--snapshot-dir` is refused together with `--peers` |
-| `--wal-sync always\|interval:MS\|never` | When the log is synced to the disk: before a write is answered, at most every `MS` milliseconds, or never (default `always`). `interval:MS` is not available yet |
+| `--wal-sync always\|interval:MS\|never` | When the log is synced to the disk: before a write is answered, at most every `MS` milliseconds, or never (default `always`). `interval:MS` is not available yet. Not recorded in `node.meta`: give every node the same. What `never` risks in a cluster is under [Replication](replication.md#--wal-sync) |
 | `--raft-tick-ms MS` | Length of one tick, the unit of the two options below (default 100) |
 | `--raft-election-ticks N` | Ticks without a leader after which a node asks to be elected (default 10); greater than `--raft-heartbeat-ticks` |
 | `--raft-heartbeat-ticks N` | Ticks between the heartbeats of a leader (default 1) |
