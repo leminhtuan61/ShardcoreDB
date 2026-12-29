@@ -46,10 +46,13 @@ type Op struct {
 	// Client names the logical client. A client whose operation ends with an
 	// unknown outcome continues under a new number, because that operation
 	// may still be in progress.
-	Client int    `json:"client"`
-	Kind   string `json:"op"`
-	Key    string `json:"key"`
-	Arg    string `json:"arg,omitempty"`
+	Client int `json:"client"`
+	// Node is the number of the node the command was sent to, which is the
+	// one that answered if there is a reply.
+	Node int    `json:"node"`
+	Kind string `json:"op"`
+	Key  string `json:"key"`
+	Arg  string `json:"arg,omitempty"`
 	// Nanoseconds since the start of the run, on the harness's monotonic
 	// clock. Call is taken before the command is sent and Return after the
 	// reply was read; for an unknown outcome Return is the time at which the
@@ -65,15 +68,19 @@ type Op struct {
 type Fault struct {
 	Nemesis string `json:"nemesis"`
 	Action  string `json:"action"` // "inject" or "heal"
-	At      int64  `json:"at_ns"`
-	Error   string `json:"error,omitempty"`
+	// What the fault hit, for example which node or which links.
+	Detail string `json:"detail,omitempty"`
+	At     int64  `json:"at_ns"`
+	Error  string `json:"error,omitempty"`
 }
 
 // RunInfo describes the run a history comes from.
 type RunInfo struct {
 	Seed       int64    `json:"seed"`
 	Clients    int      `json:"clients"`
+	Readers    int      `json:"readers"`
 	Keys       int      `json:"keys"`
+	Nodes      int      `json:"nodes"`
 	Nemeses    []string `json:"nemeses"`
 	Server     string   `json:"server,omitempty"`
 	ServerArgs []string `json:"server_args,omitempty"`
@@ -122,8 +129,8 @@ func (h *History) AddOp(op Op) {
 	h.mu.Unlock()
 }
 
-func (h *History) AddFault(nemesis, action string, err error) {
-	fault := Fault{Nemesis: nemesis, Action: action, At: h.Now()}
+func (h *History) AddFault(nemesis, action, detail string, err error) {
+	fault := Fault{Nemesis: nemesis, Action: action, Detail: detail, At: h.Now()}
 	if err != nil {
 		fault.Error = err.Error()
 	}
