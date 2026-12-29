@@ -27,10 +27,11 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | `--output-buffer-limit BYTES` | Replies a connection may have waiting to be read by its client before the server stops taking requests from it; it resumes at half of this (default 1048576; 0 disables) |
 | `--output-buffer-hard-limit BYTES` | Replies waiting to be read above which a connection is closed (default 67108864; 0 disables; must not be below `--output-buffer-limit`). A single reply larger than this cannot be delivered |
 | `--max-memory BYTES` | Most memory the stored items may take up, divided evenly between the threads (default 0: no limit). See [Memory limit](#memory-limit) |
-| `--hot-keys on\|off` | Copy the keys that are read far more than others to every thread, which then answers reads of them itself (default `on`). See [Hot keys](#hot-keys) |
+| `--hot-keys on\|off` | Copy the keys that are read far more than others to every thread, which then answers reads of them itself (default `on`; `off` with `--peers`). See [Hot keys](#hot-keys) |
 | `--exact-queue-size` | Fail to start instead of running with smaller io_uring queues when the kernel cannot allocate the preferred size; use it when measuring |
 
-`shardcoredb --help` prints the same list.
+`shardcoredb --help` prints the same list, and the [replication options](#replication-options),
+which cannot be used yet.
 
 ## Number of threads
 
@@ -122,3 +123,81 @@ from its copy. The design is in [Architecture: hot keys](architecture.md#hot-key
 `hotkeys_copy_bytes`, `hotkeys_copy_hits` (reads answered from copies) and
 `hotkeys_held_writes` (writes held until the copies had them). `DEBUG COPY key` tells whether
 the thread of the connection would answer a read of `key` from a copy.
+
+## Replication options
+
+*Status: not usable yet.* The server cannot replicate. The options below are read and
+checked, and an existing data directory is compared with them, so that the command line and
+the directory of a node are settled before replication itself arrives; a server started with
+`--peers` then **refuses to run**, with a message that says so, and writes nothing. It does
+not serve as a standalone server under the name of a cluster. Without `--peers` nothing here
+applies and the server starts as it always has.
+
+**The default build does not include the replication crate.** The server is built without
+it unless the `replication` feature is on:
+
+```sh
+cargo build --release -p shardcoredb --features replication
+```
+
+A build without the feature still reads the options, and refuses to start with `--peers`
+with a message that names the feature; it does not look at the data directory.
+
+`--peers` is what turns replication on; every other option of this table is refused
+without it.
+
+| Option | Meaning |
+|---|---|
+| `--peers ID=HOST:PORT,...` | Every node of the cluster, this one included. `HOST` is a host name or an IP address (an IPv6 address in brackets: `2=[::1]:7000`). `PORT` is the first port of the node's peer port range: thread `i` of a node listens for the other nodes on `PORT + i` |
+| `--node-id N` | This node's id, 1 or higher; one of the ids of `--peers`. Required with `--peers` |
+| `--cluster-id ID` | A number that all nodes of one cluster share, and that tells it apart from another cluster. Required with `--peers` |
+| `--data-dir DIR` | Directory for the logs and snapshots of the node; created if it does not exist. Required with `--peers`. `--snapshot-dir` is refused together with `--peers` |
+| `--wal-sync always\|interval:MS\|never` | When the log is synced to the disk: before a write is answered, at most every `MS` milliseconds, or never (default `always`) |
+| `--raft-tick-ms MS` | Length of one tick, the unit of the two options below (default 100) |
+| `--raft-election-ticks N` | Ticks without a leader after which a node asks to be elected (default 10); greater than `--raft-heartbeat-ticks` |
+| `--raft-heartbeat-ticks N` | Ticks between the heartbeats of a leader (default 1) |
+| `--raft-snapshot-bytes BYTES` | Bytes of log after which a shard writes a snapshot (default: chosen by the server) |
+
+```sh
+shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcoredb \
+  --peers 1=10.0.0.1:7000,2=10.0.0.2:7000,3=10.0.0.3:7000
+```
+
+**What is checked.** An error names the option and the value.
+
+- Node ids are 1 or higher and no id is given twice; `--node-id` is one of them.
+- Every host and port can be read. With `N` threads a node takes the ports `PORT` to
+  `PORT + N - 1`, which must end at 65535 or below. Nodes that `--peers` gives the same host
+  are taken to share a machine: their ranges must not overlap, and none of them may contain
+  the client port (`--port`) when the host is this node's. With `--port 0` the client port
+  is not known in advance and is not compared.
+- `--raft-election-ticks` is greater than `--raft-heartbeat-ticks`, and neither they nor
+  `--raft-tick-ms` are 0.
+- An even number of nodes is allowed, with a line on standard error: such a cluster stays
+  available through the loss of no more nodes than a cluster of one node fewer.
+- `--hot-keys on` is refused with `--peers`, and `--hot-keys` is `off` by default with it:
+  a thread would answer a read from its copy of a [hot key](#hot-keys) without asking the
+  shard's group whether the copy is current.
+- The build has to be the io_uring one (Linux), with the `replication` feature.
+
+**`node.meta`.** The logs in a data directory are only valid for the node that wrote them,
+with its number of threads: unlike a [snapshot](snapshots.md), a log cannot be loaded by a
+server with another `--threads`. On its first start with a data directory a server that
+replicates writes the file `node.meta` there: the cluster id, the node id, the number of threads, the rule
+that assigns keys to shards, the versions of the log, log entry and snapshot formats, and
+the list of peers, closed by a checksum. The file is written under the name `node.meta.tmp`,
+synced and renamed, so a server that dies while writing it leaves a directory that the next
+start treats as new.
+
+A start that is refused because replication is not available yet does not write the file,
+and leaves a directory without one as it is. A `node.meta` that is there is compared with
+the command line and the build on every start:
+
+- **Any difference refuses the start**, with a message that names every value that differs,
+  as given for this start and as found in the file. Changing `--threads`, the ids, or the
+  host or port of any peer of an existing data directory is not supported. The order of the
+  nodes in `--peers` does not matter, and the timing and `--wal-sync` options are not
+  recorded and may change between starts.
+- **A damaged file refuses the start.** The file is text and can be read, but it is not
+  meant to be edited: a file that is not exactly what the server wrote, checksum included,
+  is damaged.

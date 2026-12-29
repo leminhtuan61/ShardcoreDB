@@ -898,6 +898,7 @@ dependencies = [
  "core_affinity",
  "io-uring",
  "libc",
+ "shardcoredb-replication",
  "shardcoredb-resp",
  "shardcoredb-spsc",
  "shardcoredb-storage",

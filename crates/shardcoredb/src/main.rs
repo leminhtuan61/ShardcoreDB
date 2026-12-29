@@ -48,10 +48,36 @@ Options:
       --hot-keys <on|off>        Copy the keys that are read far more than others to
                                  every thread, which then answers reads of them itself;
                                  a write to such a key is answered once every copy has
-                                 it [default: on]
+                                 it [default: on; off with --peers]
       --exact-queue-size         Fail to start, instead of running with smaller io_uring
                                  queues, if the kernel cannot allocate the preferred
                                  size; use it when measuring performance
+
+Replication (not available yet: with --peers the server checks these options
+and the data directory, and then refuses to run; a build without the
+'replication' feature refuses without checking):
+      --peers <ID>=<HOST>:<PORT>,...
+                                 Every node of the cluster, this one included, each
+                                 with the first port of its peer port range: thread i
+                                 of a node listens for the other nodes on PORT + i.
+                                 Giving this option turns replication on
+      --node-id <N>              This node's id among --peers, 1 or higher
+      --cluster-id <ID>          A number all nodes of one cluster share
+      --data-dir <DIR>           Directory for the logs and snapshots of a replicated
+                                 server; --snapshot-dir and --hot-keys on cannot be
+                                 used with --peers
+      --wal-sync <always|interval:<MS>|never>
+                                 When the log is synced to the disk: before a write is
+                                 answered, at most every MS milliseconds, or never
+                                 [default: always]
+      --raft-tick-ms <MS>        Length of one tick [default: 100]
+      --raft-election-ticks <N>  Ticks without a leader after which a node asks to
+                                 be elected [default: 10]
+      --raft-heartbeat-ticks <N> Ticks between the heartbeats of a leader [default: 1]
+      --raft-snapshot-bytes <BYTES>
+                                 Bytes of log after which a shard writes a snapshot
+                                 [default: chosen by the server]
+
   -h, --help                     Print this help
   -V, --version                  Print the version
 ";
@@ -136,6 +162,8 @@ fn parse_args(
     let mut config = shardcoredb::server::Config::default();
     let mut ip = config.addr.ip();
     let mut port = config.addr.port();
+    let mut replication = shardcoredb::cluster::Options::default();
+    let mut hot_keys = None;
     while let Some(option) = args.next() {
         match option.as_str() {
             "--bind" => ip = value::<IpAddr>(&option, args.next())?,
@@ -158,12 +186,12 @@ fn parse_args(
             "--max-memory" => config.max_memory = value(&option, args.next())?,
             "--exact-queue-size" => config.exact_queue_size = true,
             "--hot-keys" => {
-                config.hot_keys = match args.next().as_deref() {
+                hot_keys = Some(match args.next().as_deref() {
                     Some("on") => true,
                     Some("off") => false,
                     Some(other) => return Err(format!("invalid value '{other}' for --hot-keys")),
                     None => return Err("--hot-keys needs a value".to_owned()),
-                };
+                });
             }
             "--snapshot-dir" => {
                 config.snapshot_dir = Some(value::<std::path::PathBuf>(&option, args.next())?);
@@ -176,15 +204,25 @@ fn parse_args(
                 println!("shardcoredb {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
-            other => return Err(format!("unknown option '{other}'")),
+            other => {
+                if !replication.accept(other, &mut args)? {
+                    return Err(format!("unknown option '{other}'"));
+                }
+            }
         }
     }
+    config.replication = replication.finish(config.snapshot_dir.is_some(), hot_keys)?;
+    // On unless the command line says otherwise or the server replicates.
+    config.hot_keys = hot_keys.unwrap_or(config.hot_keys && config.replication.is_none());
     config.addr = SocketAddr::new(ip, port);
     Ok(Some(config))
 }
 
 #[cfg(not(target_os = "linux"))]
 fn main() -> ExitCode {
+    if std::env::args().any(|arg| arg == "--peers") {
+        eprintln!("shardcoredb: {}", shardcoredb::cluster::NEEDS_LINUX);
+    }
     eprintln!(
         "shardcoredb {}: the server is built on io_uring and runs on Linux only \
          (kernel 6.0 or later). See docker/dev/README.md for running it in a \

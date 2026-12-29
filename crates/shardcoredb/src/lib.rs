@@ -24,6 +24,8 @@
 //!   their names, the choice among them at start, and the limit on how many
 //!   shards write one at the same time.
 //! - [`bufring`]: memory for the io_uring provided buffer ring.
+//! - [`cluster`]: the settings of a replicated server, and the file that
+//!   ties a data directory to them.
 //! - `server` (Linux only): starts and stops the threads.
 //! - `worker` (Linux only): the io_uring event loop of one thread.
 //! - `filejob` (Linux only): file operations as requests on a thread's
@@ -42,6 +44,7 @@
 //! crate, to the ring in `shardcoredb-spsc`).
 
 pub mod bufring;
+pub mod cluster;
 pub mod command;
 pub mod dispatch;
 #[cfg(target_os = "linux")]
