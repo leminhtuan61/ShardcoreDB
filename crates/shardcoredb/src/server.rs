@@ -82,6 +82,10 @@ pub struct Config {
     /// Copy the keys that are read far more than others to every thread
     /// (see [`crate::hot`]).
     pub hot_keys: bool,
+    /// How the server replicates its shards (`--peers` and the options
+    /// that go with it). `None`: it stands alone. A replicated server has
+    /// no snapshot directory and no hot keys.
+    pub replication: Option<crate::cluster::Settings>,
 }
 
 /// The smallest share of [`Config::max_memory`] a shard can work with.
@@ -103,6 +107,7 @@ impl Default for Config {
             output_buffer_hard_limit: OutputLimits::DEFAULT_HARD,
             max_memory: 0,
             hot_keys: true,
+            replication: None,
         }
     }
 }
@@ -281,6 +286,9 @@ impl Server {
                     "a replicated server keeps its snapshots in the data directory; it takes \
                      no snapshot directory",
                 ));
+            }
+            if config.hot_keys {
+                return Err(StartError::InvalidConfig(crate::cluster::NO_HOT_KEYS));
             }
             if let Some(warning) = replication.warning() {
                 eprintln!("shardcoredb: {warning}");

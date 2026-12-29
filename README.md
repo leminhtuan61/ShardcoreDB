@@ -113,7 +113,10 @@ number of shards; `--no-pin` leaves them unpinned. `SIGINT` or
 
 Configuration is command-line flags only. `shardcoredb --help` prints
 them, and [docs/configuration.md](docs/configuration.md) explains each
-one, including the output buffer limits per connection.
+one, including the output buffer limits per connection. The options
+of a replicated server (`--peers` and the ones that go with it) are
+read and checked but cannot be used yet: with `--peers` the server
+refuses to run.
 
 ### Snapshots
 

@@ -48,7 +48,7 @@ Options:
       --hot-keys <on|off>        Copy the keys that are read far more than others to
                                  every thread, which then answers reads of them itself;
                                  a write to such a key is answered once every copy has
-                                 it [default: on]
+                                 it [default: on; off with --peers]
       --exact-queue-size         Fail to start, instead of running with smaller io_uring
                                  queues, if the kernel cannot allocate the preferred
                                  size; use it when measuring performance
@@ -63,7 +63,8 @@ and the data directory, and then refuses to run):
       --node-id <N>              This node's id among --peers, 1 or higher
       --cluster-id <ID>          A number all nodes of one cluster share
       --data-dir <DIR>           Directory for the logs and snapshots of a replicated
-                                 server; --snapshot-dir cannot be used with --peers
+                                 server; --snapshot-dir and --hot-keys on cannot be
+                                 used with --peers
       --wal-sync <always|interval:<MS>|never>
                                  When the log is synced to the disk: before a write is
                                  answered, at most every MS milliseconds, or never
@@ -161,6 +162,7 @@ fn parse_args(
     let mut ip = config.addr.ip();
     let mut port = config.addr.port();
     let mut replication = shardcoredb::cluster::Options::default();
+    let mut hot_keys = None;
     while let Some(option) = args.next() {
         match option.as_str() {
             "--bind" => ip = value::<IpAddr>(&option, args.next())?,
@@ -183,12 +185,12 @@ fn parse_args(
             "--max-memory" => config.max_memory = value(&option, args.next())?,
             "--exact-queue-size" => config.exact_queue_size = true,
             "--hot-keys" => {
-                config.hot_keys = match args.next().as_deref() {
+                hot_keys = Some(match args.next().as_deref() {
                     Some("on") => true,
                     Some("off") => false,
                     Some(other) => return Err(format!("invalid value '{other}' for --hot-keys")),
                     None => return Err("--hot-keys needs a value".to_owned()),
-                };
+                });
             }
             "--snapshot-dir" => {
                 config.snapshot_dir = Some(value::<std::path::PathBuf>(&option, args.next())?);
@@ -208,7 +210,9 @@ fn parse_args(
             }
         }
     }
-    config.replication = replication.finish(config.snapshot_dir.is_some())?;
+    config.replication = replication.finish(config.snapshot_dir.is_some(), hot_keys)?;
+    // On unless the command line says otherwise or the server replicates.
+    config.hot_keys = hot_keys.unwrap_or(config.hot_keys && config.replication.is_none());
     config.addr = SocketAddr::new(ip, port);
     Ok(Some(config))
 }

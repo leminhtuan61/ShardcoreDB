@@ -73,6 +73,11 @@ const META_MAGIC: &str = "shardcoredb-node-meta";
 pub const NEEDS_LINUX: &str =
     "--peers: replication needs the io_uring build of the server, which runs on Linux only";
 
+/// Why a replicated server keeps no copies of hot keys (see [`crate::hot`]).
+pub const NO_HOT_KEYS: &str = "hot keys are not available with replication: a thread would answer \
+     a read from its copy of a hot key without asking the shard's group whether the copy is \
+     current";
+
 /// One node of the cluster, as `--peers` names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
@@ -448,8 +453,12 @@ impl Options {
     /// The settings the options add up to, checked as far as they can be
     /// without the number of threads; `None` if the command line asks for
     /// no replication. `snapshot_dir` says whether `--snapshot-dir` was
-    /// given.
-    pub fn finish(self, snapshot_dir: bool) -> Result<Option<Settings>, String> {
+    /// given, `hot_keys` what `--hot-keys` was given, if it was.
+    pub fn finish(
+        self,
+        snapshot_dir: bool,
+        hot_keys: Option<bool>,
+    ) -> Result<Option<Settings>, String> {
         let Some(peers) = self.peers else {
             return match self.first {
                 Some(option) => Err(format!(
@@ -464,6 +473,11 @@ impl Options {
                  snapshots in --data-dir"
                     .to_owned(),
             );
+        }
+        if hot_keys == Some(true) {
+            return Err(format!(
+                "--hot-keys on cannot be used with --peers: {NO_HOT_KEYS}"
+            ));
         }
         let settings = Settings {
             cluster_id: self.cluster_id.ok_or("--peers needs --cluster-id")?,
@@ -685,7 +699,7 @@ impl NodeMeta {
         }
         let meta = Self::fields(text).map_err(damaged)?;
         // Whatever else differs from what this code writes: other spacing,
-        // peers out of order, bytes behind the checksum.
+        // a number with leading zeros, bytes behind the checksum.
         if meta.encode() != text {
             return Err(damaged(
                 "its contents are not in the form the server writes".to_owned(),
@@ -746,6 +760,9 @@ impl NodeMeta {
                 host,
                 port,
             });
+        }
+        if !peers.is_sorted_by(|a, b| a.id < b.id) {
+            return Err("its peers are not in ascending order of their ids".to_owned());
         }
         Ok(Self {
             cluster_id,
@@ -872,21 +889,22 @@ mod tests {
     const PEERS: &str = "1=10.0.0.1:7000,2=10.0.0.2:7000,3=10.0.0.3:7000";
 
     fn parse(args: &[&str]) -> Result<Option<Settings>, String> {
-        parse_with_snapshot_dir(args, false)
+        parse_beside(args, false, None)
     }
 
     /// Reads a command line of replication options the way the server's
-    /// argument parser does.
-    fn parse_with_snapshot_dir(
+    /// argument parser does, beside a `--snapshot-dir` or a `--hot-keys`.
+    fn parse_beside(
         args: &[&str],
         snapshot_dir: bool,
+        hot_keys: Option<bool>,
     ) -> Result<Option<Settings>, String> {
         let mut options = Options::default();
         let mut args = args.iter().map(|arg| (*arg).to_owned());
         while let Some(option) = args.next() {
             assert!(options.accept(&option, &mut args)?, "{option} not taken");
         }
-        options.finish(snapshot_dir)
+        options.finish(snapshot_dir, hot_keys)
     }
 
     /// A valid command line with `more` behind it; a later option replaces
@@ -944,7 +962,8 @@ mod tests {
     #[test]
     fn no_replication_options_mean_no_replication() {
         assert_eq!(parse(&[]), Ok(None));
-        assert_eq!(parse_with_snapshot_dir(&[], true), Ok(None));
+        assert_eq!(parse_beside(&[], true, Some(true)), Ok(None));
+        assert_eq!(parse_beside(&[], false, Some(false)), Ok(None));
     }
 
     #[test]
@@ -954,7 +973,7 @@ mod tests {
         assert_eq!(options.accept("--threads", &mut args), Ok(false));
         assert_eq!(options.accept("--peer", &mut args), Ok(false));
         assert_eq!(args.next().as_deref(), Some("4"), "no value was consumed");
-        assert_eq!(options.finish(false), Ok(None));
+        assert_eq!(options.finish(false, None), Ok(None));
     }
 
     #[test]
@@ -1145,13 +1164,22 @@ mod tests {
     }
 
     #[test]
-    fn the_snapshot_directory_is_refused_with_peers() {
+    fn the_snapshot_directory_and_hot_keys_are_refused_with_peers() {
         let args = ["--node-id", "1", "--cluster-id", "7", "--data-dir", "/data"];
         let args = [&args[..], &["--peers", PEERS]].concat();
         refused(
-            parse_with_snapshot_dir(&args, true),
+            parse_beside(&args, true, None),
             &["--snapshot-dir cannot be used with --peers", "--data-dir"],
         );
+        refused(
+            parse_beside(&args, false, Some(true)),
+            &[
+                "--hot-keys on cannot be used with --peers",
+                "hot keys are not available with replication",
+            ],
+        );
+        assert!(parse_beside(&args, false, Some(false)).unwrap().is_some());
+        assert!(parse_beside(&args, false, None).unwrap().is_some());
     }
 
     #[test]
@@ -1608,7 +1636,11 @@ mod tests {
                 "peer 2 10.0.0.2:7000\npeer 1 10.0.0.1:7000",
             )
             .as_bytes(),
-            "not in the form the server writes",
+            "its peers are not in ascending order of their ids",
+        );
+        damaged(
+            field("peer 2 10.0.0.2:7000", "peer 1 10.0.0.2:7000").as_bytes(),
+            "its peers are not in ascending order of their ids",
         );
     }
 
