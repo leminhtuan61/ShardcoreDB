@@ -23,7 +23,7 @@ use crate::commit::ClientError;
 use crate::group::Message;
 use crate::peer::{Frame, FrameKind, HELLO_LEN, Hello, encode_frame};
 use crate::sim::check::{Kind, Violation};
-use crate::sim::disk::{Disk, DiskConfig};
+use crate::sim::disk::{Disk, DiskConfig, DiskOp};
 use crate::sim::every_shard::ShardCheckers;
 use crate::sim::net::NetConfig;
 use crate::sim::world::{Config, Nemesis, Workload, World};
@@ -769,6 +769,71 @@ fn a_member_that_does_not_lead_refuses_and_names_no_effect() {
         },
     ];
     assert_eq!(replies, expected);
+}
+
+/// A node that starts with a log in several files syncs every one of
+/// them that it keeps, the earlier ones before the one whose sync it
+/// reports: the report says that they are synced in full, and a file
+/// that the process went down over may not be.
+#[test]
+fn a_start_syncs_every_file_of_a_log_that_it_keeps() {
+    let config = ShardNodeConfig {
+        snapshot_bytes: 400,
+        keep_bytes: 300,
+        ..ShardNodeConfig::default()
+    };
+    let files = |disk: &Disk| -> Vec<String> {
+        let names = disk.files().filter(|name| name.starts_with("wal-0-"));
+        names.map(str::to_owned).collect()
+    };
+    let mut seen = 0;
+    for seed in 0..20 {
+        let mut world: World<ShardNode> = World::new(seed, quiet(seed, 3, config));
+        // The moment at which a member has begun a file and still has the
+        // one before it.
+        let end = world.now() + 20 * SECOND;
+        while files(world.disk(0)).len() < 2 && world.now() < end {
+            world.run_until(world.now() + 1000).unwrap();
+        }
+        world.crash(0, Crash::Process);
+        let disk = world.disk(0);
+        let boot = Boot {
+            id: 0,
+            nodes: 3,
+            seed,
+            now: world.clock(0),
+            disk,
+            config: &config,
+        };
+        let mut out = Output::new();
+        let _node = ShardNode::start(boot, &mut out);
+        let ops = out.disk_ops();
+        let removed = |name: &String| {
+            let gone = |op: &DiskOp| matches!(op, DiskOp::Remove { file } if file == name);
+            ops.iter().any(|(_, op)| gone(op))
+        };
+        let kept: Vec<String> = files(disk)
+            .into_iter()
+            .filter(|name| !removed(name))
+            .collect();
+        let synced = |name: &String| {
+            let sync = |op: &DiskOp| matches!(op, DiskOp::Sync { file } if file == name);
+            ops.iter().position(|(_, op)| sync(op))
+        };
+        let (last, earlier) = kept.split_last().expect("a log");
+        let reported = ops
+            .iter()
+            .position(|(token, op)| {
+                *token != NOTHING && matches!(op, DiskOp::Sync { file } if file == last)
+            })
+            .expect("the sync that the shard waits for");
+        for name in earlier {
+            let at = synced(name).unwrap_or_else(|| panic!("seed {seed}: {name} is not synced"));
+            assert!(at < reported, "seed {seed}: {name}");
+        }
+        seen += earlier.len();
+    }
+    assert!(seen > 5, "{seen} starts with a log in several files");
 }
 
 /// Starts a node outside a world, on an empty disk.
