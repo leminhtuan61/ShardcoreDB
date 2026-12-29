@@ -1147,6 +1147,9 @@ write_env() {
     echo "perf: $PERF_NOTE"
     echo "targets: $TARGETS"
     echo "source: $(git -C "$BENCH_DIR" rev-parse HEAD 2>/dev/null || echo unknown)$(git -C "$BENCH_DIR" diff --quiet HEAD -- ../crates ../Cargo.toml ../Cargo.lock 2>/dev/null || echo ' +local changes')"
+    if [ -n "${SHARDCOREDB_BINARIES:-}" ]; then
+      echo "shardcoredb binaries (sha256):$SHARDCOREDB_BINARIES"
+    fi
     if [ -n "$SHARDCOREDB_BASE_COMMIT" ]; then
       echo "shardcoredb-base: ref=$SHARDCOREDB_BASE_REF commit=$SHARDCOREDB_BASE_COMMIT"
     fi
@@ -1293,6 +1296,17 @@ case " $SERVICES " in
 esac
 # shellcheck disable=SC2086
 scompose build $SERVICES >&2 || die "failed to build target images"
+# The binary in each ShardcoreDB image, so that env.txt says what was measured
+# even if an image was taken from docker's cache.
+SHARDCOREDB_BINARIES=""
+for service in $SERVICES; do
+  case "$service" in
+    shardcoredb|shardcoredb-base)
+      sum="$(sdocker run --rm --entrypoint sha256sum "scbench-$service:local" /usr/local/bin/shardcoredb </dev/null 2>/dev/null)" \
+        || die "cannot read the server binary of $service"
+      SHARDCOREDB_BINARIES="$SHARDCOREDB_BINARIES $service=${sum%% *}" ;;
+  esac
+done
 compose up -d client >/dev/null 2>&1 || die "failed to start client container"
 
 # Can perf count on the server host? Tried once, with the events of the run.

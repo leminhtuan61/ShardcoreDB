@@ -56,6 +56,38 @@ class BaseSourceTest(unittest.TestCase):
                 git("show", f"{head}:Cargo.lock") + "\n",
             )
 
+    def test_the_base_build_has_a_cargo_cache_of_its_own(self):
+        head = git("rev-parse", "HEAD")
+        with tempfile.TemporaryDirectory() as out:
+            directory = self.run_script("HEAD", out).stdout.split()[1]
+            dockerfile = (Path(directory) / "shardcoredb.Dockerfile").read_text()
+            self.assertIn(
+                f"--mount=type=cache,id=shardcoredb-base-target-{head},target=/src/target ",
+                dockerfile,
+            )
+            # The build step names the commit, so that docker's layer cache
+            # never hands one commit's build step to another.
+            self.assertIn(f"&& echo shardcoredb-base {head} && cargo build ", dockerfile)
+            # Everything else is the Dockerfile of the checkout.
+            original = (BENCH / "shardcoredb.Dockerfile").read_text()
+            self.assertEqual(
+                dockerfile.replace(f"id=shardcoredb-base-target-{head},", "").replace(
+                    f"&& echo shardcoredb-base {head} ", ""
+                ),
+                original,
+            )
+
+    def test_the_build_step_of_another_commit_differs(self):
+        parent = git("rev-parse", "HEAD~1")
+        head = git("rev-parse", "HEAD")
+        with tempfile.TemporaryDirectory() as out:
+            steps = []
+            for ref in (parent, head):
+                directory = self.run_script(ref, out).stdout.split()[1]
+                text = (Path(directory) / "shardcoredb.Dockerfile").read_text()
+                steps.append([line for line in text.splitlines() if "cargo build" in line])
+            self.assertNotEqual(steps[0], steps[1])
+
     def test_a_second_call_reuses_the_directory(self):
         with tempfile.TemporaryDirectory() as out:
             first = self.run_script("HEAD", out).stdout
@@ -72,6 +104,21 @@ class BaseSourceTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("is not a commit", result.stderr)
             self.assertEqual(list(Path(out).iterdir()), [])
+
+
+class DockerfileTest(unittest.TestCase):
+    def test_sources_are_touched_before_cargo_builds(self):
+        # The target directory is a cache shared by every checkout: cargo
+        # must not take sources older than its last build there for built.
+        text = (BENCH / "shardcoredb.Dockerfile").read_text()
+        touch = text.index("find Cargo.toml Cargo.lock crates -type f -exec touch {} +")
+        self.assertLess(touch, text.index("cargo build --release"))
+        self.assertLess(text.index("--mount=type=cache,target=/src/target"), touch)
+
+    def test_env_txt_names_the_server_binaries(self):
+        run = (BENCH / "run.sh").read_text()
+        self.assertIn("--entrypoint sha256sum", run)
+        self.assertIn('echo "shardcoredb binaries (sha256):$SHARDCOREDB_BINARIES"', run)
 
 
 class ComposeTest(unittest.TestCase):
