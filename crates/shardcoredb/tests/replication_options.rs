@@ -33,10 +33,11 @@ fn replication_needs_the_linux_build() {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::fs;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -86,9 +87,9 @@ Options:
   -V, --version                  Print the version
 ";
 
-    /// What a server says that has checked everything and was told of more
-    /// nodes than itself, which it cannot reach yet.
-    const UNAVAILABLE: &str = "a cluster of more than one node is not available yet";
+    /// What a server says, on its standard output, that has checked
+    /// everything and started.
+    const LISTENING: &str = " listening on ";
 
     const PEERS: &str = "1=127.0.0.1:7000,2=127.0.0.1:7010,3=127.0.0.1:7020";
 
@@ -130,7 +131,9 @@ Options:
         stderr: String,
     }
 
-    /// Runs the server until it exits. Panics if it keeps running.
+    /// Runs the server until it exits. A server that starts says so in its
+    /// first line of output and is then asked to stop, which it does with
+    /// status 0. Panics if it keeps running.
     fn run(args: &[&str]) -> Exit {
         let mut child = Command::new(env!("CARGO_BIN_EXE_shardcoredb"))
             .args(args)
@@ -138,6 +141,15 @@ Options:
             .stderr(Stdio::piped())
             .spawn()
             .expect("start the server");
+        // The first line, or nothing if the server ends without one.
+        let mut stdout = String::new();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        out.read_line(&mut stdout).unwrap();
+        if stdout.contains(LISTENING) {
+            // SAFETY: `kill` takes no pointers; the process is this test's
+            // own child, which has not been waited for.
+            unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        }
         let deadline = Instant::now() + IO_TIMEOUT;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -150,14 +162,8 @@ Options:
             }
             thread::sleep(Duration::from_millis(5));
         };
-        let mut stdout = String::new();
         let mut stderr = String::new();
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_string(&mut stdout)
-            .unwrap();
+        out.read_to_string(&mut stdout).unwrap();
         child
             .stderr
             .take()
@@ -172,8 +178,11 @@ Options:
     }
 
     /// A command line of a node of a cluster of three with two threads and
-    /// its data in `dir`, with `more` behind it.
+    /// its data in `dir`, with `more` behind it. One at a time: a node that
+    /// starts listens on the peer ports of [`PEERS`].
     fn node(dir: &TempDir, more: &[&str]) -> Exit {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         let data = dir.data();
         let mut args = vec!["--port", "0", "--threads", "2", "--node-id", "1"];
         args.extend(["--cluster-id", "7", "--data-dir", data.to_str().unwrap()]);
@@ -198,7 +207,6 @@ Options:
             "{}",
             exit.stderr
         );
-        assert!(!exit.stderr.contains(UNAVAILABLE), "{}", exit.stderr);
         assert_eq!(exit.stdout, "");
     }
 
@@ -223,7 +231,8 @@ Options:
             );
         }
         assert!(
-            exit.stdout.contains("a single node for now"),
+            exit.stdout
+                .contains("Replication (--peers names every node of the cluster"),
             "{}",
             exit.stdout
         );
@@ -321,7 +330,6 @@ Options:
                 "{}",
                 exit.stderr
             );
-            assert!(!exit.stderr.contains(UNAVAILABLE), "{}", exit.stderr);
             assert!(!exit.stderr.contains("Usage:"), "{}", exit.stderr);
             assert_eq!(exit.stdout, "");
         }
@@ -335,20 +343,18 @@ Options:
 
         use shardcoredb::cluster::{META_TMP_NAME, NodeMeta, Opened, Options};
 
-        use super::{Exit, PEERS, TempDir, UNAVAILABLE, node};
+        use super::{Exit, LISTENING, PEERS, TempDir, node};
 
-        /// The server got as far as its one refusal of replication:
-        /// everything before it was in order.
+        /// The server started as a node of its cluster: everything was in
+        /// order. (It was then asked to stop.)
         #[track_caller]
-        fn refused_as_unavailable(exit: &Exit) {
-            assert_eq!(exit.code, Some(1), "{}", exit.stderr);
-            assert!(exit.stderr.contains(UNAVAILABLE), "{}", exit.stderr);
+        fn started(exit: &Exit) {
+            assert_eq!(exit.code, Some(0), "{}", exit.stderr);
+            assert!(exit.stdout.contains(LISTENING), "{}", exit.stderr);
             assert!(!exit.stderr.contains("Usage:"), "{}", exit.stderr);
-            assert_eq!(exit.stdout, "", "it does not say that it listens");
         }
 
-        /// The server refused to start for a reason other than replication
-        /// being unavailable.
+        /// The server refused to start.
         #[track_caller]
         fn refused_at_start(exit: &Exit, parts: &[&str]) {
             assert_eq!(exit.code, Some(1), "{}", exit.stderr);
@@ -359,7 +365,6 @@ Options:
                     exit.stderr
                 );
             }
-            assert!(!exit.stderr.contains(UNAVAILABLE), "{}", exit.stderr);
             assert_eq!(exit.stdout, "");
         }
 
@@ -394,23 +399,32 @@ Options:
         }
 
         #[test]
-        fn with_peers_the_server_checks_everything_and_then_refuses_to_run() {
+        fn with_peers_the_server_starts_as_a_node_of_its_cluster() {
             let dir = TempDir::new();
+            // What is refused is refused before anything is written.
+            refused_at_start(
+                &node(&dir, &["--wal-sync", "interval:100"]),
+                &["--wal-sync: 'interval' is not available yet"],
+            );
+            assert!(!dir.data().exists(), "a refused start writes nothing");
+
             let exit = node(&dir, &[]);
-            refused_as_unavailable(&exit);
+            started(&exit);
             assert!(
                 !exit.stderr.contains("--peers names"),
                 "three nodes: {}",
                 exit.stderr
             );
-            refused_as_unavailable(&node(&dir, &["--wal-sync", "interval:100"]));
-            refused_as_unavailable(&node(&dir, &["--hot-keys", "off"]));
-            assert!(!dir.data().exists(), "a refused start writes nothing");
-
-            // Nor does it write into a directory that is there.
-            fs::create_dir(dir.data()).unwrap();
-            refused_as_unavailable(&node(&dir, &[]));
-            assert_eq!(fs::read_dir(dir.data()).unwrap().count(), 0);
+            assert!(
+                exit.stderr.contains("node 1 of cluster 7, one of 3 nodes"),
+                "{}",
+                exit.stderr
+            );
+            // The directory is the node's from then on.
+            let written = fs::read_to_string(dir.meta()).unwrap();
+            let fresh = TempDir::new();
+            assert_eq!(written, written_by_a_running_node(&fresh));
+            started(&node(&dir, &["--hot-keys", "off"]));
         }
 
         #[test]
@@ -422,10 +436,9 @@ Options:
                     .starts_with("shardcoredb-node-meta 1\ncluster-id 7\nnode-id 1\nthreads 2\n"),
                 "{written}"
             );
-            refused_as_unavailable(&node(&dir, &[]));
-            refused_as_unavailable(&node(&dir, &["--raft-tick-ms", "50"]));
+            started(&node(&dir, &[]));
+            started(&node(&dir, &["--raft-tick-ms", "50"]));
             assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
-            assert_eq!(fs::read_dir(dir.data()).unwrap().count(), 1);
         }
 
         #[test]
@@ -451,7 +464,7 @@ Options:
                 )],
             );
             assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
-            refused_as_unavailable(&node(&dir, &[]));
+            started(&node(&dir, &[]));
         }
 
         #[test]
@@ -469,7 +482,7 @@ Options:
             fs::write(dir.meta(), "").unwrap();
             refused_at_start(&node(&dir, &[]), &[&meta, "is damaged", "it is empty"]);
             fs::write(dir.meta(), &written).unwrap();
-            refused_as_unavailable(&node(&dir, &[]));
+            started(&node(&dir, &[]));
         }
 
         #[test]
@@ -481,16 +494,12 @@ Options:
             // temporary file says, the directory is nobody's yet.
             let tmp = dir.data().join(META_TMP_NAME);
             fs::rename(dir.meta(), &tmp).unwrap();
-            refused_as_unavailable(&node(&dir, &[]));
-            refused_as_unavailable(&node(&dir, &["--threads", "3"]));
             fs::write(&tmp, &written[..10]).unwrap();
-            refused_as_unavailable(&node(&dir, &[]));
-            assert!(!dir.meta().exists(), "a refused start writes nothing");
-            // The server that runs writes the file anew.
-            assert_eq!(meta_of_node().open(&dir.data()).unwrap(), Opened::Created);
+            // The server that starts writes the file anew.
+            started(&node(&dir, &[]));
             assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
             assert!(!tmp.exists());
-            refused_as_unavailable(&node(&dir, &[]));
+            started(&node(&dir, &[]));
         }
 
         #[test]
@@ -512,15 +521,15 @@ Options:
                 &node(&dir, &["--peers", "1=127.0.0.1:65535"]),
                 &["'1=127.0.0.1:65535' with 2 threads needs the ports 65535 to 65536"],
             );
-            refused_as_unavailable(&node(&dir, &["--port", "7002"]));
             assert!(!dir.data().exists(), "nothing was written");
+            started(&node(&dir, &["--port", "7002"]));
         }
 
         #[test]
         fn an_even_number_of_nodes_starts_with_a_warning() {
             let dir = TempDir::new();
             let exit = node(&dir, &["--peers", "1=127.0.0.1:7000,2=127.0.0.1:7010"]);
-            refused_as_unavailable(&exit);
+            started(&exit);
             assert!(
                 exit.stderr.contains("--peers names 2 nodes"),
                 "{}",

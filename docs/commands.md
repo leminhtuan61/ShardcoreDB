@@ -24,7 +24,7 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 | `PERSIST key` | |
 | `INCR key`, `INCRBY key increment`, `DECR key`, `DECRBY key decrement` | 64-bit signed integers. The key keeps its time limit. |
 | `DBSIZE` | Keys on all shards, added up. Can include expired keys that have not been removed yet. |
-| `INFO [section ...]` | Sections `Server`, `Clients`, `Memory`, `Persistence`, `Stats` and `Keyspace`, added up over all shards; see [INFO fields](#info-fields). `redis_version` is reported for clients that choose their commands by it. |
+| `INFO [section ...]` | Sections `Server`, `Clients`, `Memory`, `Persistence`, `Stats` and `Keyspace`, added up over all shards; see [INFO fields](#info-fields). `redis_version` is reported for clients that choose their commands by it. A node started with `--peers` has a `Replication` section as well; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
 | `BGSAVE`, `SAVE`, `LASTSAVE` | See [Snapshots](snapshots.md). They need `--snapshot-dir`; without it `BGSAVE` and `SAVE` are answered with an error. |
 
 Replies, error messages and corner cases follow Redis; a
@@ -101,7 +101,7 @@ A few commands exist only so that clients can connect without errors:
 
 | Command | Behaviour |
 |---|---|
-| `HELLO [2]` | Returns the server description. `HELLO 3` is refused with `NOPROTO`: RESP3 is not implemented, and clients fall back to RESP2. `AUTH` is not supported. |
+| `HELLO [2]` | Returns the server description. `HELLO 3` is refused with `NOPROTO`: RESP3 is not implemented, and clients fall back to RESP2. `AUTH` is not supported. On a node of a [cluster](configuration.md#a-cluster-of-nodes) of more than one node the `role` is `master` or `replica`, and `node_id` and `leader_node_id` are added. |
 | `COMMAND`, `COMMAND DOCS`, `COMMAND INFO`, `COMMAND COUNT` | Return an empty list (or `0`): no command metadata is published. |
 | `CLIENT SETINFO`, `CLIENT SETNAME` | Accepted and ignored. |
 

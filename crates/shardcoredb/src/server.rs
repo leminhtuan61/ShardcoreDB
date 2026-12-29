@@ -14,8 +14,10 @@
 //! A server started with `--peers` (and built with the feature
 //! `replication`) makes the data directory its own, and each thread opens
 //! its shard from the shard's log there before the server serves anything;
-//! see the module `replicated` of the worker. For now the list may name
-//! this node only.
+//! see the module `replicated` of the worker. With more nodes than this
+//! one in the list, each thread also listens for the same thread of the
+//! other nodes, and the threads share what the node knows of itself
+//! ([`NodeStatus`](crate::cluster::NodeStatus)).
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -135,10 +137,9 @@ pub enum StartError {
     Snapshot(SnapshotError),
     /// The replication settings or the data directory cannot be used.
     Replication(crate::cluster::Error),
-    /// The settings and the data directory are in order, but `--peers`
-    /// names more nodes than this one, and the nodes of a cluster cannot
-    /// talk to each other yet.
-    ReplicationUnavailable,
+    /// A thread cannot listen for the other nodes of `--peers`, or cannot
+    /// find them.
+    Peers(String),
     /// A thread could not open its shard from the shard's log in the data
     /// directory.
     ReplicatedShard {
@@ -184,13 +185,7 @@ impl std::fmt::Display for StartError {
                  it cannot read completely; move the snapshot files away to start empty)"
             ),
             Self::Replication(error) => write!(f, "{error}"),
-            Self::ReplicationUnavailable => write!(
-                f,
-                "a cluster of more than one node is not available yet: the options and the \
-                 data directory were checked, but the nodes cannot talk to each other yet. \
-                 Name this node alone in --peers to run a single replicated node, or start \
-                 the server without --peers to run one that stands alone"
-            ),
+            Self::Peers(reason) => write!(f, "{reason}"),
             Self::ReplicatedShard { shard, reason } => write!(
                 f,
                 "cannot open shard {shard} from its log: {reason}. The server does not start \
@@ -326,11 +321,6 @@ impl Server {
             let meta = replication
                 .prepare(threads, config.addr)
                 .map_err(StartError::Replication)?;
-            // A node of a cluster that cannot reach the others must not
-            // serve under the name of that cluster.
-            if replication.peers.len() > 1 {
-                return Err(StartError::ReplicationUnavailable);
-            }
             match replication.wal_sync {
                 crate::cluster::WalSync::Always => {}
                 crate::cluster::WalSync::Never => eprintln!(
@@ -356,7 +346,9 @@ impl Server {
             // From here on the directory is this node's.
             meta.open(&replication.data_dir)
                 .map_err(StartError::Replication)?;
-            view = Some(Arc::new(shardcoredb_replication::node::NodeView::new(
+            view = Some(Arc::new(crate::cluster::NodeStatus::new(
+                replication.node_id,
+                replication.peers.len(),
                 threads as u32,
             )));
         }
@@ -501,14 +493,26 @@ impl Server {
         }
         #[cfg(feature = "replication")]
         if let Some(replication) = &config.replication {
-            eprintln!(
-                "shardcoredb: node {} of cluster {}, alone in its cluster: {} keys restored \
-                 from the logs in {}",
-                replication.node_id,
-                replication.cluster_id,
-                loaded.keys,
-                replication.data_dir.display(),
-            );
+            if replication.peers.len() == 1 {
+                eprintln!(
+                    "shardcoredb: node {} of cluster {}, alone in its cluster: {} keys \
+                     restored from the logs in {}",
+                    replication.node_id,
+                    replication.cluster_id,
+                    loaded.keys,
+                    replication.data_dir.display(),
+                );
+            } else {
+                eprintln!(
+                    "shardcoredb: node {} of cluster {}, one of {} nodes, with its logs in {}: \
+                     it serves clients once it leads, and answers -READONLY or -TRYAGAIN \
+                     until then",
+                    replication.node_id,
+                    replication.cluster_id,
+                    replication.peers.len(),
+                    replication.data_dir.display(),
+                );
+            }
         }
         Ok(server)
     }
