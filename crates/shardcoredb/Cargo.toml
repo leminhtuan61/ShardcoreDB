@@ -5,8 +5,11 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+replication = ["dep:shardcoredb-replication"]
+
 [dependencies]
-shardcoredb-replication = { path = "../replication" }
+shardcoredb-replication = { path = "../replication", optional = true }
 shardcoredb-resp = { path = "../resp" }
 shardcoredb-storage = { path = "../storage" }
 xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }

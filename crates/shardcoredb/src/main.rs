@@ -54,7 +54,8 @@ Options:
                                  size; use it when measuring performance
 
 Replication (not available yet: with --peers the server checks these options
-and the data directory, and then refuses to run):
+and the data directory, and then refuses to run; a build without the
+'replication' feature refuses without checking):
       --peers <ID>=<HOST>:<PORT>,...
                                  Every node of the cluster, this one included, each
                                  with the first port of its peer port range: thread i

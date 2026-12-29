@@ -280,6 +280,11 @@ impl Server {
             ));
         }
 
+        #[cfg(not(feature = "replication"))]
+        if config.replication.is_some() {
+            return Err(StartError::InvalidConfig(crate::cluster::NOT_BUILT));
+        }
+        #[cfg(feature = "replication")]
         if let Some(replication) = &config.replication {
             if config.snapshot_dir.is_some() {
                 return Err(StartError::InvalidConfig(
@@ -293,13 +298,15 @@ impl Server {
             if let Some(warning) = replication.warning() {
                 eprintln!("shardcoredb: {warning}");
             }
+            // Reads the data directory and writes nothing.
             replication
                 .prepare(threads, config.addr)
                 .map_err(StartError::Replication)?;
             // The server cannot replicate yet, and must not serve as a node
             // that stands alone under the name of a cluster. This is the one
-            // place that refuses: what makes the threads replicate replaces
-            // this return.
+            // place that refuses. What makes the threads replicate replaces
+            // this return, and first makes the data directory this node's
+            // with `NodeMeta::open`.
             return Err(StartError::ReplicationUnavailable);
         }
 

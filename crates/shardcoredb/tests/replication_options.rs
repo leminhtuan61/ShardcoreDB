@@ -40,7 +40,7 @@ mod linux {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use shardcoredb::cluster::{META_NAME, META_TMP_NAME};
+    use shardcoredb::cluster::META_NAME;
 
     use super::common::process::{IO_TIMEOUT, Server};
 
@@ -86,7 +86,10 @@ Options:
   -V, --version                  Print the version
 ";
 
+    /// What a server says that has checked everything and cannot replicate.
     const UNAVAILABLE: &str = "replication is not available yet";
+
+    const PEERS: &str = "1=127.0.0.1:7000,2=127.0.0.1:7010,3=127.0.0.1:7020";
 
     /// A directory of its own for one test, removed when dropped.
     struct TempDir(PathBuf);
@@ -173,22 +176,9 @@ Options:
         let data = dir.data();
         let mut args = vec!["--port", "0", "--threads", "2", "--node-id", "1"];
         args.extend(["--cluster-id", "7", "--data-dir", data.to_str().unwrap()]);
-        args.extend([
-            "--peers",
-            "1=127.0.0.1:7000,2=127.0.0.1:7010,3=127.0.0.1:7020",
-        ]);
+        args.extend(["--peers", PEERS]);
         args.extend(more);
         run(&args)
-    }
-
-    /// The server got as far as its one refusal of replication: everything
-    /// before it was in order.
-    #[track_caller]
-    fn refused_as_unavailable(exit: &Exit) {
-        assert_eq!(exit.code, Some(1), "{}", exit.stderr);
-        assert!(exit.stderr.contains(UNAVAILABLE), "{}", exit.stderr);
-        assert!(!exit.stderr.contains("Usage:"), "{}", exit.stderr);
-        assert_eq!(exit.stdout, "", "it does not say that it listens");
     }
 
     /// The command line was refused when it was read.
@@ -207,22 +197,6 @@ Options:
             "{}",
             exit.stderr
         );
-        assert!(!exit.stderr.contains(UNAVAILABLE), "{}", exit.stderr);
-        assert_eq!(exit.stdout, "");
-    }
-
-    /// The server refused to start for a reason other than replication
-    /// being unavailable.
-    #[track_caller]
-    fn refused_at_start(exit: &Exit, parts: &[&str]) {
-        assert_eq!(exit.code, Some(1), "{}", exit.stderr);
-        for part in parts {
-            assert!(
-                exit.stderr.contains(part),
-                "'{part}' is not in: {}",
-                exit.stderr
-            );
-        }
         assert!(!exit.stderr.contains(UNAVAILABLE), "{}", exit.stderr);
         assert_eq!(exit.stdout, "");
     }
@@ -277,86 +251,6 @@ Options:
     }
 
     #[test]
-    fn with_peers_the_server_checks_everything_and_then_refuses_to_run() {
-        let dir = TempDir::new();
-        let exit = node(&dir, &[]);
-        refused_as_unavailable(&exit);
-        assert!(
-            !exit.stderr.contains("--peers names"),
-            "three nodes: {}",
-            exit.stderr
-        );
-        // The first start wrote the file; the next ones find it in order.
-        let written = fs::read_to_string(dir.meta()).unwrap();
-        assert!(
-            written.starts_with("shardcoredb-node-meta 1\ncluster-id 7\n"),
-            "{written}"
-        );
-        assert!(written.contains("\nthreads 2\n"), "{written}");
-        assert!(!dir.data().join(META_TMP_NAME).exists());
-        refused_as_unavailable(&node(&dir, &[]));
-        refused_as_unavailable(&node(&dir, &["--wal-sync", "interval:100"]));
-        refused_as_unavailable(&node(&dir, &["--hot-keys", "off"]));
-        assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
-    }
-
-    #[test]
-    fn a_data_directory_of_other_settings_refuses_the_start() {
-        let dir = TempDir::new();
-        refused_as_unavailable(&node(&dir, &[]));
-        let written = fs::read_to_string(dir.meta()).unwrap();
-        let meta = dir.meta().display().to_string();
-        refused_at_start(
-            &node(&dir, &["--threads", "3"]),
-            &[&meta, "--threads is 3 for this start and 2 in the file"],
-        );
-        refused_at_start(
-            &node(&dir, &["--cluster-id", "8", "--node-id", "2"]),
-            &[
-                "--cluster-id is 8 for this start and 7 in the file",
-                "--node-id is 2 for this start and 1 in the file",
-            ],
-        );
-        refused_at_start(
-            &node(&dir, &["--peers", "1=127.0.0.1:7000"]),
-            &["--peers is 1=127.0.0.1:7000 for this start and \
-                 1=127.0.0.1:7000,2=127.0.0.1:7010,3=127.0.0.1:7020 in the file"],
-        );
-        assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
-        refused_as_unavailable(&node(&dir, &[]));
-    }
-
-    #[test]
-    fn a_damaged_node_meta_refuses_the_start() {
-        let dir = TempDir::new();
-        refused_as_unavailable(&node(&dir, &[]));
-        let written = fs::read_to_string(dir.meta()).unwrap();
-        let meta = dir.meta().display().to_string();
-        fs::write(dir.meta(), written.replace("threads 2", "threads 3")).unwrap();
-        refused_at_start(&node(&dir, &[]), &[&meta, "is damaged", "its checksum is"]);
-        refused_at_start(&node(&dir, &["--threads", "3"]), &[&meta, "is damaged"]);
-        fs::write(dir.meta(), &written[..written.len() / 2]).unwrap();
-        refused_at_start(&node(&dir, &[]), &[&meta, "is damaged"]);
-        fs::write(dir.meta(), "").unwrap();
-        refused_at_start(&node(&dir, &[]), &[&meta, "is damaged", "it is empty"]);
-        fs::write(dir.meta(), &written).unwrap();
-        refused_as_unavailable(&node(&dir, &[]));
-    }
-
-    #[test]
-    fn a_start_that_died_before_the_rename_is_started_again() {
-        let dir = TempDir::new();
-        refused_as_unavailable(&node(&dir, &[]));
-        let written = fs::read_to_string(dir.meta()).unwrap();
-        // What a server that died between writing the temporary file and
-        // renaming it leaves behind.
-        fs::rename(dir.meta(), dir.data().join(META_TMP_NAME)).unwrap();
-        refused_as_unavailable(&node(&dir, &[]));
-        assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
-        assert!(!dir.data().join(META_TMP_NAME).exists());
-    }
-
-    #[test]
     fn options_that_are_refused_when_they_are_read() {
         let dir = TempDir::new();
         refused_as_usage(
@@ -405,38 +299,228 @@ Options:
         assert!(!dir.data().exists(), "nothing was written");
     }
 
+    /// A build without the `replication` feature reads the options and
+    /// refuses to start with them, whatever they say.
+    #[cfg(not(feature = "replication"))]
     #[test]
-    fn port_ranges_are_checked_with_the_number_of_threads() {
+    fn a_build_without_replication_refuses_peers() {
         let dir = TempDir::new();
-        refused_at_start(
-            &node(&dir, &["--port", "7001"]),
-            &["--port 7001 is one of the ports 7000 to 7001", "2 threads"],
-        );
-        refused_at_start(
-            &node(&dir, &["--port", "7011"]),
-            &["--port 7011", "'2=127.0.0.1:7010'"],
-        );
-        refused_at_start(
-            &node(&dir, &["--threads", "11"]),
-            &["'1=127.0.0.1:7000' and '2=127.0.0.1:7010'", "overlap"],
-        );
-        refused_at_start(
-            &node(&dir, &["--peers", "1=127.0.0.1:65535"]),
-            &["'1=127.0.0.1:65535' with 2 threads needs the ports 65535 to 65536"],
-        );
+        for more in [&[][..], &["--threads", "3"], &["--port", "7001"]] {
+            let exit = node(&dir, more);
+            assert_eq!(exit.code, Some(1), "{}", exit.stderr);
+            for part in ["this build of the server has no replication", "--peers"] {
+                assert!(exit.stderr.contains(part), "{}", exit.stderr);
+            }
+            assert!(
+                exit.stderr.contains("feature 'replication'"),
+                "{}",
+                exit.stderr
+            );
+            assert!(!exit.stderr.contains(UNAVAILABLE), "{}", exit.stderr);
+            assert!(!exit.stderr.contains("Usage:"), "{}", exit.stderr);
+            assert_eq!(exit.stdout, "");
+        }
         assert!(!dir.data().exists(), "nothing was written");
-        refused_as_unavailable(&node(&dir, &["--port", "7002"]));
     }
 
-    #[test]
-    fn an_even_number_of_nodes_starts_with_a_warning() {
-        let dir = TempDir::new();
-        let exit = node(&dir, &["--peers", "1=127.0.0.1:7000,2=127.0.0.1:7010"]);
-        refused_as_unavailable(&exit);
-        assert!(
-            exit.stderr.contains("--peers names 2 nodes"),
-            "{}",
-            exit.stderr
-        );
+    /// What a build with the `replication` feature does with `--peers`.
+    #[cfg(feature = "replication")]
+    mod replication {
+        use std::fs;
+
+        use shardcoredb::cluster::{META_TMP_NAME, NodeMeta, Opened, Options};
+
+        use super::{Exit, PEERS, TempDir, UNAVAILABLE, node};
+
+        /// The server got as far as its one refusal of replication:
+        /// everything before it was in order.
+        #[track_caller]
+        fn refused_as_unavailable(exit: &Exit) {
+            assert_eq!(exit.code, Some(1), "{}", exit.stderr);
+            assert!(exit.stderr.contains(UNAVAILABLE), "{}", exit.stderr);
+            assert!(!exit.stderr.contains("Usage:"), "{}", exit.stderr);
+            assert_eq!(exit.stdout, "", "it does not say that it listens");
+        }
+
+        /// The server refused to start for a reason other than replication
+        /// being unavailable.
+        #[track_caller]
+        fn refused_at_start(exit: &Exit, parts: &[&str]) {
+            assert_eq!(exit.code, Some(1), "{}", exit.stderr);
+            for part in parts {
+                assert!(
+                    exit.stderr.contains(part),
+                    "'{part}' is not in: {}",
+                    exit.stderr
+                );
+            }
+            assert!(!exit.stderr.contains(UNAVAILABLE), "{}", exit.stderr);
+            assert_eq!(exit.stdout, "");
+        }
+
+        /// What a server that runs with the command line of [`node`] records
+        /// about its data directory.
+        fn meta_of_node() -> NodeMeta {
+            let mut options = Options::default();
+            let args = [
+                "--node-id",
+                "1",
+                "--cluster-id",
+                "7",
+                "--data-dir",
+                "unused",
+            ];
+            let mut args = args
+                .into_iter()
+                .chain(["--peers", PEERS])
+                .map(str::to_owned);
+            while let Some(option) = args.next() {
+                assert!(options.accept(&option, &mut args).unwrap());
+            }
+            NodeMeta::of(&options.finish(false, None).unwrap().unwrap(), 2)
+        }
+
+        /// Makes the data directory of `dir` the one of the node of
+        /// [`node`], as a server that runs would, and returns its
+        /// `node.meta`.
+        fn written_by_a_running_node(dir: &TempDir) -> String {
+            assert_eq!(meta_of_node().open(&dir.data()).unwrap(), Opened::Created);
+            fs::read_to_string(dir.meta()).unwrap()
+        }
+
+        #[test]
+        fn with_peers_the_server_checks_everything_and_then_refuses_to_run() {
+            let dir = TempDir::new();
+            let exit = node(&dir, &[]);
+            refused_as_unavailable(&exit);
+            assert!(
+                !exit.stderr.contains("--peers names"),
+                "three nodes: {}",
+                exit.stderr
+            );
+            refused_as_unavailable(&node(&dir, &["--wal-sync", "interval:100"]));
+            refused_as_unavailable(&node(&dir, &["--hot-keys", "off"]));
+            assert!(!dir.data().exists(), "a refused start writes nothing");
+
+            // Nor does it write into a directory that is there.
+            fs::create_dir(dir.data()).unwrap();
+            refused_as_unavailable(&node(&dir, &[]));
+            assert_eq!(fs::read_dir(dir.data()).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn a_data_directory_of_this_node_is_in_order() {
+            let dir = TempDir::new();
+            let written = written_by_a_running_node(&dir);
+            assert!(
+                written
+                    .starts_with("shardcoredb-node-meta 1\ncluster-id 7\nnode-id 1\nthreads 2\n"),
+                "{written}"
+            );
+            refused_as_unavailable(&node(&dir, &[]));
+            refused_as_unavailable(&node(&dir, &["--raft-tick-ms", "50"]));
+            assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
+            assert_eq!(fs::read_dir(dir.data()).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn a_data_directory_of_other_settings_refuses_the_start() {
+            let dir = TempDir::new();
+            let written = written_by_a_running_node(&dir);
+            let meta = dir.meta().display().to_string();
+            refused_at_start(
+                &node(&dir, &["--threads", "3"]),
+                &[&meta, "--threads is 3 for this start and 2 in the file"],
+            );
+            refused_at_start(
+                &node(&dir, &["--cluster-id", "8", "--node-id", "2"]),
+                &[
+                    "--cluster-id is 8 for this start and 7 in the file",
+                    "--node-id is 2 for this start and 1 in the file",
+                ],
+            );
+            refused_at_start(
+                &node(&dir, &["--peers", "1=127.0.0.1:7000"]),
+                &[&format!(
+                    "--peers is 1=127.0.0.1:7000 for this start and {PEERS} in the file"
+                )],
+            );
+            assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
+            refused_as_unavailable(&node(&dir, &[]));
+        }
+
+        #[test]
+        fn a_damaged_node_meta_refuses_the_start() {
+            let dir = TempDir::new();
+            let written = written_by_a_running_node(&dir);
+            let meta = dir.meta().display().to_string();
+            let changed = written.replace("threads 2", "threads 3");
+            fs::write(dir.meta(), &changed).unwrap();
+            refused_at_start(&node(&dir, &[]), &[&meta, "is damaged", "its checksum is"]);
+            refused_at_start(&node(&dir, &["--threads", "3"]), &[&meta, "is damaged"]);
+            assert_eq!(fs::read_to_string(dir.meta()).unwrap(), changed);
+            fs::write(dir.meta(), &written[..written.len() / 2]).unwrap();
+            refused_at_start(&node(&dir, &[]), &[&meta, "is damaged"]);
+            fs::write(dir.meta(), "").unwrap();
+            refused_at_start(&node(&dir, &[]), &[&meta, "is damaged", "it is empty"]);
+            fs::write(dir.meta(), &written).unwrap();
+            refused_as_unavailable(&node(&dir, &[]));
+        }
+
+        #[test]
+        fn a_start_that_died_before_the_rename_is_a_first_start() {
+            let dir = TempDir::new();
+            let written = written_by_a_running_node(&dir);
+            // What a server that died between writing the temporary file
+            // and renaming it leaves behind: no `node.meta`. Whatever the
+            // temporary file says, the directory is nobody's yet.
+            let tmp = dir.data().join(META_TMP_NAME);
+            fs::rename(dir.meta(), &tmp).unwrap();
+            refused_as_unavailable(&node(&dir, &[]));
+            refused_as_unavailable(&node(&dir, &["--threads", "3"]));
+            fs::write(&tmp, &written[..10]).unwrap();
+            refused_as_unavailable(&node(&dir, &[]));
+            assert!(!dir.meta().exists(), "a refused start writes nothing");
+            // The server that runs writes the file anew.
+            assert_eq!(meta_of_node().open(&dir.data()).unwrap(), Opened::Created);
+            assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
+            assert!(!tmp.exists());
+            refused_as_unavailable(&node(&dir, &[]));
+        }
+
+        #[test]
+        fn port_ranges_are_checked_with_the_number_of_threads() {
+            let dir = TempDir::new();
+            refused_at_start(
+                &node(&dir, &["--port", "7001"]),
+                &["--port 7001 is one of the ports 7000 to 7001", "2 threads"],
+            );
+            refused_at_start(
+                &node(&dir, &["--port", "7011"]),
+                &["--port 7011", "'2=127.0.0.1:7010'"],
+            );
+            refused_at_start(
+                &node(&dir, &["--threads", "11"]),
+                &["'1=127.0.0.1:7000' and '2=127.0.0.1:7010'", "overlap"],
+            );
+            refused_at_start(
+                &node(&dir, &["--peers", "1=127.0.0.1:65535"]),
+                &["'1=127.0.0.1:65535' with 2 threads needs the ports 65535 to 65536"],
+            );
+            refused_as_unavailable(&node(&dir, &["--port", "7002"]));
+            assert!(!dir.data().exists(), "nothing was written");
+        }
+
+        #[test]
+        fn an_even_number_of_nodes_starts_with_a_warning() {
+            let dir = TempDir::new();
+            let exit = node(&dir, &["--peers", "1=127.0.0.1:7000,2=127.0.0.1:7010"]);
+            refused_as_unavailable(&exit);
+            assert!(
+                exit.stderr.contains("--peers names 2 nodes"),
+                "{}",
+                exit.stderr
+            );
+        }
     }
 }

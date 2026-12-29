@@ -13,10 +13,14 @@ bench-smoke:
 bench-test:
 	python3 -m unittest discover -s bench/tests
 
+# The server is checked twice: as it is built by default, and with the
+# `replication` feature, which brings in the replication crate.
 check:
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
+	cargo clippy -p shardcoredb --all-targets --features replication -- -D warnings
+	cargo test -p shardcoredb --features replication
 
 # The same checks inside the Linux development container, where the server and
 # its integration tests can run, followed by redis-cli and go-redis against the

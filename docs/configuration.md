@@ -127,11 +127,21 @@ the thread of the connection would answer a read of `key` from a copy.
 ## Replication options
 
 *Status: not usable yet.* The server cannot replicate. The options below are read and
-checked, and the data directory is prepared, so that the command line and the directory of a
-node are settled before replication itself arrives; a server started with `--peers` then
-**refuses to run**, with a message that says so. It does not serve as a standalone server
-under the name of a cluster. Without `--peers` nothing here applies and the server starts as
-it always has.
+checked, and an existing data directory is compared with them, so that the command line and
+the directory of a node are settled before replication itself arrives; a server started with
+`--peers` then **refuses to run**, with a message that says so, and writes nothing. It does
+not serve as a standalone server under the name of a cluster. Without `--peers` nothing here
+applies and the server starts as it always has.
+
+**The default build does not include the replication crate.** The server is built without
+it unless the `replication` feature is on:
+
+```sh
+cargo build --release -p shardcoredb --features replication
+```
+
+A build without the feature still reads the options, and refuses to start with `--peers`
+with a message that names the feature; it does not look at the data directory.
 
 `--peers` is what turns replication on; every other option of this table is refused
 without it.
@@ -168,18 +178,20 @@ shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcore
 - `--hot-keys on` is refused with `--peers`, and `--hot-keys` is `off` by default with it:
   a thread would answer a read from its copy of a [hot key](#hot-keys) without asking the
   shard's group whether the copy is current.
-- The build has to be the io_uring one (Linux).
+- The build has to be the io_uring one (Linux), with the `replication` feature.
 
 **`node.meta`.** The logs in a data directory are only valid for the node that wrote them,
 with its number of threads: unlike a [snapshot](snapshots.md), a log cannot be loaded by a
-server with another `--threads`. On its first start with a data directory the server writes
-the file `node.meta` there: the cluster id, the node id, the number of threads, the rule
+server with another `--threads`. On its first start with a data directory a server that
+replicates writes the file `node.meta` there: the cluster id, the node id, the number of threads, the rule
 that assigns keys to shards, the versions of the log, log entry and snapshot formats, and
 the list of peers, closed by a checksum. The file is written under the name `node.meta.tmp`,
 synced and renamed, so a server that dies while writing it leaves a directory that the next
 start treats as new.
 
-On every later start the file is compared with the command line and the build:
+A start that is refused because replication is not available yet does not write the file,
+and leaves a directory without one as it is. A `node.meta` that is there is compared with
+the command line and the build on every start:
 
 - **Any difference refuses the start**, with a message that names every value that differs,
   as given for this start and as found in the file. Changing `--threads`, the ids, or the
