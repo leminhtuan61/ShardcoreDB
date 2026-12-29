@@ -45,6 +45,10 @@ Options:
                                  thread. Writes that would exceed it are answered
                                  with an OOM error; nothing is evicted. 0 means no
                                  limit [default: 0]
+      --hot-keys <on|off>        Copy the keys that are read far more than others to
+                                 every thread, which then answers reads of them itself;
+                                 a write to such a key is answered once every copy has
+                                 it [default: on]
       --exact-queue-size         Fail to start, instead of running with smaller io_uring
                                  queues, if the kernel cannot allocate the preferred
                                  size; use it when measuring performance
@@ -153,6 +157,14 @@ fn parse_args(
             }
             "--max-memory" => config.max_memory = value(&option, args.next())?,
             "--exact-queue-size" => config.exact_queue_size = true,
+            "--hot-keys" => {
+                config.hot_keys = match args.next().as_deref() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    Some(other) => return Err(format!("invalid value '{other}' for --hot-keys")),
+                    None => return Err("--hot-keys needs a value".to_owned()),
+                };
+            }
             "--snapshot-dir" => {
                 config.snapshot_dir = Some(value::<std::path::PathBuf>(&option, args.next())?);
             }
