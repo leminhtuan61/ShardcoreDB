@@ -32,16 +32,26 @@
 //! it covers.
 //!
 //! ```text
-//! header, 56 bytes
+//! header, 56 bytes in version 1 and 72 in version 2
 //!    0   8  magic "SCDBSNAP"
-//!    8   4  format version (1)
+//!    8   4  format version (1 or 2)
 //!   12   4  number of this shard
 //!   16   4  number of shards
 //!   20   4  reserved, zero
-//!   24   8  seed of the hash that assigns keys to shards
+//!   24   8  what identifies the assignment of keys to shards
 //!   32   8  generation
 //!   40   8  the moment the snapshot of this shard shows, Unix time in ms
-//!   48   8  checksum of bytes 0..48
+//!   48   8  version 1: checksum of bytes 0..48
+//!           version 2: index of the last log entry the snapshot includes
+//!   56   8  version 2: term of that entry
+//!   64   8  version 2: checksum of bytes 0..64
+//!
+//! membership, in version 2 only, once, right behind the header
+//!    0   4  tag "CONF"
+//!    4   4  length of the payload in bytes
+//!    8   8  checksum of the payload, seeded with the checksum of the header
+//!   16      payload: number of voters (4), number of learners (4), then the
+//!           node ids of the voters and of the learners, 8 bytes each
 //!
 //! block, any number of them
 //!    0   4  tag "BLCK"
@@ -62,6 +72,39 @@
 //! (a torn write, a truncated copy) has no end marker and is rejected, as is
 //! one with a block whose checksum does not match or with blocks missing,
 //! repeated or out of order (the seed of the block checksum).
+//!
+//! # The two versions
+//!
+//! **Version 1** is the snapshot of a server that stands alone, and what
+//! such a server writes: [`ShardHeader::encode`], the manifest, and
+//! [`write_snapshot`].
+//!
+//! **Version 2** ([`REPLICATED_FORMAT_VERSION`]) is the snapshot of a shard
+//! whose writes go through a replicated log. Such a snapshot stands for a
+//! prefix of that log, so the file says which ([`LastIncluded`]): the index
+//! and the term of the last entry whose effect it contains, and the nodes
+//! that were members of the shard's group at that entry. The moment in the
+//! header is then the time up to which the log had been applied, the time
+//! its last entry carries, and not what a clock said. The membership is in a
+//! block of its own because its length varies; that block is not counted as
+//! a block of records, neither in the numbering of those nor in the end
+//! marker, so everything behind it is written exactly as in version 1. Its
+//! checksum is seeded with that of the header, which ties it to this file.
+//! [`ShardHeader::encode_replicated`] writes the header and the membership.
+//!
+//! A version 2 file belongs to one shard and is complete on its own: no
+//! manifest names it. It is read with [`read_shard_file`], or loaded with
+//! [`load_shard_file`] or a [`ShardLoader`]. A snapshot found through a
+//! manifest consists of version 1 files; [`load_shard`] refuses a version 2
+//! file there. The manifest itself has version 1 only.
+//!
+//! Any other version is refused with a message that names it.
+//!
+//! Two nodes that replicate a shard send each other these files, so they
+//! must agree on the format and on which keys a shard holds. What a node
+//! tells the other about itself for that comparison is
+//! [`REPLICATED_FORMAT_VERSION`] and the value it writes into the field at
+//! offset 24, [`crate::dispatch::SHARD_LAYOUT`].
 //!
 //! # Manifest
 //!
@@ -91,8 +134,30 @@
 //! The caller treats that as a failure to start; nothing is loaded
 //! partially.
 //!
-//! This module does blocking file I/O and is meant for startup, tools and
-//! tests. The running server writes the same bytes through io_uring.
+//! **Which keys have expired** is decided by the caller, never by a clock
+//! read in here ([`Expiry`]). A server that stands alone leaves out the
+//! keys whose deadline lies before its own clock. A replica must not: what
+//! it holds has to follow from the log alone, and its clock is not part of
+//! the log. It keeps every key ([`Expiry::Keep`]) and lets the time of the
+//! entries it applies afterwards decide.
+//!
+//! # Reading in steps
+//!
+//! [`ShardReader`] reads a shard file without doing any I/O and without
+//! ever taking long: the caller gives it the bytes of the file as it gets
+//! hold of them, in pieces of any size, and asks for the records a bounded
+//! number at a time ([`ShardReader::step`]). A thread that has other work,
+//! and gets the bytes of the file from io_uring, loads a snapshot that way
+//! between its other duties. [`ShardLoader`] is the same with the checks
+//! and the choice of keys that loading one shard's own file needs.
+//!
+//! [`read_shard_file`] and [`load_shard_file`] are these two, driven to the
+//! end with blocking reads, so that a file reads the same in both ways.
+//!
+//! Apart from those two, [`load_shard`] and the writing of whole files,
+//! which do blocking file I/O and are meant for startup, tools and tests,
+//! this module only encodes and decodes. The running server writes the same
+//! bytes through io_uring.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -103,8 +168,14 @@ use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 
 use crate::dispatch::shard_of;
 
-/// The version of the file format this code writes and reads.
+/// The version of the file format a server that stands alone writes, and
+/// the only version of the manifest.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// The version of the shard file of a replicated shard, which says what of
+/// the shard's log it includes. Also what a node tells the other nodes of
+/// its group about the snapshots it writes and reads.
+pub const REPLICATED_FORMAT_VERSION: u32 = 2;
 
 /// Name of the manifest in the snapshot directory.
 pub const MANIFEST_NAME: &str = "snapshot.manifest";
@@ -115,10 +186,19 @@ pub const TMP_SUFFIX: &str = ".tmp";
 const FILE_MAGIC: &[u8; 8] = b"SCDBSNAP";
 const MANIFEST_MAGIC: &[u8; 8] = b"SCDBMANI";
 const BLOCK_TAG: &[u8; 4] = b"BLCK";
+const MEMBERSHIP_TAG: &[u8; 4] = b"CONF";
 const END_TAG: &[u8; 4] = b"END.";
 
-/// Length of the header of a shard file.
+/// Length of the header of a shard file of version 1.
 pub const FILE_HEADER_LEN: usize = 56;
+/// Length of the header of a shard file of version 2.
+pub const REPLICATED_HEADER_LEN: usize = 72;
+/// Most members, voters and learners together, a shard file may name.
+pub const MAX_MEMBERS: usize = 255;
+/// Bytes of the payload of a membership block before the node ids.
+const MEMBERSHIP_FIXED_LEN: usize = 8;
+/// Bytes a reader must have seen to know the magic number and the version.
+const VERSION_END: usize = 12;
 /// Length of the header in front of the payload of a block.
 pub const BLOCK_HEADER_LEN: usize = 16;
 /// Length of the end marker of a shard file.
@@ -335,16 +415,116 @@ pub fn remove_stale_files(dir: &Path, keep: Option<u64>) -> io::Result<()> {
     Ok(())
 }
 
-/// What the header of a shard file says.
+/// What the header of a shard file says, in either version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShardHeader {
     pub shard: u32,
     pub shards: u32,
+    /// What identifies the assignment of keys to shards.
     pub seed: u64,
     pub generation: u64,
     /// The moment the snapshot of this shard shows, Unix time in
-    /// milliseconds.
+    /// milliseconds. For a replicated shard: the time up to which its log
+    /// had been applied.
     pub started_ms: u64,
+}
+
+/// What of a shard's log a snapshot includes: the last entry whose effect
+/// is in it, and who the members of the shard's group were at that entry.
+///
+/// The members are node ids. A file names at least one voter and at most
+/// [`MAX_MEMBERS`] nodes, none of them 0 and none twice, each list in
+/// ascending order, so that a membership has one encoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastIncluded {
+    /// The index of the entry.
+    pub index: u64,
+    /// The term of the entry.
+    pub term: u64,
+    /// The nodes whose votes count.
+    pub voters: Vec<u64>,
+    /// The nodes that receive the log without a vote.
+    pub learners: Vec<u64>,
+}
+
+impl LastIncluded {
+    /// What is wrong with the membership, if anything.
+    fn check_members(&self) -> Result<(), String> {
+        if self.voters.is_empty() {
+            return Err("the membership has no voters".to_owned());
+        }
+        let members = self.voters.len() + self.learners.len();
+        if members > MAX_MEMBERS {
+            return Err(format!(
+                "the membership has {members} nodes, more than {MAX_MEMBERS}"
+            ));
+        }
+        for (what, ids) in [("voters", &self.voters), ("learners", &self.learners)] {
+            if ids.first() == Some(&0) {
+                return Err(format!("the {what} of the membership include node 0"));
+            }
+            if !ids.is_sorted_by(|a, b| a < b) {
+                return Err(format!(
+                    "the {what} of the membership are not in ascending order"
+                ));
+            }
+        }
+        if let Some(both) = self
+            .learners
+            .iter()
+            .find(|id| self.voters.binary_search(id).is_ok())
+        {
+            return Err(format!(
+                "node {both} is a voter and a learner in the membership"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Appends the membership block of a file whose header has the
+    /// checksum `header_checksum`.
+    fn encode_members(&self, out: &mut Vec<u8>, header_checksum: u64) {
+        let len = MEMBERSHIP_FIXED_LEN + 8 * (self.voters.len() + self.learners.len());
+        out.extend_from_slice(MEMBERSHIP_TAG);
+        // At most `MAX_MEMBERS` ids.
+        out.extend_from_slice(&(len as u32).to_le_bytes());
+        let checksum_at = out.len();
+        out.extend_from_slice(&[0; 8]);
+        let payload = out.len();
+        out.extend_from_slice(&(self.voters.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.learners.len() as u32).to_le_bytes());
+        for id in self.voters.iter().chain(&self.learners) {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        debug_assert_eq!(out.len() - payload, len);
+        let checksum = xxh3_64_with_seed(&out[payload..], header_checksum);
+        out[checksum_at..payload].copy_from_slice(&checksum.to_le_bytes());
+    }
+
+    /// The voters and learners in the payload of a membership block, which
+    /// has passed its checksum.
+    fn decode_members(payload: &[u8]) -> Result<(Vec<u64>, Vec<u64>), String> {
+        if payload.len() < MEMBERSHIP_FIXED_LEN {
+            return Err(format!(
+                "the membership is {} bytes long, shorter than its two counts",
+                payload.len()
+            ));
+        }
+        let (voters, learners) = (u32_at(payload, 0) as usize, u32_at(payload, 4) as usize);
+        // The length is bounded, so the counts it must match are too.
+        if payload.len() - MEMBERSHIP_FIXED_LEN != voters.saturating_add(learners).saturating_mul(8)
+        {
+            return Err(format!(
+                "the membership counts {voters} voters and {learners} learners, which its {} \
+                 bytes do not hold",
+                payload.len()
+            ));
+        }
+        let (ids, _) = payload[MEMBERSHIP_FIXED_LEN..].as_chunks::<8>();
+        let mut ids = ids.iter().map(|id| u64::from_le_bytes(*id));
+        let voters: Vec<u64> = ids.by_ref().take(voters).collect();
+        Ok((voters, ids.collect()))
+    }
 }
 
 impl ShardHeader {
@@ -364,21 +544,72 @@ impl ShardHeader {
         debug_assert_eq!(out.len() - start, FILE_HEADER_LEN);
     }
 
-    fn decode(bytes: &[u8; FILE_HEADER_LEN]) -> Result<Self, String> {
-        if &bytes[..8] != FILE_MAGIC {
-            return Err("not a snapshot file (wrong magic number)".to_owned());
+    /// Appends the start of a version 2 file to `out`: the header, which
+    /// names the last entry of the log the snapshot includes, and the
+    /// membership. The blocks of records and the end marker follow as in a
+    /// version 1 file, the first block of records being number 0.
+    ///
+    /// # Panics
+    ///
+    /// If the membership is not one a file can hold (see [`LastIncluded`]).
+    pub fn encode_replicated(&self, out: &mut Vec<u8>, last: &LastIncluded) {
+        if let Err(problem) = last.check_members() {
+            panic!("{problem}");
         }
-        check_version(u32_at(bytes, 8))?;
-        if xxh3_64(&bytes[..48]) != u64_at(bytes, 48) {
-            return Err("checksum mismatch in the file header".to_owned());
-        }
-        Ok(Self {
+        let start = out.len();
+        out.extend_from_slice(FILE_MAGIC);
+        out.extend_from_slice(&REPLICATED_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.shard.to_le_bytes());
+        out.extend_from_slice(&self.shards.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&self.seed.to_le_bytes());
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&self.started_ms.to_le_bytes());
+        out.extend_from_slice(&last.index.to_le_bytes());
+        out.extend_from_slice(&last.term.to_le_bytes());
+        let checksum = xxh3_64(&out[start..]);
+        out.extend_from_slice(&checksum.to_le_bytes());
+        debug_assert_eq!(out.len() - start, REPLICATED_HEADER_LEN);
+        last.encode_members(out, checksum);
+    }
+
+    /// The fields both versions have, at the same place in both.
+    fn common(bytes: &[u8]) -> Self {
+        Self {
             shard: u32_at(bytes, 12),
             shards: u32_at(bytes, 16),
             seed: u64_at(bytes, 24),
             generation: u64_at(bytes, 32),
             started_ms: u64_at(bytes, 40),
-        })
+        }
+    }
+
+    /// Reads a header of version 1, whose magic number and version have
+    /// been checked.
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if xxh3_64(&bytes[..48]) != u64_at(bytes, 48) {
+            return Err("checksum mismatch in the file header".to_owned());
+        }
+        Ok(Self::common(bytes))
+    }
+
+    /// Reads a header of version 2, whose magic number and version have
+    /// been checked. Returns it with the index and the term of the last
+    /// entry included, and its checksum.
+    fn decode_replicated(bytes: &[u8]) -> Result<(Self, u64, u64, u64), String> {
+        let checksum = u64_at(bytes, 64);
+        if xxh3_64(&bytes[..64]) != checksum {
+            return Err("checksum mismatch in the file header".to_owned());
+        }
+        if u32_at(bytes, 20) != 0 {
+            return Err("a reserved field of the file header is not zero".to_owned());
+        }
+        Ok((
+            Self::common(bytes),
+            u64_at(bytes, 48),
+            u64_at(bytes, 56),
+            checksum,
+        ))
     }
 }
 
@@ -437,110 +668,812 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-/// Reads and verifies one shard file, passing every record to `visit`.
-/// Returns the header and the number of records.
+/// What a shard file that has been read to its end holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardSummary {
+    /// Its header.
+    pub header: ShardHeader,
+    /// What of the shard's log the snapshot includes; `None` for a file of
+    /// version 1, which says nothing about a log.
+    pub last_included: Option<LastIncluded>,
+    /// The number of records in the file.
+    pub records: u64,
+}
+
+/// Why [`ShardReader::step`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// It has passed on as many records as it was allowed. There may be
+    /// more: call it again.
+    Paused,
+    /// It needs more of the file ([`ShardReader::wanted`] bytes at least)
+    /// before it can go on.
+    Starved,
+    /// The file has been read to its end and is intact.
+    Done,
+}
+
+/// Reads and verifies a shard file of either version from its bytes, a
+/// piece at a time, without I/O.
+///
+/// The caller reads the file by whatever means it has and passes the bytes
+/// on in order with [`feed`](Self::feed), and calls [`step`](Self::step) to
+/// have the records in them passed to a function, at most a given number
+/// per call. Records are only passed on from a block whose checksum has
+/// been verified. Whether the file as a whole is intact is known when a
+/// step returns [`Step::Done`]: what was built from the records before that
+/// must be thrown away if a step returns an error.
+///
+/// What a call costs is bounded by the number of records it may pass on,
+/// plus the verification of the bytes fed: one checksum over each block, so
+/// a writer that wants a reader never to be busy for long keeps its blocks
+/// small.
+///
+/// The reader keeps the bytes it has been fed until it has passed on the
+/// records in them. A caller that feeds what [`wanted`](Self::wanted) says,
+/// or a bounded piece more, bounds that memory by the largest block.
+///
+/// ```
+/// use shardcoredb::snapshot::{ShardHeader, ShardReader, Step, end_marker};
+///
+/// // A file without keys.
+/// let mut file = Vec::new();
+/// let header = ShardHeader { shard: 0, shards: 1, seed: 0, generation: 1, started_ms: 0 };
+/// header.encode(&mut file);
+/// end_marker(&mut file, 1, 0, 0);
+///
+/// let mut reader = ShardReader::new(file.len() as u64);
+/// let mut records = 0;
+/// loop {
+///     match reader.step(100, |_, _| { records += 1; Ok(()) }).unwrap() {
+///         Step::Paused => {}
+///         // A real caller reads that many bytes at `offset()` from the file.
+///         Step::Starved => {
+///             let at = reader.offset() as usize;
+///             reader.feed(&file[at..at + reader.wanted()]);
+///         }
+///         Step::Done => break,
+///     }
+/// }
+/// assert_eq!(reader.summary().unwrap().header, header);
+/// assert_eq!(records, 0);
+/// ```
+#[derive(Debug)]
+pub struct ShardReader {
+    file_len: u64,
+    /// Where in the file `buf[start]` is: everything before it has been
+    /// dealt with.
+    at: u64,
+    /// The bytes fed and not dealt with yet, from `start` on.
+    buf: Vec<u8>,
+    start: usize,
+    stage: Stage,
+    wanted: usize,
+    header: Option<ShardHeader>,
+    header_checksum: u64,
+    last_included: Option<LastIncluded>,
+    /// Blocks of records, and records, read completely.
+    blocks: u64,
+    records: u64,
+    failed: Option<String>,
+}
+
+/// What a [`ShardReader`] expects at its place in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Header,
+    Membership,
+    /// A block of records, or the end marker.
+    Block,
+    /// The records of a verified block that starts at `block_at` in the
+    /// file, of whose payload `left` bytes have not been passed on.
+    Records {
+        left: usize,
+        block_at: u64,
+    },
+    Done,
+}
+
+fn truncated(at: u64) -> String {
+    format!(
+        "truncated: the file ends at byte {at} without an end marker \
+         (the snapshot was not written completely)"
+    )
+}
+
+impl ShardReader {
+    /// A reader for a file of `file_len` bytes, of which it has seen
+    /// nothing yet.
+    ///
+    /// The length is what tells a file that was cut short from one that
+    /// has not been fed completely, and what keeps a damaged length field
+    /// from making the reader wait for, or store, gigabytes.
+    pub fn new(file_len: u64) -> Self {
+        Self {
+            file_len,
+            at: 0,
+            buf: Vec::new(),
+            start: 0,
+            stage: Stage::Header,
+            wanted: 0,
+            header: None,
+            header_checksum: 0,
+            last_included: None,
+            blocks: 0,
+            records: 0,
+            failed: None,
+        }
+    }
+
+    /// The number of bytes fed so far, which is where in the file the next
+    /// bytes to feed are.
+    pub fn offset(&self) -> u64 {
+        self.at + self.buffered() as u64
+    }
+
+    /// How many more bytes the reader needs before a step can do anything,
+    /// after a step that returned [`Step::Starved`]; 0 otherwise. The file
+    /// has that many: a file too short for what it promises is an error,
+    /// not a wait.
+    pub fn wanted(&self) -> usize {
+        self.wanted
+    }
+
+    /// Passes on the next bytes of the file, those at
+    /// [`offset`](Self::offset): any number of them, but in order and
+    /// without gaps. They are dropped if the reader has failed.
+    ///
+    /// # Panics
+    ///
+    /// If that is more than the file has.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if self.failed.is_some() {
+            return;
+        }
+        assert!(
+            bytes.len() as u64 <= self.file_len - self.offset(),
+            "{} bytes fed at byte {} of a file of {}",
+            bytes.len(),
+            self.offset(),
+            self.file_len
+        );
+        // Here and not in a step, so that a step never moves bytes.
+        if self.start == self.buf.len() {
+            self.buf.clear();
+        } else {
+            self.buf.drain(..self.start);
+        }
+        self.start = 0;
+        self.buf.extend_from_slice(bytes);
+        self.wanted = self.wanted.saturating_sub(bytes.len());
+    }
+
+    /// Tells the reader that the file has no more bytes than those fed,
+    /// although it is supposed to: it was cut short after its length was
+    /// taken. The reader fails; this returns the error.
+    pub fn cut_short(&mut self) -> String {
+        self.failed
+            .get_or_insert_with(|| truncated(self.at + (self.buf.len() - self.start) as u64))
+            .clone()
+    }
+
+    /// The header of the file, once a step has read it.
+    pub fn header(&self) -> Option<&ShardHeader> {
+        self.header.as_ref()
+    }
+
+    /// What of the shard's log the snapshot includes, once a step has read
+    /// it; always `None` for a file of version 1. Known before the first
+    /// record is passed on.
+    pub fn last_included(&self) -> Option<&LastIncluded> {
+        self.last_included.as_ref()
+    }
+
+    /// What the file holds, once a step has returned [`Step::Done`].
+    pub fn summary(&self) -> Option<ShardSummary> {
+        (self.stage == Stage::Done).then(|| ShardSummary {
+            header: self.header.expect("a file read to its end has a header"),
+            last_included: self.last_included.clone(),
+            records: self.records,
+        })
+    }
+
+    /// Goes on reading: verifies what has been fed and passes the records
+    /// to `visit`, in the order of the file, until `max_records` have been
+    /// passed on in this call (one, if that is 0), the bytes fed are used
+    /// up, or the file ends.
+    ///
+    /// An error, from the file or from `visit`, is final: every later call
+    /// returns it again. It says what is wrong and where, but not in which
+    /// file; the reader does not know.
+    pub fn step(
+        &mut self,
+        max_records: usize,
+        mut visit: impl FnMut(&ShardHeader, Record<'_>) -> Result<(), String>,
+    ) -> Result<Step, String> {
+        if let Some(problem) = &self.failed {
+            return Err(problem.clone());
+        }
+        self.wanted = 0;
+        let step = self.advance(max_records, &mut visit);
+        if let Err(problem) = &step {
+            self.failed = Some(problem.clone());
+        }
+        step
+    }
+
+    /// Reads what comes before the records, if it has been fed, and says
+    /// whether it had: after that the header is known, and for a file of
+    /// version 2 what it includes of the log. Fails like a step.
+    fn start(&mut self) -> Result<bool, String> {
+        if let Some(problem) = &self.failed {
+            return Err(problem.clone());
+        }
+        self.wanted = 0;
+        loop {
+            let fed = match self.stage {
+                Stage::Header => self.read_header(),
+                Stage::Membership => self.read_membership(),
+                _ => return Ok(true),
+            };
+            match fed {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(problem) => {
+                    self.failed = Some(problem.clone());
+                    return Err(problem);
+                }
+            }
+        }
+    }
+
+    fn buffered(&self) -> usize {
+        self.buf.len() - self.start
+    }
+
+    /// Whether the next `len` bytes of the file have been fed. An error if
+    /// the file does not have them.
+    fn have(&mut self, len: usize) -> Result<bool, String> {
+        if self.at + len as u64 > self.file_len {
+            return Err(truncated(self.file_len));
+        }
+        self.wanted = len.saturating_sub(self.buffered());
+        Ok(self.wanted == 0)
+    }
+
+    fn consume(&mut self, len: usize) {
+        self.start += len;
+        self.at += len as u64;
+    }
+
+    fn advance(
+        &mut self,
+        max_records: usize,
+        visit: &mut dyn FnMut(&ShardHeader, Record<'_>) -> Result<(), String>,
+    ) -> Result<Step, String> {
+        let max_records = max_records.max(1);
+        let mut passed = 0;
+        loop {
+            let fed = match self.stage {
+                Stage::Done => return Ok(Step::Done),
+                Stage::Header => self.read_header()?,
+                Stage::Membership => self.read_membership()?,
+                Stage::Block => self.read_block()?,
+                Stage::Records { left: 0, .. } => {
+                    self.blocks += 1;
+                    self.stage = Stage::Block;
+                    true
+                }
+                Stage::Records { left, block_at } => {
+                    if passed == max_records {
+                        return Ok(Step::Paused);
+                    }
+                    let header = self.header.as_ref().expect("the header comes first");
+                    let mut records = records(&self.buf[self.start..self.start + left]);
+                    let place = |problem: String| {
+                        format!("block {} at byte {block_at}: {problem}", self.blocks)
+                    };
+                    let record = records
+                        .next()
+                        .expect("the block has bytes left")
+                        .map_err(|error| place(error.to_string()))?;
+                    visit(header, record).map_err(place)?;
+                    let len = left - records.rest().len();
+                    self.consume(len);
+                    self.stage = Stage::Records {
+                        left: left - len,
+                        block_at,
+                    };
+                    self.records += 1;
+                    passed += 1;
+                    true
+                }
+            };
+            if !fed {
+                return Ok(Step::Starved);
+            }
+        }
+    }
+
+    /// Each of these reads one part of the file if its bytes have been
+    /// fed, and says whether they had.
+    fn read_header(&mut self) -> Result<bool, String> {
+        // A file too short to be told from something else is something
+        // else, and one of an unknown version is that before it is too
+        // short.
+        let first = VERSION_END.min(usize::try_from(self.file_len).unwrap_or(usize::MAX));
+        if !self.have(first)? {
+            return Ok(false);
+        }
+        let bytes = &self.buf[self.start..];
+        if first < VERSION_END || &bytes[..8] != FILE_MAGIC {
+            return Err("not a snapshot file (wrong magic number)".to_owned());
+        }
+        let version = u32_at(bytes, 8);
+        let len = match version {
+            FORMAT_VERSION => FILE_HEADER_LEN,
+            REPLICATED_FORMAT_VERSION => REPLICATED_HEADER_LEN,
+            _ => {
+                return Err(format!(
+                    "unsupported format version {version} (this server reads versions \
+                     {FORMAT_VERSION} and {REPLICATED_FORMAT_VERSION})"
+                ));
+            }
+        };
+        if !self.have(len)? {
+            return Ok(false);
+        }
+        let bytes = &self.buf[self.start..self.start + len];
+        if version == FORMAT_VERSION {
+            self.header = Some(ShardHeader::decode(bytes)?);
+            self.stage = Stage::Block;
+        } else {
+            let (header, index, term, checksum) = ShardHeader::decode_replicated(bytes)?;
+            self.header = Some(header);
+            self.header_checksum = checksum;
+            // Completed by the membership.
+            self.last_included = Some(LastIncluded {
+                index,
+                term,
+                voters: Vec::new(),
+                learners: Vec::new(),
+            });
+            self.stage = Stage::Membership;
+        }
+        self.consume(len);
+        Ok(true)
+    }
+
+    fn read_membership(&mut self) -> Result<bool, String> {
+        if !self.have(BLOCK_HEADER_LEN)? {
+            return Ok(false);
+        }
+        let at = self.at;
+        let head = &self.buf[self.start..self.start + BLOCK_HEADER_LEN];
+        if &head[..4] != MEMBERSHIP_TAG {
+            return Err(format!(
+                "corrupt: no membership follows the header at byte {at} (unknown tag)"
+            ));
+        }
+        let len = u32_at(head, 4) as usize;
+        // Before the bytes are waited for: the longest membership is short.
+        if len > MEMBERSHIP_FIXED_LEN + 8 * MAX_MEMBERS {
+            return Err(format!(
+                "the membership at byte {at} is {len} bytes long, more than {MAX_MEMBERS} \
+                 nodes take"
+            ));
+        }
+        let checksum = u64_at(head, 8);
+        if !self.have(BLOCK_HEADER_LEN + len)? {
+            return Ok(false);
+        }
+        let payload = &self.buf[self.start + BLOCK_HEADER_LEN..self.start + BLOCK_HEADER_LEN + len];
+        if xxh3_64_with_seed(payload, self.header_checksum) != checksum {
+            return Err(format!(
+                "checksum mismatch in the membership at byte {at}: the file is corrupt"
+            ));
+        }
+        let (voters, learners) = LastIncluded::decode_members(payload)?;
+        let last = self
+            .last_included
+            .as_mut()
+            .expect("a membership follows a header of version 2");
+        last.voters = voters;
+        last.learners = learners;
+        last.check_members()?;
+        self.consume(BLOCK_HEADER_LEN + len);
+        self.stage = Stage::Block;
+        Ok(true)
+    }
+
+    fn read_block(&mut self) -> Result<bool, String> {
+        if !self.have(BLOCK_HEADER_LEN)? {
+            return Ok(false);
+        }
+        let at = self.at;
+        let tag: [u8; 4] = self.buf[self.start..self.start + 4]
+            .try_into()
+            .expect("four bytes");
+        if &tag == END_TAG {
+            return self.read_end_marker();
+        }
+        if &tag != BLOCK_TAG {
+            return Err(format!(
+                "corrupt: no block starts at byte {at} (unknown tag)"
+            ));
+        }
+        let head = &self.buf[self.start..self.start + BLOCK_HEADER_LEN];
+        let len = u32_at(head, 4) as usize;
+        let checksum = u64_at(head, 8);
+        // Refused here if the file is too short for it, before any of it is
+        // waited for or stored: a damaged length must not make the reader
+        // ask for gigabytes.
+        if !self.have(BLOCK_HEADER_LEN + len)? {
+            return Ok(false);
+        }
+        let payload = &self.buf[self.start + BLOCK_HEADER_LEN..self.start + BLOCK_HEADER_LEN + len];
+        if xxh3_64_with_seed(payload, self.blocks) != checksum {
+            return Err(format!(
+                "checksum mismatch in block {} at byte {at}: the file is corrupt",
+                self.blocks
+            ));
+        }
+        self.consume(BLOCK_HEADER_LEN);
+        self.stage = Stage::Records {
+            left: len,
+            block_at: at,
+        };
+        Ok(true)
+    }
+
+    fn read_end_marker(&mut self) -> Result<bool, String> {
+        if !self.have(END_MARKER_LEN)? {
+            return Ok(false);
+        }
+        let at = self.at;
+        let generation = self.header.expect("the header comes first").generation;
+        let marker = &self.buf[self.start..self.start + END_MARKER_LEN];
+        if xxh3_64_with_seed(&marker[..24], generation) != u64_at(marker, 24) {
+            return Err(format!("checksum mismatch in the end marker at byte {at}"));
+        }
+        let (blocks, records) = (u64_at(marker, 8), u64_at(marker, 16));
+        if (blocks, records) != (self.blocks, self.records) {
+            return Err(format!(
+                "the end marker counts {blocks} blocks and {records} records, the file has {} \
+                 and {}",
+                self.blocks, self.records
+            ));
+        }
+        let end = at + END_MARKER_LEN as u64;
+        if end != self.file_len {
+            return Err(format!(
+                "{} bytes of unexpected data after the end marker",
+                self.file_len - end
+            ));
+        }
+        self.consume(END_MARKER_LEN);
+        self.stage = Stage::Done;
+        Ok(true)
+    }
+}
+
+/// Which keys of a snapshot are left out when it is loaded because their
+/// deadline has passed. The time that decides it is given here; nothing
+/// that loads a snapshot reads a clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expiry {
+    /// None: every key is loaded, whatever its deadline. For a replica,
+    /// which must hold what the other replicas hold and expires keys by
+    /// the time of the log entries it applies.
+    Keep,
+    /// Those that have expired at this time, in milliseconds on the
+    /// timeline of the deadlines. For a server that stands alone: its
+    /// clock.
+    DropAt(u64),
+}
+
+impl Expiry {
+    /// Whether `record` is left out.
+    pub fn drops(self, record: &Record<'_>) -> bool {
+        match self {
+            Self::Keep => false,
+            Self::DropAt(now_ms) => record.expired_at(now_ms),
+        }
+    }
+}
+
+/// What loading the file of one shard checks and counts for each record.
+#[derive(Debug, Clone, Copy)]
+struct Own {
+    shard: usize,
+    shards: usize,
+    seed: u64,
+    expiry: Expiry,
+    loaded: Loaded,
+}
+
+impl Own {
+    /// Whether the file is the one of this shard of this server.
+    fn check(&self, header: &ShardHeader) -> Result<(), String> {
+        if header.shard as usize == self.shard
+            && header.shards as usize == self.shards
+            && header.seed == self.seed
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "the file holds shard {} of {} with the keys assigned by {:#x}, not shard {} of {} \
+             with the keys assigned by {:#x}",
+            header.shard, header.shards, header.seed, self.shard, self.shards, self.seed
+        ))
+    }
+
+    fn take(
+        &mut self,
+        record: Record<'_>,
+        insert: &mut impl FnMut(&[u8], &[u8], Option<u64>),
+    ) -> Result<(), String> {
+        let owner = shard_of(record.key, self.shards);
+        if owner != self.shard {
+            return Err(format!(
+                "a key of shard {owner} is in the file of shard {}",
+                self.shard
+            ));
+        }
+        if self.expiry.drops(&record) {
+            self.loaded.expired += 1;
+        } else {
+            insert(record.key, record.value, record.deadline_ms);
+            self.loaded.keys += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Loads the file of one shard of the running server from its bytes, a
+/// piece at a time, without I/O: a [`ShardReader`] that also checks that
+/// the file is this shard's and holds no key of another, and leaves out
+/// the keys that `expiry` says have expired.
+///
+/// It reads files of both versions; whether a file without
+/// [`last_included`](Self::last_included) will do is for the caller to say.
+#[derive(Debug)]
+pub struct ShardLoader {
+    reader: ShardReader,
+    own: Own,
+    /// Whether the header has been read and found to be this shard's.
+    checked: bool,
+    failed: Option<String>,
+}
+
+impl ShardLoader {
+    /// A loader for the file, `file_len` bytes long, of shard `shard` of a
+    /// server with `shards` shards whose keys are assigned as `seed`
+    /// identifies.
+    pub fn new(file_len: u64, shard: usize, shards: usize, seed: u64, expiry: Expiry) -> Self {
+        Self {
+            reader: ShardReader::new(file_len),
+            own: Own {
+                shard,
+                shards,
+                seed,
+                expiry,
+                loaded: Loaded::default(),
+            },
+            checked: false,
+            failed: None,
+        }
+    }
+
+    /// See [`ShardReader::offset`].
+    pub fn offset(&self) -> u64 {
+        self.reader.offset()
+    }
+
+    /// See [`ShardReader::wanted`].
+    pub fn wanted(&self) -> usize {
+        self.reader.wanted()
+    }
+
+    /// See [`ShardReader::feed`].
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if self.failed.is_none() {
+            self.reader.feed(bytes);
+        }
+    }
+
+    /// See [`ShardReader::cut_short`].
+    pub fn cut_short(&mut self) -> String {
+        match &self.failed {
+            Some(problem) => problem.clone(),
+            None => self.reader.cut_short(),
+        }
+    }
+
+    /// The header of the file, once a step has read it and found the file
+    /// to be this shard's.
+    pub fn header(&self) -> Option<&ShardHeader> {
+        self.reader.header().filter(|_| self.checked)
+    }
+
+    /// See [`ShardReader::last_included`].
+    pub fn last_included(&self) -> Option<&LastIncluded> {
+        self.reader.last_included()
+    }
+
+    /// See [`ShardReader::summary`].
+    pub fn summary(&self) -> Option<ShardSummary> {
+        self.reader.summary()
+    }
+
+    /// The keys passed to the caller and those left out, so far.
+    pub fn loaded(&self) -> Loaded {
+        self.own.loaded
+    }
+
+    /// Goes on loading: as [`ShardReader::step`], with every key that is
+    /// kept passed to `insert` as key, value and deadline. A key that is
+    /// left out counts towards `max_records` as well.
+    pub fn step(
+        &mut self,
+        max_records: usize,
+        mut insert: impl FnMut(&[u8], &[u8], Option<u64>),
+    ) -> Result<Step, String> {
+        if let Some(problem) = &self.failed {
+            return Err(problem.clone());
+        }
+        // Before the first record, so that nothing of a file that belongs
+        // elsewhere is taken, and so that such a file is refused in the
+        // same way however it is fed.
+        if !self.checked {
+            if !self.reader.start()? {
+                return Ok(Step::Starved);
+            }
+            let header = self.reader.header().expect("the start has been read");
+            if let Err(problem) = self.own.check(header) {
+                self.failed = Some(problem.clone());
+                return Err(problem);
+            }
+            self.checked = true;
+        }
+        let own = &mut self.own;
+        self.reader
+            .step(max_records, |_, record| own.take(record, &mut insert))
+    }
+}
+
+/// How much of a file a blocking reader asks for at a time, unless one
+/// block needs more.
+const READ_LEN: usize = 256 * 1024;
+
+/// Reads the file at `path` to its end with blocking reads, giving the
+/// bytes to `feed` and calling `step` until the file is done or an error is
+/// found. `step` returns what the reader's step did and the number of bytes
+/// it wants.
+fn read_to_end(
+    path: &Path,
+    mut feed: impl FnMut(Option<&[u8]>) -> Result<(), String>,
+    mut step: impl FnMut() -> Result<(Step, usize), String>,
+    file: &mut File,
+    file_len: u64,
+) -> Result<(), SnapshotError> {
+    let fail = |problem: String| SnapshotError::new(path, problem);
+    let mut chunk = Vec::new();
+    let mut at = 0u64;
+    loop {
+        let (state, wanted) = step().map_err(fail)?;
+        match state {
+            Step::Done => return Ok(()),
+            Step::Paused => {}
+            Step::Starved => {
+                // More than is asked for, to save reads, but never more
+                // than the file has.
+                let len = wanted.max(READ_LEN).min((file_len - at) as usize);
+                chunk.resize(len, 0);
+                let read = read_up_to(file, &mut chunk)
+                    .map_err(|error| SnapshotError::io(path, "read the file", &error))?;
+                if read == 0 {
+                    // Shorter than it was when its length was taken.
+                    return Err(fail(feed(None).expect_err("a file cut short")));
+                }
+                feed(Some(&chunk[..read])).map_err(fail)?;
+                at += read as u64;
+            }
+        }
+    }
+}
+
+fn open(path: &Path) -> Result<(File, u64), SnapshotError> {
+    let file = File::open(path).map_err(|error| SnapshotError::io(path, "open", &error))?;
+    let len = file
+        .metadata()
+        .map_err(|error| SnapshotError::io(path, "read the file", &error))?
+        .len();
+    Ok((file, len))
+}
+
+/// Reads and verifies one shard file of either version, passing every
+/// record to `visit`, and returns what the file holds.
 ///
 /// `visit` has seen the records of the blocks before a damaged one by the
 /// time the damage is found, so the caller must throw away what it has built
 /// when this returns an error.
+///
+/// This is a [`ShardReader`] given the whole file with blocking reads.
 pub fn read_shard_file(
     path: &Path,
     mut visit: impl FnMut(&ShardHeader, Record<'_>) -> Result<(), String>,
-) -> Result<(ShardHeader, u64), SnapshotError> {
-    let fail = |problem: String| SnapshotError::new(path, problem);
-    let io_fail = |error: io::Error| SnapshotError::io(path, "read the file", &error);
-    let truncated = |at: u64| {
-        SnapshotError::new(
-            path,
-            format!(
-                "truncated: the file ends at byte {at} without an end marker \
-                 (the snapshot was not written completely)"
-            ),
-        )
-    };
+) -> Result<ShardSummary, SnapshotError> {
+    let (mut file, file_len) = open(path)?;
+    // Shared by the two closures, of which one runs at a time.
+    let reader = std::cell::RefCell::new(ShardReader::new(file_len));
+    read_to_end(
+        path,
+        |bytes| match bytes {
+            Some(bytes) => {
+                reader.borrow_mut().feed(bytes);
+                Ok(())
+            }
+            None => Err(reader.borrow_mut().cut_short()),
+        },
+        || {
+            let mut reader = reader.borrow_mut();
+            let step = reader.step(usize::MAX, &mut visit)?;
+            Ok((step, reader.wanted()))
+        },
+        &mut file,
+        file_len,
+    )?;
+    Ok(reader
+        .into_inner()
+        .summary()
+        .expect("a file read to its end"))
+}
 
-    let mut file = File::open(path).map_err(|error| SnapshotError::io(path, "open", &error))?;
-    let file_len = file.metadata().map_err(io_fail)?.len();
-
-    let mut header = [0u8; FILE_HEADER_LEN];
-    let read = read_up_to(&mut file, &mut header).map_err(io_fail)?;
-    if read < 12 || &header[..8] != FILE_MAGIC {
-        return Err(fail("not a snapshot file (wrong magic number)".to_owned()));
-    }
-    check_version(u32_at(&header, 8)).map_err(fail)?;
-    if read < FILE_HEADER_LEN {
-        return Err(truncated(read as u64));
-    }
-    let header = ShardHeader::decode(&header).map_err(fail)?;
-
-    let mut at = FILE_HEADER_LEN as u64;
-    let mut blocks = 0u64;
-    let mut count = 0u64;
-    let mut payload = Vec::new();
-    loop {
-        let mut head = [0u8; BLOCK_HEADER_LEN];
-        let read = read_up_to(&mut file, &mut head).map_err(io_fail)?;
-        if read < BLOCK_HEADER_LEN {
-            return Err(truncated(at + read as u64));
-        }
-        if &head[..4] == END_TAG {
-            let mut rest = [0u8; END_MARKER_LEN - BLOCK_HEADER_LEN];
-            let read = read_up_to(&mut file, &mut rest).map_err(io_fail)?;
-            if read < rest.len() {
-                return Err(truncated(at + (BLOCK_HEADER_LEN + read) as u64));
+/// Loads the file at `path` as the file of shard `shard` of a server with
+/// `shards` shards whose keys are assigned as `seed` identifies: passes
+/// every key that `expiry` does not leave out to `insert` as key, value and
+/// deadline. Returns what the file holds and how many keys were loaded and
+/// left out.
+///
+/// The file may be of either version; whether one without
+/// [`ShardSummary::last_included`] will do is for the caller to say. As
+/// with [`read_shard_file`], what was inserted must be thrown away if this
+/// returns an error.
+///
+/// This is a [`ShardLoader`] given the whole file with blocking reads.
+pub fn load_shard_file(
+    path: &Path,
+    shard: usize,
+    shards: usize,
+    seed: u64,
+    expiry: Expiry,
+    mut insert: impl FnMut(&[u8], &[u8], Option<u64>),
+) -> Result<(ShardSummary, Loaded), SnapshotError> {
+    let (mut file, file_len) = open(path)?;
+    let loader = std::cell::RefCell::new(ShardLoader::new(file_len, shard, shards, seed, expiry));
+    read_to_end(
+        path,
+        |bytes| match bytes {
+            Some(bytes) => {
+                loader.borrow_mut().feed(bytes);
+                Ok(())
             }
-            let mut marker = [0u8; END_MARKER_LEN];
-            marker[..BLOCK_HEADER_LEN].copy_from_slice(&head);
-            marker[BLOCK_HEADER_LEN..].copy_from_slice(&rest);
-            if xxh3_64_with_seed(&marker[..24], header.generation) != u64_at(&marker, 24) {
-                return Err(fail(format!(
-                    "checksum mismatch in the end marker at byte {at}"
-                )));
-            }
-            let (end_blocks, end_records) = (u64_at(&marker, 8), u64_at(&marker, 16));
-            if (end_blocks, end_records) != (blocks, count) {
-                return Err(fail(format!(
-                    "the end marker counts {end_blocks} blocks and {end_records} records, \
-                     the file has {blocks} and {count}"
-                )));
-            }
-            at += END_MARKER_LEN as u64;
-            if at != file_len {
-                return Err(fail(format!(
-                    "{} bytes of unexpected data after the end marker",
-                    file_len.saturating_sub(at)
-                )));
-            }
-            return Ok((header, count));
-        }
-        if &head[..4] != BLOCK_TAG {
-            return Err(fail(format!(
-                "corrupt: no block starts at byte {at} (unknown tag)"
-            )));
-        }
-        let len = u64::from(u32_at(&head, 4));
-        // Checked before the allocation: a damaged length must not make the
-        // reader ask for gigabytes.
-        if at + BLOCK_HEADER_LEN as u64 + len > file_len {
-            return Err(truncated(file_len));
-        }
-        payload.resize(len as usize, 0);
-        file.read_exact(&mut payload).map_err(io_fail)?;
-        if xxh3_64_with_seed(&payload, blocks) != u64_at(&head, 8) {
-            return Err(fail(format!(
-                "checksum mismatch in block {blocks} at byte {at}: the file is corrupt"
-            )));
-        }
-        for record in records(&payload) {
-            let record =
-                record.map_err(|error| fail(format!("block {blocks} at byte {at}: {error}")))?;
-            visit(&header, record)
-                .map_err(|problem| fail(format!("block {blocks} at byte {at}: {problem}")))?;
-            count += 1;
-        }
-        at += BLOCK_HEADER_LEN as u64 + len;
-        blocks += 1;
-    }
+            None => Err(loader.borrow_mut().cut_short()),
+        },
+        || {
+            let mut loader = loader.borrow_mut();
+            let step = loader.step(usize::MAX, &mut insert)?;
+            Ok((step, loader.wanted()))
+        },
+        &mut file,
+        file_len,
+    )?;
+    let loader = loader.into_inner();
+    Ok((
+        loader.summary().expect("a file read to its end"),
+        loader.loaded(),
+    ))
 }
 
 /// What [`load_shard`] found.
@@ -556,9 +1489,10 @@ pub struct Loaded {
 /// shards from the snapshot described by `manifest`, and passes each to
 /// `insert` as key, value and deadline.
 ///
-/// `seed` is the seed of the running server's shard hash. Keys with a
-/// deadline before `now_ms` are skipped. See the module documentation for
-/// what happens when the snapshot was taken with another number of shards.
+/// `seed` identifies how the running server assigns keys to shards. Keys
+/// that have expired at `now_ms` are skipped ([`Expiry::DropAt`]). See the
+/// module documentation for what happens when the snapshot was taken with
+/// another number of shards.
 pub fn load_shard(
     dir: &Path,
     manifest: &Manifest,
@@ -595,7 +1529,8 @@ pub fn load_shard(
                 ),
             ));
         }
-        let (header, count) = read_shard_file(&path, |header, record| {
+        let expiry = Expiry::DropAt(now_ms);
+        let summary = read_shard_file(&path, |header, record| {
             // Checked for every record, the first included, so that nothing
             // of a file that belongs elsewhere is taken.
             if header.generation != manifest.generation
@@ -618,7 +1553,7 @@ pub fn load_shard(
                 }
                 return Ok(());
             }
-            if record.deadline_ms.is_some_and(|deadline| now_ms > deadline) {
+            if expiry.drops(&record) {
                 loaded.expired += 1;
             } else {
                 insert(record.key, record.value, record.deadline_ms);
@@ -626,6 +1561,7 @@ pub fn load_shard(
             }
             Ok(())
         })?;
+        let (header, count) = (summary.header, summary.records);
         if count != expected.records || header.generation != manifest.generation {
             return Err(SnapshotError::new(
                 &path,
@@ -633,6 +1569,16 @@ pub fn load_shard(
                     "the file holds {count} records of generation {}, the manifest says {} of \
                      generation {}",
                     header.generation, expected.records, manifest.generation
+                ),
+            ));
+        }
+        // After everything else, so that damage is reported as damage.
+        if summary.last_included.is_some() {
+            return Err(SnapshotError::new(
+                &path,
+                format!(
+                    "the file is the snapshot of a replicated shard (format version \
+                     {REPLICATED_FORMAT_VERSION}), which a manifest does not name"
                 ),
             ));
         }
@@ -666,28 +1612,14 @@ pub fn write_snapshot(
         files: Vec::new(),
     };
     for (shard, entries) in shards.iter().enumerate() {
-        let mut out = Vec::new();
-        ShardHeader {
+        let header = ShardHeader {
             shard: shard as u32,
             shards: shards.len() as u32,
             seed,
             generation,
             started_ms,
-        }
-        .encode(&mut out);
-        let mut blocks = 0;
-        let mut block = out.len();
-        begin_block(&mut out);
-        for (key, value, deadline_ms) in entries {
-            encode_record(&mut out, key, value, *deadline_ms);
-            if out.len() - block >= block_len {
-                blocks += u64::from(seal_block(&mut out, block, blocks));
-                block = out.len();
-                begin_block(&mut out);
-            }
-        }
-        blocks += u64::from(seal_block(&mut out, block, blocks));
-        end_marker(&mut out, generation, blocks, entries.len() as u64);
+        };
+        let out = encode_shard_file(&header, None, entries, block_len);
         manifest.files.push(ShardFile {
             len: out.len() as u64,
             records: entries.len() as u64,
@@ -696,6 +1628,43 @@ pub fn write_snapshot(
     }
     write_atomically(dir, MANIFEST_NAME, &manifest.encode())?;
     Ok(manifest)
+}
+
+/// The bytes of a complete shard file with the given keys in blocks of
+/// about `block_len` bytes: of version 2 if `last` says what of the shard's
+/// log the keys include, else of version 1.
+///
+/// This is for tools and tests, like [`write_snapshot`].
+///
+/// # Panics
+///
+/// If the membership in `last` is not one a file can hold (see
+/// [`LastIncluded`]).
+pub fn encode_shard_file(
+    header: &ShardHeader,
+    last: Option<&LastIncluded>,
+    entries: &[Entry],
+    block_len: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    match last {
+        Some(last) => header.encode_replicated(&mut out, last),
+        None => header.encode(&mut out),
+    }
+    let mut blocks = 0;
+    let mut block = out.len();
+    begin_block(&mut out);
+    for (key, value, deadline_ms) in entries {
+        encode_record(&mut out, key, value, *deadline_ms);
+        if out.len() - block >= block_len {
+            blocks += u64::from(seal_block(&mut out, block, blocks));
+            block = out.len();
+            begin_block(&mut out);
+        }
+    }
+    blocks += u64::from(seal_block(&mut out, block, blocks));
+    end_marker(&mut out, header.generation, blocks, entries.len() as u64);
+    out
 }
 
 /// Writes `bytes` to `dir/name` by way of a temporary file, so that the
@@ -1027,21 +1996,31 @@ mod tests {
     fn another_format_version_is_refused_with_a_clear_message() {
         let dir = TempDir::new("version");
         write(&dir.0, &entries(40), 2, 500);
-        let expected = "unsupported format version 2 (this server reads version 1)";
-
         // In a shard file. The header checksum is recomputed, so that the
         // version is the only thing wrong with the file.
         let path = shard_path(&dir.0, 0);
         let good = fs::read(&path).unwrap();
-        let mut bytes = good.clone();
-        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
-        let checksum = xxh3_64(&bytes[..48]);
-        bytes[48..56].copy_from_slice(&checksum.to_le_bytes());
-        fs::write(&path, &bytes).unwrap();
-        assert_load_fails(&dir.0, &path, expected);
+        for version in [0u32, 3, u32::MAX] {
+            let mut bytes = good.clone();
+            bytes[8..12].copy_from_slice(&version.to_le_bytes());
+            let checksum = xxh3_64(&bytes[..48]);
+            bytes[48..56].copy_from_slice(&checksum.to_le_bytes());
+            fs::write(&path, &bytes).unwrap();
+            let expected = format!(
+                "unsupported format version {version} (this server reads versions 1 and 2)"
+            );
+            assert_load_fails(&dir.0, &path, &expected);
+            // Known from the first twelve bytes, whatever follows them.
+            fs::write(&path, &bytes[..12]).unwrap();
+            let error = read_shard_file(&path, |_, _| Ok(()))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&expected), "{error}");
+        }
         fs::write(&path, &good).unwrap();
 
-        // In the manifest.
+        // In the manifest, of which there is one version.
+        let expected = "unsupported format version 2 (this server reads version 1)";
         let path = dir.0.join(MANIFEST_NAME);
         let mut bytes = fs::read(&path).unwrap();
         bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
@@ -1146,5 +2125,1004 @@ mod tests {
             ]
         );
         assert_eq!(load(&dir.0, 2, NOW).unwrap().len(), 10);
+    }
+
+    // Version 2, and reading in steps.
+
+    fn last() -> LastIncluded {
+        LastIncluded {
+            index: 0x0102_0304_0506_0708,
+            term: 0x1112_1314,
+            voters: vec![1, 2, 5],
+            learners: vec![7],
+        }
+    }
+
+    fn header(shard: usize, shards: usize) -> ShardHeader {
+        ShardHeader {
+            shard: shard as u32,
+            shards: shards as u32,
+            seed: SHARD_LAYOUT,
+            generation: 7,
+            started_ms: NOW,
+        }
+    }
+
+    /// The keys of `entries` that shard `shard` of `shards` holds.
+    fn of_shard(entries: &[Entry], shard: usize, shards: usize) -> Vec<Entry> {
+        by_shard(entries, shards).swap_remove(shard)
+    }
+
+    /// `count` keys with short values, for files that are read very often.
+    fn small_entries(count: usize) -> Vec<Entry> {
+        (0..count)
+            .map(|i| {
+                let key = format!("k{i}").into_bytes();
+                let deadline = (i % 3 == 0).then_some(NOW + 1 + i as u64);
+                (key, vec![i as u8; i % 5], deadline)
+            })
+            .collect()
+    }
+
+    fn owned(record: Record<'_>) -> Entry {
+        (
+            record.key.to_vec(),
+            record.value.to_vec(),
+            record.deadline_ms,
+        )
+    }
+
+    /// Reads a file with blocking reads.
+    fn read_at_once(path: &Path) -> Result<(ShardSummary, Vec<Entry>), SnapshotError> {
+        let mut records = Vec::new();
+        let summary = read_shard_file(path, |_, record| {
+            records.push(owned(record));
+            Ok(())
+        })?;
+        Ok((summary, records))
+    }
+
+    /// Reads the bytes of a file with a reader that is fed `chunk` bytes at
+    /// a time and asked for `budget` records at a time.
+    fn read_in_steps(
+        bytes: &[u8],
+        chunk: usize,
+        budget: usize,
+    ) -> Result<(ShardSummary, Vec<Entry>), String> {
+        let mut reader = ShardReader::new(bytes.len() as u64);
+        let mut records = Vec::new();
+        loop {
+            let before = records.len();
+            let step = reader.step(budget, |_, record| {
+                records.push(owned(record));
+                Ok(())
+            })?;
+            let passed = records.len() - before;
+            assert!(passed <= budget, "{passed} records in a step of {budget}");
+            match step {
+                Step::Done => {
+                    assert_eq!(reader.offset(), bytes.len() as u64);
+                    assert_eq!(reader.wanted(), 0);
+                    let summary = reader.summary().unwrap();
+                    assert_eq!(Some(&summary.header), reader.header());
+                    assert_eq!(summary.last_included.as_ref(), reader.last_included());
+                    return Ok((summary, records));
+                }
+                Step::Paused => {
+                    assert_eq!(passed, budget);
+                    assert_eq!(reader.wanted(), 0);
+                    // What the file says about itself is known by the first
+                    // record.
+                    let header = reader.header().expect("a header before the records");
+                    assert_eq!(u32_at(bytes, 12), header.shard);
+                    let replicated = u32_at(bytes, 8) == REPLICATED_FORMAT_VERSION;
+                    assert_eq!(
+                        reader.last_included().is_some_and(|l| !l.voters.is_empty()),
+                        replicated
+                    );
+                }
+                Step::Starved => {
+                    let at = reader.offset() as usize;
+                    // It never asks for what the file does not have.
+                    assert!(reader.wanted() > 0 && at + reader.wanted() <= bytes.len());
+                    assert_eq!(reader.summary(), None);
+                    reader.feed(&bytes[at..at.saturating_add(chunk).min(bytes.len())]);
+                }
+            }
+        }
+    }
+
+    /// Reads a file in both ways, in steps of several sizes, and checks
+    /// that all agree: on the contents, or on what is wrong.
+    #[track_caller]
+    fn read_both_ways(path: &Path, bytes: &[u8]) -> Result<(ShardSummary, Vec<Entry>), String> {
+        fs::write(path, bytes).unwrap();
+        let at_once = read_at_once(path).map_err(|error| {
+            assert_eq!(error.path(), path);
+            let message = error.to_string();
+            let problem = message
+                .strip_prefix(&format!("{}: ", path.display()))
+                .expect("the path in front of the problem");
+            problem.to_owned()
+        });
+        for (chunk, budget) in [(1, 1), (7, 3), (64, 1_000), (usize::MAX, 2), (5_000, 1)] {
+            assert_eq!(
+                read_in_steps(bytes, chunk, budget),
+                at_once,
+                "fed {chunk} bytes and asked for {budget} records at a time"
+            );
+        }
+        at_once
+    }
+
+    #[test]
+    fn a_version_2_file_begins_as_documented() {
+        let mut bytes = Vec::new();
+        ShardHeader {
+            shard: 3,
+            shards: 8,
+            seed: 0x2122_2324_2526_2728,
+            generation: 0x3132,
+            started_ms: 0x4142_4344,
+        }
+        .encode_replicated(&mut bytes, &last());
+
+        assert_eq!(&bytes[0..8], b"SCDBSNAP");
+        assert_eq!(bytes[8..12], 2u32.to_le_bytes());
+        assert_eq!(bytes[12..16], 3u32.to_le_bytes());
+        assert_eq!(bytes[16..20], 8u32.to_le_bytes());
+        assert_eq!(bytes[20..24], [0; 4]);
+        assert_eq!(bytes[24..32], 0x2122_2324_2526_2728u64.to_le_bytes());
+        assert_eq!(bytes[32..40], 0x3132u64.to_le_bytes());
+        assert_eq!(bytes[40..48], 0x4142_4344u64.to_le_bytes());
+        assert_eq!(bytes[48..56], 0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(bytes[56..64], 0x1112_1314u64.to_le_bytes());
+        let header_checksum = xxh3_64(&bytes[..64]);
+        assert_eq!(bytes[64..72], header_checksum.to_le_bytes());
+        assert_eq!(REPLICATED_HEADER_LEN, 72);
+
+        assert_eq!(&bytes[72..76], b"CONF");
+        assert_eq!(bytes[76..80], 40u32.to_le_bytes());
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&3u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        for id in [1u64, 2, 5, 7] {
+            payload.extend_from_slice(&id.to_le_bytes());
+        }
+        assert_eq!(
+            bytes[80..88],
+            xxh3_64_with_seed(&payload, header_checksum).to_le_bytes()
+        );
+        assert_eq!(bytes[88..], payload);
+    }
+
+    #[test]
+    fn a_version_2_file_differs_from_version_1_only_in_its_beginning() {
+        let entries = of_shard(&entries(60), 1, 2);
+        let old = encode_shard_file(&header(1, 2), None, &entries, 600);
+        let new = encode_shard_file(&header(1, 2), Some(&last()), &entries, 600);
+        let membership = BLOCK_HEADER_LEN + MEMBERSHIP_FIXED_LEN + 8 * 4;
+        assert_eq!(
+            new.len(),
+            old.len() + (REPLICATED_HEADER_LEN - FILE_HEADER_LEN) + membership
+        );
+        // The blocks of records, numbered from 0 in both, and the end
+        // marker, which counts only those.
+        assert_eq!(
+            new[REPLICATED_HEADER_LEN + membership..],
+            old[FILE_HEADER_LEN..]
+        );
+        // And the fields the headers share.
+        assert_eq!(new[12..48], old[12..48]);
+    }
+
+    #[test]
+    fn a_version_2_file_round_trips() {
+        let dir = TempDir::new("v2-roundtrip");
+        let path = dir.0.join("shard.scdb");
+        let all = entries(600);
+        for (shard, shards) in [(0, 1), (1, 2), (4, 5)] {
+            let entries = of_shard(&all, shard, shards);
+            for block_len in [1, 4_000, usize::MAX] {
+                let bytes =
+                    encode_shard_file(&header(shard, shards), Some(&last()), &entries, block_len);
+                let (summary, records) = read_both_ways(&path, &bytes).unwrap();
+                assert_eq!(
+                    summary,
+                    ShardSummary {
+                        header: header(shard, shards),
+                        last_included: Some(last()),
+                        records: entries.len() as u64,
+                    }
+                );
+                assert_eq!(records, entries);
+            }
+        }
+    }
+
+    #[test]
+    fn memberships_and_log_positions_round_trip() {
+        let dir = TempDir::new("v2-members");
+        let path = dir.0.join("shard.scdb");
+        let many: Vec<u64> = (1..=MAX_MEMBERS as u64).collect();
+        let cases = [
+            (0, 0, vec![1], vec![]),
+            (1, 1, vec![u64::MAX], vec![1]),
+            (u64::MAX, u64::MAX, vec![1, 2, 3], vec![4, 5]),
+            (5, 2, vec![2, 4, 6], vec![1, 3, 5, 7]),
+            (5, 2, many.clone(), vec![]),
+            (5, 2, vec![300], many[..MAX_MEMBERS - 1].to_vec()),
+        ];
+        for (index, term, voters, learners) in cases {
+            let last = LastIncluded {
+                index,
+                term,
+                voters,
+                learners,
+            };
+            let entries = small_entries(3);
+            let bytes = encode_shard_file(&header(0, 1), Some(&last), &entries, 100);
+            let (summary, records) = read_both_ways(&path, &bytes).unwrap();
+            assert_eq!(summary.last_included, Some(last));
+            assert_eq!(records, entries);
+        }
+    }
+
+    #[test]
+    fn an_empty_version_2_file_round_trips() {
+        let dir = TempDir::new("v2-empty");
+        let path = dir.0.join("shard.scdb");
+        let bytes = encode_shard_file(&header(2, 3), Some(&last()), &[], 100);
+        assert_eq!(
+            bytes.len(),
+            REPLICATED_HEADER_LEN + BLOCK_HEADER_LEN + 40 + END_MARKER_LEN
+        );
+        let (summary, records) = read_both_ways(&path, &bytes).unwrap();
+        assert_eq!(summary.last_included, Some(last()));
+        assert_eq!((summary.records, records.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_version_1_file_reads_as_it_always_did() {
+        // The file as the format describes it, put together by hand: what a
+        // server wrote before there was a second version.
+        let entries = [
+            (b"plain".to_vec(), b"value".to_vec(), None),
+            (b"timed".to_vec(), Vec::new(), Some(NOW + 5)),
+            (b"third".to_vec(), vec![9; 300], None),
+        ];
+        let record = |(key, value, deadline): &Entry| {
+            let mut out = vec![u8::from(deadline.is_some())];
+            out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            if let Some(deadline) = deadline {
+                out.extend_from_slice(&deadline.to_le_bytes());
+            }
+            out.extend_from_slice(key);
+            out.extend_from_slice(value);
+            out
+        };
+        let mut file = b"SCDBSNAP".to_vec();
+        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&SHARD_LAYOUT.to_le_bytes());
+        file.extend_from_slice(&7u64.to_le_bytes());
+        file.extend_from_slice(&NOW.to_le_bytes());
+        let checksum = xxh3_64(&file);
+        file.extend_from_slice(&checksum.to_le_bytes());
+        assert_eq!(file.len(), 56);
+        let blocks = [
+            [record(&entries[0]), record(&entries[1])].concat(),
+            record(&entries[2]),
+        ];
+        for (number, payload) in blocks.iter().enumerate() {
+            file.extend_from_slice(b"BLCK");
+            file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            file.extend_from_slice(&xxh3_64_with_seed(payload, number as u64).to_le_bytes());
+            file.extend_from_slice(payload);
+        }
+        let end = file.len();
+        file.extend_from_slice(b"END.");
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&2u64.to_le_bytes());
+        file.extend_from_slice(&3u64.to_le_bytes());
+        let checksum = xxh3_64_with_seed(&file[end..], 7);
+        file.extend_from_slice(&checksum.to_le_bytes());
+
+        let dir = TempDir::new("v1");
+        let path = dir.0.join(shard_file_name(7, 0));
+        let (summary, records) = read_both_ways(&path, &file).unwrap();
+        assert_eq!(
+            summary,
+            ShardSummary {
+                header: header(0, 1),
+                last_included: None,
+                records: 3,
+            }
+        );
+        assert_eq!(records, entries);
+
+        // It is still what is written without a log position, byte for byte,
+        // by the header alone and as a whole file.
+        let mut written = Vec::new();
+        header(0, 1).encode(&mut written);
+        assert_eq!(written, file[..56]);
+        let first = record(&entries[0]).len() + record(&entries[1]).len();
+        assert_eq!(
+            encode_shard_file(&header(0, 1), None, &entries, first),
+            file
+        );
+
+        // And it loads: through a manifest, as the file of its shard, and
+        // in steps.
+        let manifest = Manifest {
+            generation: 7,
+            seed: SHARD_LAYOUT,
+            started_ms: NOW,
+            files: vec![ShardFile {
+                len: file.len() as u64,
+                records: 3,
+            }],
+        };
+        fs::write(dir.0.join(MANIFEST_NAME), manifest.encode()).unwrap();
+        assert_eq!(load(&dir.0, 1, NOW).unwrap(), image(&entries));
+        let mut loaded = Vec::new();
+        let (summary, counts) = load_shard_file(
+            &path,
+            0,
+            1,
+            SHARD_LAYOUT,
+            Expiry::DropAt(NOW),
+            |key, value, deadline| loaded.push((key.to_vec(), value.to_vec(), deadline)),
+        )
+        .unwrap();
+        assert_eq!(summary.last_included, None);
+        assert_eq!((counts.keys, counts.expired), (3, 0));
+        assert_eq!(loaded, entries);
+        assert_eq!(
+            load_in_steps(&file, 0, 1, SHARD_LAYOUT, Expiry::DropAt(NOW), 11, 2),
+            Ok((summary, counts, loaded))
+        );
+    }
+
+    #[test]
+    fn reading_in_steps_gives_what_reading_at_once_gives() {
+        let dir = TempDir::new("steps");
+        let path = dir.0.join("shard.scdb");
+        let entries = of_shard(&entries(200), 0, 2);
+        for last in [None, Some(last())] {
+            for block_len in [1, 700, usize::MAX] {
+                let bytes = encode_shard_file(&header(0, 2), last.as_ref(), &entries, block_len);
+                fs::write(&path, &bytes).unwrap();
+                let at_once = read_at_once(&path).unwrap();
+                assert_eq!(at_once.1, entries);
+                assert_eq!(at_once.0.last_included, last);
+                for chunk in [1, 2, 15, 16, 17, 333, 4_096, usize::MAX] {
+                    for budget in [1, 2, 9, usize::MAX] {
+                        // The cheapest case is covered by the others.
+                        if chunk == 1 && block_len != 700 {
+                            continue;
+                        }
+                        assert_eq!(
+                            read_in_steps(&bytes, chunk, budget).as_ref(),
+                            Ok(&at_once),
+                            "blocks of {block_len}, fed {chunk} bytes and asked for {budget} \
+                             records at a time"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_passes_on_no_more_records_than_it_may() {
+        let entries = small_entries(50);
+        let bytes = encode_shard_file(&header(0, 1), Some(&last()), &entries, 64);
+        let mut reader = ShardReader::new(bytes.len() as u64);
+        // All of the file at once: what bounds a step is the budget alone.
+        reader.feed(&bytes);
+        let mut seen = 0;
+        for expected in [7, 7, 7, 7, 7, 7, 7, 1] {
+            let before = seen;
+            let step = reader.step(7, |_, _| {
+                seen += 1;
+                Ok(())
+            });
+            assert_eq!(seen - before, expected);
+            let last_step = seen == 50;
+            assert_eq!(step, Ok(if last_step { Step::Done } else { Step::Paused }));
+        }
+        // Asking for none gets one, so that a loop always makes progress.
+        let mut reader = ShardReader::new(bytes.len() as u64);
+        reader.feed(&bytes);
+        let mut seen = 0;
+        let step = reader.step(0, |_, _| {
+            seen += 1;
+            Ok(())
+        });
+        assert_eq!((step, seen), (Ok(Step::Paused), 1));
+    }
+
+    #[test]
+    fn a_truncated_version_2_file_is_rejected_at_every_length() {
+        let dir = TempDir::new("v2-truncated");
+        let path = dir.0.join("shard.scdb");
+        let entries = of_shard(&small_entries(90), 1, 2);
+        let bytes = encode_shard_file(&header(1, 2), Some(&last()), &entries, 80);
+        for len in 0..bytes.len() {
+            let problem = read_both_ways(&path, &bytes[..len]).expect_err("a truncated file");
+            let expected = if len < 12 {
+                "not a snapshot file (wrong magic number)".to_owned()
+            } else {
+                format!(
+                    "truncated: the file ends at byte {len} without an end marker (the \
+                     snapshot was not written completely)"
+                )
+            };
+            assert_eq!(problem, expected, "length {len}");
+            let error = load_shard_file(&path, 1, 2, SHARD_LAYOUT, Expiry::Keep, |_, _, _| {})
+                .expect_err("a truncated file was loaded");
+            assert_eq!(error.to_string(), format!("{}: {expected}", path.display()));
+        }
+        assert_eq!(read_both_ways(&path, &bytes).unwrap().1, entries);
+    }
+
+    #[test]
+    fn a_file_cut_short_while_it_is_read_is_truncated() {
+        let bytes = encode_shard_file(&header(0, 1), Some(&last()), &small_entries(20), 64);
+        for fed in [0, 11, 72, 100, bytes.len() - 1] {
+            let mut reader = ShardReader::new(bytes.len() as u64);
+            reader.feed(&bytes[..fed]);
+            while reader.step(3, |_, _| Ok(())).unwrap() == Step::Paused {}
+            let problem = reader.cut_short();
+            assert!(
+                problem.starts_with(&format!("truncated: the file ends at byte {fed} ")),
+                "{problem}"
+            );
+            assert_eq!(reader.step(3, |_, _| Ok(())), Err(problem.clone()));
+            assert_eq!(reader.cut_short(), problem);
+        }
+    }
+
+    #[test]
+    fn a_flipped_bit_anywhere_in_a_version_2_file_is_detected() {
+        let dir = TempDir::new("v2-flipped");
+        let path = dir.0.join("shard.scdb");
+
+        // Every bit of a small file, read in steps.
+        let entries = small_entries(30);
+        let bytes = encode_shard_file(&header(0, 1), Some(&last()), &entries, 80);
+        assert_eq!(read_in_steps(&bytes, usize::MAX, 4).unwrap().1, entries);
+        for bit in 0..bytes.len() * 8 {
+            let mut damaged = bytes.clone();
+            damaged[bit / 8] ^= 1 << (bit % 8);
+            let whole = read_in_steps(&damaged, usize::MAX, usize::MAX)
+                .expect_err("a file with a flipped bit was read");
+            assert_eq!(
+                read_in_steps(&damaged, 13, 4),
+                Err(whole),
+                "bit {bit} of byte {}",
+                bit / 8
+            );
+        }
+
+        // One bit of every byte, read in both ways and loaded.
+        let entries = of_shard(&small_entries(60), 0, 2);
+        let bytes = encode_shard_file(&header(0, 2), Some(&last()), &entries, 80);
+        for at in 0..bytes.len() {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 1 << (at % 8);
+            let problem = read_both_ways(&path, &damaged).expect_err("a flipped bit was read");
+            let error = load_shard_file(&path, 0, 2, SHARD_LAYOUT, Expiry::Keep, |_, _, _| {})
+                .expect_err("a file with a flipped bit was loaded");
+            assert_eq!(
+                error.to_string(),
+                format!("{}: {problem}", path.display()),
+                "byte {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_after_the_end_marker_is_refused_in_both_ways() {
+        let dir = TempDir::new("v2-longer");
+        let path = dir.0.join("shard.scdb");
+        let mut bytes = encode_shard_file(&header(0, 1), Some(&last()), &small_entries(9), 64);
+        bytes.extend_from_slice(b"more");
+        assert_eq!(
+            read_both_ways(&path, &bytes),
+            Err("4 bytes of unexpected data after the end marker".to_owned())
+        );
+    }
+
+    /// The bytes of `file`, of version 2, with the payload of its
+    /// membership replaced and the checksum of the block made to match.
+    fn with_membership(file: &[u8], payload: &[u8]) -> Vec<u8> {
+        let at = REPLICATED_HEADER_LEN;
+        let old = u32_at(file, at + 4) as usize;
+        let mut out = file[..at].to_vec();
+        out.extend_from_slice(b"CONF");
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let seed = u64_at(file, REPLICATED_HEADER_LEN - 8);
+        out.extend_from_slice(&xxh3_64_with_seed(payload, seed).to_le_bytes());
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&file[at + BLOCK_HEADER_LEN + old..]);
+        out
+    }
+
+    fn membership(voters: &[u64], learners: &[u64]) -> Vec<u8> {
+        let mut payload = (voters.len() as u32).to_le_bytes().to_vec();
+        payload.extend_from_slice(&(learners.len() as u32).to_le_bytes());
+        for id in voters.iter().chain(learners) {
+            payload.extend_from_slice(&id.to_le_bytes());
+        }
+        payload
+    }
+
+    #[test]
+    fn a_membership_that_makes_no_sense_is_refused() {
+        let dir = TempDir::new("v2-membership");
+        let path = dir.0.join("shard.scdb");
+        let file = encode_shard_file(&header(0, 1), Some(&last()), &small_entries(5), 64);
+        // The helper builds what the writer builds.
+        assert_eq!(with_membership(&file, &membership(&[1, 2, 5], &[7])), file);
+
+        let too_many: Vec<u64> = (1..=MAX_MEMBERS as u64 + 1).collect();
+        let mut counts_more = membership(&[1, 2], &[]);
+        counts_more[0] = 3;
+        let mut counts_fewer = membership(&[1, 2], &[3]);
+        counts_fewer[4] = 0;
+        let mut counts_far_more = membership(&[1], &[]);
+        counts_far_more[..8].fill(0xff);
+        let cases: [(Vec<u8>, &str); 12] = [
+            (membership(&[], &[]), "the membership has no voters"),
+            (membership(&[], &[3]), "the membership has no voters"),
+            (
+                membership(&[0, 2], &[]),
+                "the voters of the membership include node 0",
+            ),
+            (
+                membership(&[1], &[0]),
+                "the learners of the membership include node 0",
+            ),
+            (
+                membership(&[2, 1], &[]),
+                "the voters of the membership are not in ascending order",
+            ),
+            (
+                membership(&[1, 1], &[]),
+                "the voters of the membership are not in ascending order",
+            ),
+            (
+                membership(&[1], &[4, 3]),
+                "the learners of the membership are not in ascending order",
+            ),
+            (
+                membership(&[1, 3], &[2, 3]),
+                "node 3 is a voter and a learner in the membership",
+            ),
+            (
+                counts_more,
+                "the membership counts 3 voters and 0 learners, which its 24 bytes do not hold",
+            ),
+            (
+                counts_fewer,
+                "the membership counts 2 voters and 0 learners, which its 32 bytes do not hold",
+            ),
+            (
+                counts_far_more,
+                "the membership counts 4294967295 voters and 4294967295 learners, which its \
+                 16 bytes do not hold",
+            ),
+            (
+                membership(&[1], &[])[..7].to_vec(),
+                "the membership is 7 bytes long, shorter than its two counts",
+            ),
+        ];
+        for (payload, expected) in cases {
+            let damaged = with_membership(&file, &payload);
+            assert_eq!(
+                read_both_ways(&path, &damaged),
+                Err(expected.to_owned()),
+                "{payload:?}"
+            );
+        }
+        // More nodes than a file may name: refused by the length, before
+        // the bytes are waited for.
+        let damaged = with_membership(&file, &membership(&too_many, &[]));
+        assert_eq!(
+            read_both_ways(&path, &damaged),
+            Err("the membership at byte 72 is 2056 bytes long, more than 255 nodes take".into())
+        );
+        let mut reader = ShardReader::new(damaged.len() as u64);
+        reader.feed(&damaged[..REPLICATED_HEADER_LEN + BLOCK_HEADER_LEN]);
+        assert!(reader.step(1, |_, _| Ok(())).is_err());
+
+        // Something else where the membership belongs: here, the first
+        // block of records.
+        let at = REPLICATED_HEADER_LEN;
+        let len = BLOCK_HEADER_LEN + u32_at(&file, at + 4) as usize;
+        let mut without = file[..at].to_vec();
+        without.extend_from_slice(&file[at + len..]);
+        assert_eq!(
+            read_both_ways(&path, &without),
+            Err("corrupt: no membership follows the header at byte 72 (unknown tag)".into())
+        );
+        // And a second membership where the records begin.
+        let mut twice = file[..at + len].to_vec();
+        twice.extend_from_slice(&file[at..]);
+        assert_eq!(
+            read_both_ways(&path, &twice),
+            Err(format!(
+                "corrupt: no block starts at byte {} (unknown tag)",
+                at + len
+            ))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the membership has no voters")]
+    fn a_membership_without_voters_is_not_written() {
+        let last = LastIncluded {
+            voters: Vec::new(),
+            ..last()
+        };
+        header(0, 1).encode_replicated(&mut Vec::new(), &last);
+    }
+
+    #[test]
+    #[should_panic(expected = "the membership has 256 nodes, more than 255")]
+    fn a_membership_of_too_many_nodes_is_not_written() {
+        let last = LastIncluded {
+            voters: (1..=200).collect(),
+            learners: (201..=256).collect(),
+            ..last()
+        };
+        header(0, 1).encode_replicated(&mut Vec::new(), &last);
+    }
+
+    #[test]
+    fn a_membership_belongs_to_the_file_it_was_written_in() {
+        let dir = TempDir::new("v2-moved");
+        let path = dir.0.join("shard.scdb");
+        let entries = small_entries(5);
+        let one = encode_shard_file(&header(0, 1), Some(&last()), &entries, 64);
+        // The same shard one entry later, with one node more.
+        let later = LastIncluded {
+            index: last().index + 1,
+            learners: vec![7, 8],
+            ..last()
+        };
+        let other = encode_shard_file(&header(0, 1), Some(&later), &entries, 64);
+        let at = REPLICATED_HEADER_LEN;
+        let end = |file: &[u8]| at + BLOCK_HEADER_LEN + u32_at(file, at + 4) as usize;
+
+        let mut moved = one[..at].to_vec();
+        moved.extend_from_slice(&other[at..end(&other)]);
+        moved.extend_from_slice(&one[end(&one)..]);
+        assert_eq!(
+            read_both_ways(&path, &moved),
+            Err("checksum mismatch in the membership at byte 72: the file is corrupt".into())
+        );
+        // The header of one version in front of the rest of the other.
+        let mut old = Vec::new();
+        header(0, 1).encode(&mut old);
+        old.extend_from_slice(&one[at..]);
+        assert_eq!(
+            read_both_ways(&path, &old),
+            Err("corrupt: no block starts at byte 56 (unknown tag)".into())
+        );
+        let plain = encode_shard_file(&header(0, 1), None, &entries, 64);
+        let mut new = one[..at].to_vec();
+        new.extend_from_slice(&plain[FILE_HEADER_LEN..]);
+        assert_eq!(
+            read_both_ways(&path, &new),
+            Err("corrupt: no membership follows the header at byte 72 (unknown tag)".into())
+        );
+    }
+
+    #[test]
+    fn a_reserved_field_of_a_version_2_header_must_be_zero() {
+        let mut bytes = encode_shard_file(&header(0, 1), Some(&last()), &[], 64);
+        bytes[20] = 1;
+        let checksum = xxh3_64(&bytes[..64]);
+        bytes[64..72].copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(
+            read_in_steps(&bytes, usize::MAX, 1),
+            Err("a reserved field of the file header is not zero".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_reader_that_failed_stays_failed() {
+        let entries = small_entries(20);
+        let mut bytes = encode_shard_file(&header(0, 1), Some(&last()), &entries, 64);
+        // Damage in the third block of records.
+        let mut at = REPLICATED_HEADER_LEN;
+        for _ in 0..3 {
+            at += BLOCK_HEADER_LEN + u32_at(&bytes, at + 4) as usize;
+        }
+        bytes[at + BLOCK_HEADER_LEN] ^= 1;
+
+        let mut reader = ShardReader::new(bytes.len() as u64);
+        reader.feed(&bytes[..at + 20]);
+        let mut seen = 0;
+        let mut count = |_: &ShardHeader, _: Record<'_>| {
+            seen += 1;
+            Ok(())
+        };
+        assert_eq!(reader.step(usize::MAX, &mut count), Ok(Step::Starved));
+        reader.feed(&bytes[at + 20..at + 200]);
+        let problem = reader.step(usize::MAX, &mut count).unwrap_err();
+        assert_eq!(
+            problem,
+            format!("checksum mismatch in block 2 at byte {at}: the file is corrupt")
+        );
+        // What is fed afterwards is dropped, and no record is passed on.
+        let offset = reader.offset();
+        reader.feed(&bytes[at + 200..]);
+        assert_eq!(reader.offset(), offset);
+        assert_eq!(reader.step(usize::MAX, &mut count), Err(problem.clone()));
+        assert_eq!(reader.summary(), None);
+        // The records of the blocks before the damage have been.
+        assert!(seen > 0 && seen < 20);
+
+        // An error of the function the records go to is final as well.
+        let good = encode_shard_file(&header(0, 1), Some(&last()), &entries, 64);
+        let mut reader = ShardReader::new(good.len() as u64);
+        reader.feed(&good);
+        let mut seen = 0;
+        let mut refuse_third = |_: &ShardHeader, _: Record<'_>| {
+            seen += 1;
+            if seen == 3 {
+                Err("no room".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let problem = reader.step(usize::MAX, &mut refuse_third).unwrap_err();
+        assert!(problem.ends_with(": no room"), "{problem}");
+        assert_eq!(reader.step(usize::MAX, &mut refuse_third), Err(problem));
+        assert_eq!(seen, 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "5 bytes fed at byte 0 of a file of 4")]
+    fn a_reader_is_not_fed_more_than_the_file_has() {
+        ShardReader::new(4).feed(b"SCDBS");
+    }
+
+    type Load = (ShardSummary, Loaded, Vec<Entry>);
+
+    /// Loads the bytes of a file with a loader that is fed `chunk` bytes at
+    /// a time and asked for `budget` records at a time.
+    fn load_in_steps(
+        bytes: &[u8],
+        shard: usize,
+        shards: usize,
+        seed: u64,
+        expiry: Expiry,
+        chunk: usize,
+        budget: usize,
+    ) -> Result<Load, String> {
+        let mut loader = ShardLoader::new(bytes.len() as u64, shard, shards, seed, expiry);
+        let mut loaded = Vec::new();
+        loop {
+            let counted = loader.loaded();
+            let step = loader.step(budget, |key, value, deadline| {
+                loaded.push((key.to_vec(), value.to_vec(), deadline));
+            })?;
+            let now = loader.loaded();
+            assert_eq!(now.keys as usize, loaded.len());
+            let records = (now.keys + now.expired) - (counted.keys + counted.expired);
+            assert!(records as usize <= budget);
+            match step {
+                Step::Done => return Ok((loader.summary().unwrap(), now, loaded)),
+                Step::Paused => assert_eq!(records as usize, budget),
+                Step::Starved => {
+                    let at = loader.offset() as usize;
+                    assert!(loader.wanted() > 0);
+                    loader.feed(&bytes[at..at.saturating_add(chunk).min(bytes.len())]);
+                }
+            }
+        }
+    }
+
+    /// Loads a file with blocking reads and in steps of several sizes, and
+    /// checks that all agree.
+    #[track_caller]
+    fn load_both_ways(
+        path: &Path,
+        bytes: &[u8],
+        shard: usize,
+        shards: usize,
+        seed: u64,
+        expiry: Expiry,
+    ) -> Result<Load, String> {
+        fs::write(path, bytes).unwrap();
+        let mut loaded = Vec::new();
+        let at_once = load_shard_file(path, shard, shards, seed, expiry, |key, value, deadline| {
+            loaded.push((key.to_vec(), value.to_vec(), deadline));
+        })
+        .map(|(summary, counts)| (summary, counts, loaded))
+        .map_err(|error| {
+            let message = error.to_string();
+            let problem = message
+                .strip_prefix(&format!("{}: ", path.display()))
+                .expect("the path in front of the problem");
+            problem.to_owned()
+        });
+        for (chunk, budget) in [(1, 1), (7, 3), (64, 1_000), (usize::MAX, 2)] {
+            assert_eq!(
+                load_in_steps(bytes, shard, shards, seed, expiry, chunk, budget),
+                at_once,
+                "fed {chunk} bytes and asked for {budget} records at a time"
+            );
+        }
+        at_once
+    }
+
+    #[test]
+    fn loading_in_steps_loads_what_loading_at_once_loads() {
+        let dir = TempDir::new("load-steps");
+        let path = dir.0.join("shard.scdb");
+        let entries = of_shard(&entries(300), 1, 3);
+        for last in [None, Some(last())] {
+            for block_len in [1, 900, usize::MAX] {
+                let bytes = encode_shard_file(&header(1, 3), last.as_ref(), &entries, block_len);
+                let (summary, counts, loaded) =
+                    load_both_ways(&path, &bytes, 1, 3, SHARD_LAYOUT, Expiry::Keep).unwrap();
+                assert_eq!(summary.last_included, last);
+                assert_eq!(summary.records as usize, entries.len());
+                assert_eq!((counts.keys as usize, counts.expired), (entries.len(), 0));
+                assert_eq!(loaded, entries);
+            }
+        }
+    }
+
+    #[test]
+    fn the_time_given_decides_which_keys_are_loaded() {
+        let dir = TempDir::new("load-expiry");
+        let path = dir.0.join("shard.scdb");
+        // Deadlines from NOW + 1 on, every third key.
+        let entries = of_shard(&entries(300), 0, 2);
+        let bytes = encode_shard_file(&header(0, 2), Some(&last()), &entries, 900);
+        let timed = entries.iter().filter(|entry| entry.2.is_some()).count();
+        assert!(timed > 10);
+
+        // A replica keeps every key, the ones whose deadline is long past
+        // included: no time is asked for and none is read.
+        let (_, counts, loaded) =
+            load_both_ways(&path, &bytes, 0, 2, SHARD_LAYOUT, Expiry::Keep).unwrap();
+        assert_eq!((counts.keys as usize, counts.expired), (entries.len(), 0));
+        assert_eq!(loaded, entries);
+
+        for now_ms in [0, NOW, NOW + 1, NOW + 100, NOW + 101, u64::MAX] {
+            let (_, counts, loaded) =
+                load_both_ways(&path, &bytes, 0, 2, SHARD_LAYOUT, Expiry::DropAt(now_ms)).unwrap();
+            // A key is live at its deadline and expired after it.
+            let live: Vec<Entry> = entries
+                .iter()
+                .filter(|entry| entry.2.is_none_or(|deadline| deadline >= now_ms))
+                .cloned()
+                .collect();
+            assert_eq!(loaded, live, "at {now_ms}");
+            assert_eq!(counts.keys as usize, live.len());
+            assert_eq!((counts.keys + counts.expired) as usize, entries.len());
+        }
+        let (_, counts, _) =
+            load_both_ways(&path, &bytes, 0, 2, SHARD_LAYOUT, Expiry::DropAt(u64::MAX)).unwrap();
+        assert_eq!(counts.expired as usize, timed);
+        let (_, counts, _) =
+            load_both_ways(&path, &bytes, 0, 2, SHARD_LAYOUT, Expiry::DropAt(NOW)).unwrap();
+        assert_eq!(counts.expired, 0);
+    }
+
+    #[test]
+    fn a_loader_takes_the_file_of_its_own_shard_only() {
+        let dir = TempDir::new("load-own");
+        let path = dir.0.join("shard.scdb");
+        let entries = of_shard(&entries(100), 1, 3);
+        let other = SHARD_LAYOUT ^ 1;
+        for entries in [&entries[..], &[]] {
+            let bytes = encode_shard_file(&header(1, 3), Some(&last()), entries, 400);
+            let load = |shard, shards, seed| {
+                load_both_ways(&path, &bytes, shard, shards, seed, Expiry::Keep)
+                    .map(|(_, _, loaded)| loaded)
+            };
+            assert_eq!(load(1, 3, SHARD_LAYOUT).unwrap(), entries);
+            for (shard, shards, seed) in [
+                (0, 3, SHARD_LAYOUT),
+                (2, 3, SHARD_LAYOUT),
+                (1, 2, SHARD_LAYOUT),
+                (1, 4, SHARD_LAYOUT),
+                (1, 3, other),
+                (1, 3, SHARD_SEED),
+            ] {
+                assert_eq!(
+                    load(shard, shards, seed),
+                    Err(format!(
+                        "the file holds shard 1 of 3 with the keys assigned by {SHARD_LAYOUT:#x}, \
+                         not shard {shard} of {shards} with the keys assigned by {seed:#x}"
+                    ))
+                );
+            }
+        }
+
+        // A file that says it is this shard's and holds a key of another.
+        let mut mixed = entries.clone();
+        let stray = of_shard(&self::entries(100), 2, 3).swap_remove(0);
+        mixed.insert(5, stray);
+        let bytes = encode_shard_file(&header(1, 3), Some(&last()), &mixed, 400);
+        let problem = load_both_ways(&path, &bytes, 1, 3, SHARD_LAYOUT, Expiry::Keep).unwrap_err();
+        assert!(
+            problem.ends_with("a key of shard 2 is in the file of shard 1"),
+            "{problem}"
+        );
+        // Reading it does not judge where keys belong.
+        assert_eq!(read_both_ways(&path, &bytes).unwrap().1, mixed);
+    }
+
+    #[test]
+    fn a_loader_that_failed_stays_failed() {
+        let bytes = encode_shard_file(&header(1, 3), Some(&last()), &[], 400);
+        let mut loader = ShardLoader::new(bytes.len() as u64, 0, 3, SHARD_LAYOUT, Expiry::Keep);
+        loader.feed(&bytes);
+        let problem = loader.step(10, |_, _, _| {}).unwrap_err();
+        assert!(
+            problem.starts_with("the file holds shard 1 of 3"),
+            "{problem}"
+        );
+        assert_eq!(loader.step(10, |_, _, _| {}), Err(problem.clone()));
+        assert_eq!(loader.cut_short(), problem);
+    }
+
+    #[test]
+    fn a_manifest_does_not_name_version_2_files() {
+        let dir = TempDir::new("v2-manifest");
+        let entries = entries(50);
+        write(&dir.0, &entries, 1, 1_000);
+        assert_eq!(load(&dir.0, 1, NOW).unwrap(), image(&entries));
+
+        let path = shard_path(&dir.0, 0);
+        let bytes = encode_shard_file(&header(0, 1), Some(&last()), &entries, 1_000);
+        fs::write(&path, &bytes).unwrap();
+        // With the length the manifest knows, the file is damaged; with a
+        // manifest that knows the new length, it is the wrong kind of file.
+        let error = load(&dir.0, 1, NOW).unwrap_err().to_string();
+        assert!(error.contains("the manifest says"), "{error}");
+        let manifest = Manifest {
+            generation: 7,
+            seed: SHARD_LAYOUT,
+            started_ms: NOW,
+            files: vec![ShardFile {
+                len: bytes.len() as u64,
+                records: 50,
+            }],
+        };
+        fs::write(dir.0.join(MANIFEST_NAME), manifest.encode()).unwrap();
+        for shards in [1, 2] {
+            let error = load(&dir.0, shards, NOW).unwrap_err();
+            assert_eq!(error.path(), path);
+            assert!(
+                error.to_string().ends_with(
+                    "the file is the snapshot of a replicated shard (format version 2), which \
+                     a manifest does not name"
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_version_of_a_replicated_shard_is_the_one_its_files_carry() {
+        let bytes = encode_shard_file(&header(0, 1), Some(&last()), &[], 64);
+        assert_eq!(u32_at(&bytes, 8), REPLICATED_FORMAT_VERSION);
+        let bytes = encode_shard_file(&header(0, 1), None, &[], 64);
+        assert_eq!(u32_at(&bytes, 8), FORMAT_VERSION);
+        assert_eq!((FORMAT_VERSION, REPLICATED_FORMAT_VERSION), (1, 2));
     }
 }
