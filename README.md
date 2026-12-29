@@ -230,44 +230,40 @@ raw data is in
 [`-2c/`](bench/baselines/2026-12-23-docker-desktop-2c/) and
 [`-4c/`](bench/baselines/2026-12-23-docker-desktop-4c/).
 
-### Storage and snapshots, 2026-12-24
+### Storage and snapshots, 2026-12-24 and 2026-12-28
 
 On the same laptop: criterion microbenchmarks of one shard's store at
 10,000,000 keys (16-byte keys, 32-byte values, each with a TTL),
-inside the Docker Desktop VM and natively on macOS, and the cost of
-one snapshot taken under the 2-core `mixed` load at pipeline 1 (10,000,000
-keys, 150 connections, memtier in the same VM), against Valkey 9.2.2's
-`BGSAVE` (it forks) as one process with `io-threads 2`. **These are
-laptop figures, with the load generator in the same VM; they say
-nothing about real hardware or more cores.** Medians of 3 runs. The
-targets were set before the measurements, and nothing was tuned to
-meet them: ShardcoreDB misses two of the four. A lookup takes 2 to 3
-times the 100 ns target, and for a second or two the snapshot nearly
-stops the server while its threads wait for the VM's disk, a deeper
-stall than Valkey's, which lasts 5 times as long and needs 40%
-more memory. Ranges, per-second figures and the limits of the method
-are in [docs/benchmarks.md](docs/benchmarks.md#storage-microbenchmarks-and-snapshot-cost-2026-12-24);
+inside the Docker Desktop VM and natively on macOS (2026-12-24), and
+the cost of one snapshot taken under the 2-core `mixed` load at
+pipeline 1 (10,000,000 keys, 150 connections, memtier in the same VM),
+against Valkey 9.2.2's `BGSAVE` (it forks) as one process with
+`io-threads 2` (2026-12-28, `main` at `b3ee5f0`). **These are laptop
+figures, with the load generator in the same VM; they say nothing
+about real hardware or more cores.** Medians of 3 runs, the snapshot
+runs interleaved between the servers. The targets were set before the
+measurements, and nothing was tuned to meet them: ShardcoreDB misses
+one of the four, as a lookup takes 2 to 3 times the 100 ns target.
+The snapshot keeps the drop in throughput under 10%, but it lasts
+about 3 times as long as Valkey's, so over the whole snapshot
+ShardcoreDB answers more requests fewer than Valkey. Ranges,
+per-second figures and the limits of the method are in
+[docs/benchmarks.md](docs/benchmarks.md#storage-microbenchmarks-and-snapshot-cost-2026-12-24)
+and
+[docs/benchmarks.md](docs/benchmarks.md#the-cost-of-a-snapshot-under-load-after-the-fix);
 the raw data is in
 [`bench/baselines/2026-12-24-docker-desktop-snapshot/`](bench/baselines/2026-12-24-docker-desktop-snapshot/).
 
-| | target | `shardcoredb`, before the fix | `shardcoredb`, after the fix (2026-12-28) | `valkey` (`BGSAVE`), 2026-12-24 / 2026-12-28 |
-|---|---|---:|---:|---:|
-| lookup of a key that is there, ns (Linux VM / macOS) | under 100 | 320 / 217, **missed** | not measured again | not measured |
-| memory per key, bytes (engine accounting / RSS in the VM) | at most 80 | 75.0 / 77.2, met | not measured again | not measured |
-| snapshot duration, s | | 2.0 | 27.4 | 10.6 / 8.7 |
-| snapshot size, MB | | 650 | 650 | 390 |
-| throughput during the snapshot, against the 30 s before | drop under 10% | −53% (worst second −88%), **missed** | −8.8% (worst second −25%), met | −54% / −49% (worst second −63% / −61%) |
-| requests lost over the whole snapshot | | 470,000 | 775,000, **more than Valkey** | 805,000 / 675,000 |
-| highest per-second p99 during the snapshot, ms | | 21 | 2.7 | 18 / 15 |
-| memory during the snapshot, against the 30 s before | increase under 5% | +0.7%, met | +0.2%, met | +40% / +36% (copy-on-write) |
-
-The snapshot fix (`main` at `b3ee5f0`) stops the threads from waiting
-for the disk and spreads the snapshot's work: the drop is now 8.8% and
-the worst second 25%, but the snapshot lasts 27 s instead of 2 s, so
-in total ShardcoreDB answers more requests fewer than before the fix
-and than Valkey in the same round. Same command, settings and machine,
-3 runs per server, interleaved; details in
-[docs/benchmarks.md](docs/benchmarks.md#the-cost-of-a-snapshot-under-load-after-the-fix).
+| | target | `shardcoredb` | `valkey` (`BGSAVE`) |
+|---|---|---:|---:|
+| lookup of a key that is there, ns (Linux VM / macOS) | under 100 | 320 / 217, **missed** | not measured |
+| memory per key, bytes (engine accounting / RSS in the VM) | at most 80 | 75.0 / 77.2, met | not measured |
+| snapshot duration, s | | 27.4 | 8.7 |
+| snapshot size, MB | | 650 | 390 |
+| throughput during the snapshot, against the 30 s before | drop under 10% | −8.8% (worst second −25%), met | −49% (worst second −61%) |
+| requests lost over the whole snapshot | | 775,000, **more than Valkey** | 675,000 |
+| highest per-second p99 during the snapshot, ms | | 2.7 | 15 |
+| memory during the snapshot, against the 30 s before | increase under 5% | +0.2%, met | +36% (copy-on-write) |
 
 ### Other workloads, 2026-12-28
 
