@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"math/rand"
 	"testing"
 )
@@ -30,21 +29,21 @@ func TestParseNemeses(t *testing.T) {
 			}
 		}
 	}
-	// The placeholder is refused before a run starts.
-	if _, err := parseNemeses("clock-skew", faultTargets{nodes: make([]Node, 3)}); !errors.Is(err, errNotImplemented) {
-		t.Fatalf("clock-skew: got %v, want %v", err, errNotImplemented)
-	}
 	if _, err := parseNemeses("flood", faultTargets{nodes: make([]Node, 3)}); err == nil {
 		t.Fatal("an unknown nemesis was accepted")
 	}
 	// A partition needs links, and a bridge a node in the middle.
-	for name, nodes := range map[string]int{"partition": 1, "delay": 1, "partition-bridge": 2} {
+	for name, nodes := range map[string]int{
+		"partition": 1, "delay": 1, "partition-bridge": 2, "partition-leader": 1, "partition-flap": 1,
+		"kill-leader": 1, "kill-majority": 1, "pause-leader": 1, "clock-skew": 1,
+	} {
 		if _, err := parseNemeses(name, faultTargets{nodes: make([]Node, nodes)}); err == nil {
 			t.Fatalf("%q was accepted for %d nodes", name, nodes)
 		}
 	}
-	if nemeses, err := parseNemeses("partition,partition-bridge,delay", faultTargets{nodes: make([]Node, 3)}); err != nil || len(nemeses) != 3 {
-		t.Fatalf("partitions for 3 nodes: %v, %v", nemeses, err)
+	all := "partition,partition-bridge,partition-leader,partition-flap,delay,kill-leader,kill-majority,pause-leader,clock-skew"
+	if nemeses, err := parseNemeses(all, faultTargets{nodes: make([]Node, 3)}); err != nil || len(nemeses) != 9 {
+		t.Fatalf("nemeses for 3 nodes: %v, %v", nemeses, err)
 	}
 }
 

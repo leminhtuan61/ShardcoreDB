@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -165,6 +166,16 @@ func (c *cluster) Close() {
 	if c.network != nil {
 		c.network.Close()
 	}
+}
+
+// Gone returns an error for every node that has ended without the test
+// ending it.
+func (c *cluster) Gone() error {
+	var errs []error
+	for _, node := range c.nodes {
+		errs = append(errs, node.gone())
+	}
+	return errors.Join(errs...)
 }
 
 // Nodes returns the nodes as the nemeses see them.
