@@ -372,9 +372,11 @@ Of the client libraries, go-redis is run against three nodes this way
 
 ## Guarantees
 
-They hold with `--wal-sync always` on every node, and as long as no more than one of three
-nodes has failed and no node's disk loses what it synced. What has been tested for each is
-under [Limits and what has not been verified](#limits-and-what-has-not-been-verified).
+They hold with `--wal-sync always` on every node, as long as every node comes back with
+the data directory it had and no disk loses what was synced to it. They do not depend on
+how many nodes are up; whether the cluster answers does: it serves while two of the three
+nodes run and reach each other. What has been tested is under
+[Limits and what has not been verified](#limits-and-what-has-not-been-verified).
 
 ### Reads and writes of one key
 
