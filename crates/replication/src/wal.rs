@@ -5,14 +5,18 @@
 //!
 //! * a run of consecutive log entries;
 //! * the hard state of the consensus protocol (term, vote and commit index);
-//! * the mark of a snapshot that replaced the shard's contents, and with
-//!   them every entry before it.
+//! * the mark of a snapshot of the shard's contents, which stands for
+//!   every entry up to the one it ends at.
 //!
 //! Records are only ever appended. Entries that turn out to be wrong (a
 //! follower's entries that conflict with its leader's) are not erased: a run
 //! that starts at or before the last entry of the log *replaces* everything
-//! from its first index on. Reading the records in order and applying that
-//! rule gives the log as it is ([`LogState`]).
+//! from its first index on. A snapshot mark drops the entries up to its
+//! index; the entries behind it stay if they go on from the snapshot (the
+//! log holds the entry the mark names, with its term, or begins right
+//! behind it), and are dropped with the rest if they do not. Reading the
+//! records in order and applying these rules gives the log as it is
+//! ([`LogState`]).
 //!
 //! # Segment
 //!
@@ -219,7 +223,7 @@ pub enum RecordKind {
     Entries,
     /// The hard state of the consensus protocol.
     HardState,
-    /// The mark of a snapshot that replaced the shard's contents.
+    /// The mark of a snapshot of the shard's contents.
     Snapshot,
 }
 
@@ -308,8 +312,10 @@ impl RecordWriter {
         self.seal(out, at);
     }
 
-    /// Appends the mark of a snapshot. Every entry written before it is
-    /// void; the next run must begin right behind `mark.index`.
+    /// Appends the mark of a snapshot. The entries up to `mark.index` are
+    /// void. So are those behind it, unless the log holds the entry
+    /// `mark.index` with the term `mark.term` or begins right behind it;
+    /// the next run must then begin right behind `mark.index`.
     pub fn snapshot(&mut self, out: &mut Vec<u8>, mark: SnapshotMark) {
         let at = begin(out, RecordKind::Snapshot);
         out.extend_from_slice(&mark.index.to_le_bytes());
@@ -836,10 +842,27 @@ impl LogState {
         match record {
             Record::HardState(state) => self.hard_state = Some(state),
             Record::Snapshot(mark) => {
-                // The snapshot replaced the shard's contents; no entry
-                // written before it says anything about them.
                 let next = mark.index.checked_add(1).ok_or(Malformed::Index)?;
-                self.entries.clear();
+                // The entries behind the mark go on from the snapshot if
+                // the log holds the entry the snapshot ends at, or begins
+                // right behind it. Otherwise no entry written before says
+                // anything about the shard's contents.
+                let continues = match (self.first_index(), self.last_index()) {
+                    (Some(first), Some(last)) if last >= mark.index => {
+                        first == next
+                            || self
+                                .entry(mark.index)
+                                .is_some_and(|entry| entry.term == mark.term)
+                    }
+                    _ => false,
+                };
+                if continues {
+                    // The difference is at most the number of entries held.
+                    self.entries.drain(..(next - self.first) as usize);
+                    self.first = next;
+                } else {
+                    self.entries.clear();
+                }
                 self.after_snapshot = Some(next);
                 self.snapshot = Some(mark);
             }

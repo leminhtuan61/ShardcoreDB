@@ -17,6 +17,17 @@
 //!   that;
 //! * [`Group::applied`] tells it how far the shard has applied the entries.
 //!
+//! # Snapshots
+//!
+//! The group never holds the contents of a shard. A leader whose log no
+//! longer holds what a member needs sends that member a message that names
+//! the latest snapshot ([`Group::snapshot_made`]); the caller moves the
+//! snapshot's contents itself, hands the message over only when the other
+//! member's shard holds them ([`Group::step_snapshot`]), and tells the
+//! leader how it went ([`Group::report_snapshot`]). The ready that follows
+//! on the member that took it says so ([`Ready::snapshot`]) and has
+//! written the snapshot's mark to the log.
+//!
 //! # Waiting for the disk
 //!
 //! Nothing here waits. A ready's records are in the caller's buffer and in
@@ -59,12 +70,12 @@
 use std::collections::VecDeque;
 
 use raft::eraftpb::{HardState as RaftHardState, MessageType};
-use raft::{RawNode, ReadOnlyOption, StateRole};
+use raft::{RawNode, ReadOnlyOption, SnapshotStatus, StateRole};
 
 pub use raft::eraftpb::Message;
 
 use crate::log::{ShardLog, plain_entry};
-use crate::wal::{HardState, RecordWriter};
+use crate::wal::{HardState, RecordWriter, SnapshotMark};
 
 /// How a member of a group is set up.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +173,10 @@ pub struct Read {
 pub struct Ready {
     /// The number of this ready, for [`Group::persisted`]. Numbers ascend.
     pub number: u64,
+    /// The snapshot that the log now begins behind: the one of the message
+    /// that [`Group::step_snapshot`] took. The shard has applied the log up
+    /// to its index; tell the group so with [`Group::applied`].
+    pub snapshot: Option<SnapshotMark>,
     /// `true` if the records of this ready have to be synced to the disk
     /// before [`Group::persisted`] may be called for it: it has entries, or
     /// a new term or vote. Otherwise it has at most a new commit index,
@@ -187,7 +202,8 @@ pub enum StepError {
     /// It carries an entry that is not [plain](plain_entry). The members of
     /// a group are fixed, and entries carry nothing but their payload.
     Entry,
-    /// It carries a snapshot. Snapshots do not travel in messages.
+    /// It names a snapshot, which [`Group::step`] does not take, or it
+    /// names none, which [`Group::step_snapshot`] does not take.
     Snapshot,
     /// The protocol refused it: it is not from a member of the group, or it
     /// is of a kind that peers do not send.
@@ -198,7 +214,7 @@ impl std::fmt::Display for StepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Entry => write!(f, "the message carries an entry that is not a plain entry"),
-            Self::Snapshot => write!(f, "the message carries a snapshot"),
+            Self::Snapshot => write!(f, "the message is not of the kind for a snapshot"),
             Self::Refused(error) => write!(f, "the message was refused: {error}"),
         }
     }
@@ -495,6 +511,80 @@ impl Group {
         }
     }
 
+    /// Takes the message with which a leader says that this member has to
+    /// go on from a snapshot. To be called when the shard holds the
+    /// contents of that snapshot, and not before: the protocol counts the
+    /// log as applied up to the snapshot from here on.
+    ///
+    /// Returns `true` if the protocol goes on from the snapshot; the next
+    /// ready then has it ([`Ready::snapshot`]). `false` if it does not,
+    /// because its own log has got as far in the meantime or the message
+    /// is not from the leader of its term. The shard's contents are then
+    /// not those the protocol goes on from.
+    pub fn step_snapshot(&mut self, message: Message) -> Result<bool, StepError> {
+        if message.get_msg_type() != MessageType::MsgSnapshot {
+            return Err(StepError::Snapshot);
+        }
+        let index = message.get_snapshot().get_metadata().index;
+        let result = self.raw.step(message).map_err(StepError::Refused);
+        self.draw_timeout();
+        result?;
+        let pending = self.raw.raft.snap();
+        Ok(pending.is_some_and(|snapshot| snapshot.get_metadata().index == index))
+    }
+
+    /// As a member whose shard has lost its contents, asks the leader for
+    /// a snapshot, whatever this member's log holds. Returns `false` if
+    /// there is no leader to ask or the request is on its way.
+    pub fn request_snapshot(&mut self) -> bool {
+        let asked = self.raw.request_snapshot().is_ok();
+        self.draw_timeout();
+        asked
+    }
+
+    /// Tells the leader's side whether the snapshot it named for `to` has
+    /// arrived there. Until then the protocol sends that member nothing
+    /// else; after a failure it names a snapshot again.
+    pub fn report_snapshot(&mut self, to: u64, arrived: bool) {
+        let status = if arrived {
+            SnapshotStatus::Finish
+        } else {
+            SnapshotStatus::Failure
+        };
+        self.raw.report_snapshot(to, status);
+        self.draw_timeout();
+    }
+
+    /// A snapshot of the shard that ends at `mark` is kept, and can be
+    /// sent to a member that needs it. Writes the log as it follows that
+    /// snapshot; see [`ShardLog::checkpoint`].
+    pub fn snapshot_made(&mut self, wal: &mut RecordWriter, out: &mut Vec<u8>, mark: SnapshotMark) {
+        self.raw.mut_store().checkpoint(wal, out, mark);
+    }
+
+    /// The index at or above which a member needs a snapshot that this
+    /// member does not have; see [`ShardLog::take_wanted`].
+    pub fn snapshot_wanted(&self) -> Option<u64> {
+        self.raw.store().take_wanted()
+    }
+
+    /// One unit of time has passed for a member that must not ask to be
+    /// elected: its shard does not hold the contents the log goes on from.
+    /// It forgets a leader it has not heard from within the election
+    /// timeout, so that it can vote for another, and goes on waiting.
+    pub fn tick_behind(&mut self) {
+        self.now += 1;
+        let raft = &mut self.raw.raft;
+        let waited_out = raft.election_elapsed + 1 >= raft.randomized_election_timeout();
+        if raft.state != StateRole::Leader && waited_out {
+            let term = raft.term;
+            raft.become_follower(term, 0);
+        } else {
+            self.raw.tick();
+        }
+        self.draw_timeout();
+    }
+
     /// Asks to be elected now, without waiting for the election timeout.
     pub fn campaign(&mut self) {
         // The only error is that of a message a peer must not send.
@@ -570,12 +660,17 @@ impl Group {
             }
         }
         let mut ready = self.raw.ready();
-        // `Group::step` takes no snapshots and the log offers none.
-        assert!(
-            ready.snapshot().is_empty(),
-            "a snapshot without a message that carried one"
-        );
         let log = self.raw.mut_store();
+        let mut snapshot = None;
+        if !ready.snapshot().is_empty() {
+            let metadata = ready.snapshot().get_metadata();
+            let mark = SnapshotMark {
+                index: metadata.index,
+                term: metadata.term,
+            };
+            log.install_snapshot(wal, out, mark);
+            snapshot = Some(mark);
+        }
         log.append(wal, out, ready.entries());
         if let Some(hard_state) = ready.hs() {
             log.set_hard_state(wal, out, from_raft(hard_state));
@@ -588,6 +683,7 @@ impl Group {
         }
         let mut result = Ready {
             number,
+            snapshot,
             must_sync: ready.must_sync(),
             messages: ready.take_messages(),
             committed: ready
@@ -652,6 +748,11 @@ impl Group {
     /// [`ShardLog::compact`].
     pub fn compact(&mut self, index: u64) {
         self.raw.mut_store().compact(index);
+    }
+
+    /// The index of the last entry the protocol counts as applied.
+    pub fn applied_index(&self) -> u64 {
+        self.raw.raft.raft_log.applied
     }
 
     /// The id of this member.

@@ -689,6 +689,80 @@ fn replicas_that_apply_different_entries_violate_state_machine_safety() {
 }
 
 #[test]
+fn state_machines_that_differ_after_an_index_violate_state_machine_safety() {
+    use super::StoreEvent::{Applied, Restored};
+    let applied = |index, state| Applied {
+        index,
+        state,
+        time: None,
+    };
+    let mut checker = Checker::new(3);
+    let first = [applied(1, 11), applied(2, 22), applied(3, 33)];
+    assert_eq!(checker.observe_store(0, &first), Ok(()));
+    assert_eq!(checker.observe_store(1, &first[..2]), Ok(()));
+    // A state machine that is loaded from a snapshot goes on behind it,
+    // and holds what the others held there.
+    let restored = Restored {
+        index: 3,
+        state: 33,
+    };
+    assert_eq!(checker.observe_store(2, &[restored]), Ok(()));
+    assert_eq!(checker.observe_store(2, &[applied(4, 44)]), Ok(()));
+    assert_eq!(checker.observe_store(0, &[applied(4, 44)]), Ok(()));
+    // Also one that had applied entries before.
+    assert_eq!(checker.observe_store(1, &[restored]), Ok(()));
+
+    let safety = Some(Kind::StateMachineSafety);
+    // Another state after the same index, applied or loaded.
+    assert_eq!(kind(checker.observe_store(1, &[applied(4, 45)])), safety);
+    let other = Restored {
+        index: 4,
+        state: 45,
+    };
+    assert_eq!(kind(checker.observe_store(1, &[other])), safety);
+    // An entry applied twice, one left out, and a snapshot of the past.
+    assert_eq!(kind(checker.observe_store(0, &[applied(4, 44)])), safety);
+    assert_eq!(kind(checker.observe_store(0, &[applied(6, 66)])), safety);
+    assert_eq!(kind(checker.observe_store(0, &[restored])), safety);
+    assert_eq!(kind(checker.restored(0, 3)), None);
+    let entry = EntryId::of(1, b"e");
+    assert_eq!(checker.observe_applied(0, &[(4, entry)]), Ok(()));
+    assert_eq!(kind(checker.restored(0, 3)), safety);
+    // A node that starts again applies from where its disk says.
+    checker.restarted(0);
+    assert_eq!(checker.observe_store(0, &first[..1]), Ok(()));
+}
+
+#[test]
+fn the_times_of_entries_do_not_go_back_along_the_log() {
+    use super::StoreEvent::Applied;
+    let applied = |index, time| Applied {
+        index,
+        state: index,
+        time,
+    };
+    let mut checker = Checker::new(2);
+    let log = [
+        applied(1, Some(500)),
+        applied(2, None),
+        applied(3, Some(500)),
+        applied(4, Some(900)),
+    ];
+    assert_eq!(checker.observe_store(0, &log), Ok(()));
+    assert_eq!(checker.observe_store(1, &log[..2]), Ok(()));
+    let time = Some(Kind::EntryTime);
+    // Another time for the same entry, and a time before an earlier one.
+    assert_eq!(
+        kind(checker.observe_store(1, &[applied(3, Some(501))])),
+        time
+    );
+    assert_eq!(
+        kind(checker.observe_store(0, &[applied(5, Some(899))])),
+        time
+    );
+}
+
+#[test]
 fn a_group_has_converged_when_all_agree_on_everything() {
     let a = EntryId::of(1, b"a");
     let c = EntryId::of(2, b"c");
