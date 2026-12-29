@@ -89,12 +89,30 @@ killing the node that never was down), a node that does not lead answers `-READO
 the leader's id and one that knows no leader `-TRYAGAIN`, for a command on several shards
 as a whole, `HELLO` and `INFO replication` say what the node is, and a node started with
 another `--threads` or `--cluster-id` stops with both values in its message while the
-others go on, keys with a deadline go on every node of a cluster that gets no commands and
+others go on, leaves the data directory as it found it and joins when it is started with
+the settings of the others, keys with a deadline go on every node of a cluster that gets no commands and
 are gone on the node that leads next, and a full leader answers `-OOM` while the node that
 leads after it holds every acknowledged write and is as full. `make check-linux` also runs a go-redis client against three nodes whose
 leader it kills (`crates/shardcoredb/tests/clients/run.sh --cluster`), and ends with a
 short campaign of the [linearizability test](../linearizability/README.md) against three
 real nodes ([below](#linearizability-campaigns-against-a-cluster)).
+
+The tests of several nodes run next to other work on the same machine, so they take
+nothing for granted that a cluster does not promise. A leader that is held up for longer
+than the election timeout loses its place, and then a command is answered `-TRYAGAIN` or
+`-READONLY`, or the connection of a write that is in the leader's log is closed without a
+reply. The helpers send a refused command again to whoever leads then. A write without a
+reply is settled before the test goes on: a write that gives the same store when it is
+done twice is sent again; an `INCR` is read back after another write to the same shard was
+acknowledged, which decides whether the first one was done, since the log holds every
+earlier write that will ever be done. A test of what the nodes say while nothing changes
+is run again when the terms of the shards show that an election happened in the middle.
+None of this touches what is checked of acknowledged writes: they are read back with
+their values from whoever leads. Where a test is about a time (a key that lives 300 ms, an
+iteration that must stay short), it compares against what the server can answer for: a key
+must be there if the read was answered before its time was up and gone if the read was
+sent after, and an iteration is bounded by the processor time the thread used
+(`snapshot_longest_work_usec`), not by the clock.
 
 The workspace builds everywhere, but the server and its integration tests need Linux. On
 other hosts `make check` covers only the portable parts; run the full set in the development
