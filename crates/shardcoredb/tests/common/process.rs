@@ -87,6 +87,17 @@ pub fn node_args(data_dir: &Path) -> Vec<String> {
     .to_vec()
 }
 
+/// What a node of a cluster of several is told at its first start and at
+/// no other: that the cluster is new, if its data directory `data_dir` is
+/// not a node's yet.
+pub fn first_start_args(data_dir: &Path) -> &'static [&'static str] {
+    if data_dir.join("node.meta").exists() {
+        &[]
+    } else {
+        &["--cluster-state", "new"]
+    }
+}
+
 pub struct Server {
     child: Child,
     pub addr: SocketAddr,
@@ -258,6 +269,20 @@ impl Server {
             .and_then(|kib| kib.trim().parse::<u64>().ok())
             .expect("VmRSS in the server's process status")
             * 1024
+    }
+
+    /// Sends `signal` to the server, which goes on running or stands
+    /// still: `SIGSTOP`, `SIGCONT`.
+    pub fn signal(&self, signal: i32) {
+        // SAFETY: `kill` takes no pointers; the process is this test's own
+        // child, which has not been waited for, so the id is still its own.
+        let sent = unsafe { libc::kill(self.child.id() as i32, signal) };
+        assert_eq!(sent, 0, "signal the server");
+    }
+
+    /// The process id of the server.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// Sends `signal` to the server and waits for it to exit.

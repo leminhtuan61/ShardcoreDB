@@ -266,7 +266,8 @@ pub struct Waiting {
 /// Why a replicated shard cannot go on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
-    /// A committed entry of the log does not read.
+    /// A committed entry of the log does not read, or the log has lost
+    /// entries that this node had acknowledged.
     Log(Fatal),
     /// A write of the log could not be stored: there is no memory to be
     /// had, even beyond the limit.
@@ -286,6 +287,14 @@ impl std::fmt::Display for Stop {
 }
 
 impl std::error::Error for Stop {}
+
+impl Stop {
+    /// `true` if the member found that it has lost entries of its log that
+    /// it had acknowledged.
+    pub fn lost_entries(&self) -> bool {
+        matches!(self, Self::Log(Fatal::Behind(_)))
+    }
+}
 
 impl Waiting {
     fn new(from: u16, ticket: Ticket) -> Self {

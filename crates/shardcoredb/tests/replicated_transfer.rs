@@ -189,6 +189,8 @@ impl Cluster {
             "--raft-snapshot-bytes",
             SNAPSHOT_BYTES,
         ];
+        let mut args = args.to_vec();
+        args.extend(common::process::first_start_args(&data));
         let deadline = Instant::now() + SETTLE;
         loop {
             match Server::start_logging_with(&args, envs, &self.log(node)) {

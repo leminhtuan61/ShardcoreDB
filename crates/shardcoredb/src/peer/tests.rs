@@ -504,7 +504,14 @@ fn three_nodes_elect_and_commit() {
 /// arrives in pieces, and the ring runs out with every piece.
 #[test]
 fn a_buffer_ring_that_keeps_running_out_delivers_everything() {
-    let mut cluster = Cluster::new(&[1, 1], (1, 512), &|_, _, _| {});
+    // The ticks of the test are iterations, and a message of a hundred
+    // kilobytes takes hundreds of them in pieces of this size: an election
+    // timeout to match, or the leader counts the other node as out of
+    // reach for as long as a message is under way.
+    let patient = |_: u64, shard: &mut ShardConfig, _: &mut Config| {
+        shard.node.election_ticks = 1_000;
+    };
+    let mut cluster = Cluster::new(&[1, 1], (1, 512), &patient);
     let ids: Vec<u64> = (0..12)
         .map(|at| cluster.commit(0, 100 + at * 9_000))
         .collect();
@@ -874,6 +881,7 @@ fn the_other_nodes_are_reached_at_their_port_for_the_thread() {
             peer(3, "::1", 65_534),
         ],
         data_dir: PathBuf::new(),
+        cluster_state: Default::default(),
         wal_sync: WalSync::Always,
         tick: Settings::DEFAULT_TICK,
         election_ticks: Settings::DEFAULT_ELECTION_TICKS,

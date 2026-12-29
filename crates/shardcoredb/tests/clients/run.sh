@@ -52,8 +52,10 @@ if [[ $cluster -eq 1 ]]; then
   addrs=""
   pid_list=""
   for id in 1 2 3; do
+    # The first start of a new cluster, which a node has to be told.
     "$server_bin" --port 0 --threads 2 --peers "$peers" --node-id "$id" --cluster-id 1 \
-      --data-dir "$dir/$id" --raft-tick-ms 20 "$@" >"$dir/out-$id" 2>"$dir/log-$id" &
+      --data-dir "$dir/$id" --cluster-state new --raft-tick-ms 20 "$@" \
+      >"$dir/out-$id" 2>"$dir/log-$id" &
     pids+=($!)
   done
   for id in 1 2 3; do

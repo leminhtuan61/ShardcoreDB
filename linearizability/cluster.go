@@ -22,7 +22,9 @@ import (
 //	{data}      the node's own data directory
 //	{threads}   the number of threads, the same for every node; a node
 //	            listens for peers on that many consecutive ports
-const defaultNodeArgs = "--port {port} --node-id {id} --peers {peers} --cluster-id {cluster} --data-dir {data} --threads {threads}"
+//	{state}     `new` at the node's first start, on its empty data
+//	            directory, and `existing` at every later one
+const defaultNodeArgs = "--port {port} --node-id {id} --peers {peers} --cluster-id {cluster} --data-dir {data} --threads {threads} --cluster-state {state}"
 
 // cluster is the servers under test: one for a standalone run, several with a
 // Network between them otherwise.

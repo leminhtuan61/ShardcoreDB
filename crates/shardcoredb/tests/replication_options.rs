@@ -343,7 +343,107 @@ Options:
 
         use shardcoredb::cluster::{META_TMP_NAME, NodeMeta, Opened, Options};
 
-        use super::{Exit, LISTENING, PEERS, TempDir, node};
+        use super::{Exit, LISTENING, PEERS, TempDir, node, refused_as_usage};
+
+        /// What a node is told at the first start of a new cluster.
+        const NEW: [&str; 2] = ["--cluster-state", "new"];
+
+        /// The names of what the data directory holds, sorted.
+        fn names(dir: &TempDir) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(dir.data())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+
+        #[test]
+        fn a_new_data_directory_is_taken_only_for_a_new_cluster() {
+            let dir = TempDir::new();
+            let lost = "rejoining a node that lost its data is not supported";
+            for more in [&[][..], &["--cluster-state", "existing"]] {
+                refused_at_start(
+                    &node(&dir, more),
+                    &["does not exist", "--cluster-state new", lost],
+                );
+                assert!(!dir.data().exists(), "a refused start writes nothing");
+            }
+            fs::create_dir(dir.data()).unwrap();
+            refused_at_start(&node(&dir, &[]), &["is empty", lost]);
+            assert_eq!(names(&dir), ["LOCK"]);
+
+            // Told so, the node makes the directory its own; and that is
+            // said once, not with every start.
+            started(&node(&dir, &NEW));
+            let written = fs::read_to_string(dir.meta()).unwrap();
+            refused_at_start(
+                &node(&dir, &NEW),
+                &["--cluster-state new is for the first start", "node.meta"],
+            );
+            started(&node(&dir, &[]));
+            started(&node(&dir, &["--cluster-state", "existing"]));
+            assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
+
+            // A directory with logs and no `node.meta` is neither.
+            fs::remove_file(dir.meta()).unwrap();
+            refused_at_start(&node(&dir, &NEW), &["shard-0", "no node.meta"]);
+            refused_at_start(&node(&dir, &[]), &["has no node.meta", lost]);
+            assert!(!dir.meta().exists());
+
+            refused_as_usage(
+                &node(&dir, &["--cluster-state", "maybe"]),
+                &["invalid value 'maybe' for --cluster-state"],
+            );
+            refused_as_usage(
+                &super::run(&["--cluster-state", "new"]),
+                &["--cluster-state is an option of a replicated server and needs --peers"],
+            );
+        }
+
+        #[test]
+        fn a_start_that_this_process_can_refuse_writes_nothing() {
+            use std::net::TcpListener;
+
+            let dir = TempDir::new();
+            // Ports of its own: another test must not find one taken.
+            let peers = "1=127.0.0.1:7100,2=127.0.0.1:7110,3=127.0.0.1:7120";
+            let new = |more: &[&str]| {
+                let mut args = vec!["--cluster-state", "new", "--peers", peers];
+                args.extend(more);
+                node(&dir, &args)
+            };
+            // Options that a thread finds wrong when it sets itself up.
+            refused_at_start(
+                &new(&["--recv-buffers", "1000"]),
+                &["buffer count must be a power of two"],
+            );
+            assert!(!dir.data().exists(), "a refused start writes nothing");
+            // The port for clients is taken,
+            let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = taken.local_addr().unwrap().port().to_string();
+            refused_at_start(&new(&["--port", &port]), &["cannot listen"]);
+            assert!(!dir.data().exists(), "a refused start writes nothing");
+            drop(taken);
+            // the port of the second thread for the other nodes is,
+            let taken = TcpListener::bind("127.0.0.1:7101").unwrap();
+            refused_at_start(
+                &new(&[]),
+                &["thread 1 cannot listen for the other nodes on 127.0.0.1:7101"],
+            );
+            assert!(!dir.data().exists(), "a refused start writes nothing");
+            drop(taken);
+            // and another node has a name that nobody knows.
+            let unknown = "1=127.0.0.1:7100,2=no-such-host.invalid:7110";
+            refused_at_start(
+                &new(&["--peers", unknown]),
+                &["cannot find the other nodes of --peers"],
+            );
+            assert!(!dir.data().exists(), "a refused start writes nothing");
+
+            started(&new(&[]));
+            assert_eq!(names(&dir), ["LOCK", "node.meta", "shard-0", "shard-1"]);
+        }
 
         /// The server started as a node of its cluster: everything was in
         /// order. (It was then asked to stop.)
@@ -408,7 +508,7 @@ Options:
             );
             assert!(!dir.data().exists(), "a refused start writes nothing");
 
-            let exit = node(&dir, &[]);
+            let exit = node(&dir, &NEW);
             started(&exit);
             assert!(
                 !exit.stderr.contains("--peers names"),
@@ -495,8 +595,11 @@ Options:
             let tmp = dir.data().join(META_TMP_NAME);
             fs::rename(dir.meta(), &tmp).unwrap();
             fs::write(&tmp, &written[..10]).unwrap();
-            // The server that starts writes the file anew.
-            started(&node(&dir, &[]));
+            // The server that starts writes the file anew, if it is told
+            // that this is a first start.
+            refused_at_start(&node(&dir, &[]), &["is empty", "--cluster-state new"]);
+            assert!(tmp.exists() && !dir.meta().exists());
+            started(&node(&dir, &NEW));
             assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
             assert!(!tmp.exists());
             started(&node(&dir, &[]));
@@ -522,13 +625,14 @@ Options:
                 &["'1=127.0.0.1:65535' with 2 threads needs the ports 65535 to 65536"],
             );
             assert!(!dir.data().exists(), "nothing was written");
-            started(&node(&dir, &["--port", "7002"]));
+            started(&node(&dir, &["--port", "7002", "--cluster-state", "new"]));
         }
 
         #[test]
         fn an_even_number_of_nodes_starts_with_a_warning() {
             let dir = TempDir::new();
-            let exit = node(&dir, &["--peers", "1=127.0.0.1:7000,2=127.0.0.1:7010"]);
+            let two = "1=127.0.0.1:7000,2=127.0.0.1:7010";
+            let exit = node(&dir, &["--peers", two, "--cluster-state", "new"]);
             started(&exit);
             assert!(
                 exit.stderr.contains("--peers names 2 nodes"),

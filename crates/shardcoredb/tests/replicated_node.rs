@@ -173,6 +173,48 @@ fn run_node(dir: &Path, more: &[&str]) -> Exit {
 }
 
 #[test]
+fn a_second_server_on_a_data_directory_does_not_start() {
+    let dir = TempDir::new("locked");
+    let Some(server) = start(dir.path(), 2) else {
+        return;
+    };
+    let mut c = Client::new(server.connect());
+    assert_eq!(
+        c.call(&[b"SET", b"k", b"v"]),
+        Reply::Simple("OK".to_owned())
+    );
+    let before = fs::read_to_string(dir.path().join("node.meta")).unwrap();
+
+    // With the same settings, and with others: the lock comes before
+    // anything of the directory is looked at.
+    for threads in ["2", "3"] {
+        let exit = run_node(dir.path(), &["--threads", threads]);
+        assert_eq!(exit.code, Some(1), "{}", exit.stderr);
+        let holder = format!("in use by another server (process {})", server.pid());
+        for part in [holder.as_str(), "LOCK", "Two servers must never run on one"] {
+            assert!(
+                exit.stderr.contains(part),
+                "'{part}' is not in: {}",
+                exit.stderr
+            );
+        }
+    }
+    // The server that holds the directory is not disturbed.
+    assert_eq!(c.get("k").as_deref(), Some("v"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("node.meta")).unwrap(),
+        before
+    );
+
+    // The lock goes with the process, however it ends; the file stays.
+    server.stop(libc::SIGKILL);
+    assert!(dir.path().join("LOCK").is_file());
+    let server = start(dir.path(), 2).unwrap();
+    let mut c = Client::new(server.connect());
+    assert_eq!(c.get("k").as_deref(), Some("v"));
+}
+
+#[test]
 fn a_restart_restores_what_was_written() {
     let dir = TempDir::new("restart");
     let threads = 4;
@@ -788,7 +830,8 @@ fn a_data_directory_of_other_settings_is_refused() {
             for entry in fs::read_dir(dir.join(sub)).unwrap() {
                 let entry = entry.unwrap();
                 let meta = entry.metadata().unwrap();
-                if meta.is_file() {
+                // The lock file holds the process id of the last server that took it.
+                if meta.is_file() && entry.file_name() != "LOCK" {
                     names.insert(entry.path(), fs::read(entry.path()).unwrap());
                 }
             }
