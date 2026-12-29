@@ -103,6 +103,26 @@ impl<'a> EntryWriter<'a> {
         Self { out, start, ops: 0 }
     }
 
+    /// Continues the entry that `out` holds, which must be one entry and
+    /// nothing else: what a writer that was begun on the empty vector left
+    /// there. A caller that collects the operations of an entry over
+    /// several calls keeps the vector and not the writer.
+    ///
+    /// # Panics
+    ///
+    /// If `out` is shorter than the beginning of an entry.
+    pub fn resume(out: &'a mut Vec<u8>) -> Self {
+        let count = out[COUNT_AT..HEADER_LEN].try_into().expect("four bytes");
+        let ops = u32::from_le_bytes(count);
+        Self { out, start: 0, ops }
+    }
+
+    /// Changes the time at which the operations of the entry take effect.
+    pub fn set_now_ms(&mut self, now_ms: u64) {
+        let at = self.start + 1;
+        self.out[at..at + 8].copy_from_slice(&now_ms.to_le_bytes());
+    }
+
     /// Adds a request to execute, as the bytes received from the client.
     ///
     /// # Panics
@@ -314,6 +334,27 @@ mod tests {
             .ops()
             .map(|op| (op.kind, op.bytes.to_vec()))
             .collect()
+    }
+
+    #[test]
+    fn an_entry_can_be_continued_and_its_time_changed() {
+        let mut whole = Vec::new();
+        let mut writer = EntryWriter::new(&mut whole, 77);
+        writer.command(b"SET a 1");
+        writer.del_key(b"b");
+        writer.tick();
+
+        let mut pieces = Vec::new();
+        EntryWriter::new(&mut pieces, 0).command(b"SET a 1");
+        let mut writer = EntryWriter::resume(&mut pieces);
+        assert_eq!(writer.ops(), 1);
+        writer.del_key(b"b");
+        let mut writer = EntryWriter::resume(&mut pieces);
+        writer.tick();
+        assert_eq!(writer.ops(), 3);
+        writer.set_now_ms(77);
+        assert_eq!(pieces, whole);
+        assert_eq!(Entry::parse(&pieces).unwrap().now_ms(), 77);
     }
 
     #[test]
