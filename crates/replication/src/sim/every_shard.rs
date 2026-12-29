@@ -213,11 +213,30 @@ impl ShardCheckers {
         world: &mut World<N>,
         span: Micros,
     ) -> Result<(), Violation> {
+        Self::rest(checkers, world, span, true)
+    }
+
+    /// The same for the nodes that are up, which have to be a majority
+    /// ([`Checker::converged_up`]): after [`World::quiesce`].
+    pub fn come_to_rest_up<N: Node + Sharded>(
+        checkers: &Rc<RefCell<Self>>,
+        world: &mut World<N>,
+        span: Micros,
+    ) -> Result<(), Violation> {
+        Self::rest(checkers, world, span, false)
+    }
+
+    fn rest<N: Node + Sharded>(
+        checkers: &Rc<RefCell<Self>>,
+        world: &mut World<N>,
+        span: Micros,
+        all: bool,
+    ) -> Result<(), Violation> {
         let mut left = span;
         loop {
             // Not borrowed while the world runs: it shows itself to the
             // checkers at every step.
-            let rest = checkers.borrow().converged(world);
+            let rest = checkers.borrow().at_rest(world, all);
             if rest.is_ok() || left == 0 {
                 return rest;
             }
@@ -230,6 +249,10 @@ impl ShardCheckers {
     /// Checks that every shard has come to rest in agreement; see
     /// [`Checker::converged`].
     pub fn converged<N: Node + Sharded>(&self, world: &World<N>) -> Result<(), Violation> {
+        self.at_rest(world, true)
+    }
+
+    fn at_rest<N: Node + Sharded>(&self, world: &World<N>, all: bool) -> Result<(), Violation> {
         let nodes: Vec<Option<&N>> = (0..world.nodes()).map(|node| world.node(node)).collect();
         for (number, shard) in self.shards.iter().enumerate() {
             let number = number as u32;
@@ -244,10 +267,12 @@ impl ShardCheckers {
                 .collect();
             let replicas: Vec<Option<&Member<'_, N>>> =
                 members.iter().map(Option::as_ref).collect();
-            shard
-                .checker
-                .converged(&replicas)
-                .map_err(|violation| in_shard(number, violation))?;
+            let rest = if all {
+                shard.checker.converged(&replicas)
+            } else {
+                shard.checker.converged_up(&replicas)
+            };
+            rest.map_err(|violation| in_shard(number, violation))?;
         }
         Ok(())
     }

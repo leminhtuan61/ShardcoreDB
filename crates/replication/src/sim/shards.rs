@@ -18,7 +18,10 @@
 //!   stops ([`Shard::wal_failed`]); the node goes on for the rest of its
 //!   tick, with whatever its disk still completes, and then ends and
 //!   starts over from the disk. A node that cannot read a file when it
-//!   starts ends at once.
+//!   starts ends at once, and so does a node with a log that a shard will
+//!   not open ([`OpenError`]): one that is damaged where it had been
+//!   synced. Such a node ends again every time it is started ([`refusal`]
+//!   says why); nothing in the simulation repairs its files.
 //! * **Snapshots.** A snapshot of a shard is its [`KvStore`] as bytes
 //!   behind what the snapshot stands for, with a checksum at the end, in a
 //!   file of its own that is written in one piece and synced. It counts
@@ -27,6 +30,13 @@
 //!   loaded from the newest one that does. A snapshot that another node
 //!   sends is collected in memory, written and synced the same way, and
 //!   then loaded, which takes as long as another sync.
+//! * **The directory.** The node syncs the directory when it starts, and
+//!   before it creates a file, of a segment or of a snapshot, under a name
+//!   that it has removed since. A file of that name may be one that did
+//!   not read back at the start, or a snapshot that was given up, and a
+//!   power loss that undoes the removal puts the old file back under the
+//!   name, in the place of the new one, however well the new one was
+//!   synced.
 //! * **The network**, in one of two ways ([`Transport`]). Either every
 //!   packet is a connection of its own, with the handshake in front of its
 //!   frames, so that the protocol sees every loss, duplicate and
@@ -86,7 +96,7 @@ use crate::wal::SnapshotMark;
 use super::history::{Action, History, Outcome};
 use super::store::Op;
 use super::world::ClientEvent;
-use super::{Boot, EntryId, Input, KvStore, Node, NodeId, Now, Output, Replica, Rng, View};
+use super::{Boot, Disk, EntryId, Input, KvStore, Node, NodeId, Now, Output, Replica, Rng, View};
 
 /// What the completion of a disk operation means. The token of an
 /// operation is the place of its meaning in the node's table; 0 for an
@@ -117,6 +127,96 @@ pub fn segment_file(shard: u32, segment: u64) -> String {
 /// The file a node keeps the snapshot of a shard in that ends at `index`.
 pub fn snapshot_file(shard: u32, index: u64) -> String {
     format!("snap-{shard}-{index:016}")
+}
+
+/// The settings of a shard of node `id` in a group of `nodes` nodes.
+fn settings(
+    id: NodeId,
+    nodes: usize,
+    seed: u64,
+    config: &ShardNodeConfig,
+    shard: u32,
+) -> ShardConfig {
+    let voters: Vec<u64> = (1..=nodes as u64).collect();
+    let mut node = NodeConfig::new(id as u64 + 1, &voters, config.shards);
+    node.election_ticks = config.election_ticks;
+    node.shard_election_ticks = config.shard_election_ticks;
+    node.heartbeat_ticks = config.heartbeat_ticks;
+    node.election_seed = Some(seed);
+    ShardConfig {
+        cluster: 1,
+        shard_layout: 0x5eed,
+        snapshot_format: 1,
+        max_message_bytes: config.max_message_bytes,
+        admit_leading: config.admit_early,
+        snapshot_bytes: config.snapshot_bytes,
+        keep_bytes: config.keep_bytes,
+        snapshot_chunk_bytes: config.snapshot_chunk_bytes,
+        apply_entries: config.apply_entries,
+        apply_bytes: config.apply_bytes,
+        max_backlog: config.max_backlog,
+        sync_entries: !config.lazy_sync,
+        ..ShardConfig::new(node, shard)
+    }
+}
+
+/// The segment files of the log of `shard` on a disk, by their numbers,
+/// with what they hold.
+fn segments_of(disk: &Disk, shard: u32) -> Vec<(u64, &[u8])> {
+    let mut segments: Vec<(u64, &[u8])> = disk
+        .files()
+        .filter_map(|name| Some((numbered(name, "wal", shard)?, disk.read(name)?)))
+        .collect();
+    segments.sort_unstable_by_key(|(segment, _)| *segment);
+    segments
+}
+
+/// The shard and the segment that a file of a log is of.
+fn segment_of(file: &str) -> Option<(u32, u64)> {
+    let (shard, segment) = file.strip_prefix("wal-")?.split_once('-')?;
+    Some((shard.parse().ok()?, segment.parse().ok()?))
+}
+
+/// A shard's refusal to open its log, with the node and the file that
+/// does not read in front.
+fn refused(id: NodeId, shard: u32, segments: &[(u64, &[u8])], error: &OpenError) -> String {
+    let at = match error {
+        OpenError::Settings(error) => panic!("node {id}, shard {shard}: {error}"),
+        OpenError::Damaged { file, .. } => *file,
+        _ => 0,
+    };
+    match segments.get(at) {
+        Some((segment, _)) => {
+            let file = segment_file(shard, *segment);
+            format!("node {id}, file {file}: {error}")
+        }
+        None => format!("node {id}, shard {shard}: {error}"),
+    }
+}
+
+/// Why node `id` of a group of `nodes` nodes does not start from what
+/// `disk` holds: the refusal of the first shard that will not open its
+/// log, which names the node, the file and where the file does not read.
+/// `None` if every shard opens its log.
+pub fn refusal(id: NodeId, nodes: usize, config: &ShardNodeConfig, disk: &Disk) -> Option<String> {
+    (0..config.shards).find_map(|shard| {
+        let settings = settings(id, nodes, 0, config, shard);
+        // The snapshot the node would load its store from.
+        let base = disk
+            .files()
+            .filter_map(|name| Some((numbered(name, "snap", shard)?, disk.read(name)?)))
+            .filter_map(|(index, bytes)| Some((index, decode_snapshot(bytes)?.0)))
+            .filter(|(index, meta)| meta.mark.index == *index)
+            .max_by_key(|(index, _)| *index)
+            .map(|(_, meta)| meta);
+        let segments = segments_of(disk, shard);
+        let held: Vec<&[u8]> = segments.iter().map(|(_, bytes)| *bytes).collect();
+        let opened: Result<(Shard<()>, Start), _> =
+            Shard::open(settings, base.as_ref(), &held, &silent());
+        opened
+            .err()
+            .map(|error| refused(id, shard, &segments, &error))
+    })
 }
 
 /// The number at the end of the name of a file of `shard` that begins
@@ -626,6 +726,24 @@ struct Arriving {
 }
 
 /// What the node keeps for a shard next to the [`Shard`] itself.
+/// Removes a file of a shard; `removed` are the names of its files that
+/// were removed since the directory was last synced.
+fn remove_file(removed: &mut BTreeSet<String>, out: &mut Output<Packet>, name: String) {
+    out.remove(NOTHING, &name);
+    removed.insert(name);
+}
+
+/// Before a file of this name is created: a file of the same name that
+/// was removed must be gone for good first. A power loss that undoes the
+/// removal would put the old file back under the name, in the place of
+/// the new one.
+fn before_creating(removed: &mut BTreeSet<String>, out: &mut Output<Packet>, name: &str) {
+    if removed.contains(name) {
+        out.sync_dir(NOTHING);
+        removed.clear();
+    }
+}
+
 #[derive(Debug)]
 struct Local {
     /// The segment of the log that is written to.
@@ -633,6 +751,9 @@ struct Local {
     /// With [`Fault::KeepTornTail`]: how far behind the shard's offsets
     /// the node writes.
     shift: u64,
+    /// The names of the files that were removed since the directory was
+    /// last synced.
+    removed: BTreeSet<String>,
     store: KvStore,
     /// The latest snapshot that is kept, as the bytes of its file.
     snapshot: Option<(u64, Vec<u8>)>,
@@ -815,40 +936,23 @@ impl ShardNode {
     }
 
     /// Opens a shard from what its files hold and does what its [`Start`]
-    /// says.
+    /// says. With `files` unset the shard is opened as if it had none. An
+    /// error is the shard's refusal to open its log, with the node and the
+    /// file in front.
     ///
     /// # Panics
     ///
-    /// If the files hold a log that cannot be used.
+    /// If the settings are not usable.
     fn open(
         shard: u32,
+        files: bool,
         boot: &Boot<'_, ShardNodeConfig>,
         tokens: &mut Tokens,
         counters: &mut Counters,
         out: &mut Output<Packet>,
-    ) -> (Shard<Ticket>, Local) {
+    ) -> Result<(Shard<Ticket>, Local), String> {
         let config = *boot.config;
-        let voters: Vec<u64> = (1..=boot.nodes as u64).collect();
-        let mut node = NodeConfig::new(boot.id as u64 + 1, &voters, config.shards);
-        node.election_ticks = config.election_ticks;
-        node.shard_election_ticks = config.shard_election_ticks;
-        node.heartbeat_ticks = config.heartbeat_ticks;
-        node.election_seed = Some(boot.seed);
-        let settings = ShardConfig {
-            cluster: 1,
-            shard_layout: 0x5eed,
-            snapshot_format: 1,
-            max_message_bytes: config.max_message_bytes,
-            admit_leading: config.admit_early,
-            snapshot_bytes: config.snapshot_bytes,
-            keep_bytes: config.keep_bytes,
-            snapshot_chunk_bytes: config.snapshot_chunk_bytes,
-            apply_entries: config.apply_entries,
-            apply_bytes: config.apply_bytes,
-            max_backlog: config.max_backlog,
-            sync_entries: !config.lazy_sync,
-            ..ShardConfig::new(node, shard)
-        };
+        let settings = settings(boot.id, boot.nodes, boot.seed, &config, shard);
 
         // The newest snapshot that reads back is the one the store is
         // loaded from. The others go: a file that does not read is what a
@@ -856,6 +960,7 @@ impl ShardNode {
         let mut snapshots: Vec<u64> = boot
             .disk
             .files()
+            .filter(|_| files)
             .filter_map(|name| numbered(name, "snap", shard))
             .collect();
         snapshots.sort_unstable();
@@ -881,25 +986,19 @@ impl ShardNode {
             out.sync(NOTHING, &snapshot_file(shard, base.mark.index));
         }
 
-        let mut segments: Vec<(u64, &[u8])> = boot
-            .disk
-            .files()
-            .filter_map(|name| Some((numbered(name, "wal", shard)?, boot.disk.read(name)?)))
-            .collect();
-        segments.sort_unstable_by_key(|(segment, _)| *segment);
+        let mut segments = segments_of(boot.disk, shard);
+        if !files {
+            segments.clear();
+        }
         let held: Vec<&[u8]> = segments.iter().map(|(_, bytes)| *bytes).collect();
-        let mut fresh = false;
-        let opened = match Shard::open(settings.clone(), base, &held, &silent()) {
-            // A header that does not read was never synced: the simulated
-            // disk damages nothing that was. The shard has done nothing.
-            Err(OpenError::Header(_)) if base.is_none() && held.len() == 1 => {
-                fresh = true;
-                Shard::open(settings, base, &[], &silent())
-            }
-            opened => opened,
-        };
         let (mut opened, start): (Shard<Ticket>, Start) =
-            opened.unwrap_or_else(|error| panic!("node {}, shard {shard}: {error}", boot.id));
+            match Shard::open(settings, base, &held, &silent()) {
+                Ok(opened) => opened,
+                Err(error) => return Err(refused(boot.id, shard, &segments, &error)),
+            };
+        // A single file that was begun and never synced is not part of
+        // the log that the shard begins anew.
+        let fresh = held.len() == 1 && start.len == 0 && !start.write.is_empty();
 
         for segment in &start.remove {
             out.remove(NOTHING, &segment_file(shard, *segment));
@@ -925,6 +1024,14 @@ impl ShardNode {
         if config.fault == Fault::SkipStartSync {
             opened.wal_synced(start.segment, start.end);
         } else {
+            // The files before it are part of the log as well, and the
+            // report says that they are synced: a file that the process
+            // went down over may be one that a power loss still takes.
+            for (segment, _) in &segments {
+                if *segment < start.segment && !start.remove.contains(segment) {
+                    out.sync(NOTHING, &segment_file(shard, *segment));
+                }
+            }
             let done = Done::Synced {
                 shard,
                 segment: start.segment,
@@ -936,6 +1043,7 @@ impl ShardNode {
         let mut local = Local {
             segment: start.segment,
             shift,
+            removed: BTreeSet::new(),
             store: KvStore::new(),
             snapshot: None,
             writing: None,
@@ -963,7 +1071,7 @@ impl ShardNode {
             local.files.insert(index);
             local.snapshot = Some((index, bytes));
         }
-        (opened, local)
+        Ok((opened, local))
     }
 
     /// The side that makes the connection to `peer` names the node it
@@ -1117,7 +1225,7 @@ impl ShardNode {
             if local.leaving.contains_key(&old) {
                 local.files.insert(old);
             } else {
-                out.remove(NOTHING, &snapshot_file(shard, old));
+                remove_file(&mut local.removed, out, snapshot_file(shard, old));
             }
         }
     }
@@ -1172,7 +1280,9 @@ impl ShardNode {
                 out.sync(NOTHING, &segment_file(shard, local.segment));
                 local.segment = todo.wal_segment;
                 local.shift = 0;
-                out.truncate(NOTHING, &segment_file(shard, local.segment), 0);
+                let name = segment_file(shard, local.segment);
+                before_creating(&mut local.removed, out, &name);
+                out.truncate(NOTHING, &name, 0);
             }
             let (segment, end) = (local.segment, todo.wal_end());
             let file = segment_file(shard, segment);
@@ -1212,7 +1322,7 @@ impl ShardNode {
                 early = fault == Fault::SendBeforePersist;
             }
             for segment in todo.remove_segments.drain(..) {
-                out.remove(NOTHING, &segment_file(shard, segment));
+                remove_file(&mut local.removed, out, segment_file(shard, segment));
             }
 
             // The network.
@@ -1357,6 +1467,7 @@ impl ShardNode {
                         let bytes = encode_snapshot(&meta, &local.store);
                         let name = snapshot_file(shard, index);
                         local.files.insert(index);
+                        before_creating(&mut local.removed, out, &name);
                         out.truncate(NOTHING, &name, 0);
                         out.write(NOTHING, &name, 0, bytes.clone());
                         if fault == Fault::CutBeforeDurable {
@@ -1442,6 +1553,7 @@ impl ShardNode {
                                 let kept = local.snapshot.as_ref().map(|(index, _)| *index);
                                 if kept != Some(index) && !local.leaving.contains_key(&index) {
                                     local.files.insert(index);
+                                    before_creating(&mut local.removed, out, &name);
                                     out.truncate(NOTHING, &name, 0);
                                     out.write(NOTHING, &name, 0, arriving.bytes.clone());
                                 }
@@ -1468,7 +1580,7 @@ impl ShardNode {
                             let leaving = local.leaving.contains_key(&index);
                             if arriving.store.is_some() && kept != Some(index) && !leaving {
                                 local.files.remove(&index);
-                                out.remove(NOTHING, &snapshot_file(shard, index));
+                                remove_file(&mut local.removed, out, snapshot_file(shard, index));
                             }
                         }
                     }
@@ -1581,25 +1693,42 @@ impl Node for ShardNode {
     type Message = Packet;
     type Config = ShardNodeConfig;
 
-    /// # Panics
-    ///
-    /// If a file of the node holds a log that cannot be used: one that is
-    /// damaged before its end, or whose records contradict each other.
-    /// Neither a crash nor a power loss of the simulated disk leaves one.
+    /// A node with a log that its shard will not open (one that is damaged
+    /// where it had been synced, or whose records contradict each other)
+    /// does nothing to any file and ends. Neither a crash nor a power loss
+    /// of the simulated disk leaves such a log; a flipped bit does.
     fn start(boot: Boot<'_, ShardNodeConfig>, out: &mut Output<Packet>) -> Self {
         let config = *boot.config;
         assert!(config.checked_shard < config.shards, "no such shard");
         let mut tokens = Tokens::default();
         let mut counters = Counters::default();
         let unread = boot.disk.files().any(|name| boot.disk.load(name).is_err());
+        let mut refused = None;
         let (shards, local): (Vec<_>, Vec<_>) = (0..config.shards)
-            .map(|shard| Self::open(shard, &boot, &mut tokens, &mut counters, out))
+            .map(|shard| {
+                let opened = Self::open(shard, true, &boot, &mut tokens, &mut counters, out);
+                opened.unwrap_or_else(|error| {
+                    refused.get_or_insert(error);
+                    // In the place of the shard that is not there, one
+                    // that never starts: the node ends before it could.
+                    Self::open(shard, false, &boot, &mut tokens, &mut counters, out)
+                        .expect("a shard without files")
+                })
+            })
             .unzip();
-        if unread {
+        if let Some(reason) = refused {
+            *out = Output::new();
+            out.exit_because(reason);
+        } else if unread {
             // What a file holds is not known: nothing is done to any of
             // them, and the node ends.
             *out = Output::new();
             out.exit();
+        } else {
+            // The files that were removed, now or before the process went
+            // down the last time, are gone for good before a file is
+            // created that may have the name of one of them.
+            out.sync_dir(NOTHING);
         }
         let mut node = Self {
             id: boot.id,
@@ -1622,6 +1751,25 @@ impl Node for ShardNode {
             }
         }
         node
+    }
+
+    /// A shard finds every damage before the last sync mark of its log:
+    /// in the segment file that mark is in, before the mark, and anywhere
+    /// in the segment files before that one. From there on it takes damage
+    /// for what a crash left of a write (see [`crate::wal`]), and in a
+    /// snapshot file it takes any damage for that.
+    fn guarded_len(disk: &Disk, file: &str) -> usize {
+        let Some((shard, segment)) = segment_of(file) else {
+            return 0;
+        };
+        let mut marks = segments_of(disk, shard)
+            .into_iter()
+            .filter_map(|(segment, bytes)| Some((segment, crate::wal::last_sync_mark(bytes)?)));
+        match marks.next_back() {
+            Some((last, mark)) if last == segment => mark,
+            Some((last, _)) if last > segment => disk.read(file).map_or(0, <[u8]>::len),
+            _ => 0,
+        }
     }
 
     fn step(&mut self, now: Now, input: Input<Packet>, out: &mut Output<Packet>) {

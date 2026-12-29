@@ -13,10 +13,11 @@
 //!   together with the time at which they take effect.
 //! * [`wal`]: the write-ahead log of one shard, a sequence of segments, each
 //!   a sequence of checksummed records (runs of log entries, the hard state
-//!   of the consensus protocol, and marks of installed snapshots); and
-//!   [`wal::Replay`], which reads segments back, finds out where a log that
-//!   was cut short by a crash ends, and rebuilds the state the records
-//!   describe.
+//!   of the consensus protocol, marks of installed snapshots, and marks of
+//!   what was synced); and [`wal::Replay`], which reads segments back,
+//!   finds out where a log that was cut short by a crash ends, refuses one
+//!   that is damaged where it had been synced, and rebuilds the state the
+//!   records describe.
 //! * [`log`]: the log as the consensus protocol reads it, held in memory
 //!   and written to the write-ahead log as it changes.
 //! * [`group`]: one member of the group of nodes that replicates a shard.

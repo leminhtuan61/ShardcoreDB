@@ -19,7 +19,7 @@
 //! node-id 1
 //! threads 4
 //! shard-layout ef7665726b696c6c
-//! log-format 1
+//! log-format 2
 //! entry-format 1
 //! snapshot-format 2
 //! peers 3
@@ -454,7 +454,7 @@ mod tests {
         let text = meta.encode();
         let expected = format!(
             "shardcoredb-node-meta 1\ncluster-id 7\nnode-id 1\nthreads 4\n\
-             shard-layout {SHARD_LAYOUT:016x}\nlog-format 1\nentry-format 1\n\
+             shard-layout {SHARD_LAYOUT:016x}\nlog-format 2\nentry-format 1\n\
              snapshot-format 2\npeers 3\npeer 1 10.0.0.1:7000\npeer 2 10.0.0.2:7000\n\
              peer 3 10.0.0.3:7000\nchecksum "
         );
@@ -581,7 +581,7 @@ mod tests {
         build.log_format = 9;
         assert_eq!(
             mismatch(&build),
-            [difference("the version of the log format", "1", "9")]
+            [difference("the version of the log format", "2", "9")]
         );
         let mut build = of(&[], 4);
         build.entry_format = 9;
@@ -606,7 +606,7 @@ mod tests {
             all.log_format,
             all.entry_format,
             all.snapshot_format,
-        ) = (1, 2, 3, 4);
+        ) = (1, 9, 8, 7);
         let names: Vec<_> = mismatch(&all).iter().map(|found| found.what).collect();
         assert_eq!(
             names,
