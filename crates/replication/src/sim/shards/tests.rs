@@ -44,7 +44,9 @@ fn node(fault: Fault) -> ShardNodeConfig {
 
 /// The settings of the nodes of a run without a fault: the seed decides
 /// how many shards a node has, which of them the checks look at, whether
-/// a member takes requests as soon as it leads, and how frames travel.
+/// a member takes requests as soon as it leads, how frames travel, and
+/// how much log a shard keeps: in three of four runs so little that it
+/// takes snapshots and a member that was away is caught up with one.
 fn node_of(seed: u64) -> ShardNodeConfig {
     let shards = [1, 3, 1, 2, 1][(seed % 5) as usize];
     ShardNodeConfig {
@@ -56,6 +58,8 @@ fn node_of(seed: u64) -> ShardNodeConfig {
         } else {
             Transport::Datagram
         },
+        snapshot_bytes: [1 << 30, 700, 6_000, 2_000][(seed / 2 % 4) as usize],
+        keep_bytes: [0, 400, 3_000][(seed / 8 % 3) as usize],
         ..ShardNodeConfig::default()
     }
 }
@@ -166,9 +170,35 @@ fn chaos(seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
     }
 }
 
+/// Members that are cut off, die and lose power while every shard takes
+/// a snapshot every few entries and keeps next to nothing of its log
+/// behind one: whoever was away is caught up with a snapshot, and nodes
+/// go down while they write, send, receive and load one.
+fn snapshots(seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
+    let node = ShardNodeConfig {
+        snapshot_bytes: [300, 700, 1_500][(seed % 3) as usize],
+        keep_bytes: [0, 0, 200][(seed / 3 % 3) as usize],
+        snapshot_chunk_bytes: [64, 256, 1 << 18][(seed / 9 % 3) as usize],
+        ..node
+    };
+    Config {
+        disk: DiskConfig {
+            sync_latency: (5_000, 150_000),
+            ..DiskConfig::default()
+        },
+        nemesis: Some(Nemesis {
+            interval: (100_000, 1_500_000),
+            crashes: true,
+            partitions: true,
+            ..only(Nemesis::all(nodes / 2))
+        }),
+        ..quiet(seed, nodes, node)
+    }
+}
+
 type Preset = (&'static str, fn(u64, usize, ShardNodeConfig) -> Settings);
 
-const PRESETS: [Preset; 7] = [
+const PRESETS: [Preset; 8] = [
     ("quiet", quiet),
     ("lossy", lossy),
     ("partitions", partitions),
@@ -176,6 +206,7 @@ const PRESETS: [Preset; 7] = [
     ("power", power),
     ("time", time),
     ("chaos", chaos),
+    ("snapshots", snapshots),
 ];
 
 /// What a run that violated nothing did.
@@ -193,9 +224,23 @@ struct Tally {
     early_reads: u64,
     reads_lost: u64,
     holds: u64,
-    time_went_back: u64,
     policy_actions: u64,
     reconnects: u64,
+    /// Snapshots that were kept and the log cut behind, snapshots sent
+    /// in full, and stores loaded from one that arrived.
+    compactions: u64,
+    snapshots_sent: u64,
+    loads_done: u64,
+    /// Transfers that ended early, at the sender and at the receiver.
+    sends_failed: u64,
+    loads_failed: u64,
+    /// Starts with a store loaded from a snapshot, and with a snapshot
+    /// file that a crash had cut.
+    starts_from_snapshot: u64,
+    snapshots_cut: u64,
+    /// Nodes that went down while they wrote a snapshot, sent one,
+    /// received one, and stored and loaded one.
+    down_at: [u64; 4],
 }
 
 impl Tally {
@@ -211,9 +256,18 @@ impl Tally {
         self.early_reads += other.early_reads;
         self.reads_lost += other.reads_lost;
         self.holds += other.holds;
-        self.time_went_back += other.time_went_back;
         self.policy_actions += other.policy_actions;
         self.reconnects += other.reconnects;
+        self.compactions += other.compactions;
+        self.snapshots_sent += other.snapshots_sent;
+        self.loads_done += other.loads_done;
+        self.sends_failed += other.sends_failed;
+        self.loads_failed += other.loads_failed;
+        self.starts_from_snapshot += other.starts_from_snapshot;
+        self.snapshots_cut += other.snapshots_cut;
+        for (sum, one) in self.down_at.iter_mut().zip(other.down_at) {
+            *sum += one;
+        }
     }
 }
 
@@ -279,8 +333,31 @@ fn last_reads(world: &mut World<ShardNode>) -> Result<u64, Violation> {
     )))
 }
 
+/// Runs the faults of a run. Returns how many nodes went down while they
+/// wrote a snapshot, sent one, received one, and stored and loaded one,
+/// as far as looking every few milliseconds shows it.
+fn faults(world: &mut World<ShardNode>) -> Result<[u64; 4], Violation> {
+    let mut down_at = [0; 4];
+    let mut working = vec![[false; 4]; world.nodes()];
+    let end = world.now() + SPAN;
+    while world.now() < end {
+        world.run_until((world.now() + SECOND / 50).min(end))?;
+        for (node, was) in working.iter_mut().enumerate() {
+            match world.node(node) {
+                Some(up) => *was = up.snapshot_work(),
+                None => {
+                    for (count, at) in down_at.iter_mut().zip(std::mem::take(was)) {
+                        *count += u64::from(at);
+                    }
+                }
+            }
+        }
+    }
+    Ok(down_at)
+}
+
 fn finish(world: &mut World<ShardNode>) -> Result<Tally, Violation> {
-    world.run_for(SPAN)?;
+    let down_at = faults(world)?;
     // The counters of a node end with it; these are of the nodes that
     // lived through the faults.
     let before = counters(world);
@@ -312,15 +389,22 @@ fn finish(world: &mut World<ShardNode>) -> Result<Tally, Violation> {
         early_reads: before.shards.early_reads.max(after.shards.early_reads),
         reads_lost: before.shards.reads_lost.max(after.shards.reads_lost),
         holds: before.shards.holds.max(after.shards.holds),
-        time_went_back: before
-            .shards
-            .time_went_back
-            .max(after.shards.time_went_back),
         policy_actions: before
             .shards
             .policy_actions
             .max(after.shards.policy_actions),
         reconnects: before.reconnects.max(after.reconnects),
+        compactions: before.shards.compactions.max(after.shards.compactions),
+        snapshots_sent: before
+            .shards
+            .snapshots_sent
+            .max(after.shards.snapshots_sent),
+        loads_done: before.shards.loads_done.max(after.shards.loads_done),
+        sends_failed: before.shards.sends_failed.max(after.shards.sends_failed),
+        loads_failed: before.shards.loads_failed.max(after.shards.loads_failed),
+        starts_from_snapshot: before.starts_from_snapshot.max(after.starts_from_snapshot),
+        snapshots_cut: before.snapshots_cut.max(after.snapshots_cut),
+        down_at,
     })
 }
 
@@ -671,10 +755,9 @@ fn lone_node(id: NodeId, seed: u64) -> ShardNode {
     // A new file: its length, its header, and the sync that the shard
     // waits for.
     let tokens: Vec<u64> = out.disk_ops().iter().map(|(token, _)| *token).collect();
-    let header = crate::wal::SEGMENT_HEADER_LEN as u64;
-    let synced = token(0, SYNCED, header);
-    assert_eq!(tokens, [0, 0, synced]);
-    assert_eq!(file(0), "wal-0");
+    let synced = 1;
+    assert_eq!(tokens, [NOTHING, NOTHING, synced]);
+    assert_eq!(segment_file(0, 0), "wal-0-00000000");
     assert!(!node.shards.shard(0).started());
     let done = Input::Storage {
         token: synced,
@@ -998,8 +1081,18 @@ fn caught(fault: Fault, preset: Preset, seeds: u64) -> (u64, Result<Violation, S
     // within the last second stops answering soon after it is cut off,
     // and a read from its own store is then seldom old enough to be seen.
     // The member that reads so takes requests whenever it leads.
+    // The rules about snapshots are left out by members that take one
+    // every few entries.
+    let small = matches!(
+        fault,
+        Fault::CutBeforeDurable
+            | Fault::StepBeforeLoaded
+            | Fault::AckCoveredWrite
+            | Fault::ReadWhileLoading
+    );
     let config = |fault| ShardNodeConfig {
         admit_early: true,
+        snapshot_bytes: if small { 400 } else { 1 << 30 },
         fault,
         ..ShardNodeConfig::default()
     };
@@ -1036,6 +1129,7 @@ fn caught(fault: Fault, preset: Preset, seeds: u64) -> (u64, Result<Violation, S
 const POWER: Preset = ("power", power);
 const CHAOS: Preset = ("chaos", chaos);
 const PARTITIONS: Preset = ("partitions", partitions);
+const SNAPSHOTS: Preset = ("snapshots", snapshots);
 
 /// What a node that lost part of a log it had acknowledged is caught at:
 /// a safety property, or a refusal to go on: of the protocol, when a
@@ -1074,6 +1168,122 @@ fn a_read_without_a_read_index_is_caught() {
     assert_eq!(violation.kind, Kind::Linearizability, "{violation}");
 }
 
+#[test]
+fn a_log_cut_before_its_snapshot_is_kept_is_caught() {
+    lost_log(caught(Fault::CutBeforeDurable, POWER, 40).1);
+}
+
+#[test]
+fn a_snapshot_followed_before_the_store_holds_it_is_caught() {
+    let violation = caught(Fault::StepBeforeLoaded, SNAPSHOTS, 40).1.unwrap();
+    assert_eq!(violation.kind, Kind::StateMachineSafety, "{violation}");
+}
+
+#[test]
+fn a_write_under_a_snapshot_that_is_answered_as_done_is_caught() {
+    let violation = caught(Fault::AckCoveredWrite, SNAPSHOTS, 40).1.unwrap();
+    assert_eq!(violation.kind, Kind::Linearizability, "{violation}");
+}
+
+#[test]
+fn a_read_from_a_store_that_is_being_replaced_is_caught() {
+    let violation = caught(Fault::ReadWhileLoading, SNAPSHOTS, 40).1.unwrap();
+    assert_eq!(violation.kind, Kind::Linearizability, "{violation}");
+}
+
+// ---- nodes that go down in the middle of a snapshot ----
+
+/// A world of three nodes whose shard takes a snapshot every few
+/// entries, with one node cut off until the others have cut their logs
+/// behind what it holds.
+fn one_behind(seed: u64, disk: DiskConfig) -> World<ShardNode> {
+    let node = ShardNodeConfig {
+        snapshot_bytes: 400,
+        keep_bytes: 300,
+        snapshot_chunk_bytes: 64,
+        ..ShardNodeConfig::default()
+    };
+    let settings = Config {
+        disk,
+        ..quiet(seed, 3, node)
+    };
+    let mut world: World<ShardNode> = World::new(seed, settings);
+    world.run_for(2 * SECOND).unwrap();
+    world.isolate(2);
+    world.run_for(6 * SECOND).unwrap();
+    let cut = (0..2).any(|node| world.node(node).unwrap().group().log().first_index() > 1);
+    assert!(cut, "no log was cut");
+    world
+}
+
+/// Runs until a node does the `work`-th kind of work on a snapshot (see
+/// [`ShardNode::snapshot_work`]) and returns the node.
+fn until_work(world: &mut World<ShardNode>, work: usize) -> NodeId {
+    let end = world.now() + 20 * SECOND;
+    loop {
+        let at = (0..world.nodes())
+            .find(|&node| world.node(node).is_some_and(|up| up.snapshot_work()[work]));
+        if let Some(node) = at {
+            return node;
+        }
+        assert!(world.now() < end, "no node got to work {work}");
+        world.step().unwrap();
+    }
+}
+
+#[test]
+fn a_member_that_was_cut_off_is_caught_up_by_a_snapshot() {
+    let mut world = one_behind(3, DiskConfig::default());
+    world.heal();
+    let tally = finish(&mut world).unwrap();
+    assert!(
+        tally.snapshots_sent >= 1 && tally.loads_done >= 1,
+        "{tally:?}"
+    );
+    assert_eq!(
+        (tally.sends_failed, tally.loads_failed),
+        (0, 0),
+        "{tally:?}"
+    );
+    assert!(world.node(2).unwrap().counters().shards.loads_done >= 1);
+}
+
+#[test]
+fn nodes_that_go_down_in_the_middle_of_a_snapshot_recover() {
+    let slow = DiskConfig {
+        sync_latency: (50_000, 200_000),
+        ..DiskConfig::default()
+    };
+    // The work a node is doing as it goes down: writing a snapshot of its
+    // own, sending one, receiving one, and storing and loading one.
+    for work in 0..4 {
+        for crash in [Crash::Process, Crash::Power] {
+            for seed in 0..3 {
+                let mut world = one_behind(seed, slow);
+                if work > 0 {
+                    world.heal();
+                }
+                let node = until_work(&mut world, work);
+                assert_eq!(node == 2, work >= 2, "work {work}");
+                world.crash(node, crash);
+                world.run_for(SECOND).unwrap();
+                world.heal();
+                world.restart(node).unwrap();
+                let tally = finish(&mut world)
+                    .unwrap_or_else(|violation| panic!("work {work}, seed {seed}: {violation}"));
+                // The member that was behind holds everything in the end,
+                // and got it as a snapshot.
+                let behind = world.node(2).unwrap();
+                let got = behind.counters();
+                assert!(
+                    got.shards.loads_done + got.starts_from_snapshot >= 1,
+                    "work {work}, seed {seed}: {got:?}, {tally:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A follower writes an entry and goes down, as a process, before its sync
 /// of the entry is done. It comes back and finds the entry in its file.
 /// Whether it may acknowledge the entry now decides whether the entry can
@@ -1105,7 +1315,7 @@ fn recovery_before_sync(seed: u64, fault: Fault) -> Option<(bool, Result<(), Vio
     world.run_for(SECOND / 5).unwrap();
     world.crash(follower, Crash::Process);
     let disk = world.disk(follower);
-    let file = file(0);
+    let file = segment_file(0, 0);
     let (written, synced) = (disk.read(&file)?.len(), disk.durable(&file)?.len());
     if written == synced {
         // The sync was done as the process died; nothing to see here.

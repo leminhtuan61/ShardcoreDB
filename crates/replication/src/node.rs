@@ -361,19 +361,25 @@ impl ShardPolicy {
     }
 
     /// Publishes the state of `group`, this node's member for the shard, to
-    /// `view`, and does what the rules ask for. To be called once per tick,
-    /// after [`Group::tick`]. Returns what it did, if anything.
-    pub fn tick(&mut self, group: &mut Group, view: &NodeView) -> Option<Action> {
-        let leads = group.role() == Role::Leader;
+    /// `view`, and does nothing else: for a member that is in no state to
+    /// lead.
+    pub fn publish(&self, group: &Group, view: &NodeView) {
         view.publish(
             self.shard,
             ShardState {
                 leader: group.leader(),
                 term: group.term(),
-                led: leads,
+                led: group.role() == Role::Leader,
                 serving: group.serving(),
             },
         );
+    }
+
+    /// Publishes the state of `group`, this node's member for the shard, to
+    /// `view`, and does what the rules ask for. To be called once per tick,
+    /// after [`Group::tick`]. Returns what it did, if anything.
+    pub fn tick(&mut self, group: &mut Group, view: &NodeView) -> Option<Action> {
+        self.publish(group, view);
         if self.shard == ANCHOR {
             self.tick_anchor(group, view)
         } else {

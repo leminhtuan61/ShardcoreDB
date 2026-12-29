@@ -9,12 +9,20 @@
 //! * **Time.** The node's tick, drawn from its monotonic clock, is the
 //!   tick of every shard. The election timeouts follow from the seed the
 //!   node is started with. The time of an entry is the node's wall clock.
-//! * **The disk.** A shard's log is one file. At the start the node hands
-//!   what the file holds to [`Shard::open`] and does what the [`Start`]
-//!   says; later it writes [`Output::wal`](crate::shard::Output::wal) where
-//!   the shard says, syncs when asked, and reports each completion. A
-//!   failed disk operation ends the node, which then starts over from the
-//!   disk.
+//! * **The disk.** A shard's log is a file per segment. At the start the
+//!   node hands what the files hold to [`Shard::open`] and does what the
+//!   [`Start`] says; later it writes
+//!   [`Output::wal`](crate::shard::Output::wal) where the shard says,
+//!   syncs when asked, and reports each completion. A failed disk
+//!   operation ends the node, which then starts over from the disk.
+//! * **Snapshots.** A snapshot of a shard is its [`KvStore`] as bytes
+//!   behind what the snapshot stands for, with a checksum at the end, in a
+//!   file of its own that is written in one piece and synced. It counts
+//!   from the moment the sync is done; a file that a crash cut short does
+//!   not read back and is passed over at the start, where the store is
+//!   loaded from the newest one that does. A snapshot that another node
+//!   sends is collected in memory, written and synced the same way, and
+//!   then loaded, which takes as long as another sync.
 //! * **The network**, in one of two ways ([`Transport`]). Either every
 //!   packet is a connection of its own, with the handshake in front of its
 //!   frames, so that the protocol sees every loss, duplicate and
@@ -37,7 +45,7 @@
 //! [`Fault`] makes the node break one of the rules an owner has to keep,
 //! to see whether the checks notice.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -45,7 +53,9 @@ use crate::commit::ClientError;
 use crate::entry::OpKind;
 use crate::group::{Group, Role, silent};
 use crate::node::{NodeConfig, NodeReport};
-use crate::shard::{Do, Link, NodeShards, OpenError, Refusal, Shard, ShardConfig, Start, Stats};
+use crate::shard::{
+    Do, Link, Load, NodeShards, OpenError, Refusal, Shard, ShardConfig, SnapshotMeta, Start, Stats,
+};
 use crate::wal::SnapshotMark;
 
 use super::history::{Action, History, Outcome};
@@ -53,26 +63,85 @@ use super::store::Op;
 use super::world::ClientEvent;
 use super::{Boot, EntryId, Input, KvStore, Node, NodeId, Now, Output, Replica, Rng, View};
 
-/// A token is the shard, what the completion means, and an offset of the
-/// shard's file.
-const SHARD_SHIFT: u32 = 48;
-const KIND_SHIFT: u32 = 46;
-const OFFSET_MASK: u64 = (1 << KIND_SHIFT) - 1;
-/// The completion says nothing.
-const NOTHING: u64 = 0;
-/// The file is written up to the offset.
-const WRITTEN: u64 = 1;
-/// The file is synced up to the offset.
-const SYNCED: u64 = 2;
-
-fn token(shard: u32, kind: u64, offset: u64) -> u64 {
-    assert!(offset <= OFFSET_MASK);
-    u64::from(shard) << SHARD_SHIFT | kind << KIND_SHIFT | offset
+/// What the completion of a disk operation means. The token of an
+/// operation is the place of its meaning in the node's table; 0 for an
+/// operation whose completion says nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Done {
+    /// The file of a segment of a shard's log is written up to an offset.
+    Written { shard: u32, segment: u64, end: u64 },
+    /// The file is synced up to an offset.
+    Synced { shard: u32, segment: u64, end: u64 },
+    /// The snapshot that a shard asked for is on the disk.
+    Kept { shard: u32, index: u64 },
+    /// The snapshot that another node sent is on the disk; `serial` says
+    /// which of the snapshots that arrived it is.
+    Stored { shard: u32, serial: u64 },
+    /// The store holds the snapshot that another node sent.
+    Loaded { shard: u32, serial: u64 },
 }
 
-/// The file a node keeps the log of a shard in.
-pub fn file(shard: u32) -> String {
-    format!("wal-{shard}")
+/// The token of an operation whose completion says nothing.
+const NOTHING: u64 = 0;
+
+/// The file a node keeps a segment of the log of a shard in.
+pub fn segment_file(shard: u32, segment: u64) -> String {
+    format!("wal-{shard}-{segment:08}")
+}
+
+/// The file a node keeps the snapshot of a shard in that ends at `index`.
+pub fn snapshot_file(shard: u32, index: u64) -> String {
+    format!("snap-{shard}-{index:016}")
+}
+
+/// The number at the end of the name of a file of `shard` that begins
+/// with `kind`.
+fn numbered(name: &str, kind: &str, shard: u32) -> Option<u64> {
+    let rest = name.strip_prefix(kind)?.strip_prefix('-')?;
+    let (of, number) = rest.split_once('-')?;
+    (of.parse() == Ok(shard)).then(|| number.parse().ok())?
+}
+
+/// A snapshot as the bytes of its file: the index and the term it ends
+/// at, its time, the number of members and the members (8 bytes each,
+/// little-endian), the store, and a checksum of all of that.
+pub fn encode_snapshot(meta: &SnapshotMeta, store: &KvStore) -> Vec<u8> {
+    let mut out = Vec::new();
+    let members = meta.voters.len() as u64;
+    for value in [meta.mark.index, meta.mark.term, meta.now_ms, members] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    for voter in &meta.voters {
+        out.extend_from_slice(&voter.to_le_bytes());
+    }
+    out.extend_from_slice(&store.to_bytes());
+    let checksum = xxh3_64(&out);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out
+}
+
+/// Reads the bytes of a snapshot file back; `None` if they are not a
+/// whole snapshot.
+pub fn decode_snapshot(bytes: &[u8]) -> Option<(SnapshotMeta, KvStore)> {
+    let (body, checksum) = bytes.split_last_chunk::<8>()?;
+    if xxh3_64(body) != u64::from_le_bytes(*checksum) {
+        return None;
+    }
+    let mut rest = body;
+    let mut number = || {
+        let (value, after) = rest.split_first_chunk::<8>()?;
+        rest = after;
+        Some(u64::from_le_bytes(*value))
+    };
+    let (index, term, now_ms, members) = (number()?, number()?, number()?, number()?);
+    let voters = (0..members).map(|_| number()).collect::<Option<_>>()?;
+    let store = KvStore::from_bytes(rest)?;
+    let meta = SnapshotMeta {
+        mark: SnapshotMark { index, term },
+        voters,
+        now_ms,
+    };
+    (store.applied() == index).then_some((meta, store))
 }
 
 /// The shard a key belongs to on a node with `shards` shards.
@@ -83,6 +152,11 @@ pub fn shard_of(key: &[u8], shards: u32) -> u32 {
 /// How long a node waits for a packet that is missing from a lasting
 /// connection before it gives the connection up, in ticks.
 pub const GAP_TICKS: u64 = 3;
+
+/// For how many ticks a node waits for the first packet on a lasting
+/// connection that it has sent on, before it gives the connection up as
+/// one that was never made.
+pub const CONNECT_TICKS: u64 = 10;
 
 /// Most ticks made up for at once after a stall.
 const MAX_TICKS: u64 = 100;
@@ -109,6 +183,19 @@ pub enum Fault {
     /// once, without a read index and without waiting for the writes
     /// before it.
     LocalRead,
+    /// A snapshot is reported as kept when its file is written and not
+    /// synced, so that the log is cut short behind a snapshot that a power
+    /// loss can still take.
+    CutBeforeDurable,
+    /// A snapshot that another node sent is reported as loaded when its
+    /// last bytes have arrived, before the store holds it.
+    StepBeforeLoaded,
+    /// A write whose outcome is unknown, because a snapshot covers the
+    /// entry it was proposed in, is answered as done.
+    AckCoveredWrite,
+    /// A member whose store is being replaced by a snapshot answers a read
+    /// from what the store holds at that moment.
+    ReadWhileLoading,
 }
 
 /// How the frames of a shard travel between two nodes.
@@ -152,6 +239,13 @@ pub struct ShardNodeConfig {
     pub admit_early: bool,
     /// How frames travel.
     pub transport: Transport,
+    /// See [`ShardConfig::snapshot_bytes`].
+    pub snapshot_bytes: u64,
+    /// See [`ShardConfig::keep_bytes`].
+    pub keep_bytes: u64,
+    /// See [`ShardConfig::snapshot_chunk_bytes`]. Small, so that a
+    /// snapshot takes several frames.
+    pub snapshot_chunk_bytes: usize,
     /// The rule to break.
     pub fault: Fault,
 }
@@ -160,7 +254,9 @@ impl Default for ShardNodeConfig {
     /// One shard, ticks of 100 ms, an election after 10 to 19 of them (25
     /// to 49 for shards other than the first), a heartbeat every tick, 512
     /// bytes of entries per message, requests taken when the shard is
-    /// served, a connection per packet, and no fault.
+    /// served, a connection per packet, no snapshot before the log has
+    /// 1 GiB (never, in a simulation), snapshots sent 256 bytes at a time,
+    /// and no fault.
     fn default() -> Self {
         Self {
             tick_ms: 100,
@@ -172,6 +268,9 @@ impl Default for ShardNodeConfig {
             max_message_bytes: 512,
             admit_early: false,
             transport: Transport::Datagram,
+            snapshot_bytes: 1 << 30,
+            keep_bytes: 0,
+            snapshot_chunk_bytes: 256,
             fault: Fault::None,
         }
     }
@@ -399,6 +498,11 @@ pub struct Counters {
     /// Connections that were given up for a missing or late packet, or for
     /// what arrived on them.
     pub reconnects: u64,
+    /// Snapshot files that did not read back at a start: what a crash left
+    /// of a snapshot that was being written.
+    pub snapshots_cut: u64,
+    /// Starts at which a store was loaded from a snapshot.
+    pub starts_from_snapshot: u64,
     /// What the shards counted.
     pub shards: Stats,
 }
@@ -408,6 +512,8 @@ impl Counters {
     fn add(&mut self, other: Counters) {
         self.packets_refused += other.packets_refused;
         self.reconnects += other.reconnects;
+        self.snapshots_cut += other.snapshots_cut;
+        self.starts_from_snapshot += other.starts_from_snapshot;
         self.shards.add(other.shards);
     }
 }
@@ -422,16 +528,45 @@ struct Peer {
     /// place, and for how many ticks the first of them has waited.
     early: BTreeMap<u64, Vec<u8>>,
     waited: u64,
+    /// For how many ticks nothing has arrived since the first packet was
+    /// sent, while none has arrived at all.
+    silent: u64,
+}
+
+/// A snapshot that another node sends.
+#[derive(Debug)]
+struct Arriving {
+    /// Which of the snapshots that arrived for the shard this is.
+    serial: u64,
+    meta: SnapshotMeta,
+    bytes: Vec<u8>,
+    /// What the bytes hold, once all have arrived and they read.
+    store: Option<KvStore>,
 }
 
 /// What the node keeps for a shard next to the [`Shard`] itself.
 #[derive(Debug)]
 struct Local {
-    file: String,
+    /// The segment of the log that is written to.
+    segment: u64,
     /// With [`Fault::KeepTornTail`]: how far behind the shard's offsets
     /// the node writes.
     shift: u64,
     store: KvStore,
+    /// The latest snapshot that is kept, as the bytes of its file.
+    snapshot: Option<(u64, Vec<u8>)>,
+    /// Earlier snapshots that are still being sent to other members:
+    /// their files stay until they have left.
+    leaving: BTreeMap<u64, Vec<u8>>,
+    /// The snapshot that is being written.
+    writing: Option<(u64, Vec<u8>)>,
+    /// The indexes of the snapshots that have a file, whole or not.
+    files: BTreeSet<u64>,
+    arriving: Option<Arriving>,
+    /// Number of snapshots that began to arrive.
+    arrivals: u64,
+    /// The time of the entry that is being applied, if it carries one.
+    entry_time: Option<u64>,
     /// By node; the entry of this node is not used.
     peers: Vec<Peer>,
 }
@@ -444,8 +579,25 @@ pub struct ShardNode {
     config: ShardNodeConfig,
     shards: NodeShards<Ticket>,
     local: Vec<Local>,
+    tokens: Tokens,
     last_tick_ms: u64,
     counters: Counters,
+}
+
+/// The tokens of the disk operations on their way, with what their
+/// completions mean.
+#[derive(Debug, Default)]
+struct Tokens {
+    pending: BTreeMap<u64, Done>,
+    last: u64,
+}
+
+impl Tokens {
+    fn token(&mut self, done: Done) -> u64 {
+        self.last += 1;
+        self.pending.insert(self.last, done);
+        self.last
+    }
 }
 
 /// The number [`Links`](crate::shard::Links) knows a connection by.
@@ -506,15 +658,35 @@ impl ShardNode {
         sum
     }
 
-    /// Opens a shard from what its file holds and does what its [`Start`]
+    /// What the node is doing about snapshots right now, over all shards:
+    /// writing one of its own, sending one, receiving one, and storing and
+    /// loading one that has arrived.
+    pub fn snapshot_work(&self) -> [bool; 4] {
+        let mut work = [false; 4];
+        for (shard, local) in self.local.iter().enumerate() {
+            work[0] |= local.writing.is_some();
+            work[1] |= self.shards.shard(shard as u32).sending() > 0;
+            let stored = |arriving: &Arriving| arriving.store.is_some();
+            work[2] |= local
+                .arriving
+                .as_ref()
+                .is_some_and(|arriving| !stored(arriving));
+            work[3] |= local.arriving.as_ref().is_some_and(stored);
+        }
+        work
+    }
+
+    /// Opens a shard from what its files hold and does what its [`Start`]
     /// says.
     ///
     /// # Panics
     ///
-    /// If the file holds a log that cannot be used.
+    /// If the files hold a log that cannot be used.
     fn open(
         shard: u32,
         boot: &Boot<'_, ShardNodeConfig>,
+        tokens: &mut Tokens,
+        counters: &mut Counters,
         out: &mut Output<Packet>,
     ) -> (Shard<Ticket>, Local) {
         let config = *boot.config;
@@ -530,41 +702,118 @@ impl ShardNode {
             snapshot_format: 1,
             max_message_bytes: config.max_message_bytes,
             admit_leading: config.admit_early,
+            snapshot_bytes: config.snapshot_bytes,
+            keep_bytes: config.keep_bytes,
+            snapshot_chunk_bytes: config.snapshot_chunk_bytes,
             ..ShardConfig::new(node, shard)
         };
-        let file = file(shard);
-        let held = boot.disk.read(&file);
-        let base = SnapshotMark::default();
-        let opened = match Shard::open(settings.clone(), base, held, &silent()) {
+
+        // The newest snapshot that reads back is the one the store is
+        // loaded from. The others go: a file that does not read is what a
+        // crash left of a write, and an older one was about to be removed.
+        let mut snapshots: Vec<u64> = boot
+            .disk
+            .files()
+            .filter_map(|name| numbered(name, "snap", shard))
+            .collect();
+        snapshots.sort_unstable();
+        let mut loaded = None;
+        for &index in snapshots.iter().rev() {
+            let name = snapshot_file(shard, index);
+            let bytes = boot.disk.read(&name).unwrap_or_default();
+            match decode_snapshot(bytes) {
+                Some((meta, store)) if loaded.is_none() && meta.mark.index == index => {
+                    loaded = Some((meta, store, bytes.to_vec()));
+                }
+                whole => {
+                    counters.snapshots_cut += u64::from(whole.is_none());
+                    out.remove(NOTHING, &name);
+                }
+            }
+        }
+        let base = loaded.as_ref().map(|(meta, ..)| meta);
+        if let Some(base) = base {
+            // The file reads, and may still be one that a power loss
+            // takes: the process went down before its sync was done. The
+            // shard goes on from it, so it is synced before the log is.
+            out.sync(NOTHING, &snapshot_file(shard, base.mark.index));
+        }
+
+        let mut segments: Vec<(u64, &[u8])> = boot
+            .disk
+            .files()
+            .filter_map(|name| Some((numbered(name, "wal", shard)?, boot.disk.read(name)?)))
+            .collect();
+        segments.sort_unstable_by_key(|(segment, _)| *segment);
+        let held: Vec<&[u8]> = segments.iter().map(|(_, bytes)| *bytes).collect();
+        let mut fresh = false;
+        let opened = match Shard::open(settings.clone(), base, &held, &silent()) {
             // A header that does not read was never synced: the simulated
             // disk damages nothing that was. The shard has done nothing.
-            Err(OpenError::Header(_)) => Shard::open(settings, base, None, &silent()),
+            Err(OpenError::Header(_)) if base.is_none() && held.len() == 1 => {
+                fresh = true;
+                Shard::open(settings, base, &[], &silent())
+            }
             opened => opened,
         };
         let (mut opened, start): (Shard<Ticket>, Start) =
             opened.unwrap_or_else(|error| panic!("node {}, shard {shard}: {error}", boot.id));
 
-        let len = held.map_or(0, |bytes| bytes.len() as u64);
+        for segment in &start.remove {
+            out.remove(NOTHING, &segment_file(shard, *segment));
+        }
+        let mut len = None;
+        for (segment, bytes) in &segments {
+            if *segment == start.segment {
+                len = Some(bytes.len() as u64);
+            } else if fresh {
+                out.remove(NOTHING, &segment_file(shard, *segment));
+            }
+        }
+        let file = segment_file(shard, start.segment);
         let mut shift = 0;
-        if config.fault == Fault::KeepTornTail && held.is_some() && start.write.is_empty() {
-            shift = len - start.len;
-        } else if held.is_none() || len != start.len {
-            out.truncate(token(shard, NOTHING, 0), &file, start.len);
+        if config.fault == Fault::KeepTornTail && len.is_some() && start.write.is_empty() {
+            shift = len.unwrap_or(0) - start.len;
+        } else if len != Some(start.len) {
+            out.truncate(NOTHING, &file, start.len);
         }
         if !start.write.is_empty() {
-            out.write(token(shard, NOTHING, 0), &file, start.len, start.write);
+            out.write(NOTHING, &file, start.len, start.write);
         }
         if config.fault == Fault::SkipStartSync {
-            opened.wal_synced(start.end);
+            opened.wal_synced(start.segment, start.end);
         } else {
-            out.sync(token(shard, SYNCED, start.end), &file);
+            let done = Done::Synced {
+                shard,
+                segment: start.segment,
+                end: start.end,
+            };
+            out.sync(tokens.token(done), &file);
         }
-        let local = Local {
-            file,
+
+        let mut local = Local {
+            segment: start.segment,
             shift,
             store: KvStore::new(),
+            snapshot: None,
+            writing: None,
+            files: BTreeSet::new(),
+            arriving: None,
+            arrivals: 0,
+            leaving: BTreeMap::new(),
+            entry_time: None,
             peers: vec![Peer::default(); boot.nodes],
         };
+        if let Some((meta, store, bytes)) = loaded {
+            let index = meta.mark.index;
+            counters.starts_from_snapshot += 1;
+            if shard == config.checked_shard {
+                out.restored(index, store.digest());
+            }
+            local.store = store;
+            local.files.insert(index);
+            local.snapshot = Some((index, bytes));
+        }
         (opened, local)
     }
 
@@ -579,6 +828,8 @@ impl ShardNode {
     fn reconnect(&mut self, shard: u32, peer: NodeId, connection: u64) {
         let expected = self.expected(peer);
         let state = &mut self.local[shard as usize].peers[peer];
+        // A snapshot that was on its way over the connection is given up.
+        self.shards.peer_lost(shard, peer as u64 + 1);
         let links = self.shards.links_mut(shard);
         links.close(link(peer, state.connection));
         *state = Peer {
@@ -640,16 +891,20 @@ impl ShardNode {
     }
 
     /// Gives up the connections on which a packet has been missing for
-    /// too long.
+    /// too long, and those on which nothing ever arrived: the other node
+    /// may not know of them, and a member that waits for a snapshot sends
+    /// nothing of its own accord that would tell it.
     fn age_connections(&mut self, ticks: u64) {
         for shard in 0..self.config.shards {
             for peer in 0..self.local[shard as usize].peers.len() {
                 let state = &mut self.local[shard as usize].peers[peer];
-                if state.early.is_empty() {
-                    continue;
+                if state.sent > 0 && state.received == 0 {
+                    state.silent += ticks;
                 }
-                state.waited += ticks;
-                if state.waited >= GAP_TICKS {
+                if !state.early.is_empty() {
+                    state.waited += ticks;
+                }
+                if state.waited >= GAP_TICKS || state.silent >= CONNECT_TICKS {
                     let next = state.connection + 1;
                     self.reconnect(shard, peer, next);
                 }
@@ -692,13 +947,41 @@ impl ShardNode {
         assert_eq!(frames, 0, "the pieces hold what the whole holds");
     }
 
+    /// The snapshot of a shard that ends at `index` is the latest one that
+    /// is kept. Removes the files of the earlier ones, except those that
+    /// are being sent (`sending`).
+    fn keep_snapshot(
+        local: &mut Local,
+        shard: u32,
+        (index, bytes): (u64, Vec<u8>),
+        sending: &[u64],
+        out: &mut Output<Packet>,
+    ) {
+        if let Some((before, bytes)) = local.snapshot.replace((index, bytes))
+            && before != index
+        {
+            local.leaving.insert(before, bytes);
+        }
+        local.leaving.retain(|index, _| sending.contains(index));
+        let newer = local.files.split_off(&index);
+        for old in std::mem::replace(&mut local.files, newer) {
+            if local.leaving.contains_key(&old) {
+                local.files.insert(old);
+            } else {
+                out.remove(NOTHING, &snapshot_file(shard, old));
+            }
+        }
+    }
+
     /// Ends an iteration of a shard and does what it asks for. `submitted`
     /// are the writes that were handed to the shard in this iteration.
     fn finish(&mut self, shard: u32, now: Now, submitted: &[u64], out: &mut Output<Packet>) {
         let fault = self.config.fault;
+        let checked = shard == self.config.checked_shard;
         let mut todo = crate::shard::Output::new();
         let mut first = true;
         loop {
+            let was_empty = self.shards.shard(shard).empty();
             let result = match self.config.transport {
                 Transport::Datagram => self.shards.shard_mut(shard).finish(now.wall_ms, &mut todo),
                 Transport::Stream => self.shards.finish(shard, now.wall_ms, &mut todo),
@@ -707,18 +990,43 @@ impl ShardNode {
                 panic!("node {}, shard {shard}: {fatal}", self.id);
             }
             let local = &mut self.local[shard as usize];
+            // Whether the shard was told something that it has not acted
+            // on yet.
+            let mut again = false;
 
             // The log.
-            let end = todo.wal_end();
+            if todo.wal_segment != local.segment {
+                // A new file. The one before it is whole before anything
+                // is said about this one.
+                out.sync(NOTHING, &segment_file(shard, local.segment));
+                local.segment = todo.wal_segment;
+                local.shift = 0;
+                out.truncate(NOTHING, &segment_file(shard, local.segment), 0);
+            }
+            let (segment, end) = (local.segment, todo.wal_end());
+            let file = segment_file(shard, segment);
             let mut early = false;
             if !todo.wal.is_empty() {
                 let at = todo.wal_offset + local.shift;
                 let wal = std::mem::take(&mut todo.wal);
-                out.write(token(shard, WRITTEN, end), &local.file, at, wal);
+                let done = Done::Written {
+                    shard,
+                    segment,
+                    end,
+                };
+                out.write(self.tokens.token(done), &file, at, wal);
             }
             if todo.sync {
-                out.sync(token(shard, SYNCED, end), &local.file);
+                let done = Done::Synced {
+                    shard,
+                    segment,
+                    end,
+                };
+                out.sync(self.tokens.token(done), &file);
                 early = fault == Fault::SendBeforePersist;
+            }
+            for segment in todo.remove_segments.drain(..) {
+                out.remove(NOTHING, &segment_file(shard, segment));
             }
 
             // The network.
@@ -754,8 +1062,14 @@ impl ShardNode {
                 out.send(to, packet);
             }
 
+            // The store that a snapshot has just replaced is the one the
+            // steps below go on from.
+            let driver = self.shards.shard_mut(shard);
+            if checked && was_empty && !driver.empty() {
+                out.restored(driver.applied().0.index, local.store.digest());
+            }
+
             // The store and the clients.
-            let checked = shard == self.config.checked_shard;
             for step in std::mem::take(&mut todo.steps) {
                 match step {
                     Do::Write {
@@ -763,11 +1077,12 @@ impl ShardNode {
                         kind,
                         bytes,
                         ticket,
-                        ..
+                        now_ms,
                     } => {
                         assert_eq!(kind, OpKind::Command);
                         let op = Op::decode(todo.bytes(entry, &bytes)).expect("an operation");
                         local.store.execute(op);
+                        local.entry_time = Some(now_ms);
                         if let Some(Ticket { id, .. }) = ticket
                             && fault != Fault::AckBeforeCommit
                         {
@@ -782,12 +1097,36 @@ impl ShardNode {
                     }
                     Do::Applied { entry } => {
                         let entry = &todo.entries[entry];
-                        local
-                            .store
-                            .finish(entry.index)
-                            .expect("entries are applied in order");
+                        let counted = local.store.finish(entry.index);
+                        // A store that was not loaded when the shard was
+                        // told so is anywhere.
+                        assert!(
+                            counted.is_ok() || fault == Fault::StepBeforeLoaded,
+                            "entries are applied in order"
+                        );
+                        let time = local.entry_time.take();
                         if checked {
                             out.applied(entry.index, EntryId::of(entry.term, &entry.data));
+                            out.applied_state(entry.index, local.store.digest(), time);
+                        }
+                    }
+                    Do::Snapshot(meta) => {
+                        let index = meta.mark.index;
+                        let bytes = encode_snapshot(&meta, &local.store);
+                        let name = snapshot_file(shard, index);
+                        local.files.insert(index);
+                        out.truncate(NOTHING, &name, 0);
+                        out.write(NOTHING, &name, 0, bytes.clone());
+                        if fault == Fault::CutBeforeDurable {
+                            // Written, and not on the disk.
+                            let sending = driver.snapshots_sending();
+                            Self::keep_snapshot(local, shard, (index, bytes), &sending, out);
+                            driver.snapshot_durable(index);
+                            again = true;
+                        } else {
+                            local.writing = Some((index, bytes));
+                            let done = Done::Kept { shard, index };
+                            out.sync(self.tokens.token(done), &name);
                         }
                     }
                 }
@@ -802,15 +1141,17 @@ impl ShardNode {
                     && !(first && submitted.contains(&id));
                 // Without an error that would be true, the client hears
                 // nothing: its connection would be closed.
-                let error = match refusal {
-                    Refusal::TryAgain => Some(ClientError::TryAgain),
-                    Refusal::ReadOnly => Some(ClientError::ReadOnly),
+                let result = match refusal {
+                    Refusal::TryAgain => Some(Err(ClientError::TryAgain)),
+                    Refusal::ReadOnly => Some(Err(ClientError::ReadOnly)),
+                    Refusal::Unknown if fault == Fault::AckCoveredWrite && key.is_empty() => {
+                        Some(Ok(Vec::new()))
+                    }
                     Refusal::TooLarge | Refusal::Unknown => None,
                 };
-                if let Some(error) = error
+                if let Some(result) = result
                     && !acknowledged
                 {
-                    let result = Err(error);
                     out.reply(Reply { id, result }.encode());
                 }
             }
@@ -822,11 +1163,101 @@ impl ShardNode {
             }
             first = false;
 
-            if !early {
+            // A snapshot that arrives.
+            for load in todo.loads.drain(..) {
+                match load {
+                    Load::Begin { meta, len } => {
+                        local.store = KvStore::new();
+                        // What was being written is of the store that is
+                        // gone; the shard does not wait for it any more.
+                        local.writing = None;
+                        local.arrivals += 1;
+                        local.arriving = Some(Arriving {
+                            serial: local.arrivals,
+                            meta,
+                            bytes: Vec::with_capacity(len as usize),
+                            store: None,
+                        });
+                    }
+                    Load::Chunk(bytes) => {
+                        let arriving = local.arriving.as_mut().expect("a snapshot was begun");
+                        arriving.bytes.extend_from_slice(&bytes);
+                    }
+                    Load::End => {
+                        let arriving = local.arriving.as_mut().expect("a snapshot was begun");
+                        let index = arriving.meta.mark.index;
+                        match decode_snapshot(&arriving.bytes) {
+                            Some((meta, store)) if meta == arriving.meta => {
+                                arriving.store = Some(store);
+                                let name = snapshot_file(shard, index);
+                                // A file that holds the snapshot of this
+                                // index and is kept stays as it is: written
+                                // again, it would for a moment be a file
+                                // that a power loss can take.
+                                let kept = local.snapshot.as_ref().map(|(index, _)| *index);
+                                if kept != Some(index) && !local.leaving.contains_key(&index) {
+                                    local.files.insert(index);
+                                    out.truncate(NOTHING, &name, 0);
+                                    out.write(NOTHING, &name, 0, arriving.bytes.clone());
+                                }
+                                let serial = arriving.serial;
+                                let done = Done::Stored { shard, serial };
+                                out.sync(self.tokens.token(done), &name);
+                                if fault == Fault::StepBeforeLoaded {
+                                    driver.snapshot_loaded(index);
+                                    again = true;
+                                }
+                            }
+                            _ => {
+                                local.arriving = None;
+                                driver.snapshot_load_failed(index);
+                                again = true;
+                            }
+                        }
+                    }
+                    Load::Abort => {
+                        local.store = KvStore::new();
+                        if let Some(arriving) = local.arriving.take() {
+                            let index = arriving.meta.mark.index;
+                            let kept = local.snapshot.as_ref().map(|(index, _)| *index);
+                            let leaving = local.leaving.contains_key(&index);
+                            if arriving.store.is_some() && kept != Some(index) && !leaving {
+                                local.files.remove(&index);
+                                out.remove(NOTHING, &snapshot_file(shard, index));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // A snapshot that leaves.
+            for read in todo.reads.drain(..) {
+                let latest = local
+                    .snapshot
+                    .as_ref()
+                    .filter(|(index, _)| *index == read.index);
+                let found = latest
+                    .map(|(_, bytes)| bytes)
+                    .or_else(|| local.leaving.get(&read.index));
+                match found {
+                    Some(bytes) => {
+                        let from = (read.offset as usize).min(bytes.len());
+                        let to = (from + read.len).min(bytes.len());
+                        let len = bytes.len() as u64;
+                        let part = &bytes[from..to];
+                        driver.snapshot_bytes(read.to, read.index, read.offset, len, part);
+                    }
+                    _ => driver.snapshot_unread(read.to),
+                }
+                again = true;
+            }
+
+            if early {
+                // Before the disk has said so.
+                driver.wal_synced(segment, end);
+            } else if !again {
                 break;
             }
-            // Before the disk has said so.
-            self.shards.shard_mut(shard).wal_synced(end);
         }
     }
 
@@ -859,6 +1290,13 @@ impl ShardNode {
                         submitted.push(id);
                     }
                     Action::Read { key } if self.config.fault == Fault::LocalRead && leads => {
+                        let store = &self.local[number as usize].store;
+                        let result = Ok(store.get(&key).unwrap_or_default().to_vec());
+                        out.reply(Reply { id, result }.encode());
+                    }
+                    Action::Read { key }
+                        if self.config.fault == Fault::ReadWhileLoading && shard.empty() =>
+                    {
                         let store = &self.local[number as usize].store;
                         let result = Ok(store.get(&key).unwrap_or_default().to_vec());
                         out.reply(Reply { id, result }.encode());
@@ -906,16 +1344,19 @@ impl Node for ShardNode {
     fn start(boot: Boot<'_, ShardNodeConfig>, out: &mut Output<Packet>) -> Self {
         let config = *boot.config;
         assert!(config.checked_shard < config.shards, "no such shard");
+        let mut tokens = Tokens::default();
+        let mut counters = Counters::default();
         let (shards, local): (Vec<_>, Vec<_>) = (0..config.shards)
-            .map(|shard| Self::open(shard, &boot, out))
+            .map(|shard| Self::open(shard, &boot, &mut tokens, &mut counters, out))
             .unzip();
         let mut node = Self {
             id: boot.id,
             config,
             shards: NodeShards::new(shards),
             local,
+            tokens,
             last_tick_ms: boot.now.monotonic_ms,
-            counters: Counters::default(),
+            counters,
         };
         if config.transport == Transport::Stream {
             for shard in 0..config.shards {
@@ -936,13 +1377,76 @@ impl Node for ShardNode {
                 out.exit();
             }
             Input::Storage { token, .. } => {
-                let shard = (token >> SHARD_SHIFT) as u32;
-                let offset = token & OFFSET_MASK;
-                match (token >> KIND_SHIFT) & 3 {
-                    WRITTEN => self.shards.shard_mut(shard).wal_written(offset),
-                    SYNCED => self.shards.shard_mut(shard).wal_synced(offset),
-                    _ => return,
-                }
+                let Some(done) = self.tokens.pending.remove(&token) else {
+                    return;
+                };
+                let fault = self.config.fault;
+                let shard = match done {
+                    Done::Written {
+                        shard,
+                        segment,
+                        end,
+                    } => {
+                        self.shards.shard_mut(shard).wal_written(segment, end);
+                        shard
+                    }
+                    Done::Synced {
+                        shard,
+                        segment,
+                        end,
+                    } => {
+                        self.shards.shard_mut(shard).wal_synced(segment, end);
+                        shard
+                    }
+                    Done::Kept { shard, index } => {
+                        let local = &mut self.local[shard as usize];
+                        if local.writing.as_ref().is_some_and(|(at, _)| *at == index)
+                            && let Some(written) = local.writing.take()
+                        {
+                            let sending = self.shards.shard(shard).snapshots_sending();
+                            Self::keep_snapshot(local, shard, written, &sending, out);
+                            self.shards.shard_mut(shard).snapshot_durable(index);
+                        }
+                        shard
+                    }
+                    Done::Stored { shard, serial } => {
+                        let arriving = &self.local[shard as usize].arriving;
+                        if let Some(arriving) = arriving
+                            && arriving.serial == serial
+                        {
+                            // Loading takes its time: that of another sync.
+                            let index = arriving.meta.mark.index;
+                            let done = Done::Loaded { shard, serial };
+                            out.sync(self.tokens.token(done), &snapshot_file(shard, index));
+                        }
+                        return;
+                    }
+                    Done::Loaded { shard, serial } => {
+                        let local = &mut self.local[shard as usize];
+                        let arrived = |arriving: &Arriving| {
+                            arriving.serial == serial && arriving.store.is_some()
+                        };
+                        if local.arriving.as_ref().is_some_and(arrived)
+                            && let Some(arriving) = local.arriving.take()
+                            && let Some(store) = arriving.store
+                        {
+                            let index = arriving.meta.mark.index;
+                            local.store = store;
+                            let sending = self.shards.shard(shard).snapshots_sending();
+                            Self::keep_snapshot(
+                                local,
+                                shard,
+                                (index, arriving.bytes),
+                                &sending,
+                                out,
+                            );
+                            if fault != Fault::StepBeforeLoaded {
+                                self.shards.shard_mut(shard).snapshot_loaded(index);
+                            }
+                        }
+                        shard
+                    }
+                };
                 self.finish(shard, now, &[], out);
             }
             Input::Propose(payload) => self.requests(now, &payload, out),
@@ -955,7 +1459,16 @@ impl Node for ShardNode {
                     self.shards.tick();
                 }
                 self.age_connections(ticks);
+                let nodes = self.local[0].peers.len() as u64;
                 for shard in 0..self.config.shards {
+                    // What a snapshot's frames of the last tick were sent
+                    // on has taken them by now.
+                    let driver = self.shards.shard_mut(shard);
+                    if driver.sending() > 0 {
+                        for node in 1..=nodes {
+                            driver.snapshot_sent(node);
+                        }
+                    }
                     self.finish(shard, now, &[], out);
                 }
             }

@@ -16,7 +16,12 @@
 //!   log of the leader of every later term.
 //! * **State machine safety.** No two replicas apply different entries at
 //!   the same index, and a replica applies entries in index order without
-//!   gaps.
+//!   gaps: each once, and none again that a snapshot it went on from
+//!   already holds. The state machines of two replicas are the same after
+//!   the same index, whether they got there by applying entries or by
+//!   loading a snapshot.
+//! * **Entry times.** The times that entries carry do not go back along
+//!   the log.
 //!
 //! [`Checker::converged`] is not a safety property but what a group must
 //! reach once faults have stopped: one leader, and every replica with the
@@ -28,7 +33,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::{EntryId, NodeId, Replica};
+use super::{EntryId, NodeId, Replica, StoreEvent};
 
 /// Which property does not hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,9 +49,12 @@ pub enum Kind {
     /// A leader does not hold an entry that was committed in an earlier
     /// term.
     LeaderCompleteness,
-    /// Two replicas applied different entries at one index, or a replica
-    /// applied entries out of order.
+    /// Two replicas applied different entries at one index, a replica
+    /// applied entries out of order or went back, or two state machines
+    /// differ after the same index.
     StateMachineSafety,
+    /// An entry carries an earlier time than an entry before it.
+    EntryTime,
     /// The group has not converged.
     NotConverged,
     /// The replies clients got are not those of a store that took one
@@ -78,6 +86,7 @@ impl fmt::Display for Violation {
             Kind::CommitSafety => "commit safety",
             Kind::LeaderCompleteness => "leader completeness",
             Kind::StateMachineSafety => "state machine safety",
+            Kind::EntryTime => "entry time",
             Kind::NotConverged => "not converged",
             Kind::Linearizability => "linearizability",
         };
@@ -112,6 +121,13 @@ pub struct Checker {
     committed: BTreeMap<u64, Committed>,
     applied: BTreeMap<u64, (EntryId, NodeId)>,
     seen: Vec<Seen>,
+    /// The checksum of the state machine after an index, and the replica
+    /// that first reported it.
+    states: BTreeMap<u64, (u64, NodeId)>,
+    /// The time of the entry at an index, for the entries that carry one.
+    times: BTreeMap<u64, u64>,
+    /// The index each replica's state machine is at since it started.
+    store_at: Vec<Option<u64>>,
 }
 
 impl Checker {
@@ -122,6 +138,9 @@ impl Checker {
             committed: BTreeMap::new(),
             applied: BTreeMap::new(),
             seen: vec![Seen::default(); nodes],
+            states: BTreeMap::new(),
+            times: BTreeMap::new(),
+            store_at: vec![None; nodes],
         }
     }
 
@@ -145,6 +164,111 @@ impl Checker {
     /// start.
     pub fn restarted(&mut self, node: NodeId) {
         self.seen[node] = Seen::default();
+        self.store_at[node] = None;
+    }
+
+    /// Tells the checker that the state machine of `node` holds the
+    /// contents of a snapshot that ends at `index`: the next entry it
+    /// applies is the one behind `index`.
+    pub fn restored(&mut self, node: NodeId, index: u64) -> Result<(), Violation> {
+        if let Some(last) = self.seen[node].applied
+            && index < last
+        {
+            return Err(Violation::new(
+                Kind::StateMachineSafety,
+                format!(
+                    "node {node} had applied index {last} and went back to a snapshot at {index}"
+                ),
+            ));
+        }
+        self.seen[node].applied = Some(index);
+        Ok(())
+    }
+
+    /// Checks the entries that `node` reported as applied, without looking
+    /// at the replicas: for the entries of a step that came before a
+    /// snapshot.
+    pub fn observe_applied(
+        &mut self,
+        node: NodeId,
+        applied: &[(u64, EntryId)],
+    ) -> Result<(), Violation> {
+        self.state_machine_safety(node, applied)
+    }
+
+    /// Checks what `node` reported of its state machine: that it moves
+    /// forward one entry at a time and never back, that it is the same as
+    /// that of every other replica after the same index, and that the
+    /// times of the entries do not go back along the log.
+    pub fn observe_store(&mut self, node: NodeId, events: &[StoreEvent]) -> Result<(), Violation> {
+        let fail = |detail: String| Err(Violation::new(Kind::StateMachineSafety, detail));
+        for &event in events {
+            let (index, state) = match event {
+                StoreEvent::Applied { index, state, time } => {
+                    if let Some(last) = self.store_at[node]
+                        && index != last + 1
+                    {
+                        return fail(format!(
+                            "the state machine of node {node} is at index {last} and applied \
+                             index {index}"
+                        ));
+                    }
+                    if let Some(time) = time {
+                        self.entry_time(node, index, time)?;
+                    }
+                    (index, state)
+                }
+                StoreEvent::Restored { index, state } => {
+                    if let Some(last) = self.store_at[node]
+                        && index < last
+                    {
+                        return fail(format!(
+                            "the state machine of node {node} was at index {last} and went \
+                             back to a snapshot at {index}"
+                        ));
+                    }
+                    (index, state)
+                }
+            };
+            self.store_at[node] = Some(index);
+            let (first, by) = *self.states.entry(index).or_insert((state, node));
+            if first != state {
+                return fail(format!(
+                    "the state machine of node {node} after index {index} is not that of node \
+                     {by} after the same index"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn entry_time(&mut self, node: NodeId, index: u64, time: u64) -> Result<(), Violation> {
+        let known = *self.times.entry(index).or_insert(time);
+        let before = self.times.range(..index).next_back();
+        let after = self.times.range(index + 1..).next();
+        let wrong = if known != time {
+            Some((index, known))
+        } else if let Some((&at, &earlier)) = before
+            && earlier > time
+        {
+            Some((at, earlier))
+        } else if let Some((&at, &later)) = after
+            && later < time
+        {
+            Some((at, later))
+        } else {
+            None
+        };
+        match wrong {
+            Some((at, other)) => Err(Violation::new(
+                Kind::EntryTime,
+                format!(
+                    "node {node} applied index {index} with time {time}, and index {at} has \
+                     time {other}"
+                ),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Checks the properties after `node` has taken a step in which it

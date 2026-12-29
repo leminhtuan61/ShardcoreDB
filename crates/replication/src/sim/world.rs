@@ -757,8 +757,22 @@ impl<N: Node> World<N> {
         for &(index, entry) in &out.applied {
             trace!(self, "  n{node} applied {index} {entry:?}");
         }
+        for &(_, index) in &out.restores {
+            trace!(self, "  n{node} restored {index}");
+        }
         let replicas: Vec<Option<&N>> = self.slots.iter().map(|slot| slot.node.as_ref()).collect();
-        let checked = self.checker.observe(node, &out.applied, &replicas);
+        // The entries a node applied before its contents were replaced by
+        // a snapshot, the snapshot, then the rest.
+        let mut from = 0;
+        let mut checked = self.checker.observe_store(node, &out.store);
+        for &(at, index) in &out.restores {
+            checked = checked
+                .and_then(|()| self.checker.observe_applied(node, &out.applied[from..at]))
+                .and_then(|()| self.checker.restored(node, index));
+            from = at;
+        }
+        let checked =
+            checked.and_then(|()| self.checker.observe(node, &out.applied[from..], &replicas));
         if let Err(violation) = &checked {
             trace!(self, "violation: {violation}");
         }
