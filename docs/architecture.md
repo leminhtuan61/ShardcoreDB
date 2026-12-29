@@ -407,13 +407,15 @@ that connection goes to the owner. With one write per 10 reads of one hot key (`
 and a limit of one write per 4 reads, 4 cores at pipeline 16 lost 16% against the build
 without copies; see [benchmarks](benchmarks.md#hot-keys-2026-12-28).
 
-**Copies.** A thread's copies are a hash table keyed by the key's 64-bit routing hash, so a
-hit costs one lookup with no second hash. A copy holds the value and the deadline.
+**Copies.** A thread's copies are a hash table keyed by the 64-bit hash of the whole key,
+which is also the routing hash of a key without a hash tag, so a hit costs one lookup with no
+second hash. Keys with one hash tag share a shard but not this hash, so each can be copied
+on its own. A copy holds the value and the deadline.
 
 **Writes.** Every command other than `GET`, `MGET`, `EXISTS`, `TTL` and `PTTL` on a copied
-key (including each key of a multi-key `DEL`) is applied by the owner as usual; then the
-owner sends every other thread the key's new state (value and deadline, or "gone") and holds
-the reply until every thread has acknowledged it. Messages from the owner to a thread travel
+key (including its part of a multi-key `DEL` or `MSET`, and an `MSETNX` on its shard) is
+applied by the owner as usual; then the owner sends every other thread the key's new state
+(value and deadline, or "gone") and holds the reply until every thread has acknowledged it. Messages from the owner to a thread travel
 in order in their ring, so a copy only ever moves forward. Acknowledgements also travel in
 order, so the owner's rounds complete in the order they began and are kept in a queue.
 A copy is dropped the same way, with acknowledgements, and the owner forgets the key only
