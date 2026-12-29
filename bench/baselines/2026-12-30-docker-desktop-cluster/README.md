@@ -21,7 +21,7 @@ disk in any number here.
 | `conditions.csv` | per invocation: when it ended, the host's load average and the CPU of every other container at its start and at its end |
 | `nodes.csv` | per step of the C runs: which node led, CPU of the leader and of the two followers (from the containers' cgroups), snapshots taken (`raft_compactions`), writes refused under backlog, apply holds |
 | `failover-<how>.csv`, `failover-<how>.env.txt` | `bench/failover.sh` with `HOW=stop`, `kill` and `pause`, three runs each |
-| `profile/` | `perf report` of the `set` test, flat, by symbol: `<case>-<service>.txt`; which service led is in the table of the section linked above |
+| `profile/` | `perf report` of the `set` test, flat, by symbol: `<case>-<service>.txt`. `c1p16` and `c1p1` are three nodes with one thread at pipeline 16 and 1, `c4p16` three nodes with four threads, `b1p16` one replicated node. The leader was `shardcoredb` in `c1p16` and `c4p16` and `shardcoredb-2` in `c1p1`; the other file of each case is a follower |
 | `tables.py` | makes the tables of the section from the three CSV files: `python3 tables.py` |
 
 Configurations in the CSV files: `A` replication off (default build); `B0a`, `B0n` one
@@ -74,6 +74,7 @@ line per error reply; `run.sh` counts them for the cluster), the node that led a
 it in the same terms from its start to its end, no write was refused under backlog and
 apply was never held (`nodes.csv`).
 
-Source: `main` at `e626112` with the harness of this directory's commit; `env.txt` of every
+Source: `main` at `e626112` (`crates/` is the same at `10885bf`) with the harness of this
+directory's commit; `env.txt` of every
 invocation recorded the sha256 of the server binary: `8bdada45…` without the `replication`
 feature (A), `8b2317d1…` with it (B0, C).
