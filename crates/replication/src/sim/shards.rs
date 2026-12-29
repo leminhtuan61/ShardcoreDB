@@ -35,6 +35,21 @@
 //!   that a packet that is missing or out of order is noticed and ends the
 //!   connection, as a transport would, and a new one begins with a new
 //!   handshake.
+//! * **Applying.** The node applies as many entries per iteration as the
+//!   shard hands out ([`ShardNodeConfig::apply_entries`],
+//!   [`ShardNodeConfig::apply_bytes`]) and goes on at once while more are
+//!   waiting. At a tick after which it has applied operations it may hold
+//!   apply for a few ticks ([`ShardNodeConfig::hold_permille`]), as an
+//!   owner does whose store cannot take more for a while.
+//! * **The store's time.** A node whose shard has had no write for a
+//!   while asks for an entry of nothing but the time
+//!   ([`ShardNodeConfig::time_entries`]), a few times after the last
+//!   operation it applied, so that a group without clients comes to rest.
+//! * **Syncing less.** With [`ShardNodeConfig::lazy_sync`] the node syncs
+//!   the log at once only where the shard says that it must
+//!   ([`Output::must_sync`](crate::shard::Output::must_sync)) and
+//!   otherwise at some of its ticks. What it acknowledged in between is
+//!   lost with the power, and only then; a vote is not.
 //! * **Clients.** A request is an append to a key or a read of a key
 //!   ([`Request`]), and several may arrive together, as a pipeline does.
 //!   Each goes to the shard of its key ([`shard_of`]) as a write or a
@@ -55,10 +70,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use xxhash_rust::xxh3::xxh3_64;
 
+use raft::eraftpb::MessageType;
+use raft::protocompat::PbMessage;
+
 use crate::commit::ClientError;
-use crate::entry::OpKind;
-use crate::group::{Committed, Group, Role, silent};
+use crate::entry::{Entry, OpKind};
+use crate::group::{Committed, Group, Message, Role, silent};
 use crate::node::{NodeConfig, NodeReport};
+use crate::peer::{Frame, FrameKind};
 use crate::shard::{
     Do, Link, Load, NodeShards, OpenError, Refusal, Shard, ShardConfig, SnapshotMeta, Start, Stats,
 };
@@ -171,6 +190,17 @@ pub const LATE_MS: u64 = 3_000;
 /// Most ticks made up for at once after a stall.
 const MAX_TICKS: u64 = 100;
 
+/// The longest a node holds apply, in ticks.
+pub const MAX_HOLD_TICKS: u64 = 8;
+
+/// How many entries of nothing but the time a node asks for after the
+/// last operation it applied.
+const TIME_ENTRIES: u32 = 3;
+
+/// How far the store's time is behind the node's clock when the node
+/// asks for such an entry, in milliseconds.
+const TIME_BEHIND_MS: u64 = 250;
+
 /// A rule that a node leaves out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -213,6 +243,10 @@ pub enum Fault {
     /// A write or a sync that failed, or a write that ended early, is
     /// reported to the shard as done, and the node goes on.
     TrustFailedDisk,
+    /// A node that syncs its log only now and then
+    /// ([`ShardNodeConfig::lazy_sync`]) does the same with a new term or
+    /// vote: it reports them as synced when they are written.
+    VoteBeforeSync,
 }
 
 /// How the frames of a shard travel between two nodes.
@@ -263,6 +297,22 @@ pub struct ShardNodeConfig {
     /// See [`ShardConfig::snapshot_chunk_bytes`]. Small, so that a
     /// snapshot takes several frames.
     pub snapshot_chunk_bytes: usize,
+    /// See [`ShardConfig::apply_entries`].
+    pub apply_entries: usize,
+    /// See [`ShardConfig::apply_bytes`].
+    pub apply_bytes: usize,
+    /// See [`ShardConfig::max_backlog`].
+    pub max_backlog: u64,
+    /// The chance in a thousand that a node begins to hold apply at a
+    /// tick after which it has applied an operation, for 1 to
+    /// [`MAX_HOLD_TICKS`] ticks.
+    pub hold_permille: u32,
+    /// The node asks for entries of nothing but the time while a shard
+    /// has no writes.
+    pub time_entries: bool,
+    /// The node syncs its log at once only where it must, and otherwise
+    /// at every other tick or so ([`ShardConfig::sync_entries`] is off).
+    pub lazy_sync: bool,
     /// The rule to break.
     pub fault: Fault,
 }
@@ -273,7 +323,9 @@ impl Default for ShardNodeConfig {
     /// bytes of entries per message, requests taken when the shard is
     /// served, a connection per packet, no snapshot before the log has
     /// 1 GiB (never, in a simulation), snapshots sent 256 bytes at a time,
-    /// and no fault.
+    /// the bounds of [`ShardConfig::new`] on what is applied and on what
+    /// waits to be, apply never held, no entries for the time alone,
+    /// everything synced, and no fault.
     fn default() -> Self {
         Self {
             tick_ms: 100,
@@ -288,6 +340,12 @@ impl Default for ShardNodeConfig {
             snapshot_bytes: 1 << 30,
             keep_bytes: 0,
             snapshot_chunk_bytes: 256,
+            apply_entries: 1024,
+            apply_bytes: 1 << 20,
+            max_backlog: 4096,
+            hold_permille: 0,
+            time_entries: false,
+            lazy_sync: false,
             fault: Fault::None,
         }
     }
@@ -520,6 +578,10 @@ pub struct Counters {
     pub snapshots_cut: u64,
     /// Starts at which a store was loaded from a snapshot.
     pub starts_from_snapshot: u64,
+    /// Times a node began to hold apply.
+    pub holds_begun: u64,
+    /// Syncs of a log that was written some time before.
+    pub late_syncs: u64,
     /// What the shards counted.
     pub shards: Stats,
 }
@@ -531,6 +593,8 @@ impl Counters {
         self.reconnects += other.reconnects;
         self.snapshots_cut += other.snapshots_cut;
         self.starts_from_snapshot += other.starts_from_snapshot;
+        self.holds_begun += other.holds_begun;
+        self.late_syncs += other.late_syncs;
         self.shards.add(other.shards);
     }
 }
@@ -589,6 +653,17 @@ struct Local {
     /// With [`Fault::ReadBeforeApplied`]: steps that are run later, with
     /// the entries they refer to and the time they are due.
     late: VecDeque<(u64, Vec<Committed>, Vec<Do<Ticket>>)>,
+    /// Ticks for which apply is still held.
+    held: u64,
+    /// An operation was applied since the last tick.
+    busy: bool,
+    /// Entries of nothing but the time that the node may still ask for.
+    time_left: u32,
+    /// With [`ShardNodeConfig::lazy_sync`]: how far the file of the
+    /// segment is handed to the disk, and whether that is further than
+    /// the last sync that was started.
+    end: u64,
+    unsynced: bool,
     /// By node; the entry of this node is not used.
     peers: Vec<Peer>,
 }
@@ -606,6 +681,10 @@ pub struct ShardNode {
     /// A disk operation failed: the node ends with its next tick.
     disk_failed: bool,
     counters: Counters,
+    rng: Rng,
+    /// What this node said about its votes since it started: the shard,
+    /// the term, and the member it voted for.
+    votes: Vec<(u32, u64, u64)>,
 }
 
 /// The tokens of the disk operations on their way, with what their
@@ -688,6 +767,35 @@ impl ShardNode {
         sum
     }
 
+    /// The votes this node has cast since it started, as far as it has
+    /// said so to another node: the shard, the term, and the member it
+    /// voted for. A member that asks for votes has voted for itself.
+    pub fn votes(&self) -> &[(u32, u64, u64)] {
+        &self.votes
+    }
+
+    /// Notes the votes among the frames that leave.
+    fn note_votes(&mut self, shard: u32, frames: &[(u64, Vec<u8>)]) {
+        for (_, frames) in frames {
+            let mut rest = &frames[..];
+            while let Ok(Some((frame, len))) = Frame::decode(rest) {
+                rest = &rest[len..];
+                if frame.kind != FrameKind::Message {
+                    continue;
+                }
+                let Ok(message) = Message::decode(frame.payload) else {
+                    continue;
+                };
+                let voted_for = match message.get_msg_type() {
+                    MessageType::MsgRequestVote => message.from,
+                    MessageType::MsgRequestVoteResponse if !message.reject => message.to,
+                    _ => continue,
+                };
+                self.votes.push((shard, message.term, voted_for));
+            }
+        }
+    }
+
     /// What the node is doing about snapshots right now, over all shards:
     /// writing one of its own, sending one, receiving one, and storing and
     /// loading one that has arrived.
@@ -735,6 +843,10 @@ impl ShardNode {
             snapshot_bytes: config.snapshot_bytes,
             keep_bytes: config.keep_bytes,
             snapshot_chunk_bytes: config.snapshot_chunk_bytes,
+            apply_entries: config.apply_entries,
+            apply_bytes: config.apply_bytes,
+            max_backlog: config.max_backlog,
+            sync_entries: !config.lazy_sync,
             ..ShardConfig::new(node, shard)
         };
 
@@ -834,6 +946,11 @@ impl ShardNode {
             leaving: BTreeMap::new(),
             entry_time: None,
             late: VecDeque::new(),
+            held: 0,
+            busy: false,
+            time_left: TIME_ENTRIES,
+            end: start.end,
+            unsynced: false,
             peers: vec![Peer::default(); boot.nodes],
         };
         if let Some((meta, store, bytes)) = loaded {
@@ -1014,17 +1131,39 @@ impl ShardNode {
         let mut first = true;
         loop {
             let was_empty = self.shards.shard(shard).empty();
-            let result = match self.config.transport {
-                Transport::Datagram => self.shards.shard_mut(shard).finish(now.wall_ms, &mut todo),
-                Transport::Stream => self.shards.finish(shard, now.wall_ms, &mut todo),
-            };
+            let driver = self.shards.shard(shard);
+            let holding = driver.apply_held();
+            // An entry that was applied in part goes on, next to those
+            // that this iteration begins.
+            let whole = driver.applied_mark().is_some() || driver.empty() || !driver.started();
+            let result = self.shards.shard_mut(shard).finish(now.wall_ms, &mut todo);
             if let Err(fatal) = result {
                 panic!("node {}, shard {shard}: {fatal}", self.id);
             }
+            self.note_votes(shard, &todo.frames);
+            if self.config.transport == Transport::Stream {
+                self.shards.links_mut(shard).route(&mut todo);
+            }
+            // What the shard promises about how much it hands out.
+            let applies = |step: &Do<Ticket>| !matches!(step, Do::Read(_) | Do::Snapshot(_));
+            assert!(
+                !(holding && todo.steps.iter().any(applies)),
+                "node {}, shard {shard}: applied while apply is held",
+                self.id
+            );
+            let mut begun: Vec<u64> = todo.entries.iter().map(|entry| entry.index).collect();
+            begun.dedup();
+            assert!(
+                begun.len() <= self.config.apply_entries + usize::from(!whole),
+                "node {}, shard {shard}: {} entries at once",
+                self.id,
+                begun.len()
+            );
+            let lazy = self.config.lazy_sync;
             let local = &mut self.local[shard as usize];
             // Whether the shard was told something that it has not acted
-            // on yet.
-            let mut again = false;
+            // on yet, or has more to apply than it handed out.
+            let mut again = todo.more;
 
             // The log.
             if todo.wal_segment != local.segment {
@@ -1038,23 +1177,38 @@ impl ShardNode {
             let (segment, end) = (local.segment, todo.wal_end());
             let file = segment_file(shard, segment);
             let mut early = false;
+            // A node that syncs now and then syncs at once what the shard
+            // waits for under every setting.
+            let unsafe_vote = lazy && fault == Fault::VoteBeforeSync;
+            let sync = if lazy { todo.must_sync } else { todo.sync } && !unsafe_vote;
             if !todo.wal.is_empty() {
                 let at = todo.wal_offset + local.shift;
                 let wal = std::mem::take(&mut todo.wal);
-                let done = Done::Written {
-                    shard,
-                    segment,
-                    end,
+                let done = if unsafe_vote && todo.must_sync {
+                    Done::Synced {
+                        shard,
+                        segment,
+                        end,
+                    }
+                } else {
+                    Done::Written {
+                        shard,
+                        segment,
+                        end,
+                    }
                 };
                 out.write(self.tokens.token(done), &file, at, wal);
+                local.unsynced = true;
             }
-            if todo.sync {
+            local.end = end;
+            if sync {
                 let done = Done::Synced {
                     shard,
                     segment,
                     end,
                 };
                 out.sync(self.tokens.token(done), &file);
+                local.unsynced = false;
                 early = fault == Fault::SendBeforePersist;
             }
             for segment in todo.remove_segments.drain(..) {
@@ -1153,6 +1307,8 @@ impl ShardNode {
                         let op = Op::decode(&entries[entry].data[bytes]).expect("an operation");
                         local.store.execute(op);
                         local.entry_time = Some(now_ms);
+                        local.busy = true;
+                        local.time_left = TIME_ENTRIES;
                         if let Some(Ticket { id, .. }) = ticket
                             && fault != Fault::AckBeforeCommit
                         {
@@ -1174,7 +1330,11 @@ impl ShardNode {
                             counted.is_ok() || fault == Fault::StepBeforeLoaded,
                             "entries are applied in order"
                         );
-                        let time = local.entry_time.take();
+                        // An entry without an operation for the store still
+                        // carries a time, unless it is the one a leader
+                        // began with.
+                        let carried = || Some(Entry::parse(&entry.data).ok()?.now_ms());
+                        let time = local.entry_time.take().or_else(carried);
                         if checked {
                             out.applied(entry.index, EntryId::of(entry.term, &entry.data));
                             out.applied_state(entry.index, local.store.digest(), time);
@@ -1450,6 +1610,8 @@ impl Node for ShardNode {
             last_tick_ms: boot.now.monotonic_ms,
             disk_failed: false,
             counters,
+            rng: Rng::new(boot.seed ^ 0x6170_706c_7968_6f6c),
+            votes: Vec::new(),
         };
         if config.transport == Transport::Stream {
             for shard in 0..config.shards {
@@ -1584,6 +1746,41 @@ impl Node for ShardNode {
                         for node in 1..=nodes {
                             driver.snapshot_sent(node);
                         }
+                    }
+                    let local = &mut self.local[shard as usize];
+                    // Apply is held for a while after some of the ticks at
+                    // which the store was busy.
+                    let busy = std::mem::take(&mut local.busy);
+                    if local.held > 0 {
+                        local.held = local.held.saturating_sub(ticks);
+                        if local.held == 0 {
+                            driver.release_apply();
+                        }
+                    } else if busy && self.rng.chance(self.config.hold_permille) {
+                        local.held = self.rng.between(1, MAX_HOLD_TICKS);
+                        driver.hold_apply();
+                        self.counters.holds_begun += 1;
+                    }
+                    // The store's time, where no write moves it.
+                    let behind = driver.applied_time() + TIME_BEHIND_MS < now.wall_ms;
+                    if self.config.time_entries
+                        && local.time_left > 0
+                        && behind
+                        && driver.advance_time()
+                    {
+                        local.time_left -= 1;
+                    }
+                    // The sync of what was written since the last one.
+                    if self.config.lazy_sync && local.unsynced && self.rng.chance(500) {
+                        local.unsynced = false;
+                        let done = Done::Synced {
+                            shard,
+                            segment: local.segment,
+                            end: local.end,
+                        };
+                        let file = segment_file(shard, local.segment);
+                        out.sync(self.tokens.token(done), &file);
+                        self.counters.late_syncs += 1;
                     }
                     self.finish(shard, now, &[], out);
                 }
