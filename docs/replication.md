@@ -1,0 +1,701 @@
+# Replication
+
+How to build, start and operate a cluster of three nodes, what a client has to do, and what
+the cluster guarantees and does not. The options are listed in
+[Server options](configuration.md#replication-options); this page is the guide.
+
+**Early development — not ready for production.** Replication is there to be tested and
+measured. It has only run on one machine, with every node a process on the same host; see
+[Limits and what has not been verified](#limits-and-what-has-not-been-verified).
+
+- [What it is](#what-it-is)
+- [Build](#build)
+- [Starting three nodes](#starting-three-nodes)
+- [A start that is refused](#a-start-that-is-refused)
+- [How a client finds the leader](#how-a-client-finds-the-leader)
+- [Guarantees](#guarantees)
+- [When things fail](#when-things-fail)
+- [Snapshots and catching up](#snapshots-and-catching-up)
+- [Membership is fixed](#membership-is-fixed)
+- [Limits and what has not been verified](#limits-and-what-has-not-been-verified)
+
+Every command and every reply on this page was run on a cluster of three nodes in the
+[development container](../docker/dev/README.md) (Linux 6.4, aarch64, release build), all
+three on `127.0.0.1`. Which node leads differs from run to run; in most examples here it
+is node 2, with client port 6382.
+
+## What it is
+
+A server started with `--peers` is one node of a cluster. Every shard (one per thread) is
+kept in a write-ahead log of its own, and thread `i` of a node replicates shard `i` with
+thread `i` of every other node, by Raft. A write is answered once a majority of the nodes
+has it in its log and the node has executed it. One node serves clients at a time, the
+*leader node*; the others refuse every command on a key and say who leads. Each shard
+snapshots on its own to cut its log short, and a node that was down catches up from the
+logs of the others, or from a snapshot when the logs no longer reach back far enough.
+
+A cluster of three goes on through the loss of one node. The nodes of a cluster are fixed
+when it is first started.
+
+## Build
+
+The default build has no replication; the cargo feature `replication` adds it:
+
+```sh
+cargo build --release -p shardcoredb --features replication
+```
+
+The feature brings in the replication crate, whose build needs a C++ compiler and `make`
+([Building and testing](testing.md)). Replication needs the Linux build, like the server.
+A binary built without the feature reads the options and refuses `--peers`:
+
+```text
+shardcoredb: invalid configuration: this build of the server has no replication and cannot be started with --peers: build it with the feature 'replication' (cargo build -p shardcoredb --features replication)
+```
+
+## Starting three nodes
+
+Three nodes on one machine, each with a client port, a data directory and a peer port
+range of its own:
+
+```sh
+PEERS=1=127.0.0.1:7000,2=127.0.0.1:7010,3=127.0.0.1:7020
+shardcoredb --port 6381 --threads 2 --node-id 1 --cluster-id 7 --data-dir /data/n1 --peers $PEERS &
+shardcoredb --port 6382 --threads 2 --node-id 2 --cluster-id 7 --data-dir /data/n2 --peers $PEERS &
+shardcoredb --port 6383 --threads 2 --node-id 3 --cluster-id 7 --data-dir /data/n3 --peers $PEERS &
+```
+
+Each node prints its client address on standard output and the rest on standard error:
+
+```text
+shardcoredb 0.0.0 with 2 threads listening on 127.0.0.1:6381
+shardcoredb: node 1 of cluster 7, one of 3 nodes, with its snapshots and logs in /data/n1: it serves clients once it leads, and answers -READONLY or -TRYAGAIN until then
+shardcoredb: shard 0: connected to node 2
+shardcoredb: shard 1: connected to node 2
+shardcoredb: shard 0: connected to node 3
+shardcoredb: shard 1: connected to node 3
+```
+
+The nodes can be started in any order. Nothing is served until two of the three are up and
+have elected a leader, which takes one to two seconds with the default timing (longer on a
+busy machine: over three seconds was seen for a cluster of which every node had been
+stopped).
+
+What each option is for:
+
+| Option | What to give it |
+|---|---|
+| `--peers ID=HOST:PORT,...` | Every node of the cluster, this one included; **the same list on every node**. `PORT` is the first port of a node's *peer port range*: thread `i` listens for the other nodes on `PORT + i`, so a node takes `--threads` ports from `PORT` on. The ranges of nodes on one host must not overlap, and must not contain the client port |
+| `--node-id N` | Which of the entries of `--peers` this node is |
+| `--cluster-id ID` | A number of your choice, the same on every node. Nodes of different clusters refuse each other |
+| `--threads N` | **The same on every node.** The number of threads is the number of shards, and thread `i` replicates with thread `i` of the others. Without `--threads` a node takes one thread per core, which differs between machines that differ: always give it |
+| `--data-dir DIR` | Where the node keeps `node.meta` and, per shard, the log and the snapshot. A directory of its own for every node; created if it is missing |
+| `--bind ADDR` | The peer ports listen on this address too. The default, `127.0.0.1`, only works for nodes on one machine; for nodes on several machines give each the address its entry in `--peers` names |
+| `--wal-sync always\|never` | When the log reaches the disk; see below. `always` is the default. `interval:MS` is read and refused |
+| `--raft-snapshot-bytes BYTES` | Bytes of log after which a shard writes a snapshot and cuts its log (default 67108864, 64 MiB). Also the size in which a shard's log file is reserved on the disk |
+| `--max-memory BYTES` | The [memory limit](configuration.md#memory-limit). **The same on every node**; see [Memory](#memory) |
+| `--raft-tick-ms`, `--raft-election-ticks`, `--raft-heartbeat-ticks` | Timing (defaults 100 ms, 10 and 1): a node that has not heard from the leader of shard 0 for 10 to 19 ticks asks to be elected. May differ between starts |
+
+`--hot-keys` is off on a replicated node and `--hot-keys on` is refused: a thread would
+answer a read from its copy of a key without asking the shard's group whether the copy is
+current. `--snapshot-dir` is refused too; a replicated node keeps its snapshots in the
+data directory.
+
+### `--wal-sync`
+
+- **`always`** (the default). A node counts a log entry as its own once the entry is
+  written **and synced** (`fdatasync`). A write is answered when a majority of the nodes
+  has done that.
+- **`never`**. A node counts an entry once it is written to the file, and leaves it to the
+  operating system when the file reaches the disk. The node says so when it starts:
+
+  ```text
+  shardcoredb: --wal-sync never: a write is answered when it is written to the log, not when it is synced. Writes that were answered can be lost if the machine loses power or crashes
+  ```
+
+  What `never` risks: an answered write survives the end of the server process (the kernel
+  has the bytes), but a node whose machine crashes or loses power can come back without
+  entries it had confirmed. If a majority of the machines goes down that way together,
+  answered writes can be gone. If one does, the cluster no longer has what it counts on:
+  one further failure before that node has caught up can leave a majority that does not
+  hold an answered write. A log damaged on the disk is also noticed less often, since less
+  of it is known to have been synced ([flipped bits](testing.md#flipped-bits-in-a-log-file)).
+
+The setting is per node and is not recorded: it can differ between nodes and between
+starts. Give every node the same, or the weakest setting is what the cluster has.
+
+### The data directory and `node.meta`
+
+```text
+/data/n1/node.meta
+/data/n1/shard-0/wal-0000000000000001.log     the log of shard 0, named by its first entry
+/data/n1/shard-0/snap-0000000000000004-1.scdb the snapshot of shard 0: log entry and term
+/data/n1/shard-1/...
+```
+
+- **Disk space.** The log file of a shard is reserved in steps of `--raft-snapshot-bytes`
+  (64 MiB at most, 1 MiB at least), so a node takes `--threads × 64 MiB` on its first start
+  with the default: 129 MB for the two shards above, before any write. On top comes one
+  snapshot per shard, about the size of what the shard holds, and for the time a new
+  snapshot is written a second one, and a second log file while the log is cut.
+- **`node.meta`** is written on the first start and says what the directory belongs to:
+
+  ```text
+  shardcoredb-node-meta 1
+  cluster-id 7
+  node-id 1
+  threads 2
+  shard-layout ef7665726b696c6c
+  log-format 2
+  entry-format 1
+  snapshot-format 2
+  peers 3
+  peer 1 127.0.0.1:7000
+  peer 2 127.0.0.1:7010
+  peer 3 127.0.0.1:7020
+  checksum b6687d48cfd8f542
+  ```
+
+  Every later start compares it with the command line and the build, and refuses any
+  difference. `--threads`, the ids and the host or port of any node cannot be changed for
+  an existing directory; the order of the nodes in `--peers` does not matter. The timing
+  options, `--wal-sync`, `--raft-snapshot-bytes`, `--max-memory`, `--port` and `--bind`
+  are not in the file and can change between starts.
+- **Nothing locks the directory.** A second server started on a directory in use is only
+  stopped by the ports being taken. Do not rely on it.
+- **A directory belongs to the node that wrote it, as it is.** Do not start a node with an
+  emptied directory or an older copy of it; see [Membership is fixed](#membership-is-fixed).
+
+## A start that is refused
+
+A wrong option is reported with the usage text and exit status 2; everything else with one
+line and exit status 1. A start that is refused before the server runs writes nothing to
+the data directory.
+
+| What was wrong | Message (exit status) |
+|---|---|
+| `--threads 4` on a directory written with 2 | `the data directory was written with other settings (/data/n3/node.meta): --threads is 4 for this start and 2 in the file` (1) |
+| Another `--cluster-id`, or another port for a node in `--peers` | The same message, naming `--cluster-id` or `--peers` with both values (1) |
+| `node.meta` edited or damaged | `/data/n3/node.meta is damaged: its checksum is ..., its contents have ... (the server does not start on a data directory it cannot identify)` (1) |
+| No `--node-id` | `--peers needs --node-id` (2); the same for `--cluster-id` and `--data-dir` |
+| `--node-id 4` with three nodes | `--node-id 4 is not one of the nodes of --peers (...)` (2) |
+| `--hot-keys on` | `--hot-keys on cannot be used with --peers: hot keys are not available with replication: ...` (2) |
+| `--snapshot-dir` | `--snapshot-dir cannot be used with --peers: a replicated server keeps its snapshots in --data-dir` (2) |
+| `--wal-sync never` without `--peers` | `--wal-sync is an option of a replicated server and needs --peers` (2) |
+| `--wal-sync interval:100` | `invalid configuration: --wal-sync: 'interval' is not available yet. Use 'always' ... or 'never' ...` (1) |
+| Peer port ranges that overlap | `--peers: '1=127.0.0.1:7000' and '2=127.0.0.1:7001' are on the same host and, with 2 threads, their port ranges 7000 to 7001 and 7001 to 7002 overlap` (1) |
+| The client port inside a peer port range | `--port 7020 is one of the ports 7020 to 7021 that '3=127.0.0.1:7020' of --peers takes with 2 threads` (1) |
+| A peer port that is taken | `thread 1 cannot listen for the other nodes on 127.0.0.1:7001: Address already in use (os error 98)` (1) |
+| A log damaged where it had been synced | `cannot open shard 0 from its log: /data/n3/shard-0/wal-....log at offset 200: the checksum of a record does not match. The server does not start with a shard it cannot restore completely, and it does not repair one: an operator has to look at the files of the shard before this node can start` (1) |
+
+An even number of nodes is allowed, with a warning: a cluster of two stays available
+through the loss of no node, no more than a cluster of one would.
+
+**A node set up differently from the others starts, and then stops.** The nodes compare
+their cluster id, their number of threads, the rule that assigns keys to shards and the
+snapshot format when they connect. A node with a new data directory and `--threads 4`
+among nodes with 2 gets as far as listening, and then:
+
+```text
+shardcoredb: shard 0: refused a connection with another node of --peers: the peer runs 2 threads, this server runs 4
+shardcoredb: event loop failed: this node cannot join its cluster: the peer runs 2 threads, this server runs 4. No other node of --peers has accepted this one since it started, so the server stops; start it with the settings of the other nodes
+```
+
+It exits with status 1. The other nodes log the same refusal and go on. By then the node
+has written its data directory with the wrong settings: remove that directory before the
+node is started with the right ones. A node that has been accepted by any other node since
+it started does not stop for a later mismatch, it only logs it. Of two nodes that meet
+first and differ, both stop.
+
+## How a client finds the leader
+
+Every node accepts connections. Only the leader node executes commands on keys; the other
+nodes answer them, reads as well as writes, with one of two errors:
+
+```text
+$ redis-cli -p 6381 get greeting
+(error) READONLY Node 2 leads the shard of the key; nothing was done, send the request there
+$ redis-cli -p 6382 get greeting
+"hello"
+```
+
+- **`-READONLY Node N leads the shard of the key; ...`** Another node leads. The reply
+  names it **by its node id**, not by an address: the server knows the peer ports of the
+  other nodes, not their client ports. The client has to know which client address belongs
+  to which id.
+- **`-TRYAGAIN The shard of the key has no leader that serves it right now; ...`** The
+  node knows no leader: during an election, on a node that has just started, on a node
+  that is cut off from the majority. Ask again after a moment, and ask another node if it
+  goes on.
+
+For a command on one key both mean that nothing was done. The id in `-READONLY` is what
+the node last knew: for a second or two after a leader has gone down, the other nodes
+still name it.
+
+`INFO replication` and `HELLO` say what a node is without a key, and are answered by every
+node:
+
+```text
+$ redis-cli -p 6381 info replication
+# Replication
+role:slave
+node_id:1
+leader_node_id:2
+cluster_nodes:3
+shards_led:0
+shards_served:0
+shard_0:role=follower,serving=0,leader=2,term=1,commit=6,applied=6,peers_connected=2
+shard_1:role=follower,serving=0,leader=2,term=1,commit=3,applied=3,peers_connected=2
+peer_frames_dropped:0
+raft_frames_refused:0
+...
+```
+
+| Field | Meaning |
+|---|---|
+| `role` | `master` on the node that leads shard 0, `slave` elsewhere (`HELLO` says `master` and `replica`) |
+| `node_id`, `leader_node_id` | This node, and the node that leads shard 0; 0 while none is known |
+| `cluster_nodes` | Number of nodes in `--peers` |
+| `shards_led`, `shards_served` | Shards this node leads, and shards it answers commands for. The leader node serves clients fully when `shards_served` equals the number of shards: each shard elects on its own and the nodes then bring the leaders to the node that leads shard 0, so for a moment after an election a node can be `master` and still answer `-TRYAGAIN` or `-READONLY` for the keys of some shards |
+| `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), and to how many other nodes the thread is connected (2 when all three nodes are up). The figures are those of the last tick |
+| `peer_frames_dropped` | Messages for other nodes dropped because a connection's output was full; the protocol sends again what matters |
+| `raft_*` | Counters of the shards' members, added up; among them `raft_compactions` (logs cut), `raft_snapshots_sent`, `raft_loads_done` (snapshots of another node loaded), `raft_time_entries` (see [Expiry](#expiry-and-time)), `raft_writes_shed` (writes answered `-TRYAGAIN` under backlog) |
+
+`HELLO` adds `role`, `node_id` and `leader_node_id` to its reply; `mode` stays
+`standalone`.
+
+### A client that follows the leader
+
+Ordinary Redis clients treat `-READONLY` as an error and do not go to the node it names;
+the cluster mode of client libraries does not apply either (there are no slots and no
+`-MOVED`). A client has to follow the leader itself. A complete one, in Python without any
+library:
+
+```python
+import socket, time
+
+# The client ports of the nodes, by node id. The server does not know them:
+# -READONLY names a node by its id only.
+NODES = {1: ("127.0.0.1", 6381), 2: ("127.0.0.1", 6382), 3: ("127.0.0.1", 6383)}
+
+class Refused(Exception):
+    """An error reply of the server."""
+
+def read_reply(conn):
+    line = conn.readline()
+    if not line.endswith(b"\r\n"):
+        raise ConnectionError("the connection was closed")
+    kind, rest = line[:1], line[1:-2]
+    if kind == b"+":
+        return rest.decode()
+    if kind == b"-":
+        raise Refused(rest.decode())
+    if kind == b":":
+        return int(rest)
+    if kind == b"$":
+        return None if rest == b"-1" else conn.read(int(rest) + 2)[:-2]
+    return [read_reply(conn) for _ in range(int(rest))]
+
+class Client:
+    def __init__(self):
+        self.at, self.conn = min(NODES), None
+
+    def go_to(self, node):
+        self.at, self.conn = node, None
+
+    def next_node(self):
+        ids = sorted(NODES)
+        self.go_to(ids[(ids.index(self.at) + 1) % len(ids)])
+
+    def once(self, *args):
+        if self.conn is None:
+            self.conn = socket.create_connection(NODES[self.at], timeout=2).makefile("rwb")
+        parts = [str(a).encode() for a in args]
+        self.conn.write(b"*%d\r\n" % len(parts) + b"".join(b"$%d\r\n%s\r\n" % (len(p), p) for p in parts))
+        self.conn.flush()
+        return read_reply(self.conn)
+
+    def command(self, *args, resend=True):
+        """Runs a command on the node that leads. `resend` says whether the
+        command may be sent again when its outcome is unknown."""
+        waited = 0
+        while True:
+            try:
+                return self.once(*args)
+            except Refused as error:
+                text = str(error)
+                if text.startswith("READONLY Node "):      # nothing was done: go to the node named
+                    self.go_to(int(text.split()[2]))
+                elif text.startswith("TRYAGAIN "):         # nothing was done: no leader known here
+                    waited += 1
+                    if waited % 20 == 0:                   # this node may be cut off: ask another
+                        self.next_node()
+                    time.sleep(0.05)
+                else:
+                    raise                                  # an answer, like -OOM or -ERR
+            except OSError:
+                # No reply: the node is gone, or a write could not be decided.
+                # The command may or may not have been executed.
+                self.next_node()
+                if not resend:
+                    raise
+                time.sleep(0.05)
+
+if __name__ == "__main__":
+    client = Client()
+    print(client.command("SET", "greeting", "hello"), "from node", client.at)
+    print(client.command("GET", "greeting"), "from node", client.at)
+```
+
+```text
+OK from node 2
+b'hello' from node 2
+```
+
+The three rules it follows:
+
+1. `-READONLY Node N`: go to node `N` and send the command again.
+2. `-TRYAGAIN`: wait and send it again; after a while, to another node.
+3. **No reply** (the connection closed, or the client's own timeout ran out): go to the
+   next node. The command may or may not have been executed, and may still be executed
+   later. Send it again only if doing it twice is harmless: `SET` of a fixed value, `DEL`
+   and `MSET` are; `INCR` and `SET ... NX` used as a lock are not.
+
+A client needs a timeout of its own: a leader that has lost the other nodes does not
+answer a write it has taken until it knows what became of it ([below](#when-things-fail)).
+
+With 4,000 `SET`s sent through this client, one every millisecond, and the leader node
+killed (`SIGKILL`) in the middle, the client moved to the new leader once, the slowest
+write took 1.28 s, and every write that was answered was read back from the new leader.
+Of the client libraries, go-redis is run against three nodes this way
+(`crates/shardcoredb/tests/clients/go-redis/cluster.go`, part of `make check-linux`).
+
+## Guarantees
+
+They hold with `--wal-sync always` on every node, and as long as no more than one of three
+nodes has failed and no node's disk loses what it synced. What has been tested for each is
+under [Limits and what has not been verified](#limits-and-what-has-not-been-verified).
+
+### Reads and writes of one key
+
+- **Linearizable.** The commands on one key, from all clients and through all nodes, take
+  effect in one order that agrees with real time: a command that was answered before
+  another was sent comes before it. A read never returns a value older than the last
+  answered write, also not from a node that was the leader a moment ago and does not know
+  yet that it has been replaced. A write is executed once its log entry is committed by a
+  majority; a read is not logged, but is answered only after the leader has confirmed with
+  a majority that it still leads, and after the writes the shard took before it.
+- **An answered write is not lost.** It is in the synced log of two of the three nodes
+  before the client is answered.
+- **`-READONLY`, `-TRYAGAIN` and `-OOM` mean that nothing was done** (for a command whose
+  keys are on one shard; see the next section for the others).
+- **A write without an answer is undecided.** When a leader is replaced, or stopped, while
+  a write waits for the majority, the client gets no reply for it: the connection is
+  closed, or stays open without a reply until the node learns what became of the write.
+  The write may have been executed, may never be, or may be executed after the cluster is
+  whole again. The server never answers such a write with an error that says "nothing
+  was done".
+- **One connection.** Replies come back in request order, and the commands one connection
+  sends take effect in the order it sent them, shard by shard.
+
+### Commands on several keys
+
+`MGET`, `MSET`, `DEL` and `EXISTS` with keys on several shards are split by shard, as on a
+server without `--peers`, and each shard's part goes through that shard's log on its own.
+
+- **Not atomic across shards, and not one instant.** Another client can see some keys of
+  an `MSET` written and others not yet, and an `MGET` can return values from different
+  moments. The part of one shard is one log entry: all of it happens, on every node, or
+  none of it.
+- **Refused as a whole when the node does not serve every shard involved.** The node
+  looks at what its shards last said about themselves before it splits the command, and
+  answers `-READONLY` or `-TRYAGAIN` without handing any shard its part:
+
+  ```text
+  $ redis-cli -p 6381 mget a b c d
+  (error) READONLY Node 2 leads the shard of the key; nothing was done, send the request there
+  ```
+
+  The exception is a change of leader at that very moment: a part can be refused after the
+  others were taken. The reply is then the error although some shards have done their
+  part. `DEL` and `MSET` are safe to send again.
+- **`MSET` at the memory limit**: the parts of shards with room are stored, the reply is
+  `-OOM`. With the shard of `{a}` full, `MSET {a}:new ... {d}:new y` was answered `-OOM`
+  and `{d}:new` was there afterwards.
+- **Keys with one [hash tag](commands.md#hash-tags) are on one shard**, and a command on
+  them is one log entry: atomic, and linearizable like a command on one key.
+- **`MSETNX` needs all its keys on one shard**, as without `--peers`:
+
+  ```text
+  $ redis-cli -p 6382 msetnx a 1 d 2
+  (error) CROSSSLOT Keys in request don't hash to the same shard; give them the same hash tag, as in {user1}:a and {user1}:b
+  ```
+
+### Commands without a key
+
+| Command | On the leader node | On the other nodes |
+|---|---|---|
+| `DBSIZE` | **Ordered.** A read of every shard: answered after the writes each shard took before it, those earlier on the same connection among them. The shards are not read at one instant | Refused with `-READONLY` or `-TRYAGAIN`, like `GET` |
+| `INFO` sections `memory`, `persistence`, `stats`, `keyspace`, and `INFO` without arguments | Ordered like `DBSIZE` | **Diagnostics, from local data**: what this node holds, which can be behind the leader. Not a read of the cluster |
+| `DEBUG KEYS` | Ordered, for the shard of the connection's thread | Diagnostics, from local data |
+| `INFO` sections `server`, `clients`, `replication`; `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `COMMAND`, `CLIENT` | Answered at once: they read no store | The same |
+| `BGSAVE`, `SAVE` | Ask every shard **of that node** for a snapshot; they change no data | The same |
+
+```text
+$ printf 'SET pipelined 1\nDBSIZE\nDEL pipelined\nDBSIZE\n' | redis-cli -p 6382
+OK
+6
+1
+5
+$ redis-cli -p 6381 dbsize
+(error) READONLY Node 2 leads the shard of the key; nothing was done, send the request there
+$ redis-cli -p 6381 info keyspace
+# Keyspace
+db0:keys=5,expires=0,avg_ttl=0
+```
+
+`INFO keyspace` and `DEBUG KEYS` are how a node that does not lead is looked at: three
+nodes that have executed the same log report the same number of keys.
+
+### Expiry and time
+
+Whether a key with a time limit is there depends on the time, and the nodes' clocks
+differ. So nothing that changes a store goes by a node's own clock:
+
+- **A write is executed at the time its log entry carries**, the leader's clock when it
+  took the write, on every node. `SET k v EX 10` ends at the same moment everywhere.
+- **A read sees a key that has run out as missing, and removes nothing.** `GET`, `MGET`,
+  `EXISTS`, `TTL` and `PTTL` go by the leader's clock, or by the time of the log if that
+  is later.
+- **Expired keys are removed by the time of the log**, by the next write to them, the
+  expiry sweep and the log cleaner, all of which go by the time the log has been executed
+  up to. On a shard that gets no writes the leader moves that time with a log entry of its
+  own, about once a second, while the shard holds keys with a time limit
+  (`raft_time_entries`).
+- **What follows.** A key that has run out is gone for every read at once, but its memory
+  comes back up to a second later than without `--peers`, and `DBSIZE` and `INFO keyspace`
+  count it for that long. An idle shard with such keys writes a few bytes to its log every
+  second. A node that takes over holds the keys and the deadlines the leader before it
+  held.
+
+```text
+$ redis-cli -p 6382 set short x px 300
+OK
+$ redis-cli -p 6382 get short        (half a second later)
+(nil)
+$ redis-cli -p 6382 dbsize
+(integer) 6
+$ redis-cli -p 6382 dbsize           (two seconds later; INFO keyspace of every node says the same)
+(integer) 5
+```
+
+Deadlines are times of the leader's clock. Keep the clocks of the nodes close: after a
+change of leader, reads go by the new leader's clock.
+
+### Memory
+
+`--max-memory` works as [without `--peers`](configuration.md#memory-limit), with these
+rules on top:
+
+- **The leader decides, before the log.** A write is answered `-OOM the shard is out of
+  memory`, and never reaches the log, unless the shard is sure to have room for it and
+  for the writes it has taken and not executed yet.
+- **The estimate errs on the side of refusing.** Three megabytes of every shard's share
+  are set aside instead of one, every write counts as a new item (an overwrite of the same
+  size is refused on a full shard, too), and keys that have run out count until they are
+  removed. `DEL` is always taken and makes room at once.
+- **What is in the log is always stored**, by every node, also beyond its limit, and so is
+  a snapshot. A node never refuses what the others have. A node started with a smaller
+  limit than its data holds what the data says and, when it leads, takes no write that
+  needs room until enough is deleted: three nodes holding 19 MB started with
+  `--max-memory 16777216` answered `-OOM` to every `SET`, and took writes again after
+  16,000 keys were deleted.
+- **Give every node the same `--max-memory`.** The setting is not compared between nodes:
+  a node started with another limit joins without a word.
+- **The share is per shard**: one shard can refuse writes while another has room.
+- If a node gets no memory at all for a write of its log, it stops with a message that
+  names the shard.
+
+## When things fail
+
+**The leader node stops or is killed.** The other two elect a new leader. Until then they
+go on answering `-READONLY` with the id of the old leader (or `-TRYAGAIN`, once they have
+given up on it), so a client that follows the id finds nobody there and has to try the
+other nodes. With the default timing a client that followed the leader waited 1.3 s. Writes that were
+answered are on the new leader; a write the old leader had not answered is undecided.
+
+**Another node stops.** The leader goes on; `peers_connected` of its shards falls to 1.
+A cluster of three with one node down has no node to spare: a second failure stops it.
+
+**A node is cut off from the other two** (run here by pausing processes, not by cutting
+the network). If it led, it gives up leading after about an election timeout
+(`replication: stepped down to follower since quorum is not active` on its error output)
+and answers `-TRYAGAIN` to everything on a key, reads included; `INFO` still shows what
+it holds. A write it had taken before it noticed gets **no reply, and its connection stays
+open**: the node cannot know whether the write will stand. When the node was joined to the
+others again after 6 seconds, the write was answered `+OK` a second and a half later and
+was there on the new leader. A client that gave up in between cannot tell. The other two
+nodes elect a leader and serve; a node that comes back while another leads answers
+`-READONLY` with that leader, never a value of its own.
+
+**No majority** (two of three nodes down). The node that is left answers `-TRYAGAIN`
+until a second node is back. Nothing can make it serve alone.
+
+**A node is started again.** It loads the newest snapshot of each shard, opens the log
+behind it, and connects to the others; it executes nothing of its log until it has heard
+from a leader or become one, and answers `-TRYAGAIN` until then. What it missed it gets
+from the leader's log, or as a snapshot ([below](#snapshots-and-catching-up)).
+
+```text
+shardcoredb: shard 1: loaded 2 keys from the snapshot at log entry 3
+shardcoredb: shard 0: loaded 5 keys from the snapshot at log entry 4
+shardcoredb: node 3 of cluster 7, one of 3 nodes, with its snapshots and logs in /data/n3: it serves clients once it leads, and answers -READONLY or -TRYAGAIN until then
+```
+
+**Every node is stopped and started again.** The cluster serves once two nodes are up and
+have elected a leader, with every answered write. One node alone answers `-TRYAGAIN`.
+
+**The disk of a node is full.** A log that cannot be written stops the server:
+
+```text
+shardcoredb: event loop failed: the write-ahead log of shard 0 cannot be written: No space left on device (os error 28). Nothing that was answered is lost; the server stops, and starts again from the log files
+```
+
+The other two go on, with a new leader if that node led. Make room and start the node
+again. Started on a disk that is still full, it runs, but cannot store the snapshot the
+leader sends it and says so each time it tries (`... cannot be used: cannot write its
+file: No space left on device (os error 28). The shard asks for another`); it caught up by
+itself once there was room. Leave room for a second snapshot and a second log file per
+shard.
+
+**A log file is damaged.** The end of a log that a crash cut short is cut off at the
+start. A log that does not read at a place that had been synced refuses the start (see
+[the table above](#a-start-that-is-refused)) and the files are left as they are. There is
+no supported way to bring such a node back: see [Membership is fixed](#membership-is-fixed).
+
+**The memory limit is reached.** Writes that need room are answered `-OOM`; reads and
+`DEL` go on ([Memory](#memory)). The node does not stop.
+
+**Too many writes waiting.** While a shard has more than 4096 log entries that it has not
+executed yet, further writes are answered `-TRYAGAIN` instead of being made to wait.
+
+## Snapshots and catching up
+
+Every shard of every node snapshots on its own, into its directory, when its log file has
+`--raft-snapshot-bytes` bytes or when `BGSAVE` or `SAVE` asks the node. Once the snapshot
+is on the disk (file synced, renamed, directory synced), the shard goes on in a new log
+file and removes the log before it and the snapshot before. So the disk and the memory a
+node needs for its logs are bounded by the setting, not by the number of writes, and a
+restart executes only the log since the last snapshot. A snapshot does not make the
+shard's thread wait for the disk, and at most two shards of a node write one at a time.
+The details are under [A single replicated node](configuration.md#a-single-replicated-node).
+
+`BGSAVE`, `SAVE` and `LASTSAVE` work on every node, for that node alone: `SAVE` answers
+when every shard of the node has its snapshot, `LASTSAVE` is the oldest of the times at
+which the shards' last snapshots began. `INFO persistence` reports
+`snapshot_shards_writing`, `snapshot_apply_holds` and `snapshot_longest_iteration_usec`.
+
+A node that was down gets what it missed from the leader's log. If the leader has cut its
+log since, it sends the snapshot file of the shard instead, in pieces of 256 KiB between
+its other messages; the node gives up what it holds of the shard, loads the keys as the
+pieces come, and goes on from the snapshot once its file is on the disk. With
+`--raft-snapshot-bytes 1048576` on every node, node 3 down, and 40,000 writes of 1 KiB on
+the other two (42 snapshots and log cuts on the leader), node 3 came back like this:
+
+```text
+shardcoredb: shard 1: loaded 2 keys from the snapshot at log entry 3
+shardcoredb: shard 0: loaded 5 keys from the snapshot at log entry 4
+shardcoredb: node 3 of cluster 7, one of 3 nodes, with its snapshots and logs in /data/n3: it serves clients once it leads, and answers -READONLY or -TRYAGAIN until then
+shardcoredb: shard 0: loaded 10524 keys from a snapshot of another node that ends at log entry 12034
+shardcoredb: shard 1: loaded 10626 keys from a snapshot of another node that ends at log entry 13374
+```
+
+`INFO replication` then had `raft_snapshots_sent:2` on the leader and `raft_loads_begun:2`,
+`raft_loads_done:2`, `raft_loads_failed:0` on node 3, and `INFO keyspace` reported 21,332
+keys on all three. A node that goes down while a snapshot arrives starts from what it had
+and is sent the snapshot again.
+
+A small `--raft-snapshot-bytes` means more snapshots and more often a whole snapshot for a
+node that was away; a large one means more disk and memory for the log and a longer
+restart.
+
+## Membership is fixed
+
+**Nothing is added or removed at runtime.** The nodes of a cluster are those of `--peers`
+at its first start. There is no command and no option that adds a node, removes one, or
+replaces one, and `node.meta` refuses a start with another list, another address or port
+of a node, or another number of threads. To change any of them today, start a new cluster
+and write the data to it through a client.
+
+What follows from it:
+
+- **A node that is lost for good is not replaced.** The cluster goes on with two nodes
+  and stops at the next failure.
+- **A node must come back with the data directory it had.** A node started with an
+  emptied directory, or with an older copy of it, has forgotten entries it had confirmed
+  to the others. The server does not notice that at its start. In the runs for this page
+  such a node stopped with a panic as soon as it heard from the leader that knew it
+  (`to_commit 13885 is out of range [last_index 0]`), every time it was started; only
+  after the leader node had been restarted and another election held was a node with an
+  empty directory sent the snapshots and caught up. That is an observation, not a
+  procedure: for as long as the node has not caught up, the cluster holds an answered
+  write on fewer nodes than it counts on.
+- **A lost majority is not recovered.** With two of three data directories gone, the node
+  that is left cannot be made to serve.
+
+## Limits and what has not been verified
+
+Limits:
+
+- **Linux only, feature `replication`, off by default.**
+- **Membership is fixed** ([above](#membership-is-fixed)).
+- **Hot keys are off** with `--peers`.
+- **A request longer than 4,128,768 bytes (about 3.9 MiB) is refused**, since a log entry
+  has to fit into a message to another node:
+  `-ERR the request is too long to be replicated: more than 4128768 bytes`. A `SET` of a
+  4,128,000-byte value was taken; one of 4,200,000 bytes was not.
+- **`--wal-sync interval:MS` is refused.**
+- **The leader is named by id.** A client has to map ids to client addresses itself.
+- **One node serves all clients**, reads included. The other nodes add no read capacity.
+- **Commands across shards are not atomic** and are not read at one instant.
+- **No authentication and no encryption between nodes**: a peer port accepts any
+  connection that presents the cluster id and the settings. Keep the peer ports on a
+  trusted network.
+- **Replies are not held back for the rest of their pipeline**, and the first requests of
+  a new connection are all taken before the size of their replies is known
+  ([A single replicated node](configuration.md#a-single-replicated-node)).
+- **Shutdown is not graceful**: a leader that is stopped does not hand over first; the
+  others notice by its silence.
+
+Not verified:
+
+- **Power loss.** Every crash in the tests is a killed process, which keeps what the
+  kernel holds. That an entry is on the disk when `--wal-sync always` says so, and what a
+  node loses with `never`, are by construction (write, sync, then report) and by a
+  simulation with simulated disks, not by cutting power.
+- **Real disks.** Data directories were on the container's file system and on tmpfs. No
+  figure says what a sync costs on a real disk, and none of the measurements is of a
+  cluster.
+- **x86-64, and nodes on more than one host.** Everything ran on one arm64 machine over
+  loopback, in one container. `--bind` with an address other than `127.0.0.1` for the peer
+  ports, host names in `--peers`, real network delay and loss between nodes are untested.
+- **A cut network, for this page.** The runs here paused processes. The
+  [linearizability test](../linearizability/README.md) cuts the connections between three
+  real nodes; its last recorded runs (seven, of 30 to 60 seconds, with `partition`, `kill`
+  and `pause`, no violation) were made before the time and memory rules, the ordered
+  commands without a key and the snapshots were added, and it has not been run with a
+  small `--raft-snapshot-bytes`.
+- **Membership change**: there is none.
+- **Hot keys with `--peers`**: refused, so never run.
+- **Different `--max-memory` on the nodes.** The rule (a node stores what the log says,
+  beyond its limit) is tested on a node restarted with half its limit, not on three nodes
+  with three limits.
+- **Nodes whose clocks differ.**
+- **Client libraries that do not follow the leader.** go-redis with the loop above is
+  checked; redis-py, Jedis, Lettuce and the cluster clients are not, and none of them
+  follows `-READONLY Node N` by itself.
+- **Snapshots between nodes of more than some ten megabytes**, more than one node being
+  sent a snapshot at once, and a snapshot arriving while the node writes one of its own.
+- **Two servers on one data directory**, and a data directory with log files and no
+  `node.meta`.
+- **Long runs.** The longest cluster run is minutes.
