@@ -60,6 +60,13 @@ then still loads correctly, each key going to the shard that owns it now (see
 The fields that are ShardcoreDB's own or differ from what Redis reports under the same name.
 All figures are sums over the shards.
 
+`# Server`:
+
+| Field | Meaning |
+|---|---|
+| `shards` | Number of shards, one per thread |
+| `io_uring_task_run` | How the kernel runs the completion work of the threads' io_uring instances: `deferred` (`IORING_SETUP_DEFER_TASKRUN`, Linux 6.1 and later) or `cooperative` (`IORING_SETUP_COOP_TASKRUN`, the fallback on Linux 6.0). See [Network I/O](architecture.md#network-io-io_uring) |
+
 `# Memory`:
 
 | Field | Meaning |

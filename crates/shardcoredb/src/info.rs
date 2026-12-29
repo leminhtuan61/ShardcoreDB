@@ -8,6 +8,7 @@
 //! numbers behind atomics, none of them on the path of a data command.
 
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -126,6 +127,9 @@ pub struct ServerState {
     /// Connections closed because their replies exceeded the hard limit of
     /// the output buffer, since the server started.
     overflow_closed: AtomicU64,
+    /// How the threads' io_uring instances run their completion work; set
+    /// by the threads when they create their rings.
+    task_run: OnceLock<&'static str>,
 }
 
 impl ServerState {
@@ -152,6 +156,7 @@ impl ServerState {
             clients: AtomicU64::new(0),
             paused_clients: AtomicU64::new(0),
             overflow_closed: AtomicU64::new(0),
+            task_run: OnceLock::new(),
         }
     }
 
@@ -159,6 +164,13 @@ impl ServerState {
     pub fn with_max_memory(mut self, bytes: u64) -> Self {
         self.max_memory = bytes;
         self
+    }
+
+    /// Records how the io_uring instances run their completion work, for
+    /// `INFO` (`io_uring_task_run`). Every thread makes the same choice; the
+    /// first call wins.
+    pub fn set_task_run(&self, name: &'static str) {
+        let _ = self.task_run.set(name);
     }
 
     /// Counts a connection that was accepted.
@@ -261,6 +273,9 @@ impl ServerState {
             self.port,
             uptime_s / 86_400,
         );
+        if let Some(task_run) = self.task_run.get() {
+            let _ = write!(out, "io_uring_task_run:{task_run}\r\n");
+        }
     }
 
     fn clients_section(&self, out: &mut String) {

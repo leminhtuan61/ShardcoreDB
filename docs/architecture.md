@@ -126,14 +126,18 @@ This is a sketch, not the code.
 | Multishot accept | One submission yields a completion per new connection | Implemented |
 | Multishot receive with a provided buffer ring | The kernel picks a buffer per chunk; no buffers posted per connection. Requests are parsed in place and only an incomplete tail is copied | Implemented |
 | Batched send, one `io_uring_enter` per iteration | Amortises system calls across connections; pipelined requests share a send | Implemented |
-| `IORING_SETUP_SINGLE_ISSUER` (with cooperative task running) | Kernel fast path for a single submitting thread | Implemented |
+| `IORING_SETUP_SINGLE_ISSUER` | Kernel fast path for a single submitting thread | Implemented |
+| Deferred task running (`IORING_SETUP_DEFER_TASKRUN`, Linux 6.1) | The kernel queues a ring's completion work (receiving into a buffer, posting the completion) for the thread that owns it, which runs it in one batch when it enters the kernel to wait; nothing interrupts the thread while it works in user space. On Linux 6.0 the ring falls back to cooperative task running (`COOP_TASKRUN`), so the kernel requirement stays 6.0. `INFO` says which one the threads got (`io_uring_task_run`). Recommended for networking servers in the io_uring documentation ([io_uring_setup(2)](https://man7.org/linux/man-pages/man2/io_uring_setup.2.html), [io_uring and networking in 2023](https://github.com/axboe/liburing/wiki/io_uring-and-networking-in-2023)) | Implemented |
 | Smaller queues when ring setup fails with `ENOMEM` | The server starts with halved queue sizes instead of failing and prints a warning naming the size it got; `--exact-queue-size` makes it a startup error | Implemented |
 | Thread pinning and one `SO_REUSEPORT` listener per core | The kernel spreads connections over cores. For a non-zero port the server first binds a probe socket without `SO_REUSEPORT`, so a second server cannot start on a port already in use and split its connections | Implemented |
 | Wake-up through an eventfd read queued in each thread's io_uring | A thread blocked in the kernel sees a batch from another thread as an ordinary completion (see [Sharding and cross-core dispatch](#sharding-and-cross-core-dispatch)) | Implemented |
 | Stop on `SIGINT` / `SIGTERM`; a thread that fails stops the others | Clean exit | Implemented |
 | Output buffer limits: pausing a connection by cancelling its multishot receive, closing it at a hard limit | Bound memory per connection (see [Clients that do not read](#clients-that-do-not-read)) | Implemented |
 | Graceful shutdown: draining in-flight requests and replies before closing | Operability | Planned |
-| Registered files, fixed buffers, zero-copy send for large values | Fewer copies and less per-operation overhead | Future |
+| Registered (fixed) files for the sockets | Saves looking up the socket's file on every send (`fget`/`fput`). Measured at about 0.6% of the server's CPU time (profile of `get` on 2 cores); not worth it, because on the kernels the server supports a socket removed from the fixed table is only released once the requests that were issued before its removal have completed, so one send stuck on a client that does not read would keep closed sockets open | Not done |
+| Fixed (registered) buffers | A plain `send` cannot use them (only `SEND_ZC` can); receives already use the provided buffer ring | Not applicable |
+| `IORING_SETUP_SQPOLL` | A kernel thread per ring takes the submissions. Tried on 2 cores: 28% (pipeline 1) and 35% (pipeline 16) fewer requests per second, because the polling threads compete with the server's own threads for the same cores | Not done |
+| Zero-copy send for large values | Fewer copies for values of many KiB; small replies are slower with it (a second completion per send) | Future |
 
 ### Clients that do not read
 
