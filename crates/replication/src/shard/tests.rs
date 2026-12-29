@@ -10,6 +10,8 @@ use super::*;
 use crate::group::silent;
 use crate::wal::SEGMENT_HEADER_LEN;
 
+mod wal_failed;
+
 /// What a client was told.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Reply {

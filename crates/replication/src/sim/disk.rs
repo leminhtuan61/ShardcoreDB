@@ -15,9 +15,33 @@
 //! when one is done. Operations that are still waiting when the node goes
 //! down may or may not have been carried out.
 //!
-//! Removing a file takes effect on the disk at once; a file that was
-//! created and never synced can be gone after a power loss.
+//! # The directory
+//!
+//! The names of the files are the directory, and the directory has a synced
+//! and an unsynced part of its own. A rename or a removal changes what
+//! [`Disk::read`] finds at once, and is safe from a power loss only after a
+//! sync of the directory ([`DiskOp::SyncDir`]). A power loss keeps the
+//! first few of the renames and removals made since, in the order they were
+//! made, and undoes the rest: a file that was renamed is back under its old
+//! name, a file that the rename replaced is back under its own, and a file
+//! that was removed is there again, each with what a power loss leaves of
+//! its contents. Syncing a file does nothing for its name: a file that is
+//! written, synced and renamed into place is found under the old name
+//! after a power loss, or under the new one, until the directory is synced.
+//!
+//! A file that is created by a write exists after a power loss if it was
+//! synced, if the directory was synced since, or if the power loss kept
+//! some of what was written to it.
+//!
+//! # Errors
+//!
+//! A disk can be told to fail ([`DiskConfig`]): a write or a sync that
+//! fails changes nothing; a short write puts the beginning of its data into
+//! the file and reports how much ([`DiskError::Short`]); and a node that
+//! reads its files with [`Disk::load`] can be given an error in the place
+//! of the contents.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 
 use super::clock::Micros;
@@ -53,16 +77,30 @@ pub enum DiskOp {
         /// Name of the file.
         file: String,
     },
+    /// Gives the file `from` the name `to`. A file that has that name is
+    /// replaced, as by `rename(2)`.
+    Rename {
+        /// The name the file has.
+        from: String,
+        /// The name it gets.
+        to: String,
+    },
+    /// Makes the renames and removals so far, and the existence of the
+    /// files created so far, survive a power loss.
+    SyncDir,
 }
 
 impl DiskOp {
-    /// The file the operation is on.
+    /// The file the operation is on: for a rename the name the file has,
+    /// for a sync of the directory the empty name.
     pub fn file(&self) -> &str {
         match self {
             Self::Write { file, .. }
             | Self::Sync { file }
             | Self::Truncate { file, .. }
-            | Self::Remove { file } => file,
+            | Self::Remove { file }
+            | Self::Rename { from: file, .. } => file,
+            Self::SyncDir => "",
         }
     }
 }
@@ -72,6 +110,12 @@ impl DiskOp {
 pub enum DiskError {
     /// The device reported an error. Nothing of the operation took effect.
     Io,
+    /// A write ended early: the first `written` bytes of its data are in
+    /// the file, the rest is not.
+    Short {
+        /// Number of bytes written; at least one, and fewer than asked.
+        written: u64,
+    },
     /// The file does not exist.
     NotFound,
 }
@@ -95,10 +139,29 @@ pub struct DiskConfig {
     pub sync_latency: (Micros, Micros),
     /// How many writes in a thousand fail.
     pub write_error_permille: u32,
-    /// How many syncs in a thousand fail.
+    /// How many syncs in a thousand fail, of a file or of the directory.
     pub sync_error_permille: u32,
+    /// How many writes of more than one byte, in a thousand of those that
+    /// do not fail, end early ([`DiskError::Short`]).
+    pub short_write_permille: u32,
+    /// How many starts of a node in a thousand find a disk that fails the
+    /// node's first read ([`Disk::load`]).
+    pub read_error_permille: u32,
     /// Whether a power loss may keep the beginning of a write.
     pub torn_writes: bool,
+}
+
+impl DiskConfig {
+    /// The same disk without errors of any kind.
+    pub fn without_errors(self) -> Self {
+        Self {
+            write_error_permille: 0,
+            sync_error_permille: 0,
+            short_write_permille: 0,
+            read_error_permille: 0,
+            ..self
+        }
+    }
 }
 
 impl Default for DiskConfig {
@@ -110,6 +173,8 @@ impl Default for DiskConfig {
             sync_latency: (200, 2_000),
             write_error_permille: 0,
             sync_error_permille: 0,
+            short_write_permille: 0,
+            read_error_permille: 0,
             torn_writes: true,
         }
     }
@@ -148,6 +213,24 @@ struct File {
     durable: Option<Vec<u8>>,
     /// What was done to the file since the last sync, oldest first.
     unsynced: Vec<Change>,
+    /// The directory was synced since the file was created.
+    linked: bool,
+}
+
+/// A change to the directory that the disk does not hold yet, with what it
+/// takes to undo it.
+#[derive(Clone, Debug)]
+enum DirChange {
+    Rename {
+        from: String,
+        to: String,
+        /// The file that had the name `to`.
+        replaced: Option<File>,
+    },
+    Remove {
+        name: String,
+        file: File,
+    },
 }
 
 /// The disk of one node.
@@ -157,6 +240,11 @@ pub struct Disk {
     files: BTreeMap<String, File>,
     /// Operations asked for and not yet carried out, with their tokens.
     queue: VecDeque<(u64, DiskOp)>,
+    /// The renames and removals since the last sync of the directory,
+    /// oldest first.
+    unsynced_dir: Vec<DirChange>,
+    /// Number of calls of [`Disk::load`] that fail next.
+    failing_reads: Cell<u32>,
 }
 
 impl Disk {
@@ -166,6 +254,8 @@ impl Disk {
             config,
             files: BTreeMap::new(),
             queue: VecDeque::new(),
+            unsynced_dir: Vec::new(),
+            failing_reads: Cell::new(0),
         }
     }
 
@@ -179,9 +269,34 @@ impl Disk {
         self.config = config;
     }
 
-    /// The contents of a file, if it exists.
+    /// The contents of a file, if it exists. This never fails: it is how a
+    /// test looks at a disk, and how a node reads that does not care for
+    /// read errors.
     pub fn read(&self, file: &str) -> Option<&[u8]> {
         self.files.get(file).map(|file| file.data.as_slice())
+    }
+
+    /// The contents of a file as a node reads them: like
+    /// [`read`](Self::read), or an error if the disk was told to fail
+    /// reads ([`fail_reads`](Self::fail_reads)).
+    pub fn load(&self, file: &str) -> Result<Option<&[u8]>, DiskError> {
+        let failing = self.failing_reads.get();
+        if failing > 0 {
+            self.failing_reads.set(failing - 1);
+            return Err(DiskError::Io);
+        }
+        Ok(self.read(file))
+    }
+
+    /// Makes the next `count` calls of [`load`](Self::load) fail, and no
+    /// call after those.
+    pub fn fail_reads(&mut self, count: u32) {
+        self.failing_reads.set(count);
+    }
+
+    /// Number of renames and removals that a power loss could still undo.
+    pub fn unsynced_dir_changes(&self) -> usize {
+        self.unsynced_dir.len()
     }
 
     /// The part of a file's contents that would survive a power loss for
@@ -215,7 +330,7 @@ impl Disk {
     pub fn latency(&self, rng: &mut Rng) -> Option<Micros> {
         let (_, op) = self.queue.front()?;
         let (low, high) = match op {
-            DiskOp::Sync { .. } => self.config.sync_latency,
+            DiskOp::Sync { .. } | DiskOp::SyncDir => self.config.sync_latency,
             _ => self.config.write_latency,
         };
         Some(rng.between(low, high))
@@ -224,17 +339,27 @@ impl Disk {
     /// Carries out the operation at the head of the queue, or fails it,
     /// and returns its token and outcome.
     pub fn complete(&mut self, rng: &mut Rng) -> Option<(u64, Result<(), DiskError>)> {
-        let (token, op) = self.queue.pop_front()?;
+        let (token, mut op) = self.queue.pop_front()?;
         let fails = match op {
             DiskOp::Write { .. } => rng.chance(self.config.write_error_permille),
-            DiskOp::Sync { .. } => rng.chance(self.config.sync_error_permille),
+            DiskOp::Sync { .. } | DiskOp::SyncDir => rng.chance(self.config.sync_error_permille),
             _ => false,
         };
-        let result = if fails {
-            Err(DiskError::Io)
-        } else {
-            self.apply(op)
-        };
+        if fails {
+            return Some((token, Err(DiskError::Io)));
+        }
+        let mut short = None;
+        if let DiskOp::Write { data, .. } = &mut op
+            && data.len() > 1
+            && rng.chance(self.config.short_write_permille)
+        {
+            data.truncate(1 + rng.index(data.len() - 1));
+            short = Some(data.len() as u64);
+        }
+        let result = self.apply(op).and(match short {
+            Some(written) => Err(DiskError::Short { written }),
+            None => Ok(()),
+        });
         Some((token, result))
     }
 
@@ -258,8 +383,26 @@ impl Disk {
                     change.apply(durable);
                 }
             }
-            DiskOp::Remove { file } => {
-                self.files.remove(&file).ok_or(DiskError::NotFound)?;
+            DiskOp::Remove { file: name } => {
+                let file = self.files.remove(&name).ok_or(DiskError::NotFound)?;
+                self.unsynced_dir.push(DirChange::Remove { name, file });
+            }
+            DiskOp::Rename { from, to } => {
+                if !self.files.contains_key(&from) {
+                    return Err(DiskError::NotFound);
+                }
+                if from != to {
+                    let file = self.files.remove(&from).unwrap_or_default();
+                    let replaced = self.files.insert(to.clone(), file);
+                    self.unsynced_dir
+                        .push(DirChange::Rename { from, to, replaced });
+                }
+            }
+            DiskOp::SyncDir => {
+                self.unsynced_dir.clear();
+                for file in self.files.values_mut() {
+                    file.linked = true;
+                }
             }
         }
         Ok(())
@@ -267,8 +410,9 @@ impl Disk {
 
     /// The node goes down. Of the operations still waiting, the first few
     /// are carried out and the rest forgotten; none is reported. After a
-    /// power loss every file is left with what the disk held plus a part
-    /// of what was written since (see the [module](self)).
+    /// power loss the directory is left with the first few of its unsynced
+    /// changes, and every file with what the disk held plus a part of what
+    /// was written since (see the [module](self)).
     pub fn crash(&mut self, rng: &mut Rng, crash: Crash) {
         while let Some((_, op)) = self.queue.pop_front() {
             if rng.chance(500) {
@@ -282,11 +426,35 @@ impl Disk {
         if crash == Crash::Process {
             return;
         }
+        if !self.unsynced_dir.is_empty() {
+            let kept = rng.index(self.unsynced_dir.len() + 1);
+            // Undone from the latest back, each finds the directory as it
+            // left it. A file that was created under a name that an undone
+            // change gives back to another file goes with the change: it
+            // was created after it.
+            for change in self.unsynced_dir.drain(kept..).rev() {
+                match change {
+                    DirChange::Rename { from, to, replaced } => {
+                        if let Some(file) = self.files.remove(&to) {
+                            self.files.insert(from, file);
+                        }
+                        if let Some(replaced) = replaced {
+                            self.files.insert(to, replaced);
+                        }
+                    }
+                    DirChange::Remove { name, file } => {
+                        self.files.insert(name, file);
+                    }
+                }
+            }
+            // What is left of the changes is on the disk now.
+            self.unsynced_dir.clear();
+        }
         let torn_writes = self.config.torn_writes;
         self.files.retain(|_, file| {
             let changes = std::mem::take(&mut file.unsynced);
             let kept = rng.index(changes.len() + 1);
-            let mut exists = file.durable.is_some() || kept > 0;
+            let mut exists = file.durable.is_some() || file.linked || kept > 0;
             let mut bytes = file.durable.take().unwrap_or_default();
             for change in &changes[..kept] {
                 change.apply(&mut bytes);
@@ -303,8 +471,28 @@ impl Disk {
             }
             file.data.clone_from(&bytes);
             file.durable = Some(bytes);
+            file.linked = true;
             exists
         });
+    }
+
+    /// Flips the bit `bit` of a file, in what reading gives and in what the
+    /// disk holds. Returns `false` if the file has no such bit.
+    pub fn flip(&mut self, file: &str, bit: u64) -> bool {
+        let (at, mask) = ((bit / 8) as usize, 1u8 << (bit % 8));
+        let Some(file) = self.files.get_mut(file) else {
+            return false;
+        };
+        let Some(byte) = file.data.get_mut(at) else {
+            return false;
+        };
+        *byte ^= mask;
+        if let Some(durable) = file.durable.as_mut()
+            && let Some(byte) = durable.get_mut(at)
+        {
+            *byte ^= mask;
+        }
+        true
     }
 
     /// Flips one bit of one file, in what reading gives and in what the
@@ -321,15 +509,11 @@ impl Disk {
             return None;
         }
         let name = candidates[rng.index(candidates.len())].clone();
-        let file = self.files.get_mut(&name)?;
-        let bit = rng.below(file.data.len() as u64 * 8);
-        let (byte, mask) = ((bit / 8) as usize, 1u8 << (bit % 8));
-        file.data[byte] ^= mask;
-        if let Some(durable) = file.durable.as_mut()
-            && let Some(byte) = durable.get_mut(byte)
-        {
-            *byte ^= mask;
-        }
+        let bit = rng.below(self.files[&name].data.len() as u64 * 8);
+        self.flip(&name, bit);
         Some((name, bit))
     }
 }
+
+#[cfg(test)]
+mod tests;

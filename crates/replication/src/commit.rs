@@ -509,11 +509,26 @@ impl<T> CommitQueue<T> {
         self.open_reads = 0;
     }
 
+    /// Says that this replica applies nothing more: it has stopped, and
+    /// the queue is not used after this. Every operation is rejected: the
+    /// reads and the writes that were not proposed as by
+    /// [`leadership_lost`](Self::leadership_lost), and the writes that
+    /// were proposed as [`Rejection::Unknown`], because the other replicas
+    /// may still commit them.
+    pub fn abandon(&mut self) {
+        self.leadership_lost();
+        self.reject_proposals(|_| Some(Rejection::Unknown));
+        if let Some(entry) = &mut self.entry {
+            entry.ours = false;
+        }
+    }
+
     /// The next operation that was rejected, and why. To be called until it
     /// returns `None` after [`begin_entry`](Self::begin_entry),
     /// [`end_entry`](Self::end_entry),
-    /// [`snapshot_installed`](Self::snapshot_installed) and
-    /// [`leadership_lost`](Self::leadership_lost).
+    /// [`snapshot_installed`](Self::snapshot_installed),
+    /// [`leadership_lost`](Self::leadership_lost) and
+    /// [`abandon`](Self::abandon).
     pub fn pop_rejected(&mut self) -> Option<(T, Rejection)> {
         self.rejected.pop_front()
     }
