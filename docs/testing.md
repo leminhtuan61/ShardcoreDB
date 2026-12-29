@@ -17,6 +17,11 @@ line tools on macOS and `build-essential` on Debian and Ubuntu have what is need
 development container and the CI runners do too. The server alone
 (`cargo build -p shardcoredb`) needs none of this.
 
+The server uses the replication crate only with its cargo feature `replication`, which is off
+by default. `make check` lints the server and runs its tests a second time with the feature
+on; the tests of the log files of a replicated shard (`crates/shardcoredb/src/walfile.rs`) are
+among them and need Linux.
+
 The workspace builds everywhere, but the server and its integration tests need Linux. On
 other hosts `make check` covers only the portable parts; run the full set in the development
 container (see [`docker/dev/`](../docker/dev/README.md)):
