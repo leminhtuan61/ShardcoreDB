@@ -3,10 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -14,6 +12,8 @@ import (
 
 // Node is a server under test, as the nemeses see it.
 type Node interface {
+	// ID is the node's number in its cluster, from 1.
+	ID() int
 	// Addr is the address clients connect to. It stays the same across
 	// restarts.
 	Addr() string
@@ -32,6 +32,7 @@ var errNoProgress = errors.New("the server did not answer in time")
 
 // processNode runs the server as a child process on this machine.
 type processNode struct {
+	id   int
 	bin  string
 	args []string
 	addr string
@@ -44,30 +45,18 @@ type processNode struct {
 	exited chan struct{}
 }
 
-// newProcessNode prepares a server on a free local port. The server's output
-// goes to the file at logPath.
-func newProcessNode(bin string, args []string, logPath string, ready time.Duration) (*processNode, error) {
-	// Restarts need a port that is known in advance, so one is picked here
-	// instead of by the server.
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, err
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	listener.Close()
-
+// newProcessNode prepares a server that is started with the given arguments
+// and then answers clients at addr. The server's output goes to the file at
+// logPath.
+func newProcessNode(id int, bin string, args []string, addr, logPath string, ready time.Duration) (*processNode, error) {
 	log, err := os.Create(logPath)
 	if err != nil {
 		return nil, err
 	}
-	return &processNode{
-		bin:   bin,
-		args:  append(append([]string(nil), args...), "--port", strconv.Itoa(port)),
-		addr:  net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
-		log:   log,
-		ready: ready,
-	}, nil
+	return &processNode{id: id, bin: bin, args: args, addr: addr, log: log, ready: ready}, nil
 }
+
+func (n *processNode) ID() int { return n.id }
 
 func (n *processNode) Addr() string { return n.addr }
 
@@ -95,14 +84,14 @@ func (n *processNode) Start() error {
 		select {
 		case <-exited:
 			n.cmd = nil
-			return fmt.Errorf("the server exited during start (%v); see %s", cmd.ProcessState, n.log.Name())
+			return fmt.Errorf("node %d exited during start (%v); see %s", n.id, cmd.ProcessState, n.log.Name())
 		default:
 		}
 		if ping(n.addr, 200*time.Millisecond) == nil {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%w: no reply to PING within %v of the start", errNoProgress, n.ready)
+			return fmt.Errorf("%w: node %d gave no reply to PING within %v of its start", errNoProgress, n.id, n.ready)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -129,7 +118,7 @@ func (n *processNode) signal(sig syscall.Signal) error {
 	}
 	select {
 	case <-n.exited:
-		return fmt.Errorf("the server exited on its own (%v); see %s", n.cmd.ProcessState, n.log.Name())
+		return fmt.Errorf("node %d exited on its own (%v); see %s", n.id, n.cmd.ProcessState, n.log.Name())
 	default:
 	}
 	return n.cmd.Process.Signal(sig)
