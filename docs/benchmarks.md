@@ -1412,35 +1412,91 @@ lower bound for that server).
 
 ### Pipeline 16
 
-**To be measured again.** The pipeline-16 cells (2 and 4 cores) were measured on this change
-before it was moved onto the reworked multi-key dispatch of `main`; that move changed the
-path the held replies take, so those figures are not published. They follow in a separate
-change.
+Measured after the change was merged, in a later session on the same laptop and VM, with
+the same tests and connections at **pipeline 16**. `shardcoredb` is `main` at `7c06ab6`
+(hot keys merged), `shardcoredb-base` is `main` at `1ef6674`, just before the merge;
+`env.txt` records the sha256 of both binaries. The Mac was busier than for pipeline 1 (load
+average 6 to 12 during the runs, 26 just before the first one, 7 to 12 GB of swap); the
+VM's preflight gave no warning. Compare servers within one table only, and not with the
+pipeline-1 tables. Times and conditions are in the
+[README of the results](../bench/baselines/2026-12-29-docker-desktop-hotkeys/README.md#pipeline-16-and-get-hot-at-4-cores-with-60-connections).
+
+#### 2 cores, pipeline 16
+
+| test | after (`shardcoredb`) | before (`shardcoredb-base`) | `valkey-io2` | after / before | ranked | after / Valkey | ranked |
+|---|---:|---:|---:|---:|---|---:|---|
+| get, uniform | 2,696,917 [2,694,535..2,716,536] | 2,739,072 [2,724,095..2,755,823] | 1,763,952 [1,763,583..1,765,159] | 0.98 | **before** | 1.53 | `shardcoredb` |
+| mixed, uniform | 2,647,241 [2,647,202..2,671,285] | 2,691,244 [2,682,149..2,710,901] | 1,708,021 [1,707,181..1,725,075] | 0.98 | **before** | 1.55 | `shardcoredb` |
+| get, Zipf 1.5 | 3,906,826 [3,829,015..3,919,225] † | 3,262,518 [3,214,834..3,308,596] † | 1,771,643 [1,763,986..1,786,012] | 1.20 | after | 2.21 | `shardcoredb` |
+| get, one hot key | 4,318,044 [4,263,243..4,325,492] † | 3,420,414 [3,376,549..3,442,736] † | 1,775,726 [1,754,284..1,789,046] | 1.26 | after | 2.43 | `shardcoredb` |
+| mixed, one hot key | 3,213,226 [3,177,538..3,322,059] † | 3,346,782 [3,315,254..3,422,795] † | 1,727,581 [1,724,803..1,740,680] | 0.96 | no (overlap) | 1.86 | `shardcoredb` |
+
+#### 4 cores, pipeline 16
+
+| test | after (`shardcoredb`) | before (`shardcoredb-base`) | `valkey-io3` | after / before | ranked | after / Valkey | ranked |
+|---|---:|---:|---:|---:|---|---:|---|
+| get, uniform | 3,032,060 [2,972,127..3,058,968] † | 3,049,022 [2,943,670..3,106,986] † | 2,870,891 [2,826,612..2,886,084] † | 0.99 | no (overlap) | 1.06 | `shardcoredb` |
+| mixed, uniform | 2,970,588 [2,824,673..2,983,220] † | 2,902,275 [2,868,005..2,932,402] † | 2,512,441 [2,503,277..2,547,663] † | 1.02 | no (overlap) | 1.18 | `shardcoredb` |
+| get, Zipf 1.5 | 3,414,164 [3,308,376..3,430,554] † | 3,176,098 [3,142,171..3,208,666] † | 2,901,796 [2,841,940..2,908,973] † | 1.07 | after | 1.18 | `shardcoredb` |
+| get, one hot key | 4,071,163 [4,055,418..4,092,848] † | 3,644,908 [3,643,677..3,647,658] † | 2,972,562 [2,907,851..3,032,281] † | 1.12 | after | 1.37 | `shardcoredb` |
+| mixed, one hot key | 3,325,993 [3,315,639..3,344,542] † | 3,402,210 [3,399,097..3,471,749] † | 2,735,872 [2,704,489..2,754,810] † | 0.98 | **before** | 1.22 | `shardcoredb` |
+
+#### Tail latency of `get-hot` at 4 cores
+
+Latency in ms, median of the runs with the lowest and the highest run in brackets; memtier
+CPU is the share of its vCPUs it used.
+
+| cell | server | ops/s | p50 | p99 | p99.9 | memtier CPU |
+|---|---|---:|---:|---:|---:|---:|
+| pipeline 1, 150 connections | `shardcoredb` | 431,913 | 0.175 | 4.447 | 13.3 | 98% |
+| | `shardcoredb-base` | 387,049 | 0.271 | 1.951 | 4.0 | 95% |
+| pipeline 1, 60 connections | `shardcoredb` | 385,004 | 0.087 [0.087..0.087] | 1.203 [1.151..1.255] | 2.679 [2.591..2.767] | 96% |
+| | `shardcoredb-base` | 319,533 | 0.163 [0.159..0.167] | 0.623 [0.599..0.647] | 1.063 [0.999..1.127] | 87% |
+| pipeline 16, 150 connections | `shardcoredb` | 4,071,163 | 0.383 [0.383..0.391] | 12.543 [12.415..12.671] | 13.823 [13.759..13.887] | 99% |
+| | `shardcoredb-base` | 3,644,908 | 0.583 [0.583..0.607] | 2.351 [2.159..2.447] | 4.127 [3.951..4.799] | 94% |
+
+The first two rows are from the pipeline-1 session above (base `c471d1c`), the others from
+the later session (base `1ef6674`). The 60-connection rows are one invocation of 2 runs per
+server (`hotkeys-4c-p1-60conns/`), made to see whether the higher p99 of hot keys is
+queueing in the load generator.
 
 ### What hot keys did and did not do
 
-- **One hot key: 1.30 times the build without copies at 2 cores and 1.12 times at 4 cores,
+- **Pipeline 1, one hot key: 1.30 times the build without copies at 2 cores and 1.12 times at 4 cores,
   ranked both times.** Without copies, the owning thread works at 99% (2 cores) or 95%
   (4 cores) of its core while the others wait for it (76%, and 74 to 82%); with copies
   every thread answers the key itself and all run at 87 to 99% (`threads.csv`).
-- **Zipf 1.5: 1.07 times at 2 cores and 1.16 times at 4 cores, ranked**: the hottest keys
+- **Pipeline 1, Zipf 1.5: 1.07 times at 2 cores and 1.16 times at 4 cores, ranked**: the hottest keys
   are copied, the rest is as before.
-- **No measurable cost on uniform keys**: `get` and `mixed` are at 0.99 to 1.01 times the
+- **No measurable cost on uniform keys at pipeline 1**: `get` and `mixed` are at 0.99 to 1.01 times the
   build without copies, inside the noise except 2-core `get` (1.01, ranked, both
   client-bound). Hot keys stay on by default.
 - **A hot key that is also written is not copied.** `mixed-hot` writes its one key once per
   10 reads, more than the limit of one write per 32 reads, so the copies are given up and
   it runs at 0.99 and 1.00 times the build without copies; the owning thread is back at
   99% at 2 cores. Such a key gains nothing.
-- **Tail latency rises where the client is saturated.** At 4 cores, `get-hot` has a median
-  latency of 0.175 ms against 0.271 ms without copies, but a p99 of 4.4 ms against 2.0 ms
-  (p99.9 13.3 ms against 4.0 ms); `get-zipf-e1.5` is alike. In these runs memtier used 98%
-  of its vCPUs, against 94 to 95% without copies, so queueing in the load generator is the
-  likely cause; these runs do not prove it. At 2 cores p99 is about the same (0.88 ms
-  against 0.92 ms).
+- **At 4 cores, hot keys lower the median latency of `get-hot` but raise its tail, and the
+  cause is not proven.** At pipeline 1, the median is 0.175 ms against 0.271 ms without
+  copies, but p99 is 4.4 ms against 2.0 ms (p99.9 13.3 against 4.0 ms); `get-zipf-e1.5` is
+  alike. At pipeline 16, p99 is 12.5 ms against 2.4 ms. With 60 connections instead of 150
+  the p99 of both servers falls, but hot keys still have about twice the p99 of the build
+  without copies (1.2 against 0.6 ms) and memtier still used 96% of its vCPUs (87% without
+  copies). Queueing in the load generator remains possible, since memtier was saturated in
+  every one of these runs, but fewer connections did not make the gap go away, and these
+  runs do not show where the time is spent. At 2 cores p99 is about the same at pipeline 1
+  (0.88 ms against 0.92 ms) and a little higher at pipeline 16 (1.6 against 1.4 ms).
+- **Pipeline 16: one hot key 1.26 times the build without copies at 2 cores and 1.12 times
+  at 4 cores; Zipf 1.5 1.20 and 1.07 times; all ranked.**
+- **Pipeline 16 has a small cost on uniform keys at 2 cores**: `get` and `mixed` at 0.98
+  times the build without copies, ranked, and not client-bound (memtier at 57 to 60%). At 4
+  cores uniform keys are inside the noise (0.99 and 1.02). `mixed-hot` at pipeline 16 is at
+  0.96 (2 cores, not ranked) and 0.98 (4 cores, ranked behind the build without copies): the
+  written key is not copied, and the pipeline-1 result of no measurable difference does not
+  hold at pipeline 16.
 - Against Valkey, ShardcoreDB was ahead in every cell before this change and still is
-  (2.03 to 2.62 times at 2 cores, 1.27 to 1.54 at 4 cores).
-- Not measured here: pipeline 16 (above), latency at a fixed rate, values larger than 32
+  (2.03 to 2.62 times at 2 cores, 1.27 to 1.54 at 4 cores at pipeline 1; 1.53 to 2.43 and
+  1.06 to 1.37 at pipeline 16).
+- Not measured here: latency at a fixed rate, values larger than 32
   bytes, several hot keys at once.
 
 ### Reproducing these results

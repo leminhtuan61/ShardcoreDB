@@ -1,0 +1,10 @@
+start: 2026-12-29 12:25:22
+macOS load average: { 26.57 45.77 42.69 }
+macOS swap: total = 13312.00M  used = 11948.69M  free = 1363.31M  (encrypted)
+power: Now drawing from 'AC Power'
+containers:
+end: 2026-12-29 12:52:34
+macOS load average: { 11.97 11.25 15.58 }
+macOS swap: total = 8192.00M  used = 7412.88M  free = 779.12M  (encrypted)
+power: Now drawing from 'AC Power'
+containers:
