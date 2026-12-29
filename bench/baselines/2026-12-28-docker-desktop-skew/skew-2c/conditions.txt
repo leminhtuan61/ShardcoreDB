@@ -1,0 +1,11 @@
+label=skew-2c
+start=2026-12-28 08:11:29 +0700
+mac_load={ 8.50 7.27 5.68 }
+mac_swap=total = 13312.00M  used = 12055.44M  free = 1256.56M  (encrypted)
+power=Now drawing from 'AC Power'
+containers_before=
+command=./bench/run.sh
+end=2026-12-28 08:46:27 +0700 rc=0
+mac_load_end={ 5.93 7.54 8.21 }
+mac_swap_end=total = 12288.00M  used = 10949.31M  free = 1338.69M  (encrypted)
+containers_after=

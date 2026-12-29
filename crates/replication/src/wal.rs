@@ -255,7 +255,7 @@ pub struct HardState {
 }
 
 /// The last entry a snapshot includes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotMark {
     /// Its index.
     pub index: u64,

@@ -177,7 +177,7 @@ use shardcoredb_spsc::{Consumer, Producer};
 use shardcoredb_storage::{Engine, SetCondition, SetExpiry, SetOptions, ShardStore};
 
 use crate::bufring::BufRing;
-use crate::dispatch::{Batch, Dispatcher, SHARD_SEED};
+use crate::dispatch::{Batch, Dispatcher, SHARD_LAYOUT};
 use crate::info::{ServerState, unix_time_ms};
 use crate::persist::{Shard, SnapshotDir, is_retryable};
 use crate::replies::{Body, OutputLimits, ReplyQueue};
@@ -516,7 +516,7 @@ impl Worker {
                 manifest,
                 setup.id,
                 threads,
-                SHARD_SEED,
+                SHARD_LAYOUT,
                 now_ms,
                 insert,
             )
@@ -807,8 +807,7 @@ impl Worker {
                     debug_assert!(false, "reply for a released connection");
                     continue;
                 };
-                conn.replies
-                    .complete(ticket.slot, ticket.part, Body::Bytes(reply));
+                conn.replies.complete(ticket.slot, Body::Bytes(reply));
                 if !conn.dirty {
                     conn.dirty = true;
                     self.dirty.push(ticket.conn);
@@ -1053,7 +1052,7 @@ impl Worker {
                         debug_assert!(false, "result for a released connection");
                         return;
                     };
-                    conn.replies.complete(ticket.slot, ticket.part, body);
+                    conn.replies.complete(ticket.slot, body);
                     if !conn.dirty {
                         conn.dirty = true;
                         dirty.push(ticket.conn);

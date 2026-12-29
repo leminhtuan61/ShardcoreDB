@@ -31,7 +31,7 @@ mod common;
 
 use std::collections::VecDeque;
 
-use common::script::{Rng, Script};
+use common::script::{Rng, Script, key_name};
 use shardcoredb::dispatch::{Batch, Dispatcher, shard_of};
 use shardcoredb::replies::{OutputLimits, ReplyQueue};
 use shardcoredb::session::{Flow, ProtocolError, Session};
@@ -270,7 +270,7 @@ fn run(seed: u64, threads: usize) -> usize {
                     .receive(from, &mut batch, |ticket, body| {
                         let conn = &mut conns[ticket.conn as usize];
                         assert_eq!(conn.node, to, "{context}: result sent to the wrong thread");
-                        conn.replies.complete(ticket.slot, ticket.part, body);
+                        conn.replies.complete(ticket.slot, body);
                     });
                 assert!(batch.is_empty());
             }
@@ -371,7 +371,7 @@ fn run(seed: u64, threads: usize) -> usize {
     // (A connection that was given up did not run its script to the end.)
     for (id, conn) in conns.iter().enumerate().filter(|(_, conn)| !conn.killed) {
         for n in 0..MAX_KEYS {
-            let key = format!("c{id}:{n}").into_bytes();
+            let key = key_name(&format!("c{id}"), n);
             // Asked of the thread that owns the key, so answered at once.
             let node = &mut nodes[shard_of(&key, threads)];
             let mut queue = ReplyQueue::new();
@@ -382,7 +382,8 @@ fn run(seed: u64, threads: usize) -> usize {
             assert_eq!(
                 *queue.ready_mut(),
                 conn.script.model.get(&key),
-                "{context}: final value of c{id}:{n}"
+                "{context}: final value of {}",
+                String::from_utf8_lossy(&key)
             );
         }
     }

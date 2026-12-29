@@ -1,0 +1,11 @@
+label=conns-5004-2c-b
+start=2026-12-28 11:45:42 +0700
+mac_load={ 6.02 6.56 7.25 }
+mac_swap=total = 12288.00M  used = 10972.56M  free = 1315.44M  (encrypted)
+power=Now drawing from 'AC Power'
+containers_before=
+command=./bench/run.sh
+end=2026-12-28 11:56:10 +0700 rc=0
+mac_load_end={ 5.81 6.37 6.74 }
+mac_swap_end=total = 11264.00M  used = 10595.88M  free = 668.12M  (encrypted)
+containers_after=

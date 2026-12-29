@@ -1,11 +1,13 @@
-//! Formats of a shard's replicated log.
+//! Replication of a shard: its log, and the group of nodes that agrees on it.
 //!
 //! A shard whose writes are replicated keeps them in a log: every write is
 //! appended to the log first, and applied to the shard once the log entry is
-//! known to be kept. This crate defines what such a log consists of and how
-//! it is stored. It is a pure library: no I/O, no threads and no clock.
-//! Everything works on byte slices and byte vectors, so that the caller
-//! decides how and when bytes reach a disk or a network.
+//! known to be kept by a majority of the nodes that hold the shard. This
+//! crate defines what such a log consists of, how it is stored, and how the
+//! nodes agree on it. It is a pure library: no I/O, no threads and no clock.
+//! Everything works on byte slices, byte vectors and messages as values, so
+//! that the caller decides how and when bytes reach a disk or a network,
+//! and when time passes.
 //!
 //! * [`entry`]: the payload of one log entry, a batch of write operations
 //!   together with the time at which they take effect.
@@ -15,6 +17,14 @@
 //!   [`wal::Replay`], which reads segments back, finds out where a log that
 //!   was cut short by a crash ends, and rebuilds the state the records
 //!   describe.
+//! * [`log`]: the log as the consensus protocol reads it, held in memory
+//!   and written to the write-ahead log as it changes.
+//! * [`group`]: one member of the group of nodes that replicates a shard.
+//!   It takes ticks, messages from the other members and writes to
+//!   propose, and hands out records to write, messages to send and
+//!   committed entries to apply.
+//! * [`node`]: what makes the groups of all shards of a node choose the
+//!   same node as their leader, and what a node tells clients meanwhile.
 //!
 //! ```
 //! use shardcoredb_replication::entry::{Entry, EntryWriter, OpKind};
@@ -51,5 +61,8 @@
 #![warn(missing_docs)]
 
 pub mod entry;
+pub mod group;
+pub mod log;
+pub mod node;
 pub mod peer;
 pub mod wal;

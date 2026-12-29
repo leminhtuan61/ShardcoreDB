@@ -54,7 +54,8 @@ The test program is
 [`examples/redis_diff.rs`](../../crates/shardcoredb/examples/redis_diff.rs):
 
 - The stream follows from the seed alone, and the program prints the seed it used. It covers
-  `GET`, `MGET`, `SET` with all its options, `SETEX`, `PSETEX`, `DEL`, `EXISTS`, `INCR`,
+  `GET`, `MGET`, `SET` with all its options, `SETEX`, `PSETEX`, `MSET`, `MSETNX` (on keys
+  that share a hash tag, or one key), `DEL`, `EXISTS`, `INCR`,
   `INCRBY`, `DECR`, `DECRBY`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL`,
   `PERSIST` and `DBSIZE`, well-formed and malformed, on 32 keys, so that commands hit the
   same keys all the time.
