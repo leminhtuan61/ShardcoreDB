@@ -224,8 +224,6 @@ pub(super) struct Replicated {
     /// Scratch space: the result of a step for a connection of this
     /// thread.
     reply: Vec<u8>,
-    /// The latest time a write was executed with.
-    applied_ms: u64,
 }
 
 impl Replicated {
@@ -378,7 +376,6 @@ impl<S: ServerStore> Dispatcher<S> {
             parked: Parked::default(),
             part: Vec::new(),
             reply: Vec::new(),
-            applied_ms: 0,
         }));
     }
 
@@ -662,8 +659,10 @@ impl<S: ServerStore> Dispatcher<S> {
     /// it says against the store:
     ///
     /// * the steps, in their order: a write is executed at the time of
-    ///   its log entry and a read at `now_ms`, or at the time of the last
-    ///   write executed if that is later. Before each
+    ///   its log entry and a read at the member's time for reads
+    ///   ([`Shard::read_time`](shardcoredb_replication::shard::Shard::read_time)):
+    ///   `now_ms`, or the time of the log if that is later, and never
+    ///   before the time of an earlier read. Before each
     ///   [`PREFETCH_BATCH`] steps, what they will read is started loading
     ///   (see [`prefetch`](Self::prefetch)): by now the lines that were
     ///   loaded when the requests arrived may be gone;
@@ -679,6 +678,15 @@ impl<S: ServerStore> Dispatcher<S> {
     /// of the log that can go, and what is to be done about snapshots
     /// (among the steps, [`Do::Applied`] and [`Do::Snapshot`], which this
     /// function passes over). Afterwards the store's time is `now_ms`.
+    ///
+    /// The member hands out a bounded part of what is committed per call.
+    /// When `out.more` is set there is more: the caller acts on `out` and
+    /// calls this again without waiting for anything else to happen. Of
+    /// the two sync flags, `out.sync` is the one for a caller that syncs
+    /// everything the member asks for; one that syncs entries later on
+    /// its own schedule still syncs at once when `out.must_sync` is set.
+    /// An entry that only moves the time gives no step but its
+    /// [`Do::Applied`].
     ///
     /// An error is final: the shard cannot go on.
     ///
@@ -746,7 +754,6 @@ impl<S: ServerStore> Dispatcher<S> {
                         ticket,
                     } => {
                         self.engine.set_now_ms(*at);
-                        state.applied_ms = state.applied_ms.max(*at);
                         let bytes = out.bytes(*entry, bytes);
                         let Some(ticket) = ticket else {
                             // Nobody waits here for the reply.
@@ -767,7 +774,7 @@ impl<S: ServerStore> Dispatcher<S> {
                         self.settle(ticket, outcome, &state.reply, deliver);
                     }
                     Do::Read(ticket) => {
-                        self.engine.set_now_ms(now_ms.max(state.applied_ms));
+                        self.engine.set_now_ms(state.replica.read_time(now_ms));
                         let buffer = result_buffer(&mut self.outgoing, &mut state.reply, ticket);
                         let read = state.parked.get(ticket.parked);
                         let outcome =
@@ -1058,11 +1065,14 @@ mod tests {
     }
 
     const NOW_MS: u64 = 1_700_000_000_000;
+    /// How many entries the member hands out per end of an iteration.
+    const APPLY_ENTRIES: usize = 1;
 
     /// The dispatcher of the only shard of a node that is alone in its
     /// group, and serves.
     fn serving() -> (Dispatcher<Recording>, NodeView) {
-        let config = ShardConfig::new(NodeConfig::new(1, &[1], 1), 0);
+        let mut config = ShardConfig::new(NodeConfig::new(1, &[1], 1), 0);
+        config.apply_entries = APPLY_ENTRIES;
         let (mut replica, start) = Shard::open(config, None, &[], &silent()).unwrap();
         replica.wal_synced(start.segment, start.end);
         let mut dispatcher = Dispatcher::new(0, 1, Recording::default());
@@ -1140,6 +1150,47 @@ mod tests {
         }
         assert!(dispatcher.store().take_hints().is_empty());
         assert_eq!(dispatcher.parked_reads(), 0);
+    }
+
+    #[test]
+    fn what_is_committed_is_run_in_bounded_parts() {
+        let (mut dispatcher, _view) = serving();
+        let mut queue = ReplyQueue::new();
+        let keys = keys_of_shard(0, 1, 5);
+        // An entry per write, all committed while apply is held.
+        dispatcher.replica_mut().unwrap().hold_apply();
+        for key in &keys {
+            send(&mut dispatcher, &mut queue, &[b"SET", key.as_bytes(), b"v"]);
+            assert_eq!(finish(&mut dispatcher, &mut queue), 0);
+        }
+        assert_eq!(finish(&mut dispatcher, &mut queue), 0);
+        assert!(queue.ready_mut().is_empty());
+
+        // Released, they come an entry at a time, and the dispatcher says
+        // that more is waiting until the last.
+        dispatcher.replica_mut().unwrap().release_apply();
+        let mut parts = 0;
+        loop {
+            let mut out = Output::new();
+            dispatcher
+                .finish_iteration(NOW_MS, &mut out, |ticket, body| {
+                    queue.complete(ticket.slot, body);
+                })
+                .unwrap();
+            assert!(out.entries.len() <= 1, "more than the bound at once");
+            parts += 1;
+            if !out.more {
+                break;
+            }
+        }
+        assert_eq!(parts, keys.len());
+        let replies = String::from_utf8(std::mem::take(queue.ready_mut())).unwrap();
+        assert_eq!(replies, "+OK\r\n".repeat(keys.len()));
+        send(&mut dispatcher, &mut queue, &[b"GET", keys[4].as_bytes()]);
+        while !queue.is_settled() {
+            finish(&mut dispatcher, &mut queue);
+        }
+        assert_eq!(queue.ready_mut().as_slice(), b"$1\r\nv\r\n");
     }
 
     #[test]
