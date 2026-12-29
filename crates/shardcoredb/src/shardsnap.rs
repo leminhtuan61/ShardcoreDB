@@ -906,20 +906,29 @@ mod tests {
         }
     }
 
+    /// What the log of a shard said is stored whatever the memory limit
+    /// says, and so is a snapshot of it: a shard does not start with less
+    /// than it was answered for.
     #[test]
-    fn an_engine_without_room_for_the_snapshot_is_an_error() {
+    fn a_memory_limit_keeps_no_key_of_the_snapshot_out() {
         let dir = TempDir::new("room");
         let big: Vec<Entry> = entries("k", 64)
             .into_iter()
             .map(|(key, _, _)| (key, vec![7; 512 * 1024], None))
             .collect();
-        let name = write(&dir.0, &mark(7, 2), &big);
-        let error = recover_engine(&dir.0, SHARD, SHARDS, SHARD_LAYOUT, || {
-            Engine::with_memory_limit(Engine::MIN_MEMORY_LIMIT)
+        write(&dir.0, &mark(7, 2), &big);
+        let limit = Engine::MIN_MEMORY_LIMIT;
+        let recovered = recover_engine(&dir.0, SHARD, SHARDS, SHARD_LAYOUT, || {
+            Engine::with_memory_limit(limit)
         })
-        .unwrap_err();
-        assert_eq!(error.path(), dir.0.join(name));
-        assert!(error.to_string().contains("cannot load shard 1"), "{error}");
+        .unwrap();
+        let mut engine = recovered.store;
+        assert_eq!(recovered.snapshot.unwrap().loaded.keys, 64);
+        assert_eq!(engine.len(), 64);
+        assert!(64 * 512 * 1024 > limit);
+        for (key, value, _) in &big {
+            assert_eq!(engine.get(key, 0), Some(&value[..]));
+        }
     }
 
     #[test]

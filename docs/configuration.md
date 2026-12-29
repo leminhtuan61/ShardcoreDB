@@ -170,9 +170,10 @@ differently from one without `--peers`:
   three megabytes of every shard's share instead of one, counts every write as a new item
   (a write that replaces a value of the same size is refused on a full shard, too), and
   counts keys that have run out until they are removed. Deleting keys makes room at once.
-  What is in the log is always stored: after a restart with a smaller `--max-memory` the
-  shards hold what the logs say, beyond the limit, and take no write that needs room until
-  enough keys are gone. If a shard gets no memory at all for a write of its log, the
+  What is in the log is always stored, and so is a snapshot of it, at the start and when
+  another node sends one: after a restart with a smaller `--max-memory` the shards hold
+  what their snapshots and logs say, beyond the limit, and take no write that needs room
+  until enough keys are gone. If a shard gets no memory at all for a write of its log, the
   server stops with a message that names the shard.
 - **Every shard snapshots on its own**, into the same directory, as
   `snap-<log entry>-<term>.scdb`: when the segment of its log that it writes to has
