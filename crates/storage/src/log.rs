@@ -83,6 +83,16 @@
 //! be dropped without copying a byte. Each segment keeps the latest deadline
 //! ever written to it for this.
 //!
+//! # Beyond the limit
+//!
+//! [`Log::append`] refuses an item that the limit has no room for, unless
+//! the limit has been lifted ([`Log::lift_limit`]): then it opens a segment
+//! (or takes a heap block) that the limit does not allow. From then until
+//! the log is back under its limit, the survivor segment may be opened
+//! beyond the limit as well, so that the cleaner, which needs a segment to
+//! copy to, can go on and bring the log back down. What is left that cannot
+//! be exceeded is what a reference can address, and the allocator.
+//!
 //! The log belongs to one shard and one thread, so nothing here is locked or
 //! atomic.
 
@@ -268,12 +278,31 @@ pub(crate) struct Log {
     /// the log is out of segments: a large item can be refused while the
     /// log could still open a segment.
     starved: bool,
+    /// The limit is lifted: see [`lift_limit`](Self::lift_limit).
+    lifted: bool,
+    /// An append has taken memory that the limit did not allow. While set,
+    /// the survivor segment may be opened beyond the limit too. Cleared
+    /// when the limit is next lifted and the log is found back under what
+    /// the head may use; never set while the limit is not lifted.
+    exceeded: bool,
 
     large: Vec<Option<Box<[u8]>>>,
     /// Indices of vacant entries in `large`.
     large_vacant: Vec<u32>,
     large_bytes: usize,
     large_count: usize,
+
+    /// What tests have set up and what they count.
+    #[cfg(test)]
+    probe: Probe,
+}
+
+/// See [`Log::set_addressable`] and [`Log::exceeding`].
+#[cfg(test)]
+#[derive(Default)]
+struct Probe {
+    addressable: Option<usize>,
+    exceeding: u64,
 }
 
 impl Log {
@@ -307,10 +336,14 @@ impl Log {
             best: None,
             futile: false,
             starved: false,
+            lifted: false,
+            exceeded: false,
             large: Vec::new(),
             large_vacant: Vec::new(),
             large_bytes: 0,
             large_count: 0,
+            #[cfg(test)]
+            probe: Probe::default(),
         }
     }
 
@@ -348,6 +381,74 @@ impl Log {
         let result = self.append_to(target, key, value, deadline_ms);
         self.starved = result.is_err();
         result
+    }
+
+    /// Lifts the memory limit for the appends at the head that follow
+    /// (`true`), or puts it back (`false`). While it is lifted, an append
+    /// that the limit has no room for is not refused: it gets a new
+    /// segment, or a heap block for a large item, that the log may not
+    /// hold. The only [`StoreError::OutOfMemory`] left is then that the
+    /// allocator refuses, or that the segment table has as many segments
+    /// as a reference can address.
+    pub(crate) fn lift_limit(&mut self, lifted: bool) {
+        self.lifted = lifted;
+        if lifted && self.exceeded && self.has_room(0, 1) {
+            // Back under what the head may use since the log last went
+            // beyond the limit: the cleaner has its segment again.
+            self.exceeded = false;
+        }
+    }
+
+    /// `true` if the log holds memory that only an append with the limit
+    /// lifted could take: more than the limit less the segment kept for
+    /// the cleaner.
+    pub(crate) fn over_limit(&self) -> bool {
+        self.exceeded && !self.has_room(0, 1)
+    }
+
+    /// Called when the limit has no room for a large item: `true` if the
+    /// limit is lifted, and the item is to be stored all the same.
+    #[cold]
+    fn may_exceed(&mut self) -> bool {
+        if self.lifted {
+            self.exceeded = true;
+            #[cfg(test)]
+            {
+                self.probe.exceeding += 1;
+            }
+        }
+        self.lifted
+    }
+
+    /// Called when the limit has no room for a new segment: `true` if the
+    /// segment is to be opened all the same. For the head that is while
+    /// the limit is lifted. For the survivor segment it is from then until
+    /// the log is back under its limit: the segment kept for the cleaner
+    /// is in use, and without another the cleaner could not bring the log
+    /// back down. Never beyond what a reference can address.
+    #[cold]
+    fn may_exceed_with_segment(&mut self, target: Target) -> bool {
+        self.can_address_another()
+            && match target {
+                Target::Head => self.may_exceed(),
+                Target::Survivor => self.exceeded,
+            }
+    }
+
+    /// `true` if the segment table can take one more segment without
+    /// growing past what a reference can address.
+    fn can_address_another(&self) -> bool {
+        !self.vacant.is_empty() || self.segments.len() < self.addressable()
+    }
+
+    /// How many segments a reference can address: the segment table never
+    /// grows past this, whatever the limit.
+    fn addressable(&self) -> usize {
+        #[cfg(test)]
+        if let Some(segments) = self.probe.addressable {
+            return segments;
+        }
+        (ItemRef::LARGE >> self.shift) as usize
     }
 
     fn append_to(
@@ -478,7 +579,7 @@ impl Log {
             Target::Head => 1,
             Target::Survivor => 0,
         };
-        if !self.has_room(self.segment_size, reserve) {
+        if !self.has_room(self.segment_size, reserve) && !self.may_exceed_with_segment(target) {
             return Err(StoreError::OutOfMemory);
         }
         let mem = match self.spare.take() {
@@ -566,7 +667,7 @@ impl Log {
     ) -> Result<ItemRef, StoreError> {
         // Large items count towards what the log may hold like segments do,
         // and leave the cleaner its segment.
-        if !self.has_room(size, 1) {
+        if !self.has_room(size, 1) && !self.may_exceed() {
             return Err(StoreError::OutOfMemory);
         }
         let mut block = Vec::new();
@@ -899,6 +1000,41 @@ impl Log {
         }
     }
 
+    /// How many more bytes of items the log is sure to take under its
+    /// limit, in the unit of [`need`](Self::need); see
+    /// [`Engine::free_bytes`](crate::Engine::free_bytes), which also says
+    /// why this is a lower bound.
+    pub(crate) fn free_bytes(&self) -> usize {
+        // Kept back: the segment of the cleaner and the two open segments,
+        // of which nothing is known to be usable by the next item.
+        let usable = (self.max_segments - 3) * self.segment_size;
+        usable.saturating_sub(self.large_bytes + self.need(self.live))
+    }
+
+    /// What `size` bytes of items take from [`free_bytes`](Self::free_bytes):
+    /// their share of segments in which just under one item's worth
+    /// (`max_item - 1` bytes) is dead or unwritten, which is as empty as
+    /// the cleaner can leave a segment. That is `size * segment_size /
+    /// (segment_size - max_item + 1)`, rounded up.
+    pub(crate) fn need(&self, size: usize) -> usize {
+        let lost = self.max_item - 1;
+        size + (size * lost).div_ceil(self.segment_size - lost)
+    }
+
+    /// Makes the cleaner's next search for a segment start from the
+    /// beginning of the table, with nothing remembered from an earlier one:
+    /// neither a candidate nor that there was none. A search that is spread
+    /// over several calls can end without a candidate although a segment it
+    /// had already looked at has since become one. Does nothing while a
+    /// segment is being cleaned.
+    pub(crate) fn search_afresh(&mut self) {
+        if self.victim == NONE {
+            self.scan_next = 0;
+            self.best = None;
+            self.futile = false;
+        }
+    }
+
     /// Bytes held by the segments (including the spare one) and the table
     /// that describes them.
     pub(crate) fn segment_bytes(&self) -> usize {
@@ -921,6 +1057,20 @@ impl Log {
     /// Segments that hold memory, not counting the spare one.
     pub(crate) fn held_segments(&self) -> usize {
         self.held
+    }
+
+    /// Lowers what a reference can address to `segments`, so that a test can
+    /// reach the point where the segment table cannot grow.
+    pub(crate) fn set_addressable(&mut self, segments: usize) {
+        assert!(segments >= self.segments.len() && segments >= 4);
+        self.probe.addressable = Some(segments);
+        self.max_segments = self.max_segments.min(segments);
+    }
+
+    /// Number of appends that the limit had no room for and that were
+    /// made with the limit lifted.
+    pub(crate) fn exceeding(&self) -> u64 {
+        self.probe.exceeding
     }
 
     /// The live bytes of every segment that holds memory.
@@ -984,8 +1134,11 @@ impl Log {
         assert_eq!(closed_used, self.closed_used);
         assert_eq!(self.vacant.len() + held, self.segments.len());
         assert!(
-            held * self.segment_size + self.large_bytes <= self.max_segments * self.segment_size
+            self.exceeded
+                || held * self.segment_size + self.large_bytes
+                    <= self.max_segments * self.segment_size
         );
+        assert!(self.segments.len() <= self.addressable());
 
         let mut live = vec![0usize; self.segments.len()];
         let mut seen = std::collections::HashSet::new();
