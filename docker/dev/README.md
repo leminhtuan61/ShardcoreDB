@@ -78,10 +78,10 @@ The test program is
   the run with a report of the pipeline and both servers' replies.
 - With `REPLICATED=1` ShardcoreDB is built with the feature `replication` and runs as a
   single replicated node, on a data directory that is removed afterwards. Such a node
-  answers `DBSIZE` from what its shards hold when the command arrives, without the writes
-  before it in the pipeline (they wait for the log) and with keys that have run out and
-  are not removed yet; its `DBSIZE` replies are counted with the replies above and not
-  compared. Every other reply is compared as usual.
+  answers `DBSIZE` behind the writes before it in the pipeline, as Redis does, but a read
+  removes no key there: a key that has run out is counted until a write names it or the
+  server removes it. Its `DBSIZE` replies are compared when no key can be in that state,
+  and counted with the replies above otherwise. Every other reply is compared as usual.
 
 After the totals the summary has three parts:
 
