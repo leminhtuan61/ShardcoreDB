@@ -106,8 +106,7 @@ use std::sync::Arc;
 
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
 use shardcoredb_storage::{
-    ApplyError, CleanerStats, HashMapStore, KeyExpiry, LogStats, SetExpiry, SetOptions, SetOutcome,
-    ShardStore, StoreError, Sweep,
+    CleanerStats, HashMapStore, KeyExpiry, LogStats, SetExpiry, ShardStore, Sweep,
 };
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -253,28 +252,19 @@ pub trait ServerStore: ShardStore {
     /// expired; see [`peek`](Self::peek).
     fn peek_expiry(&self, key: &[u8], now_ms: u64) -> KeyExpiry;
 
-    /// [`set`](ShardStore::set) for a write of a committed log entry,
-    /// which is not refused for the memory limit: every copy of the shard
-    /// stores it. Called after `set` has failed for want of memory.
-    fn apply_set(
-        &mut self,
-        key: &[u8],
-        value: &[u8],
-        options: SetOptions,
-        now_ms: u64,
-    ) -> Result<SetOutcome, ApplyError> {
-        self.set(key, value, options, now_ms).map_err(exhausted)
-    }
+    /// From now on the writes are those of committed log entries: none is
+    /// refused for the memory limit, because every copy of the shard has
+    /// to store it. A store with a limit makes room for such a write or
+    /// goes beyond the limit. Whether the shard has room is asked before
+    /// a write is put into the log, with [`free_bytes`](Self::free_bytes).
+    fn apply_writes(&mut self) {}
 
-    /// [`set_expiry`](ShardStore::set_expiry) for a write of a committed
-    /// log entry; see [`apply_set`](Self::apply_set).
-    fn apply_set_expiry(
-        &mut self,
-        key: &[u8],
-        expiry: SetExpiry,
-        now_ms: u64,
-    ) -> Result<bool, ApplyError> {
-        self.set_expiry(key, expiry, now_ms).map_err(exhausted)
+    /// `true` once a write that had to be stored
+    /// ([`apply_writes`](Self::apply_writes)) could not be, because there
+    /// is no memory to be had at all. The shard then lacks a write of its
+    /// log and must not go on.
+    fn exhausted(&self) -> bool {
+        false
     }
 
     /// A lower bound on the bytes the store can still take: writes whose
@@ -296,15 +286,6 @@ pub trait ServerStore: ShardStore {
     fn set_expiry_need(&self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> usize {
         let _ = (key, expiry, now_ms);
         0
-    }
-}
-
-/// The error of a write that had to be stored and was refused.
-fn exhausted(error: StoreError) -> ApplyError {
-    match error {
-        StoreError::KeyTooLong => ApplyError::KeyTooLong,
-        StoreError::ValueTooLong => ApplyError::ValueTooLong,
-        StoreError::OutOfMemory => ApplyError::Exhausted,
     }
 }
 
@@ -341,25 +322,6 @@ impl ServerStore for shardcoredb_storage::Engine {
 
     fn peek_expiry(&self, key: &[u8], now_ms: u64) -> KeyExpiry {
         shardcoredb_storage::Engine::peek_expiry(self, key, now_ms)
-    }
-
-    fn apply_set(
-        &mut self,
-        key: &[u8],
-        value: &[u8],
-        options: SetOptions,
-        now_ms: u64,
-    ) -> Result<SetOutcome, ApplyError> {
-        shardcoredb_storage::Engine::apply_set(self, key, value, options, now_ms, |_| {})
-    }
-
-    fn apply_set_expiry(
-        &mut self,
-        key: &[u8],
-        expiry: SetExpiry,
-        now_ms: u64,
-    ) -> Result<bool, ApplyError> {
-        shardcoredb_storage::Engine::apply_set_expiry(self, key, expiry, now_ms, |_| {})
     }
 
     fn free_bytes(&self) -> usize {
@@ -2999,7 +2961,7 @@ mod tests {
     pub(super) struct Recording {
         store: HashMapStore,
         hints: std::cell::RefCell<Vec<String>>,
-        /// The store has no memory for another value.
+        /// The store has had no memory for a value it had to store.
         pub(super) exhausted: bool,
     }
 
@@ -3028,9 +2990,6 @@ mod tests {
             options: shardcoredb_storage::SetOptions,
             now_ms: u64,
         ) -> Result<shardcoredb_storage::SetOutcome, shardcoredb_storage::StoreError> {
-            if self.exhausted {
-                return Err(shardcoredb_storage::StoreError::OutOfMemory);
-            }
             self.store.set(key, value, options, now_ms)
         }
         fn del(&mut self, key: &[u8], now_ms: u64) -> bool {
@@ -3064,6 +3023,9 @@ mod tests {
         }
         fn peek_expiry(&self, key: &[u8], now_ms: u64) -> shardcoredb_storage::KeyExpiry {
             self.store.peek_expiry(key, now_ms)
+        }
+        fn exhausted(&self) -> bool {
+            self.exhausted
         }
     }
 

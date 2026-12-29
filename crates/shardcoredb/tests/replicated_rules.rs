@@ -8,6 +8,10 @@
 //! way a server starts from its log files: that copy executes the same
 //! entries, on a store of its own, at another moment and with its own
 //! sweeps and cleaner steps in between.
+//!
+//! The store of a server thread needs io_uring, so the store here is the
+//! storage engine behind [`Store`], which does what that one does for a
+//! write of the log: it is stored whatever the memory limit says.
 
 #![cfg(feature = "replication")]
 
@@ -15,20 +19,134 @@ mod common;
 
 use common::script::Rng;
 use shardcoredb::dispatch::replicated::{TIME_LAG_MS, Waiting};
-use shardcoredb::dispatch::{Dispatcher, shard_of};
+use shardcoredb::dispatch::{Dispatcher, ServerStore, shard_of};
 use shardcoredb::replies::ReplyQueue;
 use shardcoredb_replication::group::silent;
 use shardcoredb_replication::node::{NodeConfig, NodeView, ShardStatus};
 use shardcoredb_replication::shard::{Output, Shard, ShardConfig};
 use shardcoredb_resp::{Parsed, Parser, encode};
-use shardcoredb_storage::{Engine, KeyExpiry, ShardStore};
+use shardcoredb_storage::{
+    ApplyError, Engine, KeyExpiry, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
+};
 
 const START_MS: u64 = 1_700_000_000_000;
 const MIB: usize = 1 << 20;
 const OOM: &str = "-OOM the shard is out of memory\r\n";
 
+/// The storage engine as the store of a replicated shard.
+struct Store {
+    engine: Engine,
+    /// The writes are those of a log.
+    applies: bool,
+    exhausted: bool,
+}
+
+impl Store {
+    fn applied<T>(&mut self, result: Result<T, ApplyError>) -> Result<T, StoreError> {
+        result.map_err(|error| match error {
+            ApplyError::KeyTooLong => StoreError::KeyTooLong,
+            ApplyError::ValueTooLong => StoreError::ValueTooLong,
+            ApplyError::Exhausted => {
+                self.exhausted = true;
+                StoreError::OutOfMemory
+            }
+        })
+    }
+}
+
+impl ShardStore for Store {
+    fn get(&mut self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
+        self.engine.get(key, now_ms)
+    }
+
+    fn set(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        options: SetOptions,
+        now_ms: u64,
+    ) -> Result<SetOutcome, StoreError> {
+        match self.engine.set(key, value, options, now_ms) {
+            Err(StoreError::OutOfMemory) if self.applies => {
+                let applied = self.engine.apply_set(key, value, options, now_ms, |_| {});
+                self.applied(applied)
+            }
+            result => result,
+        }
+    }
+
+    fn del(&mut self, key: &[u8], now_ms: u64) -> bool {
+        self.engine.del(key, now_ms)
+    }
+
+    fn expiry(&mut self, key: &[u8], now_ms: u64) -> KeyExpiry {
+        self.engine.expiry(key, now_ms)
+    }
+
+    fn set_expiry(
+        &mut self,
+        key: &[u8],
+        expiry: SetExpiry,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        match self.engine.set_expiry(key, expiry, now_ms) {
+            Err(StoreError::OutOfMemory) if self.applies => {
+                let applied = self.engine.apply_set_expiry(key, expiry, now_ms, |_| {});
+                self.applied(applied)
+            }
+            result => result,
+        }
+    }
+
+    fn sweep(&mut self, budget: usize, now_ms: u64) -> Sweep {
+        self.engine.sweep(budget, now_ms)
+    }
+
+    fn expiring(&self) -> usize {
+        self.engine.expiring()
+    }
+
+    fn len(&self) -> usize {
+        self.engine.len()
+    }
+}
+
+impl ServerStore for Store {
+    fn clean(&mut self, budget: usize, now_ms: u64) -> bool {
+        self.engine.clean(budget, now_ms).pending
+    }
+
+    fn peek(&self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
+        self.engine.peek(key, now_ms)
+    }
+
+    fn peek_expiry(&self, key: &[u8], now_ms: u64) -> KeyExpiry {
+        self.engine.peek_expiry(key, now_ms)
+    }
+
+    fn apply_writes(&mut self) {
+        self.applies = true;
+    }
+
+    fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    fn free_bytes(&self) -> usize {
+        self.engine.free_bytes()
+    }
+
+    fn set_need(&self, key_len: usize, value_len: usize, expiry: SetExpiry) -> usize {
+        self.engine.set_need(key_len, value_len, expiry)
+    }
+
+    fn set_expiry_need(&self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> usize {
+        self.engine.set_expiry_need(key, expiry, now_ms)
+    }
+}
+
 struct Thread {
-    dispatcher: Dispatcher<Engine>,
+    dispatcher: Dispatcher<Store>,
     out: Output<Waiting>,
     /// The file of the shard's log: everything the member wanted in it.
     log: Vec<u8>,
@@ -62,8 +180,14 @@ impl Thread {
         log.extend_from_slice(&start.write);
         assert_eq!(log.len() as u64, start.end);
         replica.wal_synced(start.segment, start.end);
-        let mut dispatcher = Dispatcher::new(shard, shards, engine);
+        let store = Store {
+            engine,
+            applies: false,
+            exhausted: false,
+        };
+        let mut dispatcher = Dispatcher::new(shard, shards, store);
         dispatcher.replicate(replica);
+        assert!(dispatcher.store().applies);
         Self {
             dispatcher,
             out: Output::new(),
@@ -72,7 +196,7 @@ impl Thread {
     }
 
     fn engine(&self) -> &Engine {
-        self.dispatcher.store()
+        &self.dispatcher.store().engine
     }
 
     fn applied_time(&self) -> u64 {

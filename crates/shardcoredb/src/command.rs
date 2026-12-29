@@ -39,12 +39,13 @@
 //! * a read removes nothing ([`Engine::read`]): whether an expired key is
 //!   still there would otherwise depend on which copy was asked;
 //! * a write of a committed entry is stored whatever the memory limit says
-//!   ([`Engine::apply_writes`]): the limit is checked before the write is
-//!   put into the log, with [`Engine::write_need`], and never afterwards.
+//!   (the store sees to that, [`ServerStore::apply_writes`]): the limit is
+//!   checked before the write is put into the log, with
+//!   [`Engine::write_need`], and never afterwards.
 
 use shardcoredb_resp::{Request, encode};
 use shardcoredb_storage::{
-    ApplyError, KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, StoreError, Sweep,
+    KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, StoreError, Sweep,
 };
 
 use crate::dispatch::ServerStore;
@@ -228,10 +229,6 @@ impl Command {
 pub struct Engine<S> {
     store: S,
     now_ms: u64,
-    /// See [`apply_writes`](Self::apply_writes).
-    applies: bool,
-    /// See [`exhausted`](Self::exhausted).
-    exhausted: bool,
 }
 
 /// The longest value a counter command stores: `i64::MIN` in decimal.
@@ -240,70 +237,7 @@ const MAX_INTEGER_LEN: usize = 20;
 
 impl<S: ServerStore> Engine<S> {
     pub fn new(store: S) -> Self {
-        Self {
-            store,
-            now_ms: 0,
-            applies: false,
-            exhausted: false,
-        }
-    }
-
-    /// From now on the writes executed are those of committed log entries:
-    /// none is refused for the memory limit, because every copy of the
-    /// shard has to store it ([`ServerStore::apply_set`]). Whether the
-    /// shard has room is asked before a write is put into the log; see
-    /// [`write_need`](Self::write_need).
-    pub fn apply_writes(&mut self) {
-        self.applies = true;
-    }
-
-    /// `true` once a write that had to be stored could not be, because
-    /// there is no memory to be had at all ([`ApplyError::Exhausted`]).
-    /// The shard then lacks a write of its log and must not go on.
-    pub fn exhausted(&self) -> bool {
-        self.exhausted
-    }
-
-    /// Stores a value. Only where a store without a memory limit would
-    /// fail does this fail on a shard that applies its log.
-    #[inline]
-    fn put(
-        &mut self,
-        key: &[u8],
-        value: &[u8],
-        options: SetOptions,
-    ) -> Result<SetOutcome, StoreError> {
-        match self.store.set(key, value, options, self.now_ms) {
-            Err(StoreError::OutOfMemory) if self.applies => {
-                let applied = self.store.apply_set(key, value, options, self.now_ms);
-                self.applied(applied)
-            }
-            result => result,
-        }
-    }
-
-    /// Sets or drops a deadline; see [`put`](Self::put).
-    #[inline]
-    fn put_expiry(&mut self, key: &[u8], expiry: SetExpiry) -> Result<bool, StoreError> {
-        match self.store.set_expiry(key, expiry, self.now_ms) {
-            Err(StoreError::OutOfMemory) if self.applies => {
-                let applied = self.store.apply_set_expiry(key, expiry, self.now_ms);
-                self.applied(applied)
-            }
-            result => result,
-        }
-    }
-
-    #[cold]
-    fn applied<T>(&mut self, result: Result<T, ApplyError>) -> Result<T, StoreError> {
-        result.map_err(|error| match error {
-            ApplyError::KeyTooLong => StoreError::KeyTooLong,
-            ApplyError::ValueTooLong => StoreError::ValueTooLong,
-            ApplyError::Exhausted => {
-                self.exhausted = true;
-                StoreError::OutOfMemory
-            }
-        })
+        Self { store, now_ms: 0 }
     }
 
     /// Executes a read (`GET`, `MGET`, `EXISTS`, `TTL`, `PTTL`) and
@@ -543,7 +477,7 @@ impl<S: ServerStore> Engine<S> {
                 if !matches!(self.store.expiry(arg(1), self.now_ms), KeyExpiry::At(_)) {
                     return encode::integer(out, 0);
                 }
-                match self.put_expiry(arg(1), SetExpiry::Never) {
+                match self.store.set_expiry(arg(1), SetExpiry::Never, self.now_ms) {
                     Ok(had_deadline) => encode::integer(out, i64::from(had_deadline)),
                     Err(error) => store_error(out, error),
                 }
@@ -571,7 +505,7 @@ impl<S: ServerStore> Engine<S> {
     }
 
     fn store_value(&mut self, key: &[u8], value: &[u8], options: SetOptions, out: &mut Vec<u8>) {
-        match self.put(key, value, options) {
+        match self.store.set(key, value, options, self.now_ms) {
             Ok(SetOutcome::Stored) => encode::simple_string(out, "OK"),
             Ok(SetOutcome::ConditionNotMet) => encode::null(out),
             Err(error) => store_error(out, error),
@@ -676,7 +610,9 @@ impl<S: ServerStore> Engine<S> {
     /// Stores `value` at `key` without a deadline, whatever was there: one
     /// pair of an `MSET`.
     pub fn mset_pair(&mut self, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
-        self.put(key, value, SetOptions::new()).map(|_| ())
+        self.store
+            .set(key, value, SetOptions::new(), self.now_ms)
+            .map(|_| ())
     }
 
     /// `true` if `key` exists. This is one key's share of an `EXISTS`.
@@ -711,7 +647,10 @@ impl<S: ServerStore> Engine<S> {
             condition: SetCondition::Always,
             expiry: SetExpiry::Keep,
         };
-        match self.put(key, sum.to_string().as_bytes(), keep) {
+        match self
+            .store
+            .set(key, sum.to_string().as_bytes(), keep, self.now_ms)
+        {
             Ok(_) => encode::integer(out, sum),
             Err(error) => store_error(out, error),
         }
@@ -787,7 +726,10 @@ impl<S: ServerStore> Engine<S> {
         }
         match u64::try_from(when) {
             Ok(deadline) if when > self.now() => {
-                if let Err(error) = self.put_expiry(key, SetExpiry::At(deadline)) {
+                if let Err(error) = self
+                    .store
+                    .set_expiry(key, SetExpiry::At(deadline), self.now_ms)
+                {
                     return store_error(out, error);
                 }
             }

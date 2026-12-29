@@ -95,7 +95,7 @@
 //!   and the log never sees the write. A write that stores nothing (`DEL`)
 //!   is always taken.
 //! * A write of the log is stored whatever the limit says
-//!   ([`Engine::apply_writes`]). The store makes room with its cleaner and,
+//!   ([`ServerStore::apply_writes`]). The store makes room with its cleaner and,
 //!   if a member has none left, goes beyond its limit: a member that did
 //!   not take the write itself may hold more garbage than the leader did.
 //!   Only if there is no memory to be had at all does the member stop
@@ -518,7 +518,7 @@ impl<S: ServerStore> Dispatcher<S> {
             reserved: 0,
             largest: 0,
         }));
-        self.engine.apply_writes();
+        self.engine.store_mut().apply_writes();
     }
 
     /// The time the shard's log has been applied up to, by which its keys
@@ -945,7 +945,7 @@ impl<S: ServerStore> Dispatcher<S> {
         let mut finished = state.replica.finish(now_ms, out).map_err(Stop::Log);
         if finished.is_ok() {
             self.run(&mut state, now_ms, out, &mut deliver);
-            if self.engine.exhausted() {
+            if self.engine.store().exhausted() {
                 finished = Err(Stop::Memory);
             }
         }
