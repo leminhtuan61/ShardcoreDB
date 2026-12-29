@@ -21,7 +21,7 @@
 //!   20   4  format version of the snapshots the node writes
 //!   24   8  cluster
 //!   32   8  node
-//!   40   8  seed of the hash that assigns keys to shards
+//!   40   8  identifier of the rule that assigns keys to shards
 //!   48   8  memory limit of the node in bytes
 //!   56   8  checksum of bytes 0..56
 //! ```
@@ -81,7 +81,7 @@
 //!     node: 1,
 //!     thread: 2,
 //!     threads: 4,
-//!     hash_seed: 0x5eed,
+//!     shard_layout: 0x5eed,
 //!     snapshot_format: 1,
 //!     max_memory: 1 << 30,
 //! };
@@ -145,8 +145,11 @@ pub struct Hello {
     pub thread: u32,
     /// The number of threads, and so of shards, of the node.
     pub threads: u32,
-    /// The seed of the hash that assigns keys to shards.
-    pub hash_seed: u64,
+    /// Identifies the rule that assigns keys to shards: the hash, its
+    /// seed and whatever else decides the shard of a key (the server's
+    /// hash tags). The value the server writes into its snapshots for the
+    /// same purpose.
+    pub shard_layout: u64,
     /// The format version of the snapshots the node writes and reads.
     pub snapshot_format: u32,
     /// The memory limit of the node in bytes. Not compared by
@@ -234,11 +237,11 @@ pub enum Mismatch {
         /// The thread at the other end.
         theirs: u32,
     },
-    /// The nodes assign keys to shards with different hash seeds.
-    HashSeed {
-        /// The seed of this node.
+    /// The nodes assign keys to shards by different rules.
+    ShardLayout {
+        /// The identifier of the rule of this node.
         ours: u64,
-        /// The seed of the other node.
+        /// The identifier of the rule of the other node.
         theirs: u64,
     },
     /// The nodes write snapshots in different formats, so one could not
@@ -269,9 +272,9 @@ impl std::fmt::Display for Mismatch {
                 f,
                 "the connection reached thread {theirs} of the peer from thread {ours}"
             ),
-            Self::HashSeed { ours, theirs } => write!(
+            Self::ShardLayout { ours, theirs } => write!(
                 f,
-                "the peer assigns keys to shards with hash seed {theirs:#x}, this server with \
+                "the peer assigns keys to shards by rule {theirs:#x}, this server by \
                  {ours:#x}"
             ),
             Self::SnapshotFormat { ours, theirs } => write!(
@@ -308,7 +311,7 @@ impl Hello {
         out.extend_from_slice(&self.snapshot_format.to_le_bytes());
         out.extend_from_slice(&self.cluster.to_le_bytes());
         out.extend_from_slice(&self.node.to_le_bytes());
-        out.extend_from_slice(&self.hash_seed.to_le_bytes());
+        out.extend_from_slice(&self.shard_layout.to_le_bytes());
         out.extend_from_slice(&self.max_memory.to_le_bytes());
         let checksum = xxh3_64(&out[start..]);
         out.extend_from_slice(&checksum.to_le_bytes());
@@ -345,7 +348,7 @@ impl Hello {
             snapshot_format: u32_at(hello, 20),
             cluster: u64_at(hello, 24),
             node: u64_at(hello, 32),
-            hash_seed: u64_at(hello, 40),
+            shard_layout: u64_at(hello, 40),
             max_memory: u64_at(hello, 48),
         };
         if hello.node == 0 {
@@ -401,10 +404,10 @@ impl Hello {
                 theirs: theirs.thread,
             });
         }
-        if theirs.hash_seed != self.hash_seed {
-            return Err(Mismatch::HashSeed {
-                ours: self.hash_seed,
-                theirs: theirs.hash_seed,
+        if theirs.shard_layout != self.shard_layout {
+            return Err(Mismatch::ShardLayout {
+                ours: self.shard_layout,
+                theirs: theirs.shard_layout,
             });
         }
         if theirs.snapshot_format != self.snapshot_format {
