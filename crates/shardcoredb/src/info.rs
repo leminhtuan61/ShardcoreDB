@@ -64,6 +64,17 @@ pub struct ShardStats {
     pub cleaner_copied_bytes: u64,
     /// Expired keys the cleaner has removed instead of copying them.
     pub cleaner_expired_keys: u64,
+    /// Keys of the shard copied to the other threads as hot keys.
+    pub hot_keys: u64,
+    /// Copies of other shards' hot keys the thread holds, and their bytes
+    /// (keys and values).
+    pub hot_copies: u64,
+    pub hot_copy_bytes: u64,
+    /// Reads answered from a copy, since the server started.
+    pub hot_hits: u64,
+    /// Writes to copied keys, each held until every copy had the result,
+    /// since the server started.
+    pub hot_writes: u64,
 }
 
 impl ShardStats {
@@ -83,6 +94,11 @@ impl ShardStats {
         self.cleaner_copied_items += other.cleaner_copied_items;
         self.cleaner_copied_bytes += other.cleaner_copied_bytes;
         self.cleaner_expired_keys += other.cleaner_expired_keys;
+        self.hot_keys += other.hot_keys;
+        self.hot_copies += other.hot_copies;
+        self.hot_copy_bytes += other.hot_copy_bytes;
+        self.hot_hits += other.hot_hits;
+        self.hot_writes += other.hot_writes;
     }
 }
 
@@ -485,11 +501,21 @@ impl StatsReply {
                          log_cleaner_segments:{}\r\n\
                          log_cleaner_copied_items:{}\r\n\
                          log_cleaner_copied_bytes:{}\r\n\
-                         log_cleaner_expired_keys:{}\r\n",
+                         log_cleaner_expired_keys:{}\r\n\
+                         hotkeys_copied:{}\r\n\
+                         hotkeys_copies:{}\r\n\
+                         hotkeys_copy_bytes:{}\r\n\
+                         hotkeys_copy_hits:{}\r\n\
+                         hotkeys_held_writes:{}\r\n",
                         total.cleaner_segments,
                         total.cleaner_copied_items,
                         total.cleaner_copied_bytes,
-                        total.cleaner_expired_keys
+                        total.cleaner_expired_keys,
+                        total.hot_keys,
+                        total.hot_copies,
+                        total.hot_copy_bytes,
+                        total.hot_hits,
+                        total.hot_writes
                     );
                 }
                 Section::Keyspace => {
@@ -553,6 +579,11 @@ mod tests {
         cleaner_copied_items: 6_000,
         cleaner_copied_bytes: 600_000,
         cleaner_expired_keys: 12,
+        hot_keys: 2,
+        hot_copies: 6,
+        hot_copy_bytes: 300,
+        hot_hits: 77,
+        hot_writes: 5,
     };
 
     #[test]
@@ -612,6 +643,11 @@ mod tests {
             "log_cleaner_copied_items:6000",
             "log_cleaner_copied_bytes:600000",
             "log_cleaner_expired_keys:12",
+            "hotkeys_copied:2",
+            "hotkeys_copies:6",
+            "hotkeys_copy_bytes:300",
+            "hotkeys_copy_hits:77",
+            "hotkeys_held_writes:5",
             "# Keyspace",
             "db0:keys=1500,expires=20,avg_ttl=0",
         ] {

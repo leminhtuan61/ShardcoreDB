@@ -79,6 +79,9 @@ pub struct Config {
     /// 0 means no limit. Every shard gets an equal share. See
     /// [`MIN_MEMORY_PER_THREAD`].
     pub max_memory: usize,
+    /// Copy the keys that are read far more than others to every thread
+    /// (see [`crate::hot`]).
+    pub hot_keys: bool,
 }
 
 /// The smallest share of [`Config::max_memory`] a shard can work with.
@@ -99,6 +102,7 @@ impl Default for Config {
             output_buffer_limit: OutputLimits::DEFAULT_SOFT,
             output_buffer_hard_limit: OutputLimits::DEFAULT_HARD,
             max_memory: 0,
+            hot_keys: true,
         }
     }
 }

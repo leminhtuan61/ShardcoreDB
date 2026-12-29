@@ -449,7 +449,7 @@ pub struct LastIncluded {
 
 impl LastIncluded {
     /// What is wrong with the membership, if anything.
-    fn check_members(&self) -> Result<(), String> {
+    pub(crate) fn check_members(&self) -> Result<(), String> {
         if self.voters.is_empty() {
             return Err("the membership has no voters".to_owned());
         }
