@@ -29,6 +29,15 @@ across a restart: acknowledged writes survive `SIGKILL` under load, a log cut at
 its last record loses that record only, a log damaged in a part that had been synced is
 refused with the file and the offset, a log that cannot be written stops the server, and
 a data directory of other settings is refused.
+`crates/shardcoredb/tests/replicated_rules.rs` holds the tests of what keeps the copies of a
+replicated shard the same, without threads or I/O and on every platform: a shard with a
+memory limit takes random commands, and copies started from its log, with other expiry
+sweeps and cleaner steps between the entries and a later clock, hold the same; reads remove
+nothing; an idle shard still loses its expired keys; a write without room is refused before
+it is logged, counting the writes that are on their way; and a write of the log is stored
+beyond the limit. `crates/shardcoredb/tests/memory_limit.rs` runs the last three against a
+real node as well, across restarts. `REPLICATED=1 docker/dev/redis-diff.sh` compares the
+replies of a single replicated node with those of Redis.
 
 `crates/shardcoredb/tests/replicated_cluster.rs` starts three server processes on one host
 as one cluster: what was written on the leader is there on the node that leads after the
@@ -37,7 +46,9 @@ killing the node that never was down), a node that does not lead answers `-READO
 the leader's id and one that knows no leader `-TRYAGAIN`, for a command on several shards
 as a whole, `HELLO` and `INFO replication` say what the node is, and a node started with
 another `--threads` or `--cluster-id` stops with both values in its message while the
-others go on. `make check-linux` also runs a go-redis client against three nodes whose
+others go on, keys with a deadline go on every node of a cluster that gets no commands and
+are gone on the node that leads next, and a full leader answers `-OOM` while the node that
+leads after it holds every acknowledged write and is as full. `make check-linux` also runs a go-redis client against three nodes whose
 leader it kills (`crates/shardcoredb/tests/clients/run.sh --cluster`). The
 [linearizability test](../linearizability/README.md) runs against three real nodes with
 `-nodes 3`; it is not part of `make check`.

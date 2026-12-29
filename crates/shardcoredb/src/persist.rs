@@ -96,8 +96,8 @@ use std::time::{Duration, Instant};
 
 use io_uring::{IoUring, squeue};
 use shardcoredb_storage::{
-    CleanerStats, Engine, KeyExpiry, LogStats, SetExpiry, SetOptions, SetOutcome, ShardStore,
-    SnapshotProgress, StoreError, Sweep,
+    ApplyError, CleanerStats, Engine, KeyExpiry, LogStats, SetExpiry, SetOptions, SetOutcome,
+    ShardStore, SnapshotProgress, StoreError, Sweep,
 };
 
 use crate::dispatch::{FinishedSave, SHARD_LAYOUT, ServerStore, ShardOutcome};
@@ -288,6 +288,11 @@ pub(crate) struct Shard {
     /// What a shard that snapshots on its own keeps for that; `None` on a
     /// server that stands alone.
     own: Option<replicated::Own>,
+    /// The writes are those of a replicated log: none is refused for the
+    /// memory limit ([`ServerStore::apply_writes`]).
+    applies: bool,
+    /// Such a write could not be stored at all.
+    exhausted: bool,
     /// The files of the shard's log, if the shard is replicated. Boxed:
     /// its request in the kernel points into it.
     #[cfg(feature = "replication")]
@@ -321,6 +326,8 @@ impl Shard {
             waits: 0,
             idle: false,
             own: None,
+            applies: false,
+            exhausted: false,
             #[cfg(feature = "replication")]
             wal: None,
         }
@@ -695,6 +702,44 @@ impl Shard {
         }
     }
 
+    /// The result of a write of a replicated log, which was not refused
+    /// for the memory limit, as the result of a write: if there was no
+    /// memory to be had at all, the shard remembers that it lacks a write.
+    #[cold]
+    fn applied<T>(&mut self, result: Result<T, ApplyError>) -> Result<T, StoreError> {
+        result.map_err(|error| match error {
+            ApplyError::KeyTooLong => StoreError::KeyTooLong,
+            ApplyError::ValueTooLong => StoreError::ValueTooLong,
+            ApplyError::Exhausted => {
+                self.exhausted = true;
+                StoreError::OutOfMemory
+            }
+        })
+    }
+
+    /// Runs `write`, a write of the engine that is not refused for the
+    /// memory limit and makes room with the cleaner first. A step of the
+    /// cleaner can copy keys for a snapshot in progress, so before each
+    /// the snapshot's buffer is bounded as before any operation
+    /// ([`relieve`](Self::relieve)).
+    #[cold]
+    fn beyond_limit<T>(
+        &mut self,
+        write: impl FnOnce(&mut Engine, &mut dyn FnMut(&mut Engine)) -> T,
+    ) -> T {
+        // Relieving needs the whole shard, with its engine in its place;
+        // the write holds the engine. It is taken out for the write and
+        // put back for every relief.
+        let mut engine = std::mem::take(&mut self.engine);
+        let result = write(&mut engine, &mut |engine| {
+            std::mem::swap(engine, &mut self.engine);
+            self.relieve();
+            std::mem::swap(engine, &mut self.engine);
+        });
+        self.engine = engine;
+        result
+    }
+
     /// Tells the shard how the last iteration of the event loop went: it
     /// slept until something happened, and it found completions to handle
     /// (`work`) or not. A thread that slept and woke up to nothing is idle,
@@ -994,6 +1039,12 @@ impl ShardStore for Shard {
         loop {
             self.relieve();
             match self.engine.set(key, value, options, now_ms) {
+                Err(StoreError::OutOfMemory) if self.applies => {
+                    let applied = self.beyond_limit(|engine, relieve| {
+                        engine.apply_set(key, value, options, now_ms, relieve)
+                    });
+                    return self.applied(applied);
+                }
                 Err(StoreError::OutOfMemory) if self.make_room(now_ms) => {}
                 result => return result,
             }
@@ -1019,6 +1070,12 @@ impl ShardStore for Shard {
         loop {
             self.relieve();
             match self.engine.set_expiry(key, expiry, now_ms) {
+                Err(StoreError::OutOfMemory) if self.applies => {
+                    let applied = self.beyond_limit(|engine, relieve| {
+                        engine.apply_set_expiry(key, expiry, now_ms, relieve)
+                    });
+                    return self.applied(applied);
+                }
                 Err(StoreError::OutOfMemory) if self.make_room(now_ms) => {}
                 result => return result,
             }
@@ -1070,6 +1127,35 @@ impl ServerStore for Shard {
     fn clean(&mut self, budget: usize, now_ms: u64) -> bool {
         self.relieve();
         self.engine.clean(budget, now_ms).pending
+    }
+
+    // A read that changes nothing copies nothing for a snapshot.
+    fn peek(&self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
+        self.engine.peek(key, now_ms)
+    }
+
+    fn peek_expiry(&self, key: &[u8], now_ms: u64) -> KeyExpiry {
+        self.engine.peek_expiry(key, now_ms)
+    }
+
+    fn apply_writes(&mut self) {
+        self.applies = true;
+    }
+
+    fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    fn free_bytes(&self) -> usize {
+        self.engine.free_bytes()
+    }
+
+    fn set_need(&self, key_len: usize, value_len: usize, expiry: SetExpiry) -> usize {
+        self.engine.set_need(key_len, value_len, expiry)
+    }
+
+    fn set_expiry_need(&self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> usize {
+        self.engine.set_expiry_need(key, expiry, now_ms)
     }
 
     fn begin_snapshot(&mut self, generation: u64, now_ms: u64) {

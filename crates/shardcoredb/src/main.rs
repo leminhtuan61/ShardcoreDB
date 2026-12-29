@@ -60,7 +60,7 @@ and restores the shards from the logs when it starts. One node serves clients
 at a time; the others answer -READONLY with the id of that node, or -TRYAGAIN
 while they know none. With --peers naming this node alone it is a cluster of
 one. A build without the 'replication' feature refuses --peers. BGSAVE and
-SAVE answer with an error, and --max-memory cannot be used with --peers yet):
+SAVE answer with an error):
       --peers <ID>=<HOST>:<PORT>,...
                                  Every node of the cluster, this one included, each
                                  with the first port of its peer port range: thread i

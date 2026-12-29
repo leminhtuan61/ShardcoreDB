@@ -14,9 +14,9 @@
 //! data directory of its own, which is removed with the [`Server`]. A test
 //! then runs against a server that keeps every shard in a log and answers
 //! commands on keys through it. Tests that start the server with an option
-//! a replicated server refuses (`--snapshot-dir`, `--max-memory`,
-//! `--hot-keys on`) get the server that stands alone, as without the
-//! variable, and a test whose subject does not exist on a replicated node
+//! a replicated server refuses (`--snapshot-dir`, `--hot-keys on`), or with
+//! `--max-memory`, whose tests count what a server that stands alone
+//! stores, get that server, as without the variable, and a test whose subject does not exist on a replicated node
 //! asks [`replicated`] and returns. [`Server::start_node`] starts a
 //! replicated node whatever the environment says, on a data directory the
 //! test keeps.
@@ -122,7 +122,8 @@ impl Server {
     }
 
     fn spawn(extra_args: &[&str], log: Option<File>) -> Option<Self> {
-        // What a replicated server refuses to be started with.
+        // What a replicated server refuses to be started with, and the
+        // memory limit: see the module documentation.
         let alone = |args: &[&str]| {
             args.iter()
                 .any(|arg| ["--snapshot-dir", "--max-memory", "--peers"].contains(arg))

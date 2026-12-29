@@ -32,7 +32,7 @@
 //!                         The member hands out a bounded part of what is
 //!                         committed; if more is left, the loop does not sleep
 //!                         before the next iteration
-//! sweep, cleaner          as ever
+//! sweep, cleaner          by the time the log has been applied up to
 //! send                    the replies of this iteration leave with the one
 //!                         submit that also starts the write of the log
 //! ```
@@ -120,9 +120,21 @@
 //! A write is executed at the time of its log entry, which is the time of
 //! the iteration that proposed it, and a read at the member's time for
 //! reads: the clock of the iteration, or the time of the log if that is
-//! later. The expiry sweep and the log cleaner go by the clock of the
-//! iteration, as on a server that is not replicated: with one member there
-//! is no other copy of the shard to differ from.
+//! later. A read removes no key that has expired. The expiry sweep and the
+//! log cleaner go by the time the log has been applied up to, never by the
+//! clock, so that what they remove is the same on every member, and after
+//! a restart from the log; when they run still follows the clock. On a
+//! shard that gets no writes the leader moves that time with entries of
+//! its own. See *Time* in [`dispatch::replicated`](crate::dispatch::replicated).
+//!
+//! # Memory
+//!
+//! With `--max-memory` a write is refused (`-OOM`) before it is put into
+//! the log, if the shard is not sure to have room for it and for the
+//! writes that are on their way. What is in the log is stored by every
+//! member, beyond the limit if it must be; a member that gets no memory at
+//! all for a write of its log stops the server, like a log that fails. See
+//! *Memory* in [`dispatch::replicated`](crate::dispatch::replicated).
 //!
 //! The ticks of the member are counted on a monotonic clock, read once per
 //! iteration and only on a replicated server. The loop does not sleep past
@@ -134,10 +146,6 @@
 //!   member is never told that a snapshot exists, and so the log is never
 //!   cut short: it grows with every write, in its file and in memory, and
 //!   a restart executes all of it.
-//! * **A memory limit.** A write that is refused for lack of memory when
-//!   it is first executed might not be when the log is executed again, and
-//!   the other way round; the server does not start with both `--peers`
-//!   and `--max-memory`.
 //! * **`--wal-sync interval`.** Nothing syncs the file on a timer; the
 //!   server does not start with it.
 //! * **Waiting instead of refusing.** While more than
@@ -148,8 +156,8 @@
 //! # Failures
 //!
 //! A write or a sync of the log file that fails ends the log
-//! ([`WalFile::failed`]), and a committed entry that cannot be read ends
-//! the member ([`Fatal`]). Either way the shard cannot go on, and the
+//! ([`WalFile::failed`]), and a committed entry that cannot be read or
+//! cannot be stored ends the member ([`Stop`]). Either way the shard cannot go on, and the
 //! server is no use without it: the loop returns the error, which stops
 //! all threads. A restart opens the shard from its files again.
 
@@ -163,13 +171,13 @@ use io_uring::squeue;
 use shardcoredb_replication::group::{Role, warnings_to_stderr};
 use shardcoredb_replication::node::{NodeConfig, ShardState, ShardStatus};
 use shardcoredb_replication::peer::Mismatch;
-use shardcoredb_replication::shard::{Fatal, Links, Output, ShardConfig};
+use shardcoredb_replication::shard::{Links, Output, ShardConfig};
 use shardcoredb_storage::ShardStore;
 
 use super::{RECV_GROUP, Worker};
 use crate::cluster::{NodeStatus, Settings, ShardFigures, WalSync};
 use crate::dispatch::SHARD_LAYOUT;
-use crate::dispatch::replicated::{Replica, Waiting};
+use crate::dispatch::replicated::{Replica, Stop, Waiting};
 use crate::info::unix_time_ms;
 use crate::peer::{self, Event, Peers};
 use crate::persist::Shard;
@@ -216,7 +224,12 @@ pub(super) struct Replication {
 
 /// How shard `shard` of a server with `threads` threads is replicated
 /// under `settings`.
-fn shard_config(settings: &Settings, shard: usize, threads: usize) -> ShardConfig {
+fn shard_config(
+    settings: &Settings,
+    shard: usize,
+    threads: usize,
+    max_memory: usize,
+) -> ShardConfig {
     let voters: Vec<u64> = settings.peers.iter().map(|peer| peer.id).collect();
     let mut node = NodeConfig::new(settings.node_id, &voters, threads as u32);
     node.election_ticks = settings.election_ticks;
@@ -229,6 +242,7 @@ fn shard_config(settings: &Settings, shard: usize, threads: usize) -> ShardConfi
     config.cluster = settings.cluster_id;
     config.shard_layout = SHARD_LAYOUT;
     config.snapshot_format = REPLICATED_FORMAT_VERSION;
+    config.max_memory = max_memory as u64;
     // No snapshot is ever asked for: the server takes none yet.
     config.snapshot_bytes = u64::MAX;
     config.sync_entries = settings.wal_sync != WalSync::Never;
@@ -249,9 +263,9 @@ impl peer::Submit for Shard {
     }
 }
 
-fn member_failed(shard: usize, fatal: Fatal) -> io::Error {
+fn member_failed(shard: usize, stop: Stop) -> io::Error {
     io::Error::other(format!(
-        "shard {shard} cannot go on: {fatal}. The server stops"
+        "shard {shard} cannot go on: {stop}. The server stops"
     ))
 }
 
@@ -264,12 +278,13 @@ impl Worker {
         settings: &Settings,
         status: Arc<NodeStatus>,
         ip: IpAddr,
+        max_memory: usize,
     ) -> Result<u64, StartError> {
         let shard = self.id;
         let threads = self.outboxes.len();
         let failed = |reason: String| StartError::ReplicatedShard { shard, reason };
 
-        let config = shard_config(settings, shard, threads);
+        let config = shard_config(settings, shard, threads, max_memory);
         let links = Links::new(config.hello());
         let wal_config = WalConfig::new(&settings.data_dir, config.identity(), WAL_USER_DATA);
         let (mut wal, recovered) =

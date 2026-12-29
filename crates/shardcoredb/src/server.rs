@@ -337,13 +337,6 @@ impl Server {
                     ));
                 }
             }
-            if config.max_memory != 0 {
-                return Err(StartError::InvalidConfig(
-                    "--max-memory is not available with --peers yet: a write that is refused \
-                     for lack of memory when it is first executed could be accepted when the \
-                     log is executed again after a restart, or the other way round",
-                ));
-            }
             if replication.snapshot_bytes.is_some() {
                 eprintln!(
                     "shardcoredb: --raft-snapshot-bytes has no effect yet: a replicated server \

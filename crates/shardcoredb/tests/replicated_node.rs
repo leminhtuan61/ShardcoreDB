@@ -853,14 +853,6 @@ fn what_a_single_node_does_not_do_yet_is_refused() {
         "{}",
         exit.stderr
     );
-    let exit = run(&["--threads", "1", "--max-memory", "8388608"]);
-    assert_eq!(exit.code, Some(1), "{}", exit.stderr);
-    assert!(
-        exit.stderr
-            .contains("--max-memory is not available with --peers yet"),
-        "{}",
-        exit.stderr
-    );
     assert!(!data.exists(), "a refused start writes nothing");
 
     // Snapshots: asked for on a node that runs.

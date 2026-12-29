@@ -43,6 +43,7 @@ every reply: values, integers and error messages, byte for byte.
 docker/dev/redis-diff.sh                             # 100000 commands, random seed
 COMMANDS=10000000 SEED=1 docker/dev/redis-diff.sh    # a long run with a chosen seed
 SERVER_ARGS="--output-buffer-limit 64" docker/dev/redis-diff.sh   # more server options
+REPLICATED=1 docker/dev/redis-diff.sh                # ShardcoreDB as a single replicated node
 ```
 
 It needs Docker. Redis runs in a container of its own, from the image pinned at the top of
@@ -75,6 +76,12 @@ The test program is
   server, which each server cleans up in its own time.
   The summary at the end says how many replies that were; a difference anywhere else stops
   the run with a report of the pipeline and both servers' replies.
+- With `REPLICATED=1` ShardcoreDB is built with the feature `replication` and runs as a
+  single replicated node, on a data directory that is removed afterwards. Such a node
+  answers `DBSIZE` from what its shards hold when the command arrives, without the writes
+  before it in the pipeline (they wait for the log) and with keys that have run out and
+  are not removed yet; its `DBSIZE` replies are counted with the replies above and not
+  compared. Every other reply is compared as usual.
 
 After the totals the summary has three parts:
 
