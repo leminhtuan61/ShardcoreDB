@@ -173,7 +173,7 @@ fn a_node_ends_after_every_error_of_its_disk() {
     let seed = 1;
     let settings = Config {
         record_trace: true,
-        ..disk_errors(seed, nodes_of(seed), node_of(seed))
+        ..settings_of(DISK_ERRORS, seed)
     };
     let (world, result) = run(seed, settings);
     let tally = result.unwrap();

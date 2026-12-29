@@ -104,6 +104,43 @@ fn an_append_begins_with_a_sync_mark_only_behind_bytes_that_are_synced() {
     assert!(idle.wal.is_empty() && !idle.sync);
 }
 
+/// The same under a policy that does not sync every append
+/// ([`ShardConfig::sync_entries`] off): bytes that were reported as
+/// written are not vouched for, however many appends follow them. A mark
+/// follows only a sync that was reported, whoever decided on it.
+#[test]
+fn without_a_sync_of_every_append_a_sync_mark_follows_only_a_reported_sync() {
+    fn lazy(config: &mut ShardConfig) {
+        config.sync_entries = false;
+    }
+    let mut cluster = Cluster::with(1, lazy);
+    let leader = cluster.serving(0);
+    let now = cluster.now_ms;
+    let host = cluster.host(leader);
+    let step = |host: &mut Host, ticket: u32| {
+        host.shard(0).write(ticket, b"SET a 1");
+        let out = append(host, now);
+        assert!(!out.wal.is_empty() && !out.must_sync, "an entry alone");
+        let marked = marks(&host.files[0]).contains(&(out.wal_offset as usize));
+        (marked, out.wal_end())
+    };
+
+    let (_, end) = step(host, 1);
+    host.shard(0).wal_written(0, end);
+    let (marked, end) = step(host, 2);
+    assert!(!marked, "behind bytes that are written");
+    host.shard(0).wal_written(0, end);
+    let (marked, end) = step(host, 3);
+    assert!(!marked, "behind bytes that are written");
+    // The owner syncs when it likes, and says so.
+    host.shard(0).wal_synced(0, end);
+    let (marked, end) = step(host, 4);
+    assert!(marked, "behind bytes that are synced");
+    host.shard(0).wal_written(0, end);
+    let (marked, _) = step(host, 5);
+    assert!(!marked, "behind bytes that are written");
+}
+
 /// Every bit of a file before its last sync mark: the shard does not open
 /// a file in which it is flipped. Every bit from there on: the shard opens
 /// the file and cuts it at the record with the bit, or before.

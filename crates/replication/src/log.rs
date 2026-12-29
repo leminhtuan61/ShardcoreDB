@@ -126,6 +126,8 @@ pub struct ShardLog {
     /// The highest index the protocol asked a snapshot for and got none;
     /// 0 if it has not.
     wanted: Cell<u64>,
+    /// See [`name_committed`](Self::name_committed).
+    name_committed: Cell<bool>,
 }
 
 impl ShardLog {
@@ -145,6 +147,7 @@ impl ShardLog {
             entries: VecDeque::new(),
             snapshot: None,
             wanted: Cell::new(0),
+            name_committed: Cell::new(false),
         }
     }
 
@@ -381,6 +384,21 @@ impl ShardLog {
         self.snapshot = Some(mark);
     }
 
+    /// While `on`, the protocol is told where a range of entries ends
+    /// instead of being handed the entries: [`Storage::entries`] returns
+    /// the last entry of the range alone, without its payload.
+    ///
+    /// For the one place where the protocol reads entries only to hand
+    /// them on: the committed entries of a ready, which it takes from the
+    /// range it is given and counts as handed out up to the last of them.
+    /// A caller that applies entries from this log itself
+    /// ([`GroupConfig::committed_in_ready`](crate::group::GroupConfig::committed_in_ready))
+    /// switches this on around that call, so that a long range of
+    /// committed entries is not copied to be dropped.
+    pub(crate) fn name_committed(&self, on: bool) {
+        self.name_committed.set(on);
+    }
+
     /// The index to [`compact`](Self::compact) to after a snapshot that
     /// ends at `index`, if the entries before the snapshot's end are kept
     /// until they add up to `bytes` of payload: with them a member that is
@@ -462,6 +480,14 @@ impl Storage for ShardLog {
             "entries up to {high} asked of a log that ends at {}",
             self.last_index()
         );
+        if self.name_committed.get() && low < high {
+            let stored = self.entry(high - 1).expect("the range was checked");
+            return Ok(vec![Entry {
+                term: stored.term,
+                index: high - 1,
+                ..Default::default()
+            }]);
+        }
         let max_size = max_size.into();
         let mut entries = Vec::new();
         let mut payload: u64 = 0;

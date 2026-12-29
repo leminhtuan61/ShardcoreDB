@@ -10,7 +10,10 @@ use super::*;
 use crate::group::silent;
 use crate::wal::SEGMENT_HEADER_LEN;
 
+mod apply;
 mod damage;
+mod sync;
+mod time;
 mod wal_failed;
 
 /// What a client was told.
