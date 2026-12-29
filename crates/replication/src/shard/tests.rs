@@ -10,6 +10,8 @@ use super::*;
 use crate::group::silent;
 use crate::wal::SEGMENT_HEADER_LEN;
 
+mod wal_failed;
+
 /// What a client was told.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Reply {
@@ -1077,6 +1079,27 @@ fn a_start_reads_the_segments_that_a_crash_left() {
     check(&snapshot, vec![new.clone()], "the new segment alone");
     check(&snapshot, vec![old.clone()], "the old segment alone");
     check(&before, vec![old.clone()], "the old segment, no snapshot");
+
+    // A file from before an earlier snapshot that is still there, with
+    // the ones between it and the last gone, is not part of the log.
+    let config = settings(leader, 1, 0);
+    let (meta, _) = snapshot.clone().unwrap();
+    let mut later = Vec::new();
+    let header = SegmentHeader {
+        identity: config.identity(),
+        sequence: 3,
+        first_index: meta.mark.index + 1,
+    };
+    let mut writer = RecordWriter::new(header.encode(&mut later));
+    writer.snapshot(&mut later, meta.mark);
+    let (shard, start) =
+        Shard::<u32>::open(config, Some(&meta), &[&old, &later], &silent()).unwrap();
+    assert_eq!((start.segment, &start.remove[..]), (3, &[0][..]));
+    assert_eq!(shard.group().log().first_index(), meta.mark.index + 1);
+    // Segments in another order are not a log.
+    let config = settings(leader, 1, 0);
+    let error = Shard::<u32>::open(config, Some(&meta), &[&later, &old], &silent()).unwrap_err();
+    assert!(matches!(error, OpenError::Replay(_)), "{error}");
 
     // The log does not go on from an earlier state of the store than the
     // one its first segment begins behind.

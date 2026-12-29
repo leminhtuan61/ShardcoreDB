@@ -13,8 +13,12 @@
 //!   node hands what the files hold to [`Shard::open`] and does what the
 //!   [`Start`] says; later it writes
 //!   [`Output::wal`](crate::shard::Output::wal) where the shard says,
-//!   syncs when asked, and reports each completion. A failed disk
-//!   operation ends the node, which then starts over from the disk.
+//!   syncs when asked, and reports each completion. A failed write or
+//!   sync, or a write that ended early, is reported to the shard, which
+//!   stops ([`Shard::wal_failed`]); the node goes on for the rest of its
+//!   tick, with whatever its disk still completes, and then ends and
+//!   starts over from the disk. A node that cannot read a file when it
+//!   starts ends at once.
 //! * **Snapshots.** A snapshot of a shard is its [`KvStore`] as bytes
 //!   behind what the snapshot stands for, with a checksum at the end, in a
 //!   file of its own that is written in one piece and synced. It counts
@@ -37,21 +41,23 @@
 //!   read, with a ticket that says which request it is. The steps a shard
 //!   hands out are run against a [`KvStore`] per shard and answered.
 //!
-//! The checks of the simulation look at one log per node. A node with
-//! several shards shows them the log of one shard
-//! ([`ShardNodeConfig::checked_shard`]); what the other shards do is seen
-//! by the clients, whose history covers all keys.
+//! The checks of a [`World`](super::World) look at one log per node. A
+//! node with several shards shows them the log of one shard
+//! ([`ShardNodeConfig::checked_shard`]); the logs of all shards are
+//! checked by [`ShardCheckers`](super::every_shard::ShardCheckers), and
+//! what the shards do is seen by the clients, whose history covers all
+//! keys.
 //!
 //! [`Fault`] makes the node break one of the rules an owner has to keep,
 //! to see whether the checks notice.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::commit::ClientError;
 use crate::entry::OpKind;
-use crate::group::{Group, Role, silent};
+use crate::group::{Committed, Group, Role, silent};
 use crate::node::{NodeConfig, NodeReport};
 use crate::shard::{
     Do, Link, Load, NodeShards, OpenError, Refusal, Shard, ShardConfig, SnapshotMeta, Start, Stats,
@@ -158,6 +164,10 @@ pub const GAP_TICKS: u64 = 3;
 /// one that was never made.
 pub const CONNECT_TICKS: u64 = 10;
 
+/// How far behind a node with [`Fault::ReadBeforeApplied`] applies, in
+/// milliseconds of its clock: longer than an election takes.
+pub const LATE_MS: u64 = 3_000;
+
 /// Most ticks made up for at once after a stall.
 const MAX_TICKS: u64 = 100;
 
@@ -196,6 +206,13 @@ pub enum Fault {
     /// A member whose store is being replaced by a snapshot answers a read
     /// from what the store holds at that moment.
     ReadWhileLoading,
+    /// The node applies entries [`LATE_MS`] after the shard hands them
+    /// out, and answers reads at once: before its store has come as far as
+    /// their read index.
+    ReadBeforeApplied,
+    /// A write or a sync that failed, or a write that ended early, is
+    /// reported to the shard as done, and the node goes on.
+    TrustFailedDisk,
 }
 
 /// How the frames of a shard travel between two nodes.
@@ -567,6 +584,9 @@ struct Local {
     arrivals: u64,
     /// The time of the entry that is being applied, if it carries one.
     entry_time: Option<u64>,
+    /// With [`Fault::ReadBeforeApplied`]: steps that are run later, with
+    /// the entries they refer to and the time they are due.
+    late: VecDeque<(u64, Vec<Committed>, Vec<Do<Ticket>>)>,
     /// By node; the entry of this node is not used.
     peers: Vec<Peer>,
 }
@@ -581,6 +601,8 @@ pub struct ShardNode {
     local: Vec<Local>,
     tokens: Tokens,
     last_tick_ms: u64,
+    /// A disk operation failed: the node ends with its next tick.
+    disk_failed: bool,
     counters: Counters,
 }
 
@@ -623,6 +645,12 @@ impl ShardNode {
     /// The store of the shard that the checks look at.
     pub fn store(&self) -> &KvStore {
         self.store_of(self.config.checked_shard)
+    }
+
+    /// The index of the last entry whose effect the store of a shard
+    /// holds, as the shard counts it.
+    pub fn applied_of(&self, shard: u32) -> u64 {
+        self.shards.shard(shard).applied().0.index
     }
 
     /// The store of a shard.
@@ -802,6 +830,7 @@ impl ShardNode {
             arrivals: 0,
             leaving: BTreeMap::new(),
             entry_time: None,
+            late: VecDeque::new(),
             peers: vec![Peer::default(); boot.nodes],
         };
         if let Some((meta, store, bytes)) = loaded {
@@ -1070,7 +1099,45 @@ impl ShardNode {
             }
 
             // The store and the clients.
-            for step in std::mem::take(&mut todo.steps) {
+            let mut steps = std::mem::take(&mut todo.steps);
+            let mut entries = std::mem::take(&mut todo.entries);
+            if fault == Fault::ReadBeforeApplied {
+                let (reads, rest): (Vec<_>, Vec<_>) = steps
+                    .into_iter()
+                    .partition(|step| matches!(step, Do::Read(_)));
+                local
+                    .late
+                    .push_back((now.monotonic_ms + LATE_MS, entries, rest));
+                (entries, steps) = (Vec::new(), reads);
+                while let Some((due, ..)) = local.late.front()
+                    && *due <= now.monotonic_ms
+                {
+                    let (_, mut due_entries, due_steps) = local.late.pop_front().expect("one");
+                    // The places of the steps in the entries, moved.
+                    let moved = entries.len();
+                    entries.append(&mut due_entries);
+                    steps.extend(due_steps.into_iter().map(|step| match step {
+                        Do::Write {
+                            entry,
+                            now_ms,
+                            kind,
+                            bytes,
+                            ticket,
+                        } => Do::Write {
+                            entry: entry + moved,
+                            now_ms,
+                            kind,
+                            bytes,
+                            ticket,
+                        },
+                        Do::Applied { entry } => Do::Applied {
+                            entry: entry + moved,
+                        },
+                        read => read,
+                    }));
+                }
+            }
+            for step in steps {
                 match step {
                     Do::Write {
                         entry,
@@ -1080,7 +1147,7 @@ impl ShardNode {
                         now_ms,
                     } => {
                         assert_eq!(kind, OpKind::Command);
-                        let op = Op::decode(todo.bytes(entry, &bytes)).expect("an operation");
+                        let op = Op::decode(&entries[entry].data[bytes]).expect("an operation");
                         local.store.execute(op);
                         local.entry_time = Some(now_ms);
                         if let Some(Ticket { id, .. }) = ticket
@@ -1096,7 +1163,7 @@ impl ShardNode {
                         out.reply(Reply { id, result }.encode());
                     }
                     Do::Applied { entry } => {
-                        let entry = &todo.entries[entry];
+                        let entry = &entries[entry];
                         let counted = local.store.finish(entry.index);
                         // A store that was not loaded when the shard was
                         // told so is anywhere.
@@ -1346,9 +1413,16 @@ impl Node for ShardNode {
         assert!(config.checked_shard < config.shards, "no such shard");
         let mut tokens = Tokens::default();
         let mut counters = Counters::default();
+        let unread = boot.disk.files().any(|name| boot.disk.load(name).is_err());
         let (shards, local): (Vec<_>, Vec<_>) = (0..config.shards)
             .map(|shard| Self::open(shard, &boot, &mut tokens, &mut counters, out))
             .unzip();
+        if unread {
+            // What a file holds is not known: nothing is done to any of
+            // them, and the node ends.
+            *out = Output::new();
+            out.exit();
+        }
         let mut node = Self {
             id: boot.id,
             config,
@@ -1356,6 +1430,7 @@ impl Node for ShardNode {
             local,
             tokens,
             last_tick_ms: boot.now.monotonic_ms,
+            disk_failed: false,
             counters,
         };
         if config.transport == Transport::Stream {
@@ -1371,16 +1446,38 @@ impl Node for ShardNode {
 
     fn step(&mut self, now: Now, input: Input<Packet>, out: &mut Output<Packet>) {
         match input {
-            Input::Storage { result: Err(_), .. } => {
-                // What the file holds is not known any more: start over
-                // from the disk.
-                out.exit();
+            Input::Storage {
+                token,
+                result: Err(_),
+            } if self.config.fault != Fault::TrustFailedDisk => {
+                // What the file holds is not known any more. The shard
+                // stops and gives back what waited in it; the node starts
+                // over from the disk with its next tick.
+                // An operation on the log of a shard stops that shard. Of
+                // any other the node does not know what it was about.
+                let stopped = match self.tokens.pending.remove(&token) {
+                    Some(Done::Written { shard, .. } | Done::Synced { shard, .. }) => {
+                        shard..shard + 1
+                    }
+                    _ => 0..self.config.shards,
+                };
+                self.disk_failed = true;
+                for shard in stopped {
+                    self.shards.shard_mut(shard).wal_failed();
+                    self.finish(shard, now, &[], out);
+                }
             }
             Input::Storage { token, .. } => {
                 let Some(done) = self.tokens.pending.remove(&token) else {
                     return;
                 };
                 let fault = self.config.fault;
+                let about_log = matches!(done, Done::Written { .. } | Done::Synced { .. });
+                if self.disk_failed && !about_log && fault != Fault::TrustFailedDisk {
+                    // The operation that failed may have been part of
+                    // this snapshot: its file is not one to count on.
+                    return;
+                }
                 let shard = match done {
                     Done::Written {
                         shard,
@@ -1450,6 +1547,7 @@ impl Node for ShardNode {
                 self.finish(shard, now, &[], out);
             }
             Input::Propose(payload) => self.requests(now, &payload, out),
+            Input::Tick if self.disk_failed => out.exit(),
             Input::Tick => {
                 // After a stall more than one tick is due.
                 let passed = now.monotonic_ms.saturating_sub(self.last_tick_ms);

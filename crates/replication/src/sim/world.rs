@@ -53,8 +53,8 @@ pub struct Nemesis {
     pub max_stall: Micros,
     /// Move wall clocks and change the rates of monotonic clocks.
     pub clocks: bool,
-    /// Flip a bit on the disk of a node that is down. Off in every preset:
-    /// a protocol can at best detect this.
+    /// Flip a bit on the disk of a node that is down. Off in
+    /// [`Nemesis::all`]: a protocol can at best detect this.
     pub corruption: bool,
 }
 
@@ -264,7 +264,11 @@ pub struct World<N: Node> {
     trace: Vec<String>,
     line: String,
     client_log: Vec<ClientEvent>,
+    watcher: Option<Watcher<N>>,
 }
+
+/// A check of a test's own; see [`World::watch`].
+type Watcher<N> = Box<dyn FnMut(&World<N>) -> Result<(), Violation>>;
 
 /// Adds a line to the trace.
 macro_rules! trace {
@@ -319,6 +323,7 @@ impl<N: Node> World<N> {
             trace: Vec::new(),
             line: String::new(),
             client_log: Vec::new(),
+            watcher: None,
         };
         for node in 0..world.slots.len() {
             world
@@ -356,6 +361,21 @@ impl<N: Node> World<N> {
     /// `true` if the node is up.
     pub fn is_up(&self, node: NodeId) -> bool {
         self.slots[node].node.is_some()
+    }
+
+    /// How often the node was started or taken down. A check that
+    /// remembers what it saw of a node tells from this that the node it
+    /// sees now may be a new run of it.
+    pub fn starts(&self, node: NodeId) -> u64 {
+        self.slots[node].incarnation
+    }
+
+    /// Adds a check of the test's own to those of the [`Checker`]: `watch`
+    /// is shown the world every time a node has started or has handled an
+    /// input, and what it returns as a violation ends the run like one of
+    /// the checker's. It replaces the check given before.
+    pub fn watch(&mut self, watch: impl FnMut(&Self) -> Result<(), Violation> + 'static) {
+        self.watcher = Some(Box::new(watch));
     }
 
     /// The disk of a node.
@@ -511,8 +531,9 @@ impl<N: Node> World<N> {
     /// Ends all faults and gives the group `span` to come to rest: the
     /// nemesis and the workload stop, the network becomes reliable and
     /// whole, disks stop failing, stalls end, and nodes that are down are
-    /// started. Then checks that the group has converged
-    /// ([`Checker::converged`]).
+    /// started, now and once more when half of the span has passed, for a
+    /// node that ended itself over a fault from before. Then checks that
+    /// the group has converged ([`Checker::converged`]).
     pub fn settle(&mut self, span: Micros) -> Result<(), Violation> {
         trace!(self, "settle");
         self.config.nemesis = None;
@@ -522,15 +543,15 @@ impl<N: Node> World<N> {
         for node in 0..self.slots.len() {
             let slot = &mut self.slots[node];
             slot.stalled_until = 0;
-            let quiet = DiskConfig {
-                write_error_permille: 0,
-                sync_error_permille: 0,
-                ..slot.disk.config()
-            };
+            let quiet = slot.disk.config().without_errors();
             slot.disk.set_config(quiet);
             self.restart(node)?;
         }
-        self.run_for(span)?;
+        self.run_for(span / 2)?;
+        for node in 0..self.slots.len() {
+            self.restart(node)?;
+        }
+        self.run_for(span - span / 2)?;
         self.check_converged()
     }
 
@@ -679,9 +700,14 @@ impl<N: Node> World<N> {
     fn boot(&mut self, node: NodeId) -> Result<(), Violation> {
         trace!(self, "n{node} start");
         let seed = self.rng.next_u64();
+        // A disk that fails reads fails the first read of this start.
+        let read_fails = self
+            .rng
+            .chance(self.slots[node].disk.config().read_error_permille);
         let mut out = Output::new();
         let slot = &mut self.slots[node];
         slot.incarnation += 1;
+        slot.disk.fail_reads(u32::from(read_fails));
         let boot = Boot {
             id: node,
             nodes: self.config.nodes,
@@ -771,8 +797,14 @@ impl<N: Node> World<N> {
                 .and_then(|()| self.checker.restored(node, index));
             from = at;
         }
-        let checked =
+        let mut checked =
             checked.and_then(|()| self.checker.observe(node, &out.applied[from..], &replicas));
+        if checked.is_ok()
+            && let Some(mut watch) = self.watcher.take()
+        {
+            checked = watch(self);
+            self.watcher = Some(watch);
+        }
         if let Err(violation) = &checked {
             trace!(self, "violation: {violation}");
         }
