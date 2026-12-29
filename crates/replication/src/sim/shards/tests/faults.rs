@@ -211,7 +211,7 @@ fn a_node_that_cannot_read_its_files_does_not_start() {
     let mut world: World<ShardNode> = World::new(5, quiet(5, 3, node(Fault::None)));
     world.run_for(3 * SECOND).unwrap();
     world.crash(1, Crash::Process);
-    let held = world.disk(1).read(&file(0)).unwrap().to_vec();
+    let held = world.disk(1).read(&segment_file(0, 0)).unwrap().to_vec();
     world.disk_mut(1).set_config(DiskConfig {
         read_error_permille: 1000,
         ..DiskConfig::default()
@@ -219,7 +219,7 @@ fn a_node_that_cannot_read_its_files_does_not_start() {
     world.restart(1).unwrap();
     assert!(!world.is_up(1), "the node started without its files");
     world.run_for(SECOND).unwrap();
-    assert_eq!(world.disk(1).read(&file(0)).unwrap(), held);
+    assert_eq!(world.disk(1).read(&segment_file(0, 0)).unwrap(), held);
 
     world.disk_mut(1).set_config(DiskConfig::default());
     world.restart(1).unwrap();
@@ -236,20 +236,7 @@ fn a_node_that_cannot_read_its_files_does_not_start() {
 /// from such a file.
 #[test]
 fn a_failed_disk_operation_that_is_taken_as_done_is_caught() {
-    let (seed, how) = caught(Fault::TrustFailedDisk, DISK_ERRORS, 40);
-    match how {
-        Ok(violation) if violation.kind == Kind::NotConverged => {
-            let config = faulty(Fault::TrustFailedDisk);
-            let (world, _) = run(seed, disk_errors(seed, 3, config));
-            let refused: Vec<String> = (0..3)
-                .filter(|&node| !world.is_up(node))
-                .filter_map(|node| refusal(node, 3, &config, world.disk(node)))
-                .collect();
-            println!("{refused:?}");
-            assert!(!refused.is_empty(), "{violation}");
-        }
-        how => lost_log(how),
-    }
+    lost_log_or_refused(Fault::TrustFailedDisk, DISK_ERRORS);
 }
 
 // ---- a read and the applied index ----
@@ -418,14 +405,17 @@ fn a_flipped_bit_in_a_log_is_noticed_wherever_it_is() {
         shard: 0,
         shards: 1,
     };
-    let whole = world.disk(0).read(&file(0)).unwrap().to_vec();
+    let whole = world.disk(0).read(&segment_file(0, 0)).unwrap().to_vec();
     let ReadBack::Read(valid, stop, entries) = read_back(identity, &whole) else {
         panic!("the log does not read");
     };
     assert_eq!((valid, stop), (whole.len(), Stop::End));
     assert!(entries.len() > 10, "{} entries", entries.len());
     let last = last_sync_mark(&whole).expect("a sync mark");
-    assert_eq!(ShardNode::guarded_len(&file(0), &whole), last);
+    assert_eq!(
+        ShardNode::guarded_len(world.disk(0), &segment_file(0, 0)),
+        last
+    );
     // Nearly all of the file is before its last sync mark.
     assert!(whole.len() - last < 200, "{} of {}", last, whole.len());
 
@@ -488,7 +478,7 @@ pub(super) fn run_refusing(
     let mut world: World<ShardNode> = World::new(seed, settings);
     let checkers = ShardCheckers::watch(&mut world, config.shards);
     let result = (|| {
-        world.run_for(SPAN)?;
+        let down_at = faults(&mut world)?;
         let before = counters(&world);
         world.quiesce(20 * SECOND)?;
         let refused: Vec<NodeId> = (0..nodes).filter(|&node| !world.is_up(node)).collect();
@@ -503,7 +493,7 @@ pub(super) fn run_refusing(
         let tally = if majority {
             world.check_converged_up()?;
             ShardCheckers::come_to_rest_up(&checkers, &mut world, 5 * SECOND)?;
-            conclude(&mut world, before)?
+            conclude(&mut world, before, down_at)?
         } else {
             history(world.client_log()).check()?;
             Tally::default()
@@ -664,7 +654,10 @@ fn forgotten_entry(seed: u64) -> (World<ShardNode>, NodeId, Result<(), Violation
         world.crash(absent, Crash::Power);
         world.run_for(SECOND)?;
 
-        let written = world.disk(keeper).read(&file(0)).map_or(0, <[u8]>::len);
+        let written = world
+            .disk(keeper)
+            .read(&segment_file(0, 0))
+            .map_or(0, <[u8]>::len);
         let mut request = Vec::new();
         let action = Action::Append {
             key: b"key0".to_vec(),
@@ -685,9 +678,13 @@ fn forgotten_entry(seed: u64) -> (World<ShardNode>, NodeId, Result<(), Violation
         // keeper has heard since that the entry is committed and has
         // written that behind it.
         world.crash(keeper, Crash::Process);
-        let held = world.disk(keeper).read(&file(0)).unwrap();
+        let held = world.disk(keeper).read(&segment_file(0, 0)).unwrap();
         assert!(last_sync_mark(held).is_some_and(|last| last > written));
-        assert!(world.disk_mut(keeper).flip(&file(0), written as u64 * 8));
+        assert!(
+            world
+                .disk_mut(keeper)
+                .flip(&segment_file(0, 0), written as u64 * 8)
+        );
         world.crash(leader, Crash::Power);
         world.restart(keeper)?;
         world.restart(absent)?;
@@ -719,7 +716,7 @@ fn a_member_does_not_come_back_with_less_than_it_acknowledged() {
         assert!(!up.contains(&keeper), "seed {seed}: the keeper started");
         let config = node(Fault::None);
         let reason = refusal(keeper, 3, &config, world.disk(keeper)).expect("a refusal");
-        let expected = format!("node {keeper}, file wal-0: the log segment is damaged at offset ");
+        let expected = format!("node {keeper}, file wal-0-00000000: the log is damaged at offset ");
         assert!(reason.starts_with(&expected), "seed {seed}: {reason}");
         // The append is in the store of the two that serve.
         for &node in &up {

@@ -76,7 +76,10 @@ impl Sharded for ShardNode {
     }
 
     fn shard_applied(&self, shard: u32) -> u64 {
-        self.store_of(shard).applied()
+        // A store that was dropped for a snapshot that arrives has not
+        // gone back: the shard goes on from where it was, or from the
+        // snapshot.
+        self.applied_of(shard).max(self.store_of(shard).applied())
     }
 }
 
@@ -300,6 +303,11 @@ impl Shard {
                 "node {node} had applied index {before} and has now applied index {}",
                 mark.applied
             ));
+        }
+        // What the log does not hold any more of them is under a snapshot
+        // that the state machine holds.
+        if view.first_index > before + 1 && mark.applied + 1 >= view.first_index {
+            self.checker.restored(node, view.first_index - 1)?;
         }
         let mut applied = Vec::new();
         for index in (before + 1).max(view.first_index)..=mark.applied {

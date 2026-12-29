@@ -405,6 +405,78 @@ fn a_run_replaces_the_entries_from_its_first_index_on() {
     );
 }
 
+/// The indexes and terms of the entries of a log.
+fn held(state: &LogState) -> Vec<(u64, u64)> {
+    state
+        .entries()
+        .map(|(index, entry)| (index, entry.term))
+        .collect()
+}
+
+#[test]
+fn a_snapshot_keeps_the_entries_behind_it_only_if_they_follow_it() {
+    // Entries 1 to 5 with the terms 1, 1, 2, 2, 3, and then a snapshot.
+    let with = |mark: SnapshotMark| {
+        let mut segment = Vec::new();
+        let mut writer = RecordWriter::new(header(0, 1).encode(&mut segment));
+        let terms = [1, 1, 2, 2, 3];
+        let run = terms.iter().map(|term| EntryRef {
+            term: *term,
+            kind: 0,
+            data: b"e",
+        });
+        writer.entries(&mut segment, 1, run);
+        writer.snapshot(&mut segment, mark);
+        let mut replay = Replay::new(IDENTITY);
+        replay.segment(&segment).unwrap();
+        let state = replay.into_state();
+        assert_eq!(state.snapshot(), Some(mark));
+        (held(&state), segment, writer)
+    };
+    let at = |index, term| SnapshotMark { index, term };
+
+    // The log holds the entry the snapshot ends at: what is behind it
+    // stays.
+    assert_eq!(with(at(3, 2)).0, [(4, 2), (5, 3)]);
+    assert_eq!(with(at(5, 3)).0, []);
+    // It holds another entry there, or none: nothing stays.
+    assert_eq!(with(at(3, 1)).0, []);
+    assert_eq!(with(at(5, 2)).0, []);
+    assert_eq!(with(at(6, 3)).0, []);
+    // The log begins right behind the snapshot: all of it stays.
+    assert_eq!(with(at(0, 0)).0.len(), 5);
+
+    // Either way the next run begins right behind what is held.
+    for (mark, next) in [(at(3, 2), 6), (at(3, 1), 4), (at(8, 3), 9), (at(0, 0), 6)] {
+        let (_, mut segment, mut writer) = with(mark);
+        let entry = EntryRef {
+            term: 4,
+            kind: 0,
+            data: b"n",
+        };
+        writer.entries(&mut segment, next, [entry]);
+        let mut replay = Replay::new(IDENTITY);
+        replay.segment(&segment).unwrap();
+        assert_eq!(replay.state().last_index(), Some(next));
+        assert_eq!(replay.state().first_index(), Some(mark.index + 1));
+    }
+
+    // A snapshot of a log that begins right behind it changes nothing.
+    let mut segment = Vec::new();
+    let mut writer = RecordWriter::new(header(0, 4).encode(&mut segment));
+    let entry = EntryRef {
+        term: 2,
+        kind: 0,
+        data: b"e",
+    };
+    writer.snapshot(&mut segment, at(3, 2));
+    writer.entries(&mut segment, 4, [entry, entry]);
+    writer.snapshot(&mut segment, at(3, 2));
+    let mut replay = Replay::new(IDENTITY);
+    replay.segment(&segment).unwrap();
+    assert_eq!(held(replay.state()), [(4, 2), (5, 2)]);
+}
+
 #[test]
 fn an_empty_segment_is_an_empty_log() {
     let mut segment = Vec::new();
@@ -504,7 +576,7 @@ fn a_sync_mark_is_a_record_that_changes_nothing() {
     let mut replay = Replay::new(IDENTITY);
     let report = replay.segment(&segment).unwrap();
     assert_eq!((report.records, report.stop), (5, Stop::End));
-    assert_eq!(report.segment, scanner.segment());
+    assert_eq!(report.seed, scanner.seed());
     let state = replay.into_state();
     assert_eq!(state.last_index(), Some(2));
     assert_eq!(state.hard_state().map(|state| state.commit), Some(2));
@@ -617,6 +689,37 @@ fn a_sync_mark_is_found_wherever_it_is_behind_the_damage() {
     let report = Replay::new(IDENTITY).segment(&longer).unwrap();
     assert_eq!(report.valid_len, hard_state);
     assert_eq!(last_sync_mark(&longer), Some(first));
+}
+
+/// The first sync mark of a file is found whether its header reads or
+/// not, as long as one bit of the header is flipped and not more; a file
+/// without a mark, or without the place of a header, has none.
+#[test]
+fn the_first_sync_mark_of_a_file_is_found_behind_a_damaged_header() {
+    let (segment, first, second) = two_appends();
+    assert!(first < second);
+    assert_eq!(sync_mark_in(&segment), Some(first));
+    for bit in 0..SEGMENT_HEADER_LEN * 8 {
+        let mut damaged = segment.clone();
+        damaged[bit / 8] ^= 1 << (bit % 8);
+        assert!(Scanner::new(&damaged).is_err(), "bit {bit}");
+        assert_eq!(last_sync_mark(&damaged), None, "bit {bit}");
+        assert_eq!(sync_mark_in(&damaged), Some(first), "bit {bit}");
+    }
+    // The first mark damaged: the next one is the first.
+    let mut damaged = segment.clone();
+    damaged[first + 9] ^= 2;
+    assert_eq!(sync_mark_in(&damaged), Some(second));
+    damaged[second] ^= 2;
+    assert_eq!(sync_mark_in(&damaged), None);
+
+    assert_eq!(
+        sync_mark_in(&segment[..first + SYNC_MARK_RECORD_LEN - 1]),
+        None
+    );
+    assert_eq!(sync_mark_in(&segment[..SEGMENT_HEADER_LEN]), None);
+    assert_eq!(sync_mark_in(&segment[..SEGMENT_HEADER_LEN - 1]), None);
+    assert_eq!(sync_mark_in(b""), None);
 }
 
 /// Sync marks that happen to be in a file, of another segment or of

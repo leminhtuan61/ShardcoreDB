@@ -677,11 +677,14 @@ impl<N: Node> World<N> {
     /// which the node finds every damage ([`Node::guarded_len`]), without
     /// in the rest of it.
     pub fn corrupt_part(&mut self, node: NodeId, guarded: bool) -> Option<(String, u64)> {
-        let part = |file: &str, bytes: &[u8]| {
-            let len = N::guarded_len(file, bytes).min(bytes.len());
-            if guarded { 0..len } else { len..bytes.len() }
+        let disk = &self.slots[node].disk;
+        let part = |file: &str| {
+            let whole = disk.read(file).map_or(0, <[u8]>::len);
+            let len = N::guarded_len(disk, file).min(whole);
+            (file.to_owned(), if guarded { 0..len } else { len..whole })
         };
-        let flipped = self.slots[node].disk.flip_bit_in(&mut self.rng, part);
+        let parts: Vec<_> = disk.files().map(part).collect();
+        let flipped = self.slots[node].disk.flip_bit_in(&mut self.rng, &parts);
         trace!(self, "n{node} corrupt {flipped:?}");
         flipped
     }
@@ -817,8 +820,22 @@ impl<N: Node> World<N> {
         for &(index, entry) in &out.applied {
             trace!(self, "  n{node} applied {index} {entry:?}");
         }
+        for &(_, index) in &out.restores {
+            trace!(self, "  n{node} restored {index}");
+        }
         let replicas: Vec<Option<&N>> = self.slots.iter().map(|slot| slot.node.as_ref()).collect();
-        let mut checked = self.checker.observe(node, &out.applied, &replicas);
+        // The entries a node applied before its contents were replaced by
+        // a snapshot, the snapshot, then the rest.
+        let mut from = 0;
+        let mut checked = self.checker.observe_store(node, &out.store);
+        for &(at, index) in &out.restores {
+            checked = checked
+                .and_then(|()| self.checker.observe_applied(node, &out.applied[from..at]))
+                .and_then(|()| self.checker.restored(node, index));
+            from = at;
+        }
+        let mut checked =
+            checked.and_then(|()| self.checker.observe(node, &out.applied[from..], &replicas));
         if checked.is_ok()
             && let Some(mut watch) = self.watcher.take()
         {

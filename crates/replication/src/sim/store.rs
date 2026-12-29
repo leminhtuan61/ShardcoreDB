@@ -164,6 +164,40 @@ impl KvStore {
         Ok(())
     }
 
+    /// The store as bytes: the index of the last entry applied (8 bytes,
+    /// little-endian), then for every key the length of the key (4), the
+    /// key, the length of the value (4) and the value.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.applied.to_le_bytes().to_vec();
+        for (key, value) in &self.map {
+            for part in [key, value] {
+                out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                out.extend_from_slice(part);
+            }
+        }
+        out
+    }
+
+    /// Reads a store back; `None` if `bytes` are not those of a store.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (applied, mut rest) = bytes.split_first_chunk::<8>()?;
+        let mut part = || {
+            let (len, after) = rest.split_first_chunk::<4>()?;
+            let len = u32::from_le_bytes(*len) as usize;
+            let (part, after) = after.split_at_checked(len)?;
+            rest = after;
+            Some(part.to_vec())
+        };
+        let mut map = BTreeMap::new();
+        while let Some(key) = part() {
+            map.insert(key, part()?);
+        }
+        rest.is_empty().then_some(Self {
+            map,
+            applied: u64::from_le_bytes(*applied),
+        })
+    }
+
     /// The value of a key.
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
         self.map.get(key).map(Vec::as_slice)

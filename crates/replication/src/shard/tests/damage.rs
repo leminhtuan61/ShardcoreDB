@@ -5,8 +5,8 @@
 use super::*;
 use crate::log::RecoverError;
 use crate::wal::{
-    EntryRef, HardState, RecordKind, RecordWriter, ReplayError, SYNC_MARK_RECORD_LEN, Scanner,
-    SegmentHeader, Stop, last_sync_mark,
+    EntryRef, HardState, RecordKind, RecordWriter, SYNC_MARK_RECORD_LEN, Scanner, SegmentHeader,
+    Stop, last_sync_mark,
 };
 
 /// Ends an iteration of a shard and appends its bytes to the file, without
@@ -41,12 +41,7 @@ fn marks(file: &[u8]) -> Vec<usize> {
 }
 
 fn open(id: u64, file: &[u8]) -> Result<(Shard<u32>, Start), OpenError> {
-    Shard::open(
-        settings(id, 1, 0),
-        SnapshotMark::default(),
-        Some(file),
-        &silent(),
-    )
+    Shard::open(settings(id, 1, 0), None, &[file], &silent())
 }
 
 /// A group that has served a few writes, and a member of it that does not
@@ -92,13 +87,13 @@ fn an_append_begins_with_a_sync_mark_only_behind_bytes_that_are_synced() {
     step(host, 1);
     // Behind bytes that are on their way to the disk.
     let end = step(host, 2);
-    host.shard(0).wal_synced(end);
+    host.shard(0).wal_synced(0, end);
     // Behind bytes that are synced.
     let end = step(host, 3);
-    host.shard(0).wal_written(end);
+    host.shard(0).wal_written(0, end);
     // Behind bytes that are written.
     let end = step(host, 4);
-    host.shard(0).wal_synced(end);
+    host.shard(0).wal_synced(0, end);
     step(host, 5);
     assert_eq!(marked[1..], [false, true, false, true]);
 
@@ -139,11 +134,17 @@ fn a_file_is_refused_for_damage_before_its_last_sync_mark_and_cut_for_damage_beh
         let error = opened.expect_err("a file damaged where it was synced");
         match error {
             OpenError::Header(_) => assert!(byte < SEGMENT_HEADER_LEN, "bit {bit}: {error}"),
-            OpenError::Replay(ReplayError::Damaged { offset, synced }) => {
+            OpenError::Damaged {
+                file: 0,
+                offset,
+                synced_file: 0,
+                synced,
+            } => {
+                let (offset, synced) = (offset as usize, synced as usize);
                 assert!(offset <= byte && byte < synced && synced <= last);
                 let text = error.to_string();
                 assert!(
-                    text.contains(&format!("damaged at offset {offset}")),
+                    text.contains(&format!("damaged at offset {offset} of file 0")),
                     "{text}"
                 );
             }
@@ -183,8 +184,8 @@ fn an_acknowledged_entry_is_guarded_once_a_sync_mark_follows_it() {
     assert!(
         matches!(
             error,
-            OpenError::Replay(ReplayError::Damaged { offset, synced })
-                if offset == entry && synced == next
+            OpenError::Damaged { file: 0, offset, synced_file: 0, synced }
+                if offset as usize == entry && synced as usize == next
         ),
         "{error}"
     );
@@ -231,9 +232,17 @@ fn a_file_whose_header_does_not_read_is_new_only_if_it_holds_nothing_else() {
         let mut damaged = file.clone();
         damaged[bit / 8] ^= 1 << (bit % 8);
         let error = open(follower, &damaged).expect_err("a damaged header");
-        assert!(matches!(error, OpenError::Header(_)), "bit {bit}: {error}");
+        let first = marks(&file)[0] as u64;
+        assert!(
+            matches!(
+                error,
+                OpenError::Damaged { file: 0, offset: 0, synced_file: 0, synced }
+                    if synced == first
+            ),
+            "bit {bit}: {error}"
+        );
     }
-    // In front of one byte.
+    // In front of one byte, which no sync mark says anything about.
     let mut short = file[..SEGMENT_HEADER_LEN + 1].to_vec();
     short[3] ^= 1;
     assert!(matches!(open(follower, &short), Err(OpenError::Header(_))));
@@ -327,4 +336,158 @@ fn a_file_that_was_cut_goes_on_behind_the_cut() {
     // What was appended begins with a mark, where the damaged one was.
     let behind = marks(file).into_iter().find(|&mark| mark >= last);
     assert_eq!(behind, Some(last));
+}
+
+/// A log in two files: the one a snapshot ended, and the one that was
+/// begun behind the snapshot and appended to since. Returns the node, the
+/// snapshot and the files.
+fn two_files() -> (u64, Kept, Vec<u8>, Vec<u8>) {
+    let mut cluster = Cluster::with(1, small);
+    let (leader, ..) = cluster.roles();
+    cluster.host(leader).hold_snapshots = true;
+    let mut ticket = 0;
+    while cluster.host(leader).taken[0].is_none() {
+        cluster.write(leader, ticket);
+        ticket += 1;
+    }
+    cluster.write(leader, ticket);
+    // The file is whole: the next thing written is the file behind the
+    // snapshot, which is removed as soon as that one is synced.
+    let host = cluster.host(leader);
+    let old = host.files[0].clone();
+    host.keep_snapshot(0);
+    host.finish(0, 2_000);
+    for more in 1..4 {
+        cluster.write(leader, ticket + more);
+    }
+    let host = cluster.host(leader);
+    assert_eq!(host.segments[0], 1);
+    let new = host.files[0].clone();
+    (leader, host.snapshots[0].clone().unwrap(), old, new)
+}
+
+fn open_files(id: u64, base: &Kept, files: &[&[u8]]) -> Result<(Shard<u32>, Start), OpenError> {
+    let mut config = settings(id, 1, 0);
+    small(&mut config);
+    Shard::open(config, Some(&base.0), files, &silent())
+}
+
+/// A sync mark says that the files before its own were synced in full.
+/// With one in a later file, an earlier file that does not read to its
+/// end is damaged, wherever the bit is, and so is the later file before
+/// its last mark, its header included. The error names the file.
+#[test]
+fn a_sync_mark_in_a_later_file_guards_the_files_before_it() {
+    let (id, base, old, new) = two_files();
+    let (shard, start) = open_files(id, &base, &[&old, &new]).unwrap();
+    assert_eq!((start.segment, start.len as usize), (1, new.len()));
+    assert!(start.remove.is_empty() && start.write.is_empty());
+    let held = shard.group().log().last_index();
+    let first = marks(&new)[0];
+    let last = last_sync_mark(&new).unwrap();
+    assert!(first < last, "{:?}", records(&new));
+
+    let mut damaged = old.clone();
+    for bit in 0..old.len() * 8 {
+        let (byte, mask) = (bit / 8, 1u8 << (bit % 8));
+        damaged[byte] ^= mask;
+        let error = open_files(id, &base, &[&damaged, &new]).expect_err("a damaged file");
+        damaged[byte] ^= mask;
+        let OpenError::Damaged {
+            file: 0,
+            offset,
+            synced_file,
+            synced,
+        } = error
+        else {
+            panic!("bit {bit}: {error}");
+        };
+        assert!(offset as usize <= byte, "bit {bit}");
+        assert!((synced_file, synced as usize) > (0, byte), "bit {bit}");
+        assert!((synced_file, synced as usize) <= (1, first), "bit {bit}");
+    }
+    let mut damaged = new.clone();
+    for bit in 0..new.len() * 8 {
+        let (byte, mask) = (bit / 8, 1u8 << (bit % 8));
+        damaged[byte] ^= mask;
+        let opened = open_files(id, &base, &[&old, &damaged]);
+        damaged[byte] ^= mask;
+        if byte >= last {
+            let (cut, start) = opened.unwrap_or_else(|error| panic!("bit {bit}: {error}"));
+            assert_eq!(start.segment, 1);
+            assert!((last..=byte).contains(&(start.len as usize)), "bit {bit}");
+            assert!(cut.group().log().last_index() <= held);
+            continue;
+        }
+        let error = opened.expect_err("a damaged file");
+        let OpenError::Damaged {
+            file: 1,
+            offset,
+            synced_file: 1,
+            synced,
+        } = error
+        else {
+            panic!("bit {bit}: {error}");
+        };
+        assert!(offset as usize <= byte && byte < synced as usize);
+        assert_eq!(offset == 0, byte < SEGMENT_HEADER_LEN, "bit {bit}");
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!("offset {offset} of file 1")),
+            "{text}"
+        );
+    }
+}
+
+/// Without a sync mark in the later file nothing says that it, or the
+/// end of the file before it, was ever synced. The later file is what a
+/// crash left of a file that was begun: it is passed over, whatever it
+/// holds, and the earlier file is cut like the only file of a log.
+#[test]
+fn a_later_file_without_a_sync_mark_guards_nothing() {
+    let (id, base, old, new) = two_files();
+    let first = marks(&new)[0];
+    let begun = &new[..first];
+    let last = last_sync_mark(&old).unwrap();
+    let (whole, _) = open_files(id, &base, &[&old, begun]).unwrap();
+    let held = whole.group().log().last_index();
+
+    // The end of the earlier file torn, and a bit in its last append.
+    let torn = &old[..old.len() - 3];
+    let mut flipped = old.clone();
+    flipped[last + SYNC_MARK_RECORD_LEN + 9] ^= 1;
+    for earlier in [torn, &flipped[..]] {
+        let (shard, start) = open_files(id, &base, &[earlier, begun]).unwrap();
+        assert_eq!((start.segment, &start.remove[..]), (0, &[1][..]));
+        assert!((last..old.len()).contains(&(start.len as usize)));
+        assert!(shard.group().log().last_index() <= held);
+        // Before its last mark the earlier file is guarded by itself.
+        let mut damaged = earlier.to_vec();
+        damaged[last - 1] ^= 1;
+        let error = open_files(id, &base, &[&damaged, begun]).expect_err("damage");
+        assert!(
+            matches!(error, OpenError::Damaged { file: 0, .. }),
+            "{error}"
+        );
+    }
+
+    // The header of the later file does not read.
+    let mut headless = begun.to_vec();
+    headless[20] ^= 1;
+    let (shard, start) = open_files(id, &base, &[&old, &headless]).unwrap();
+    assert_eq!((start.segment, &start.remove[..]), (0, &[1][..]));
+    assert_eq!(start.len as usize, old.len());
+    assert_eq!(shard.group().log().last_index(), held);
+    // The same header in front of an append that begins with a mark.
+    let mut headless = new[..first + SYNC_MARK_RECORD_LEN].to_vec();
+    headless[20] ^= 1;
+    let error = open_files(id, &base, &[&old, &headless]).expect_err("damage");
+    assert!(
+        matches!(
+            error,
+            OpenError::Damaged { file: 1, offset: 0, synced_file: 1, synced }
+                if synced as usize == first
+        ),
+        "{error}"
+    );
 }

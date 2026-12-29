@@ -223,12 +223,39 @@ pub enum Input<M> {
     Propose(Vec<u8>),
 }
 
+/// What happened to the state machine of a node, for the checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreEvent {
+    /// The entry `index` was applied.
+    Applied {
+        /// The index of the entry.
+        index: u64,
+        /// The checksum of the state machine after it
+        /// ([`Replica::state_digest`]).
+        state: u64,
+        /// The time the entry carries, if it carries one.
+        time: Option<u64>,
+    },
+    /// The contents were replaced by a snapshot, or loaded from one at the
+    /// start.
+    Restored {
+        /// The index of the last entry the snapshot holds.
+        index: u64,
+        /// The checksum of the state machine with the snapshot's contents.
+        state: u64,
+    },
+}
+
 /// What a node wants done in answer to an input.
 #[derive(Clone, Debug)]
 pub struct Output<M> {
     pub(crate) sends: Vec<(NodeId, M)>,
     pub(crate) disk: Vec<(u64, DiskOp)>,
     pub(crate) applied: Vec<(u64, EntryId)>,
+    pub(crate) store: Vec<StoreEvent>,
+    /// The index a snapshot ended at, and how many entries were reported
+    /// as applied before it.
+    pub(crate) restores: Vec<(usize, u64)>,
     pub(crate) replies: Vec<Vec<u8>>,
     pub(crate) exit: bool,
     pub(crate) reason: Option<String>,
@@ -240,6 +267,8 @@ impl<M> Default for Output<M> {
             sends: Vec::new(),
             disk: Vec::new(),
             applied: Vec::new(),
+            store: Vec::new(),
+            restores: Vec::new(),
             replies: Vec::new(),
             exit: false,
             reason: None,
@@ -306,6 +335,22 @@ impl<M> Output<M> {
         self.applied.push((index, entry));
     }
 
+    /// Reports the state machine after the entry `index`, which was just
+    /// reported as [`applied`](Self::applied), and the time the entry
+    /// carries, if any: for the checks that state machines agree at every
+    /// index and that time does not go back along the log.
+    pub fn applied_state(&mut self, index: u64, state: u64, time: Option<u64>) {
+        self.store.push(StoreEvent::Applied { index, state, time });
+    }
+
+    /// Reports that the node's state machine now holds the contents of a
+    /// snapshot that ends at `index`, in the place of what it held: the
+    /// next entry it applies is the one behind `index`.
+    pub fn restored(&mut self, index: u64, state: u64) {
+        self.store.push(StoreEvent::Restored { index, state });
+        self.restores.push((self.applied.len(), index));
+    }
+
     /// Answers a client. What the bytes mean is between the node and
     /// whoever reads [`World::client_log`].
     pub fn reply(&mut self, reply: Vec<u8>) {
@@ -341,6 +386,11 @@ impl<M> Output<M> {
         &self.applied
     }
 
+    /// What was reported of the state machine.
+    pub fn store_events(&self) -> &[StoreEvent] {
+        &self.store
+    }
+
     /// The answers to clients.
     pub fn replies(&self) -> &[Vec<u8>] {
         &self.replies
@@ -372,14 +422,14 @@ pub trait Node: Replica + Sized {
     /// Handles one input.
     fn step(&mut self, now: Now, input: Input<Self::Message>, out: &mut Output<Self::Message>);
 
-    /// How many bytes at the beginning of a file of such a node are
-    /// guarded: a node that starts finds every damage in them and does not
-    /// take it for what a crash left. `bytes` is what the file holds. A
+    /// How many bytes at the beginning of a file on the disk of such a
+    /// node are guarded: a node that starts from the disk finds every
+    /// damage in them and does not take it for what a crash left. A
     /// nemesis that flips bits keeps to this part unless it is told
     /// otherwise ([`Nemesis::corruption`]).
     ///
     /// The whole file, unless the node says otherwise.
-    fn guarded_len(_file: &str, bytes: &[u8]) -> usize {
-        bytes.len()
+    fn guarded_len(disk: &Disk, file: &str) -> usize {
+        disk.read(file).map_or(0, <[u8]>::len)
     }
 }
