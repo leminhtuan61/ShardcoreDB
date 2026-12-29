@@ -33,15 +33,17 @@
 //! - `persist` (Linux only): a thread's shard together with its io_uring,
 //!   and the writing of snapshot files through it.
 //! - `sys` (Linux only): the few system calls made directly.
+//! - `peer` (Linux only, with the `replication` feature): the connections
+//!   of a thread to the same thread of the other nodes.
 //!
 //! Request parsing and reply encoding come from `shardcoredb-resp`, the rings
 //! from `shardcoredb-spsc`, and each shard is a
 //! [`ShardStore`](shardcoredb_storage::ShardStore) from `shardcoredb-storage`.
 //!
-//! Everything except `server`, `worker`, `filejob`, `persist` and `sys` is
-//! portable, so its tests run on any host. `unsafe` is confined to
-//! [`bufring`], `worker`, `filejob`, `persist` and `sys` (and, outside this
-//! crate, to the ring in `shardcoredb-spsc`).
+//! Everything except `server`, `worker`, `filejob`, `persist`, `sys` and
+//! `peer` is portable, so its tests run on any host. `unsafe` is confined to
+//! [`bufring`], `worker`, `filejob`, `persist`, `sys` and `peer` (and,
+//! outside this crate, to the ring in `shardcoredb-spsc`).
 
 pub mod bufring;
 pub mod cluster;
@@ -51,6 +53,8 @@ pub mod dispatch;
 mod filejob;
 pub mod hot;
 pub mod info;
+#[cfg(all(target_os = "linux", feature = "replication"))]
+pub mod peer;
 #[cfg(target_os = "linux")]
 mod persist;
 pub mod replies;
