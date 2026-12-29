@@ -12,6 +12,12 @@ pub enum Class {
     /// entry is applied. A write that turns out to change nothing (a `DEL`
     /// of a missing key, a `SET` with `NX` on an existing one) is a write
     /// all the same.
+    ///
+    /// A write with keys in several shards (`DEL`, `MSET`) is not one
+    /// write: the server splits it, and each shard proposes its part to
+    /// its own log and answers for it, so the parts are not atomic
+    /// together. `MSETNX` is refused unless all its keys are in one shard,
+    /// and is one write there.
     Write,
     /// Reads keys: it is never logged, and waits for a read index and for
     /// the writes queued before it.
@@ -29,6 +35,8 @@ pub const COMMANDS: &[(&str, Class)] = &[
     ("SETEX", Class::Write),
     ("PSETEX", Class::Write),
     ("DEL", Class::Write),
+    ("MSET", Class::Write),
+    ("MSETNX", Class::Write),
     ("INCR", Class::Write),
     ("DECR", Class::Write),
     ("INCRBY", Class::Write),
