@@ -54,8 +54,8 @@ fn a_leader_whose_write_failed_stops_and_gives_its_operations_back() {
     host.shard(0).wal_failed();
     // What was written and synced behind the write that failed says
     // nothing.
-    host.shard(0).wal_written(end + 100);
-    host.shard(0).wal_synced(end + 100);
+    host.shard(0).wal_written(0, end + 100);
+    host.shard(0).wal_synced(0, end + 100);
     assert!(host.shard(0).stopped());
     assert_eq!(host.shard(0).status(), ShardStatus::NoLeader);
 
@@ -114,7 +114,7 @@ fn a_follower_whose_write_failed_acknowledges_nothing() {
     let end = out.wal_offset + out.wal.len() as u64;
     let host = cluster.host(follower);
     host.shard(0).wal_failed();
-    host.shard(0).wal_synced(end);
+    host.shard(0).wal_synced(0, end);
     assert!(finish(host, 0, now).is_empty(), "nothing is acknowledged");
     for _ in 0..5 {
         cluster.tick();

@@ -14,9 +14,12 @@
 //! After a restart the log is rebuilt by [`ShardLog::recover`] from what
 //! [`Replay`](crate::wal::Replay) read back.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 
-use raft::eraftpb::{ConfState, Entry, EntryType, HardState as RaftHardState, Snapshot};
+use raft::eraftpb::{
+    ConfState, Entry, EntryType, HardState as RaftHardState, Snapshot, SnapshotMetadata,
+};
 use raft::{GetEntriesContext, RaftState, Storage, StorageError};
 
 use crate::wal::{EntryRef, HardState, LogState, RecordWriter, SnapshotMark, StoredEntry};
@@ -42,8 +45,9 @@ pub enum RecoverError {
         /// Index of the first entry of the log.
         found: u64,
     },
-    /// The log holds the entry the snapshot ends at, with another term. The
-    /// log and the snapshot are not of the same history.
+    /// The log holds the entry the snapshot ends at, with another term, and
+    /// knows its own to be committed. The log and the snapshot are not of
+    /// the same history.
     TermMismatch {
         /// Index the snapshot ends at.
         index: u64,
@@ -116,6 +120,12 @@ pub struct ShardLog {
     base: SnapshotMark,
     /// The entries `base.index + 1`, `base.index + 2`, and so on.
     entries: VecDeque<StoredEntry>,
+    /// Where the latest snapshot of the shard ends that can be sent to
+    /// another member; at or behind `base`.
+    snapshot: Option<SnapshotMark>,
+    /// The highest index the protocol asked a snapshot for and got none;
+    /// 0 if it has not.
+    wanted: Cell<u64>,
 }
 
 impl ShardLog {
@@ -133,6 +143,8 @@ impl ShardLog {
             hard_state: HardState::default(),
             base: SnapshotMark::default(),
             entries: VecDeque::new(),
+            snapshot: None,
+            wanted: Cell::new(0),
         }
     }
 
@@ -142,7 +154,13 @@ impl ShardLog {
     /// says where the snapshot ends that the shard's contents were loaded
     /// from (index 0 and term 0 if there was none). Entries up to `base`
     /// are dropped: the snapshot holds their effect. If the whole log ends
-    /// before `base`, it is void and the log begins anew behind `base`.
+    /// before `base`, it is void and the log begins anew behind `base`. So
+    /// it is if the log holds another entry at `base.index` than the
+    /// snapshot ends at and does not know its own to be committed: a
+    /// snapshot holds committed entries only, so the log's entry was never
+    /// committed, and neither was what follows it. That is the log of a
+    /// member that was sent a snapshot and went down before it had written
+    /// the snapshot's mark.
     pub fn recover(
         voters: &[u64],
         state: &LogState,
@@ -150,6 +168,7 @@ impl ShardLog {
     ) -> Result<Self, RecoverError> {
         let mut log = Self::new(voters);
         log.base = base;
+        log.snapshot = (base.index > 0).then_some(base);
         if let Some(mark) = state.snapshot()
             && mark.index > base.index
         {
@@ -158,8 +177,12 @@ impl ShardLog {
                 mark: mark.index,
             });
         }
+        let committed = state.hard_state().map_or(0, |hard_state| hard_state.commit);
         let reaches_base = state.last_index().is_some_and(|last| last >= base.index);
-        if reaches_base {
+        let diverges = state
+            .entry(base.index)
+            .is_some_and(|entry| entry.term != base.term && committed < base.index);
+        if reaches_base && !diverges {
             let first = state.first_index().unwrap_or(0);
             if first > base.index + 1 {
                 return Err(RecoverError::Gap {
@@ -304,7 +327,72 @@ impl ShardLog {
         wal.snapshot(out, mark);
         self.entries.clear();
         self.base = mark;
+        self.snapshot = Some(mark);
         self.hard_state.commit = self.hard_state.commit.max(mark.index);
+    }
+
+    /// Where the latest snapshot ends that can be sent to another member.
+    pub fn snapshot_mark(&self) -> Option<SnapshotMark> {
+        self.snapshot
+    }
+
+    /// The index at or above which the protocol wanted a snapshot for
+    /// another member since the last call, when the log had none to offer.
+    pub fn take_wanted(&self) -> Option<u64> {
+        let wanted = self.wanted.replace(0);
+        (wanted > 0).then_some(wanted)
+    }
+
+    /// Writes the log as it follows a snapshot of the shard that ends at
+    /// `mark` and is kept: the mark, the entries behind it and the hard
+    /// state. Written at the beginning of a segment, this makes the
+    /// segments before it dispensable. The snapshot is the one offered to
+    /// other members from now on.
+    ///
+    /// # Panics
+    ///
+    /// If `mark` is before [`base`](Self::base), is not committed, or names
+    /// another term than the log holds at its index.
+    pub fn checkpoint(&mut self, wal: &mut RecordWriter, out: &mut Vec<u8>, mark: SnapshotMark) {
+        assert!(
+            mark.index >= self.base.index && mark.index <= self.hard_state.commit,
+            "a snapshot at {} of a log that begins behind {} and has committed {}",
+            mark.index,
+            self.base.index,
+            self.hard_state.commit
+        );
+        assert_eq!(
+            self.term(mark.index),
+            Some(mark.term),
+            "the term at the mark"
+        );
+        wal.snapshot(out, mark);
+        let behind = (mark.index - self.base.index) as usize;
+        wal.entries(
+            out,
+            mark.index + 1,
+            self.entries.iter().skip(behind).map(|entry| EntryRef {
+                term: entry.term,
+                kind: entry.kind,
+                data: &entry.data,
+            }),
+        );
+        wal.hard_state(out, self.hard_state);
+        self.snapshot = Some(mark);
+    }
+
+    /// The index to [`compact`](Self::compact) to after a snapshot that
+    /// ends at `index`, if the entries before the snapshot's end are kept
+    /// until they add up to `bytes` of payload: with them a member that is
+    /// a little behind is brought up to date from the log.
+    pub fn keep_before(&self, index: u64, bytes: u64) -> u64 {
+        let mut at = index.min(self.last_index());
+        let mut kept: u64 = 0;
+        while at > self.base.index && kept < bytes {
+            kept += self.entry(at).map_or(0, |entry| entry.data.len() as u64);
+            at -= 1;
+        }
+        at.max(self.base.index)
     }
 
     /// Drops the entries up to and including `index` from memory, after a
@@ -318,7 +406,7 @@ impl ShardLog {
     ///
     /// # Panics
     ///
-    /// If `index` is not committed.
+    /// If `index` is not committed, or behind the latest snapshot.
     pub fn compact(&mut self, index: u64) {
         if index <= self.base.index {
             return;
@@ -327,6 +415,10 @@ impl ShardLog {
             index <= self.hard_state.commit,
             "entry {index} is not committed (commit index {})",
             self.hard_state.commit
+        );
+        assert!(
+            self.snapshot.is_some_and(|mark| mark.index >= index),
+            "no snapshot holds entry {index}"
         );
         let term = self.term(index).expect("a committed entry is held");
         self.entries.drain(..(index - self.base.index) as usize);
@@ -408,10 +500,28 @@ impl Storage for ShardLog {
         Ok(ShardLog::last_index(self))
     }
 
-    /// Always "temporarily unavailable": this log knows where the shard's
-    /// snapshot ends, but does not hold its contents.
-    fn snapshot(&self, _request_index: u64, _to: u64) -> raft::Result<Snapshot> {
-        Err(StorageError::SnapshotTemporarilyUnavailable.into())
+    /// Where the latest snapshot ends and who the members are, without the
+    /// snapshot's contents: this log does not hold them. "Temporarily
+    /// unavailable" while there is no snapshot at or above `request_index`;
+    /// [`take_wanted`](ShardLog::take_wanted) then says that one is wanted.
+    fn snapshot(&self, request_index: u64, _to: u64) -> raft::Result<Snapshot> {
+        match self.snapshot {
+            Some(mark) if mark.index >= request_index => Ok(Snapshot {
+                metadata: Some(SnapshotMetadata {
+                    conf_state: Some(ConfState {
+                        voters: self.voters.clone(),
+                        ..Default::default()
+                    }),
+                    index: mark.index,
+                    term: mark.term,
+                }),
+                ..Default::default()
+            }),
+            _ => {
+                self.wanted.set(self.wanted.get().max(request_index).max(1));
+                Err(StorageError::SnapshotTemporarilyUnavailable.into())
+            }
+        }
     }
 }
 
@@ -440,19 +550,30 @@ mod tests {
 
     /// A segment and the writer behind its header.
     fn segment() -> (Vec<u8>, RecordWriter) {
+        segment_at(0, 1)
+    }
+
+    /// Segment `sequence` of a log, begun for the entry at `first_index`.
+    fn segment_at(sequence: u64, first_index: u64) -> (Vec<u8>, RecordWriter) {
         let mut bytes = Vec::new();
         let header = SegmentHeader {
             identity: IDENTITY,
-            sequence: 0,
-            first_index: 1,
+            sequence,
+            first_index,
         };
         let wal = RecordWriter::new(header.encode(&mut bytes));
         (bytes, wal)
     }
 
     fn replay(bytes: &[u8]) -> LogState {
+        replay_all(&[bytes])
+    }
+
+    fn replay_all(segments: &[&[u8]]) -> LogState {
         let mut replay = Replay::new(IDENTITY);
-        replay.segment(bytes).unwrap();
+        for bytes in segments {
+            replay.segment(bytes).unwrap();
+        }
         replay.into_state()
     }
 
@@ -575,9 +696,12 @@ mod tests {
                 commit: 4,
             },
         );
+        let mark = SnapshotMark { index: 3, term: 3 };
+        let (mut next, mut next_wal) = segment_at(1, 4);
+        log.checkpoint(&mut next_wal, &mut next, mark);
         log.compact(3);
         log.compact(2);
-        assert_eq!(log.base(), SnapshotMark { index: 3, term: 3 });
+        assert_eq!(log.base(), mark);
         assert_eq!(Storage::first_index(&log).unwrap(), 4);
         assert_eq!(Storage::last_index(&log).unwrap(), 5);
         assert_eq!(Storage::term(&log, 3).unwrap(), 3);
@@ -585,13 +709,100 @@ mod tests {
         assert!(compacted(log.entries(3, 5, None, context())));
         assert_eq!(log.entries(4, 6, None, context()).unwrap(), entries[3..]);
 
-        // A restart from the same snapshot finds the same log.
-        let recovered = ShardLog::recover(&[1], &replay(&bytes), log.base()).unwrap();
+        // A restart from the same snapshot finds the same log: in the
+        // segment that was written to before, in the one that was begun
+        // for the snapshot, whatever of it reached the disk, and in both.
+        let recovered = ShardLog::recover(&[1], &replay(&bytes), mark).unwrap();
         assert_eq!(recovered, log);
+        let recovered = ShardLog::recover(&[1], &replay(&next), mark).unwrap();
+        assert_eq!(recovered, log);
+        let header = crate::wal::SEGMENT_HEADER_LEN;
+        for len in header..=next.len() {
+            let mut replay = Replay::new(IDENTITY);
+            replay.segment(&bytes).unwrap();
+            replay.segment(&next[..len]).unwrap();
+            let recovered = ShardLog::recover(&[1], replay.state(), mark).unwrap();
+            assert_eq!(recovered, log, "{len} bytes of the new segment");
+        }
 
+        let mark = SnapshotMark { index: 4, term: 4 };
+        log.checkpoint(&mut next_wal, &mut next, mark);
         log.compact(4);
         assert_eq!(log.last_index(), 5);
         assert_eq!(log.first_index(), 5);
+        let state = replay_all(&[&bytes, &next]);
+        assert_eq!(ShardLog::recover(&[1], &state, mark).unwrap(), log);
+    }
+
+    #[test]
+    fn a_snapshot_is_offered_once_one_is_kept_and_asked_for_until_then() {
+        let (mut bytes, mut wal) = segment();
+        let mut log = ShardLog::new(&[1, 2]);
+        let entries: Vec<Entry> = (1..=4).map(|i| entry(i, 1, b"data")).collect();
+        log.append(&mut wal, &mut bytes, &entries);
+        let hard_state = HardState {
+            term: 1,
+            vote: 1,
+            commit: 4,
+        };
+        log.set_hard_state(&mut wal, &mut bytes, hard_state);
+        let unavailable = |result: raft::Result<Snapshot>| {
+            matches!(
+                result,
+                Err(Error::Store(StorageError::SnapshotTemporarilyUnavailable))
+            )
+        };
+
+        assert_eq!(log.take_wanted(), None);
+        assert!(unavailable(log.snapshot(0, 2)));
+        assert_eq!(log.take_wanted(), Some(1));
+        assert_eq!(log.take_wanted(), None);
+
+        let mark = SnapshotMark { index: 2, term: 1 };
+        log.checkpoint(&mut wal, &mut bytes, mark);
+        assert_eq!(log.snapshot_mark(), Some(mark));
+        // The entries stay until they are compacted.
+        assert_eq!(log.first_index(), 1);
+        let snapshot = log.snapshot(2, 2).unwrap();
+        let metadata = snapshot.metadata.unwrap();
+        assert_eq!((metadata.index, metadata.term), (2, 1));
+        assert_eq!(metadata.conf_state.unwrap().voters, [1, 2]);
+        assert!(snapshot.data.is_empty());
+        assert_eq!(log.take_wanted(), None);
+
+        // A member that asks for a later one waits for it.
+        assert!(unavailable(log.snapshot(4, 2)));
+        assert!(unavailable(log.snapshot(3, 2)));
+        assert_eq!(log.take_wanted(), Some(4));
+    }
+
+    #[test]
+    fn entries_before_a_snapshot_are_kept_up_to_a_size() {
+        let (mut bytes, mut wal) = segment();
+        let mut log = ShardLog::new(&[1]);
+        let entries: Vec<Entry> = (1..=6).map(|i| entry(i, 1, b"0123456789")).collect();
+        log.append(&mut wal, &mut bytes, &entries);
+        assert_eq!(log.keep_before(5, 0), 5);
+        assert_eq!(log.keep_before(5, 1), 4);
+        assert_eq!(log.keep_before(5, 10), 4);
+        assert_eq!(log.keep_before(5, 11), 3);
+        assert_eq!(log.keep_before(5, 1 << 30), 0);
+        assert_eq!(log.keep_before(9, 20), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "no snapshot holds entry 1")]
+    fn an_entry_that_no_snapshot_holds_is_not_compacted() {
+        let (mut bytes, mut wal) = segment();
+        let mut log = ShardLog::new(&[1]);
+        log.append(&mut wal, &mut bytes, &[entry(1, 1, b"a")]);
+        let hard_state = HardState {
+            term: 1,
+            vote: 1,
+            commit: 1,
+        };
+        log.set_hard_state(&mut wal, &mut bytes, hard_state);
+        log.compact(1);
     }
 
     #[test]
@@ -699,6 +910,24 @@ mod tests {
         assert_eq!(ahead.last_index(), 8);
         assert_eq!(ahead.hard_state().commit, 8);
         assert_eq!(ahead.hard_state().term, 2);
+
+        // So does one that ends at an entry which the log holds with
+        // another term and has not committed: the snapshot was sent by a
+        // later leader, and the member went down before it wrote that to
+        // its log.
+        log.set_hard_state(
+            &mut wal,
+            &mut bytes,
+            HardState {
+                term: 2,
+                vote: 1,
+                commit: 3,
+            },
+        );
+        let other = ShardLog::recover(&[1], &replay(&bytes), at(4, 3)).unwrap();
+        assert_eq!(other.first_index(), 5);
+        assert_eq!(other.last_index(), 4);
+        assert_eq!(other.hard_state().commit, 4);
     }
 
     #[test]
