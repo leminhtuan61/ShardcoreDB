@@ -11,7 +11,7 @@ make baseline
 Published results, with the raw CSV behind every number, are in
 [`bench/baselines/`](../bench/baselines/).
 
-Nine sets of results are published. All come from one laptop, not from real Linux hardware:
+Ten sets of results are published. All come from one laptop, not from real Linux hardware:
 
 | Results | Section |
 |---|---|
@@ -23,6 +23,7 @@ Nine sets of results are published. All come from one laptop, not from real Linu
 | Faster index lookups: the lookup path profiled, prefetch hints for batches, before and after at 10,000,000 keys and against Valkey on 2 and 4 cores | [Faster index lookups, 2026-12-28](#faster-index-lookups-2026-12-28) |
 | Hot keys: reads of the most read keys answered from copies on every thread, against the same server without them | [Hot keys, 2026-12-29](#hot-keys-2026-12-29) |
 | Three replicated nodes against one replicated node and against replication off, snapshots during the run, and the time until writes are accepted again after the leader is stopped | [Three replicated nodes, 2026-12-30](#three-replicated-nodes-2026-12-30) |
+| The replicated write path: where a leader and a follower spend their time on a write, and one node and three nodes before and after a write is copied and parsed less often | [The replicated write path, 2026-12-30](#the-replicated-write-path-2026-12-30) |
 | Memory per key and after deletes, against Valkey and Dragonfly | [Memory](#memory) |
 
 Earlier throughput runs (2026-12-20 to 2026-12-22, on 2 cores, with an older harness and an
@@ -186,7 +187,167 @@ the servers by latency at equal load. What differs clearly is the CPU the server
 rate: about half of Valkey's at 2 cores, and 74% to 89% of it at 4 cores. Latency on 1 core was not
 measured.
 
-### Memory
+### The replicated write path, 2026-12-30
+
+**What this is:** where a replicated node spends its processor time on a write, and what
+changed when a write is copied and parsed less often on its way through the log: the
+same three configurations as in [Three replicated nodes](#three-replicated-nodes-2026-12-30)
+(**A** replication off, **B0** one replicated node, **C** three nodes), before (`main` at
+`1cdaaa1`) and after, on one thread.
+
+**Laptop VM figures, and relative ones.** Everything said there holds here: one Docker
+Desktop VM (8 vCPUs, 7.7 GB) on an Apple M1 Pro, the three nodes and the load generator in
+it, loopback between them, data directories on tmpfs, so no network and no disk is in any
+number. The Mac was not idle (1-minute load average 3.1 to 6.7 at the start of an
+invocation, median 4.5, from other applications), and the same case differs by 5% between
+repeats at pipeline 1 and by more on `set` at pipeline 16. Read a row as before against
+after, and a difference inside the brackets as no difference.
+
+| | |
+|---|---|
+| Load | memtier 2.6.2 on vCPUs `4-7`, 100 connections, pipeline 1 and 16, `get` and `set` (`SET key value EX 3600`) on 1,000,000 loaded keys, 16-byte keys, 32-byte values, 7 s per test after 3 s of warm-up |
+| Servers | one thread per node; the nodes of C on vCPUs `0`, `1`, `2`; `--wal-sync always`; `--raft-snapshot-bytes` 1 TiB, so no snapshot is taken and every entry stays in memory |
+| Runs | 3 per case and side, each in fresh servers; 6 for B0 and C at pipeline 16, where the first three spread most. **Median, lowest and highest in brackets** |
+| Machine | the bench lock held and the one other running container paused for every invocation; [`conditions.csv`](../bench/baselines/2026-12-30-docker-desktop-write-cost/conditions.csv) has the load and that container's CPU (0%) per invocation |
+
+### Where the time goes
+
+Sampled with `perf` (`cpu-clock`, 2 kHz, call graphs from a build with frame pointers) on
+the `set` test at pipeline 16, and turned into time per operation: the share of a node's
+samples in a category times the processor time the node used per operation. Kernel time is
+attributed by what it was doing, user time by the function of the server it was in. The
+columns "before" are `main`.
+
+| ns of CPU per `SET`, pipeline 16 | B0 before | B0 after | C leader before | C leader after | C follower before | C follower after |
+|---|---:|---:|---:|---:|---:|---:|
+| Replies and requests of clients, in the kernel's TCP stack | 347 | 349 | 535 | 469 | – | – |
+| Messages between nodes, in the kernel's TCP stack | – | – | (in the row above) | (in the row above) | 82 | 83 |
+| Page faults: fresh memory for entries and their copies | 61 | 66 | 112 | 101 | 139 | 110 |
+| Log file: the write, on a kernel worker thread | 64 | 63 | 108 | 116 | 99 | 109 |
+| Log file: `fallocate` of the next 64 MiB (tmpfs fills them with zeros) | 34 | 40 | 31 | 26 | 37 | 34 |
+| Executing the write in the store | 94 | 92 | 128 | 119 | 119 | 112 |
+| **Parsing requests** | **101** | **48** | **110** | **50** | **52** | **23** |
+| **Prefetching the keys of a batch** | **40** | **22** | **48** | **25** | **34** | **23** |
+| **The member: log record, steps to apply** | **36** | **24** | **41** | **33** | **54** | **38** |
+| **Writes into the entry** | **25** | **17** | **27** | **20** | – | – |
+| **Frames for the other nodes** | – | – | **22** | **10** | 2 | 2 |
+| Decoding the messages of other nodes | – | – | 9 | 9 | 21 | 26 |
+| The consensus library | 9 | 12 | 26 | 34 | 5 | 9 |
+| Everything else | 82 | 78 | 109 | 122 | 82 | 142 |
+| **Total** | **893** | **811** | **1,306** | **1,134** | **726** | **711** |
+
+- **Most of a write is not replication.** Two thirds of the time of one node (B0) is what a
+  server without replication also spends: the TCP stack, executing the write, parsing
+  it once. The log costs about 100 ns per write in the kernel (the write and the
+  `fallocate`, both on tmpfs here) and 60 ns in page faults.
+- **A write was parsed four times on the leader and twice on a follower**: when it arrived
+  (once to look ahead in the pipeline for keys to prefetch, once to dispatch it), and when
+  it was applied (once for the key to prefetch, once to execute it). It is now parsed twice
+  on the leader, once on a follower. Those are the rows in bold together with the copies:
+  the member cloned every entry out of its log to apply it, the log copied every payload it
+  appended, a message for another node was encoded into a vector and copied into its frame,
+  and the entry of an iteration grew by reallocation.
+- **`Item::parse`, which stood out on a follower in the flat profile, is not in the apply
+  path.** With call graphs it is the expiry sweep: every `SET` of the load has an expiry,
+  and the sweep visits items that are not in the processor's cache. It costs the same on a
+  server without replication (4 to 9 ns per write in these runs; a follower just does
+  little else), so the store was left alone.
+- **The page faults are the entries kept in memory.** 24.4 faults per 1,000 writes is what
+  one copy of every entry in memory takes when none is ever released, which is how these
+  runs are set up (no snapshot, so the log is never cut). A leader of three takes 27 on
+  `main` and 38 after this change: its buffers of an iteration (the entry, the frames) are
+  now freed in a different order, and glibc returns the top of the heap to the kernel more
+  often. Raising glibc's trim threshold brings the leader down to 24.5, worth about 2% of
+  its time, but leaves less room in the memory bound of the back-pressure test and is not
+  part of this change.
+- **At pipeline 1 none of this is visible.** One reply per `send` puts two thirds of a
+  leader's time into the TCP stack (3.9 of 5.9 µs per write on B0); everything this change
+  touches is under 0.3 µs there. The profiles are in
+  [`profile/`](../bench/baselines/2026-12-30-docker-desktop-write-cost/profile/).
+
+The three-node profiles were taken while the VM was almost out of memory (three nodes that
+keep every entry twice, in tmpfs and in memory), and with the leader on another node
+before and after (moved to the same vCPU): their kernel rows differ between runs by more
+than the user rows do. Sampling itself slows a run; the throughput in a profile's header is
+not a measurement.
+
+### Before and after
+
+Throughput in commands per second from the harness; CPU per operation is the processor
+time of the server the load ran against (the leader for C) divided by the commands it
+answered.
+
+**`get`, pipeline 1**
+
+| | Runs | Before, ops/s | After, ops/s | After / before | Before, CPU µs per op | After, CPU µs per op |
+|---|---:|---:|---:|---:|---:|---:|
+| A: replication off | 3 + 3 | 202k [186k–212k] | 194k [193k–212k] | 0.96 | 4.80 [4.58–5.22] | 4.95 [4.57–5.03] |
+| B0: one node | 3 + 3 | 204k [193k–208k] | 199k [197k–216k] | 0.97 | 4.70 [4.66–5.02] | 4.88 [4.50–4.92] |
+| C: three nodes | 3 + 3 | 168k [154k–170k] | 157k [154k–175k] | 0.94 | 5.42 [5.34–5.91] | 5.79 [5.21–5.90] |
+
+**`set`, pipeline 1**
+
+| | Runs | Before, ops/s | After, ops/s | After / before | Before, CPU µs per op | After, CPU µs per op |
+|---|---:|---:|---:|---:|---:|---:|
+| A: replication off | 3 + 3 | 188k [180k–208k] | 190k [181k–207k] | 1.01 | 5.17 [4.67–5.38] | 4.68 [4.48–5.29] |
+| B0: one node | 3 + 3 | 167k [159k–168k] | 167k [155k–183k] | 1.00 | 5.83 [5.71–6.03] | 5.81 [5.31–6.18] |
+| C: three nodes | 3 + 3 | 135k [125k–137k] | 127k [118k–141k] | 0.94 | 6.42 [5.78–7.05] | 6.92 [6.30–7.34] |
+
+**`get`, pipeline 16**
+
+| | Runs | Before, ops/s | After, ops/s | After / before | Before, CPU µs per op | After, CPU µs per op |
+|---|---:|---:|---:|---:|---:|---:|
+| A: replication off | 3 + 3 | 2,108k [2,044k–2,155k] | 2,136k [2,042k–2,175k] | 1.01 | 0.45 [0.42–0.46] | 0.45 [0.45–0.47] |
+| B0: one node | 6 + 6 | 1,653k [1,616k–1,700k] | 1,863k [1,710k–1,936k] | 1.13 | 0.58 [0.57–0.60] | 0.52 [0.50–0.57] |
+| C: three nodes | 6 + 6 | 1,520k [1,403k–1,561k] | 1,691k [1,494k–1,742k] | 1.11 | 0.64 [0.62–0.68] | 0.57 [0.56–0.64] |
+
+**`set`, pipeline 16**
+
+| | Runs | Before, ops/s | After, ops/s | After / before | Before, CPU µs per op | After, CPU µs per op |
+|---|---:|---:|---:|---:|---:|---:|
+| A: replication off | 3 + 3 | 1,924k [1,788k–1,932k] | 1,897k [1,818k–1,979k] | 0.99 | 0.50 [0.50–0.54] | 0.51 [0.49–0.53] |
+| B0: one node | 6 + 6 | 1,032k [562k–1,075k] | 1,182k [769k–1,244k] | 1.15 | 0.94 [0.80–1.71] | 0.81 [0.68–1.09] |
+| C: three nodes | 6 + 6 | 770k [380k–838k] | 809k [556k–862k] | 1.05 | 1.16 [0.98–2.16] | 1.09 [0.94–1.58] |
+
+- **A, replication off, did not change**: every ratio is between 0.96 and 1.01 and every
+  range overlaps. Its code changed only in that the function feeding requests to a shard
+  now exists in two variants; the standalone one is the one that was there.
+- **One replicated node, pipeline 16: `set` +15%, `get` +13%**, with 0.13 µs (`set`) and
+  0.06 µs (`get`) less processor time per command. `get` gains because a replicated node
+  no longer parses a pipeline twice on arrival.
+- **Three nodes, pipeline 16: `get` +11%, `set` +5%.** On `set` the leader is not out of
+  processor time (it waits for a follower's answer), so less work per write shows as
+  throughput only in part: 1.16 to 1.09 µs per write at the median, with ranges that
+  overlap.
+- **Pipeline 1: no difference that these runs can show.** The medians of C are 6% lower
+  after, inside the ranges and of the size of the change in A's `get` (0.96), where
+  nothing is different.
+- The first slot of invocations ran slower on both sides (`set` at pipeline 16 on one
+  node: 562k before, 769k after, against 932k to 1,075k and 1,105k to 1,244k later); they
+  are in the ranges.
+
+### Not done, not measured
+
+- The log file on tmpfs: `fallocate` clears the pages it allocates, which costs half as
+  much again as the write; and the write and the sync of a batch are two round trips to a
+  kernel worker thread. Both depend on the file system; neither was changed, and nothing
+  here says anything about a disk.
+- The consensus library still copies an entry when it takes it in, once per follower when
+  it sends it, and once when it hands it back as committed.
+- The entries in memory (and their page faults) with snapshots on, which cut the log;
+  four threads; x86; three machines.
+
+### Reproducing these results
+
+The commands, the conditions and the raw rows are in the
+[README of the results](../bench/baselines/2026-12-30-docker-desktop-write-cost/README.md).
+The tables come from the committed files:
+
+```sh
+python3 bench/baselines/2026-12-30-docker-desktop-write-cost/tables.py
+```
+
+## Memory
 
 RSS of the server after each step, from `/proc`; the full `INFO memory` before and after every
 step is in the baseline directories (`info-memory.txt`).
