@@ -824,4 +824,11 @@ fn bgsave_save_and_lastsave() {
     let ttl = c.integer(&[b"TTL", b"lasting"]);
     assert!((1000 - passed..=1000).contains(&ttl), "TTL lasting: {ttl}");
     assert_eq!(c.get("brief"), None);
+    // The time of the shard goes on from the time of its snapshot: the key
+    // that has run out, which the snapshot still held, is removed.
+    let deadline = Instant::now() + IO_TIMEOUT;
+    while c.integer(&[b"DBSIZE"]) != keys as i64 - 1 {
+        assert!(Instant::now() < deadline, "the key that ran out stays");
+        thread::sleep(Duration::from_millis(20));
+    }
 }

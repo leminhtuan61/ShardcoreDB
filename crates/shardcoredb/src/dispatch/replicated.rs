@@ -47,15 +47,64 @@
 //!   executes those bytes, at the time its log entry carries.
 //! * **A read** is never logged. Its request, or the list of this shard's
 //!   keys of an `MGET` or `EXISTS`, is kept here until the member says the
-//!   read may run. Reads go through the same code as on a server that is
-//!   not replicated, at the time of the iteration or of the last write
-//!   executed, whichever is later.
+//!   read may run.
 //!
 //! A [`Waiting`] travels with each of them and says where the result goes:
 //! to a reply slot of a connection of this thread, or back to the thread
 //! that sent the operation. A write that comes back without one (it was
 //! handed in on another node, or to this member before a restart) is
 //! executed and its reply dropped.
+//!
+//! # Time
+//!
+//! The members of a group must end up with the same contents, and a key
+//! with a deadline is there or not depending on the time. So nothing that
+//! changes the store goes by the clock of the node:
+//!
+//! * **A write** is executed at the time its log entry carries, on every
+//!   member.
+//! * **The expiry sweep and the log cleaner** remove what has expired by
+//!   the time the log has been applied up to
+//!   ([`Shard::applied_time`](shardcoredb_replication::shard::Shard::applied_time)),
+//!   which is the same on every member after the same entry. A key they
+//!   remove is one that every later write finds expired anyway.
+//! * **A read** runs on the leader, at the member's time for reads
+//!   ([`Shard::read_time`](shardcoredb_replication::shard::Shard::read_time)):
+//!   the clock of the iteration, or the time of the log if that is later.
+//!   It removes nothing ([`Engine::read`]): a key that has expired for the
+//!   read is answered as missing and stays until a write, the sweep or the
+//!   cleaner removes it, on every member alike.
+//! * **A shard nobody writes to** would keep its keys for ever, so while
+//!   the store holds keys with a deadline and its time is more than
+//!   [`TIME_LAG_MS`] behind the clock, the leader puts an entry into the
+//!   log that carries nothing but the time
+//!   ([`Shard::advance_time`](shardcoredb_replication::shard::Shard::advance_time)).
+//!
+//! # Memory
+//!
+//! A write that is in the log is executed by every member, so none of them
+//! may refuse it for its memory limit: what a member finds free depends on
+//! what its cleaner has got to. The limit is therefore enforced where a
+//! write is taken, on the leader, before anything is put into the log:
+//!
+//! * The write is taken if what it can need at most
+//!   ([`Engine::write_need`]), together with what the writes need that
+//!   were taken and are not executed yet (the reservation), is within
+//!   what the store is sure to have free
+//!   ([`ServerStore::free_bytes`]). Else the client gets `-OOM` at once
+//!   and the log never sees the write. A write that stores nothing (`DEL`)
+//!   is always taken.
+//! * A write of the log is stored whatever the limit says
+//!   ([`ServerStore::apply_writes`]). The store makes room with its cleaner and,
+//!   if a member has none left, goes beyond its limit: a member that did
+//!   not take the write itself may hold more garbage than the leader did.
+//!   Only if there is no memory to be had at all does the member stop
+//!   ([`Stop::Memory`]): it cannot skip a write the others have.
+//!
+//! The reservation is released when the write has been executed or
+//! refused. It counts every write as a new item, so close to the limit a
+//! write can be refused that would have fitted, in particular while other
+//! writes are on their way.
 //!
 //! # What is refused
 //!
@@ -97,13 +146,14 @@ use shardcoredb_replication::entry::OpKind as Logged;
 use shardcoredb_replication::node::ShardStatus;
 use shardcoredb_replication::shard::{Do, Fatal, MAX_REQUEST_LEN, Output, Refusal};
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
+use shardcoredb_storage::StoreError;
 
 use super::{
-    Batch, CROSS_SHARD, Dispatcher, KeyList, Multi, Op, OpKind, Outcome, PREFETCH_BATCH, Reply,
-    ServerCommand, ServerStore, Ticket, shard_of,
+    Batch, CROSS_SHARD, Dispatcher, Elements, KeyList, Multi, Op, OpKind, Outcome, PREFETCH_BATCH,
+    Reply, ServerCommand, ServerStore, Ticket, shard_of,
 };
 use crate::cluster::NodeStatus;
-use crate::command::{self, Command, Engine, Routing};
+use crate::command::{self, Command, Engine, Routing, store_error};
 use crate::info::{Section, StatsReply};
 use crate::replies::{Body, ReplyQueue};
 
@@ -112,8 +162,11 @@ pub type Replica = shardcoredb_replication::shard::Shard<Waiting>;
 
 /// [`Waiting::from`] of an operation of a connection of this thread.
 const LOCAL: u16 = u16::MAX;
-/// [`Waiting::parked`] of a write.
-const NO_READ: u32 = u32::MAX;
+/// The leader moves the time of a shard that holds keys with a deadline
+/// by an entry of its own once the time the log has been applied up to is
+/// this far behind the clock, in milliseconds; see *Time* in the
+/// [module](self) documentation.
+pub const TIME_LAG_MS: u64 = 1000;
 /// A buffer of a parked read is kept for the next read unless it has grown
 /// beyond this.
 const KEEP_PARKED: usize = 64 * 1024;
@@ -154,7 +207,8 @@ pub struct Waiting {
     slot: u64,
     /// The connection, as numbered by the thread that owns it.
     conn: u32,
-    /// For a read: where its request, or its list of keys, is kept.
+    /// For a read: where its request, or its list of keys, is kept. For a
+    /// write: the bytes of the store that are reserved for it.
     parked: u32,
     /// How many outstanding results of the slot this one stands for: the
     /// keys of a part of a multi-key command, else 1.
@@ -162,18 +216,51 @@ pub struct Waiting {
     /// The thread the operation came from, or [`LOCAL`].
     from: u16,
     shape: Shape,
+    read: bool,
 }
+
+/// Why a replicated shard cannot go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// A committed entry of the log does not read.
+    Log(Fatal),
+    /// A write of the log could not be stored: there is no memory to be
+    /// had, even beyond the limit.
+    Memory,
+}
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Log(fatal) => fatal.fmt(f),
+            Self::Memory => f.write_str(
+                "a write of the log cannot be stored: the shard gets no memory for it, even \
+                 beyond --max-memory. The write stays in the log",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Stop {}
 
 impl Waiting {
     fn new(from: u16, ticket: Ticket) -> Self {
         Self {
             slot: ticket.slot,
             conn: ticket.conn,
-            parked: NO_READ,
+            parked: 0,
             keys: 1,
             from,
             shape: Shape::Whole,
+            read: false,
         }
+    }
+
+    /// The ticket of a write for which `reserved` bytes of the store are
+    /// reserved.
+    fn reserving(mut self, reserved: u32) -> Self {
+        self.parked = reserved;
+        self
     }
 
     fn part(mut self, multi: Multi, keys: u32) -> Self {
@@ -205,7 +292,6 @@ impl Parked {
             self.reads.push(Vec::new());
             u32::try_from(self.reads.len() - 1).expect("fewer than 2^32 reads wait")
         });
-        debug_assert_ne!(at, NO_READ);
         self.reads[at as usize].extend_from_slice(bytes);
         at
     }
@@ -240,6 +326,12 @@ pub(super) struct Replicated {
     /// Scratch space: the result of a step for a connection of this
     /// thread.
     reply: Vec<u8>,
+    /// What the writes that were taken and are not executed yet can need
+    /// of the store's free bytes, together.
+    reserved: usize,
+    /// The most one of those writes can need: no less than it, and 0
+    /// when nothing is reserved.
+    largest: usize,
     /// What the shards of the node say about themselves; `None` if the
     /// owner has not said ([`Dispatcher::set_node`]).
     node: Option<Arc<NodeStatus>>,
@@ -248,7 +340,49 @@ pub(super) struct Replicated {
 impl Replicated {
     fn read(&mut self, mut ticket: Waiting, bytes: &[u8]) {
         ticket.parked = self.parked.park(bytes);
+        ticket.read = true;
         self.replica.read(ticket);
+    }
+
+    /// Reserves room for a write that needs up to `need` bytes of the
+    /// store, of which `free` are free, and returns what its ticket is to
+    /// carry ([`Waiting::reserving`]). `None` if the store has no room
+    /// for it: the write is not to be handed in, and the client is to be
+    /// told.
+    fn reserve(&mut self, need: usize, free: usize) -> Option<u32> {
+        let need = u32::try_from(need).unwrap_or(u32::MAX);
+        if need > 0 && self.reserved.saturating_add(need as usize) > free {
+            // Only a member that takes writes says that it is full; any
+            // other refuses the write for what it is.
+            let takes = self.replica.status() == ShardStatus::Serving
+                || self.replica.config().admit_leading;
+            return (!takes).then_some(0);
+        }
+        self.reserved += need as usize;
+        self.largest = self.largest.max(need as usize);
+        Some(need)
+    }
+
+    /// The write of `ticket` has been executed, or will not be.
+    fn release(&mut self, ticket: &Waiting) {
+        debug_assert!(!ticket.read && self.reserved >= ticket.parked as usize);
+        self.reserved = self.reserved.saturating_sub(ticket.parked as usize);
+        if self.reserved == 0 {
+            self.largest = 0;
+        }
+    }
+}
+
+/// The result of a write that the store has no room for.
+fn out_of_memory(ticket: &Waiting, out: &mut Vec<u8>) -> Outcome {
+    let start = out.len();
+    store_error(out, StoreError::OutOfMemory);
+    match ticket.shape {
+        Shape::Status => Outcome::Status {
+            error: start..out.len(),
+            keys: ticket.keys,
+        },
+        _ => Outcome::Bytes(start..out.len()),
     }
 }
 
@@ -405,8 +539,25 @@ impl<S: ServerStore> Dispatcher<S> {
             parked: Parked::default(),
             part: Vec::new(),
             reply: Vec::new(),
+            reserved: 0,
+            largest: 0,
             node: None,
         }));
+        self.engine.store_mut().apply_writes();
+    }
+
+    /// The time the shard's log has been applied up to, by which its keys
+    /// expire; `None` if the shard is not replicated.
+    pub fn applied_time(&self) -> Option<u64> {
+        self.replicated
+            .as_deref()
+            .map(|state| state.replica.applied_time())
+    }
+
+    /// What the writes that are taken and not executed yet can need of
+    /// the store's free bytes.
+    pub fn reserved(&self) -> usize {
+        self.replicated.as_deref().map_or(0, |state| state.reserved)
     }
 
     /// Gives a replicated dispatcher what the shards of its node say about
@@ -500,7 +651,7 @@ impl<S: ServerStore> Dispatcher<S> {
             Routing::Key => {
                 let shard = shard_of(request.get(1).unwrap_or_default(), self.shards);
                 if shard == self.id {
-                    self.hand_in(conn, queue, command.is_read(), raw);
+                    self.hand_in(conn, queue, command, request, raw);
                 } else {
                     self.forward(shard, conn, queue, raw);
                 }
@@ -511,13 +662,13 @@ impl<S: ServerStore> Dispatcher<S> {
                 if !keys.all(|key| shard_of(key, self.shards) == shard) {
                     encode::error(queue.local(), CROSS_SHARD);
                 } else if shard == self.id {
-                    self.hand_in(conn, queue, command.is_read(), raw);
+                    self.hand_in(conn, queue, command, request, raw);
                 } else {
                     self.forward(shard, conn, queue, raw);
                 }
             }
             Routing::EachKey => match Multi::of(command) {
-                Some(multi) => self.each_key_replicated(conn, queue, request, multi, raw),
+                Some(multi) => self.each_key_replicated(conn, queue, command, request, multi, raw),
                 None => {
                     debug_assert!(false, "{command:?} is not split by key");
                     self.engine.execute(request, queue.local());
@@ -608,16 +759,28 @@ impl<S: ServerStore> Dispatcher<S> {
     }
 
     /// Hands a whole command of a connection of this thread, whose keys
-    /// all belong to this thread's shard, to the shard's log.
-    fn hand_in(&mut self, conn: u32, queue: &mut ReplyQueue, read: bool, raw: &[u8]) {
+    /// all belong to this thread's shard, to the shard's log. A write the
+    /// store has no room for is answered with `-OOM` instead.
+    fn hand_in(
+        &mut self,
+        conn: u32,
+        queue: &mut ReplyQueue,
+        command: Command,
+        request: Request<'_, '_>,
+        raw: &[u8],
+    ) {
         let state = self.replicated.as_deref_mut().expect(NOT_REPLICATED);
-        let slot = queue.pending();
-        let ticket = Waiting::new(LOCAL, Ticket { conn, slot });
-        if read {
-            state.read(ticket, raw);
-        } else {
-            state.replica.write(ticket, raw);
+        if command.is_read() {
+            let slot = queue.pending();
+            return state.read(Waiting::new(LOCAL, Ticket { conn, slot }), raw);
         }
+        let need = self.engine.write_need(command, request, state.largest);
+        let Some(reserved) = state.reserve(need, self.engine.store().free_bytes()) else {
+            return store_error(queue.local(), StoreError::OutOfMemory);
+        };
+        let slot = queue.pending();
+        let ticket = Waiting::new(LOCAL, Ticket { conn, slot }).reserving(reserved);
+        state.replica.write(ticket, raw);
     }
 
     /// [`each_key`](Self::each_key) for a replicated shard: the keys of
@@ -628,13 +791,13 @@ impl<S: ServerStore> Dispatcher<S> {
         &mut self,
         conn: u32,
         queue: &mut ReplyQueue,
+        command: Command,
         request: Request<'_, '_>,
         multi: Multi,
         raw: &[u8],
     ) {
         // `MSET` names a key in every other argument.
         let step = if multi == Multi::Mset { 2 } else { 1 };
-        let read = matches!(multi, Multi::Mget | Multi::Exists);
         self.owners.clear();
         let mut local = 0u32;
         for key in request.args().skip(1).step_by(step) {
@@ -643,7 +806,7 @@ impl<S: ServerStore> Dispatcher<S> {
             self.owners.push(shard as u32);
         }
         if local as usize == self.owners.len() {
-            return self.hand_in(conn, queue, read, raw);
+            return self.hand_in(conn, queue, command, request, raw);
         }
         // All of its shards, or none: a part that is refused after others
         // were handed in is the exception.
@@ -703,7 +866,11 @@ impl<S: ServerStore> Dispatcher<S> {
             self.awaiting += 1;
         }
         if local > 0 {
-            self.hand_in_keys(Waiting::new(LOCAL, ticket), multi, local, &list);
+            let mut error = Vec::new();
+            let waiting = Waiting::new(LOCAL, ticket);
+            if let Some(refused) = self.hand_in_keys(waiting, multi, local, &list, &mut error) {
+                queue.complete(slot, body_of(&refused, &error));
+            }
         }
         if let Some(state) = self.replicated.as_deref_mut() {
             state.part = list;
@@ -712,20 +879,41 @@ impl<S: ServerStore> Dispatcher<S> {
 
     /// Hands the `keys` keys of this thread's shard of a multi-key
     /// command, listed in `list`, to the shard's log: a read as the list,
-    /// a write as a request of its own.
-    fn hand_in_keys(&mut self, ticket: Waiting, multi: Multi, keys: u32, list: &[u8]) {
+    /// a write as a request of its own. If it is a write the store has no
+    /// room for, nothing is handed in: the result of the part is returned,
+    /// with its bytes appended to `out`.
+    fn hand_in_keys(
+        &mut self,
+        ticket: Waiting,
+        multi: Multi,
+        keys: u32,
+        list: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<Outcome> {
         let state = self.replicated.as_deref_mut().expect(NOT_REPLICATED);
         let ticket = ticket.part(multi, keys);
         match multi {
             Multi::Mget | Multi::Exists => state.read(ticket, list),
             Multi::Del | Multi::Mset => {
+                let mut need = 0usize;
+                if multi == Multi::Mset {
+                    let mut pairs = KeyList { rest: list };
+                    while !pairs.is_empty() {
+                        let (key, value) = (pairs.bytes(), pairs.bytes());
+                        need = need.saturating_add(self.engine.pair_need(key, value));
+                    }
+                }
+                let Some(reserved) = state.reserve(need, self.engine.store().free_bytes()) else {
+                    return Some(out_of_memory(&ticket, out));
+                };
                 let mut request = std::mem::take(&mut state.reply);
                 request.clear();
                 part_as_request(&mut request, multi, keys, list);
-                state.replica.write(ticket, &request);
+                state.replica.write(ticket.reserving(reserved), &request);
                 state.reply = request;
             }
         }
+        None
     }
 
     /// The operations of a batch received from thread `from`, on a
@@ -751,7 +939,24 @@ impl<S: ServerStore> Dispatcher<S> {
                     let state = self.replicated.as_deref_mut().expect(NOT_REPLICATED);
                     match (command, request) {
                         (Some(command), _) if command.is_read() => state.read(ticket, bytes),
-                        (Some(_), _) => state.replica.write(ticket, bytes),
+                        (Some(command), Some(request)) => {
+                            let need = self.engine.write_need(command, request, state.largest);
+                            let free = self.engine.store().free_bytes();
+                            match state.reserve(need, free) {
+                                Some(reserved) => {
+                                    state.replica.write(ticket.reserving(reserved), bytes);
+                                }
+                                None => {
+                                    let back = &mut self.outgoing[from];
+                                    let outcome = out_of_memory(&ticket, &mut back.data);
+                                    back.replies.push(Reply {
+                                        ticket: op.ticket,
+                                        outcome,
+                                    });
+                                }
+                            }
+                        }
+                        (Some(_), None) => unreachable!("a command has a request"),
                         // The sending thread routed these very bytes by
                         // the key of a command it knew. Whatever they
                         // are now, they touch no key.
@@ -769,7 +974,19 @@ impl<S: ServerStore> Dispatcher<S> {
                 }
                 OpKind::Keys(multi) => {
                     let keys = KeyList::keys(multi, bytes).count() as u32;
-                    self.hand_in_keys(Waiting::new(sender, op.ticket), multi, keys, bytes);
+                    let waiting = Waiting::new(sender, op.ticket);
+                    // The result of a refused part goes into the batch
+                    // for the sender, which is taken out for the call.
+                    let mut data = std::mem::take(&mut self.outgoing[from].data);
+                    let refused = self.hand_in_keys(waiting, multi, keys, bytes, &mut data);
+                    let back = &mut self.outgoing[from];
+                    back.data = data;
+                    if let Some(outcome) = refused {
+                        back.replies.push(Reply {
+                            ticket: op.ticket,
+                            outcome,
+                        });
+                    }
                 }
                 // Figures of this node, whatever it leads.
                 OpKind::Stats => {
@@ -822,7 +1039,15 @@ impl<S: ServerStore> Dispatcher<S> {
     /// whether to sync after them, the frames for other nodes, the files
     /// of the log that can go, and what is to be done about snapshots
     /// (among the steps, [`Do::Applied`] and [`Do::Snapshot`], which this
-    /// function passes over). Afterwards the store's time is `now_ms`.
+    /// function passes over). Afterwards the time of the commands that
+    /// are not handed to the log is `now_ms` again;
+    /// [`sweep`](Self::sweep) and [`clean`](Self::clean) go by the time
+    /// the log has been applied up to.
+    ///
+    /// Before the member is asked, it is told to move its time with an
+    /// entry of its own if the store holds keys with a deadline and its
+    /// time is more than [`TIME_LAG_MS`] behind `now_ms`; only a leader
+    /// that has no write on its way does.
     ///
     /// The member hands out a bounded part of what is committed per call.
     /// When `out.more` is set there is more: the caller acts on `out` and
@@ -833,7 +1058,8 @@ impl<S: ServerStore> Dispatcher<S> {
     /// An entry that only moves the time gives no step but its
     /// [`Do::Applied`].
     ///
-    /// An error is final: the shard cannot go on.
+    /// An error is final: the shard cannot go on. Results that were
+    /// delivered in a call that ends with one must not reach a client.
     ///
     /// # Panics
     ///
@@ -843,12 +1069,19 @@ impl<S: ServerStore> Dispatcher<S> {
         now_ms: u64,
         out: &mut Output<Waiting>,
         mut deliver: impl FnMut(Ticket, Body<'_>),
-    ) -> Result<(), Fatal> {
+    ) -> Result<(), Stop> {
         // Taken out while the steps run against the other fields.
         let mut state = self.replicated.take().expect(NOT_REPLICATED);
-        let finished = state.replica.finish(now_ms, out);
+        let behind = now_ms.saturating_sub(state.replica.applied_time()) > TIME_LAG_MS;
+        if behind && self.engine.store().expiring() > 0 {
+            state.replica.advance_time();
+        }
+        let mut finished = state.replica.finish(now_ms, out).map_err(Stop::Log);
         if finished.is_ok() {
             self.run(&mut state, now_ms, out, &mut deliver);
+            if self.engine.store().exhausted() {
+                finished = Err(Stop::Memory);
+            }
         }
         self.replicated = Some(state);
         finished
@@ -912,6 +1145,7 @@ impl<S: ServerStore> Dispatcher<S> {
                             );
                             continue;
                         };
+                        state.release(ticket);
                         let buffer = result_buffer(&mut self.outgoing, &mut state.reply, ticket);
                         let start = buffer.len();
                         Self::apply(&mut self.engine, &mut parser, *kind, bytes, buffer);
@@ -923,7 +1157,7 @@ impl<S: ServerStore> Dispatcher<S> {
                         let buffer = result_buffer(&mut self.outgoing, &mut state.reply, ticket);
                         let read = state.parked.get(ticket.parked);
                         let outcome =
-                            Self::run_read(&mut self.engine, &mut parser, ticket, read, buffer);
+                            Self::run_read(&self.engine, &mut parser, ticket, read, buffer);
                         state.parked.release(ticket.parked);
                         self.settle(ticket, outcome, &state.reply, deliver);
                     }
@@ -935,8 +1169,10 @@ impl<S: ServerStore> Dispatcher<S> {
         let leader = state.replica.leader();
         let node = state.replica.config().node.id;
         for (ticket, refusal) in &out.rejected {
-            if ticket.parked != NO_READ {
+            if ticket.read {
                 state.parked.release(ticket.parked);
+            } else {
+                state.release(ticket);
             }
             let buffer = result_buffer(&mut self.outgoing, &mut state.reply, ticket);
             let start = buffer.len();
@@ -979,27 +1215,47 @@ impl<S: ServerStore> Dispatcher<S> {
     }
 
     /// Runs a read that waited, whose request or list of keys is `read`,
-    /// and appends its result to `out`.
+    /// and appends its result to `out`. Nothing is removed from the store,
+    /// whatever has expired; see *Time* in the [module](self)
+    /// documentation.
     fn run_read(
-        engine: &mut Engine<S>,
+        engine: &Engine<S>,
         parser: &mut Parser,
         ticket: &Waiting,
         read: &[u8],
         out: &mut Vec<u8>,
     ) -> Outcome {
-        let multi = match ticket.shape {
-            Shape::Elements => Multi::Mget,
-            Shape::Count => Multi::Exists,
+        let start = out.len();
+        let mut keys = KeyList { rest: read };
+        match ticket.shape {
+            Shape::Elements => {
+                while !keys.is_empty() {
+                    let position = keys.u32();
+                    let element = Elements::begin(out, position);
+                    engine.peek_element(keys.bytes(), out);
+                    Elements::end(out, element);
+                }
+                Outcome::Elements(start..out.len())
+            }
+            Shape::Count => {
+                let (mut handled, mut found) = (0u32, 0u32);
+                while !keys.is_empty() {
+                    handled += 1;
+                    found += u32::from(engine.peek_exists(keys.bytes()));
+                }
+                Outcome::Count {
+                    found,
+                    keys: handled,
+                }
+            }
             Shape::Whole | Shape::Status => {
-                let start = out.len();
                 match parser.parse(read) {
-                    Ok(Parsed::Request(request)) => engine.execute(request, out),
+                    Ok(Parsed::Request(request)) => engine.read(request, out),
                     _ => encode::error(out, BAD_REQUEST),
                 }
-                return Outcome::Bytes(start..out.len());
+                Outcome::Bytes(start..out.len())
             }
-        };
-        Self::execute_keys(engine, multi, read, out)
+        }
     }
 
     /// Gives a result to whoever waits for it: the reply slot of a
@@ -1488,6 +1744,42 @@ mod tests {
         node.view.publish(1, state);
         send(&mut dispatcher, &mut queue, &mset);
         assert!(!queue.is_settled() && handed_over(&mut dispatcher));
+    }
+
+    #[test]
+    fn a_write_of_the_log_that_cannot_be_stored_stops_the_shard() {
+        let (mut dispatcher, _view) = serving();
+        let mut queue = ReplyQueue::new();
+        send(&mut dispatcher, &mut queue, &[b"SET", b"k", b"v"]);
+        assert_eq!(finish(&mut dispatcher, &mut queue), 0);
+        // The entry is committed, and the store gets no memory for it.
+        dispatcher.store_mut().exhausted = true;
+        let mut out = Output::new();
+        let stopped = dispatcher.finish_iteration(NOW_MS, &mut out, |ticket, body| {
+            queue.complete(ticket.slot, body);
+        });
+        assert_eq!(stopped, Err(Stop::Memory));
+        assert!(stopped.unwrap_err().to_string().contains("--max-memory"));
+    }
+
+    #[test]
+    fn a_ticket_says_what_is_reserved_for_its_write() {
+        let (mut dispatcher, _view) = serving();
+        let state = dispatcher.replicated.as_deref_mut().unwrap();
+        // Two writes within what is free, a third beyond it, and one that
+        // needs nothing.
+        assert_eq!(state.reserve(600, 1000), Some(600));
+        assert_eq!(state.reserve(400, 1000), Some(400));
+        assert_eq!(state.reserve(1, 1000), None);
+        assert_eq!(state.reserve(0, 0), Some(0));
+        assert_eq!((state.reserved, state.largest), (1000, 600));
+        let ticket = Waiting::new(LOCAL, Ticket { conn: 7, slot: 0 });
+        state.release(&ticket.reserving(600));
+        assert_eq!((state.reserved, state.largest), (400, 600));
+        assert_eq!(state.reserve(600, 1000), Some(600));
+        state.release(&ticket.reserving(600));
+        state.release(&ticket.reserving(400));
+        assert_eq!((state.reserved, state.largest), (0, 0));
     }
 
     #[test]

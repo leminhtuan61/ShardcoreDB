@@ -11,7 +11,11 @@
 //!   command on several shards as a whole;
 //! * `HELLO` and `INFO` say what the node is;
 //! * a node that is set up differently (another number of threads, another
-//!   cluster id) is refused by the others, which say why, and stops.
+//!   cluster id) is refused by the others, which say why, and stops;
+//! * keys expire on every node by the time of the log, also on a cluster
+//!   that gets no commands, and a node that takes over holds the same;
+//! * a full leader refuses writes with `-OOM`, and what it acknowledged is
+//!   on the node that leads after it, which is as full.
 //!
 //! The ticks are shortened so that elections take fractions of a second.
 #![cfg(all(target_os = "linux", feature = "replication"))]
@@ -590,5 +594,149 @@ fn a_node_of_another_cluster_is_refused() {
         "8",
         "the peer belongs to cluster 7, this server to cluster 8",
         "the peer belongs to cluster 8, this server to cluster 7",
+    );
+}
+
+/// The number of keys the node of `client` holds. Every node answers
+/// `DBSIZE` from what its shards hold, whether it leads them or not.
+#[track_caller]
+fn keys(client: &mut Client) -> i64 {
+    match client.call(&["DBSIZE"]) {
+        Reply::Integer(keys) => keys,
+        other => panic!("DBSIZE is answered with {other:?}"),
+    }
+}
+
+/// A connection to every node of a cluster of three, the first node first.
+fn clients(cluster: &Cluster) -> Vec<Client> {
+    (1..=3).map(|node| cluster.client(node)).collect()
+}
+
+#[test]
+fn keys_expire_on_every_node_by_the_time_of_the_log() {
+    const LIFE_MS: &str = "5000";
+    let Some(mut cluster) = Cluster::started("expiry", 3) else {
+        return;
+    };
+    let leader = cluster.leader();
+    let mut nodes = clients(&cluster);
+    let before = keys(&mut nodes[leader as usize - 1]);
+
+    let mut c = cluster.client(leader);
+    for i in 0..40 {
+        let key = format!("short:{i}");
+        assert_eq!(c.call(&["SET", &key, "v", "PX", LIFE_MS]), ok());
+    }
+    for i in 0..10 {
+        let key = format!("later:{i}");
+        assert_eq!(c.call(&["SET", &key, "v"]), ok());
+        assert_eq!(c.call(&["PEXPIRE", &key, LIFE_MS]), Reply::Integer(1));
+    }
+    for i in 0..10 {
+        let key = format!("long:{i}");
+        assert_eq!(c.call(&["SET", &key, "v", "EX", "600"]), ok());
+        assert_eq!(c.call(&["SET", &format!("stay:{i}"), "v"]), ok());
+    }
+    drop(c);
+    eventually("every node holds the keys", || {
+        nodes.iter_mut().all(|node| keys(node) == before + 70)
+    });
+
+    // No command comes any more. The followers remove nothing by their
+    // own clocks: the leader moves the time of the log, and with it the
+    // keys go on every node.
+    eventually("the keys expire on every node", || {
+        nodes.iter_mut().all(|node| keys(node) == before + 20)
+    });
+
+    cluster.kill(leader);
+    let next = cluster.leader();
+    assert_ne!(next, leader);
+    let mut c = cluster.client(next);
+    assert_eq!(keys(&mut c), before + 20);
+    for i in 0..10 {
+        assert_eq!(c.call(&["GET", &format!("short:{i}")]), Reply::Bulk(None));
+        assert_eq!(c.call(&["GET", &format!("later:{i}")]), Reply::Bulk(None));
+        let stay = format!("stay:{i}");
+        assert_eq!(c.call(&["TTL", &stay]), Reply::Integer(-1));
+        let Reply::Integer(left) = c.call(&["TTL", &format!("long:{i}")]) else {
+            panic!("TTL is answered with an integer");
+        };
+        assert!((500..=600).contains(&left), "{left} seconds are left");
+    }
+}
+
+#[test]
+fn a_full_leader_refuses_writes_and_the_next_leader_holds_what_was_acknowledged() {
+    const BATCH: usize = 50;
+    const LIMIT: &[&str] = &["--max-memory", "16777216"];
+    let mut cluster = Cluster::new("full", 3);
+    if !(1..=3).all(|node| cluster.start_with(node, LIMIT)) {
+        return;
+    }
+    let value = |i: usize| char::from(b'a' + (i % 26) as u8).to_string().repeat(4000);
+
+    // Writes in batches until `node` has refused 100 of them: the keys it
+    // acknowledged.
+    let fill = |cluster: &Cluster, node: u64, name: &str| -> Vec<usize> {
+        let mut c = cluster.client(node);
+        let (mut stored, mut refused) = (Vec::new(), 0);
+        let mut next = 0;
+        while refused < 100 {
+            assert!(next < 20_000, "node {node} never gets full");
+            let mut batch = Vec::new();
+            for i in next..next + BATCH {
+                let (key, value) = (format!("{name}:{i}"), value(i));
+                batch.extend(request(&[b"SET", key.as_bytes(), value.as_bytes()]));
+            }
+            c.stream.write_all(&batch).unwrap();
+            for i in next..next + BATCH {
+                match c.reply().expect("a reply") {
+                    Reply::Simple(_) => stored.push(i),
+                    Reply::Error(error) => {
+                        assert!(error.starts_with("OOM "), "{error}");
+                        refused += 1;
+                    }
+                    other => panic!("SET is answered with {other:?}"),
+                }
+            }
+            next += BATCH;
+        }
+        stored
+    };
+
+    let leader = cluster.leader();
+    let mut stored = fill(&cluster, leader, "first");
+    assert!(stored.len() > 1000, "{} writes fit", stored.len());
+    // Room for the write that finds the next leader.
+    let mut c = cluster.client(leader);
+    for i in stored.split_off(stored.len() - 50) {
+        assert_eq!(c.call(&["DEL", &format!("first:{i}")]), Reply::Integer(1));
+    }
+    let held = keys(&mut c);
+    let mut nodes = clients(&cluster);
+    eventually("every node holds what the leader holds", || {
+        nodes.iter_mut().all(|node| keys(node) == held)
+    });
+
+    cluster.kill(leader);
+    let next = cluster.leader();
+    assert_ne!(next, leader);
+    let mut c = cluster.client(next);
+    assert_eq!(keys(&mut c), held);
+    for &i in &stored {
+        let key = format!("first:{i}");
+        assert_eq!(c.call(&["GET", &key]), Reply::Bulk(Some(value(i))), "{key}");
+    }
+    // The node that leads now is as full, and says so.
+    let more = fill(&cluster, next, "second");
+    assert!(more.len() < stored.len(), "{} more writes fit", more.len());
+    for &i in &more {
+        let key = format!("second:{i}");
+        assert_eq!(c.call(&["GET", &key]), Reply::Bulk(Some(value(i))), "{key}");
+    }
+    assert_eq!(
+        c.call(&["DEL", &format!("first:{}", stored[0])]),
+        Reply::Integer(1)
     );
 }

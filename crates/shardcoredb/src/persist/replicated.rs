@@ -254,8 +254,7 @@ impl Shard {
 
     /// Replaces the store of the shard by `engine` and returns the one it
     /// had. With `loading`, the store is about to be filled from a
-    /// snapshot of another node ([`loading_store`](Self::loading_store)):
-    /// until it is replaced again or the snapshot is kept
+    /// snapshot of another node: until it is replaced again or the snapshot is kept
     /// ([`own_snapshot_installed`](Self::own_snapshot_installed)), the
     /// expiry sweep and the log cleaner leave it alone. Only when
     /// [`give_up_own_snapshot`](Self::give_up_own_snapshot) has said that
@@ -266,11 +265,6 @@ impl Shard {
             own.loading = loading;
         }
         std::mem::replace(&mut self.engine, engine)
-    }
-
-    /// The store, for the keys of a snapshot of another node.
-    pub fn loading_store(&mut self) -> &mut Engine {
-        &mut self.engine
     }
 
     /// The store was filled from the snapshot file `name`, which another
@@ -1496,10 +1490,7 @@ mod tests {
             condition: SetCondition::Always,
             expiry: SetExpiry::Never,
         };
-        shard
-            .loading_store()
-            .set(b"sent", b"1", options, APPLIED)
-            .unwrap();
+        shard.set(b"sent", b"1", options, APPLIED).unwrap();
         assert_eq!(shard.len(), 1);
 
         // Once its file is kept, the files before it are removed.

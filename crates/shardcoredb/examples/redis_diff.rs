@@ -63,6 +63,13 @@
 //! under case 2, without consequences for any key. Both servers must hold
 //! no keys other than those of the test.
 //!
+//! A ShardcoreDB that runs as a replicated node (`--replicated-node`)
+//! answers `DBSIZE` from what its shards hold when the command arrives:
+//! without the writes before it in the pipeline, which wait for the log,
+//! and with the keys that have run out and that only a read has named,
+//! which a read does not remove there. Its `DBSIZE` replies are therefore
+//! always under case 2. Every other reply is compared as described.
+//!
 //! The harness keeps case 2 rare: before it sends a batch it waits until no
 //! key of the batch is about to expire. Short TTLs therefore do run out, on
 //! both servers, between batches, and the commands that follow see the
@@ -99,6 +106,8 @@ Options:
       --max-batch <N>           Most commands sent in one pipeline [default: 48]
       --connections <N>         Connections to each server [default: 4]
       --redis-version <V>       Fail unless the Redis server reports this version
+      --replicated-node         ShardcoreDB is a replicated node: its DBSIZE does not wait
+                                for the writes before it and is not held against it
 ";
 
 /// How far a server's idea of the time may lag behind the harness clock, in
@@ -144,6 +153,7 @@ struct Options {
     max_batch: usize,
     connections: usize,
     redis_version: Option<String>,
+    replicated_node: bool,
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -165,6 +175,7 @@ fn parse_args() -> Result<Options, String> {
         max_batch: 48,
         connections: 4,
         redis_version: None,
+        replicated_node: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(option) = args.next() {
@@ -177,6 +188,7 @@ fn parse_args() -> Result<Options, String> {
             "--max-batch" => options.max_batch = value(&option, args.next())?,
             "--connections" => options.connections = value(&option, args.next())?,
             "--redis-version" => options.redis_version = Some(value(&option, args.next())?),
+            "--replicated-node" => options.replicated_node = true,
             "-h" | "--help" => return Err("help requested".to_owned()),
             other => return Err(format!("unknown option '{other}'")),
         }
@@ -968,6 +980,7 @@ fn judge(
     (a, b): (i64, i64),
     keys: &mut [KeyState],
     stats: &mut Stats,
+    replicated_node: bool,
 ) -> Result<(), String> {
     // First, what the batch window says about each key.
     let mut expiring = false;
@@ -975,13 +988,14 @@ fn judge(
         // The count is the same on both servers only if neither can be
         // holding a key that has run out: a deadline that has passed stays
         // in `keys` until a command names the key.
-        expiring = keys.iter().any(|state| {
-            state.tainted
-                || state.lingering
-                || state
-                    .deadline
-                    .is_some_and(|(lo, _)| lo.saturating_sub(SLACK_MS) <= b)
-        });
+        expiring = replicated_node
+            || keys.iter().any(|state| {
+                state.tainted
+                    || state.lingering
+                    || state
+                        .deadline
+                        .is_some_and(|(lo, _)| lo.saturating_sub(SLACK_MS) <= b)
+            });
     }
     // A command that is rejected may not have got as far as its key.
     // An `MSETNX` that stores nothing stops looking at its keys at the
@@ -1316,6 +1330,7 @@ struct Harness {
     shardcoredb: Vec<Conn>,
     keys: Vec<KeyState>,
     stats: Stats,
+    replicated_node: bool,
 }
 
 impl Harness {
@@ -1403,6 +1418,7 @@ impl Harness {
                 (a, b),
                 &mut self.keys,
                 &mut self.stats,
+                self.replicated_node,
             );
             let Err(reason) = verdict else {
                 if index < resyncs {
@@ -1527,6 +1543,7 @@ fn run(options: &Options) -> io::Result<bool> {
         shardcoredb: connect_all(&options.shardcoredb, options.connections, "ShardcoreDB")?,
         keys: vec![KeyState::default(); options.keys],
         stats: Stats::default(),
+        replicated_node: options.replicated_node,
     };
 
     // Which Redis is the reference?

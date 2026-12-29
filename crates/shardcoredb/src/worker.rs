@@ -634,7 +634,8 @@ impl Worker {
         let mut restored = None;
         #[cfg(feature = "replication")]
         if let Some(settings) = &config.replication {
-            let (store, dir, found) = replicated::restore(settings, setup.id, threads)?;
+            let (store, dir, found) =
+                replicated::restore(settings, setup.id, threads, config.max_memory)?;
             (engine, snapshot_dir, restored) = (store, Some(dir), Some(found));
         }
         let shard = Shard::new(engine, ring, setup.id, threads, snapshot_dir);
@@ -680,7 +681,13 @@ impl Worker {
         {
             // Opens the shard from its log; what it then holds is what was
             // "loaded".
-            loaded.keys = worker.replicate(settings, view, config.addr.ip(), restored)?;
+            loaded.keys = worker.replicate(
+                settings,
+                view,
+                config.addr.ip(),
+                config.max_memory,
+                restored,
+            )?;
         }
         Ok((worker, loaded))
     }

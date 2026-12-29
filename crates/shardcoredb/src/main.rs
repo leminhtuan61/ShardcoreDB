@@ -61,8 +61,7 @@ from their snapshots and logs when it starts. A node that is too far behind
 for the logs of the others is sent a snapshot. One node serves clients at a
 time; the others answer -READONLY with the id of that node, or -TRYAGAIN
 while they know none. With --peers naming this node alone it is a cluster of
-one. A build without the 'replication' feature refuses --peers.
---max-memory cannot be used with --peers yet):
+one. A build without the 'replication' feature refuses --peers):
       --peers <ID>=<HOST>:<PORT>,...
                                  Every node of the cluster, this one included, each
                                  with the first port of its peer port range: thread i

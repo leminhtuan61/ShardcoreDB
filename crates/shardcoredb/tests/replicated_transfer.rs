@@ -180,10 +180,16 @@ impl Cluster {
             "--raft-snapshot-bytes",
             SNAPSHOT_BYTES,
         ];
-        let Some(server) = Server::start_logging_with(&args, envs, &self.log(node)) else {
-            return false;
-        };
-        self.nodes[node as usize - 1] = Some(server);
+        match Server::start_logging_with(&args, envs, &self.log(node)) {
+            Ok(Some(server)) => self.nodes[node as usize - 1] = Some(server),
+            Ok(None) => return false,
+            // A node that is told to end itself can get there before all
+            // its threads have started.
+            Err(status) => {
+                assert!(!envs.is_empty(), "node {node} failed to start: {status}");
+                assert_eq!(status.signal(), Some(libc::SIGKILL));
+            }
+        }
         true
     }
 
@@ -197,10 +203,9 @@ impl Cluster {
     /// Waits for node `node` to end itself as if it had been killed.
     #[track_caller]
     fn killed_itself(&mut self, node: u64) {
-        let server = self.nodes[node as usize - 1]
-            .take()
-            .expect("a running node");
-        assert_eq!(server.exited().signal(), Some(libc::SIGKILL));
+        if let Some(server) = self.nodes[node as usize - 1].take() {
+            assert_eq!(server.exited().signal(), Some(libc::SIGKILL));
+        }
     }
 
     fn addr(&self, node: u64) -> SocketAddr {

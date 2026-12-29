@@ -14,9 +14,9 @@
 //! data directory of its own, which is removed with the [`Server`]. A test
 //! then runs against a server that keeps every shard in a log and answers
 //! commands on keys through it. Tests that start the server with an option
-//! a replicated server refuses (`--snapshot-dir`, `--max-memory`,
-//! `--hot-keys on`) get the server that stands alone, as without the
-//! variable, and a test whose subject does not exist on a replicated node
+//! a replicated server refuses (`--snapshot-dir`, `--hot-keys on`), or with
+//! `--max-memory`, whose tests count what a server that stands alone
+//! stores, get that server, as without the variable, and a test whose subject does not exist on a replicated node
 //! asks [`replicated`] and returns. [`Server::start_node`] starts a
 //! replicated node whatever the environment says, on a data directory the
 //! test keeps.
@@ -139,18 +139,21 @@ impl Server {
 
     /// Like [`start_logging_to`](Self::start_logging_to) for a server whose
     /// options say all there is to say, with the variables `envs` in its
-    /// environment.
+    /// environment. `Err` with how it ended if the server ends before it
+    /// has said where it listens, which a test that has it end itself
+    /// expects.
     pub fn start_logging_with(
         extra_args: &[&str],
         envs: &[(&str, &str)],
         log: &Path,
-    ) -> Option<Self> {
+    ) -> Result<Option<Self>, ExitStatus> {
         let log = File::create(log).expect("create the log file");
-        Self::spawn_with(extra_args, Some(log), None, envs)
+        Self::try_spawn(extra_args, Some(log), None, envs)
     }
 
     fn spawn(extra_args: &[&str], log: Option<File>) -> Option<Self> {
-        // What a replicated server refuses to be started with.
+        // What a replicated server refuses to be started with, and the
+        // memory limit: see the module documentation.
         let alone = |args: &[&str]| {
             args.iter()
                 .any(|arg| ["--snapshot-dir", "--max-memory", "--peers"].contains(arg))
@@ -172,6 +175,16 @@ impl Server {
         data_dir: Option<TempDir>,
         envs: &[(&str, &str)],
     ) -> Option<Self> {
+        Self::try_spawn(extra_args, log, data_dir, envs)
+            .unwrap_or_else(|status| panic!("the server failed to start: {status}"))
+    }
+
+    fn try_spawn(
+        extra_args: &[&str],
+        log: Option<File>,
+        data_dir: Option<TempDir>,
+        envs: &[(&str, &str)],
+    ) -> Result<Option<Self>, ExitStatus> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_shardcoredb"));
         command
             .args(["--port", "0"])
@@ -192,9 +205,9 @@ impl Server {
                 && std::env::var_os("SHARDCOREDB_REQUIRE_IO_URING").is_none()
             {
                 eprintln!("SKIPPED: io_uring is not available in this environment");
-                return None;
+                return Ok(None);
             }
-            panic!("the server failed to start: {status}");
+            return Err(status);
         }
         let addr = line
             .trim()
@@ -202,12 +215,12 @@ impl Server {
             .next()
             .and_then(|addr| addr.parse().ok())
             .unwrap_or_else(|| panic!("unexpected startup line: {line:?}"));
-        Some(Self {
+        Ok(Some(Self {
             child,
             addr,
             exit_expected: false,
             _data_dir: data_dir,
-        })
+        }))
     }
 
     pub fn connect(&self) -> TcpStream {

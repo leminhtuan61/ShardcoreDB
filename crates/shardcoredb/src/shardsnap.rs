@@ -53,7 +53,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use shardcoredb_storage::{Engine, SetCondition, SetExpiry, SetOptions, ShardStore};
+use shardcoredb_storage::{Engine, SetCondition, SetExpiry, SetOptions};
 
 use crate::snapshot::{
     Expiry, LastIncluded, Loaded, REPLICATED_FORMAT_VERSION, ShardLoader, SnapshotError, Step,
@@ -350,7 +350,8 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 ///
 /// # Errors
 ///
-/// As [`recover`]. A snapshot the engine has no room for is not passed over
+/// As [`recover`]. A memory limit of the engine keeps no key out. A
+/// snapshot that the engine gets no memory for at all is not passed over
 /// for an older one, since the file is not what is wrong: that is an error.
 pub fn recover_engine(
     dir: &Path,
@@ -372,8 +373,11 @@ pub fn recover_engine(
                 expiry: deadline_ms.map_or(SetExpiry::Never, SetExpiry::At),
             };
             // The loader has checked the lengths: what is left to go wrong
-            // is that there is no memory for the key.
-            if let Err(error) = engine.set(key, value, options, mark.applied_ms) {
+            // is that there is no memory for the key. A memory limit does
+            // not keep a key out: what the log of the shard said is stored,
+            // and so is a snapshot of it.
+            let stored = engine.apply_set(key, value, options, mark.applied_ms, |_| {});
+            if let Err(error) = stored {
                 refused.get_or_insert((mark.last.index, mark.last.term, error));
             }
         },
@@ -467,7 +471,7 @@ mod tests {
     use std::sync::atomic::AtomicU32;
     use std::thread;
 
-    use shardcoredb_storage::KeyExpiry;
+    use shardcoredb_storage::{KeyExpiry, ShardStore};
 
     use super::*;
     use crate::dispatch::{SHARD_LAYOUT, shard_of};

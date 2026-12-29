@@ -337,13 +337,6 @@ impl Server {
                     ));
                 }
             }
-            if config.max_memory != 0 {
-                return Err(StartError::InvalidConfig(
-                    "--max-memory is not available with --peers yet: a write that is refused \
-                     for lack of memory when it is first executed could be accepted when the \
-                     log is executed again after a restart, or the other way round",
-                ));
-            }
             // From here on the directory is this node's.
             meta.open(&replication.data_dir)
                 .map_err(StartError::Replication)?;

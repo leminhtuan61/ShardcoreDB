@@ -138,6 +138,8 @@ pub(super) struct Transfers {
     dir: PathBuf,
     shard: usize,
     shards: usize,
+    /// The memory limit of the shard's store, or 0.
+    limit: usize,
     sources: Vec<Source>,
     /// The nodes that are being sent a snapshot, each with whether the
     /// frames of the last piece read for it were handed to its connection.
@@ -149,11 +151,12 @@ pub(super) struct Transfers {
 }
 
 impl Transfers {
-    pub(super) fn new(dir: PathBuf, shard: usize, shards: usize) -> Self {
+    pub(super) fn new(dir: PathBuf, shard: usize, shards: usize, limit: usize) -> Self {
         Self {
             dir,
             shard,
             shards,
+            limit,
             sources: Vec::new(),
             leaving: Vec::new(),
             waiting: VecDeque::new(),
@@ -315,13 +318,13 @@ impl Transfers {
                         && install.failed.is_none()
                     {
                         killpoint::reached("install-chunk");
-                        install.failed = install.take(store.loading_store(), &bytes).err();
+                        install.failed = install.take(store, &bytes).err();
                     }
                 }
                 Some(Load::End) => self.end(store, replica),
                 Some(Load::Abort) => {
                     self.discard();
-                    empty(store, false);
+                    empty(store, self.limit, false);
                 }
             }
         }
@@ -338,7 +341,7 @@ impl Transfers {
 
     fn begin(&mut self, store: &mut Shard, meta: SnapshotMeta, len: u64) {
         self.discard();
-        empty(store, true);
+        empty(store, self.limit, true);
         let name = file_name(meta.mark.index, meta.mark.term);
         let created = File::create(self.dir.join(format!("{name}{TMP_SUFFIX}")));
         let (file, failed) = match created {
@@ -427,14 +430,16 @@ impl Transfers {
             self.shard
         );
         let _ = fs::remove_file(self.dir.join(format!("{name}{TMP_SUFFIX}")));
-        empty(store, false);
+        empty(store, self.limit, false);
         replica.snapshot_load_failed(index);
     }
 }
 
 impl Install {
-    /// Takes the next bytes: into the file, and their keys into `engine`.
-    fn take(&mut self, engine: &mut Engine, bytes: &[u8]) -> Result<(), String> {
+    /// Takes the next bytes: into the file, and their keys into `store`,
+    /// which holds them whatever its memory limit says, like the writes of
+    /// the log.
+    fn take(&mut self, store: &mut Shard, bytes: &[u8]) -> Result<(), String> {
         self.received += bytes.len() as u64;
         if self.received > self.len {
             return Err(format!(
@@ -456,7 +461,7 @@ impl Install {
                     condition: SetCondition::Always,
                     expiry: deadline_ms.map_or(SetExpiry::Never, SetExpiry::At),
                 };
-                if let Err(error) = engine.set(key, value, options, now_ms) {
+                if let Err(error) = store.set(key, value, options, now_ms) {
                     refused.get_or_insert(error);
                 }
             })?;
@@ -493,11 +498,19 @@ impl Install {
     }
 }
 
+/// An empty store with the memory limit `limit`, or with none if that is 0.
+pub(super) fn new_store(limit: usize) -> Engine {
+    match limit {
+        0 => Engine::new(),
+        limit => Engine::with_memory_limit(limit),
+    }
+}
+
 /// Replaces the store of the shard by an empty one, and drops the one it
 /// had: here if it is small, and on a thread of its own otherwise, since
 /// freeing every key of a large store takes long.
-fn empty(store: &mut Shard, loading: bool) {
-    let old = store.replace_store(Engine::new(), loading);
+fn empty(store: &mut Shard, limit: usize, loading: bool) {
+    let old = store.replace_store(new_store(limit), loading);
     if old.len() < DROP_ELSEWHERE_KEYS {
         return;
     }

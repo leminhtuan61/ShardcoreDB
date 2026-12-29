@@ -78,6 +78,14 @@ of the code on `main`.
   written. It covers the log and the large items, not the index, the connections or
   the process as a whole, and every shard has a fixed, equal share of it: one shard can be
   full while others are not.
+- On a [single replicated node](configuration.md#a-single-replicated-node) the memory
+  limit refuses a write before it is logged, by an estimate that errs on the side of
+  refusing: three segments of a shard's share are set aside instead of one (the smallest
+  share of 4 MiB takes 1 MiB of items), every write counts as a new item even when it
+  replaces one, and while writes are on their way a change of a time limit is counted at
+  the size of the largest of them. Keys that have run out are removed up to a second
+  later than on a server without `--peers`, and count until then. A shard that executes
+  its log again holds what the log says even if that is more than the limit.
 - A value that changes its length, even by one byte, is written to a new place in the log;
   only a value of exactly the same encoded size is updated in place.
 - A shard's log addresses at most 512 GiB. A write that finds no memory (that limit, the

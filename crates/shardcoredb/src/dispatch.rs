@@ -105,7 +105,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
-use shardcoredb_storage::{CleanerStats, HashMapStore, KeyExpiry, LogStats, ShardStore, Sweep};
+use shardcoredb_storage::{
+    CleanerStats, HashMapStore, KeyExpiry, LogStats, SetExpiry, ShardStore, Sweep,
+};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 use crate::command::{self, Command, Engine, Routing};
@@ -240,9 +242,62 @@ pub trait ServerStore: ShardStore {
     fn begin_snapshot(&mut self, generation: u64, now_ms: u64) {
         let _ = (generation, now_ms);
     }
+
+    /// The value of `key` at `now_ms`, like [`get`](ShardStore::get), but
+    /// without removing a key that has expired: the read of a shard whose
+    /// contents must follow from the writes of its log alone.
+    fn peek(&self, key: &[u8], now_ms: u64) -> Option<&[u8]>;
+
+    /// [`expiry`](ShardStore::expiry) without removing a key that has
+    /// expired; see [`peek`](Self::peek).
+    fn peek_expiry(&self, key: &[u8], now_ms: u64) -> KeyExpiry;
+
+    /// From now on the writes are those of committed log entries: none is
+    /// refused for the memory limit, because every copy of the shard has
+    /// to store it. A store with a limit makes room for such a write or
+    /// goes beyond the limit. Whether the shard has room is asked before
+    /// a write is put into the log, with [`free_bytes`](Self::free_bytes).
+    fn apply_writes(&mut self) {}
+
+    /// `true` once a write that had to be stored
+    /// ([`apply_writes`](Self::apply_writes)) could not be, because there
+    /// is no memory to be had at all. The shard then lacks a write of its
+    /// log and must not go on.
+    fn exhausted(&self) -> bool {
+        false
+    }
+
+    /// A lower bound on the bytes the store can still take: writes whose
+    /// needs add up to no more are stored without going beyond the memory
+    /// limit. `usize::MAX` for a store that has no limit to go beyond.
+    fn free_bytes(&self) -> usize {
+        usize::MAX
+    }
+
+    /// What storing a value of `value_len` bytes under a key of `key_len`
+    /// bytes takes from [`free_bytes`](Self::free_bytes) at most.
+    fn set_need(&self, key_len: usize, value_len: usize, expiry: SetExpiry) -> usize {
+        let _ = (key_len, value_len, expiry);
+        0
+    }
+
+    /// What giving `key`, as it is at `now_ms`, the deadline `expiry`
+    /// takes from [`free_bytes`](Self::free_bytes) at most.
+    fn set_expiry_need(&self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> usize {
+        let _ = (key, expiry, now_ms);
+        0
+    }
 }
 
-impl ServerStore for HashMapStore {}
+impl ServerStore for HashMapStore {
+    fn peek(&self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
+        HashMapStore::peek(self, key, now_ms)
+    }
+
+    fn peek_expiry(&self, key: &[u8], now_ms: u64) -> KeyExpiry {
+        HashMapStore::peek_expiry(self, key, now_ms)
+    }
+}
 
 impl ServerStore for shardcoredb_storage::Engine {
     fn used_memory(&self) -> usize {
@@ -259,6 +314,26 @@ impl ServerStore for shardcoredb_storage::Engine {
 
     fn clean(&mut self, budget: usize, now_ms: u64) -> bool {
         shardcoredb_storage::Engine::clean(self, budget, now_ms).pending
+    }
+
+    fn peek(&self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
+        shardcoredb_storage::Engine::peek(self, key, now_ms)
+    }
+
+    fn peek_expiry(&self, key: &[u8], now_ms: u64) -> KeyExpiry {
+        shardcoredb_storage::Engine::peek_expiry(self, key, now_ms)
+    }
+
+    fn free_bytes(&self) -> usize {
+        shardcoredb_storage::Engine::free_bytes(self)
+    }
+
+    fn set_need(&self, key_len: usize, value_len: usize, expiry: SetExpiry) -> usize {
+        shardcoredb_storage::Engine::set_need(self, key_len, value_len, expiry)
+    }
+
+    fn set_expiry_need(&self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> usize {
+        shardcoredb_storage::Engine::set_expiry_need(self, key, expiry, now_ms)
     }
 }
 
@@ -707,14 +782,28 @@ impl<S: ServerStore> Dispatcher<S> {
 
     /// One step of the expiry sweep of this thread's shard; see
     /// [`Engine::sweep`].
+    ///
+    /// Keys expire by the time of the store: the clock of the iteration,
+    /// and on a replicated shard the time its log has been applied up to,
+    /// which is the same on every member after the same entry.
     pub fn sweep(&mut self, budget: usize) -> Sweep {
-        self.engine.sweep(budget)
+        let now_ms = self.store_time();
+        self.engine.store_mut().sweep(budget, now_ms)
+    }
+
+    /// The time by which the sweep and the cleaner let keys expire.
+    fn store_time(&self) -> u64 {
+        #[cfg(feature = "replication")]
+        if let Some(time) = self.applied_time() {
+            return time;
+        }
+        self.engine.now_ms()
     }
 
     /// One step of the log cleaner of this thread's shard; see
     /// [`ServerStore::clean`].
     pub fn clean(&mut self, budget: usize) -> bool {
-        let now_ms = self.engine.now_ms();
+        let now_ms = self.store_time();
         self.engine.store_mut().clean(budget, now_ms)
     }
 
@@ -2872,6 +2961,8 @@ mod tests {
     pub(super) struct Recording {
         store: HashMapStore,
         hints: std::cell::RefCell<Vec<String>>,
+        /// The store has had no memory for a value it had to store.
+        pub(super) exhausted: bool,
     }
 
     impl Recording {
@@ -2926,7 +3017,17 @@ mod tests {
         }
     }
 
-    impl ServerStore for Recording {}
+    impl ServerStore for Recording {
+        fn peek(&self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
+            self.store.peek(key, now_ms)
+        }
+        fn peek_expiry(&self, key: &[u8], now_ms: u64) -> shardcoredb_storage::KeyExpiry {
+            self.store.peek_expiry(key, now_ms)
+        }
+        fn exhausted(&self) -> bool {
+            self.exhausted
+        }
+    }
 
     /// The first `n` keys `key:<i>` of shard `shard` out of `shards`.
     pub(super) fn keys_of_shard(shard: usize, shards: usize, n: usize) -> Vec<String> {
