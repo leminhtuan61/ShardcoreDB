@@ -27,9 +27,10 @@ of the code on `main`.
   `DEBUG SHARD key` reports it.
 - Without `--snapshot-dir` nothing is written to disk. With it, writes made after the last
   snapshot are lost when the server stops: there is no automatic save, no append-only log
-  and no replication. (A server started as a
-  [single replicated node](configuration.md#a-single-replicated-node) does keep a
-  write-ahead log, but takes no snapshots and never shortens the log; it is there to be
+  and no replication. (A server started with `--peers`, as a
+  [single replicated node](configuration.md#a-single-replicated-node) or as a node of a
+  [cluster](configuration.md#a-cluster-of-nodes), does keep a write-ahead log and
+  replicates it, but takes no snapshots and never shortens the log; it is there to be
   tested and measured.)
 - `SAVE` does not block other clients, unlike in Redis: it only delays its own reply until
   the snapshot is complete.

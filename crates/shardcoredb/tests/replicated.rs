@@ -26,8 +26,13 @@ const START_MS: u64 = 1_700_000_000_000;
 
 const TRY_AGAIN: &str = "-TRYAGAIN The shard of the key has no leader that serves it right now; \
                          nothing was done, try again\r\n";
-const READ_ONLY: &str = "-READONLY Another node leads the shard of the key; nothing was done, \
-                         send the request there\r\n";
+/// The refusal of a node that does not lead, naming the node that does.
+fn read_only(leader: u64) -> String {
+    format!(
+        "-READONLY Node {leader} leads the shard of the key; nothing was done, send the request \
+         there\r\n"
+    )
+}
 
 struct Thread {
     dispatcher: Dispatcher<HashMapStore>,
@@ -779,7 +784,7 @@ fn a_follower_refuses_with_readonly_and_executes_what_the_leader_logs() {
     );
     assert_eq!(
         pair.nodes[follower].replies(refused),
-        READ_ONLY.repeat(3) + "+PONG\r\n"
+        read_only(leader as u64 + 1).repeat(3) + "+PONG\r\n"
     );
     // Nobody waits on the follower for the replies to the leader's
     // writes; its store has them all the same.

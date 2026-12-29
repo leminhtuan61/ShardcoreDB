@@ -861,14 +861,6 @@ fn what_a_single_node_does_not_do_yet_is_refused() {
         "{}",
         exit.stderr
     );
-    let exit = run(&["--peers", "1=127.0.0.1:1,2=127.0.0.1:20,3=127.0.0.1:40"]);
-    assert_eq!(exit.code, Some(1), "{}", exit.stderr);
-    assert!(
-        exit.stderr
-            .contains("a cluster of more than one node is not available yet"),
-        "{}",
-        exit.stderr
-    );
     assert!(!data.exists(), "a refused start writes nothing");
 
     // Snapshots: asked for on a node that runs.

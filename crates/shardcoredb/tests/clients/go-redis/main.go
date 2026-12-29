@@ -1,6 +1,12 @@
 // Checks PING, SET, GET, MGET and DEL against a running server through go-redis.
 //
 //	go run . -addr 127.0.0.1:6379
+//
+// With -cluster it checks instead that a client can follow a change of
+// leader in a cluster of replicated nodes (cluster.go). It ends the process
+// of the node that leads, so it is given the process ids of the nodes:
+//
+//	go run . -cluster 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 -pids 1=411,2=412,3=413
 package main
 
 import (
@@ -10,6 +16,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -18,10 +25,20 @@ import (
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:6379", "server address")
+	cluster := flag.String("cluster", "", "the client addresses of the nodes of a cluster, as <id>=<host>:<port>,...")
+	pids := flag.String("pids", "", "the process ids of those nodes, as <id>=<pid>,...")
 	flag.Parse()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+
+	if *cluster != "" {
+		if err := followLeader(ctx, *cluster, *pids); err != nil {
+			fmt.Fprintf(os.Stderr, "FAIL go-redis (cluster): %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	// The server speaks RESP2 only. With protocol 3 (the default), go-redis
 	// first sends HELLO 3 and falls back to RESP2 when it is refused; both
@@ -40,6 +57,33 @@ func main() {
 		_ = rdb.Close()
 		fmt.Printf("ok   go-redis (protocol %d): PING, SET, GET, MGET, DEL, SET NX PX, pipeline, concurrent clients\n", protocol)
 	}
+}
+
+// followLeader runs the check of a cluster; see cluster.go.
+func followLeader(ctx context.Context, cluster, pidList string) error {
+	addrs, ids, err := parseNodes(cluster)
+	if err != nil {
+		return fmt.Errorf("-cluster: %w", err)
+	}
+	pidTexts, _, err := parseNodes(pidList)
+	if err != nil {
+		return fmt.Errorf("-pids: %w", err)
+	}
+	pids := map[int]int{}
+	for _, id := range ids {
+		pid, err := strconv.Atoi(pidTexts[id])
+		if err != nil {
+			return fmt.Errorf("-pids: no process id for node %d", id)
+		}
+		pids[id] = pid
+	}
+	f := newFollower(addrs, ids, 2)
+	defer f.close()
+	if err := checkCluster(ctx, f, pids); err != nil {
+		return err
+	}
+	fmt.Printf("ok   go-redis (cluster): writes follow the leader through %d moves; the node that leads after the leader was ended has every write\n", f.moves)
+	return nil
 }
 
 func check(ctx context.Context, rdb *redis.Client) error {

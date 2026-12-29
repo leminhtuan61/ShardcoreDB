@@ -641,6 +641,18 @@ fn invalid_expire(command: Command) -> &'static str {
 /// RESP3. Only RESP2 is implemented, so asking for another version fails the
 /// way it does on a Redis server that cannot switch, and clients fall back.
 fn hello(request: Request<'_, '_>, out: &mut Vec<u8>) {
+    hello_as(request, out, "master", None);
+}
+
+/// `HELLO` of a server whose role is `role`. A node of a cluster
+/// (`node`: its id and the id of the leader node, 0 if it knows none) adds
+/// the two to the map.
+pub(crate) fn hello_as(
+    request: Request<'_, '_>,
+    out: &mut Vec<u8>,
+    role: &str,
+    node: Option<(u64, u64)>,
+) {
     if let Some(version) = request.get(1) {
         match parse_i64(version) {
             Some(2) => {}
@@ -668,7 +680,7 @@ fn hello(request: Request<'_, '_>, out: &mut Vec<u8>) {
     }
 
     // A map, which RESP2 represents as a flat array of keys and values.
-    encode::array_header(out, 14);
+    encode::array_header(out, if node.is_some() { 18 } else { 14 });
     encode::bulk_string(out, b"server");
     encode::bulk_string(out, b"shardcoredb");
     encode::bulk_string(out, b"version");
@@ -680,9 +692,15 @@ fn hello(request: Request<'_, '_>, out: &mut Vec<u8>) {
     encode::bulk_string(out, b"mode");
     encode::bulk_string(out, b"standalone");
     encode::bulk_string(out, b"role");
-    encode::bulk_string(out, b"master");
+    encode::bulk_string(out, role.as_bytes());
     encode::bulk_string(out, b"modules");
     encode::array_header(out, 0);
+    if let Some((id, leader)) = node {
+        encode::bulk_string(out, b"node_id");
+        encode::integer(out, id as i64);
+        encode::bulk_string(out, b"leader_node_id");
+        encode::integer(out, leader as i64);
+    }
 }
 
 /// `COMMAND`, `COMMAND DOCS` and `COMMAND INFO` answer with an empty list:
