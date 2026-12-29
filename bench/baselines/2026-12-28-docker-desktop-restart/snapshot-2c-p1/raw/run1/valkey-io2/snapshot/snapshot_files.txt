@@ -1,0 +1,6 @@
+total 380860
+-rw------- 1 999 999 390000102 Dec 28 07:48 dump.rdb
+TOTAL_BYTES 390000102
+Filesystem     1K-blocks     Used Available Use% Mounted on
+overlay         61202244 21835080  36225840  38% /
+overlay / overlay rw,relatime,lowerdir=/var/lib/docker/overlay2/l/MVH2KPORIGDTDWBBI3DJJQICDK:/var/lib/docker/overlay2/l/UEY36Z3HKO6MEY5MMEGYZCMUDI:/var/lib/docker/overlay2/l/3W2DJ32LM4ILBJ7DU5WZCYH6VB:/var/lib/docker/overlay2/l/XMIVIYAMLKGL6UCHSQDN746X4E:/var/lib/docker/overlay2/l/3DFPB6GJDJBVZZ2VXDTLMMVA5S:/var/lib/docker/overlay2/l/V5NYELBK6LPHJJAJ5HMBFKWLKV:/var/lib/docker/overlay2/l/OQM2PE4XFEZWLZFO65TE4K4I6L:/var/lib/docker/overlay2/l/WCFZG2THJJIMZWQYQVMAXHNV24,upperdir=/var/lib/docker/overlay2/6663c85d0976322610f67e27bf78ed162cfb81ceedbd421f3517b79f09d2b0e3/diff,workdir=/var/lib/docker/overlay2/6663c85d0976322610f67e27bf78ed162cfb81ceedbd421f3517b79f09d2b0e3/work 0 0

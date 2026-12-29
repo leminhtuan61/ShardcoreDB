@@ -1,0 +1,11 @@
+label=expiry-2c
+start=2026-12-28 12:19:03 +0700
+mac_load={ 5.39 6.72 7.19 }
+mac_swap=total = 11264.00M  used = 10395.00M  free = 869.00M  (encrypted)
+power=Now drawing from 'AC Power'
+containers_before=
+command=./bench/run.sh
+end=2026-12-28 12:43:29 +0700 rc=0
+mac_load_end={ 5.11 6.35 6.76 }
+mac_swap_end=total = 11264.00M  used = 9854.81M  free = 1409.19M  (encrypted)
+containers_after=

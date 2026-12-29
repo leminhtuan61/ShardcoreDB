@@ -46,8 +46,14 @@ RATE_SHORTFALL_CLUSTER_PCT = 20.0
 TEST_ORDER = ["get", "set", "mixed", "get-zipf", "set-zipf", "mixed-zipf", "incr", "setnx",
               "overwrite", "overwrite-random"]  # fmt: skip
 # Steps that fill the server and are not tests: the main key set and the key
-# set of the zipf tests.
-LOAD_STEPS = {"load", "load-zipf"}
+# sets of the zipf, hot-key, del<N> and expiry tests (load-del<N> has one name
+# per N).
+LOAD_STEPS = {"load", "load-zipf", "load-hot", "load-tag", "load-expiry"}
+
+
+def is_load_step(test):
+    return test in LOAD_STEPS or test.startswith("load-del")
+
 # perf stat event -> CSV column.
 PERF_COLUMNS = {
     "cycles": "perf_cycles",
@@ -586,7 +592,7 @@ def summarize(rows, env_text, skipped=()):
         else:
             groups[(row["test"], row["target"])].append(row)
     targets = list(dict.fromkeys(r["target"] for r in rows))
-    seen = {r["test"] for r in rows} - LOAD_STEPS
+    seen = {r["test"] for r in rows if not is_load_step(r["test"])}
     tests = [t for t in TEST_ORDER if t in seen] + sorted(seen - set(TEST_ORDER))
     runs = len({(r["run_id"], r["run"]) for r in rows})
     # The load describes the main key set; a zipf step has keys of its own.
@@ -732,7 +738,7 @@ def summarize_sweep(rows):
     families = sorted(dict.fromkeys(family_of(t)[0] for t in targets),
                       key=lambda f: (f != "shardcoredb", f))  # fmt: skip
     core_counts = sorted({r["cores"] for r in rows})
-    seen = {r["test"] for r in rows} - LOAD_STEPS
+    seen = {r["test"] for r in rows if not is_load_step(r["test"])}
     tests = [t for t in TEST_ORDER if t in seen] + sorted(seen - set(TEST_ORDER))
     runs = max(len(g) for g in groups.values())
     mark = f"memtier used {CLIENT_SATURATION_PCT:.0f}% or more of its CPUs"

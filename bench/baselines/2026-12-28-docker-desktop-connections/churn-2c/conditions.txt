@@ -1,0 +1,11 @@
+label=churn-2c
+start=2026-12-28 12:08:52 +0700
+mac_load={ 7.32 9.32 8.16 }
+mac_swap=total = 11264.00M  used = 10955.00M  free = 309.00M  (encrypted)
+power=Now drawing from 'AC Power'
+containers_before=
+command=./bench/run.sh
+end=2026-12-28 12:18:30 +0700 rc=0
+mac_load_end={ 6.18 7.02 7.32 }
+mac_swap_end=total = 11264.00M  used = 10411.00M  free = 853.00M  (encrypted)
+containers_after=

@@ -13,10 +13,12 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 | `PING [message]` | |
 | `GET key` | |
 | `MGET key [key ...]` | Keys on several shards are read by their owning threads and gathered into one reply. |
+| `MSET key value [key value ...]` | Split by shard like `MGET`; atomic within each shard, not across shards. Under memory pressure some pairs can be stored and the reply is the error. |
+| `MSETNX key value [key value ...]` | All keys must be on one shard: give them one [hash tag](#hash-tags). Otherwise the reply is a `CROSSSLOT` error. |
 | `SET key value [NX \| XX] [EX seconds \| PX milliseconds \| EXAT unix-seconds \| PXAT unix-milliseconds \| KEEPTTL]` | `GET` and the `IFEQ` family are not supported and are answered with a syntax error. |
 | `SETEX key seconds value`, `PSETEX key milliseconds value` | |
 | `DEL key [key ...]` | Keys on several shards are deleted by their owning threads; the reply is the total. |
-| `EXISTS key [key ...]` | Split per key across shards like `MGET`; a key mentioned twice is counted twice. |
+| `EXISTS key [key ...]` | Split by shard like `MGET`; a key mentioned twice is counted twice. |
 | `EXPIRE key seconds`, `PEXPIRE key milliseconds`, `EXPIREAT key unix-seconds`, `PEXPIREAT key unix-milliseconds`, each with `[NX \| XX \| GT \| LT]` | |
 | `TTL key`, `PTTL key` | |
 | `PERSIST key` | |
@@ -31,6 +33,27 @@ Replies, error messages and corner cases follow Redis; a
 An expired key is treated as missing and is removed when it is next touched; keys that
 nobody touches again are removed by a background sweep on each thread. The server reads its
 clock once per event-loop iteration, so expiry is accurate to about a millisecond under load.
+
+## Hash tags
+
+A key that contains `{...}` with at least one byte between the braces is placed by that
+part alone, as in Redis Cluster: the tag is what lies between the first `{` and the first
+`}` after it. Keys with the same tag are on the same shard, so a multi-key command on them
+needs no other thread and is atomic as a whole:
+
+```
+MSET {user:1000}:name ann {user:1000}:mail ann@example.com
+MGET {user:1000}:name {user:1000}:mail
+MSETNX {cart:7}:owner 1000 {cart:7}:created 1735380000
+```
+
+`{}x` has no tag (nothing between the braces) and `x{y` has none (no closing brace); both are
+placed by the whole key. Unlike Redis Cluster there are no 16384 slots: the shard is a hash
+of the tag modulo the number of threads, and `DEBUG SHARD key` reports it.
+
+Keys with braces were placed by their whole name before hash tags existed; a snapshot taken
+then still loads correctly, each key going to the shard that owns it now (see
+[Snapshots](snapshots.md#files)).
 
 ## INFO fields
 
