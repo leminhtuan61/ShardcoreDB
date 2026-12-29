@@ -16,7 +16,7 @@ const HELLO: Hello = Hello {
     node: 2,
     thread: 3,
     threads: 8,
-    hash_seed: 0x6f76_6572_6b69_6c6c,
+    shard_layout: 0xef76_6572_6b69_6c6c,
     snapshot_format: 2,
     max_memory: 0x0000_0001_0000_0000,
 };
@@ -318,14 +318,14 @@ fn every_difference_is_refused_and_names_both_values() {
         ),
         (
             Hello {
-                hash_seed: 0x1234,
+                shard_layout: 0x1234,
                 ..peer
             },
-            Mismatch::HashSeed {
-                ours: HELLO.hash_seed,
+            Mismatch::ShardLayout {
+                ours: HELLO.shard_layout,
                 theirs: 0x1234,
             },
-            "the peer assigns keys to shards with hash seed 0x1234, this server with \
+            "the peer assigns keys to shards by rule 0x1234, this server by \
              0x6f7665726b696c6c",
         ),
         (
@@ -361,7 +361,7 @@ fn the_cluster_is_compared_before_anything_else() {
         node: 2,
         thread: 0,
         threads: 1,
-        hash_seed: 0,
+        shard_layout: 0,
         snapshot_format: 0,
         max_memory: 0,
     };
@@ -808,12 +808,12 @@ fn hello() -> impl Strategy<Value = Hello> {
         any::<u64>(),
     )
         .prop_map(
-            |(cluster, node, (thread, threads), hash_seed, snapshot_format, max_memory)| Hello {
+            |(cluster, node, (thread, threads), shard_layout, snapshot_format, max_memory)| Hello {
                 cluster,
                 node,
                 thread,
                 threads,
-                hash_seed,
+                shard_layout,
                 snapshot_format,
                 max_memory,
             },
@@ -830,17 +830,17 @@ fn hello_near(base: Hello) -> impl Strategy<Value = Hello> {
             3 => Just((base.thread, base.threads)),
             1 => (1u32..=64).prop_flat_map(|threads| (0..threads, Just(threads))),
         ],
-        prop_oneof![3 => Just(base.hash_seed), 1 => any::<u64>()],
+        prop_oneof![3 => Just(base.shard_layout), 1 => any::<u64>()],
         prop_oneof![3 => Just(base.snapshot_format), 1 => any::<u32>()],
         any::<u64>(),
     )
         .prop_map(
-            |(cluster, node, (thread, threads), hash_seed, snapshot_format, max_memory)| Hello {
+            |(cluster, node, (thread, threads), shard_layout, snapshot_format, max_memory)| Hello {
                 cluster,
                 node,
                 thread,
                 threads,
-                hash_seed,
+                shard_layout,
                 snapshot_format,
                 max_memory,
             },
@@ -896,7 +896,7 @@ proptest! {
             && ours.node != theirs.node
             && ours.threads == theirs.threads
             && ours.thread == theirs.thread
-            && ours.hash_seed == theirs.hash_seed
+            && ours.shard_layout == theirs.shard_layout
             && ours.snapshot_format == theirs.snapshot_format;
         // Either both ends accept or both refuse, so that a connection is
         // never open at one end only.
