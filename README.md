@@ -504,7 +504,8 @@ make check         # cargo fmt --check, cargo clippy -D warnings, cargo test
 make check-linux   # the same in the development container, plus redis-cli and go-redis
 ```
 
-Requires a recent stable Rust toolchain. The workspace builds
+Requires a recent stable Rust toolchain, and a C++ compiler and
+`make` (see [Building and testing](docs/testing.md)). The workspace builds
 everywhere, but the server and its integration tests need Linux; on
 other hosts `make check` covers only the portable parts and
 `make check-linux` runs the full set in the development container.
