@@ -1,0 +1,1155 @@
+//! The dispatcher of a shard whose writes are replicated.
+//!
+//! A replicated shard does not execute a command on a key when it takes
+//! it. The shard's member of its replication group
+//! ([`Shard`](shardcoredb_replication::shard::Shard), here [`Replica`])
+//! decides when: a write once its log entry is committed, a read once the
+//! member has proven that it still leads and the writes taken before the
+//! read have been executed. Until then the reply slot of the command stays
+//! open, exactly as for a command that another thread executes.
+//!
+//! ```text
+//! request ──> dispatch_replicated ──┬─> no key, server command: answered at once, as ever
+//!                                   ├─> key of another shard: sent to its thread, as ever
+//!                                   └─> key of this shard:  write(ticket, request)
+//!                                                           read(ticket), request parked
+//! batch of another thread ─> receive ─> its writes and reads: the same
+//!
+//! finish_iteration ─> Replica::finish ─> steps:   Write  execute, reply to the ticket
+//!                                                 Read   execute the parked request, reply
+//!                                        refusals: an error, or the connection is closed
+//! ```
+//!
+//! [`Dispatcher::replicate`] turns a dispatcher into this mode, before its
+//! first request. From then on its owner hands every request to
+//! [`Dispatcher::dispatch_replicated`] in place of [`Dispatcher::dispatch`]
+//! and calls [`Dispatcher::finish_iteration`] once per iteration of its
+//! loop. [`Dispatcher::receive`] takes the other path by itself, once per
+//! batch. A dispatcher that was never switched runs none of this.
+//!
+//! This module does no I/O either. Bytes for the shard's log, frames for
+//! other nodes and what the log says about its files are in the
+//! [`Output`] that [`finish_iteration`](Dispatcher::finish_iteration)
+//! leaves to its caller, and the caller tells the member what happened to
+//! them through [`Dispatcher::replica_mut`].
+//!
+//! # What is handed to the log
+//!
+//! Whether a command is a write or a read is `Command::is_read`; the
+//! commands without a key and those about the server as a whole are
+//! answered by the thread that receives them, as on a server that is not
+//! replicated.
+//!
+//! * **A write** is handed over as the request the client sent. The part
+//!   of a multi-key `DEL` or `MSET` that belongs to one shard is turned
+//!   back into a request of its own (`DEL k1 k2`, `MSET k1 v1 k2 v2`), so
+//!   that the log holds nothing but requests. Every member of the group
+//!   executes those bytes, at the time its log entry carries.
+//! * **A read** is never logged. Its request, or the list of this shard's
+//!   keys of an `MGET` or `EXISTS`, is kept here until the member says the
+//!   read may run. Reads go through the same code as on a server that is
+//!   not replicated, at the time of the iteration or of the last write
+//!   executed, whichever is later.
+//!
+//! A [`Waiting`] travels with each of them and says where the result goes:
+//! to a reply slot of a connection of this thread, or back to the thread
+//! that sent the operation. A write that comes back without one (it was
+//! handed in on another node, or to this member before a restart) is
+//! executed and its reply dropped.
+//!
+//! # What is refused
+//!
+//! An operation that will not run here comes back with the reason
+//! ([`Refusal`]):
+//!
+//! | Refusal | The client gets |
+//! |---|---|
+//! | `TryAgain` | `-TRYAGAIN`: nothing happened |
+//! | `ReadOnly` | `-READONLY`: nothing happened, another node leads the shard |
+//! | `TooLarge` | `-ERR`: a request this long cannot be replicated |
+//! | `Unknown` | no reply; its connection is closed ([`Body::Abort`]) |
+//!
+//! A multi-key command of which one shard refuses its part gets that
+//! error as its reply, whatever the other shards did ([`Body::Failed`]):
+//! as on a server that is not replicated, the parts are not atomic
+//! together. `DEL` and `MSET` are safe to send again.
+//!
+//! # Hot keys
+//!
+//! Copies of hot keys are read without asking the log and written before
+//! the log has the write, so a replicated shard has none:
+//! [`Dispatcher::replicate`] turns them off.
+
+use shardcoredb_replication::entry::OpKind as Logged;
+use shardcoredb_replication::shard::{Do, Fatal, MAX_REQUEST_LEN, Output, Refusal};
+use shardcoredb_resp::{Parsed, Parser, Request, encode};
+
+use super::{
+    Batch, CROSS_SHARD, Dispatcher, KeyList, Multi, Op, OpKind, Outcome, PREFETCH_BATCH, Reply,
+    ServerCommand, ServerStore, Ticket, shard_of,
+};
+use crate::command::{Command, Engine, Routing};
+use crate::replies::{Body, ReplyQueue};
+
+/// The member of a shard's replication group, with the server's ticket.
+pub type Replica = shardcoredb_replication::shard::Shard<Waiting>;
+
+/// [`Waiting::from`] of an operation of a connection of this thread.
+const LOCAL: u16 = u16::MAX;
+/// [`Waiting::parked`] of a write.
+const NO_READ: u32 = u32::MAX;
+/// A buffer of a parked read is kept for the next read unless it has grown
+/// beyond this.
+const KEEP_PARKED: usize = 64 * 1024;
+
+const NOT_REPLICATED: &str = "the dispatcher is not replicated";
+/// The reply to an operation whose bytes do not parse. They were parsed
+/// before they were handed to the log.
+const BAD_REQUEST: &str = "ERR internal error: bad request";
+
+/// What kind of result the client's reply slot expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// The whole reply of a command.
+    Whole,
+    /// One shard's part of a `DEL` or `EXISTS`.
+    Count,
+    /// One shard's part of an `MSET`.
+    Status,
+    /// One shard's part of an `MGET`.
+    Elements,
+}
+
+impl Shape {
+    fn of(multi: Multi) -> Self {
+        match multi {
+            Multi::Mget => Self::Elements,
+            Multi::Del | Multi::Exists => Self::Count,
+            Multi::Mset => Self::Status,
+        }
+    }
+}
+
+/// Where the result of an operation that waits for the shard's log goes:
+/// the ticket the server gives the shard's [`Replica`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiting {
+    /// Slot number in the connection's [`ReplyQueue`].
+    slot: u64,
+    /// The connection, as numbered by the thread that owns it.
+    conn: u32,
+    /// For a read: where its request, or its list of keys, is kept.
+    parked: u32,
+    /// How many outstanding results of the slot this one stands for: the
+    /// keys of a part of a multi-key command, else 1.
+    keys: u32,
+    /// The thread the operation came from, or [`LOCAL`].
+    from: u16,
+    shape: Shape,
+}
+
+impl Waiting {
+    fn new(from: u16, ticket: Ticket) -> Self {
+        Self {
+            slot: ticket.slot,
+            conn: ticket.conn,
+            parked: NO_READ,
+            keys: 1,
+            from,
+            shape: Shape::Whole,
+        }
+    }
+
+    fn part(mut self, multi: Multi, keys: u32) -> Self {
+        self.shape = Shape::of(multi);
+        self.keys = keys;
+        self
+    }
+
+    fn ticket(&self) -> Ticket {
+        Ticket {
+            conn: self.conn,
+            slot: self.slot,
+        }
+    }
+}
+
+/// The reads that wait for the log: the request of each, or its list of
+/// keys. A slab, so that a ticket can name its read by a number.
+#[derive(Debug, Default)]
+struct Parked {
+    reads: Vec<Vec<u8>>,
+    /// Places of `reads` that are not in use; their buffers are empty.
+    free: Vec<u32>,
+}
+
+impl Parked {
+    fn park(&mut self, bytes: &[u8]) -> u32 {
+        let at = self.free.pop().unwrap_or_else(|| {
+            self.reads.push(Vec::new());
+            u32::try_from(self.reads.len() - 1).expect("fewer than 2^32 reads wait")
+        });
+        debug_assert_ne!(at, NO_READ);
+        self.reads[at as usize].extend_from_slice(bytes);
+        at
+    }
+
+    fn get(&self, at: u32) -> &[u8] {
+        &self.reads[at as usize]
+    }
+
+    fn release(&mut self, at: u32) {
+        let read = &mut self.reads[at as usize];
+        if read.capacity() > KEEP_PARKED {
+            *read = Vec::new();
+        } else {
+            read.clear();
+        }
+        debug_assert!(!self.free.contains(&at), "a read is released once");
+        self.free.push(at);
+    }
+
+    fn len(&self) -> usize {
+        self.reads.len() - self.free.len()
+    }
+}
+
+/// What a replicated dispatcher has on top of the others.
+#[derive(Debug)]
+pub(super) struct Replicated {
+    replica: Replica,
+    parked: Parked,
+    /// Scratch space: this shard's part of a multi-key write as a request.
+    part: Vec<u8>,
+    /// Scratch space: the result of a step for a connection of this
+    /// thread.
+    reply: Vec<u8>,
+    /// The latest time a write was executed with.
+    applied_ms: u64,
+}
+
+impl Replicated {
+    fn read(&mut self, mut ticket: Waiting, bytes: &[u8]) {
+        ticket.parked = self.parked.park(bytes);
+        self.replica.read(ticket);
+    }
+}
+
+/// Appends the request `name key [value] ...` to `out`: the keys of `list`
+/// (and for `MSET` their values) as the one shard's own `DEL` or `MSET`.
+fn part_as_request(out: &mut Vec<u8>, multi: Multi, keys: u32, list: &[u8]) {
+    let (name, per_key): (&[u8], usize) = match multi {
+        Multi::Mset => (b"MSET", 2),
+        _ => (b"DEL", 1),
+    };
+    encode::array_header(out, 1 + keys as usize * per_key);
+    encode::bulk_string(out, name);
+    let mut list = KeyList { rest: list };
+    while !list.is_empty() {
+        encode::bulk_string(out, list.bytes());
+    }
+}
+
+/// The number of an integer reply that is not negative.
+fn count_of(reply: &[u8]) -> Option<u32> {
+    let digits = reply.strip_prefix(b":")?.strip_suffix(b"\r\n")?;
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+/// Turns the reply of a write, which is all of `out` from `start`, into
+/// the result its slot expects.
+fn written(ticket: &Waiting, out: &mut Vec<u8>, start: usize) -> Outcome {
+    let keys = ticket.keys;
+    match ticket.shape {
+        Shape::Whole | Shape::Elements => Outcome::Bytes(start..out.len()),
+        Shape::Count => match count_of(&out[start..]) {
+            Some(found) => {
+                out.truncate(start);
+                Outcome::Count { found, keys }
+            }
+            None => Outcome::Failed {
+                error: start..out.len(),
+                keys,
+            },
+        },
+        Shape::Status => {
+            if &out[start..] == b"+OK\r\n" {
+                out.truncate(start);
+            }
+            Outcome::Status {
+                error: start..out.len(),
+                keys,
+            }
+        }
+    }
+}
+
+/// Appends the error reply for an operation that was refused for good.
+fn refusal_error(out: &mut Vec<u8>, refusal: Refusal) {
+    match refusal {
+        Refusal::TryAgain => encode::error(
+            out,
+            "TRYAGAIN The shard of the key has no leader that serves it right now; nothing was \
+             done, try again",
+        ),
+        Refusal::ReadOnly => encode::error(
+            out,
+            "READONLY Another node leads the shard of the key; nothing was done, send the \
+             request there",
+        ),
+        Refusal::TooLarge => encode::error(
+            out,
+            &format!(
+                "ERR the request is too long to be replicated: more than {MAX_REQUEST_LEN} bytes"
+            ),
+        ),
+        // No reply is true.
+        Refusal::Unknown => {}
+    }
+}
+
+/// The result `outcome`, whose bytes are in `data`, as a reply slot takes
+/// it.
+fn body_of<'a>(outcome: &Outcome, data: &'a [u8]) -> Body<'a> {
+    match outcome {
+        Outcome::Bytes(bytes) => Body::Bytes(&data[bytes.clone()]),
+        Outcome::Elements(bytes) => Body::Elements(&data[bytes.clone()]),
+        &Outcome::Count { found, keys } => Body::Count { found, keys },
+        Outcome::Status { error, keys } => Body::Status {
+            error: &data[error.clone()],
+            keys: *keys,
+        },
+        Outcome::Failed { error, keys } => Body::Failed {
+            error: &data[error.clone()],
+            keys: *keys,
+        },
+        &Outcome::Abort { keys } => Body::Abort { keys },
+        Outcome::Stats(stats) => Body::Stats(**stats),
+        Outcome::Ack => unreachable!("not the result of an operation of the log"),
+    }
+}
+
+/// The buffer the result for `ticket` is written to: the batch for the
+/// thread it came from, or `local`, emptied.
+fn result_buffer<'a>(
+    outgoing: &'a mut [Batch],
+    local: &'a mut Vec<u8>,
+    ticket: &Waiting,
+) -> &'a mut Vec<u8> {
+    if ticket.from == LOCAL {
+        local.clear();
+        local
+    } else {
+        &mut outgoing[ticket.from as usize].data
+    }
+}
+
+/// The key of a whole command in `bytes`, for [`Dispatcher::prefetch`].
+fn key_of<'b>(parser: &mut Parser, bytes: &'b [u8]) -> Option<&'b [u8]> {
+    match parser.parse(bytes) {
+        Ok(Parsed::Request(request)) => request.get(1),
+        _ => None,
+    }
+}
+
+impl<S: ServerStore> Dispatcher<S> {
+    /// Makes this the dispatcher of a replicated shard: from now on the
+    /// commands on its keys wait for `replica`, the shard's member of its
+    /// replication group. Hot-key copies are turned off. Only before the
+    /// first request; see the [module](self).
+    ///
+    /// # Panics
+    ///
+    /// If the dispatcher is replicated already, or `replica` is not the
+    /// member of this thread's shard out of as many shards as there are
+    /// threads.
+    pub fn replicate(&mut self, replica: Replica) {
+        assert!(self.replicated.is_none(), "replicated twice");
+        assert_eq!(replica.shard() as usize, self.id, "another shard's member");
+        assert_eq!(
+            replica.config().node.shards as usize,
+            self.shards,
+            "a member of a node with another number of shards"
+        );
+        assert!(self.shards < LOCAL as usize, "too many threads");
+        self.set_hot_keys(None);
+        self.replicated = Some(Box::new(Replicated {
+            replica,
+            parked: Parked::default(),
+            part: Vec::new(),
+            reply: Vec::new(),
+            applied_ms: 0,
+        }));
+    }
+
+    /// `true` once [`replicate`](Self::replicate) was called.
+    pub fn is_replicated(&self) -> bool {
+        self.replicated.is_some()
+    }
+
+    /// The shard's member of its replication group, if the shard is
+    /// replicated.
+    pub fn replica(&self) -> Option<&Replica> {
+        self.replicated.as_deref().map(|state| &state.replica)
+    }
+
+    /// The same, to tell it what happened: ticks, frames of other nodes,
+    /// what became of the bytes of its log.
+    pub fn replica_mut(&mut self) -> Option<&mut Replica> {
+        self.replicated
+            .as_deref_mut()
+            .map(|state| &mut state.replica)
+    }
+
+    /// Number of reads whose requests are kept until the log lets them
+    /// run.
+    pub fn parked_reads(&self) -> usize {
+        self.replicated
+            .as_deref()
+            .map_or(0, |state| state.parked.len())
+    }
+
+    /// [`dispatch`](Self::dispatch) for a replicated shard: a command on
+    /// keys of this thread's shard is handed to the shard's log and
+    /// answered by a later [`finish_iteration`](Self::finish_iteration).
+    /// Everything else is handled as `dispatch` handles it.
+    ///
+    /// The caller chooses between the two once for all the requests it
+    /// has received together, not per request.
+    ///
+    /// # Panics
+    ///
+    /// If the dispatcher is not replicated.
+    pub fn dispatch_replicated(
+        &mut self,
+        conn: u32,
+        queue: &mut ReplyQueue,
+        request: Request<'_, '_>,
+        raw: &[u8],
+    ) {
+        debug_assert!(self.hot.is_none(), "a replicated shard has no hot keys");
+        let Some(name) = request.name() else {
+            return;
+        };
+        let (command, routing) = match Command::parse(name) {
+            Some(command) => (command, command.routing(request.len())),
+            None => match ServerCommand::parse(name) {
+                Some(command) => return self.server_command(command, conn, queue, request),
+                None => (Command::Ping, Routing::Anywhere),
+            },
+        };
+        match routing {
+            // Includes arity errors and unknown commands.
+            Routing::Anywhere => self.engine.execute(request, queue.local()),
+            Routing::Key => {
+                let shard = shard_of(request.get(1).unwrap_or_default(), self.shards);
+                if shard == self.id {
+                    self.hand_in(conn, queue, command.is_read(), raw);
+                } else {
+                    self.forward(shard, conn, queue, raw);
+                }
+            }
+            Routing::OneShard => {
+                let mut keys = request.args().skip(1).step_by(2);
+                let shard = shard_of(keys.next().unwrap_or_default(), self.shards);
+                if !keys.all(|key| shard_of(key, self.shards) == shard) {
+                    encode::error(queue.local(), CROSS_SHARD);
+                } else if shard == self.id {
+                    self.hand_in(conn, queue, command.is_read(), raw);
+                } else {
+                    self.forward(shard, conn, queue, raw);
+                }
+            }
+            Routing::EachKey => match Multi::of(command) {
+                Some(multi) => self.each_key_replicated(conn, queue, request, multi, raw),
+                None => {
+                    debug_assert!(false, "{command:?} is not split by key");
+                    self.engine.execute(request, queue.local());
+                }
+            },
+        }
+    }
+
+    /// Hands a whole command of a connection of this thread, whose keys
+    /// all belong to this thread's shard, to the shard's log.
+    fn hand_in(&mut self, conn: u32, queue: &mut ReplyQueue, read: bool, raw: &[u8]) {
+        let state = self.replicated.as_deref_mut().expect(NOT_REPLICATED);
+        let slot = queue.pending();
+        let ticket = Waiting::new(LOCAL, Ticket { conn, slot });
+        if read {
+            state.read(ticket, raw);
+        } else {
+            state.replica.write(ticket, raw);
+        }
+    }
+
+    /// [`each_key`](Self::each_key) for a replicated shard: the keys of
+    /// this thread's shard are handed to its log as one operation, and
+    /// every other shard that owns some of the keys is sent one operation
+    /// with all of them, as ever.
+    fn each_key_replicated(
+        &mut self,
+        conn: u32,
+        queue: &mut ReplyQueue,
+        request: Request<'_, '_>,
+        multi: Multi,
+        raw: &[u8],
+    ) {
+        // `MSET` names a key in every other argument.
+        let step = if multi == Multi::Mset { 2 } else { 1 };
+        let read = matches!(multi, Multi::Mget | Multi::Exists);
+        self.owners.clear();
+        let mut local = 0u32;
+        for key in request.args().skip(1).step_by(step) {
+            let shard = shard_of(key, self.shards);
+            local += u32::from(shard == self.id);
+            self.owners.push(shard as u32);
+        }
+        if local as usize == self.owners.len() {
+            return self.hand_in(conn, queue, read, raw);
+        }
+
+        // One pass over the keys appends each to the operation of its
+        // shard; this shard's go to `part`, as a list of keys.
+        let state = self.replicated.as_deref_mut().expect(NOT_REPLICATED);
+        let mut list = std::mem::take(&mut state.part);
+        list.clear();
+        let mut args = request.args().skip(1);
+        for (position, &shard) in self.owners.iter().enumerate() {
+            let key = args.next().unwrap_or_default();
+            let value = if multi == Multi::Mset {
+                args.next().unwrap_or_default()
+            } else {
+                &[]
+            };
+            let shard = shard as usize;
+            let data = if shard == self.id {
+                &mut list
+            } else {
+                let data = &mut self.outgoing[shard].data;
+                if self.starts[shard].is_none() {
+                    self.starts[shard] = Some(data.len());
+                }
+                data
+            };
+            if multi == Multi::Mget {
+                data.extend_from_slice(&(position as u32).to_le_bytes());
+            }
+            KeyList::push(data, key);
+            if multi == Multi::Mset {
+                KeyList::push(data, value);
+            }
+        }
+
+        let keys = self.owners.len();
+        let slot = match multi {
+            Multi::Mget => queue.mget(keys),
+            Multi::Del | Multi::Exists => queue.count(keys),
+            Multi::Mset => queue.status(keys),
+        };
+        let ticket = Ticket { conn, slot };
+        for (shard, start) in self.starts.iter_mut().enumerate() {
+            let Some(start) = start.take() else {
+                continue;
+            };
+            let batch = &mut self.outgoing[shard];
+            batch.ops.push(Op {
+                ticket,
+                kind: OpKind::Keys(multi),
+                bytes: start..batch.data.len(),
+            });
+            self.awaiting += 1;
+        }
+        if local > 0 {
+            self.hand_in_keys(Waiting::new(LOCAL, ticket), multi, local, &list);
+        }
+        if let Some(state) = self.replicated.as_deref_mut() {
+            state.part = list;
+        }
+    }
+
+    /// Hands the `keys` keys of this thread's shard of a multi-key
+    /// command, listed in `list`, to the shard's log: a read as the list,
+    /// a write as a request of its own.
+    fn hand_in_keys(&mut self, ticket: Waiting, multi: Multi, keys: u32, list: &[u8]) {
+        let state = self.replicated.as_deref_mut().expect(NOT_REPLICATED);
+        let ticket = ticket.part(multi, keys);
+        match multi {
+            Multi::Mget | Multi::Exists => state.read(ticket, list),
+            Multi::Del | Multi::Mset => {
+                let mut request = std::mem::take(&mut state.reply);
+                request.clear();
+                part_as_request(&mut request, multi, keys, list);
+                state.replica.write(ticket, &request);
+                state.reply = request;
+            }
+        }
+    }
+
+    /// The operations of a batch received from thread `from`, on a
+    /// replicated shard: its writes and reads are handed to the shard's
+    /// log, and their results go into the batch bound for `from` when the
+    /// steps come back. The rest is answered on the spot, as in
+    /// [`receive_ops`](Self::receive_ops).
+    pub(super) fn receive_replicated(&mut self, from: usize, ops: &[Op], data: &[u8]) {
+        // Taken out for the loop: a request it parses borrows it.
+        let mut parser = std::mem::take(&mut self.parser);
+        let sender = from as u16;
+        for op in ops {
+            let bytes = &data[op.bytes.clone()];
+            match op.kind {
+                OpKind::Command => {
+                    let request = match parser.parse(bytes) {
+                        Ok(Parsed::Request(request)) => Some(request),
+                        _ => None,
+                    };
+                    let command =
+                        request.and_then(|request| request.name().and_then(Command::parse));
+                    let ticket = Waiting::new(sender, op.ticket);
+                    let state = self.replicated.as_deref_mut().expect(NOT_REPLICATED);
+                    match (command, request) {
+                        (Some(command), _) if command.is_read() => state.read(ticket, bytes),
+                        (Some(_), _) => state.replica.write(ticket, bytes),
+                        // The sending thread routed these very bytes by
+                        // the key of a command it knew. Whatever they
+                        // are now, they touch no key.
+                        (None, Some(request)) => self.execute_for(from, op.ticket, request),
+                        (None, None) => {
+                            let back = &mut self.outgoing[from];
+                            let start = back.data.len();
+                            encode::error(&mut back.data, BAD_REQUEST);
+                            back.replies.push(Reply {
+                                ticket: op.ticket,
+                                outcome: Outcome::Bytes(start..back.data.len()),
+                            });
+                        }
+                    }
+                }
+                OpKind::Keys(multi) => {
+                    let keys = KeyList::keys(multi, bytes).count() as u32;
+                    self.hand_in_keys(Waiting::new(sender, op.ticket), multi, keys, bytes);
+                }
+                // Figures of this node, whatever it leads.
+                OpKind::Stats => {
+                    let outcome = Outcome::Stats(Box::new(self.stats()));
+                    self.outgoing[from].replies.push(Reply {
+                        ticket: op.ticket,
+                        outcome,
+                    });
+                }
+                OpKind::Snapshot => {
+                    let generation = <[u8; 8]>::try_from(bytes).map(u64::from_le_bytes);
+                    debug_assert!(generation.is_ok(), "malformed snapshot request");
+                    if let Ok(generation) = generation {
+                        self.coordinator = from;
+                        let now_ms = self.engine.now_ms();
+                        self.engine.store_mut().begin_snapshot(generation, now_ms);
+                    }
+                }
+                OpKind::HotSet | OpKind::HotDrop => {
+                    debug_assert!(false, "a replicated shard is sent no hot-key copy");
+                    self.outgoing[from].push_ack(op.ticket.slot);
+                }
+            }
+        }
+        self.parser = parser;
+    }
+
+    /// Ends an iteration of a replicated shard: lets the shard's member
+    /// put together what follows from everything it was told since the
+    /// last call ([`Shard::finish`](shardcoredb_replication::shard::Shard::finish),
+    /// with `now_ms` as the time of the writes handed in), then runs what
+    /// it says against the store:
+    ///
+    /// * the steps, in their order: a write is executed at the time of
+    ///   its log entry and a read at `now_ms`, or at the time of the last
+    ///   write executed if that is later. Before each
+    ///   [`PREFETCH_BATCH`] steps, what they will read is started loading
+    ///   (see [`prefetch`](Self::prefetch)): by now the lines that were
+    ///   loaded when the requests arrived may be gone;
+    /// * the refusals, after the steps.
+    ///
+    /// A result for a connection of this thread is passed to `deliver`,
+    /// as in [`receive`](Self::receive); one for another thread is
+    /// appended to the batch bound for it.
+    ///
+    /// The rest of `out` is the caller's to act on before the member is
+    /// told anything else: the bytes for the log with their place and
+    /// whether to sync after them, the frames for other nodes, the files
+    /// of the log that can go, and what is to be done about snapshots
+    /// (among the steps, [`Do::Applied`] and [`Do::Snapshot`], which this
+    /// function passes over). Afterwards the store's time is `now_ms`.
+    ///
+    /// An error is final: the shard cannot go on.
+    ///
+    /// # Panics
+    ///
+    /// If the dispatcher is not replicated.
+    pub fn finish_iteration(
+        &mut self,
+        now_ms: u64,
+        out: &mut Output<Waiting>,
+        mut deliver: impl FnMut(Ticket, Body<'_>),
+    ) -> Result<(), Fatal> {
+        // Taken out while the steps run against the other fields.
+        let mut state = self.replicated.take().expect(NOT_REPLICATED);
+        let finished = state.replica.finish(now_ms, out);
+        if finished.is_ok() {
+            self.run(&mut state, now_ms, out, &mut deliver);
+        }
+        self.replicated = Some(state);
+        finished
+    }
+
+    /// Runs the steps of `out`, then answers what it refuses.
+    fn run(
+        &mut self,
+        state: &mut Replicated,
+        now_ms: u64,
+        out: &Output<Waiting>,
+        deliver: &mut impl FnMut(Ticket, Body<'_>),
+    ) {
+        // Taken out for the loop: a request it parses borrows it.
+        let mut parser = std::mem::take(&mut self.parser);
+        for steps in out.steps.chunks(PREFETCH_BATCH) {
+            if steps.len() > 1 {
+                let mut keys: [&[u8]; PREFETCH_BATCH] = [&[]; PREFETCH_BATCH];
+                let mut n = 0;
+                for step in steps {
+                    let key = match step {
+                        Do::Write {
+                            entry,
+                            kind: Logged::Command,
+                            bytes,
+                            ..
+                        } => key_of(&mut parser, out.bytes(*entry, bytes)),
+                        Do::Read(ticket) if ticket.shape == Shape::Whole => {
+                            key_of(&mut parser, state.parked.get(ticket.parked))
+                        }
+                        // A list of keys is read one after another anyway.
+                        _ => None,
+                    };
+                    if let Some(key) = key {
+                        keys[n] = key;
+                        n += 1;
+                    }
+                }
+                self.prefetch(&keys[..n]);
+            }
+            for step in steps {
+                match step {
+                    Do::Write {
+                        entry,
+                        now_ms: at,
+                        kind,
+                        bytes,
+                        ticket,
+                    } => {
+                        self.engine.set_now_ms(*at);
+                        state.applied_ms = state.applied_ms.max(*at);
+                        let bytes = out.bytes(*entry, bytes);
+                        let Some(ticket) = ticket else {
+                            // Nobody waits here for the reply.
+                            state.reply.clear();
+                            Self::apply(
+                                &mut self.engine,
+                                &mut parser,
+                                *kind,
+                                bytes,
+                                &mut state.reply,
+                            );
+                            continue;
+                        };
+                        let buffer = result_buffer(&mut self.outgoing, &mut state.reply, ticket);
+                        let start = buffer.len();
+                        Self::apply(&mut self.engine, &mut parser, *kind, bytes, buffer);
+                        let outcome = written(ticket, buffer, start);
+                        self.settle(ticket, outcome, &state.reply, deliver);
+                    }
+                    Do::Read(ticket) => {
+                        self.engine.set_now_ms(now_ms.max(state.applied_ms));
+                        let buffer = result_buffer(&mut self.outgoing, &mut state.reply, ticket);
+                        let read = state.parked.get(ticket.parked);
+                        let outcome =
+                            Self::run_read(&mut self.engine, &mut parser, ticket, read, buffer);
+                        state.parked.release(ticket.parked);
+                        self.settle(ticket, outcome, &state.reply, deliver);
+                    }
+                    // The caller's: see `finish_iteration`.
+                    Do::Applied { .. } | Do::Snapshot(_) => {}
+                }
+            }
+        }
+        for (ticket, refusal) in &out.rejected {
+            if ticket.parked != NO_READ {
+                state.parked.release(ticket.parked);
+            }
+            let buffer = result_buffer(&mut self.outgoing, &mut state.reply, ticket);
+            let start = buffer.len();
+            refusal_error(buffer, *refusal);
+            let error = start..buffer.len();
+            let keys = ticket.keys;
+            let outcome = match (refusal, ticket.shape) {
+                (Refusal::Unknown, _) => Outcome::Abort { keys },
+                (_, Shape::Whole) => Outcome::Bytes(error),
+                _ => Outcome::Failed { error, keys },
+            };
+            self.settle(ticket, outcome, &state.reply, deliver);
+        }
+        self.parser = parser;
+        self.engine.set_now_ms(now_ms);
+    }
+
+    /// Executes an operation of a committed log entry and appends its
+    /// reply to `out`. Every member of the group does exactly this with
+    /// the same bytes, whether or not a client waits for the reply.
+    fn apply(
+        engine: &mut Engine<S>,
+        parser: &mut Parser,
+        kind: Logged,
+        bytes: &[u8],
+        out: &mut Vec<u8>,
+    ) {
+        match kind {
+            Logged::Command => match parser.parse(bytes) {
+                Ok(Parsed::Request(request)) => engine.execute(request, out),
+                _ => encode::error(out, BAD_REQUEST),
+            },
+            Logged::DelKey => {
+                let removed = engine.del_key(bytes);
+                encode::integer(out, i64::from(removed));
+            }
+            // Only the time moves.
+            Logged::Tick => {}
+        }
+    }
+
+    /// Runs a read that waited, whose request or list of keys is `read`,
+    /// and appends its result to `out`.
+    fn run_read(
+        engine: &mut Engine<S>,
+        parser: &mut Parser,
+        ticket: &Waiting,
+        read: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Outcome {
+        let multi = match ticket.shape {
+            Shape::Elements => Multi::Mget,
+            Shape::Count => Multi::Exists,
+            Shape::Whole | Shape::Status => {
+                let start = out.len();
+                match parser.parse(read) {
+                    Ok(Parsed::Request(request)) => engine.execute(request, out),
+                    _ => encode::error(out, BAD_REQUEST),
+                }
+                return Outcome::Bytes(start..out.len());
+            }
+        };
+        Self::execute_keys(engine, multi, read, out)
+    }
+
+    /// Gives a result to whoever waits for it: the reply slot of a
+    /// connection of this thread, through `deliver`, or the thread the
+    /// operation came from. The bytes of the result are in `local` in the
+    /// first case and already in that thread's batch in the second.
+    fn settle(
+        &mut self,
+        ticket: &Waiting,
+        outcome: Outcome,
+        local: &[u8],
+        deliver: &mut impl FnMut(Ticket, Body<'_>),
+    ) {
+        if ticket.from == LOCAL {
+            deliver(ticket.ticket(), body_of(&outcome, local));
+        } else {
+            self.outgoing[ticket.from as usize].replies.push(Reply {
+                ticket: ticket.ticket(),
+                outcome,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shardcoredb_replication::commit::class::{COMMANDS, Class};
+    use shardcoredb_replication::group::silent;
+    use shardcoredb_replication::node::{NodeConfig, NodeView, ShardStatus};
+    use shardcoredb_replication::shard::{Shard, ShardConfig};
+
+    use super::super::tests::{Recording, hints, keys_of_shard};
+    use super::*;
+
+    #[test]
+    fn a_ticket_is_three_words() {
+        assert_eq!(size_of::<Waiting>(), 24);
+    }
+
+    /// Every command the engine knows by name.
+    const KNOWN: [Command; 24] = [
+        Command::Get,
+        Command::Set,
+        Command::Setex,
+        Command::Psetex,
+        Command::Del,
+        Command::Mget,
+        Command::Mset,
+        Command::Msetnx,
+        Command::Exists,
+        Command::Incr,
+        Command::Decr,
+        Command::Incrby,
+        Command::Decrby,
+        Command::Expire,
+        Command::Pexpire,
+        Command::Expireat,
+        Command::Pexpireat,
+        Command::Ttl,
+        Command::Pttl,
+        Command::Persist,
+        Command::Ping,
+        Command::Hello,
+        Command::Introspect,
+        Command::Client,
+    ];
+
+    /// Does not compile once a command is added that [`KNOWN`] lacks.
+    fn is_known(command: Command) -> bool {
+        match command {
+            Command::Get
+            | Command::Set
+            | Command::Setex
+            | Command::Psetex
+            | Command::Del
+            | Command::Mget
+            | Command::Mset
+            | Command::Msetnx
+            | Command::Exists
+            | Command::Incr
+            | Command::Decr
+            | Command::Incrby
+            | Command::Decrby
+            | Command::Expire
+            | Command::Pexpire
+            | Command::Expireat
+            | Command::Pexpireat
+            | Command::Ttl
+            | Command::Pttl
+            | Command::Persist
+            | Command::Ping
+            | Command::Hello
+            | Command::Introspect
+            | Command::Client => KNOWN.contains(&command),
+        }
+    }
+
+    #[test]
+    fn writes_and_reads_are_those_of_the_replication_crate() {
+        // Whether some number of arguments makes it a command on a key.
+        let keyed =
+            |command: Command| (1..=8).any(|args| command.routing(args) != Routing::Anywhere);
+        let mut listed = Vec::new();
+        for &(name, class) in COMMANDS {
+            let command = Command::parse(name.as_bytes());
+            let server = ServerCommand::parse(name.as_bytes());
+            listed.extend(command);
+            match class {
+                Class::Write => {
+                    let command = command.unwrap_or_else(|| panic!("{name} is not known"));
+                    assert!(!command.is_read() && keyed(command), "{name} is a write");
+                }
+                Class::Read => {
+                    let command = command.unwrap_or_else(|| panic!("{name} is not known"));
+                    assert!(command.is_read() && keyed(command), "{name} is a read");
+                }
+                Class::Local => {
+                    let command = command.unwrap_or_else(|| panic!("{name} is not known"));
+                    assert!(!command.is_read() && !keyed(command), "{name} has no key");
+                }
+                Class::Server => {
+                    assert!(
+                        command.is_none() && server.is_some(),
+                        "{name} is the server's"
+                    );
+                }
+            }
+            // The two tables do not disagree about a name either way.
+            assert_eq!(server.is_some(), class == Class::Server, "{name}");
+        }
+        for command in KNOWN {
+            assert!(is_known(command));
+            assert!(listed.contains(&command), "{command:?} has no class");
+        }
+        assert_eq!(listed.len(), KNOWN.len(), "a command is listed twice");
+    }
+
+    #[test]
+    fn the_part_of_a_shard_becomes_a_request_of_its_own() {
+        let mut list = Vec::new();
+        for bytes in [&b"k1"[..], b"", b"k\r\n3"] {
+            KeyList::push(&mut list, bytes);
+        }
+        let mut request = Vec::new();
+        part_as_request(&mut request, Multi::Del, 3, &list);
+        assert_eq!(
+            request,
+            b"*4\r\n$3\r\nDEL\r\n$2\r\nk1\r\n$0\r\n\r\n$4\r\nk\r\n3\r\n"
+        );
+
+        KeyList::push(&mut list, b"v2");
+        request.clear();
+        part_as_request(&mut request, Multi::Mset, 2, &list);
+        assert_eq!(
+            request,
+            b"*5\r\n$4\r\nMSET\r\n$2\r\nk1\r\n$0\r\n\r\n$4\r\nk\r\n3\r\n$2\r\nv2\r\n"
+        );
+    }
+
+    #[test]
+    fn the_reply_of_a_part_becomes_the_part_of_a_reply() {
+        let ticket = Waiting::new(LOCAL, Ticket { conn: 1, slot: 2 });
+        let reply = |shape, bytes: &[u8]| {
+            let mut out = b"before".to_vec();
+            out.extend_from_slice(bytes);
+            let mut ticket = ticket;
+            ticket.shape = shape;
+            ticket.keys = 3;
+            let outcome = written(&ticket, &mut out, 6);
+            let rest = String::from_utf8(out.split_off(6)).unwrap();
+            (format!("{outcome:?}"), rest)
+        };
+        let whole = reply(Shape::Whole, b":2\r\n");
+        assert_eq!(whole, ("Bytes(6..10)".to_owned(), ":2\r\n".to_owned()));
+        let count = reply(Shape::Count, b":2\r\n");
+        assert_eq!(count.0, "Count { found: 2, keys: 3 }");
+        assert_eq!(count.1, "");
+        // A count that is not one: the part has failed.
+        let failed = reply(Shape::Count, b"-ERR no\r\n");
+        assert_eq!(failed.0, "Failed { error: 6..15, keys: 3 }");
+        let stored = reply(Shape::Status, b"+OK\r\n");
+        assert_eq!(
+            stored,
+            ("Status { error: 6..6, keys: 3 }".to_owned(), String::new())
+        );
+        let refused = reply(Shape::Status, b"-OOM full\r\n");
+        assert_eq!(refused.0, "Status { error: 6..17, keys: 3 }");
+        assert_eq!(refused.1, "-OOM full\r\n");
+        assert_eq!(count_of(b":-1\r\n"), None);
+        assert_eq!(count_of(b":12\r\n"), Some(12));
+        assert_eq!(count_of(b"+OK\r\n"), None);
+    }
+
+    #[test]
+    fn parked_reads_reuse_their_places_and_their_small_buffers() {
+        let mut parked = Parked::default();
+        let first = parked.park(b"GET a");
+        let second = parked.park(&vec![b'x'; KEEP_PARKED + 1]);
+        assert_eq!((parked.get(first), parked.len()), (&b"GET a"[..], 2));
+        parked.release(first);
+        parked.release(second);
+        assert_eq!(parked.len(), 0);
+        assert!(parked.reads[first as usize].capacity() >= 5);
+        assert_eq!(parked.reads[second as usize].capacity(), 0);
+        // The place released last is taken first.
+        assert_eq!(parked.park(b"GET b"), second);
+        assert_eq!(parked.park(b"GET c"), first);
+        assert_eq!(parked.get(first), b"GET c");
+        assert_eq!(parked.reads.len(), 2);
+    }
+
+    const NOW_MS: u64 = 1_700_000_000_000;
+
+    /// The dispatcher of the only shard of a node that is alone in its
+    /// group, and serves.
+    fn serving() -> (Dispatcher<Recording>, NodeView) {
+        let config = ShardConfig::new(NodeConfig::new(1, &[1], 1), 0);
+        let (mut replica, start) = Shard::open(config, None, &[], &silent()).unwrap();
+        replica.wal_synced(start.segment, start.end);
+        let mut dispatcher = Dispatcher::new(0, 1, Recording::default());
+        dispatcher.replicate(replica);
+        let view = NodeView::new(1);
+        let mut queue = ReplyQueue::new();
+        for _ in 0..200 {
+            if dispatcher.replica().unwrap().status() == ShardStatus::Serving {
+                return (dispatcher, view);
+            }
+            dispatcher.replica_mut().unwrap().tick(&view);
+            finish(&mut dispatcher, &mut queue);
+        }
+        panic!("the member does not come to lead");
+    }
+
+    /// Ends an iteration of `dispatcher`, whose only connection has the
+    /// replies `queue`, and reports what it wants in its log as synced.
+    /// Returns the number of steps.
+    fn finish(dispatcher: &mut Dispatcher<Recording>, queue: &mut ReplyQueue) -> usize {
+        let mut out = Output::new();
+        dispatcher
+            .finish_iteration(NOW_MS, &mut out, |ticket, body| {
+                assert_eq!(ticket.conn, 7);
+                queue.complete(ticket.slot, body);
+            })
+            .unwrap();
+        let (segment, end) = (out.wal_segment, out.wal_end());
+        dispatcher.replica_mut().unwrap().wal_synced(segment, end);
+        out.steps.len()
+    }
+
+    fn send(dispatcher: &mut Dispatcher<Recording>, queue: &mut ReplyQueue, argv: &[&[u8]]) {
+        let mut raw = Vec::new();
+        encode::command(&mut raw, argv);
+        let mut parser = Parser::new();
+        let request = parser.parse(&raw).unwrap().request().unwrap();
+        dispatcher.dispatch_replicated(7, queue, request, &raw);
+    }
+
+    #[test]
+    fn steps_are_prefetched_in_chunks_before_they_run() {
+        let (mut dispatcher, _view) = serving();
+        let mut queue = ReplyQueue::new();
+        let keys = keys_of_shard(0, 1, 2 * PREFETCH_BATCH + 3);
+        dispatcher.store().take_hints();
+
+        for key in &keys {
+            send(&mut dispatcher, &mut queue, &[b"SET", key.as_bytes(), b"v"]);
+        }
+        // The entry is proposed, then committed: its writes come back
+        // together, with the end of the entry behind them.
+        assert_eq!(finish(&mut dispatcher, &mut queue), 0);
+        assert!(dispatcher.store().take_hints().is_empty());
+        assert_eq!(finish(&mut dispatcher, &mut queue), keys.len() + 1);
+        let expected: Vec<String> = keys.chunks(PREFETCH_BATCH).flat_map(hints).collect();
+        assert_eq!(dispatcher.store().take_hints(), expected);
+        let replies = String::from_utf8(std::mem::take(queue.ready_mut())).unwrap();
+        assert_eq!(replies, "+OK\r\n".repeat(keys.len()));
+
+        // Reads, and one list of keys, which gets no hint; a lone step
+        // gets none either.
+        for key in &keys {
+            send(&mut dispatcher, &mut queue, &[b"GET", key.as_bytes()]);
+        }
+        let mut steps = 0;
+        while !queue.is_settled() {
+            steps += finish(&mut dispatcher, &mut queue);
+        }
+        assert_eq!(steps, keys.len());
+        assert_eq!(dispatcher.store().take_hints(), expected);
+        send(&mut dispatcher, &mut queue, &[b"TTL", keys[0].as_bytes()]);
+        while !queue.is_settled() {
+            finish(&mut dispatcher, &mut queue);
+        }
+        assert!(dispatcher.store().take_hints().is_empty());
+        assert_eq!(dispatcher.parked_reads(), 0);
+    }
+
+    #[test]
+    fn a_replicated_dispatcher_has_no_hot_keys() {
+        let config = ShardConfig::new(NodeConfig::new(1, &[1], 2), 1);
+        let (replica, _) = Shard::open(config, None, &[], &silent()).unwrap();
+        let mut dispatcher = Dispatcher::new(1, 2, Recording::default());
+        assert!(dispatcher.hot.is_some() && !dispatcher.is_replicated());
+        assert_eq!(dispatcher.parked_reads(), 0);
+        dispatcher.replicate(replica);
+        assert!(dispatcher.hot.is_none() && dispatcher.is_replicated());
+    }
+}
