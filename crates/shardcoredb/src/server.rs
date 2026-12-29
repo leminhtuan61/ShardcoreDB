@@ -82,6 +82,10 @@ pub struct Config {
     /// Copy the keys that are read far more than others to every thread
     /// (see [`crate::hot`]).
     pub hot_keys: bool,
+    /// How the server replicates its shards (`--peers` and the options
+    /// that go with it). `None`: it stands alone. A replicated server has
+    /// no snapshot directory and no hot keys.
+    pub replication: Option<crate::cluster::Settings>,
 }
 
 /// The smallest share of [`Config::max_memory`] a shard can work with.
@@ -103,6 +107,7 @@ impl Default for Config {
             output_buffer_hard_limit: OutputLimits::DEFAULT_HARD,
             max_memory: 0,
             hot_keys: true,
+            replication: None,
         }
     }
 }
@@ -122,6 +127,11 @@ pub enum StartError {
     /// The snapshot in the snapshot directory cannot be loaded. Nothing of
     /// it is served: the server does not start.
     Snapshot(SnapshotError),
+    /// The replication settings or the data directory cannot be used.
+    Replication(crate::cluster::Error),
+    /// The settings and the data directory are in order, but this server
+    /// cannot replicate.
+    ReplicationUnavailable,
 }
 
 impl StartError {
@@ -157,6 +167,13 @@ impl std::fmt::Display for StartError {
                 f,
                 "cannot load the snapshot: {error} (the server does not start with a snapshot \
                  it cannot read completely; move the snapshot files away to start empty)"
+            ),
+            Self::Replication(error) => write!(f, "{error}"),
+            Self::ReplicationUnavailable => write!(
+                f,
+                "replication is not available yet: the options and the data directory were \
+                 checked, but this server cannot replicate. Start it without --peers to run \
+                 a server that stands alone"
             ),
         }
     }
@@ -261,6 +278,36 @@ impl Server {
             return Err(StartError::InvalidConfig(
                 "the memory limit must be at least 4 MiB (4194304 bytes) per thread",
             ));
+        }
+
+        #[cfg(not(feature = "replication"))]
+        if config.replication.is_some() {
+            return Err(StartError::InvalidConfig(crate::cluster::NOT_BUILT));
+        }
+        #[cfg(feature = "replication")]
+        if let Some(replication) = &config.replication {
+            if config.snapshot_dir.is_some() {
+                return Err(StartError::InvalidConfig(
+                    "a replicated server keeps its snapshots in the data directory; it takes \
+                     no snapshot directory",
+                ));
+            }
+            if config.hot_keys {
+                return Err(StartError::InvalidConfig(crate::cluster::NO_HOT_KEYS));
+            }
+            if let Some(warning) = replication.warning() {
+                eprintln!("shardcoredb: {warning}");
+            }
+            // Reads the data directory and writes nothing.
+            replication
+                .prepare(threads, config.addr)
+                .map_err(StartError::Replication)?;
+            // The server cannot replicate yet, and must not serve as a node
+            // that stands alone under the name of a cluster. This is the one
+            // place that refuses. What makes the threads replicate replaces
+            // this return, and first makes the data directory this node's
+            // with `NodeMeta::open`.
+            return Err(StartError::ReplicationUnavailable);
         }
 
         // Before anything else is set up: a snapshot that cannot be read is

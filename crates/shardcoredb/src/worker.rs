@@ -1169,6 +1169,21 @@ impl Worker {
             state.client_overflowed();
             conn.dead = true;
         }
+        if conn.replies.is_aborted() && !conn.dead {
+            // One of the requests cannot be answered. The replies to the
+            // requests before it are still sent, as for a connection that
+            // is closing; when the last of them has gone out the connection
+            // is closed without waiting for the results still outstanding.
+            if conn.replies.is_cut_off()
+                && conn.replies.ready_mut().is_empty()
+                && conn.unsent() == 0
+            {
+                conn.dead = true;
+            } else if !conn.closing {
+                conn.closing = true;
+                conn.set_paused(false, state);
+            }
+        }
         if conn.dead {
             // Free what the connection holds without waiting for it to be
             // released: results for it may be outstanding for a while.
