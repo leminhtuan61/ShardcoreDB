@@ -7,14 +7,15 @@ recorded history is linearizable: that there is an order of the commands, consis
 the times at which they ran, in which every reply is what a single-threaded key-value store
 would have given.
 
-The test program is written in Go and checks histories with
-[Porcupine](https://github.com/anishathalye/porcupine). It tests one server, or a cluster of
-servers that reach each other through the test program ([below](#clusters)).
+The test program is written in Go. It tests one server, or a cluster of servers that reach
+each other through the test program ([below](#clusters)), under one of four
+[workloads](#workloads) and any mix of [faults](#faults).
 
 ```sh
-make -C linearizability test         # the test program's own tests; needs Go only, any host
-make -C linearizability run          # the default run (Linux, like the server)
-make -C linearizability run-linux    # the default run in the development container
+make -C linearizability test             # the test program's own tests; needs Go only, any host
+make -C linearizability run              # the default run (Linux, like the server)
+make -C linearizability run-linux        # the default run in the development container
+make -C linearizability campaign-linux   # many runs against a cluster, in the container
 ```
 
 More options go through `RUN_ARGS`, or straight to `run.sh`; options after `--` are passed
@@ -30,10 +31,10 @@ SERVER_BIN=target/release/shardcoredb linearizability/run.sh
 
 1. Starts the server on a free local port.
 2. Runs the clients (`-clients`, default 8) for `-duration` (default 20 s). Every client
-   has one connection and sends one command after the other: `GET`, `SET`, `SET NX`,
-   `INCR` or `DEL` on one of a few keys (`-keys`, default 4). Values are integers, and
-   every value written by `SET` is used once in a run. `-readers` adds clients that only
-   read.
+   has one connection and sends one command after the other, on a few keys (`-keys`,
+   default 4); which commands, `-workload` says ([below](#workloads)). Values are integers,
+   and every value written by `SET` or `MSET` is used once in a run. `-readers` adds clients
+   that only read.
 3. Meanwhile injects faults, one at a time: every `-fault-every` (default 2 s) on average,
    for `-fault-for` (default 1 s) on average. `-nemesis` chooses which ones.
 4. Heals the last fault, checks that the server answers again within `-recovery` (default
@@ -41,20 +42,36 @@ SERVER_BIN=target/release/shardcoredb linearizability/run.sh
    more, which must succeed within `-recovery` as well.
 5. Writes the history to `results/history.jsonl` (`-out` sets the directory) and checks it.
 
+For a cluster the output also says how many snapshots the nodes wrote (each with its log
+cut behind it), how many a node sent to another that was behind its log, and how many
+were taken in, from the `raft_*` lines of `INFO replication`, asked twice a second.
+
 | Exit status | Meaning |
 |---|---|
 | 0 | The history of every key is linearizable |
-| 1 | It is not, or the servers did not serve clients in time after the last fault was healed. For a violation, `results/violation.html` shows the history and how far the checker got |
+| 1 | It is not, or the servers did not serve clients in time after the last fault was healed, or a server ended that the test had not ended. For a violation, the output names the first operation of each bad key that no order explains, and `results/violation.html` shows the history up to it |
 | 2 | The test could not do its work: bad options, the server did not start, no command was answered, or the checker did not finish within `-check-timeout` |
 
 The first line of output has the seed (`-seed` sets it). The seed decides which commands
 every client sends and which faults are injected for how long; how they interleave depends
 on timing, so a run cannot be replayed exactly. The history file is the record of a run,
-and can be checked again:
+with every fault and what it hit, and can be checked again:
 
 ```sh
 linearizability/results/harness -check linearizability/results/history.jsonl
 ```
+
+## Workloads
+
+| `-workload` | Commands | What is checked beyond the linearizability of every key |
+|---|---|---|
+| `register` | `GET`, `SET`, `SET NX`, `INCR`, `DEL`, each on one key | The default |
+| `multikey` | `MGET`, `MSET` and `DEL` on two or three keys at once, and `GET` and `SET` on one. With a handful of keys (`-keys 6`) and more than one thread the keys of a command are on several shards | Every key of a command is checked on its own, with the times of the whole command: the server promises that each key is linearizable, not that the keys of one command change together. A command that was refused with an error must have changed none of its keys |
+| `counter` | `INCR` and `GET` | No acknowledged increment is lost and none counts twice: every number read is at least the number of increments acknowledged before the read was sent, and at most the number sent before it was answered; no two increments are answered with the same number |
+| `expiry` | `SET` with a time to live of 0.1 to 1.5 s (`PX`), `SET` without, `GET`, `DEL` | A value with a time to live may go away by itself, and a value that was seen gone does not come back. It must be there until the time to live has passed since the write was sent, and gone once it has passed since the write was answered, both within `-clock-bound` (default 500 ms, plus twice `-clock-skew` when the `clock-skew` nemesis runs) |
+
+A `DEL` of several keys answers with the number of keys it removed. All or none says it for
+every key; a number in between is taken as "each key was removed, or was not there".
 
 ## Clusters
 
@@ -68,6 +85,11 @@ linearizability/run.sh -nodes 3 -nemesis partition,kill,pause -duration 1m
 election timeouts of the server's defaults are a second or more, so give the cluster time
 to get going again: `-recovery 15s`.
 
+- **Ports.** The ports of the nodes and of the test program are picked at random between
+  10000 and 32000, below the range from which the system gives ports to outgoing
+  connections: a node that was killed has to find its ports free when it starts again.
+- **Starts.** A node that exits at once is started again, up to five times: the ports of
+  a node that was killed can stay taken for a moment.
 - **Nodes.** Every node is a process of its own, numbered from 1, with a directory
   `results/node-<id>/` that holds its log (`server.log`) and its data directory (`data/`,
   emptied at the start of a run and kept across restarts within it). A node is started with
@@ -108,48 +130,91 @@ to get going again: `-recovery 15s`.
 - **Progress.** Before the clients start, and again after the last fault is healed, some
   node must answer a read of every key within `-recovery`. Clusters need longer than a
   single server to get going again; raise `-recovery` to what an election may take.
+- **The leader.** The nemeses that aim at the leader ask every node for `INFO replication`
+  and take the node that calls itself `master`, or else the one most nodes name as
+  `leader_node_id`. If none is named, as during an election, a random node is taken, and
+  the history says so.
+- **Clocks.** Every node is started with `SHARDCOREDB_TEST_CLOCK_OFFSET_FILE` naming a file
+  `server.log.clock-offset` in its directory. A server built with the `replication` feature
+  adds the number of milliseconds in that file to its wall clock and reads the file again
+  every 20 ms; it is there for this test and does nothing without the variable. Election
+  and heartbeat timing use the monotonic clock and are not touched by it.
 
 ## Faults
 
-| `-nemesis` | Fault | Status |
-|---|---|---|
-| `pause` | `SIGSTOP`, then `SIGCONT`, of one node: it falls silent, connections stay open | Implemented; the default |
-| `kill` | `SIGKILL` of one node, then a restart with the same ports and data directory | Implemented; not part of the default run |
-| `partition` | Links between nodes are cut in one of the four shapes below, picked at random | Implemented; clusters only |
-| `partition-isolate` | One node cannot talk to any other | Implemented; clusters only |
-| `partition-split` | Two groups that cannot talk to each other: a majority and a minority, or two halves if the number of nodes is even | Implemented; clusters only |
-| `partition-bridge` | Two groups that cannot talk to each other, and one node that talks to both | Implemented; 3 nodes or more |
-| `partition-oneway` | One node is cut off in one direction: nothing it sends arrives, or nothing arrives at it | Implemented; clusters only |
-| `delay` | Every link becomes slow, each by its own amount of up to 200 ms | Implemented; clusters only |
-| `clock-skew` | Steps and drift of a node's wall clock | Not implemented: a placeholder that is refused |
-| `none` | No faults | |
+| `-nemesis` | Fault |
+|---|---|
+| `pause` | `SIGSTOP`, then `SIGCONT`, of one node: it falls silent, connections stay open. The default |
+| `pause-leader` | The same for the leader node, for the length of a fault plus `-election-timeout` (default 2 s): it wakes up as a leader that was replaced while it slept |
+| `kill` | `SIGKILL` of one node, then a restart with the same ports and data directory |
+| `kill-leader` | The same for the leader node |
+| `kill-majority` | `SIGKILL` of a majority of the nodes at once (two of three), then a restart of all of them: for a while no node can serve, and afterwards everything that was acknowledged has to be there |
+| `partition` | Links between nodes are cut in one of the four shapes below, picked at random |
+| `partition-isolate` | One node cannot talk to any other |
+| `partition-split` | Two groups that cannot talk to each other: a majority and a minority, or two halves if the number of nodes is even |
+| `partition-bridge` | Two groups that cannot talk to each other, and one node that talks to both (3 nodes or more) |
+| `partition-oneway` | An asymmetric partition. One node is cut off in one direction only: nothing it sends arrives, or nothing arrives at it |
+| `partition-leader` | The leader node cannot talk to any other |
+| `partition-flap` | A network that comes and goes: for three times the length of a fault, a partition of a random shape is cut, healed after a moment, and the next one cut a moment later. Half of the moments are 50 to 300 ms, half between 300 ms and `-election-timeout`: some partitions are over before a node acts on them, others end in the middle of an election. Every partition is a `step` of the fault in the history |
+| `delay` | Slow links, each direction of each pair with its own latency and jitter, in one of three ways: every link by up to 200 ms with up to 100 ms of jitter; the links of one node by 100 to 600 ms with up to 300 ms of jitter; or one node heard late by one to two times `-election-timeout`, so that what it sent arrives when it is long out of date. The history has the figures of every link |
+| `clock-skew` | The wall clock of one node (the leader node half of the time) is stepped to a random distance of up to `-clock-skew` (default 3 s) from the real time, forwards or backwards, and one time in four back to it. The step stays when the fault ends, so that clocks are apart while other faults change the leader, and a node keeps its offset across a restart. Only steps: a clock that runs fast or slow is not modelled |
+| `none` | No faults |
 
-Several can be given, separated by commas; one is picked at random for every fault, and
-the node or the links it hits are picked at random too. Every partition picks anew whether
-its links are cut (traffic held back) or dropped (connections broken). The history records
-what every fault hit.
+All but `pause` and `kill` need a cluster. Several can be given, separated by commas; one is
+picked at random for every fault, and the node or the links it hits are picked at random
+too. Every partition picks anew whether its links are cut (traffic held back) or dropped
+(connections broken). The history records what every fault hit.
 
 **The `kill` run against a single server is expected to fail.** The server keeps its data
 in memory, so a restart brings it back empty and writes that it acknowledged are gone,
 which is not linearizable. `make -C linearizability run-kill` shows it: the run ends with
 status 1 and names the keys. The default run, with pauses only, must pass.
 
-**What `clock-skew` would take.** The nodes are processes on the machine the test program
-runs on and share its clock, which the test program must not move: its own timestamps come
-from it, and moving it needs root. Each node needs a clock of its own, in one of these ways:
+A nemesis is anything with `Inject` and `Heal` (`nemesis.go`). The kills and pauses act on
+a `Node`, which is a child process (`node.go`); the partitions and `delay` act on the
+`Network` between the nodes (`proxy.go`); `clock-skew` writes a node's offset file.
 
-- Start every node under a shim that fakes time, such as libfaketime through `LD_PRELOAD`,
-  whose offset can be changed while the process runs. It does not reach a statically linked
-  server or one that reads the clock without going through libc.
-- Run every node in a virtual machine or a container with its own clock. A container's time
-  namespace offsets only the monotonic and boot clocks, not the wall clock, so a container
-  alone is not enough.
-- Give the server a test-only option that adds an offset to the wall time it reads, and a
-  way to change the offset while it runs.
+## Campaigns
 
-A nemesis is anything with `Inject` and `Heal` (`nemesis.go`). `kill` and `pause` act on a
-`Node`, which is a child process (`node.go`); the partitions and `delay` act on the
-`Network` between the nodes (`proxy.go`).
+`campaign.sh` runs the test many times against a cluster of three nodes under one mix of
+faults, with the threads per node and the workload changing from run to run, and keeps a
+table:
+
+```sh
+linearizability/campaign.sh -mix kill-leader                       # 30 runs of 60 s
+linearizability/campaign.sh -mix flap -runs 10 -duration 2m
+linearizability/campaign.sh -mix delay,kill -threads 4 -workloads counter
+linearizability/campaign.sh -mix all -runs 1 -first 7 -- -seed 42  # run 7 again with a seed
+linearizability/campaign.sh -short                                 # 4 runs of 15 s, about 75 s
+make -C linearizability campaign-linux CAMPAIGN_ARGS="-mix clock-skew"   # in the container
+```
+
+| `-mix` | Nemeses |
+|---|---|
+| `delay` | `delay` |
+| `asymmetric` | `partition-oneway` |
+| `leader-partition` | `partition-leader` |
+| `flap` | `partition-flap` |
+| `kill-leader` | `kill-leader` |
+| `kill-majority` | `kill-majority` |
+| `pause-leader` | `pause-leader` |
+| `clock-skew` | `clock-skew`, `kill-leader`, `pause-leader`, `partition-leader` |
+| `snapshot` | `kill`, `kill-leader`, `partition-isolate`, `partition-leader`, with faults of 2 s (`-fault-for 2s`) and every node started with `--raft-snapshot-bytes 16384`: every shard snapshots and cuts its log many times a second, so a node that was down or cut off is behind the logs of the others and has to be sent a snapshot |
+| `all` (the default) | every nemesis above but the single partition shapes |
+
+Any other value is taken as a list of nemeses. Run number *n* has the *n*-th of `-threads`
+(default `1,2,4`) and the *n*-th of `-workloads` (default
+`register,multikey,counter,expiry`), each list starting over at its end, so 12 runs cover
+every pair. Every run uses 6 keys and `-recovery 20s`; options after `--` are added to
+every run, and what follows a second `--` is added to the options of every node.
+
+Every run gets a line in `results/campaign/<mix>/runs.tsv` (`-out` sets the directory): its
+number, seed, threads, workload, result, counts of operations, faults and snapshots, and
+for a failure the first thing the check reported. The directory of a run that did not pass is kept next to the table as
+`run-<number>/`, with the history, the output of the test and the logs of the nodes. The
+exit status is 0 if every run passed, 1 if a run failed, 2 if a run could not do its work.
+
+`make check-linux` at the top of the repository ends with the short campaign.
 
 ## How outcomes are recorded and checked
 
@@ -171,25 +236,64 @@ of the history.
 
 The model is a register per key that is absent or holds a string (`model.go`). Keys are
 independent, so each key's history is checked on its own, which keeps long runs checkable.
+A command on several keys is split into one operation per key.
+
+Two checkers know the model:
+
+- **The verdict** comes from a checker of this test (`frontier.go`). It walks the history
+  once in the order of time and keeps every situation the server can be in at that moment:
+  the state of the key, and which of the operations in flight and of those without a reply
+  have taken effect. When a reply arrives, the situations are extended to those in which
+  that operation has taken effect with that reply; if none is left, the history is not
+  linearizable, and the output names that operation and what the key can have held before
+  it. Of two situations that differ only in how many operations without a reply they have
+  used up, the one that used fewer can do everything the other can, and the other is
+  dropped; and operations without a reply that are alike (two `INCR`s, two `DEL`s, two
+  `SET`s whose values no read returned) are let take effect in the order they were sent
+  only. That keeps the check within seconds and megabytes for a history with hundreds of
+  operations without a reply, linearizable or not.
+- **[Porcupine](https://github.com/anishathalye/porcupine)** draws the view of a violation,
+  from the history of the first bad key up to the operation that cannot be explained (for
+  up to 6000 operations; its search outgrows the machine's memory on long histories that
+  are not linearizable and have many operations without a reply). The tests compare the two
+  checkers on thousands of random histories.
+
+Before the search, two checks that need none say what they find in the words of the
+workload (`checks.go`): the bounds of the counters, and values of refused writes that a read
+returned.
+
+When a history is not linearizable, it is checked again under two weaker rules, and the
+output says if one of them accepts it: that a command on several keys which was refused
+with an error may have been applied to some of its keys (`-refused-may-apply` makes this
+the rule of a run), and that a key with a time to live may go away at any time.
 
 ## Tests
 
-`make -C linearizability test` takes about a minute and a half and needs neither the
+`make -C linearizability test` takes about two and a half minutes and needs neither the
 server nor Linux.
 
-- **The checker** (`model_test.go`) is fed histories written by hand, among them ones that
-  are not linearizable (a stale read, an acknowledged write that is lost, two increments
-  that return the same number), and must reject those.
+- **The checker** (`model_test.go`, `checks_test.go`) is fed histories written by hand,
+  among them ones that are not linearizable (a stale read, an acknowledged write that is
+  lost, two increments that return the same number, one stale key of an `MGET`, a refused
+  `MSET` that wrote one of its keys, a counter that lost or doubled an increment, a value
+  that outlives its time to live, goes away long before it, or comes back), and must reject
+  those. Sixty operations without a reply on one key are checked in a moment.
+- **The two checkers** (`frontier_test.go`) agree on 4000 histories made up at random, of
+  which about two in five are not linearizable.
 - **The network** (`proxy_test.go`): every port leads to the right node; a cut holds
   traffic back in its direction only and delivers it after the heal; a drop closes
-  connections and refuses new ones; a delay holds every byte for its time.
+  connections and refuses new ones; a delay holds every byte for its time, and jitter makes
+  the times differ.
 - **Cluster runs** (`cluster_test.go`) go against a stand-in for the replicated server
   (`fake_test.go`), which the test binary runs as real processes: it takes the options
   above, answers `-READONLY` and `-TRYAGAIN` like a node that is not the leader, and
   replicates a register over the network with a much reduced Raft that keeps its term, vote
   and state in the data directory.
   - With its safeguards in place it must pass whole runs under each partition shape, under
-    `delay`, under `kill` and `pause`, and under all of them together.
+    the leader cut off, flapping partitions, `delay`, `kill` and `pause`, the leader and a
+    majority killed, the leader paused, and under all of them together, with the
+    `register`, `multikey` and `counter` workloads. It has no times to live, so `expiry`
+    and what `clock-skew` does to it run against the real server only.
   - It has two deliberately unsafe modes: acknowledging a write before a majority has it,
     and answering a read without checking that the node is still the leader. For each, a
     fixed sequence of steps (cut the leader off, write, wait for a new leader, read)
@@ -202,29 +306,39 @@ One JSON object per line, ordered by time. Times are nanoseconds since the start
 run on the test program's monotonic clock.
 
 ```json
-{"type":"run","seed":42,"clients":8,"readers":0,"keys":4,"nodes":1,"nemeses":["pause"],"server":"target/release/shardcoredb"}
+{"type":"run","seed":42,"workload":"multikey","clients":8,"readers":2,"keys":6,"nodes":3,"node_threads":2,"nemeses":["kill-leader"],"clock_bound_ms":500,"server":"target/release/shardcoredb"}
 {"type":"op","client":3,"node":1,"op":"set","key":"key:2","arg":"1000017","call_ns":334500,"return_ns":585375,"outcome":"ok","reply":"+OK"}
-{"type":"fault","nemesis":"pause","action":"inject","detail":"node 1","at_ns":1437721333}
+{"type":"op","client":4,"node":1,"op":"mset","keys":["key:0","key:3"],"args":["1000018","1000019"],"call_ns":401200,"return_ns":702100,"outcome":"ok","reply":"+OK"}
+{"type":"op","client":4,"node":1,"op":"mget","keys":["key:3","key:1"],"call_ns":803000,"return_ns":991000,"outcome":"ok","reply":"*$1000019 nil"}
+{"type":"fault","nemesis":"kill-leader","action":"inject","detail":"node 1 (the leader)","at_ns":1437721333}
 {"type":"op","client":5,"node":1,"op":"incr","key":"key:0","call_ns":2785001291,"return_ns":3786323000,"outcome":"unknown","error":"i/o timeout"}
 ```
 
-`node` is the node the command was sent to, which is the one that answered if there is a
-reply.
+`op` is `get`, `set`, `setnx`, `setpx` (with `ttl_ms`), `incr`, `del`, `mget`, `mset` or
+`mdel` (a `DEL` of several keys). `node` is the node the command was sent to, which is the
+one that answered if there is a reply. A fault has an `inject` and a `heal`, and
+`partition-flap` a `step` for every partition in between.
 
 Replies are written as `nil` (no value), `$text` (a value), `+text` (a status), `:number`
-(an integer) or `-text` (an error).
+(an integer), `-text` (an error) or `*` followed by the elements of an array, separated by
+blanks.
 
 ## Limits
 
-- Against the real server the cluster mode has run with three nodes of two threads each.
-  The server takes no snapshots yet, so a node that is killed always catches up from the
-  logs of the others, and the commands of the test set no deadlines, so expiry is not
-  exercised.
-- One fault at a time, and `kill` and `pause` hit one node at a time, so a majority is
-  never down at once.
+- Against the real server the cluster mode has run with three nodes of one, two and four
+  threads each, on one machine over loopback. With the server's default a shard snapshots
+  after 64 MiB of log, which a run of a minute does not write: only the `snapshot` mix has
+  nodes caught up by a snapshot instead of the logs of the others.
+- One fault at a time, except that a stepped clock stays stepped.
+- `clock-skew` steps clocks; it does not make one run fast or slow. The bound that the
+  `expiry` workload allows around the end of a time to live grows with the skew (twice the
+  skew, plus 500 ms), so under `clock-skew` the workload shows that a value seen gone stays
+  gone and that the end of a time to live is off by no more than the clocks are, not that
+  it is exact.
 - A random run finds a fault only if the fault's moment comes up. In a handful of runs of
   8 seconds against the unsafe stand-ins, with one node isolated or paused at a time, the
   stale reads were found in every run and the early acknowledgements in some. Longer runs,
   and more of them, raise the odds.
-- No commands with time limits: the model has no notion of time.
+- The keys of a command on several keys are checked one by one; that they change together
+  is not promised and not checked.
 - A pass says that no violation was observed in this run, not that there is none.

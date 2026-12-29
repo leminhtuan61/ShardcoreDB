@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -81,6 +82,23 @@ func (c *conn) readReply() (string, error) {
 			return "", err
 		}
 		return "$" + string(body[:length]), nil
+	case '*':
+		count, err := strconv.Atoi(line[1:])
+		if err != nil || count < 0 {
+			return "", fmt.Errorf("malformed array length %q", line)
+		}
+		reply := "*"
+		for i := 0; i < count; i++ {
+			element, err := c.readReply()
+			if err != nil {
+				return "", err
+			}
+			if i > 0 {
+				reply += " "
+			}
+			reply += element
+		}
+		return reply, nil
 	}
 	return "", fmt.Errorf("unexpected reply type in %q", line)
 }
@@ -100,4 +118,146 @@ func ping(addr string, timeout time.Duration) error {
 		return errors.New("PING answered with " + reply)
 	}
 	return nil
+}
+
+// nodeInfo is what a node of a cluster says about itself and the cluster in
+// the replication section of INFO.
+type nodeInfo struct {
+	// The node says that it is the one that serves clients.
+	leads bool
+	// The number of the node that it takes for the leader, or 0.
+	leader int
+	// What the shards of the node have counted since it started, by the
+	// name of the line without `raft_`.
+	counters map[string]int64
+}
+
+// askInfo asks the node at addr what it is.
+func askInfo(addr string, timeout time.Duration) (nodeInfo, error) {
+	var info nodeInfo
+	c, err := dial(addr, timeout)
+	if err != nil {
+		return info, err
+	}
+	defer c.close()
+	reply, err := c.do(timeout, "INFO", "replication")
+	if err != nil {
+		return info, err
+	}
+	if reply == "" || reply[0] != '$' {
+		return info, errors.New("INFO answered with " + reply)
+	}
+	for _, line := range strings.Split(reply[1:], "\n") {
+		name, value, found := strings.Cut(strings.TrimSpace(line), ":")
+		if !found {
+			continue
+		}
+		switch name {
+		case "role":
+			info.leads = value == "master"
+		case "leader_node_id":
+			info.leader, _ = strconv.Atoi(value)
+		default:
+			if counter, found := strings.CutPrefix(name, "raft_"); found {
+				if n, err := strconv.ParseInt(value, 10, 64); err == nil {
+					if info.counters == nil {
+						info.counters = map[string]int64{}
+					}
+					info.counters[counter] = n
+				}
+			}
+		}
+	}
+	return info, nil
+}
+
+// findLeader asks every node who leads and returns the number of the node
+// that most of those that answered name, itself included; 0 if none is named.
+// It is the cluster's own opinion at one moment and may be out of date by the
+// time it is used.
+func findLeader(addrs []string, timeout time.Duration) int {
+	votes := map[int]int{}
+	for i, addr := range addrs {
+		info, err := askInfo(addr, timeout)
+		if err != nil {
+			continue
+		}
+		if info.leads {
+			// A node's word about itself weighs more than what the others
+			// have heard.
+			votes[i+1] += 2
+		} else if info.leader >= 1 && info.leader <= len(addrs) {
+			votes[info.leader]++
+		}
+	}
+	leader, most := 0, 0
+	for id := 1; id <= len(addrs); id++ {
+		if votes[id] > most {
+			leader, most = id, votes[id]
+		}
+	}
+	return leader
+}
+
+// The counters of the nodes that say how the logs were kept short and how
+// nodes that had fallen behind them were caught up: snapshots written with
+// the log cut behind them, snapshots sent to another node, and snapshots
+// that a node took in, or failed to.
+var snapshotCounters = []string{"compactions", "snapshots_sent", "loads_done", "loads_failed"}
+
+// counterWatch adds up counters of the nodes over a run. A node counts from
+// zero again when it is restarted, so the nodes are asked twice a second and
+// what a node gained between two answers is added; what it counted between
+// its last answer and a kill is missed.
+type counterWatch struct {
+	addrs []string
+	stop  chan struct{}
+	done  chan struct{}
+	last  []map[string]int64
+	total map[string]int64
+}
+
+func watchCounters(addrs []string) *counterWatch {
+	w := &counterWatch{
+		addrs: addrs, stop: make(chan struct{}), done: make(chan struct{}),
+		last: make([]map[string]int64, len(addrs)), total: map[string]int64{},
+	}
+	go func() {
+		defer close(w.done)
+		for {
+			w.sample()
+			select {
+			case <-w.stop:
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+	}()
+	return w
+}
+
+func (w *counterWatch) sample() {
+	for i, addr := range w.addrs {
+		info, err := askInfo(addr, 300*time.Millisecond)
+		if err != nil || info.counters == nil {
+			continue
+		}
+		for _, name := range snapshotCounters {
+			now, before := info.counters[name], w.last[i][name]
+			if now < before {
+				// The node has started anew.
+				before = 0
+			}
+			w.total[name] += now - before
+		}
+		w.last[i] = info.counters
+	}
+}
+
+// Stop takes a last sample and returns the sums.
+func (w *counterWatch) Stop() map[string]int64 {
+	close(w.stop)
+	<-w.done
+	w.sample()
+	return w.total
 }

@@ -1,9 +1,9 @@
-.PHONY: test run run-kill run-linux run-kill-linux
+.PHONY: test run run-kill run-linux run-kill-linux campaign campaign-linux
 
 # Static checks and the test program's own tests: the checker, the network
 # between the nodes of a cluster, and cluster runs against a stand-in for a
-# replicated server. Needs Go only, runs on any host, and takes about a
-# minute and a half.
+# replicated server. Needs Go only, runs on any host, and takes about two
+# and a half minutes.
 test:
 	test -z "$$(gofmt -l .)"
 	go vet ./...
@@ -28,3 +28,12 @@ run-linux:
 
 run-kill-linux:
 	../docker/dev/run.sh linearizability/run.sh -nemesis kill,pause $(RUN_ARGS)
+
+# Many runs against a cluster of three nodes under one mix of faults; see
+# campaign.sh. `make campaign CAMPAIGN_ARGS="-mix kill-leader -runs 10"`, or
+# `CAMPAIGN_ARGS=-short` for the short one that `make check-linux` runs.
+campaign:
+	./campaign.sh $(CAMPAIGN_ARGS)
+
+campaign-linux:
+	../docker/dev/run.sh linearizability/campaign.sh $(CAMPAIGN_ARGS)

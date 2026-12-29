@@ -10,14 +10,24 @@ import (
 	"time"
 )
 
-// The commands the workload issues. Each one touches exactly one key.
+// The commands the workloads issue. The first six touch exactly one key; the
+// last three name several keys, which can be on different shards.
 const (
 	opGet   = "get"   // GET key
 	opSet   = "set"   // SET key arg
 	opSetNX = "setnx" // SET key arg NX
+	opSetPX = "setpx" // SET key arg PX ttl
 	opIncr  = "incr"  // INCR key
 	opDel   = "del"   // DEL key
+	opMGet  = "mget"  // MGET key [key ...]
+	opMSet  = "mset"  // MSET key arg [key arg ...]
+	opMDel  = "mdel"  // DEL key [key ...]
 )
+
+// multiKey reports whether the kind of operation names several keys.
+func multiKey(kind string) bool {
+	return kind == opMGet || kind == opMSet || kind == opMDel
+}
 
 // How an operation ended, as far as the client can tell.
 const (
@@ -38,6 +48,7 @@ const (
 //	+text     a simple string
 //	:number   an integer
 //	-text     an error
+//	*a b c    an array, its elements in the forms above, separated by blanks
 const replyNil = "nil"
 
 // Op is one operation of one client: the command, the times at which it was
@@ -51,8 +62,15 @@ type Op struct {
 	// one that answered if there is a reply.
 	Node int    `json:"node"`
 	Kind string `json:"op"`
-	Key  string `json:"key"`
-	Arg  string `json:"arg,omitempty"`
+	// The key and the value written of a command on one key.
+	Key string `json:"key,omitempty"`
+	Arg string `json:"arg,omitempty"`
+	// The keys of a command on several keys, and for MSET the value written
+	// to each.
+	Keys []string `json:"keys,omitempty"`
+	Args []string `json:"args,omitempty"`
+	// The time to live of SET ... PX, in milliseconds.
+	TTL int64 `json:"ttl_ms,omitempty"`
 	// Nanoseconds since the start of the run, on the harness's monotonic
 	// clock. Call is taken before the command is sent and Return after the
 	// reply was read; for an unknown outcome Return is the time at which the
@@ -67,7 +85,8 @@ type Op struct {
 // Fault is one action of a nemesis.
 type Fault struct {
 	Nemesis string `json:"nemesis"`
-	Action  string `json:"action"` // "inject" or "heal"
+	// "inject" or "heal", or "step" for something a fault does in between.
+	Action string `json:"action"`
 	// What the fault hit, for example which node or which links.
 	Detail string `json:"detail,omitempty"`
 	At     int64  `json:"at_ns"`
@@ -76,14 +95,21 @@ type Fault struct {
 
 // RunInfo describes the run a history comes from.
 type RunInfo struct {
-	Seed       int64    `json:"seed"`
-	Clients    int      `json:"clients"`
-	Readers    int      `json:"readers"`
-	Keys       int      `json:"keys"`
-	Nodes      int      `json:"nodes"`
-	Nemeses    []string `json:"nemeses"`
-	Server     string   `json:"server,omitempty"`
-	ServerArgs []string `json:"server_args,omitempty"`
+	Seed     int64  `json:"seed"`
+	Workload string `json:"workload,omitempty"`
+	Clients  int    `json:"clients"`
+	Readers  int    `json:"readers"`
+	Keys     int    `json:"keys"`
+	Nodes    int    `json:"nodes"`
+	// Threads of every node of a cluster.
+	NodeThreads int      `json:"node_threads,omitempty"`
+	Nemeses     []string `json:"nemeses"`
+	// How far the time at which a key with a time to live goes away may be
+	// from the time the test program expects, in milliseconds (see
+	// model.go).
+	ClockBoundMs int64    `json:"clock_bound_ms,omitempty"`
+	Server       string   `json:"server,omitempty"`
+	ServerArgs   []string `json:"server_args,omitempty"`
 }
 
 // A history file holds one JSON object per line: first the run, then
