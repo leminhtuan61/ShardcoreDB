@@ -14,7 +14,10 @@
 //! reap                    completions of the log file are recorded by the file
 //! begin_replicated        the member is told how far its log is written and
 //!                         synced; a log that failed ends the server here.
-//!                         Then one tick for every tick interval that has passed
+//!                         Then one tick for every tick interval that has passed,
+//!                         for the member and for the connections to other nodes
+//! bytes of other nodes    on_peer: what arrives on a connection to another node
+//!                         goes through its link into the member, frame by frame
 //! requests of clients     dispatch_replicated: writes and reads are handed in
 //!                         (not executed)
 //! batches of other threads    the same, for the keys of this shard
@@ -22,8 +25,10 @@
 //!                         of it. Committed writes are executed and reads run,
 //!                         their replies complete reply slots or go into the
 //!                         batches for other threads; refusals are answered.
-//!                         The bytes for the log are queued on the log file's
-//!                         job, one write and at most one sync per iteration.
+//!                         The frames for other nodes are appended to the output
+//!                         of their connections. The bytes for the log are
+//!                         queued on the log file's job, one write and at most
+//!                         one sync per iteration.
 //!                         The member hands out a bounded part of what is
 //!                         committed; if more is left, the loop does not sleep
 //!                         before the next iteration
@@ -40,14 +45,38 @@
 //! written queues up behind it and goes out as one write when it completes
 //! ([`WalFile`]); that is all the batching there is, and it needs no timer.
 //!
-//! # One node
+//! # Nodes
 //!
-//! The nodes of a cluster cannot talk to each other yet, so the server runs
-//! with `--peers` naming this node alone: every shard is a group of one
-//! member. The frames the member has for other nodes are dropped (there
-//! are none). Nothing is replicated to anywhere, but everything else is as
-//! it will be: a write is acknowledged only after it is in the log file
-//! (and synced, see below), and a restart rebuilds each shard from its log.
+//! `--peers` names every node of the cluster. Each shard is a group with
+//! one member per node, and the thread of a shard talks to the same thread
+//! of every other node over connections of its own ([`peer`](crate::peer)):
+//! it listens on the node's peer port plus its own number, on the address
+//! the server is bound to. What the member has for other nodes
+//! ([`Output::frames`]) is routed to those connections by the shard's
+//! [`Links`], which also take the handshake and the frames out of what
+//! arrives; a frame for a node that is not connected is dropped, and the
+//! protocol sends again what matters.
+//!
+//! The leaders of all shards are brought to one node by the policy of the
+//! members, which see each other through the [`NodeStatus`] that the
+//! threads of the node share. The thread publishes the state of its shard
+//! there at every tick and after every iteration, and figures for `INFO`
+//! at every tick.
+//!
+//! A node whose handshake is not accepted (another cluster id, another
+//! number of threads, another layout of the shards) is refused: the
+//! connection is closed and the difference is written to the error output
+//! with the value of either side, once per difference and thread. If that
+//! happens on a node of which no thread has accepted the handshake of any
+//! other node since it started, the node takes itself for the one that is
+//! set up wrongly and stops with that message. (Of two nodes that meet
+//! first and differ, both stop: neither can tell which of them is right.)
+//!
+//! A server whose `--peers` names it alone runs none of the transport:
+//! every shard is a group of one member, and the frames it has are for
+//! nobody. Everything else is the same: a write is acknowledged only after
+//! it is in the log file (and synced, see below), and a restart rebuilds
+//! each shard from its log.
 //!
 //! # Syncing
 //!
@@ -71,12 +100,17 @@
 //!    and what to do with the files first;
 //! 2. does that (cuts off what a crash left behind the last whole record,
 //!    or begins the first file) and waits for the sync;
-//! 3. lets the member, which is alone in its group, elect itself, without
-//!    waiting for the election timeout to pass in real time: it has nobody
-//!    to wait for. On the way the member hands out every entry of the log,
-//!    a bounded number at a time, and they are executed like any committed
-//!    write, each at the time its entry carries, so the store is what it
-//!    was when the last acknowledged write was executed.
+//! 3. on a node that is alone in its cluster, lets the member elect
+//!    itself, without waiting for the election timeout to pass in real
+//!    time: it has nobody to wait for. On the way the member hands out
+//!    every entry of the log, a bounded number at a time, and they are
+//!    executed like any committed write, each at the time its entry
+//!    carries, so the store is what it was when the last acknowledged
+//!    write was executed;
+//! 4. on a node of a cluster, begins to listen for the other nodes and to
+//!    dial them. How much of the log is committed is for the group to
+//!    say, so nothing of it is executed before the node has heard from a
+//!    leader or become one; until then its clients are told to try again.
 //!
 //! Only then does the thread report that it is ready, and the server starts
 //! to accept connections when all threads are.
@@ -123,16 +157,22 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use shardcoredb_replication::group::warnings_to_stderr;
-use shardcoredb_replication::node::{NodeConfig, NodeView, ShardStatus};
-use shardcoredb_replication::shard::{Fatal, Output, ShardConfig};
+use std::net::IpAddr;
+
+use io_uring::squeue;
+use shardcoredb_replication::group::{Role, warnings_to_stderr};
+use shardcoredb_replication::node::{NodeConfig, ShardState, ShardStatus};
+use shardcoredb_replication::peer::Mismatch;
+use shardcoredb_replication::shard::{Fatal, Links, Output, ShardConfig};
 use shardcoredb_storage::ShardStore;
 
-use super::Worker;
-use crate::cluster::{Settings, WalSync};
+use super::{RECV_GROUP, Worker};
+use crate::cluster::{NodeStatus, Settings, ShardFigures, WalSync};
 use crate::dispatch::SHARD_LAYOUT;
 use crate::dispatch::replicated::{Replica, Waiting};
 use crate::info::unix_time_ms;
+use crate::peer::{self, Event, Peers};
+use crate::persist::Shard;
 use crate::persist::WAL_USER_DATA;
 use crate::replies::MIN_RESULT_ESTIMATE;
 use crate::server::StartError;
@@ -151,7 +191,20 @@ pub(super) struct Replication {
     /// buffers.
     out: Output<Waiting>,
     /// What the shards of this node know of each other.
-    view: Arc<NodeView>,
+    status: Arc<NodeStatus>,
+    /// The connections of the shard to the same shard of other nodes, as
+    /// the member's protocol sees them,
+    links: Links,
+    /// and the sockets under them; `None` on a node that is alone.
+    peers: Option<Peers>,
+    /// The other nodes.
+    others: Vec<u64>,
+    /// Differences in setup for which a connection was refused; each is
+    /// reported once.
+    refused: Vec<Mismatch>,
+    /// Frames for other nodes that were dropped because the output of
+    /// their connection was full.
+    frames_dropped: u64,
     /// Length of one tick.
     tick: Duration,
     /// When the next tick is due.
@@ -189,6 +242,13 @@ fn log_failed(shard: usize, error: &dyn std::fmt::Display) -> io::Error {
     ))
 }
 
+impl peer::Submit for Shard {
+    unsafe fn push(&mut self, sqe: squeue::Entry) -> io::Result<()> {
+        // SAFETY: the contract is the caller's, and the same.
+        unsafe { Shard::push(self, sqe) }
+    }
+}
+
 fn member_failed(shard: usize, fatal: Fatal) -> io::Error {
     io::Error::other(format!(
         "shard {shard} cannot go on: {fatal}. The server stops"
@@ -202,13 +262,15 @@ impl Worker {
     pub(super) fn replicate(
         &mut self,
         settings: &Settings,
-        view: Arc<NodeView>,
+        status: Arc<NodeStatus>,
+        ip: IpAddr,
     ) -> Result<u64, StartError> {
         let shard = self.id;
         let threads = self.outboxes.len();
         let failed = |reason: String| StartError::ReplicatedShard { shard, reason };
 
         let config = shard_config(settings, shard, threads);
+        let links = Links::new(config.hello());
         let wal_config = WalConfig::new(&settings.data_dir, config.identity(), WAL_USER_DATA);
         let (mut wal, recovered) =
             WalFile::open(wal_config).map_err(|error| failed(error.to_string()))?;
@@ -245,10 +307,42 @@ impl Worker {
         }
         replica.wal_synced(start.segment, start.end);
         self.dispatcher.replicate(replica);
+        self.dispatcher.set_node(Arc::clone(&status));
+
+        // On the address the server is bound to, at the port of this
+        // thread in the node's range.
+        let others: Vec<u64> = settings
+            .peers
+            .iter()
+            .map(|peer| peer.id)
+            .filter(|id| *id != settings.node_id)
+            .collect();
+        let mut peers = None;
+        if let (false, Some(this)) = (others.is_empty(), settings.this_node()) {
+            let unreachable = |error: &dyn std::fmt::Display| StartError::Peers(error.to_string());
+            let listener =
+                peer::listen(ip, this.port, shard).map_err(|error| unreachable(&error))?;
+            let remotes = peer::remotes(settings, shard).map_err(|error| {
+                unreachable(&format!(
+                    "thread {shard} cannot find the other nodes of --peers: {error}"
+                ))
+            })?;
+            let config = peer::Config::new(settings.node_id, remotes, RECV_GROUP);
+            let mut transport = Peers::new(config, listener);
+            transport
+                .start(self.dispatcher.store_mut())
+                .map_err(StartError::Uring)?;
+            peers = Some(transport);
+        }
 
         self.replication = Some(Box::new(Replication {
             out: Output::new(),
-            view,
+            status,
+            links,
+            peers,
+            others,
+            refused: Vec::new(),
+            frames_dropped: 0,
             tick: settings.tick,
             next_tick: Instant::now() + settings.tick,
             sync_entries: settings.wal_sync != WalSync::Never,
@@ -298,7 +392,7 @@ impl Worker {
                 if let (Some(replication), Some(replica)) =
                     (self.replication.as_deref(), self.dispatcher.replica_mut())
                 {
-                    replica.tick(&replication.view);
+                    replica.tick(&replication.status.view);
                 }
             }
             self.now_ms = unix_time_ms();
@@ -344,17 +438,143 @@ impl Worker {
     pub(super) fn begin_replicated(&mut self) -> io::Result<()> {
         self.report_wal()?;
         let now = Instant::now();
-        let (Some(replication), Some(replica)) = (
-            self.replication.as_deref_mut(),
-            self.dispatcher.replica_mut(),
-        ) else {
+        let id = self.id as u32;
+        let Self {
+            dispatcher,
+            replication,
+            ..
+        } = self;
+        let (Some(replication), (store, Some(replica))) =
+            (replication.as_deref_mut(), dispatcher.store_and_replica())
+        else {
             return Ok(());
         };
+        if now < replication.next_tick {
+            return Ok(());
+        }
         // Every tick that is due, however late the thread is: the member
-        // counts its timeouts in them.
+        // counts its timeouts in them, and so does the transport.
         while now >= replication.next_tick {
-            replica.tick(&replication.view);
+            replica.tick(&replication.status.view);
+            if let Some(peers) = &mut replication.peers {
+                peers.tick(store, &mut replication.links)?;
+            }
             replication.next_tick += replication.tick;
+        }
+        let peers = replication.peers.as_ref();
+        let connected = |node: &&u64| peers.is_some_and(|peers| peers.connected(**node));
+        let figures = ShardFigures {
+            commit: replica.group().commit_index(),
+            applied: replica.applied().0.index,
+            peers_connected: replication.others.iter().filter(connected).count() as u32,
+            frames_dropped: replication.frames_dropped,
+            stats: replica.stats(),
+        };
+        replication.status.publish(id, &figures);
+        Ok(())
+    }
+
+    /// A completion of a request of a connection to another node, or of
+    /// the listener for them: bytes that arrived go through the link of
+    /// their connection into the member.
+    pub(super) fn on_peer(&mut self, completion: (u64, i32, u32)) -> io::Result<()> {
+        let Self {
+            dispatcher,
+            replication,
+            bufs,
+            ..
+        } = self;
+        let (Some(replication), (store, Some(replica))) =
+            (replication.as_deref_mut(), dispatcher.store_and_replica())
+        else {
+            return Ok(());
+        };
+        let Some(peers) = &mut replication.peers else {
+            return Ok(());
+        };
+        // SAFETY: the completion was reaped from this thread's ring, which
+        // `store` queues on, and is handed in once; `bufs` is registered
+        // there as `RECV_GROUP`, the group the transport was set up with.
+        unsafe { peers.complete(store, bufs, &mut replication.links, replica, completion)? };
+        Ok(())
+    }
+
+    /// Sends what the member has for other nodes, and acts on what became
+    /// of the connections to them since the last iteration: a node that
+    /// is gone is reported to the member, and one that is set up
+    /// differently is refused; see *Nodes* in the [module](self)
+    /// documentation.
+    fn talk_to_peers(&mut self) -> io::Result<()> {
+        let id = self.id;
+        let Self {
+            dispatcher,
+            replication,
+            ..
+        } = self;
+        let (Some(replication), (store, Some(replica))) =
+            (replication.as_deref_mut(), dispatcher.store_and_replica())
+        else {
+            return Ok(());
+        };
+        // What the other shards of the node go by, and multi-key commands:
+        // not only at the ticks, so that a shard that has just begun to
+        // serve is known to.
+        let group = replica.group();
+        let state = ShardState {
+            leader: group.leader(),
+            term: group.term(),
+            led: group.role() == Role::Leader,
+            serving: replica.status() == ShardStatus::Serving,
+        };
+        replication.status.view.publish(id as u32, state);
+
+        // The handshake of a new connection, and the frames by connection.
+        replication.links.route(&mut replication.out);
+        let Some(peers) = &mut replication.peers else {
+            replication.out.sends.clear();
+            return Ok(());
+        };
+        peers.send(store, &mut replication.out.sends)?;
+        let events: Vec<Event> = peers.events().collect();
+        for event in events {
+            let mismatch = event.mismatch();
+            match event {
+                Event::Up { node, .. } => {
+                    replication.status.set_matched();
+                    eprintln!("shardcoredb: shard {id}: connected to node {node}");
+                }
+                Event::Down {
+                    node, matched, why, ..
+                } => {
+                    if let Some(node) = node.filter(|node| !peers.connected(*node)) {
+                        replica.peer_lost(node);
+                        if matched {
+                            eprintln!(
+                                "shardcoredb: shard {id}: the connection to node {node} is \
+                                 gone ({why:?})"
+                            );
+                        }
+                    }
+                }
+                Event::Dropped { frames, .. } => replication.frames_dropped += frames,
+            }
+            let Some(mismatch) = mismatch else {
+                continue;
+            };
+            if !replication.refused.contains(&mismatch) {
+                replication.refused.push(mismatch);
+                eprintln!(
+                    "shardcoredb: shard {id}: refused a connection with another node of \
+                     --peers: {mismatch}"
+                );
+            }
+            if !replication.status.matched() {
+                return Err(io::Error::other(format!(
+                    "this node cannot join its cluster: {mismatch}. No other node of --peers \
+                     has accepted this one since it started, so the server stops; start it \
+                     with the settings of the other nodes"
+                )));
+            }
         }
         Ok(())
     }
@@ -393,9 +613,9 @@ impl Worker {
                 }
             })
             .map_err(|fatal| member_failed(*id, fatal))?;
-        // A group of one asks for no snapshot (none is ever wanted for the
-        // length of the log, see `shard_config`), sends none and is sent
-        // none, and its frames have nowhere to go.
+        // No snapshot is ever wanted for the length of the log (see
+        // `shard_config`), so the log is never cut short, and a member
+        // that is behind is sent entries, never a snapshot.
         debug_assert!(out.loads.is_empty() && out.reads.is_empty());
         let sync_entries = replication.sync_entries;
         if dispatcher
@@ -410,7 +630,7 @@ impl Worker {
                 .map_or_else(|| "the log is closed".to_owned(), ToString::to_string);
             return Err(log_failed(*id, &reason));
         }
-        Ok(())
+        self.talk_to_peers()
     }
 
     /// How long the thread may sleep before the next tick of the shard's

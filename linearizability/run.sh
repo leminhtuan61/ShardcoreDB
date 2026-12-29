@@ -15,7 +15,13 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ -z "${SERVER_BIN:-}" ]]; then
-  (cd "$here/.." && cargo build --release --package shardcoredb)
+  # A cluster needs the server with its replication built in.
+  features=()
+  for arg in "$@"; do
+    [[ "$arg" == "--" ]] && break
+    [[ "$arg" == -nodes* || "$arg" == --nodes* ]] && features=(--features replication)
+  done
+  (cd "$here/.." && cargo build --release --package shardcoredb ${features[@]+"${features[@]}"})
   target_dir="$(cd "$here/.." && cargo metadata --format-version 1 --no-deps | sed -E 's/.*"target_directory":"([^"]+)".*/\1/')"
   SERVER_BIN="$target_dir/release/shardcoredb"
 fi

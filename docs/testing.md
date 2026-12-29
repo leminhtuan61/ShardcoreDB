@@ -30,6 +30,18 @@ its last record loses that record only, a log damaged in a part that had been sy
 refused with the file and the offset, a log that cannot be written stops the server, and
 a data directory of other settings is refused.
 
+`crates/shardcoredb/tests/replicated_cluster.rs` starts three server processes on one host
+as one cluster: what was written on the leader is there on the node that leads after the
+leader is killed, a node that was down catches up from the logs of the others (shown by
+killing the node that never was down), a node that does not lead answers `-READONLY` with
+the leader's id and one that knows no leader `-TRYAGAIN`, for a command on several shards
+as a whole, `HELLO` and `INFO replication` say what the node is, and a node started with
+another `--threads` or `--cluster-id` stops with both values in its message while the
+others go on. `make check-linux` also runs a go-redis client against three nodes whose
+leader it kills (`crates/shardcoredb/tests/clients/run.sh --cluster`). The
+[linearizability test](../linearizability/README.md) runs against three real nodes with
+`-nodes 3`; it is not part of `make check`.
+
 The workspace builds everywhere, but the server and its integration tests need Linux. On
 other hosts `make check` covers only the portable parts; run the full set in the development
 container (see [`docker/dev/`](../docker/dev/README.md)):

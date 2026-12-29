@@ -65,14 +65,25 @@
 //! | Refusal | The client gets |
 //! |---|---|
 //! | `TryAgain` | `-TRYAGAIN`: nothing happened |
-//! | `ReadOnly` | `-READONLY`: nothing happened, another node leads the shard |
+//! | `ReadOnly` | `-READONLY`: nothing happened, another node leads the shard; the reply names that node by its id (`-READONLY Node 2 leads ...`), and is `-TRYAGAIN` if no leader is known by the time it is written |
 //! | `TooLarge` | `-ERR`: a request this long cannot be replicated |
 //! | `Unknown` | no reply; its connection is closed ([`Body::Abort`]) |
 //!
 //! A multi-key command of which one shard refuses its part gets that
 //! error as its reply, whatever the other shards did ([`Body::Failed`]):
 //! as on a server that is not replicated, the parts are not atomic
-//! together. `DEL` and `MSET` are safe to send again.
+//! together. `DEL` and `MSET` are safe to send again. It rarely comes to
+//! that: before a command is split, the thread looks at what the shards of
+//! the node last said about themselves ([`NodeStatus`]), and if one of the
+//! shards involved is not served here the command is refused as a whole
+//! and no shard is handed anything.
+//!
+//! # What a client is told about the node
+//!
+//! `HELLO` reports the role of the node (`master` on the node that leads
+//! the first shard, which the other shards follow, else `replica`) with
+//! the node's id and the leader's, and `INFO` has a `# Replication`
+//! section ([`NodeStatus::info_section`]).
 //!
 //! # Hot keys
 //!
@@ -80,7 +91,10 @@
 //! the log has the write, so a replicated shard has none:
 //! [`Dispatcher::replicate`] turns them off.
 
+use std::sync::Arc;
+
 use shardcoredb_replication::entry::OpKind as Logged;
+use shardcoredb_replication::node::ShardStatus;
 use shardcoredb_replication::shard::{Do, Fatal, MAX_REQUEST_LEN, Output, Refusal};
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
 
@@ -88,7 +102,9 @@ use super::{
     Batch, CROSS_SHARD, Dispatcher, KeyList, Multi, Op, OpKind, Outcome, PREFETCH_BATCH, Reply,
     ServerCommand, ServerStore, Ticket, shard_of,
 };
-use crate::command::{Command, Engine, Routing};
+use crate::cluster::NodeStatus;
+use crate::command::{self, Command, Engine, Routing};
+use crate::info::{Section, StatsReply};
 use crate::replies::{Body, ReplyQueue};
 
 /// The member of a shard's replication group, with the server's ticket.
@@ -227,6 +243,9 @@ pub(super) struct Replicated {
     /// Scratch space: the result of a step for a connection of this
     /// thread.
     reply: Vec<u8>,
+    /// What the shards of the node say about themselves; `None` if the
+    /// owner has not said ([`Dispatcher::set_node`]).
+    node: Option<Arc<NodeStatus>>,
 }
 
 impl Replicated {
@@ -285,19 +304,29 @@ fn written(ticket: &Waiting, out: &mut Vec<u8>, start: usize) -> Outcome {
     }
 }
 
+const TRY_AGAIN: &str = "TRYAGAIN The shard of the key has no leader that serves it right now; \
+     nothing was done, try again";
+
+/// Appends `-READONLY` naming `leader`, the node that leads the shard of a
+/// key, or `-TRYAGAIN` if no other node is known to (`leader` is 0 or
+/// `node`, this node).
+fn not_served(out: &mut Vec<u8>, leader: u64, node: u64) {
+    if leader == 0 || leader == node {
+        return encode::error(out, TRY_AGAIN);
+    }
+    let text = format!(
+        "READONLY Node {leader} leads the shard of the key; nothing was done, send the request \
+         there"
+    );
+    encode::error(out, &text);
+}
+
 /// Appends the error reply for an operation that was refused for good.
-fn refusal_error(out: &mut Vec<u8>, refusal: Refusal) {
+/// `leader` is the node that leads the shard, or 0, and `node` this node.
+fn refusal_error(out: &mut Vec<u8>, refusal: Refusal, leader: u64, node: u64) {
     match refusal {
-        Refusal::TryAgain => encode::error(
-            out,
-            "TRYAGAIN The shard of the key has no leader that serves it right now; nothing was \
-             done, try again",
-        ),
-        Refusal::ReadOnly => encode::error(
-            out,
-            "READONLY Another node leads the shard of the key; nothing was done, send the \
-             request there",
-        ),
+        Refusal::TryAgain => encode::error(out, TRY_AGAIN),
+        Refusal::ReadOnly => not_served(out, leader, node),
         Refusal::TooLarge => encode::error(
             out,
             &format!(
@@ -379,7 +408,30 @@ impl<S: ServerStore> Dispatcher<S> {
             parked: Parked::default(),
             part: Vec::new(),
             reply: Vec::new(),
+            node: None,
         }));
+    }
+
+    /// Gives a replicated dispatcher what the shards of its node say about
+    /// themselves: from now on a multi-key command is refused as a whole
+    /// while one of its shards is not served here, and `HELLO` and `INFO`
+    /// report the node.
+    ///
+    /// # Panics
+    ///
+    /// If the dispatcher is not replicated.
+    pub fn set_node(&mut self, node: Arc<NodeStatus>) {
+        self.replicated.as_deref_mut().expect(NOT_REPLICATED).node = Some(node);
+    }
+
+    /// The store and the shard's member at once: what arrives from other
+    /// nodes is handed to the member through requests queued on the store.
+    pub fn store_and_replica(&mut self) -> (&mut S, Option<&mut Replica>) {
+        let replica = self
+            .replicated
+            .as_deref_mut()
+            .map(|state| &mut state.replica);
+        (self.engine.store_mut(), replica)
     }
 
     /// `true` once [`replicate`](Self::replicate) was called.
@@ -440,11 +492,13 @@ impl<S: ServerStore> Dispatcher<S> {
                 Some(ServerCommand::Bgsave | ServerCommand::Save) => {
                     return encode::error(queue.local(), NO_SNAPSHOTS);
                 }
+                Some(ServerCommand::Info) => return self.info_replicated(conn, queue, request),
                 Some(command) => return self.server_command(command, conn, queue, request),
                 None => (Command::Ping, Routing::Anywhere),
             },
         };
         match routing {
+            Routing::Anywhere if command == Command::Hello => self.hello(queue, request),
             // Includes arity errors and unknown commands.
             Routing::Anywhere => self.engine.execute(request, queue.local()),
             Routing::Key => {
@@ -474,6 +528,87 @@ impl<S: ServerStore> Dispatcher<S> {
                 }
             },
         }
+    }
+
+    /// `HELLO` on a node of a cluster: the role is that of the node. A
+    /// node that is alone in its cluster answers as every server does.
+    fn hello(&mut self, queue: &mut ReplyQueue, request: Request<'_, '_>) {
+        let state = self.replicated.as_deref();
+        match state.and_then(|state| state.node.as_deref()) {
+            Some(node) if !node.alone() => {
+                let role = if node.leads() { "master" } else { "replica" };
+                let ids = Some((node.node(), node.leader()));
+                command::hello_as(request, queue.local(), role, ids);
+            }
+            _ => self.engine.execute(request, queue.local()),
+        }
+    }
+
+    /// `INFO` on a replicated shard: the sections of every server, and
+    /// `# Replication` when all sections or that one are asked for.
+    fn info_replicated(&mut self, conn: u32, queue: &mut ReplyQueue, request: Request<'_, '_>) {
+        let now_ms = self.engine.now_ms();
+        let names = || request.args().skip(1);
+        let is = |name: &[u8], section: &str| name.eq_ignore_ascii_case(section.as_bytes());
+        let wanted = names().next().is_none()
+            || names().any(|name| {
+                ["all", "everything", "default", "replication"]
+                    .iter()
+                    .any(|section| is(name, section))
+            });
+        // The other sections are not all of them because this one was
+        // named.
+        let only = names().all(|name| is(name, "replication")) && names().next().is_some();
+        let mut reply = if only {
+            StatsReply::Info(Vec::new())
+        } else {
+            StatsReply::info(
+                &self.state,
+                self.shards,
+                now_ms,
+                names().filter(|name| !is(name, "replication")),
+            )
+        };
+        let node = self
+            .replicated
+            .as_deref()
+            .and_then(|state| state.node.as_deref());
+        if let (true, Some(node), StatsReply::Info(sections)) = (wanted, node, &mut reply) {
+            let mut text = String::new();
+            node.info_section(&mut text);
+            sections.push(Section::Text(text));
+        }
+        self.gather(conn, queue, reply);
+    }
+
+    /// What a client is told in place of running a command with keys in
+    /// several shards (those in `owners`), if one of them is not served
+    /// by this node as far as its threads have said: appends the reply of
+    /// the first such shard and returns `true`. `false`: all of them are
+    /// served, or the node's status is not known here.
+    fn refused_as_a_whole(&self, out: &mut Vec<u8>) -> bool {
+        let Some(state) = self.replicated.as_deref() else {
+            return false;
+        };
+        let Some(node) = state.node.as_deref() else {
+            return false;
+        };
+        for &shard in &self.owners {
+            // This thread's own shard is asked itself; of the others, what
+            // their threads published last.
+            let (serving, leader) = if shard as usize == self.id {
+                let status = state.replica.status();
+                (status == ShardStatus::Serving, state.replica.leader())
+            } else {
+                let shard = node.view.shard(shard);
+                (shard.serving, shard.leader)
+            };
+            if !serving {
+                not_served(out, leader, node.node());
+                return true;
+            }
+        }
+        false
     }
 
     /// Hands a whole command of a connection of this thread, whose keys
@@ -513,6 +648,11 @@ impl<S: ServerStore> Dispatcher<S> {
         }
         if local as usize == self.owners.len() {
             return self.hand_in(conn, queue, read, raw);
+        }
+        // All of its shards, or none: a part that is refused after others
+        // were handed in is the exception.
+        if self.refused_as_a_whole(queue.local()) {
+            return;
         }
 
         // One pass over the keys appends each to the operation of its
@@ -796,13 +936,15 @@ impl<S: ServerStore> Dispatcher<S> {
                 }
             }
         }
+        let leader = state.replica.leader();
+        let node = state.replica.config().node.id;
         for (ticket, refusal) in &out.rejected {
             if ticket.parked != NO_READ {
                 state.parked.release(ticket.parked);
             }
             let buffer = result_buffer(&mut self.outgoing, &mut state.reply, ticket);
             let start = buffer.len();
-            refusal_error(buffer, *refusal);
+            refusal_error(buffer, *refusal, leader, node);
             let error = start..buffer.len();
             let keys = ticket.keys;
             let outcome = match (refusal, ticket.shape) {
@@ -890,7 +1032,7 @@ impl<S: ServerStore> Dispatcher<S> {
 mod tests {
     use shardcoredb_replication::commit::class::{COMMANDS, Class};
     use shardcoredb_replication::group::silent;
-    use shardcoredb_replication::node::{NodeConfig, NodeView, ShardStatus};
+    use shardcoredb_replication::node::{NodeConfig, NodeView, ShardState};
     use shardcoredb_replication::shard::{Shard, ShardConfig};
 
     use super::super::tests::{Recording, hints, keys_of_shard};
@@ -1200,6 +1342,156 @@ mod tests {
             finish(&mut dispatcher, &mut queue);
         }
         assert_eq!(queue.ready_mut().as_slice(), b"$1\r\nv\r\n");
+    }
+
+    fn ready(queue: &mut ReplyQueue) -> String {
+        String::from_utf8(std::mem::take(queue.ready_mut())).unwrap()
+    }
+
+    #[test]
+    fn a_shard_that_is_not_served_is_answered_with_its_leader() {
+        let reply = |leader, node| {
+            let mut out = Vec::new();
+            not_served(&mut out, leader, node);
+            String::from_utf8(out).unwrap()
+        };
+        assert!(reply(2, 1).starts_with("-READONLY Node 2 leads the shard of the key;"));
+        // No leader is known, or the last one known is this node, which
+        // does not serve the shard now.
+        assert!(reply(0, 1).starts_with("-TRYAGAIN "));
+        assert!(reply(1, 1).starts_with("-TRYAGAIN "));
+        let mut out = Vec::new();
+        refusal_error(&mut out, Refusal::ReadOnly, 3, 1);
+        assert!(out.starts_with(b"-READONLY Node 3 "));
+        out.clear();
+        refusal_error(&mut out, Refusal::ReadOnly, 0, 1);
+        assert!(out.starts_with(b"-TRYAGAIN "));
+    }
+
+    #[test]
+    fn a_node_says_what_it_is() {
+        let (mut dispatcher, _view) = serving();
+        let mut queue = ReplyQueue::new();
+        // Before the node's status is known here: as a server that stands
+        // alone.
+        send(&mut dispatcher, &mut queue, &[b"HELLO"]);
+        assert!(ready(&mut queue).starts_with("*14\r\n"));
+
+        let node = Arc::new(NodeStatus::new(4, 3, 1));
+        dispatcher.set_node(Arc::clone(&node));
+        send(&mut dispatcher, &mut queue, &[b"HELLO"]);
+        let hello = ready(&mut queue);
+        assert!(hello.starts_with("*18\r\n"), "{hello}");
+        assert!(hello.contains("$4\r\nrole\r\n$7\r\nreplica\r\n"), "{hello}");
+        assert!(hello.ends_with("$7\r\nnode_id\r\n:4\r\n$14\r\nleader_node_id\r\n:0\r\n"));
+        send(&mut dispatcher, &mut queue, &[b"HELLO", b"3"]);
+        assert!(ready(&mut queue).starts_with("-NOPROTO "));
+
+        let leads = ShardState {
+            leader: 4,
+            term: 2,
+            led: true,
+            serving: true,
+        };
+        node.view.publish(0, leads);
+        send(&mut dispatcher, &mut queue, &[b"HELLO", b"2"]);
+        let hello = ready(&mut queue);
+        assert!(hello.contains("$4\r\nrole\r\n$6\r\nmaster\r\n"), "{hello}");
+        assert!(
+            hello.ends_with("$14\r\nleader_node_id\r\n:4\r\n"),
+            "{hello}"
+        );
+
+        // The section by its name, alone or with others, and with all.
+        send(&mut dispatcher, &mut queue, &[b"INFO", b"Replication"]);
+        let info = ready(&mut queue);
+        let text = info.split_once("\r\n").unwrap().1;
+        assert!(
+            text.starts_with("# Replication\r\nrole:master\r\nnode_id:4\r\n"),
+            "{info}"
+        );
+        assert!(text.contains("\r\nshard_0:role=leader,serving=1,leader=4,term=2,"));
+        send(
+            &mut dispatcher,
+            &mut queue,
+            &[b"INFO", b"keyspace", b"replication"],
+        );
+        let info = ready(&mut queue);
+        assert!(info.contains("# Keyspace\r\n") && info.contains("# Replication\r\n"));
+        assert!(!info.contains("# Server"), "{info}");
+        send(&mut dispatcher, &mut queue, &[b"INFO"]);
+        let info = ready(&mut queue);
+        assert!(info.contains("# Server\r\n") && info.contains("# Replication\r\n"));
+        send(&mut dispatcher, &mut queue, &[b"INFO", b"server"]);
+        assert!(!ready(&mut queue).contains("# Replication"));
+    }
+
+    #[test]
+    fn a_command_on_several_shards_is_refused_as_a_whole() {
+        // Shard 0 of two, served here; what the other thread says of
+        // shard 1 is in the node's status.
+        let mut config = ShardConfig::new(NodeConfig::new(1, &[1], 2), 0);
+        config.apply_entries = APPLY_ENTRIES;
+        let (mut replica, start) = Shard::open(config, None, &[], &silent()).unwrap();
+        replica.wal_synced(start.segment, start.end);
+        let mut dispatcher = Dispatcher::new(0, 2, Recording::default());
+        dispatcher.replicate(replica);
+        let node = Arc::new(NodeStatus::new(1, 3, 2));
+        dispatcher.set_node(Arc::clone(&node));
+        let mut queue = ReplyQueue::new();
+        for _ in 0..200 {
+            if dispatcher.replica().unwrap().status() == ShardStatus::Serving {
+                break;
+            }
+            dispatcher.replica_mut().unwrap().tick(&node.view);
+            finish(&mut dispatcher, &mut queue);
+        }
+        assert_eq!(dispatcher.replica().unwrap().status(), ShardStatus::Serving);
+
+        let here = keys_of_shard(0, 2, 2);
+        let there = keys_of_shard(1, 2, 2);
+        let mset: Vec<&[u8]> = vec![b"MSET", here[0].as_bytes(), b"1", there[0].as_bytes(), b"2"];
+        let mget: Vec<&[u8]> = vec![b"MGET", there[0].as_bytes(), here[0].as_bytes()];
+        let handed_over = |dispatcher: &mut Dispatcher<Recording>| {
+            !dispatcher.outgoing_mut(1).is_empty() || dispatcher.replica().unwrap().queued() > 0
+        };
+
+        // Shard 1 has no leader known: nothing is handed to either shard.
+        for command in [&mset, &mget] {
+            send(&mut dispatcher, &mut queue, command);
+            assert!(ready(&mut queue).starts_with("-TRYAGAIN "));
+            assert!(queue.is_settled() && !handed_over(&mut dispatcher));
+        }
+        // Another node leads it.
+        let mut state = ShardState {
+            leader: 3,
+            term: 1,
+            led: false,
+            serving: false,
+        };
+        node.view.publish(1, state);
+        for command in [&mset, &mget] {
+            send(&mut dispatcher, &mut queue, command);
+            assert!(ready(&mut queue).starts_with("-READONLY Node 3 leads "));
+            assert!(queue.is_settled() && !handed_over(&mut dispatcher));
+        }
+        // Keys of this shard alone do not depend on the other.
+        send(
+            &mut dispatcher,
+            &mut queue,
+            &[b"MSET", here[0].as_bytes(), b"1", here[1].as_bytes(), b"2"],
+        );
+        while !queue.is_settled() {
+            finish(&mut dispatcher, &mut queue);
+        }
+        assert_eq!(ready(&mut queue), "+OK\r\n");
+        // This node serves both: the command is split.
+        state.leader = 1;
+        state.led = true;
+        state.serving = true;
+        node.view.publish(1, state);
+        send(&mut dispatcher, &mut queue, &mset);
+        assert!(!queue.is_settled() && handed_over(&mut dispatcher));
     }
 
     #[test]
