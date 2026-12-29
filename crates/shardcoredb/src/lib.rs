@@ -20,6 +20,9 @@
 //! - [`info`]: the state all threads share for `INFO`, `DBSIZE`, `LASTSAVE`
 //!   and the snapshot commands.
 //! - [`snapshot`]: the format of snapshot files, and loading them.
+//! - [`shardsnap`]: the snapshot files of a shard that snapshots on its own:
+//!   their names, the choice among them at start, and the limit on how many
+//!   shards write one at the same time.
 //! - [`bufring`]: memory for the io_uring provided buffer ring.
 //! - [`cluster`]: the settings of a replicated server, and the file that
 //!   ties a data directory to them.
@@ -54,6 +57,7 @@ pub mod replies;
 #[cfg(target_os = "linux")]
 pub mod server;
 pub mod session;
+pub mod shardsnap;
 pub mod snapshot;
 #[cfg(target_os = "linux")]
 mod sys;
