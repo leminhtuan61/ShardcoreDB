@@ -77,6 +77,14 @@
 //! but nothing else is served by this thread while it lasts. `INFO
 //! persistence` counts these waits (`snapshot_backpressure_waits`) and the
 //! keys copied ahead of a change (`snapshot_copied_keys`).
+//!
+//! # A shard that snapshots on its own
+//!
+//! A shard whose writes go through a replicated log is not part of a
+//! snapshot of the whole server. It writes a file of its own when it is
+//! told to, commits it by itself and removes its older files; see
+//! [`replicated`]. The file is walked, paced and written by the code in
+//! this module, exactly as above.
 
 use std::fs::{self, File};
 use std::io;
@@ -96,8 +104,11 @@ use crate::dispatch::{FinishedSave, SHARD_LAYOUT, ServerStore, ShardOutcome};
 pub(crate) use crate::filejob::OP_FILE;
 use crate::filejob::{Finished, Job, JobTable, Step, c_name};
 use crate::snapshot::{
-    self, MANIFEST_NAME, Manifest, ShardFile, ShardHeader, TMP_SUFFIX, shard_file_name,
+    self, LastIncluded, MANIFEST_NAME, Manifest, ShardFile, ShardHeader, TMP_SUFFIX,
+    shard_file_name,
 };
+
+mod replicated;
 
 /// The job that writes this shard's file.
 const JOB_SHARD: u32 = 0;
@@ -262,6 +273,9 @@ pub(crate) struct Shard {
     waits: u64,
     /// See [`note_iteration`](Self::note_iteration).
     idle: bool,
+    /// What a shard that snapshots on its own keeps for that; `None` on a
+    /// server that stands alone.
+    own: Option<replicated::Own>,
 }
 
 impl Shard {
@@ -290,6 +304,7 @@ impl Shard {
             copied: 0,
             waits: 0,
             idle: false,
+            own: None,
         }
     }
 
@@ -410,6 +425,11 @@ impl Shard {
             job.steps.push_back(Step::Sync);
             job.steps
                 .push_back(Step::Rename(c_name(&tmp), c_name(&saving.name)));
+            if self.own.as_ref().is_some_and(replicated::Own::is_writing) {
+                // No manifest commits this file: the shard is done with it
+                // when its own rename is durable.
+                job.steps.push_back(Step::SyncDir);
+            }
             saving.sealed = true;
         }
     }
@@ -432,6 +452,9 @@ impl Shard {
             "shardcoredb: thread {}: cannot write the snapshot file {}: {error}",
             self.id, saving.name
         );
+        if let Some(own) = &mut self.own {
+            own.keep_error(error);
+        }
         self.outcome = Some(ShardOutcome {
             generation: saving.generation,
             file: None,
@@ -627,6 +650,10 @@ impl Shard {
             }
         }
 
+        if self.own.is_some() {
+            self.tick_own();
+        }
+
         if let Some(commit) = &self.commit {
             let job = &mut self.jobs[JOB_COMMIT];
             if job.error.is_some() && job.current.is_none() {
@@ -663,6 +690,9 @@ impl Shard {
     /// `true` if [`tick`](Self::tick) has something to do right now, without
     /// waiting for a completion: the event loop must not block.
     pub fn busy(&self) -> bool {
+        if self.own_busy() {
+            return true;
+        }
         let saving = self.saving.as_ref().is_some_and(|saving| {
             let job = &self.jobs[JOB_SHARD];
             if job.error.is_some() {
@@ -701,6 +731,61 @@ impl Shard {
         }
         let delay = saving.walk_delay(Instant::now());
         (!delay.is_zero()).then_some(delay)
+    }
+
+    /// Starts writing a snapshot file of this shard under `name`: the image
+    /// of the engine as it is now, at `now_ms`. With `last` the file is that
+    /// of a replicated shard, which says what of the shard's log it
+    /// includes; without, that of a server that stands alone.
+    ///
+    /// Only called when no snapshot is in progress, with a directory.
+    fn start_saving(
+        &mut self,
+        generation: u64,
+        now_ms: u64,
+        name: String,
+        last: Option<&LastIncluded>,
+    ) {
+        self.engine.snapshot_begin(now_ms);
+        // The first buffer starts with the file header; the engine appends
+        // the records of the first block behind it.
+        let mut buffer = mem::take(&mut self.spare);
+        buffer.clear();
+        let header = ShardHeader {
+            shard: self.id as u32,
+            shards: self.shards as u32,
+            seed: SHARD_LAYOUT,
+            generation,
+            started_ms: now_ms,
+        };
+        match last {
+            Some(last) => header.encode_replicated(&mut buffer, last),
+            None => header.encode(&mut buffer),
+        }
+        let block_at = buffer.len();
+        snapshot::begin_block(&mut buffer);
+        self.engine.snapshot_swap_buffer(&mut buffer);
+        self.spare = buffer;
+
+        let mut job = Job::default();
+        job.steps
+            .push_back(Step::Create(c_name(&format!("{name}{TMP_SUFFIX}"))));
+        self.jobs.set(JOB_SHARD, job);
+        self.saving = Some(Saving {
+            generation,
+            name,
+            blocks: 0,
+            block_at,
+            walked: false,
+            sealed: false,
+            records: 0,
+            len: 0,
+            unsynced: 0,
+            begun: Instant::now(),
+            walk_time: Duration::ZERO,
+            queued: 0,
+            backlog_limit: (self.engine.memory_usage().total() / BACKLOG_FRACTION).max(MIN_BACKLOG),
+        });
     }
 
     /// How writing this shard's snapshot file ended, once.
@@ -890,43 +975,11 @@ impl ServerStore for Shard {
             self.outcome = Some(failed);
             return;
         }
-        self.engine.snapshot_begin(now_ms);
-        // The first buffer starts with the file header; the engine appends
-        // the records of the first block behind it.
-        let mut buffer = mem::take(&mut self.spare);
-        buffer.clear();
-        ShardHeader {
-            shard: self.id as u32,
-            shards: self.shards as u32,
-            seed: SHARD_LAYOUT,
+        self.start_saving(
             generation,
-            started_ms: now_ms,
-        }
-        .encode(&mut buffer);
-        let block_at = buffer.len();
-        snapshot::begin_block(&mut buffer);
-        self.engine.snapshot_swap_buffer(&mut buffer);
-        self.spare = buffer;
-
-        let name = shard_file_name(generation, self.id);
-        let mut job = Job::default();
-        job.steps
-            .push_back(Step::Create(c_name(&format!("{name}{TMP_SUFFIX}"))));
-        self.jobs.set(JOB_SHARD, job);
-        self.saving = Some(Saving {
-            generation,
-            name,
-            blocks: 0,
-            block_at,
-            walked: false,
-            sealed: false,
-            records: 0,
-            len: 0,
-            unsynced: 0,
-            begun: Instant::now(),
-            walk_time: Duration::ZERO,
-            queued: 0,
-            backlog_limit: (self.engine.memory_usage().total() / BACKLOG_FRACTION).max(MIN_BACKLOG),
-        });
+            now_ms,
+            shard_file_name(generation, self.id),
+            None,
+        );
     }
 }
