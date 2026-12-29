@@ -480,17 +480,22 @@ fn a_shard_without_a_leader_refuses_local_forwarded_and_gathered_commands() {
         vec![b"EXISTS", &near[0], &far[0]],
         // Gathered from the other shard alone.
         vec![b"EXISTS", &far[0], &far[1]],
+        // A read of every shard.
+        vec![b"DBSIZE"],
     ];
     for command in &commands {
         node.send(conn, command);
     }
-    // What needs no key is answered as ever.
+    // What reads no store is answered as ever, and what describes the
+    // node is answered from what it holds.
     node.send(conn, &[b"PING"]);
-    node.send(conn, &[b"DBSIZE"]);
+    node.send(conn, &[b"DEBUG", b"KEYS"]);
+    node.send(conn, &[b"INFO", b"keyspace"]);
     node.send(conn, &[b"GET"]);
     node.settle();
     let expected = TRY_AGAIN.repeat(commands.len())
-        + "+PONG\r\n:0\r\n-ERR wrong number of arguments for 'get' command\r\n";
+        + "+PONG\r\n:0\r\n$12\r\n# Keyspace\r\n\r\n"
+        + "-ERR wrong number of arguments for 'get' command\r\n";
     assert_eq!(node.replies(conn), expected);
     assert!(node.conns[conn].replies.is_settled());
     assert!(!node.conns[conn].replies.is_aborted());
@@ -687,6 +692,142 @@ fn a_connection_given_up_is_released_only_when_its_operations_have_come_back() {
     assert_eq!(node.stored(far), "$-1\r\n");
 }
 
+/// Two keys of every shard of a node with `threads` threads.
+fn two_of_every_shard(threads: usize) -> Vec<Vec<u8>> {
+    (0..threads)
+        .flat_map(|shard| keys_of(shard, threads, 2))
+        .collect()
+}
+
+fn command<'a>(name: &'a [u8], keys: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
+    std::iter::once(name)
+        .chain(keys.iter().map(Vec::as_slice))
+        .collect()
+}
+
+/// The reply to `INFO keyspace` of a server that holds `keys` keys.
+fn keyspace(keys: usize) -> String {
+    let text = format!("# Keyspace\r\ndb0:keys={keys},expires=0,avg_ttl=0\r\n");
+    bulk(text.as_bytes())
+}
+
+/// Connection `conn` of `node` sets `keys`, then sends `after` in the same
+/// pipeline: nothing is answered when the requests are in, and once the
+/// log has the writes, `after` is answered with `expected`.
+#[track_caller]
+fn after_the_writes(
+    node: &mut Node,
+    conn: usize,
+    keys: &[Vec<u8>],
+    after: &[&[u8]],
+    expected: &str,
+) {
+    for key in keys {
+        node.send(conn, &[b"SET", key, b"v"]);
+    }
+    node.send(conn, after);
+    assert_eq!(node.replies(conn), "", "answered before the log has it");
+    node.settle();
+    let written = "+OK\r\n".repeat(keys.len());
+    assert_eq!(node.replies(conn), written + expected, "{after:?}");
+    assert!(node.conns[conn].replies.is_settled());
+    assert_eq!(node.parked_reads(), 0);
+    // For the next command: a node without keys.
+    node.send(conn, &command(b"DEL", keys));
+    node.settle();
+    assert_eq!(node.replies(conn), format!(":{}\r\n", keys.len()));
+}
+
+/// Every thread count up to four, and a connection of every thread.
+fn every_connection(mut test: impl FnMut(&mut Node, usize, &[Vec<u8>])) {
+    for threads in 1..=4 {
+        let keys = two_of_every_shard(threads);
+        let mut node = Node::alone(threads);
+        for thread in 0..threads {
+            let conn = node.connect(thread);
+            test(&mut node, conn, &keys);
+        }
+    }
+}
+
+#[test]
+fn dbsize_counts_the_writes_before_it_in_the_pipeline() {
+    every_connection(|node, conn, keys| {
+        let expected = format!(":{}\r\n", keys.len());
+        after_the_writes(node, conn, keys, &[b"DBSIZE"], &expected);
+    });
+}
+
+#[test]
+fn info_counts_the_writes_before_it_in_the_pipeline() {
+    every_connection(|node, conn, keys| {
+        let expected = keyspace(keys.len());
+        after_the_writes(node, conn, keys, &[b"INFO", b"keyspace"], &expected);
+    });
+    // Every section that holds a figure of the shards waits, and so does
+    // `INFO` as a whole.
+    let mut node = Node::alone(2);
+    let conn = node.connect(0);
+    let keys = two_of_every_shard(2);
+    for section in ["", "memory", "stats", "persistence"] {
+        node.send(conn, &[b"SET", &keys[0], b"v"]);
+        let sections: Vec<Vec<u8>> = section.split_whitespace().map(Vec::from).collect();
+        node.send(conn, &command(b"INFO", &sections));
+        assert_eq!(node.replies(conn), "");
+        node.settle();
+        let replies = node.replies(conn);
+        assert!(replies.starts_with("+OK\r\n$"), "{section}: {replies}");
+    }
+}
+
+#[test]
+fn debug_keys_counts_the_writes_before_it_in_the_pipeline() {
+    every_connection(|node, conn, keys| {
+        // The keys of the shard of the connection's thread.
+        after_the_writes(node, conn, keys, &[b"DEBUG", b"KEYS"], ":2\r\n");
+    });
+}
+
+#[test]
+fn exists_and_mget_on_every_shard_see_the_writes_before_them_in_the_pipeline() {
+    every_connection(|node, conn, keys| {
+        let expected = format!(":{}\r\n", keys.len());
+        after_the_writes(node, conn, keys, &command(b"EXISTS", keys), &expected);
+        let expected = format!("*{}\r\n", keys.len()) + &bulk(b"v").repeat(keys.len());
+        after_the_writes(node, conn, keys, &command(b"MGET", keys), &expected);
+    });
+}
+
+#[test]
+fn what_reads_no_store_does_not_wait_for_the_log() {
+    let mut node = Node::alone(1);
+    let conn = node.connect(0);
+    let commands: [&[&[u8]]; 6] = [
+        &[b"PING"],
+        &[b"INFO", b"server"],
+        &[b"INFO", b"clients", b"replication"],
+        &[b"DEBUG", b"CORE"],
+        &[b"DEBUG", b"SHARD", b"k"],
+        &[b"LASTSAVE"],
+    ];
+    for command in commands {
+        node.send(conn, command);
+        assert!(!node.replies(conn).is_empty(), "{command:?} waits");
+        assert!(node.conns[conn].replies.is_settled());
+    }
+    // With more threads the sections of `INFO` still take a round trip
+    // to the other threads, which answer when they are asked.
+    let mut node = Node::alone(2);
+    let conn = node.connect(0);
+    node.threads[1].hold_sync = true;
+    node.send(conn, &[b"SET", &keys_of(1, 2, 1)[0], b"v"]);
+    let other = node.connect(0);
+    node.send(other, &[b"INFO", b"server"]);
+    node.settle();
+    assert!(node.replies(other).starts_with('$'));
+    assert_eq!(node.replies(conn), "", "the write is not in the log");
+}
+
 /// Two nodes, one thread each, that replicate the one shard between them.
 struct Pair {
     nodes: [Node; 2],
@@ -795,4 +936,32 @@ fn a_follower_refuses_with_readonly_and_executes_what_the_leader_logs() {
         assert_eq!(node.parked_reads(), 0);
         assert_eq!(node.replica(0).queued(), 0);
     }
+}
+
+#[test]
+fn a_follower_refuses_dbsize_and_reports_what_it_holds() {
+    let mut pair = Pair::new();
+    let (leader, follower) = pair.elect();
+    let writer = pair.nodes[leader].connect(0);
+    pair.nodes[leader].send(writer, &[b"MSET", b"a", b"1", b"b", b"2"]);
+    pair.nodes[leader].send(writer, &[b"DBSIZE"]);
+    pair.settle();
+    for node in &mut pair.nodes {
+        node.tick();
+    }
+    pair.settle();
+    assert_eq!(pair.nodes[leader].replies(writer), "+OK\r\n:2\r\n");
+
+    // A read like any other: only the leader answers it. What describes
+    // the node is answered by the follower as well, from its own store.
+    let asking = pair.nodes[follower].connect(0);
+    pair.nodes[follower].send(asking, &[b"DBSIZE"]);
+    pair.nodes[follower].send(asking, &[b"DEBUG", b"KEYS"]);
+    pair.nodes[follower].send(asking, &[b"INFO", b"keyspace"]);
+    pair.settle();
+    assert_eq!(
+        pair.nodes[follower].replies(asking),
+        read_only(leader as u64 + 1) + ":2\r\n" + &keyspace(2)
+    );
+    assert_eq!(pair.nodes[follower].parked_reads(), 0);
 }

@@ -9,10 +9,12 @@
 //! open, exactly as for a command that another thread executes.
 //!
 //! ```text
-//! request ──> dispatch_replicated ──┬─> no key, server command: answered at once, as ever
+//! request ──> dispatch_replicated ──┬─> no key, nothing of a store: answered at once, as ever
 //!                                   ├─> key of another shard: sent to its thread, as ever
-//!                                   └─> key of this shard:  write(ticket, request)
-//!                                                           read(ticket), request parked
+//!                                   ├─> key of this shard:  write(ticket, request)
+//!                                   │                       read(ticket), request parked
+//!                                   └─> figures of the shards (DBSIZE, INFO, DEBUG KEYS):
+//!                                       read(ticket) here, and one sent to every other thread
 //! batch of another thread ─> receive ─> its writes and reads: the same
 //!
 //! finish_iteration ─> Replica::finish ─> steps:   Write  execute, reply to the ticket
@@ -36,9 +38,9 @@
 //! # What is handed to the log
 //!
 //! Whether a command is a write or a read is `Command::is_read`; the
-//! commands without a key and those about the server as a whole are
-//! answered by the thread that receives them, as on a server that is not
-//! replicated.
+//! commands that touch no store (`PING`, `HELLO`, `DEBUG CORE`, the
+//! sections of `INFO` that hold no figure of a shard, ...) are answered by
+//! the thread that receives them, as on a server that is not replicated.
 //!
 //! * **A write** is handed over as the request the client sent. The part
 //!   of a multi-key `DEL` or `MSET` that belongs to one shard is turned
@@ -49,11 +51,38 @@
 //!   keys of an `MGET` or `EXISTS`, is kept here until the member says the
 //!   read may run.
 //!
+//! * **A command that reports what the shards hold** names no key and is a
+//!   read of every shard it asks; see *The figures of the shards*.
+//!
 //! A [`Waiting`] travels with each of them and says where the result goes:
 //! to a reply slot of a connection of this thread, or back to the thread
 //! that sent the operation. A write that comes back without one (it was
 //! handed in on another node, or to this member before a restart) is
 //! executed and its reply dropped.
+//!
+//! # The figures of the shards
+//!
+//! `DBSIZE`, the sections of `INFO` with figures of the shards (`Memory`,
+//! `Persistence`, `Stats`, `Keyspace`) and `DEBUG KEYS` read the stores
+//! without naming a key. Answered when they arrive, they would miss the
+//! writes before them on the same connection, which still wait for the
+//! log. So each shard they ask takes its part as a read: it reports its
+//! figures once it has proven that it still leads and has executed the
+//! writes it took before, those of the same connection among them. The
+//! parts are gathered as on a server that is not replicated, and like the
+//! parts of an `MGET` they are not one instant across shards.
+//!
+//! * **`DBSIZE`** is a read like `GET`: a node that does not serve every
+//!   shard refuses it, with the error of a command on a key.
+//! * **`INFO` and `DEBUG KEYS`** describe the node that is asked, and are
+//!   how the state of a node that does not lead is looked at. A shard that
+//!   is served here answers them as a read; a shard that is not answers
+//!   with what this node holds of it as soon as its member has refused the
+//!   read, which is at once unless the member lost its place while the read
+//!   waited. A node that takes no writes has none to put them behind.
+//!
+//! `LASTSAVE` reads the state the threads share, not a store, and is
+//! answered at once.
 //!
 //! # Time
 //!
@@ -150,7 +179,7 @@ use shardcoredb_storage::StoreError;
 
 use super::{
     Batch, CROSS_SHARD, Dispatcher, Elements, KeyList, Multi, Op, OpKind, Outcome, PREFETCH_BATCH,
-    Reply, ServerCommand, ServerStore, Ticket, shard_of,
+    Reply, ServerCommand, ServerStore, Ticket, shard_of, stats_of,
 };
 use crate::cluster::NodeStatus;
 use crate::command::{self, Command, Engine, Routing, store_error};
@@ -190,9 +219,24 @@ enum Shape {
     Status,
     /// One shard's part of an `MGET`.
     Elements,
+    /// One shard's figures for a `DBSIZE`.
+    Stats,
+    /// One shard's figures for an `INFO`, which a member that does not
+    /// serve reports too.
+    Figures,
+    /// The whole reply of a `DEBUG KEYS`: the number of keys the shard
+    /// holds, which a member that does not serve reports too.
+    Held,
 }
 
 impl Shape {
+    /// `true` for the shapes of the commands that describe this node: a
+    /// read of that shape that is refused is answered all the same, from
+    /// what the node holds.
+    fn of_the_node(self) -> bool {
+        matches!(self, Self::Figures | Self::Held)
+    }
+
     fn of(multi: Multi) -> Self {
         match multi {
             Multi::Mget => Self::Elements,
@@ -263,6 +307,11 @@ impl Waiting {
     /// reserved.
     fn reserving(mut self, reserved: u32) -> Self {
         self.parked = reserved;
+        self
+    }
+
+    fn shaped(mut self, shape: Shape) -> Self {
+        self.shape = shape;
         self
     }
 
@@ -415,7 +464,10 @@ fn count_of(reply: &[u8]) -> Option<u32> {
 fn written(ticket: &Waiting, out: &mut Vec<u8>, start: usize) -> Outcome {
     let keys = ticket.keys;
     match ticket.shape {
-        Shape::Whole | Shape::Elements => Outcome::Bytes(start..out.len()),
+        // The last three are shapes of reads.
+        Shape::Whole | Shape::Elements | Shape::Stats | Shape::Figures | Shape::Held => {
+            Outcome::Bytes(start..out.len())
+        }
         Shape::Count => match count_of(&out[start..]) {
             Some(found) => {
                 out.truncate(start);
@@ -644,6 +696,15 @@ impl<S: ServerStore> Dispatcher<S> {
                     return encode::error(queue.local(), NO_SNAPSHOTS);
                 }
                 Some(ServerCommand::Info) => return self.info_replicated(conn, queue, request),
+                Some(ServerCommand::Dbsize) if request.len() == 1 => {
+                    return self.gather_replicated(conn, queue, StatsReply::Dbsize, Shape::Stats);
+                }
+                Some(ServerCommand::Debug) if Self::is_debug_keys(request) => {
+                    let state = self.replicated.as_deref_mut().expect(NOT_REPLICATED);
+                    let slot = queue.pending();
+                    let ticket = Waiting::new(LOCAL, Ticket { conn, slot });
+                    return state.read(ticket.shaped(Shape::Held), &[]);
+                }
                 Some(command) => return self.server_command(command, conn, queue, request),
                 None => (Command::Ping, Routing::Anywhere),
             },
@@ -695,8 +756,45 @@ impl<S: ServerStore> Dispatcher<S> {
         }
     }
 
+    /// `DEBUG KEYS`, the one subcommand of `DEBUG` that reads the store.
+    fn is_debug_keys(request: Request<'_, '_>) -> bool {
+        let sub = request.get(1).unwrap_or_default();
+        request.len() == 2 && sub.eq_ignore_ascii_case(b"KEYS")
+    }
+
+    /// `DBSIZE` and `INFO` on a replicated shard: every shard is asked for
+    /// its figures by a read (`shape` says for which of the two), this
+    /// thread's own included, and reports them when the read may run. See
+    /// *The figures of the shards* in the [module](self) documentation.
+    fn gather_replicated(
+        &mut self,
+        conn: u32,
+        queue: &mut ReplyQueue,
+        reply: StatsReply,
+        shape: Shape,
+    ) {
+        if !shape.of_the_node() {
+            // All of the shards, or none, as for a command on many keys.
+            self.owners.clear();
+            self.owners.extend(0..self.shards as u32);
+            if self.refused_as_a_whole(queue.local()) {
+                return;
+            }
+        }
+        let slot = queue.stats(self.shards, reply);
+        let ticket = Ticket { conn, slot };
+        for shard in 0..self.shards {
+            if shard != self.id {
+                self.send(shard, OpKind::Stats, ticket, &[shape as u8]);
+            }
+        }
+        let state = self.replicated.as_deref_mut().expect(NOT_REPLICATED);
+        state.read(Waiting::new(LOCAL, ticket).shaped(shape), &[]);
+    }
+
     /// `INFO` on a replicated shard: the sections of every server, and
     /// `# Replication` when all sections or that one are asked for.
+    /// Sections with figures of the shards wait for them as reads.
     fn info_replicated(&mut self, conn: u32, queue: &mut ReplyQueue, request: Request<'_, '_>) {
         let now_ms = self.engine.now_ms();
         let names = || request.args().skip(1);
@@ -729,7 +827,14 @@ impl<S: ServerStore> Dispatcher<S> {
             node.info_section(&mut text);
             sections.push(Section::Text(text));
         }
-        self.gather(conn, queue, reply);
+        let figures = |section: &Section| !matches!(section, Section::Text(_));
+        match &reply {
+            StatsReply::Info(sections) if sections.iter().any(figures) => {
+                self.gather_replicated(conn, queue, reply, Shape::Figures);
+            }
+            // Nothing of a store: not to wait for the log.
+            _ => self.gather(conn, queue, reply),
+        }
     }
 
     /// What a client is told in place of running a command with keys in
@@ -992,13 +1097,24 @@ impl<S: ServerStore> Dispatcher<S> {
                         });
                     }
                 }
-                // Figures of this node, whatever it leads.
-                OpKind::Stats => {
+                // Asked for a reply none of whose sections holds a
+                // figure: there is nothing to wait for.
+                OpKind::Stats if bytes.is_empty() => {
                     let outcome = Outcome::Stats(Box::new(self.stats()));
                     self.outgoing[from].replies.push(Reply {
                         ticket: op.ticket,
                         outcome,
                     });
+                }
+                // The figures, as a read: behind the writes taken so far.
+                OpKind::Stats => {
+                    let shape = if bytes[0] == Shape::Stats as u8 {
+                        Shape::Stats
+                    } else {
+                        Shape::Figures
+                    };
+                    let state = self.replicated.as_deref_mut().expect(NOT_REPLICATED);
+                    state.read(Waiting::new(sender, op.ticket).shaped(shape), &[]);
                 }
                 OpKind::Snapshot => {
                     let generation = <[u8; 8]>::try_from(bytes).map(u64::from_le_bytes);
@@ -1179,6 +1295,12 @@ impl<S: ServerStore> Dispatcher<S> {
                 state.release(ticket);
             }
             let buffer = result_buffer(&mut self.outgoing, &mut state.reply, ticket);
+            if ticket.shape.of_the_node() {
+                // What this node holds, though it does not serve the shard.
+                let outcome = Self::run_read(&self.engine, &mut parser, ticket, &[], buffer);
+                self.settle(ticket, outcome, &state.reply, deliver);
+                continue;
+            }
             let start = buffer.len();
             refusal_error(buffer, *refusal, leader, node);
             let error = start..buffer.len();
@@ -1218,8 +1340,9 @@ impl<S: ServerStore> Dispatcher<S> {
         }
     }
 
-    /// Runs a read that waited, whose request or list of keys is `read`,
-    /// and appends its result to `out`. Nothing is removed from the store,
+    /// Runs a read that waited, whose request or list of keys is `read`
+    /// (nothing, if it reads the figures of the shard), and appends its
+    /// result to `out`. Nothing is removed from the store,
     /// whatever has expired; see *Time* in the [module](self)
     /// documentation.
     fn run_read(
@@ -1251,6 +1374,12 @@ impl<S: ServerStore> Dispatcher<S> {
                     found,
                     keys: handled,
                 }
+            }
+            // A replicated shard has no hot keys to count with them.
+            Shape::Stats | Shape::Figures => Outcome::Stats(Box::new(stats_of(engine.store()))),
+            Shape::Held => {
+                encode::integer(out, engine.store().len() as i64);
+                Outcome::Bytes(start..out.len())
             }
             Shape::Whole | Shape::Status => {
                 match parser.parse(read) {
@@ -1672,10 +1801,18 @@ mod tests {
             &mut queue,
             &[b"INFO", b"keyspace", b"replication"],
         );
+        // A section with figures of the shard is a read of the shard.
+        assert!(!queue.is_settled());
+        while !queue.is_settled() {
+            finish(&mut dispatcher, &mut queue);
+        }
         let info = ready(&mut queue);
         assert!(info.contains("# Keyspace\r\n") && info.contains("# Replication\r\n"));
         assert!(!info.contains("# Server"), "{info}");
         send(&mut dispatcher, &mut queue, &[b"INFO"]);
+        while !queue.is_settled() {
+            finish(&mut dispatcher, &mut queue);
+        }
         let info = ready(&mut queue);
         assert!(info.contains("# Server\r\n") && info.contains("# Replication\r\n"));
         send(&mut dispatcher, &mut queue, &[b"INFO", b"server"]);
