@@ -575,17 +575,55 @@ fn a_node_that_does_not_lead_says_where_to_go() {
     assert_eq!(Refusal::Unknown.client_error(), None);
 }
 
+/// Ticks after which a leader that was cut off has given up what waited:
+/// one election timeout until it counts itself out of contact, one more
+/// until it stops waiting, and a few for the answers that were on their
+/// way when the cut began.
+const GIVEN_UP_AFTER: usize = 2 * 10 + 4;
+
 #[test]
-fn a_leader_that_is_cut_off_stops_taking_operations_and_gives_up_its_reads() {
+fn a_leader_that_is_cut_off_gives_up_what_waits_within_a_bounded_time() {
     let mut cluster = Cluster::with(1, |config| config.admit_leading = true);
     let leader = cluster.serving(0);
     cluster.cut.push(leader);
-    // Taken, since the node leads; the read cannot be confirmed.
+    // Taken, since the node leads; the read cannot be confirmed and the
+    // write cannot be committed.
     let host = cluster.host(leader);
     host.shard(0).read(1);
     host.shard(0).write(2, b"SET a 1");
     cluster.settle();
     assert_eq!(cluster.host(leader).take_replies(), []);
+
+    // Nothing reaches the node, and still its clients are not left
+    // waiting: the read did not happen, and of the write, which is in the
+    // log, nothing is said.
+    let mut ticks = 0;
+    while cluster.host(leader).replies.len() < 2 {
+        assert!(ticks < GIVEN_UP_AFTER, "the operations still wait");
+        cluster.tick();
+        ticks += 1;
+    }
+    let host = cluster.host(leader);
+    assert_eq!(
+        host.take_replies(),
+        [
+            (1, Reply::Refused(Refusal::TryAgain)),
+            (2, Reply::Refused(Refusal::Unknown))
+        ]
+    );
+    assert_eq!(host.shard(0).queued(), 0);
+    // What arrives meanwhile is refused at once.
+    host.shard(0).read(3);
+    host.shard(0).write(4, b"SET a 2");
+    cluster.settle();
+    let replies = cluster.host(leader).take_replies();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert!(
+        replies.iter().all(|(_, reply)| matches!(
+            reply,
+            Reply::Refused(Refusal::TryAgain | Refusal::ReadOnly)
+        ))
+    );
 
     // The others elect a leader; this node hears of it when the cut ends.
     for _ in 0..60 {
@@ -603,14 +641,186 @@ fn a_leader_that_is_cut_off_stops_taking_operations_and_gives_up_its_reads() {
         host.shard(0).status(),
         ShardStatus::NotLeader { leader: new }
     );
-    // Both are known not to have happened: the read was given up, and
-    // the write's place in the log went to an entry of the new leader.
-    let replies = host.take_replies();
-    assert_eq!(replies.len(), 2, "{replies:?}");
-    assert!(replies.contains(&(1, Reply::Refused(Refusal::TryAgain))));
-    assert!(replies.contains(&(2, Reply::Refused(Refusal::TryAgain))));
-    assert_eq!(host.shard(0).queued(), 0);
+    // The write's place in the log went to an entry of the new leader.
+    // Nothing more is said about it.
+    assert_eq!(host.take_replies(), []);
     assert!(host.stores[0].is_empty());
+}
+
+#[test]
+fn a_write_that_was_given_up_can_still_be_committed() {
+    let mut cluster = Cluster::new(1);
+    let (leader, ..) = cluster.roles();
+    // The entry reaches the other two; their answers do not come back.
+    cluster.host(leader).shard(0).write(7, b"SET kept 1");
+    cluster.iterate(leader, 0, 5_000);
+    while let Some((to, shard, from, bytes)) = cluster.wire.pop_front() {
+        cluster.host(to).node.received(shard, from, &bytes).unwrap();
+    }
+    cluster.cut.push(leader);
+    let mut ticks = 0;
+    while cluster.host(leader).replies.is_empty() {
+        assert!(ticks < GIVEN_UP_AFTER, "the write still waits");
+        cluster.tick();
+        ticks += 1;
+    }
+    // Not a failure: the client is left without a reply.
+    assert_eq!(
+        cluster.host(leader).take_replies(),
+        [(7, Reply::Refused(Refusal::Unknown))]
+    );
+
+    // The node that leads next has the entry and commits it; the node
+    // that proposed it executes it like any other, with no reply to send.
+    for _ in 0..60 {
+        cluster.tick();
+    }
+    cluster.cut.clear();
+    for _ in 0..60 {
+        cluster.tick();
+    }
+    for id in 1..=3 {
+        assert_eq!(cluster.host(id).stores[0], [b"SET kept 1".to_vec()]);
+    }
+    assert_eq!(cluster.host(leader).take_replies(), []);
+}
+
+#[test]
+fn a_member_that_loses_leadership_and_hears_of_the_next_leader_answers_its_writes() {
+    let mut cluster = Cluster::new(1);
+    let (leader, other, _) = cluster.roles();
+    // The entry reaches the others, and then another node takes over, as
+    // it does when leadership is handed to it.
+    cluster.host(leader).shard(0).write(7, b"SET kept 1");
+    cluster.iterate(leader, 0, 5_000);
+    while let Some((to, shard, from, bytes)) = cluster.wire.pop_front() {
+        cluster.host(to).node.received(shard, from, &bytes).unwrap();
+        // The answer is lost on its way.
+        cluster.host(to).finish(shard, 5_000);
+    }
+    cluster.host(other).shard(0).group.take_over();
+    cluster.settle();
+    for _ in 0..5 {
+        cluster.tick();
+    }
+    assert_eq!(cluster.serving(0), other);
+    // The write was committed by the next leader, and is answered.
+    assert_eq!(cluster.host(leader).take_replies(), [(7, Reply::Wrote(1))]);
+}
+
+/// Delivers what the leader sends to `to` in the ticks it takes, and
+/// returns what `to` then says: the end of its iteration.
+fn hear_from_leader(
+    cluster: &mut Cluster,
+    leader: u64,
+    to: u64,
+) -> (Result<(), Fatal>, Output<u32>) {
+    let mut out = Output::new();
+    for _ in 0..30 {
+        cluster.host(leader).node.tick();
+        let (sends, _) = cluster.host(leader).finish(0, 9_000);
+        for (node, bytes) in sends {
+            if node == to {
+                cluster.host(to).node.received(0, leader, &bytes).unwrap();
+            }
+        }
+        let result = cluster.host(to).node.finish(0, 9_000, &mut out);
+        if result.is_err() {
+            return (result, out);
+        }
+        // Its handshake and what it answers to entries it cannot take: the
+        // leader goes by what the member acknowledged before.
+        for (node, bytes) in out.sends.drain(..) {
+            if node == leader {
+                cluster.host(leader).node.received(0, to, &bytes).unwrap();
+            }
+        }
+    }
+    (Ok(()), out)
+}
+
+#[test]
+fn a_member_that_comes_back_without_its_log_stops_before_it_says_anything() {
+    let mut cluster = Cluster::new(1);
+    let (leader, lost, _) = cluster.roles();
+    for ticket in 0..5 {
+        cluster.write(leader, ticket);
+    }
+    cluster.tick();
+    let commit = cluster.host(leader).shard(0).group().commit_index();
+    assert!(commit >= 5);
+
+    // The node is started again on an empty directory.
+    cluster.replace(Host::open(lost, vec![None], |_| {}));
+    let (result, out) = hear_from_leader(&mut cluster, leader, lost);
+    let Err(Fatal::Behind(behind)) = result else {
+        panic!("the member went on: {result:?}");
+    };
+    assert_eq!((behind.from, behind.last_index), (leader, 0));
+    assert!(behind.commit > 0 && behind.commit <= commit, "{behind:?}");
+    // Nothing for the log, nothing for the other nodes, nothing to apply.
+    assert!(out.is_empty(), "{out:?}");
+    // And it stays that way, whatever arrives.
+    let host = cluster.host(lost);
+    host.node.tick();
+    let mut out = Output::new();
+    assert_eq!(
+        host.node.finish(0, 9_100, &mut out),
+        Err(Fatal::Behind(behind))
+    );
+    assert!(out.is_empty());
+    assert!(host.stores[0].is_empty());
+}
+
+#[test]
+fn a_member_that_comes_back_with_an_older_log_stops_before_it_says_anything() {
+    let mut cluster = Cluster::new(1);
+    let (leader, lost, _) = cluster.roles();
+    for ticket in 0..3 {
+        cluster.write(leader, ticket);
+    }
+    cluster.tick();
+    // A copy of the node's log, as a backup would hold it.
+    let copy = cluster.host(lost).files[0].clone();
+    let had = cluster.host(lost).shard(0).group().log().last_index();
+    for ticket in 3..8 {
+        cluster.write(leader, ticket);
+    }
+    cluster.tick();
+    assert!(cluster.host(lost).shard(0).group().log().last_index() > had);
+
+    cluster.replace(Host::open(lost, vec![Some(copy)], |_| {}));
+    let (result, out) = hear_from_leader(&mut cluster, leader, lost);
+    let Err(Fatal::Behind(behind)) = result else {
+        panic!("the member went on: {result:?}");
+    };
+    assert_eq!((behind.from, behind.last_index), (leader, had));
+    assert!(behind.commit > had, "{behind:?}");
+    assert!(out.is_empty(), "{out:?}");
+}
+
+#[test]
+fn a_member_that_was_away_and_comes_back_with_its_log_goes_on() {
+    let mut cluster = Cluster::new(1);
+    let (leader, away, _) = cluster.roles();
+    for ticket in 0..3 {
+        cluster.write(leader, ticket);
+    }
+    cluster.tick();
+    // It misses writes, and is started again with the log it had.
+    let file = cluster.host(away).files[0].clone();
+    cluster.cut.push(away);
+    for ticket in 3..8 {
+        cluster.write(leader, ticket);
+    }
+    cluster.cut.clear();
+    cluster.replace(Host::open(away, vec![Some(file)], |_| {}));
+    for _ in 0..30 {
+        cluster.tick();
+    }
+    let store = cluster.host(leader).stores[0].clone();
+    assert_eq!(store.len(), 8);
+    assert_eq!(cluster.host(away).stores[0], store);
 }
 
 #[test]

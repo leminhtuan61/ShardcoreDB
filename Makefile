@@ -31,12 +31,10 @@ check:
 # server, against the server as a single replicated node, and go-redis against
 # a cluster of three nodes whose leader is killed, and by the short campaign
 # of the linearizability test against three nodes under every fault it has
-# (about 75 seconds; see linearizability/README.md). The campaign accepts
-# that a command on several keys which was refused was applied in part, which
-# the server is known to do (docs/testing.md). Needs Docker; see
+# (about 75 seconds; see linearizability/README.md). Needs Docker; see
 # docker/dev/README.md.
 check-linux:
 	docker/dev/run.sh sh -c 'make check && crates/shardcoredb/tests/clients/run.sh \
 		&& crates/shardcoredb/tests/clients/run.sh --replicated \
 		&& crates/shardcoredb/tests/clients/run.sh --cluster \
-		&& SERVER_PROFILE=dev linearizability/campaign.sh -short -- -refused-may-apply'
+		&& SERVER_PROFILE=dev linearizability/campaign.sh -short'

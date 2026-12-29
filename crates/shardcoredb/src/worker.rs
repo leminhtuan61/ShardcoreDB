@@ -312,6 +312,10 @@ pub(crate) struct Setup {
     /// on a server that is not replicated.
     #[cfg(feature = "replication")]
     pub view: Option<Arc<crate::cluster::NodeStatus>>,
+    /// The socket this thread listens on for the same thread of the other
+    /// nodes; `None` on a server that is not replicated, or is alone.
+    #[cfg(feature = "replication")]
+    pub peer_listener: Option<std::net::TcpListener>,
 }
 
 struct Conn {
@@ -553,6 +557,19 @@ impl Worker {
     /// loop: the ring only accepts submissions from the thread that created
     /// it.
     ///
+    /// What [`new`](Self::new) can refuse for a reason that has nothing to
+    /// do with what the server stores: receive buffers that cannot be asked
+    /// for, and an io_uring that cannot be set up here. A server that would
+    /// write before its threads start asks first.
+    #[cfg(feature = "replication")]
+    pub fn check(config: &Config) -> Result<(), StartError> {
+        BufRing::check(config.recv_buffers, config.recv_buffer_size)
+            .map_err(StartError::InvalidConfig)?;
+        build_ring(config.exact_queue_size)
+            .map(|_| ())
+            .map_err(StartError::Uring)
+    }
+
     /// Returns the worker and what it loaded.
     pub fn new(setup: Setup, config: &Config) -> Result<(Self, Loaded), StartError> {
         let bufs = BufRing::new(config.recv_buffers, config.recv_buffer_size)
@@ -684,7 +701,7 @@ impl Worker {
             loaded.keys = worker.replicate(
                 settings,
                 view,
-                config.addr.ip(),
+                setup.peer_listener,
                 config.max_memory,
                 restored,
             )?;

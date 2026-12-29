@@ -289,7 +289,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use std::net::IpAddr;
+use std::net::TcpListener;
 
 use io_uring::squeue;
 use shardcoredb_replication::group::{Role, warnings_to_stderr};
@@ -571,8 +571,17 @@ impl peer::Submit for Shard {
 }
 
 fn member_failed(shard: usize, stop: Stop) -> io::Error {
+    let lost = if stop.lost_entries() {
+        " without having voted or answered another node since it found out. That is what a \
+         data directory that was emptied or put back from a copy looks like, or one whose \
+         disk lost what was written and not synced. Such a node cannot rejoin its cluster: \
+         the nodes of a cluster are fixed, and the others count on what this one had \
+         acknowledged. Do not start it again on this directory"
+    } else {
+        ""
+    };
     io::Error::other(format!(
-        "shard {shard} cannot go on: {stop}. The server stops"
+        "shard {shard} cannot go on: {stop}. The server stops{lost}"
     ))
 }
 
@@ -585,7 +594,7 @@ impl Worker {
         &mut self,
         settings: &Settings,
         status: Arc<NodeStatus>,
-        ip: IpAddr,
+        listener: Option<TcpListener>,
         max_memory: usize,
         restored: Restored,
     ) -> Result<u64, StartError> {
@@ -649,8 +658,9 @@ impl Worker {
         self.dispatcher.replicate(replica);
         self.dispatcher.set_node(Arc::clone(&status));
 
-        // On the address the server is bound to, at the port of this
-        // thread in the node's range.
+        // The listener is bound before the data directory is written: on
+        // the address the server is bound to, at the port of this thread
+        // in the node's range.
         let others: Vec<u64> = settings
             .peers
             .iter()
@@ -658,10 +668,8 @@ impl Worker {
             .filter(|id| *id != settings.node_id)
             .collect();
         let mut peers = None;
-        if let (false, Some(this)) = (others.is_empty(), settings.this_node()) {
+        if let Some(listener) = listener.filter(|_| !others.is_empty()) {
             let unreachable = |error: &dyn std::fmt::Display| StartError::Peers(error.to_string());
-            let listener =
-                peer::listen(ip, this.port, shard).map_err(|error| unreachable(&error))?;
             let remotes = peer::remotes(settings, shard).map_err(|error| {
                 unreachable(&format!(
                     "thread {shard} cannot find the other nodes of --peers: {error}"
@@ -957,9 +965,18 @@ impl Worker {
         for event in events {
             let mismatch = event.mismatch();
             match event {
-                Event::Up { node, .. } => {
+                Event::Up { node, connection } => {
                     replication.status.set_matched();
                     eprintln!("shardcoredb: shard {id}: connected to node {node}");
+                    // Not a reason to refuse the node: the leader decides
+                    // what is taken, and every node stores what the log
+                    // says. Said once for a node, not once per thread.
+                    let theirs = replication.links.hello(connection);
+                    if let Some(warning) = theirs
+                        .and_then(|hello| replication.status.memory_of(node, hello.max_memory))
+                    {
+                        eprintln!("shardcoredb: {warning}");
+                    }
                 }
                 Event::Down {
                     node, matched, why, ..
@@ -991,7 +1008,16 @@ impl Worker {
                 return Err(io::Error::other(format!(
                     "this node cannot join its cluster: {mismatch}. No other node of --peers \
                      has accepted this one since it started, so the server stops; start it \
-                     with the settings of the other nodes"
+                     with the settings of the other nodes{}",
+                    replication
+                        .status
+                        .new_directory()
+                        .map_or_else(String::new, |dir| format!(
+                            ". This start has written the data directory {} with the settings it \
+                         was given: remove that directory before the node is started with \
+                         other settings",
+                            dir.display()
+                        ))
                 )));
             }
         }

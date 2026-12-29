@@ -24,12 +24,13 @@ mod common;
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicI64, AtomicU16, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::process::{Server, TempDir, info_text};
+use common::process::{Server, TempDir, first_start_args, info_text};
 use common::script::request;
 use shardcoredb::dispatch::shard_of;
 
@@ -172,6 +173,9 @@ struct Cluster {
     dirs: Vec<TempDir>,
     ports: Vec<u16>,
     nodes: Vec<Option<Server>>,
+    /// A node whose data directory is not a node's yet is told that the
+    /// cluster is new, as at the first start of one.
+    tell_new: bool,
 }
 
 impl Cluster {
@@ -181,7 +185,13 @@ impl Cluster {
             dirs: (0..nodes).map(|_| TempDir::new(name)).collect(),
             ports: (0..nodes).map(|_| free_ports(PORT_STRIDE)).collect(),
             nodes: (0..nodes).map(|_| None).collect(),
+            tell_new: true,
         }
+    }
+
+    /// The data directory of `node`.
+    fn data(&self, node: u64) -> PathBuf {
+        self.dirs[node as usize - 1].path().join("data")
     }
 
     fn peers(&self) -> String {
@@ -204,9 +214,18 @@ impl Cluster {
     /// Starts node `node` with the options of the cluster, then `more`,
     /// which can say an option again. `false`: io_uring is not available.
     fn start_with(&mut self, node: u64, more: &[&str]) -> bool {
+        self.try_start_with(node, more).unwrap_or_else(|status| {
+            let said = self.logged(node);
+            panic!("node {node} failed to start: {status}: {said}")
+        })
+    }
+
+    /// As [`start_with`](Self::start_with); `Err` with how it ended if the
+    /// node ends before it has said where it listens.
+    fn try_start_with(&mut self, node: u64, more: &[&str]) -> Result<bool, ExitStatus> {
         let at = node as usize - 1;
         let (peers, id) = (self.peers(), node.to_string());
-        let data = self.dirs[at].path().join("data");
+        let data = self.data(node);
         let threads = THREADS.to_string();
         let option = |name: &str, value: &'_ str| -> Vec<String> {
             if more.contains(&name) {
@@ -221,13 +240,41 @@ impl Cluster {
         args.extend(option("--cluster-id", "7"));
         args.extend(option("--threads", &threads));
         args.extend(option("--raft-tick-ms", TICK_MS));
+        if self.tell_new && !more.contains(&"--cluster-state") {
+            args.extend(first_start_args(&data).iter().map(|arg| (*arg).to_owned()));
+        }
         args.extend(more.iter().map(|arg| (*arg).to_owned()));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let Some(server) = Server::start_logging_to(&args, &self.log(node)) else {
-            return false;
+        let Some(server) = Server::start_logging_with(&args, &[], &self.log(node))? else {
+            return Ok(false);
         };
         self.nodes[at] = Some(server);
-        true
+        Ok(true)
+    }
+
+    /// Waits for `node` to end by itself, and returns how it did.
+    fn exited(&mut self, node: u64) -> ExitStatus {
+        let server = self.nodes[node as usize - 1]
+            .take()
+            .expect("a running node");
+        server.exited()
+    }
+
+    fn signal(&self, node: u64, signal: i32) {
+        let server = self.nodes[node as usize - 1].as_ref();
+        server.expect("a running node").signal(signal);
+    }
+
+    /// Waits until `node` has executed what `leader` has committed, in
+    /// every shard.
+    #[track_caller]
+    fn caught_up(&self, node: u64, leader: u64) {
+        for shard in 0..THREADS {
+            eventually("the node does not catch up", || {
+                let commit = self.shard(leader, shard, "commit");
+                commit > 0 && self.shard(node, shard, "applied") >= commit
+            });
+        }
     }
 
     fn start(&mut self, node: u64) -> bool {
@@ -903,4 +950,277 @@ fn dbsize_under_concurrent_writers_is_a_count_the_server_had() {
         let all = (WRITERS * PER_WRITER) as i64 + own;
         assert_eq!(c.call(&["DBSIZE"]), Reply::Integer(before + all));
     });
+}
+
+/// The names of the entries of `dir`, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// What a node says when it stops because its log has lost entries, and
+/// what it must not have done: fail inside the consensus library.
+#[track_caller]
+fn stopped_for_lost_entries(cluster: &Cluster, node: u64, status: ExitStatus) {
+    let said = cluster.logged(node);
+    assert_eq!(status.code(), Some(1), "{said}");
+    for part in [
+        "this member has lost entries that it had acknowledged",
+        "The server stops without having voted or answered another node",
+        "cannot rejoin its cluster",
+    ] {
+        assert!(said.contains(part), "'{part}' is not in: {said}");
+    }
+    for part in ["panicked", "to_commit", "out of range"] {
+        assert!(!said.contains(part), "'{part}' is in: {said}");
+    }
+}
+
+#[test]
+fn a_node_whose_data_directory_was_emptied_is_not_started() {
+    let Some(mut cluster) = Cluster::started("emptied", 3) else {
+        return;
+    };
+    let leader = cluster.leader();
+    write(&cluster, leader, "a", 0..40);
+    let lost = (1..=3).find(|node| *node != leader).unwrap();
+    cluster.caught_up(lost, leader);
+    cluster.kill(lost);
+
+    // The node is started again as it always is, on a directory that is
+    // gone, and on one that is there and empty.
+    cluster.tell_new = false;
+    let data = cluster.data(lost);
+    std::fs::remove_dir_all(&data).unwrap();
+    for (empty, found) in [(false, "does not exist"), (true, "is empty")] {
+        if empty {
+            std::fs::create_dir(&data).unwrap();
+        }
+        let status = cluster
+            .try_start_with(lost, &[])
+            .expect_err("the node started");
+        let said = cluster.logged(lost);
+        assert_eq!(status.code(), Some(1), "{said}");
+        for part in [
+            found,
+            "--cluster-state new",
+            "rejoining a node that lost its data is not supported",
+        ] {
+            assert!(said.contains(part), "'{part}' is not in: {said}");
+        }
+        // It has not made the directory its own.
+        if empty {
+            assert_eq!(names(&data), ["LOCK"]);
+        } else {
+            assert!(!data.exists());
+        }
+    }
+
+    // The other two have every write, and go on.
+    let leader = cluster.leader();
+    check(&cluster, leader, "a", 40);
+    write(&cluster, leader, "b", 0..40);
+}
+
+#[test]
+fn a_node_that_comes_back_without_its_log_stops_and_the_others_go_on() {
+    let Some(mut cluster) = Cluster::started("lost-log", 3) else {
+        return;
+    };
+    let leader = cluster.leader();
+    write(&cluster, leader, "a", 0..40);
+    let lost = (1..=3).find(|node| *node != leader).unwrap();
+    cluster.caught_up(lost, leader);
+    cluster.kill(lost);
+
+    // The directory is emptied, and the node is told that its cluster is
+    // new, which it is not: the leader counts on the entries the node had
+    // acknowledged. Each time it is started it stops when it hears of
+    // them, with a message and not with a failure of the library.
+    for _ in 0..2 {
+        std::fs::remove_dir_all(cluster.data(lost)).unwrap();
+        let status = match cluster.try_start_with(lost, &["--cluster-state", "new"]) {
+            Ok(true) => cluster.exited(lost),
+            Ok(false) => return,
+            Err(status) => status,
+        };
+        stopped_for_lost_entries(&cluster, lost, status);
+    }
+
+    // The other two are not disturbed for longer than an election takes.
+    let leader = cluster.leader();
+    check(&cluster, leader, "a", 40);
+    write(&cluster, leader, "b", 0..40);
+}
+
+#[test]
+fn a_node_started_on_an_older_copy_of_its_data_directory_stops() {
+    // Log files of a size that is copied quickly.
+    const SMALL: [&str; 2] = ["--raft-snapshot-bytes", "4194304"];
+    let mut cluster = Cluster::new("older-copy", 3);
+    if !(1..=3).all(|node| cluster.start_with(node, &SMALL)) {
+        return;
+    }
+    let leader = cluster.leader();
+    write(&cluster, leader, "a", 0..40);
+    let lost = (1..=3).find(|node| *node != leader).unwrap();
+    cluster.caught_up(lost, leader);
+
+    // A copy of the directory of a node that is stopped, as a backup
+    // holds it.
+    cluster.kill(lost);
+    let copy = cluster.dirs[lost as usize - 1].path().join("copy");
+    copy_dir(&cluster.data(lost), &copy);
+    assert!(cluster.start_with(lost, &SMALL));
+    let leader = cluster.leader();
+    write(&cluster, leader, "b", 0..40);
+    cluster.caught_up(lost, leader);
+    cluster.kill(lost);
+
+    // The copy is put back. Nothing at the start tells it from the
+    // directory the node had; the leader does.
+    std::fs::remove_dir_all(cluster.data(lost)).unwrap();
+    std::fs::rename(&copy, cluster.data(lost)).unwrap();
+    let status = match cluster.try_start_with(lost, &SMALL) {
+        Ok(true) => cluster.exited(lost),
+        Ok(false) => return,
+        Err(status) => status,
+    };
+    stopped_for_lost_entries(&cluster, lost, status);
+
+    let leader = cluster.leader();
+    for name in ["a", "b"] {
+        check(&cluster, leader, name, 40);
+    }
+    write(&cluster, leader, "c", 0..40);
+}
+
+#[test]
+fn a_write_on_a_leader_that_lost_the_other_nodes_is_not_left_waiting() {
+    let Some(cluster) = Cluster::started("cut-off", 3) else {
+        return;
+    };
+    let leader = cluster.leader();
+    write(&cluster, leader, "a", 0..20);
+    let others: Vec<u64> = (1..=3).filter(|node| *node != leader).collect();
+    let mut writer = cluster.client(leader);
+    let mut reader = cluster.client(leader);
+
+    // The other two stand still: nothing of theirs reaches the leader, and
+    // the leader cannot know that. It takes the write and the read.
+    for node in &others {
+        cluster.signal(*node, libc::SIGSTOP);
+    }
+    let began = Instant::now();
+    let set = request(&[b"SET".as_slice(), b"cut:1", b"x"]);
+    writer.stream.write_all(&set).unwrap();
+    let get = request(&[b"GET".as_slice(), b"a:1"]);
+    reader.stream.write_all(&get).unwrap();
+
+    // The read did not happen, and says so.
+    match reader.reply() {
+        Ok(Reply::Error(error)) if error.starts_with("TRYAGAIN") => {}
+        other => panic!("the read: {other:?} after {:?}", began.elapsed()),
+    }
+    // The write is in the log of the leader and may still be committed:
+    // it is not answered, with an error or otherwise, and the connection
+    // is closed. Within a few election timeouts, not when the others are
+    // back: they are not.
+    match writer.reply() {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ) => {}
+        other => panic!("the write: {other:?} after {:?}", began.elapsed()),
+    }
+    // A write that arrives now is known not to be in the log.
+    let mut c = cluster.client(leader);
+    match c.call(&["SET", "cut:2", "x"]) {
+        Reply::Error(error) if error.starts_with("TRYAGAIN") => {}
+        other => panic!("a later write: {other:?}"),
+    }
+
+    // The others go on. Whether the write is there is for them to say;
+    // either answer is in order.
+    for node in &others {
+        cluster.signal(*node, libc::SIGCONT);
+    }
+    let leader = cluster.leader();
+    let mut c = cluster.client(leader);
+    let value = c.call(&["GET", "cut:1"]);
+    assert!(
+        value == Reply::Bulk(None) || value == Reply::Bulk(Some("x".to_owned())),
+        "{value:?}"
+    );
+    assert_eq!(c.call(&["GET", "cut:2"]), Reply::Bulk(None));
+    write(&cluster, leader, "b", 0..20);
+}
+
+#[test]
+fn a_node_with_another_memory_limit_joins_with_a_warning() {
+    let mut cluster = Cluster::new("memory-differs", 3);
+    let limit = ["--max-memory", "67108864"];
+    if !(cluster.start(1) && cluster.start(2) && cluster.start_with(3, &limit)) {
+        return;
+    }
+    let leader = cluster.leader();
+    write(&cluster, leader, "a", 0..20);
+    cluster.caught_up(3, leader);
+
+    // Each of the other nodes names both limits, and node 3 names each of
+    // them, once and not once per thread.
+    let theirs = "node 3 runs with --max-memory 67108864, this node with --max-memory 0 \
+                  (no limit)";
+    for node in [1, 2] {
+        eventually("no warning about the limit of node 3", || {
+            cluster.logged(node).contains(theirs)
+        });
+        assert_eq!(cluster.info(node, "max_memory"), "0");
+        assert_eq!(cluster.info(node, "node_3_max_memory"), "67108864");
+        assert_eq!(cluster.info(node, "max_memory_mismatches"), "1");
+    }
+    for node in [1, 2] {
+        let ours = format!(
+            "node {node} runs with --max-memory 0 (no limit), this node with --max-memory \
+             67108864"
+        );
+        eventually("no warning on node 3", || cluster.logged(3).contains(&ours));
+        assert_eq!(cluster.info(3, &format!("node_{node}_max_memory")), "0");
+    }
+    assert_eq!(cluster.info(3, "max_memory"), "67108864");
+    assert_eq!(cluster.info(3, "max_memory_mismatches"), "2");
+    // Every thread of every node is connected by now.
+    for node in 1..=3 {
+        eventually("a thread is not connected", || {
+            (0..THREADS).all(|shard| cluster.shard(node, shard, "peers_connected") == 2)
+        });
+    }
+    for node in [1, 2] {
+        assert_eq!(cluster.logged(node).matches(theirs).count(), 1);
+    }
+    assert_eq!(
+        cluster
+            .logged(3)
+            .matches("Give every node the same")
+            .count(),
+        2
+    );
 }

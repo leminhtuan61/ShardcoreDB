@@ -87,6 +87,17 @@ pub fn node_args(data_dir: &Path) -> Vec<String> {
     .to_vec()
 }
 
+/// What a node of a cluster of several is told at its first start and at
+/// no other: that the cluster is new, if its data directory `data_dir` is
+/// not a node's yet.
+pub fn first_start_args(data_dir: &Path) -> &'static [&'static str] {
+    if data_dir.join("node.meta").exists() {
+        &[]
+    } else {
+        &["--cluster-state", "new"]
+    }
+}
+
 pub struct Server {
     child: Child,
     pub addr: SocketAddr,
@@ -267,6 +278,11 @@ impl Server {
         // child, which has not been waited for, so the id is still its own.
         let sent = unsafe { libc::kill(self.child.id() as i32, signal) };
         assert_eq!(sent, 0, "signal the server");
+    }
+
+    /// The process id of the server.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// `true` if the server says that every shard of it is ready (`ready`

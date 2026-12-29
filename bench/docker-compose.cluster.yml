@@ -78,6 +78,10 @@ services:
       - &peers "1=${SERVER_ADDR:-127.0.0.1}:7483,2=${SERVER_ADDR:-127.0.0.1}:7783,3=${SERVER_ADDR:-127.0.0.1}:8083"
       - --data-dir
       - /data
+      # Every start is the first of a new cluster: the data directory is a
+      # tmpfs of the container, empty whenever the container starts.
+      - --cluster-state
+      - new
       - --wal-sync
       - "${SHARDCOREDB_WAL_SYNC:-always}"
       - --raft-snapshot-bytes
@@ -104,6 +108,8 @@ services:
       - *peers
       - --data-dir
       - /data
+      - --cluster-state
+      - new
       - --wal-sync
       - "${SHARDCOREDB_WAL_SYNC:-always}"
       - --raft-snapshot-bytes
@@ -130,6 +136,8 @@ services:
       - *peers
       - --data-dir
       - /data
+      - --cluster-state
+      - new
       - --wal-sync
       - "${SHARDCOREDB_WAL_SYNC:-always}"
       - --raft-snapshot-bytes

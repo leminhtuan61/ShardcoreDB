@@ -11,6 +11,7 @@
 //! decides anything.
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use shardcoredb_replication::node::NodeView;
@@ -93,6 +94,27 @@ pub struct NodeStatus {
     /// server started.
     matched: AtomicBool,
     slots: Box<[Slot]>,
+    /// The memory limit of this node (`--max-memory`; 0 for none), and of
+    /// every other node once a handshake of it was accepted.
+    max_memory: u64,
+    memory: Box<[PeerMemory]>,
+    /// The data directory, if this start has written its `node.meta`.
+    new_directory: Option<PathBuf>,
+}
+
+/// What another node said its memory limit is.
+#[derive(Debug)]
+struct PeerMemory {
+    node: u64,
+    known: AtomicBool,
+    limit: AtomicU64,
+}
+
+fn limit(max_memory: u64) -> String {
+    match max_memory {
+        0 => "--max-memory 0 (no limit)".to_owned(),
+        bytes => format!("--max-memory {bytes}"),
+    }
 }
 
 impl NodeStatus {
@@ -105,7 +127,57 @@ impl NodeStatus {
             nodes,
             matched: AtomicBool::new(false),
             slots: (0..shards).map(|_| Slot::default()).collect(),
+            max_memory: 0,
+            memory: Box::default(),
+            new_directory: None,
         }
+    }
+
+    /// With the memory limit of this node, and the ids of the other nodes,
+    /// whose limits are learned from their handshakes.
+    pub fn with_memory(mut self, max_memory: u64, others: &[u64]) -> Self {
+        self.max_memory = max_memory;
+        let unknown = |node: &u64| PeerMemory {
+            node: *node,
+            known: AtomicBool::new(false),
+            limit: AtomicU64::new(0),
+        };
+        self.memory = others.iter().map(unknown).collect();
+        self
+    }
+
+    /// With the data directory, for a start that has written its
+    /// `node.meta`: the first start of the node.
+    pub fn with_new_directory(mut self, dir: &Path) -> Self {
+        self.new_directory = Some(dir.to_owned());
+        self
+    }
+
+    /// The data directory if this start is the first on it.
+    pub fn new_directory(&self) -> Option<&Path> {
+        self.new_directory.as_deref()
+    }
+
+    /// Node `node` said in its handshake that its memory limit is
+    /// `theirs`. Returns what to tell the operator if that is not the
+    /// limit of this node, the first time the node says so. Nodes with
+    /// different limits replicate all the same: the leader decides which
+    /// writes are refused, and every node stores what the log holds.
+    pub fn memory_of(&self, node: u64, theirs: u64) -> Option<String> {
+        let peer = self.memory.iter().find(|peer| peer.node == node)?;
+        let before = peer.limit.swap(theirs, Ordering::Relaxed);
+        let known = peer.known.swap(true, Ordering::Relaxed);
+        if theirs == self.max_memory || (known && before == theirs) {
+            return None;
+        }
+        Some(format!(
+            "node {node} runs with {}, this node with {}: writes are refused with -OOM by \
+             the limit of the node that leads, so the limit of the cluster changes with its \
+             leader, and a node stores what the log holds beyond its own limit. Give every \
+             node the same --max-memory",
+            limit(theirs),
+            limit(self.max_memory)
+        ))
     }
 
     /// The id of this node.
@@ -234,6 +306,18 @@ impl NodeStatus {
         for ((name, _), sum) in counted(&Stats::default()).into_iter().zip(sums) {
             let _ = write!(out, "raft_{name}:{sum}\r\n");
         }
+        // The limit of this node, of every node that has said its own, and
+        // how many of those differ from this node's.
+        let _ = write!(out, "max_memory:{}\r\n", self.max_memory);
+        let mut differ = 0;
+        for peer in &self.memory {
+            if peer.known.load(Ordering::Relaxed) {
+                let theirs = peer.limit.load(Ordering::Relaxed);
+                differ += u32::from(theirs != self.max_memory);
+                let _ = write!(out, "node_{}_max_memory:{theirs}\r\n", peer.node);
+            }
+        }
+        let _ = write!(out, "max_memory_mismatches:{differ}\r\n");
     }
 }
 
@@ -347,7 +431,49 @@ mod tests {
         assert!(lines.contains(&"raft_holds:6"));
         assert!(lines.contains(&"raft_writes_shed:8"));
         assert!(lines.contains(&"raft_frames_refused:0"));
-        assert_eq!(lines.len(), 11 + 1 + COUNTERS + 1);
+        assert_eq!(lines.len(), 11 + 1 + COUNTERS + 2 + 1);
+        assert_eq!(
+            &lines[lines.len() - 3..],
+            ["max_memory:0", "max_memory_mismatches:0", ""]
+        );
         assert!(status.leads() && status.leader() == 2 && status.matched());
+    }
+
+    #[test]
+    fn a_node_with_another_memory_limit_is_named_once_and_shown() {
+        let status = NodeStatus::new(2, 3, 1).with_memory(64 << 20, &[1, 3]);
+        // The same limit, and a node that is not of the cluster.
+        assert_eq!(status.memory_of(1, 64 << 20), None);
+        assert_eq!(status.memory_of(9, 1), None);
+        let warning = status.memory_of(3, 0).expect("the limits differ");
+        for part in [
+            "node 3 runs with --max-memory 0 (no limit)",
+            "this node with --max-memory 67108864",
+        ] {
+            assert!(warning.contains(part), "{warning}");
+        }
+        // Once: every thread of the node hears the same.
+        assert_eq!(status.memory_of(3, 0), None);
+        // Again when the node comes back with yet another limit.
+        let warning = status.memory_of(3, 32 << 20).expect("another limit");
+        assert!(warning.contains("node 3 runs with --max-memory 33554432"));
+
+        let mut text = String::new();
+        status.info_section(&mut text);
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        let from = lines.iter().position(|line| *line == "max_memory:67108864");
+        assert_eq!(
+            &lines[from.expect("the limit of this node")..],
+            [
+                "max_memory:67108864",
+                "node_1_max_memory:67108864",
+                "node_3_max_memory:33554432",
+                "max_memory_mismatches:1",
+                ""
+            ]
+        );
+        assert_eq!(status.new_directory(), None);
+        let status = status.with_new_directory(Path::new("/data/n2"));
+        assert_eq!(status.new_directory(), Some(Path::new("/data/n2")));
     }
 }

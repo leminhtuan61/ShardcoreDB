@@ -18,6 +18,16 @@
 //! more nodes than this one in the list, each thread also listens for the
 //! same thread of the other nodes, and the threads share what the node
 //! knows of itself ([`NodeStatus`](crate::cluster::NodeStatus)).
+//!
+//! Such a server holds a lock on its data directory for as long as it
+//! runs, taken before anything in the directory is read. And it creates
+//! and writes nothing there (but the lock file of a directory that exists)
+//! before everything that this process can check has been checked: every
+//! option, the `node.meta` of the directory, the ports for clients and for
+//! the other nodes, the addresses of the other nodes, and that a thread
+//! can set up its io_uring and its buffers. What only another node can
+//! say, that this node is set up differently from the cluster, comes after
+//! the start.
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -249,6 +259,10 @@ pub struct Server {
     addr: SocketAddr,
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<io::Result<()>>>,
+    /// The lock on the data directory of a replicated server, held until
+    /// the server is dropped, behind its threads.
+    #[cfg(feature = "replication")]
+    _data_dir: Option<crate::cluster::DirLock>,
 }
 
 impl Server {
@@ -298,7 +312,7 @@ impl Server {
         }
 
         #[cfg(feature = "replication")]
-        let mut view = None;
+        let mut claim = None;
         #[cfg(not(feature = "replication"))]
         if config.replication.is_some() {
             return Err(StartError::InvalidConfig(crate::cluster::NOT_BUILT));
@@ -317,34 +331,30 @@ impl Server {
             if let Some(warning) = replication.warning() {
                 eprintln!("shardcoredb: {warning}");
             }
-            // Reads the data directory and writes nothing.
-            let meta = replication
-                .prepare(threads, config.addr)
-                .map_err(StartError::Replication)?;
-            match replication.wal_sync {
-                crate::cluster::WalSync::Always => {}
-                crate::cluster::WalSync::Never => eprintln!(
+            if let crate::cluster::WalSync::Interval(_) = replication.wal_sync {
+                return Err(StartError::InvalidConfig(
+                    "--wal-sync: 'interval' is not available yet. Use 'always' (the log is \
+                     synced before a write is answered) or 'never' (it is left to the \
+                     operating system); 'interval' is refused rather than run as one of \
+                     them under its name",
+                ));
+            }
+            // What a thread would only find out with the directory written.
+            Worker::check(config)?;
+            // Locks the data directory if there is one, reads it, and
+            // writes nothing else.
+            claim = Some(
+                replication
+                    .prepare(threads, config.addr)
+                    .map_err(StartError::Replication)?,
+            );
+            if replication.wal_sync == crate::cluster::WalSync::Never {
+                eprintln!(
                     "shardcoredb: --wal-sync never: a write is answered when it is written to \
                      the log, not when it is synced. Writes that were answered can be lost if \
                      the machine loses power or crashes"
-                ),
-                crate::cluster::WalSync::Interval(_) => {
-                    return Err(StartError::InvalidConfig(
-                        "--wal-sync: 'interval' is not available yet. Use 'always' (the log is \
-                         synced before a write is answered) or 'never' (it is left to the \
-                         operating system); 'interval' is refused rather than run as one of \
-                         them under its name",
-                    ));
-                }
+                );
             }
-            // From here on the directory is this node's.
-            meta.open(&replication.data_dir)
-                .map_err(StartError::Replication)?;
-            view = Some(Arc::new(crate::cluster::NodeStatus::new(
-                replication.node_id,
-                replication.peers.len(),
-                threads as u32,
-            )));
         }
 
         // Before anything else is set up: a snapshot that cannot be read is
@@ -365,6 +375,52 @@ impl Server {
 
         let listeners = bind(config.addr, threads).map_err(StartError::Bind)?;
         let addr = listeners[0].local_addr().map_err(StartError::Bind)?;
+
+        // The ports for the other nodes, and their addresses; then, with
+        // nothing left that this process can find wrong, the directory is
+        // made this node's.
+        #[cfg(feature = "replication")]
+        let mut peer_listeners = Vec::new();
+        #[cfg(feature = "replication")]
+        let mut view = None;
+        #[cfg(feature = "replication")]
+        let mut data_dir = None;
+        #[cfg(feature = "replication")]
+        if let (Some(replication), Some(claim)) = (&config.replication, claim) {
+            let others: Vec<u64> = (replication.peers.iter().map(|peer| peer.id))
+                .filter(|id| *id != replication.node_id)
+                .collect();
+            if let (false, Some(this)) = (others.is_empty(), replication.this_node()) {
+                let unreachable =
+                    |error: &dyn std::fmt::Display| StartError::Peers(error.to_string());
+                for thread in 0..threads {
+                    let listener = crate::peer::listen(config.addr.ip(), this.port, thread)
+                        .map_err(|error| unreachable(&error))?;
+                    peer_listeners.push(listener);
+                }
+                crate::peer::remotes(replication, 0).map_err(|error| {
+                    unreachable(&format!("cannot find the other nodes of --peers: {error}"))
+                })?;
+            }
+            let first_start = claim.first_start();
+            data_dir = Some(
+                claim
+                    .open(&replication.data_dir)
+                    .map_err(StartError::Replication)?,
+            );
+            let mut status = crate::cluster::NodeStatus::new(
+                replication.node_id,
+                replication.peers.len(),
+                threads as u32,
+            )
+            .with_memory(config.max_memory as u64, &others);
+            if first_start {
+                status = status.with_new_directory(&replication.data_dir);
+            }
+            view = Some(Arc::new(status));
+        }
+        #[cfg(feature = "replication")]
+        let mut peer_listeners = peer_listeners.into_iter();
         let mut state = ServerState::new(
             addr.port(),
             snapshot_dir.is_some() || config.replication.is_some(),
@@ -408,6 +464,8 @@ impl Server {
             addr,
             shared: Arc::clone(&shared),
             workers: Vec::with_capacity(threads),
+            #[cfg(feature = "replication")]
+            _data_dir: data_dir,
         };
         let (ready_tx, ready_rx) = mpsc::channel();
         let setups = listeners.into_iter().zip(inboxes).zip(outboxes).enumerate();
@@ -423,6 +481,8 @@ impl Server {
                 manifest: manifest.clone(),
                 #[cfg(feature = "replication")]
                 view: view.clone(),
+                #[cfg(feature = "replication")]
+                peer_listener: peer_listeners.next(),
             };
             let core = (config.pin && !cores.is_empty()).then(|| cores[id % cores.len()]);
             let config = config.clone();

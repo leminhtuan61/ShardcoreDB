@@ -370,6 +370,16 @@ impl Node {
         self.settle();
         self.replies()
     }
+
+    /// Sends a request that the node carries out in part: it has no
+    /// reply, and its connection is to be closed. The node goes on with a
+    /// new connection.
+    #[track_caller]
+    fn call_cut_off(&mut self, argv: &[&[u8]]) {
+        assert_eq!(self.call(argv), "");
+        assert!(self.replies.is_aborted());
+        self.replies = ReplyQueue::new();
+    }
 }
 
 fn engine(limit: usize) -> Engine {
@@ -751,7 +761,9 @@ fn writes_on_their_way_count_against_the_room() {
 }
 
 /// The parts of a command on keys of several shards, and a command that
-/// another thread received, are refused like any other write.
+/// another thread received, are refused like any other write. A command
+/// of which one shard refused its part and another stored its own is not
+/// answered with the error, which would say that nothing was stored.
 #[test]
 fn a_full_shard_refuses_its_part_of_a_command_and_what_other_threads_send() {
     const LIMIT: usize = 8 * MIB;
@@ -764,11 +776,10 @@ fn a_full_shard_refuses_its_part_of_a_command_and_what_other_threads_send() {
     let stored = fill_up(&mut node, &there);
     let logged = node.threads[1].log.len();
     assert_eq!(node.call(&[b"INCR", &there[stored + 1]]), OOM);
-    // Its part of an `MSET` is refused, and that is the reply; the part
-    // of the shard that has room is stored, as on a server that is not
-    // replicated.
+    // Its part of an `MSET` is refused, and the part of the shard that
+    // has room is stored: no reply is true.
     let (near, far) = (&here[0], &there[stored + 2]);
-    assert_eq!(node.call(&[b"MSET", near, &value, far, &value]), OOM);
+    node.call_cut_off(&[b"MSET", near, &value, far, &value]);
     assert_eq!(node.call(&[b"EXISTS", near, far]), ":1\r\n");
     assert_eq!(node.call(&[b"DEL", near, &there[0]]), ":2\r\n");
     assert!(node.threads[1].log.len() > logged);
@@ -777,9 +788,14 @@ fn a_full_shard_refuses_its_part_of_a_command_and_what_other_threads_send() {
     let stored = fill_up(&mut node, &here[1..]) + 1;
     let logged = node.threads[0].log.len();
     let (near, far) = (&here[stored + 2], &there[0]);
-    assert_eq!(node.call(&[b"MSET", near, &value, far, &value]), OOM);
+    node.call_cut_off(&[b"MSET", near, &value, far, &value]);
     assert_eq!(node.call(&[b"MGET", near, far]).len(), 4 + 5 + 1000 + 9);
     assert_eq!(node.threads[0].log.len(), logged);
+    // Both shards are full for the command: nothing is stored, and the
+    // reply says why.
+    let (near, far) = (&here[stored + 3], &there[stored + 3]);
+    assert_eq!(node.call(&[b"MSET", near, &value, far, &value]), OOM);
+    assert_eq!(node.call(&[b"EXISTS", near, far]), ":0\r\n");
     for thread in &node.threads {
         assert_eq!(thread.dispatcher.reserved(), 0);
         assert!(!thread.engine().over_limit());

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -57,9 +58,11 @@ type processNode struct {
 	// How long the server may take to answer after a start.
 	ready time.Duration
 
-	mu     sync.Mutex
-	cmd    *exec.Cmd
-	exited chan struct{}
+	mu  sync.Mutex
+	cmd *exec.Cmd
+	// Whether the server has been started and has answered before.
+	started bool
+	exited  chan struct{}
 }
 
 // newProcessNode prepares a server that is started with the given arguments
@@ -113,7 +116,17 @@ func (n *processNode) Start() error {
 // startOnce starts the server and returns once it has answered PING and is
 // still running a moment later.
 func (n *processNode) startOnce(deadline time.Time) error {
-	cmd := exec.Command(n.bin, n.args...)
+	// A server takes an empty data directory only when it is told that
+	// this is the first start of a new cluster.
+	state := "new"
+	if n.started {
+		state = "existing"
+	}
+	args := make([]string, len(n.args))
+	for i, arg := range n.args {
+		args[i] = strings.ReplaceAll(arg, "{state}", state)
+	}
+	cmd := exec.Command(n.bin, args...)
 	cmd.Stdout = n.log
 	cmd.Stderr = n.log
 	cmd.Env = append(os.Environ(), clockOffsetEnv+"="+n.clock)
@@ -141,6 +154,7 @@ func (n *processNode) startOnce(deadline time.Time) error {
 			case <-time.After(100 * time.Millisecond):
 			}
 			n.cmd, n.exited = cmd, exited
+			n.started = true
 			return nil
 		}
 		if time.Now().After(deadline) {

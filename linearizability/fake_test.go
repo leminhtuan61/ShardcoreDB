@@ -126,6 +126,7 @@ type fakeNode struct {
 func fakeMain(args []string) error {
 	var id, port, threads int
 	var peersArg, dataDir, unsafe string
+	state := "existing"
 	threads = 1
 	for i := 0; i < len(args); i += 2 {
 		if i+1 >= len(args) {
@@ -146,6 +147,11 @@ func fakeMain(args []string) error {
 			peersArg = value
 		case "--data-dir":
 			dataDir = value
+		case "--cluster-state":
+			state = value
+			if state != "new" && state != "existing" {
+				err = fmt.Errorf("unknown state")
+			}
 		case "--unsafe":
 			unsafe = value
 			if unsafe != unsafeAckEarly && unsafe != unsafeStaleRead {
@@ -160,6 +166,14 @@ func fakeMain(args []string) error {
 	}
 	if id < 1 || port == 0 || peersArg == "" || dataDir == "" || threads < 1 {
 		return fmt.Errorf("--node-id, --port, --peers and --data-dir are required")
+	}
+
+	// As the server: an empty directory is taken for a new cluster only,
+	// and a directory that was taken is not the start of one.
+	marker := filepath.Join(dataDir, "node.meta")
+	_, err := os.Stat(marker)
+	if taken := err == nil; taken != (state == "existing") {
+		return fmt.Errorf("--cluster-state %s on a data directory that was taken before: %v", state, taken)
 	}
 
 	n := &fakeNode{
@@ -219,6 +233,11 @@ func fakeMain(args []string) error {
 	}
 	listener, err := net.Listen("tcp", localAddr(port))
 	if err != nil {
+		return err
+	}
+	// The directory is this node's once the node has its ports, not before:
+	// a start that fails on a port that is taken leaves it as it was.
+	if err := os.WriteFile(marker, []byte(strconv.Itoa(id)), 0o644); err != nil {
 		return err
 	}
 	go serveListener(listener, n.serveClient)

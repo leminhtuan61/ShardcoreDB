@@ -147,14 +147,23 @@
 //! | `TooLarge` | `-ERR`: a request this long cannot be replicated |
 //! | `Unknown` | no reply; its connection is closed ([`Body::Abort`]) |
 //!
-//! A multi-key command of which one shard refuses its part gets that
-//! error as its reply, whatever the other shards did ([`Body::Failed`]):
-//! as on a server that is not replicated, the parts are not atomic
-//! together. `DEL` and `MSET` are safe to send again. It rarely comes to
-//! that: before a command is split, the thread looks at what the shards of
-//! the node last said about themselves ([`NodeStatus`]), and if one of the
-//! shards involved is not served here the command is refused as a whole
-//! and no shard is handed anything.
+//! The parts of a multi-key command are not atomic together, as on a
+//! server that is not replicated, but its reply must not say what is not
+//! so, and every one of these errors says that nothing was done:
+//!
+//! * Before a command is split, the thread looks at what the shards of the
+//!   node last said about themselves ([`NodeStatus`]). If one of the shards
+//!   involved is not served here, the command is refused as a whole and no
+//!   shard is handed anything.
+//! * A shard can still stop serving between that look and its part. A read
+//!   (`MGET`, `EXISTS`) of which one shard refuses its part gets that error
+//!   as its reply ([`Body::Failed`]). So does a write (`DEL`, `MSET`) of
+//!   which every part was refused. A write of which one part was refused
+//!   and another carried out, or of which the outcome of a part is not
+//!   known, gets no reply and its connection is closed, like any write
+//!   whose outcome is unknown ([`ReplyQueue::count_logged`],
+//!   [`ReplyQueue::status_logged`]). `DEL` and `MSET` are safe to send
+//!   again.
 //!
 //! # What a client is told about the node
 //!
@@ -266,7 +275,8 @@ pub struct Waiting {
 /// Why a replicated shard cannot go on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
-    /// A committed entry of the log does not read.
+    /// A committed entry of the log does not read, or the log has lost
+    /// entries that this node had acknowledged.
     Log(Fatal),
     /// A write of the log could not be stored: there is no memory to be
     /// had, even beyond the limit.
@@ -286,6 +296,14 @@ impl std::fmt::Display for Stop {
 }
 
 impl std::error::Error for Stop {}
+
+impl Stop {
+    /// `true` if the member found that it has lost entries of its log that
+    /// it had acknowledged.
+    pub fn lost_entries(&self) -> bool {
+        matches!(self, Self::Log(Fatal::Behind(_)))
+    }
+}
 
 impl Waiting {
     fn new(from: u16, ticket: Ticket) -> Self {
@@ -952,10 +970,13 @@ impl<S: ServerStore> Dispatcher<S> {
         }
 
         let keys = self.owners.len();
+        // A write that one shard refuses after another took it has no
+        // reply: the queue closes the connection in its place.
         let slot = match multi {
             Multi::Mget => queue.mget(keys),
-            Multi::Del | Multi::Exists => queue.count(keys),
-            Multi::Mset => queue.status(keys),
+            Multi::Exists => queue.count(keys),
+            Multi::Del => queue.count_logged(keys),
+            Multi::Mset => queue.status_logged(keys),
         };
         let ticket = Ticket { conn, slot };
         for (shard, start) in self.starts.iter_mut().enumerate() {
@@ -1881,6 +1902,20 @@ mod tests {
         node.view.publish(1, state);
         send(&mut dispatcher, &mut queue, &mset);
         assert!(!queue.is_settled() && handed_over(&mut dispatcher));
+
+        // Shard 1 stops serving between that look and its part, which its
+        // thread refuses when this shard has stored its own: the reply
+        // would say that nothing was done. There is none, and the
+        // connection is to be closed.
+        let slot = dispatcher.outgoing_mut(1).ops[0].ticket.slot;
+        while dispatcher.replica().unwrap().queued() > 0 {
+            finish(&mut dispatcher, &mut queue);
+        }
+        assert!(!queue.is_aborted());
+        let error = b"-TRYAGAIN The shard of the key has no leader that serves it right now\r\n";
+        queue.complete(slot, Body::Failed { error, keys: 1 });
+        assert!(queue.is_aborted());
+        assert_eq!(ready(&mut queue), "");
     }
 
     #[test]

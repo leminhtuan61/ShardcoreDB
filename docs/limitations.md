@@ -119,16 +119,16 @@ account, with what was run, is in
 
 - **Off by default.** The server has to be built with the cargo feature `replication`.
 - **Membership is fixed.** No node can be added, removed or replaced. A node must come
-  back with the data directory it had: one started with an emptied directory, or an older
-  copy of it, has been seen to stop with a panic when the leader reaches it. A lost
-  majority cannot be recovered.
+  back with the data directory it had: one with an emptied directory is not started, and
+  one whose log ends before what the leader counts on stops with an error. A data
+  directory must never be put back from a copy: after a change of leader an older copy is
+  not recognised. A lost majority cannot be recovered.
 - **One node serves all clients**, reads included; the others answer `-READONLY` with the
   id of the leader, not its address, or `-TRYAGAIN`. Ordinary client libraries do not
   follow that by themselves.
-- **A write can stay without an answer.** A leader that loses the other nodes while a
-  write waits does not answer it, and keeps the connection open, until it knows what
-  became of the write. Clients need a timeout, and such a write may still take effect
-  later.
+- **A write can stay without an answer.** A leader that loses the majority while a write
+  waits in its log does not answer it and closes the connection, about two election
+  timeouts later at most. Such a write may still take effect later.
 - **Commands with keys on several shards are not atomic**, as without `--peers`, and after
   a change of leader in the middle of one the reply can be an error although some shards
   have done their part.
@@ -136,13 +136,14 @@ account, with what was run, is in
 - **A request longer than 4,128,768 bytes (about 3.9 MiB) is refused** with an error.
 - **`--wal-sync interval:MS` is refused.** With `never`, writes that were answered can be
   lost when a machine crashes or loses power.
-- **`--max-memory` is not compared between nodes.** A node with a smaller limit stores
-  what the log says, beyond its limit.
+- **A node with another `--max-memory` is not refused**, only named in a warning and in
+  `INFO replication`. A node with a smaller limit stores what the log says, beyond its
+  limit.
 - **Expired keys are removed up to a second later** than without `--peers`, and are
   counted by `DBSIZE` until then.
 - **Disk.** Every shard reserves its log file in steps of `--raft-snapshot-bytes`: 64 MiB
   per thread with the default, from the first start. A node whose disk is full stops.
-  Nothing locks a data directory against a second server.
+  A data directory is locked with `flock`, which a network file system may not honour.
 - **No authentication or encryption between nodes.**
 - **Not verified:** power loss; real disks; x86-64; nodes on more than one host; clocks
   that differ between nodes; `--max-memory` that differs between nodes; client libraries
