@@ -33,6 +33,8 @@
 //! - `persist` (Linux only): a thread's shard together with its io_uring,
 //!   and the writing of snapshot files through it.
 //! - `sys` (Linux only): the few system calls made directly.
+//! - `walfile` (Linux only, with the feature `replication`): the write-ahead
+//!   log files of a replicated shard, written through the thread's io_uring.
 //!
 //! Request parsing and reply encoding come from `shardcoredb-resp`, the rings
 //! from `shardcoredb-spsc`, and each shard is a
@@ -61,5 +63,7 @@ pub mod shardsnap;
 pub mod snapshot;
 #[cfg(target_os = "linux")]
 mod sys;
+#[cfg(all(target_os = "linux", feature = "replication"))]
+mod walfile;
 #[cfg(target_os = "linux")]
 mod worker;

@@ -44,6 +44,11 @@ pub(crate) enum Step {
     /// the job's position at its start.
     #[cfg_attr(not(test), allow(dead_code))]
     Open(CString),
+    /// Opens an existing file for writing, without emptying it, and makes
+    /// it the job's file, with the job's position at this offset: the next
+    /// write goes there.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Reopen(CString, u64),
     /// Reserves disk space for this many bytes from the start of the job's
     /// file, and makes the file at least that long: `fallocate` with mode 0.
     /// Writes into the reserved range then change neither the length of the
@@ -135,9 +140,10 @@ impl Job {
             .sum()
     }
 
-    /// The request for the next step, if one can be started now. The step
-    /// becomes `current`.
-    fn next_entry(&mut self, dir: RawFd) -> Option<squeue::Entry> {
+    /// The request for the next step, if one can be started now, without a
+    /// `user_data`. The step becomes `current`. The rule of
+    /// [`JobTable::next_entry`] applies to a request taken here as well.
+    pub fn next_entry(&mut self, dir: RawFd) -> Option<squeue::Entry> {
         if self.current.is_some() || self.error.is_some() {
             return None;
         }
@@ -151,6 +157,9 @@ impl Job {
                 .build(),
             (Step::Open(name), _) => opcode::OpenAt::new(dir, name.as_ptr())
                 .flags(libc::O_RDONLY | libc::O_CLOEXEC)
+                .build(),
+            (Step::Reopen(name, _), _) => opcode::OpenAt::new(dir, name.as_ptr())
+                .flags(libc::O_WRONLY | libc::O_CLOEXEC)
                 .build(),
             (Step::Fallocate(len), Some(file)) => opcode::Fallocate::new(file, *len).build(),
             (Step::Write(buffer), Some(file)) => {
@@ -216,8 +225,10 @@ impl Job {
         self.error.get_or_insert(error);
     }
 
-    /// Handles the completion of the current step.
-    fn complete(&mut self, result: i32) -> Option<Finished> {
+    /// Handles the completion of the current step. A write, a read or a
+    /// sync that was interrupted (`EINTR`, `EAGAIN`) is started again; any
+    /// other error fails the job.
+    pub fn complete(&mut self, result: i32) -> Option<Finished> {
         let step = self.current.take()?;
         let error = || io::Error::from_raw_os_error(-result);
         let interrupted = matches!(-result, libc::EINTR | libc::EAGAIN);
@@ -283,7 +294,17 @@ impl Job {
                 self.file = Some(unsafe { File::from_raw_fd(result) });
                 self.offset = 0;
             }
+            Step::Reopen(_, offset) if result >= 0 => {
+                // SAFETY: as above.
+                self.file = Some(unsafe { File::from_raw_fd(result) });
+                self.offset = offset;
+            }
             Step::Remove(_) => {}
+            Step::Sync | Step::SyncData | Step::SyncDir if interrupted => {
+                // Nothing was promised yet; ask again.
+                self.steps.push_front(step);
+                return None;
+            }
             _ if result < 0 => {
                 self.fail(error());
                 return None;
@@ -407,6 +428,7 @@ mod tests {
             log.push(match step {
                 Step::Create(name) => format!("create {}", name.to_str().unwrap()),
                 Step::Open(name) => format!("open {}", name.to_str().unwrap()),
+                Step::Reopen(name, at) => format!("reopen {} at {at}", name.to_str().unwrap()),
                 Step::Fallocate(len) => format!("fallocate {len}"),
                 Step::Write(_) => format!("write {rest} at {offset} -> {result}"),
                 Step::Read(..) => format!("read {rest} at {offset} -> {result}"),
@@ -428,13 +450,20 @@ mod tests {
                     byte.write(7);
                 }
             }
-            if matches!(step, Step::Create(_) | Step::Open(_)) && result >= 0 {
+            let opens = match step {
+                Step::Create(_) | Step::Open(_) => Some(0),
+                Step::Reopen(_, offset) => Some(*offset),
+                _ => None,
+            };
+            if let Some(offset) = opens
+                && result >= 0
+            {
                 // Stand in for the descriptor the kernel would return: a
                 // real one, because the job owns and closes it.
                 let file = File::open("/dev/null").unwrap();
                 job.current = None;
                 job.file = Some(file);
-                job.offset = 0;
+                job.offset = offset;
                 job.done += 1;
             } else {
                 finished.extend(job.complete(result));
@@ -604,6 +633,65 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_reopened_file_is_written_from_the_offset_given() {
+        let mut job = job(vec![
+            Step::Reopen(c_name("log"), 700),
+            Step::Write(vec![1; 30]),
+            Step::Write(vec![2; 20]),
+        ]);
+        let (log, _) = run(&mut job, |_, rest| rest as i32);
+        assert_eq!(
+            log,
+            [
+                "reopen log at 700",
+                "write 30 at 700 -> 30",
+                "write 20 at 730 -> 20"
+            ]
+        );
+        assert!(job.is_idle() && job.error.is_none());
+        assert_eq!((job.offset, job.done), (750, 3));
+        // A file that cannot be opened fails the job.
+        let mut job = self::job(vec![
+            Step::Reopen(c_name("log"), 700),
+            Step::Write(vec![1; 30]),
+        ]);
+        let (log, _) = run(&mut job, |_, _| -libc::ENOENT);
+        assert_eq!(log.len(), 1);
+        assert_eq!(os_error(&job), Some(libc::ENOENT));
+    }
+
+    #[test]
+    fn an_interrupted_sync_is_asked_for_again() {
+        let mut job = job(vec![
+            Step::Create(c_name("f")),
+            Step::Write(vec![1; 10]),
+            Step::SyncData,
+            Step::Sync,
+            Step::SyncDir,
+        ]);
+        let mut calls = 0;
+        let (log, _) = run(&mut job, |step, rest| {
+            calls += 1;
+            match step {
+                Step::Sync | Step::SyncData | Step::SyncDir if calls % 2 == 1 => {
+                    if calls % 4 == 1 {
+                        -libc::EINTR
+                    } else {
+                        -libc::EAGAIN
+                    }
+                }
+                _ => rest as i32,
+            }
+        });
+        assert_eq!(
+            log[2..],
+            ["syncdata", "syncdata", "sync", "sync", "syncdir", "syncdir"]
+        );
+        assert!(job.is_idle() && job.error.is_none());
+        assert_eq!(job.done, 5);
     }
 
     #[test]
@@ -1080,5 +1168,29 @@ mod tests {
         assert!(finished[0].is_empty() && finished[2].is_empty());
         assert!(matches!(finished[1][..], [Finished::Written(_)]));
         assert!(dir.path.join("a").exists() && dir.path.join("b").exists());
+    }
+
+    #[test]
+    fn a_reopened_real_file_keeps_what_it_held() {
+        let dir = TestDir::new("reopen-write");
+        fs::write(dir.path.join("log"), written(3, 1000)).unwrap();
+        let mut jobs = JobTable::<1>::new();
+        jobs.set(
+            0,
+            job(vec![
+                Step::Reopen(c_name("log"), 400),
+                Step::Fallocate(4096),
+                Step::Write(vec![0xAB; 100]),
+                Step::SyncData,
+            ]),
+        );
+        drive(&dir, &mut jobs);
+        assert!(jobs[0].error.is_none(), "{:?}", jobs[0].error);
+        let bytes = fs::read(dir.path.join("log")).unwrap();
+        assert_eq!(bytes.len(), 4096);
+        assert_eq!(bytes[..400], written(3, 1000)[..400]);
+        assert_eq!(bytes[400..500], [0xAB; 100]);
+        assert_eq!(bytes[500..1000], written(3, 1000)[500..]);
+        assert!(bytes[1000..].iter().all(|&byte| byte == 0));
     }
 }
