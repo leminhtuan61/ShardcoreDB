@@ -78,8 +78,8 @@ impl Totals {
 fn verify(engine: &Engine, model: &HashMapStore, keys: &[Vec<u8>], now: u64, context: &str) {
     for key in keys {
         assert_eq!(
-            engine.peek(key, now),
-            model.peek(key, now),
+            engine.peek_entry(key, now),
+            model.peek_entry(key, now),
             "{context}: key {:?}",
             &key[key.len() - 3..]
         );
@@ -175,7 +175,7 @@ fn run(
                 // An overwrite that keeps the size of the item, like a
                 // counter that keeps its number of digits: it must be done
                 // in place, so the log is byte for byte as large as before.
-                let old = model.peek(key, now).map(|(value, deadline)| {
+                let old = model.peek_entry(key, now).map(|(value, deadline)| {
                     (
                         value.len(),
                         item_size(key.len(), value.len(), deadline.is_some()),
@@ -209,7 +209,7 @@ fn run(
                 // A deadline that replaces a deadline is written in place
                 // too.
                 let in_place = matches!(expiry, SetExpiry::At(_))
-                    && matches!(model.peek(key, now), Some((_, Some(_))))
+                    && matches!(model.peek_entry(key, now), Some((_, Some(_))))
                     && taking.is_none();
                 let before = (engine.log_stats(), engine.memory_usage());
                 assert_eq!(

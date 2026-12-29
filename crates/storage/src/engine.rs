@@ -7,8 +7,8 @@ use crate::item::{self, Item};
 use crate::log::{ALLOC_OVERHEAD, DEFAULT_SEGMENT_SIZE, ItemRef, Log, LogStats, Target};
 use crate::snapshot::encode_record;
 use crate::{
-    KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
-    check_lengths, is_expired,
+    ApplyError, KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError,
+    Sweep, check_lengths, is_expired,
 };
 
 /// A scratch buffer larger than this is not kept between operations.
@@ -18,6 +18,11 @@ const MAX_SCRATCH: usize = 64 * 1024;
 /// its budget: the work per entry (hashing the key, probing the index) does
 /// not shrink with the entry.
 const CLEAN_ENTRY_COST: usize = 64;
+
+/// Bytes of the log one cleaner step looks at when an
+/// [`apply_set`](Engine::apply_set) or
+/// [`apply_set_expiry`](Engine::apply_set_expiry) has found the log full.
+const APPLY_ROOM_STEP: usize = 64 * 1024;
 
 /// The storage engine of one shard.
 ///
@@ -852,6 +857,317 @@ impl ShardStore for Engine {
     }
 }
 
+/// Reads that remove nothing, writes that are not refused for the memory
+/// limit, and the estimate that goes with them: see
+/// [*Replicated apply*](crate#replicated-apply).
+impl Engine {
+    /// The value of `key`, or `None` if it is missing or expired at
+    /// `now_ms`, like [`get`](ShardStore::get), but without removing
+    /// anything: an expired key reads as missing and stays where it is,
+    /// for [`sweep`](ShardStore::sweep), [`clean`](Self::clean) or a write
+    /// to find. Nothing else changes either, which is why this takes
+    /// `&self`; a snapshot in progress is not affected.
+    ///
+    /// This is the read for a shard whose contents must be a function of
+    /// the writes applied to it alone; see
+    /// [*Replicated apply*](crate#replicated-apply). The
+    /// [prefetch hints](ShardStore::prefetch_index) serve it as they serve
+    /// `get`.
+    ///
+    /// ```
+    /// use shardcoredb_storage::{Engine, SetOptions, ShardStore};
+    ///
+    /// let mut shard = Engine::new();
+    /// shard.set(b"k", b"v", SetOptions::new().expire_at(10), 0).unwrap();
+    /// assert_eq!(shard.peek(b"k", 11), None);
+    /// // The key is still there for an operation with an earlier time.
+    /// assert_eq!(shard.len(), 1);
+    /// assert_eq!(shard.peek(b"k", 10), Some(&b"v"[..]));
+    /// ```
+    pub fn peek(&self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
+        Some(self.live_item(key, now_ms)?.value())
+    }
+
+    /// Reports whether `key` exists at `now_ms` and, if so, when it
+    /// expires, like [`expiry`](ShardStore::expiry), but without removing
+    /// anything; see [`peek`](Self::peek).
+    pub fn peek_expiry(&self, key: &[u8], now_ms: u64) -> KeyExpiry {
+        match self.live_item(key, now_ms) {
+            None => KeyExpiry::Missing,
+            Some(item) => match item.deadline_ms() {
+                None => KeyExpiry::Never,
+                Some(deadline_ms) => KeyExpiry::At(deadline_ms),
+            },
+        }
+    }
+
+    /// [`set`](ShardStore::set) for a write that must not be refused for
+    /// want of memory, because it has been decided elsewhere that it
+    /// happens: see [*Replicated apply*](crate#replicated-apply).
+    ///
+    /// It stores what `set` would store and returns what `set` would
+    /// return on a shard without a memory limit. Where `set` would fail
+    /// with [`StoreError::OutOfMemory`], this
+    ///
+    /// 1. runs the cleaner, here and now, in steps of 64 KiB of log, until
+    ///    a step has released a segment, and tries again, for as long as
+    ///    the cleaner has something to reclaim
+    ///    ([`room_pending`](Self::room_pending), after a search of the
+    ///    whole log that starts with this write);
+    /// 2. and when there is nothing left to reclaim, stores the item
+    ///    beyond the limit given to
+    ///    [`with_memory_limit`](Self::with_memory_limit): in a segment, or
+    ///    for an item too large for the log a block, that the limit does
+    ///    not allow. [`over_limit`](Self::over_limit) tells.
+    ///
+    /// `relieve` is called before every cleaner step of (1), and not at
+    /// all otherwise. A step removes the expired keys it comes across,
+    /// and each of those can add a record to the buffer of a snapshot in
+    /// progress; a caller that bounds that buffer empties it there. Pass
+    /// `|_| {}` if there is nothing to do.
+    ///
+    /// # Beyond the limit
+    ///
+    /// A shard that holds more than its limit keeps working. Further
+    /// `apply_set` calls go beyond the limit one segment at a time,
+    /// `set` goes on being refused, and the cleaner may itself take a
+    /// segment beyond the limit to copy to, so that it can reclaim what
+    /// dies and bring the shard back under the limit; once it is, the
+    /// limit holds again as if nothing had happened.
+    ///
+    /// # Errors
+    ///
+    /// [`ApplyError::KeyTooLong`] or [`ApplyError::ValueTooLong`], which
+    /// depend on nothing but the arguments, and
+    /// [`ApplyError::Exhausted`] if the item cannot be stored at all: the
+    /// allocator has refused the memory, or the log holds as many
+    /// segments as an item reference can address (512 GiB). Nothing is
+    /// modified in either case, except that an expired `key` may have been
+    /// removed, as by any write.
+    pub fn apply_set(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        options: SetOptions,
+        now_ms: u64,
+        mut relieve: impl FnMut(&mut Self),
+    ) -> Result<SetOutcome, ApplyError> {
+        loop {
+            match self.set(key, value, options, now_ms) {
+                Err(StoreError::OutOfMemory) => {
+                    if !self.apply_room(now_ms, &mut relieve) {
+                        return self
+                            .beyond_limit(|engine| engine.set(key, value, options, now_ms))
+                            .map_err(ApplyError::from_store);
+                    }
+                }
+                result => return result.map_err(ApplyError::from_store),
+            }
+        }
+    }
+
+    /// [`set_expiry`](ShardStore::set_expiry) for a write that must not be
+    /// refused for want of memory: it does what `set_expiry` does, and
+    /// where that would fail with [`StoreError::OutOfMemory`] (adding or
+    /// dropping a deadline writes the item anew) it makes room, or goes
+    /// beyond the limit, exactly as [`apply_set`](Self::apply_set) does.
+    ///
+    /// # Errors
+    ///
+    /// [`ApplyError::Exhausted`], as for [`apply_set`](Self::apply_set).
+    pub fn apply_set_expiry(
+        &mut self,
+        key: &[u8],
+        expiry: SetExpiry,
+        now_ms: u64,
+        mut relieve: impl FnMut(&mut Self),
+    ) -> Result<bool, ApplyError> {
+        loop {
+            match self.set_expiry(key, expiry, now_ms) {
+                Err(StoreError::OutOfMemory) => {
+                    if !self.apply_room(now_ms, &mut relieve) {
+                        return self
+                            .beyond_limit(|engine| engine.set_expiry(key, expiry, now_ms))
+                            .map_err(ApplyError::from_store);
+                    }
+                }
+                result => return result.map_err(ApplyError::from_store),
+            }
+        }
+    }
+
+    /// `true` if the shard holds more than a [`set`](ShardStore::set)
+    /// could have brought it to: [`apply_set`](Self::apply_set) or
+    /// [`apply_set_expiry`](Self::apply_set_expiry) has stored a write
+    /// beyond the memory limit, and what has been deleted and cleaned
+    /// since has not made up for it yet. Cheap.
+    pub fn over_limit(&self) -> bool {
+        self.log.over_limit()
+    }
+
+    /// A lower bound on what the shard can still take under its memory
+    /// limit, for deciding whether to accept a write before it is certain
+    /// to be applied: writes whose needs ([`set_need`](Self::set_need),
+    /// [`set_expiry_need`](Self::set_expiry_need)) add up to no more than
+    /// this are stored by [`apply_set`](Self::apply_set) and
+    /// [`apply_set_expiry`](Self::apply_set_expiry), in any order and
+    /// with any other operations in between, without going beyond the
+    /// limit. Garbage that the cleaner can reclaim counts as free. The
+    /// unit is bytes of items, scaled as described below. Three
+    /// subtractions and a division; nothing is walked.
+    ///
+    /// A caller keeps a reservation: the sum of the needs of the writes it
+    /// has accepted and that have not been applied yet. It accepts a write
+    /// if `reservation + need <= free_bytes()`, and takes the need off the
+    /// reservation when the write has been applied (by then `free_bytes`
+    /// has gone down by no more than that).
+    ///
+    /// # What it computes
+    ///
+    /// ```text
+    /// free_bytes = (limit - 3 segments) - large items - need(live bytes in the log)
+    /// need(n)    = n * segment / (segment - 4095), rounded up
+    /// ```
+    ///
+    /// with the limit rounded down to whole segments as
+    /// [`with_memory_limit`](Self::with_memory_limit) does, and 0 if that
+    /// is negative. Live bytes include expired keys that nothing has
+    /// removed yet.
+    ///
+    /// # Why it is a lower bound
+    ///
+    /// A write is only stored beyond the limit after the cleaner has
+    /// searched the whole log and found nothing to reclaim. At that
+    /// moment every closed segment has less than one item's worth (4096
+    /// bytes, the largest item the log stores) of dead or unwritten bytes,
+    /// or the cleaner would have taken it. So the live bytes of the log
+    /// then fill at most `need(live bytes)` worth of closed segments. On
+    /// top of those the log holds the two open segments, of which nothing
+    /// is known (a write of an item too large for the log does not close
+    /// them, however empty they are), and keeps one segment back for the
+    /// cleaner. If that sum, plus the large items, plus the new item,
+    /// is within the limit, the write had room. The bound does not cover
+    /// the allocator refusing memory.
+    ///
+    /// # How far below the truth it is
+    ///
+    /// * **Two segments** (2 MiB): the open segments are counted as full
+    ///   of garbage. In the common case the head is where the write goes.
+    /// * **1/256 of the live bytes of the log** (0.39%): every segment is
+    ///   counted as having lost 4095 bytes. Segments that the cleaner has
+    ///   not had to touch lose less than one item at their end.
+    /// * **What the write replaces.** A need is that of a new item. A
+    ///   write that replaces an item needs both for a moment, which is
+    ///   what is reserved, and frees the old one, which shows in
+    ///   `free_bytes` once it has been applied. A write that turns out to
+    ///   change an item in place (same size), or to store nothing (`NX`
+    ///   on an existing key, `XX` or an expiry change on a missing one),
+    ///   needed nothing.
+    /// * **Expired keys** count as live until something removes them.
+    ///
+    /// The third segment subtracted, the cleaner's, is not part of this:
+    /// [`set`](ShardStore::set) cannot use it either.
+    pub fn free_bytes(&self) -> usize {
+        self.log.free_bytes()
+    }
+
+    /// What a [`set`](ShardStore::set) of a key and a value of these
+    /// lengths takes from [`free_bytes`](Self::free_bytes) at most: the
+    /// size of the item (the key, the value and a header of 8 to 24
+    /// bytes), scaled up by 1/256 like the live bytes there. It depends
+    /// on nothing but the arguments. With [`SetExpiry::Keep`] the item is
+    /// taken to have a deadline.
+    pub fn set_need(&self, key_len: usize, value_len: usize, expiry: SetExpiry) -> usize {
+        let has_deadline = !matches!(expiry, SetExpiry::Never);
+        self.log
+            .need(item::item_size(key_len, value_len, has_deadline))
+    }
+
+    /// What a [`set_expiry`](ShardStore::set_expiry) of `key` takes from
+    /// [`free_bytes`](Self::free_bytes) at most, given the item the key
+    /// holds at `now_ms`: nothing if the key is missing or expired, if the
+    /// deadline is only replaced or stays as it is; the need of the whole
+    /// item if a deadline is added or dropped, which writes the item anew.
+    /// Removes nothing, like [`peek`](Self::peek).
+    ///
+    /// This looks at the item as it is now. If a write to the same key
+    /// has been accepted and not applied yet, the item will be another
+    /// one by the time the expiry change is applied: use
+    /// [`set_need`](Self::set_need) with the lengths of that write
+    /// instead.
+    pub fn set_expiry_need(&self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> usize {
+        let Some(item) = self.live_item(key, now_ms) else {
+            return 0;
+        };
+        let has_deadline = match expiry {
+            SetExpiry::Keep => return 0,
+            SetExpiry::Never => false,
+            SetExpiry::At(_) => true,
+        };
+        if item.deadline_ms().is_some() == has_deadline {
+            return 0;
+        }
+        self.log.need(item::item_size(
+            item.key().len(),
+            item.value().len(),
+            has_deadline,
+        ))
+    }
+
+    /// The item stored under `key`, if it is live at `now_ms`. Unlike
+    /// [`lookup`](Self::lookup) it changes nothing: an expired item stays.
+    fn live_item(&self, key: &[u8], now_ms: u64) -> Option<Item<'_>> {
+        let log = &self.log;
+        let pos = self.index.find(hash_key(key), |item| {
+            Item::parse(log.bytes(item)).key() == key
+        })?;
+        let item = Item::parse(self.log.bytes(self.index.item(pos)));
+        if item.deadline_ms().is_some_and(|d| is_expired(d, now_ms)) {
+            return None;
+        }
+        Some(item)
+    }
+
+    /// The cleaner's part of [`apply_set`](Self::apply_set) and
+    /// [`apply_set_expiry`](Self::apply_set_expiry), after a write has
+    /// found the log full at `now_ms`: runs cleaner steps, `relieve` before
+    /// each, until one has released a segment (`true`: the write is worth
+    /// trying again) or there is nothing left to reclaim (`false`).
+    ///
+    /// The cleaner's search for a segment starts afresh first. A search
+    /// that began before the write, in steps, could otherwise end without
+    /// a segment although one it had already passed has garbage by now,
+    /// and the write would go beyond the limit with room still to be made.
+    #[cold]
+    fn apply_room(&mut self, now_ms: u64, relieve: &mut dyn FnMut(&mut Self)) -> bool {
+        self.log.search_afresh();
+        loop {
+            if !self.room_pending(now_ms) {
+                return false;
+            }
+            relieve(self);
+            if self.clean(APPLY_ROOM_STEP, now_ms).segments_freed > 0 {
+                return true;
+            }
+        }
+    }
+
+    /// Runs `write`, a write that has just been refused for want of room,
+    /// with the memory limit lifted: what it appends goes beyond the
+    /// limit. The only [`StoreError::OutOfMemory`] it can still fail with
+    /// is that there is nothing to be had beyond the limit either.
+    #[cold]
+    fn beyond_limit<T>(
+        &mut self,
+        write: impl FnOnce(&mut Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.log.lift_limit(true);
+        let result = write(self);
+        self.log.lift_limit(false);
+        result
+    }
+}
+
 /// Appends the keys of `segment` that the snapshot still needs to its
 /// buffer and marks the segment as walked.
 fn serialize_segment(index: &mut Index, log: &Log, snapshot: &mut Snapshot, segment: u32) {
@@ -920,17 +1236,20 @@ impl Engine {
 
     /// What `key` holds at `now_ms`, without removing it if it has expired
     /// and without changing anything else: the value and the deadline.
-    pub(crate) fn peek(&self, key: &[u8], now_ms: u64) -> Option<(&[u8], Option<u64>)> {
-        let log = &self.log;
-        let pos = self.index.find(hash_key(key), |item| {
-            Item::parse(log.bytes(item)).key() == key
-        })?;
-        let item = Item::parse(self.log.bytes(self.index.item(pos)));
-        let deadline_ms = item.deadline_ms();
-        if deadline_ms.is_some_and(|d| is_expired(d, now_ms)) {
-            return None;
-        }
-        Some((item.value(), deadline_ms))
+    pub(crate) fn peek_entry(&self, key: &[u8], now_ms: u64) -> Option<(&[u8], Option<u64>)> {
+        let item = self.live_item(key, now_ms)?;
+        Some((item.value(), item.deadline_ms()))
+    }
+
+    /// Lowers what an item reference can address to `segments` of the log,
+    /// so that a test can reach that limit.
+    pub(crate) fn set_addressable_segments(&mut self, segments: usize) {
+        self.log.set_addressable(segments);
+    }
+
+    /// Number of writes stored beyond the memory limit.
+    pub(crate) fn exceeding_writes(&self) -> u64 {
+        self.log.exceeding()
     }
 
     /// Runs the cleaner until it has nothing left that is worth doing.
