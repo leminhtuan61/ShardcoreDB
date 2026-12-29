@@ -14,10 +14,13 @@
 //! # The command stream
 //!
 //! The stream is a function of the seed alone. It covers `GET`, `MGET`,
-//! `SET` with every option, `SETEX`, `PSETEX`, `DEL`, `EXISTS`, the `INCR`
+//! `SET` with every option, `SETEX`, `PSETEX`, `MSET`, `MSETNX`, `DEL`,
+//! `EXISTS`, the `INCR`
 //! and `EXPIRE` families, `TTL`, `PTTL`, `PERSIST` and `DBSIZE`, valid and
 //! invalid, over a few dozen keys, so that commands collide on the same keys all the
-//! time. Commands are sent in pipelined batches of random size over several
+//! time. Every fourth key has the hash tag `{t}`, so those keys are on one
+//! shard of ShardcoreDB; `MSETNX`, which ShardcoreDB executes only on keys
+//! of one shard, is sent with those keys, or with one key. Commands are sent in pipelined batches of random size over several
 //! connections, used one at a time: each batch is answered in full by both
 //! servers before the next one is sent, so both see the same sequence.
 //!
@@ -258,6 +261,11 @@ enum Kind {
     Ttl { unit_ms: i64 },
     /// `DEL`: leaves every key absent, whatever was there.
     Del,
+    /// `MSET`: leaves every key with its value and no deadline, whatever was
+    /// there.
+    Mset,
+    /// `MSETNX`: like `MSET` if it stores (replies 1), else no change.
+    Msetnx,
     /// `SET`, `SETEX`, `PSETEX`. `conditional` if it has `NX` or `XX`.
     Set { conditional: bool, expiry: Expiry },
     /// The `EXPIRE` family. `compares` if it has `GT` or `LT`.
@@ -325,7 +333,10 @@ impl Generator {
             rng: Rng(seed),
             // Names of different lengths, so that the items differ in size.
             keys: (0..keys)
-                .map(|n| format!("key:{n}{}", "-".repeat(n % 7 * 5)).into_bytes())
+                .map(|n| {
+                    let tag = if n % 4 == 3 { "{t}" } else { "" };
+                    format!("{tag}key:{n}{}", "-".repeat(n % 7 * 5)).into_bytes()
+                })
                 .collect(),
             start_ms,
         }
@@ -337,6 +348,29 @@ impl Generator {
 
     fn several_keys(&mut self, most: i64) -> Vec<usize> {
         (0..self.rng.between(1, most)).map(|_| self.key()).collect()
+    }
+
+    /// Keys of one shard: some of those with the hash tag `{t}`, or one key
+    /// (now and then twice).
+    fn keys_of_one_shard(&mut self, most: i64) -> Vec<usize> {
+        let tagged = self.keys.len() / 4;
+        if tagged == 0 || self.rng.one_in(4) {
+            let key = self.key();
+            return vec![key; self.rng.between(1, 2) as usize];
+        }
+        (0..self.rng.between(1, most))
+            .map(|_| self.rng.below(tagged as u64) as usize * 4 + 3)
+            .collect()
+    }
+
+    /// `MSET` or `MSETNX` with a value for each of `keys`.
+    fn mset(&mut self, name: &str, keys: Vec<usize>, kind: Kind) -> Command {
+        let mut args = vec![self.name(name)];
+        for &key in &keys {
+            args.push(self.keys[key].clone());
+            args.push(self.value());
+        }
+        Command::new(args, keys, kind)
     }
 
     /// A command name in upper, lower or mixed case.
@@ -559,7 +593,7 @@ impl Generator {
                 let key = self.key();
                 self.simple("DECR", vec![key], Kind::Incr)
             }
-            920..975 => {
+            920..960 => {
                 let key = self.key();
                 let name = if self.rng.below(5) < 3 {
                     "INCRBY"
@@ -568,6 +602,14 @@ impl Generator {
                 };
                 let args = vec![self.name(name), self.keys[key].clone(), self.delta()];
                 Command::new(args, vec![key], Kind::Incr)
+            }
+            960..975 => {
+                let keys = self.several_keys(5);
+                self.mset("MSET", keys, Kind::Mset)
+            }
+            975..985 => {
+                let keys = self.keys_of_one_shard(3);
+                self.mset("MSETNX", keys, Kind::Msetnx)
             }
             _ => self.malformed(),
         }
@@ -716,7 +758,8 @@ impl Generator {
         let key = self.key();
         let k = self.keys[key].clone();
         let v = b"1".to_vec();
-        let choice = self.rng.below(24);
+        let k_again = k.clone();
+        let choice = self.rng.below(26);
         let (name, rest): (&str, Vec<Vec<u8>>) = match choice {
             0 => ("GET", vec![]),
             1 => ("GET", vec![k.clone(), k]),
@@ -740,13 +783,15 @@ impl Generator {
             19 => ("MGET", vec![]),
             20 => ("PEXPIRE", vec![k]),
             21 => ("NOSUCHCOMMAND", vec![k, v]),
-            22 => ("PING", vec![]),
+            22 => ("MSET", vec![k]),
+            23 => ("MSETNX", vec![k, v.clone(), k_again]),
+            24 => ("PING", vec![]),
             _ => ("PING", vec![b"hello".to_vec()]),
         };
         let mut args = vec![self.name(name)];
         args.extend(rest);
         // None of these touches a key.
-        let kind = if choice < 22 {
+        let kind = if choice < 24 {
             Kind::Fails
         } else {
             Kind::Plain
@@ -810,7 +855,7 @@ struct Stats {
 
 /// The commands the stream is made of, in the order the summary lists
 /// them.
-const COMMAND_NAMES: [&str; 21] = [
+const COMMAND_NAMES: [&str; 23] = [
     "GET",
     "MGET",
     "EXISTS",
@@ -818,6 +863,8 @@ const COMMAND_NAMES: [&str; 21] = [
     "SET",
     "SETEX",
     "PSETEX",
+    "MSET",
+    "MSETNX",
     "DEL",
     "INCR",
     "DECR",
@@ -937,7 +984,11 @@ fn judge(
         });
     }
     // A command that is rejected may not have got as far as its key.
-    let looked_up = !is_error(redis) && !is_error(shardcoredb);
+    // An `MSETNX` that stores nothing stops looking at its keys at the
+    // first that exists, which one is not known here.
+    let looked_up = !is_error(redis)
+        && !is_error(shardcoredb)
+        && !(command.kind == Kind::Msetnx && (redis != ONE || shardcoredb != ONE));
     for &key in &command.keys {
         let state = &mut keys[key];
         if let Some((lo, hi)) = state.deadline {
@@ -1035,6 +1086,27 @@ fn judge(
             }
         }
         Kind::Del => {}
+        // Unconditional: whatever the servers thought of the keys before,
+        // both hold the new values without a deadline now.
+        Kind::Mset if redis == OK && shardcoredb == OK => {
+            for &key in &command.keys {
+                keys[key] = KeyState::default();
+            }
+        }
+        Kind::Mset => {}
+        Kind::Msetnx if redis == ONE && shardcoredb == ONE => {
+            for &key in &command.keys {
+                keys[key] = KeyState::default();
+            }
+        }
+        // One server stored and the other did not, which only a key that
+        // was expiring can explain.
+        Kind::Msetnx if !same => {
+            for &key in &command.keys {
+                taint(&mut keys[key]);
+            }
+        }
+        Kind::Msetnx => {}
         Kind::Set {
             conditional,
             expiry,

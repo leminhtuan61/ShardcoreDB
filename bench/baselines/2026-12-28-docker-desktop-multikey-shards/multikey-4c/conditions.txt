@@ -1,0 +1,11 @@
+label=multikey-4c
+start=2026-12-29 04:26:59 +0700
+mac_load_start={ 10.02 9.18 8.92 }
+power=Now drawing from 'AC Power'
+containers_before=
+end=2026-12-29 04:58:00 +0700 rc=0
+mac_load_end={ 6.86 8.52 9.49 }
+mac_swap_end=total = 15360.00M  used = 14361.69M  free = 998.31M  (encrypted)
+containers_after=
+pmset_sleep_or_wake_in_range=none
+pmset_thermal_or_cpu_power_warning=none

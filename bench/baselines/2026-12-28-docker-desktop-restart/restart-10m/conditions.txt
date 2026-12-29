@@ -1,0 +1,11 @@
+label=restart-10m
+start=2026-12-28 14:37:40 +0700
+mac_load={ 5.34 5.83 5.81 }
+mac_swap=total = 11264.00M  used = 9935.25M  free = 1328.75M  (encrypted)
+power=Now drawing from 'AC Power'
+containers_before=
+command=./bench/restart.sh
+end=2026-12-28 14:43:04 +0700 rc=0
+mac_load_end={ 3.15 4.41 5.16 }
+mac_swap_end=total = 10240.00M  used = 9815.31M  free = 424.69M  (encrypted)
+containers_after=

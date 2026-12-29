@@ -45,7 +45,7 @@ services:
       dockerfile: bench/shardcoredb.Dockerfile
     image: scbench-shardcoredb:local
     container_name: scbench-shardcoredb
-    command:
+    command: &shardcoredb-command
       - shardcoredb
       - --port
       - "7383"
@@ -58,6 +58,19 @@ services:
       # Refuse to start with smaller io_uring queues than preferred: that
       # would change batching between runs without anyone noticing.
       - --exact-queue-size
+
+  # ShardcoreDB built from another commit (SHARDCOREDB_BASE_REF, default
+  # `main`), to measure a change before and after in one invocation. Same
+  # Dockerfile, flags and port as `shardcoredb`; run.sh prepares the build
+  # context with base_source.sh.
+  shardcoredb-base:
+    <<: *server
+    build:
+      context: "${SHARDCOREDB_BASE_CONTEXT:-./results/base-src/unset}"
+      dockerfile: shardcoredb.Dockerfile
+    image: scbench-shardcoredb-base:local
+    container_name: scbench-shardcoredb-base
+    command: *shardcoredb-command
 
   redis:
     <<: *server
@@ -141,6 +154,10 @@ services:
       # busy-poll, so oversubscribing the cpuset collapses throughput).
       - --io-threads
       - "${VALKEY_IO_THREADS:-2}"
+      # Valkey's default; the tests with many connections raise it
+      # (VALKEY_MAXCLIENTS in run.sh). ShardcoreDB has no such limit.
+      - --maxclients
+      - "${VALKEY_MAXCLIENTS:-10000}"
       - --latency-tracking
       - "no"
       # Protected mode refuses clients from other hosts when no password is
