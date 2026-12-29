@@ -1,0 +1,5 @@
+total 380864
+-rw-r--r-- 1 0 0 390000102 Dec 28 07:41 dump.rdb
+TOTAL_BYTES 390000102
+Filesystem     1K-blocks     Used Available Use% Mounted on
+/dev/vda1       61202244 22469856  35591064  39% /data

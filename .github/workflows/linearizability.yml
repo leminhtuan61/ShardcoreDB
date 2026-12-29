@@ -1,0 +1,62 @@
+name: Linearizability
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - linearizability/**
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/linearizability.yml
+  pull_request:
+    paths:
+      - linearizability/**
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/linearizability.yml
+
+concurrency:
+  group: linearizability-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linearizability:
+    # The test runs the real server, which needs io_uring (Linux 6.0 or
+    # later).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: linearizability/go.mod
+          cache-dependency-path: linearizability/go.sum
+      - run: shellcheck linearizability/run.sh
+      # Among them: histories that are not linearizable must be rejected.
+      - name: Tests of the checker
+        run: make -C linearizability test
+      - name: Build the server
+        run: cargo build --release --package shardcoredb --locked
+      # Short runs with the server paused and continued; longer ones are done
+      # locally. The seed is new on every run and printed.
+      - name: Clients against a server that is paused and continued
+        run: linearizability/run.sh -duration 30s -out "$RUNNER_TEMP/linearizability/default"
+        env:
+          SERVER_BIN: target/release/shardcoredb
+      - name: The same against a single-threaded server
+        run: linearizability/run.sh -duration 15s -out "$RUNNER_TEMP/linearizability/single" -- --threads 1
+        env:
+          SERVER_BIN: target/release/shardcoredb
+      - name: Keep the histories of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linearizability-histories
+          path: ${{ runner.temp }}/linearizability
+          if-no-files-found: ignore

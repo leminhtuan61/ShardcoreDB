@@ -7,9 +7,12 @@ of the code on `main`.
 ## Out of scope for the first release
 
 - `MULTI`/`EXEC`, Lua scripting, replication, cluster mode, eviction.
-- Atomic multi-key operations across shards: `MGET`, multi-key `DEL` and multi-key `EXISTS`
-  are split per shard and are **not atomic across shards**. Another client can see some keys of a `DEL` gone and
-  others still present, and an `MGET` can return values from different moments.
+- Atomic multi-key operations across shards: `MGET`, `MSET`, multi-key `DEL` and multi-key
+  `EXISTS` are split by shard and are **not atomic across shards**, only within each shard.
+  Another client can see some keys of a `DEL` gone and others still present, and an `MGET`
+  can return values from different moments. Keys that share a
+  [hash tag](commands.md#hash-tags) are on one shard, and a command on them is atomic.
+- `MSETNX` with keys on more than one shard (it is refused with a `CROSSSLOT` error).
 - Data types other than strings.
 - RESP3.
 - Durability beyond point-in-time snapshots (no append-only file or write-ahead log).

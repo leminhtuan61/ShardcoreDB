@@ -206,13 +206,13 @@ struct CommandSpec {
 |---|---|---|
 | Connection | `PING`, `HELLO` (RESP2), `COMMAND` / `COMMAND DOCS` / `COMMAND INFO` / `COMMAND COUNT` stubs, `CLIENT SETINFO` / `SETNAME` | Implemented |
 | Strings | `GET`, `SET` with `NX` `XX` `EX` `PX` `EXAT` `PXAT`, `DEL` | Implemented |
-| Multi-key across shards | `MGET`, `DEL k1 k2 ...` | Implemented |
+| Multi-key across shards | `MGET`, `MSET`, `DEL k1 k2 ...`, `EXISTS k1 k2 ...`; `MSETNX` on keys of one shard | Implemented |
 | Diagnostics | `DEBUG CORE`, `DEBUG SHARD key` | Implemented |
 | Expiry | `SETEX`, `PSETEX`, `SET ... KEEPTTL`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT` with `NX` `XX` `GT` `LT`, `TTL`, `PTTL`, `PERSIST`, `EXISTS` | Implemented |
 | Counters | `INCR`, `INCRBY`, `DECR`, `DECRBY` | Implemented |
 | Server | `INFO`, `DBSIZE`, `SAVE`, `BGSAVE`, `LASTSAVE` | Implemented |
 | Server | `FLUSHALL`, `CONFIG GET` | Planned |
-| More string commands | `SET ... GET`, `GETDEL`, `GETEX`, `MSET`, `APPEND`, `STRLEN` | Future |
+| More string commands | `SET ... GET`, `GETDEL`, `GETEX`, `APPEND`, `STRLEN` | Future |
 | Other types | Hash, List, Set, Sorted Set, Stream | Future |
 | Transactions and scripting | `MULTI` / `EXEC`, `WATCH`, Lua and functions | Future |
 
@@ -224,6 +224,16 @@ struct CommandSpec {
   the storage engine indexes the keys of a shard by unseeded xxh3, and sharding by the same
   hash would make all keys of a shard agree in some bits of the index hash. A fixed seed
   makes the two hashes independent.
+- **Hash tags.** A key that contains a `{`, followed later by a `}` with at least one byte
+  in between, is routed by the bytes between the first `{` and the first `}` after it: the
+  rule of the [Redis Cluster specification](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#hash-tags).
+  `{user:1}:name` and `{user:1}:mail` are therefore on one shard, and a multi-key command
+  on such keys needs no other thread. The shard is `xxh3(tag) % N`, not one of Redis
+  Cluster's 16384 slots: which keys share a shard without a tag still depends on N.
+  Keys without a complete tag are routed as before; keys with one moved to another shard
+  when tags were introduced. The snapshot manifest records which assignment its files
+  follow, and a snapshot written with another one is loaded key by key (see
+  [Snapshot without fork](#snapshot-without-fork)), so old snapshots still load correctly.
 - **Rings.** One bounded SPSC ring per ordered pair of threads (i→j), so N×(N−1) rings, each
   with exactly one writer and one reader ([`crates/spsc`](../crates/spsc)).
 - **Batching.** The ring item is a whole batch, not a single request: the operations to
@@ -233,7 +243,8 @@ struct CommandSpec {
 - **Full ring.** If the ring to a destination is full, the batch stays open and keeps
   growing. A full ring never blocks a thread and never reorders work.
 - **What crosses.** A single-key command crosses as its raw request bytes and is parsed again
-  by the owning thread; the keys of `MGET` and `DEL` cross as single-key operations.
+  by the owning thread; a multi-key command sends each other thread one operation with all
+  the keys it owns (see [Multi-key commands](#multi-key-commands)).
 - **Wake-up.** Each thread keeps a read on its own eventfd queued in its io_uring, so a
   wake-up is an ordinary completion and the thread blocks in the same `io_uring_enter` it
   uses for I/O. A thread that hands over a batch writes to the eventfd only if the
@@ -261,7 +272,9 @@ flowchart LR
   s3 -.->|"blocks 44, 45"| X["held"]
 ```
 
-- A multi-key command takes one slot that gathers one part per key.
+- A multi-key command takes one slot that gathers one part per shard. For flow control the
+  slot still counts one outstanding result per key, so how keys are spread over shards
+  does not change when a connection is paused.
 - While no slot is open, replies go straight to the output buffer, and consecutive replies
   that are known immediately share one slot.
 - A connection's entry in the server is not released while results for it are outstanding on
@@ -281,18 +294,63 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  Req["MGET k1 k2 k3 k4"] --> Split{"group by shard"}
-  Split -->|"k1, k3"| SA["Shard 0 (local)"]
-  Split -->|"k2"| SB["Shard 2 (ring)"]
-  Split -->|"k4"| SC["Shard 5 (ring)"]
+  Req["MGET k1 k2 k3 k4 k5"] --> Split{"group by shard<br/>(one pass)"}
+  Split -->|"k1, k3"| SA["Shard 0 (local):<br/>executed at once"]
+  Split -->|"one op: k2, k5"| SB["Shard 2 (ring)"]
+  Split -->|"one op: k4"| SC["Shard 5 (ring)"]
   SA --> G["Gather into the slot<br/>by original index"]
-  SB --> G
-  SC --> G
+  SB -->|"one result"| G
+  SC -->|"one result"| G
   G --> Out["Array reply in<br/>original key order"]
 ```
 
-Multi-key commands are **not atomic across shards**: a concurrent `SET` can be observed
-between the parts. An atomic mode would need cross-shard coordination and is Future.
+`MGET`, `MSET`, multi-key `DEL` and multi-key `EXISTS` are split by shard in one pass over
+the keys. The keys of the receiving thread's own shard are executed at once. Every other
+shard that owns some of the keys gets **one operation** in the batch bound for its thread,
+carrying all of its keys (and for `MSET` their values; for `MGET` the position of each key
+in the command), and sends back **one result**: the elements of an `MGET`, each tagged
+with its position; the number of keys a `DEL` removed or an `EXISTS` found; or whether an
+`MSET` stored its pairs. A command with all its keys on the receiving thread's shard, as
+with keys that share a hash tag, is executed in one go without any message.
+
+`MSETNX` must not store anything if one of its keys exists, which across shards would need
+two rounds and still not be atomic. It is executed as a whole by the shard that owns its
+keys, and a command whose keys are on more than one shard is refused with a `CROSSSLOT`
+error, as Redis Cluster does; keys that share a hash tag are always accepted.
+
+**Atomicity.** A multi-key command is **atomic within each shard**: the owning thread
+executes the keys of one operation from first to last, with nothing in between, so another
+client sees all of a shard's part of an `MSET` or `DEL` or none of it. It is **not atomic
+across shards**: each shard executes its operation when it reaches it, so another client
+can see one shard's part done and another's not yet. Keys with one hash tag are on one
+shard, so a command on them alone is atomic as a whole. Under memory pressure a shard that
+cannot store a pair of an `MSET` stops there and the command replies with the error, while
+other shards may have stored theirs.
+
+**Prior art.** Two designs informed this one:
+
+- Ren, Thomson and Abadi, *VLL: a lock manager redesign for main memory database systems*
+  (The VLDB Journal 24(5), 2015; first as *Lightweight Locking for Main Memory Database
+  Systems*, PVLDB 6(2), 2012). VLL replaces the lock manager's hash table with two
+  counters next to each record and has a transaction request **all of its locks at once**,
+  in one step, instead of one lock at a time. The paper sets it against H-Store-style
+  partitioned execution, where a transaction confined to one partition needs no locks at
+  all because that partition's single thread runs transactions one after another. Taken
+  here: one shard's part of a command is requested in one step, as one operation, and its
+  single thread executes it whole, which makes it atomic with no lock state at all.
+  Not taken: atomicity across shards. In the paper's distributed setting that rests on lock
+  counters on every key and on all partitions agreeing in advance on one order of the
+  transactions (Calvin's deterministic sequencing); here it would mean a round of messages
+  before every multi-key command and keys held while other threads answer, which is the
+  cost this design avoids.
+- Seastar, the framework of ScyllaDB ([shared-nothing design](https://seastar.io/shared-nothing/),
+  [`smp::submit_to`](https://docs.seastar.io/master/tutorial.html)): each core owns its
+  data, and work for another core is sent as a message through a queue between each pair
+  of cores, with messages batched. Taken here: a command sends each other core one message
+  with all of the work for that core rather than one message per key, and the reply
+  gathers one answer per core.
+
+Measured effect: see [benchmarks](benchmarks.md).
 
 ## Storage engine
 

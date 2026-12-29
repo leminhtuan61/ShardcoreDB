@@ -1,6 +1,6 @@
 [package]
 name = "shardcoredb-replication"
-description = "Formats of a shard's replicated log for ShardcoreDB: log entries, and the write-ahead log with its recovery"
+description = "Replication of a shard for ShardcoreDB: log entries, the write-ahead log with its recovery, and a member of the group of nodes that agrees on the log"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -9,6 +9,19 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# A revision of the unreleased master, not release 0.7.0 of 2023: a leader that
+# has not yet committed an entry of its term keeps the read requests its
+# followers pass on, where the release drops them.
+#
+# The prost codec, not the default one: the default brings in release 2 of the
+# `protobuf` crate, which has a known flaw (RUSTSEC-2024-0437, a crash on deeply
+# nested input) that is fixed only in release 3.
+#
+# Its build compiles the Protocol Buffers compiler from source (the
+# `protobuf-src` crate), which takes a C++ compiler and `make`, and about a
+# minute on the first build.
+raft = { git = "https://github.com/tikv/raft-rs", rev = "b7a2521ac2fb5a68fab382eb62145f29ae1f4163", default-features = false, features = ["prost-codec"] }
+slog = "2"
 xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
 
 [dev-dependencies]

@@ -1,11 +1,21 @@
 # Building and testing
 
-Requires a recent stable Rust toolchain.
+Requires a recent stable Rust toolchain, and a C++ compiler and `make`.
 
 ```sh
 cargo build --workspace
 make check         # cargo fmt --check, cargo clippy -D warnings, cargo test
 ```
+
+The C++ compiler and `make` are for the replication crate (`crates/replication`) only: the
+Raft library it uses generates code from a Protocol Buffers file, and its build compiles the
+Protocol Buffers compiler (`protoc`) from source for that. This happens once per build
+directory and takes a minute or more. A `protoc` of version 3.1 or later on the `PATH`, or
+named by the `PROTOC` environment variable, is used to generate the code if there is one;
+none has to be installed, and the compiler is built from source either way. Xcode's command
+line tools on macOS and `build-essential` on Debian and Ubuntu have what is needed; the
+development container and the CI runners do too. The server alone
+(`cargo build -p shardcoredb`) needs none of this.
 
 The workspace builds everywhere, but the server and its integration tests need Linux. On
 other hosts `make check` covers only the portable parts; run the full set in the development
