@@ -49,7 +49,12 @@
 //!
 //! When it is not known whether a command was carried out, no reply is
 //! true, and the connection has to be closed in its place
-//! ([`Body::Abort`]). The slot of such a result stays in the queue for
+//! ([`Body::Abort`]). So it is for a write whose parts go through the logs
+//! of several shards ([`ReplyQueue::count_logged`],
+//! [`ReplyQueue::status_logged`]) when one part was carried out and another
+//! was not: the error of the part that failed says that nothing was done,
+//! which is true of its shard only. Such a command is answered with the
+//! error if every part failed, and not at all otherwise. The slot of such a result stays in the queue for
 //! good: the replies to the requests before it are released as usual, and
 //! nothing after it ever is. [`ReplyQueue::is_aborted`] and
 //! [`ReplyQueue::is_cut_off`] tell the connection when to stop taking
@@ -119,6 +124,18 @@ impl Body<'_> {
     }
 }
 
+/// What an error as the reply of a slot that gathers parts says about the
+/// parts that were carried out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whole {
+    /// Nothing: the error is the reply whatever the other parts did.
+    Any,
+    /// That there are none, and none has arrived so far.
+    Asked,
+    /// The same, and a part that was carried out has arrived.
+    Begun,
+}
+
 #[derive(Debug)]
 enum Slot {
     /// The complete reply (or several consecutive ones).
@@ -136,10 +153,18 @@ enum Slot {
     },
     /// A multi-key `DEL` or `EXISTS` adding up the keys that each shard
     /// removed or found. `missing` counts keys, as for an `MGET`.
-    Count { missing: usize, total: i64 },
+    Count {
+        missing: usize,
+        total: i64,
+        whole: Whole,
+    },
     /// An `MSET` waiting for every shard to store its pairs. `missing`
     /// counts keys; `error` is the first error reply a shard sent, if any.
-    Status { missing: usize, error: Vec<u8> },
+    Status {
+        missing: usize,
+        error: Vec<u8>,
+        whole: Whole,
+    },
     /// A `DBSIZE` or `INFO` adding up the figures of every shard.
     Stats {
         missing: usize,
@@ -150,7 +175,13 @@ enum Slot {
     /// A slot that gathers parts, after a part that failed
     /// ([`Body::Failed`]): `error` is the reply, and `missing` counts the
     /// results still to arrive, which change nothing any more.
-    Failed { missing: usize, error: Vec<u8> },
+    /// `whole` is [`Whole::Asked`] if a part that was carried out would
+    /// make the error untrue.
+    Failed {
+        missing: usize,
+        error: Vec<u8>,
+        whole: Whole,
+    },
     /// A slot whose result was a [`Body::Abort`]. `missing` counts the
     /// results still to arrive. It is never completed, so that it keeps
     /// everything behind it in the queue.
@@ -476,6 +507,20 @@ impl ReplyQueue {
         let slot = Slot::Count {
             missing: keys,
             total: 0,
+            whole: Whole::Any,
+        };
+        self.open(slot, keys)
+    }
+
+    /// [`count`](Self::count) for a `DEL` whose parts go through the logs
+    /// of their shards: an error reply says that no key was removed, so if
+    /// one part fails and another was carried out the slot is aborted
+    /// instead (see [`Body::Abort`]).
+    pub fn count_logged(&mut self, keys: usize) -> u64 {
+        let slot = Slot::Count {
+            missing: keys,
+            total: 0,
+            whole: Whole::Asked,
         };
         self.open(slot, keys)
     }
@@ -487,6 +532,20 @@ impl ReplyQueue {
         let slot = Slot::Status {
             missing: keys,
             error: Vec::new(),
+            whole: Whole::Any,
+        };
+        self.open(slot, keys)
+    }
+
+    /// [`status`](Self::status) for an `MSET` whose parts go through the
+    /// logs of their shards: an error reply says that no pair was stored,
+    /// so if one part fails and another was carried out the slot is aborted
+    /// instead (see [`Body::Abort`]).
+    pub fn status_logged(&mut self, keys: usize) -> u64 {
+        let slot = Slot::Status {
+            missing: keys,
+            error: Vec::new(),
+            whole: Whole::Asked,
         };
         self.open(slot, keys)
     }
@@ -544,6 +603,32 @@ impl ReplyQueue {
         } else {
             &mut parked
         };
+        // A part that was carried out and a part that was not, of a command
+        // whose error says that nothing was: no reply is true.
+        let failed = match body {
+            Body::Failed { .. } => Some(true),
+            Body::Status { error, .. } => Some(!error.is_empty()),
+            Body::Count { .. } => Some(false),
+            _ => None,
+        };
+        let (begun, refused) = match &self.slots[index] {
+            Slot::Count { whole, .. } => (*whole == Whole::Begun, false),
+            Slot::Status { whole, error, .. } => (
+                *whole == Whole::Begun,
+                *whole == Whole::Asked && !error.is_empty(),
+            ),
+            Slot::Failed { whole, .. } => (false, *whole == Whole::Asked),
+            _ => (false, false),
+        };
+        let body = match failed {
+            Some(true) if begun => Body::Abort {
+                keys: body.results() as u32,
+            },
+            Some(false) if refused => Body::Abort {
+                keys: body.results() as u32,
+            },
+            _ => body,
+        };
         // How many outstanding results this one stands for: one per key of
         // a part of a multi-key command, else one.
         let mut results = 1;
@@ -589,7 +674,17 @@ impl ReplyQueue {
                 }
                 *missing == 0
             }
-            (Slot::Count { missing, total }, Body::Count { found, keys }) if *missing > 0 => {
+            (
+                Slot::Count {
+                    missing,
+                    total,
+                    whole,
+                },
+                Body::Count { found, keys },
+            ) if *missing > 0 => {
+                if *whole == Whole::Asked {
+                    *whole = Whole::Begun;
+                }
                 *total += i64::from(found);
                 results = keys as usize;
                 debug_assert!(results <= *missing, "more keys counted than asked for");
@@ -600,12 +695,19 @@ impl ReplyQueue {
                 *missing == 0
             }
             (
-                Slot::Status { missing, error },
+                Slot::Status {
+                    missing,
+                    error,
+                    whole,
+                },
                 Body::Status {
                     error: failed,
                     keys,
                 },
             ) if *missing > 0 => {
+                if *whole == Whole::Asked && failed.is_empty() {
+                    *whole = Whole::Begun;
+                }
                 results = keys as usize;
                 debug_assert!(results <= *missing, "more pairs stored than asked for");
                 *missing = missing.saturating_sub(results);
@@ -668,6 +770,11 @@ impl ReplyQueue {
                 results = keys as usize;
                 debug_assert!(results <= missing, "more keys failed than asked for");
                 let missing = missing.saturating_sub(results);
+                // Not `Begun`: such a slot was aborted above.
+                let whole = match slot {
+                    Slot::Count { whole, .. } | Slot::Status { whole, .. } => *whole,
+                    _ => Whole::Any,
+                };
                 let error = match slot {
                     Slot::Status { error, .. } if !error.is_empty() => std::mem::take(error),
                     _ => {
@@ -684,12 +791,16 @@ impl ReplyQueue {
                     out.extend_from_slice(&error);
                     self.held -= error.len();
                 }
-                *slot = Slot::Failed { missing, error };
+                *slot = Slot::Failed {
+                    missing,
+                    error,
+                    whole,
+                };
                 missing == 0
             }
             // The reply is decided: what else arrives is only counted.
             (
-                Slot::Failed { missing, error },
+                Slot::Failed { missing, error, .. },
                 body @ (Body::Elements(_)
                 | Body::Count { .. }
                 | Body::Status { .. }
@@ -804,14 +915,14 @@ impl ReplyQueue {
                     held += data.len();
                     outstanding += missing;
                 }
-                Slot::Status { missing, error } => {
+                Slot::Status { missing, error, .. } => {
                     held += error.len();
                     outstanding += missing;
                 }
                 Slot::Count { missing, .. } | Slot::Stats { missing, .. } => {
                     outstanding += missing;
                 }
-                Slot::Failed { missing, error } => {
+                Slot::Failed { missing, error, .. } => {
                     held += error.len();
                     outstanding += missing;
                 }
@@ -1694,6 +1805,73 @@ mod tests {
                 assert_eq!(queue.recount(), (0, 0));
             }
         }
+    }
+
+    #[test]
+    fn a_logged_write_that_one_shard_refused_and_another_carried_out_has_no_reply() {
+        let stored = Body::Status {
+            error: b"",
+            keys: 1,
+        };
+        let removed = Body::Count { found: 1, keys: 1 };
+        let refused = Body::Failed {
+            error: b"-TRYAGAIN later\r\n",
+            keys: 1,
+        };
+        let full = Body::Failed {
+            error: b"-OOM full\r\n",
+            keys: 1,
+        };
+        // Every part refused: nothing was done, and the first error says so.
+        // Every part carried out: the reply. Anything between: no reply.
+        let cases: [(&[Body<'_>], Option<&str>); 8] = [
+            (&[refused, full, refused], Some("-TRYAGAIN later\r\n")),
+            (&[full, refused, refused], Some("-OOM full\r\n")),
+            (&[stored, stored, stored], Some("+OK\r\n")),
+            (&[stored, refused, stored], None),
+            (&[refused, stored, stored], None),
+            (&[refused, refused, stored], None),
+            (&[stored, stored, refused], None),
+            (&[stored, Body::Abort { keys: 1 }, refused], None),
+        ];
+        for (parts, reply) in cases {
+            for del in [false, true] {
+                let mut queue = ReplyQueue::new();
+                let before = queue.pending();
+                let slot = if del {
+                    queue.count_logged(3)
+                } else {
+                    queue.status_logged(3)
+                };
+                let after = queue.pending();
+                for &part in parts {
+                    let part = if del && part == stored { removed } else { part };
+                    queue.complete(slot, part);
+                    check(&queue);
+                }
+                queue.complete(after, Body::Bytes(b"+after\r\n"));
+                queue.complete(before, Body::Bytes(b"+before\r\n"));
+                check(&queue);
+                let expected = match reply {
+                    Some("+OK\r\n") if del => "+before\r\n:3\r\n+after\r\n".to_owned(),
+                    Some(reply) => format!("+before\r\n{reply}+after\r\n"),
+                    // What was asked before is answered, nothing after.
+                    None => "+before\r\n".to_owned(),
+                };
+                assert_eq!(queue.is_aborted(), reply.is_none(), "{parts:?}");
+                assert_eq!(ready(&mut queue), expected, "{parts:?}");
+            }
+        }
+
+        // A write that is not logged, and a read, are answered as before.
+        let mut queue = ReplyQueue::new();
+        let (mset, exists) = (queue.status(2), queue.count(2));
+        queue.complete(mset, stored);
+        queue.complete(mset, refused);
+        queue.complete(exists, removed);
+        queue.complete(exists, refused);
+        assert!(!queue.is_aborted());
+        assert_eq!(ready(&mut queue), "-TRYAGAIN later\r\n-TRYAGAIN later\r\n");
     }
 
     #[test]

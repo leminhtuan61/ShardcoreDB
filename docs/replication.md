@@ -424,8 +424,8 @@ nodes run and reach each other. What has been tested is under
   a majority that it still leads, and after the writes the shard took before it.
 - **An answered write is not lost.** It is in the synced log of two of the three nodes
   before the client is answered.
-- **`-READONLY`, `-TRYAGAIN` and `-OOM` mean that nothing was done** (for a command whose
-  keys are on one shard; see the next section for the others).
+- **`-READONLY`, `-TRYAGAIN` and `-OOM` mean that nothing was done**, also for a command
+  whose keys are on several shards (see the next section).
 - **A write without an answer is undecided, and its connection is closed.** When a leader
   is stopped, or loses the majority or its place, while a write waits in its log, the
   client gets no reply for it: the node closes the connection, within about two election
@@ -456,12 +456,21 @@ server without `--peers`, and each shard's part goes through that shard's log on
   (error) READONLY Node 2 leads the shard of the key; nothing was done, send the request there
   ```
 
-  The exception is a change of leader at that very moment: a part can be refused after the
-  others were taken. The reply is then the error although some shards have done their
-  part. `DEL` and `MSET` are safe to send again.
-- **`MSET` at the memory limit**: the parts of shards with room are stored, the reply is
-  `-OOM`. With the shard of `{a}` full, `MSET {a}:new ... {d}:new y` was answered `-OOM`
-  and `{d}:new` was there afterwards.
+  So a refusal means that nothing was done, on any shard.
+- **A write that is done in part has no reply.** A shard can stop leading between that
+  look and its part, and then refuses its part after the other shards have taken theirs
+  into their logs. Redis Cluster refuses a write on keys of several slots for this
+  reason; here the write is split, and it is not atomic across shards under failures.
+  What the client is told stays true: an `MSET` or `DEL` is answered with the error only
+  if **every** shard refused its part. If one shard refused and another did its part, or
+  the outcome of a part is unknown, the node sends no reply and **closes the connection**,
+  as for any write whose outcome is unknown. Some keys of the command are then written
+  (or deleted) and others are not; each key by itself stays linearizable. `DEL` and
+  `MSET` are safe to send again. `MGET` and `EXISTS` change nothing and are answered with
+  the error.
+- **`MSET` at the memory limit** is the same case: the parts of shards with room are
+  stored, the part of a full shard is refused, and the connection is closed without a
+  reply. If every shard involved is full the reply is `-OOM`.
 - **Keys with one [hash tag](commands.md#hash-tags) are on one shard**, and a command on
   them is one log entry: atomic, and linearizable like a command on one key.
 - **`MSETNX` needs all its keys on one shard**, as without `--peers`:

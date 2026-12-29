@@ -273,10 +273,13 @@ does:
 
   Both mean that nothing was done. A command with keys in several shards (`MGET`, `MSET`,
   `DEL`, `EXISTS`) is refused as a whole, before any shard is handed its part, if one of
-  its shards is not served by the node. (A part can still be refused after the others were
-  taken, when leadership changes at that moment; the reply is then the error, and `DEL`
-  and `MSET` are safe to send again.) `DBSIZE` reads every shard and
-  is refused like them.
+  its shards is not served by the node. A shard can still refuse its part after the others
+  were taken, when leadership changes at that moment (or, for `MSET`, when that shard is
+  out of memory). A read is then answered with the error. A write (`MSET`, `DEL`) is
+  answered with the error only if every shard refused its part; if some shards have done
+  theirs, no error would be true, and the node closes the connection without a reply, as
+  for any write whose outcome it cannot report. `DEL` and `MSET` are safe to send again.
+  `DBSIZE` reads every shard and is refused like them.
 - **`DBSIZE`, `INFO` and `DEBUG KEYS` wait for the writes before them.** They name no key
   and still read what the shards hold, so each shard answers them as it answers a read:
   after the writes it took before, those of the same connection among them, and once it
