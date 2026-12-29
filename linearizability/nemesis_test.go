@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"math/rand"
 	"testing"
 )
 
@@ -12,7 +13,7 @@ func TestParseNemeses(t *testing.T) {
 		"pause":       {"pause"},
 		"kill, pause": {"kill", "pause"},
 	} {
-		nemeses, err := parseNemeses(list, nil)
+		nemeses, err := parseNemeses(list, faultTargets{nodes: make([]Node, 1)})
 		if err != nil {
 			t.Fatalf("%q: %v", list, err)
 		}
@@ -29,13 +30,79 @@ func TestParseNemeses(t *testing.T) {
 			}
 		}
 	}
-	// The placeholders are refused before a run starts.
-	for _, name := range []string{"partition", "clock-skew"} {
-		if _, err := parseNemeses(name, nil); !errors.Is(err, errNotImplemented) {
-			t.Fatalf("%q: got %v, want %v", name, err, errNotImplemented)
+	// The placeholder is refused before a run starts.
+	if _, err := parseNemeses("clock-skew", faultTargets{nodes: make([]Node, 3)}); !errors.Is(err, errNotImplemented) {
+		t.Fatalf("clock-skew: got %v, want %v", err, errNotImplemented)
+	}
+	if _, err := parseNemeses("flood", faultTargets{nodes: make([]Node, 3)}); err == nil {
+		t.Fatal("an unknown nemesis was accepted")
+	}
+	// A partition needs links, and a bridge a node in the middle.
+	for name, nodes := range map[string]int{"partition": 1, "delay": 1, "partition-bridge": 2} {
+		if _, err := parseNemeses(name, faultTargets{nodes: make([]Node, nodes)}); err == nil {
+			t.Fatalf("%q was accepted for %d nodes", name, nodes)
 		}
 	}
-	if _, err := parseNemeses("flood", nil); err == nil {
-		t.Fatal("an unknown nemesis was accepted")
+	if nemeses, err := parseNemeses("partition,partition-bridge,delay", faultTargets{nodes: make([]Node, 3)}); err != nil || len(nemeses) != 3 {
+		t.Fatalf("partitions for 3 nodes: %v, %v", nemeses, err)
+	}
+}
+
+// Every shape cuts the links it says it cuts, whatever the random choices.
+func TestPartitionLinks(t *testing.T) {
+	ids := []int{1, 2, 3, 4, 5}
+	for seed := int64(0); seed < 50; seed++ {
+		for _, shape := range partitionShapes {
+			links, detail := partitionLinks(shape, ids, rand.New(rand.NewSource(seed)))
+			cut := map[[2]int]bool{}
+			for _, link := range links {
+				if link[0] == link[1] || cut[link] {
+					t.Fatalf("%s (%s): bad or repeated link %v", shape, detail, link)
+				}
+				cut[link] = true
+			}
+			// reach[a] is the set of nodes a can still exchange messages
+			// with, in both directions.
+			talks := func(a, b int) bool { return a == b || (!cut[[2]int{a, b}] && !cut[[2]int{b, a}]) }
+			degree := map[int]int{}
+			for _, a := range ids {
+				for _, b := range ids {
+					if a != b && talks(a, b) {
+						degree[a]++
+					}
+				}
+			}
+			counts := map[int]int{}
+			for _, id := range ids {
+				counts[degree[id]]++
+			}
+			switch shape {
+			case shapeIsolate:
+				// One node talks to nobody, the rest to each other.
+				if counts[0] != 1 || counts[3] != 4 || len(links) != 8 {
+					t.Fatalf("%s (%s): degrees %v, %d links", shape, detail, degree, len(links))
+				}
+			case shapeSplit:
+				// Two against three.
+				if counts[1] != 2 || counts[2] != 3 || len(links) != 12 {
+					t.Fatalf("%s (%s): degrees %v, %d links", shape, detail, degree, len(links))
+				}
+			case shapeBridge:
+				// Two pairs, and one node that talks to all four.
+				if counts[2] != 4 || counts[4] != 1 || len(links) != 8 {
+					t.Fatalf("%s (%s): degrees %v, %d links", shape, detail, degree, len(links))
+				}
+			case shapeOneWay:
+				// Four links in one direction, all at the same node.
+				if len(links) != 4 || counts[0] != 1 {
+					t.Fatalf("%s (%s): degrees %v, %d links", shape, detail, degree, len(links))
+				}
+				for _, link := range links {
+					if cut[[2]int{link[1], link[0]}] {
+						t.Fatalf("%s (%s): %v is cut in both directions", shape, detail, link)
+					}
+				}
+			}
+		}
 	}
 }
