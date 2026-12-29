@@ -85,6 +85,15 @@
 //! whatever shard their keys are on. Writes received by other threads at
 //! about that time may or may not be included, shard by shard.
 //!
+//! # Replicated shards
+//!
+//! With the `replication` feature a dispatcher can be switched to a mode in
+//! which its shard is one member of a group of nodes that agree on a log
+//! of its writes. A command on a key of the shard is then not executed
+//! when it arrives but handed to that log, and answered when the log lets
+//! it run. That half of the dispatcher is in the child module `replicated`;
+//! a dispatcher that is not switched runs none of it.
+//!
 //! This module does no I/O and knows nothing about threads or rings: a batch
 //! is plain data, and the caller moves it. That keeps the routing testable on
 //! any host, with any interleaving. Writing the files is the caller's
@@ -104,6 +113,9 @@ use crate::hot::{self, Held, HeldBody, HotConfig, HotKeys, Observed};
 use crate::info::{ServerState, ShardStats, StatsReply};
 use crate::replies::{Body, Elements, ReplyQueue};
 use crate::snapshot::ShardFile;
+
+#[cfg(feature = "replication")]
+pub mod replicated;
 
 /// Seed of the hash that assigns keys to shards.
 ///
@@ -484,13 +496,13 @@ enum Outcome {
     /// The shard did not carry out the `keys` keys it had of a multi-key
     /// command: the error reply, in the batch's `data`. See
     /// [`Body::Failed`].
-    // Nothing makes one yet.
-    #[allow(dead_code)]
+    // Only a replicated shard makes one.
+    #[cfg_attr(not(feature = "replication"), allow(dead_code))]
     Failed { error: Range<usize>, keys: u32 },
     /// It is not known whether the operation was carried out: the
     /// connection that asked is to be closed. See [`Body::Abort`].
-    // Nothing makes one yet.
-    #[allow(dead_code)]
+    // Only a replicated shard makes one.
+    #[cfg_attr(not(feature = "replication"), allow(dead_code))]
     Abort { keys: u32 },
 }
 
@@ -599,6 +611,10 @@ pub struct Dispatcher<S> {
     held_reply: Vec<u8>,
     /// Replies released by completed hot-key rounds.
     released: Vec<Held>,
+    /// The shard's member of its replication group and what waits for it,
+    /// if the shard is replicated.
+    #[cfg(feature = "replication")]
+    replicated: Option<Box<replicated::Replicated>>,
 }
 
 impl<S: ServerStore> Dispatcher<S> {
@@ -633,6 +649,8 @@ impl<S: ServerStore> Dispatcher<S> {
             hot: (shards > 1).then(|| HotKeys::new(HotConfig::default(), shards)),
             held_reply: Vec::new(),
             released: Vec::new(),
+            #[cfg(feature = "replication")]
+            replicated: None,
         }
     }
 
@@ -1443,7 +1461,9 @@ impl<S: ServerStore> Dispatcher<S> {
     /// the [`ReplyQueue`] of the connection named by the ticket
     /// ([`ReplyQueue::complete`]). Each operation in the batch is executed on
     /// this thread's shard, and its result is appended to the batch bound for
-    /// `from`.
+    /// `from`. On a replicated shard its writes and reads are handed to the
+    /// shard's log instead, and their results follow when the log allows
+    /// (see the child module `replicated`).
     pub fn receive(
         &mut self,
         from: usize,
@@ -1484,6 +1504,15 @@ impl<S: ServerStore> Dispatcher<S> {
             self.record(from, outcome);
         }
 
+        // Once per batch, not per operation.
+        #[cfg(feature = "replication")]
+        {
+            if self.replicated.is_some() {
+                self.receive_replicated(from, &batch.ops, &batch.data);
+                batch.clear();
+                return;
+            }
+        }
         for chunk in batch.ops.chunks(PREFETCH_BATCH) {
             self.receive_ops(from, chunk, &batch.data);
         }
@@ -1710,6 +1739,18 @@ mod tests {
     fn results_between_threads_keep_their_size() {
         assert_eq!(size_of::<Outcome>(), 24);
         assert_eq!(size_of::<Reply>(), 40);
+    }
+
+    #[test]
+    fn replication_costs_the_dispatcher_one_pointer_and_only_when_compiled_in() {
+        // The store is left out: only the dispatcher's own fields count.
+        let own = size_of::<Dispatcher<()>>();
+        let pointer = if cfg!(feature = "replication") {
+            size_of::<usize>()
+        } else {
+            0
+        };
+        assert_eq!(own, 552 + pointer);
     }
 
     #[test]
@@ -2828,13 +2869,13 @@ mod tests {
 
     /// A store that records the prefetch hints it is given.
     #[derive(Default)]
-    struct Recording {
+    pub(super) struct Recording {
         store: HashMapStore,
         hints: std::cell::RefCell<Vec<String>>,
     }
 
     impl Recording {
-        fn take_hints(&self) -> Vec<String> {
+        pub(super) fn take_hints(&self) -> Vec<String> {
             std::mem::take(&mut self.hints.borrow_mut())
         }
     }
@@ -2888,7 +2929,7 @@ mod tests {
     impl ServerStore for Recording {}
 
     /// The first `n` keys `key:<i>` of shard `shard` out of `shards`.
-    fn keys_of_shard(shard: usize, shards: usize, n: usize) -> Vec<String> {
+    pub(super) fn keys_of_shard(shard: usize, shards: usize, n: usize) -> Vec<String> {
         (0..)
             .map(|i| format!("key:{i}"))
             .filter(|key| shard_of(key.as_bytes(), shards) == shard)
@@ -2898,7 +2939,7 @@ mod tests {
 
     /// The hints `prefetch` gives for `keys`: all index hints, then all
     /// item hints.
-    fn hints(keys: &[String]) -> Vec<String> {
+    pub(super) fn hints(keys: &[String]) -> Vec<String> {
         let index = keys.iter().map(|key| format!("index {key}"));
         index
             .chain(keys.iter().map(|key| format!("item {key}")))

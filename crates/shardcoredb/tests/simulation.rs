@@ -30,6 +30,14 @@
 //! the connection's own thread, and must still see every write the
 //! connection made before them.
 //!
+//! With the `replication` feature, every interleaving is run once more with
+//! shards that are replicated (each the only member of its group): a
+//! command on a key then waits for its shard's log. The scheduler decides
+//! as well when a thread ends an iteration, which is when its shard
+//! proposes what it has taken and executes what is committed, and when the
+//! bytes a shard wants in its log count as synced. The replies must be the
+//! same.
+//!
 //! A failure names its seed, and replays exactly.
 
 mod common;
@@ -37,10 +45,16 @@ mod common;
 use std::collections::VecDeque;
 
 use common::script::{Rng, Script, key_name};
+#[cfg(feature = "replication")]
+use shardcoredb::dispatch::replicated::Waiting;
 use shardcoredb::dispatch::{Batch, Dispatcher, shard_of};
 use shardcoredb::hot::HotConfig;
 use shardcoredb::replies::{OutputLimits, ReplyQueue};
 use shardcoredb::session::{Flow, ProtocolError, Session};
+#[cfg(feature = "replication")]
+use shardcoredb_replication::node::{NodeView, ShardStatus};
+#[cfg(feature = "replication")]
+use shardcoredb_replication::shard::Output;
 use shardcoredb_resp::Parser;
 use shardcoredb_storage::{Engine, ShardStore};
 
@@ -81,8 +95,19 @@ impl Conn {
     fn feed(&mut self, id: usize, data: &[u8], node: &mut Node, limits: &OutputLimits) {
         let dispatcher = &mut node.dispatcher;
         let replies = &mut self.replies;
+        // Chosen once for all the requests received together, as the
+        // server's event loop does.
+        #[cfg(feature = "replication")]
+        let replicated = node.log.is_some();
+        #[cfg(not(feature = "replication"))]
+        let replicated = false;
         let fed = self.session.feed(data, &mut node.parser, |request, raw| {
-            dispatcher.dispatch(id as u32, replies, request, raw);
+            if replicated {
+                #[cfg(feature = "replication")]
+                dispatcher.dispatch_replicated(id as u32, replies, request, raw);
+            } else {
+                dispatcher.dispatch(id as u32, replies, request, raw);
+            }
             if limits.is_over(replies, 0) {
                 Flow::Stop
             } else {
@@ -93,6 +118,78 @@ impl Conn {
             panic!("connection {id}: protocol error: {message}");
         }
         self.paused = limits.is_over(&self.replies, 0);
+        #[cfg(feature = "replication")]
+        if let Some(log) = &mut node.log {
+            log.dirty = true;
+        }
+    }
+}
+
+/// What a thread with a replicated shard has besides its dispatcher.
+#[cfg(feature = "replication")]
+struct Log {
+    /// What the last end of an iteration left to be done.
+    out: Output<Waiting>,
+    /// How far the shard's log is written and not reported as synced: a
+    /// segment and an offset.
+    unsynced: Option<(u64, u64)>,
+    /// Something has happened since the thread last ended an iteration
+    /// with nothing to do.
+    dirty: bool,
+    now_ms: u64,
+}
+
+#[cfg(feature = "replication")]
+impl Node {
+    /// Ends an iteration, delivering the results for this thread's
+    /// connections.
+    fn finish(&mut self, id: usize, conns: &mut [Conn], context: &str) {
+        let log = self.log.as_mut().unwrap();
+        self.dispatcher
+            .finish_iteration(log.now_ms, &mut log.out, |ticket, body| {
+                let conn = &mut conns[ticket.conn as usize];
+                assert_eq!(conn.node, id, "{context}: result sent to the wrong thread");
+                conn.replies.complete(ticket.slot, body);
+            })
+            .unwrap_or_else(|fatal| panic!("{context}: thread {id}: {fatal}"));
+        if !log.out.wal.is_empty() || log.out.sync {
+            log.unsynced = Some((log.out.wal_segment, log.out.wal_end()));
+        }
+        log.dirty = !log.out.is_empty();
+    }
+
+    /// The shard's log is synced as far as it was written.
+    fn sync(&mut self) {
+        let log = self.log.as_mut().unwrap();
+        let (segment, offset) = log.unsynced.take().unwrap();
+        let replica = self.dispatcher.replica_mut().unwrap();
+        replica.wal_synced(segment, offset);
+        log.dirty = true;
+    }
+
+    /// Makes the shard replicated, with this node as the only member of
+    /// its group, and has it elect itself.
+    fn replicate(&mut self, id: usize, threads: usize, view: &NodeView, now_ms: u64) {
+        let replica = common::replicated::only_member(id, threads);
+        self.dispatcher.replicate(replica);
+        self.log = Some(Log {
+            out: Output::new(),
+            unsynced: None,
+            dirty: false,
+            now_ms,
+        });
+        for _ in 0..1_000 {
+            let replica = self.dispatcher.replica_mut().unwrap();
+            if replica.status() == ShardStatus::Serving {
+                return;
+            }
+            replica.tick(view);
+            self.finish(id, &mut [], "election");
+            if self.log.as_ref().unwrap().unsynced.is_some() {
+                self.sync();
+            }
+        }
+        panic!("thread {id} does not come to serve its shard");
     }
 }
 
@@ -101,6 +198,9 @@ struct Node {
     /// checks the engine against the model.
     dispatcher: Dispatcher<Engine>,
     parser: Parser,
+    /// The shard is replicated.
+    #[cfg(feature = "replication")]
+    log: Option<Log>,
 }
 
 enum Action {
@@ -116,14 +216,22 @@ enum Action {
     HandOver(usize, usize),
     /// A thread takes a batch from one of its rings.
     Receive(usize, usize),
+    /// A thread with a replicated shard ends an iteration.
+    #[cfg(feature = "replication")]
+    Finish(usize),
+    /// The log of a thread's shard is synced as far as it is written.
+    #[cfg(feature = "replication")]
+    Sync(usize),
 }
 
 /// Runs one interleaving; returns how often ready replies were found
 /// waiting for the rest of their pipeline, and how many reads were answered
-/// from hot-key copies and writes held for them.
-fn run(seed: u64, threads: usize, hot: bool) -> (usize, u64, u64) {
+/// from hot-key copies and writes held for them. `replicated`: the shards
+/// are replicated, which takes the `replication` feature.
+fn run(seed: u64, threads: usize, hot: bool, replicated: bool) -> (usize, u64, u64) {
     let mut rng = Rng::new(seed ^ (threads as u64) << 48);
-    let context = format!("seed {seed}, {threads} threads, hot keys {hot}");
+    let context =
+        format!("seed {seed}, {threads} threads, hot keys {hot}, replicated {replicated}");
     let ring_capacity = rng.between(1, 4);
     let max_chunk = [1, 7, 64, 4096][rng.below(4)];
     let limits = OutputLimits {
@@ -135,6 +243,8 @@ fn run(seed: u64, threads: usize, hot: bool) -> (usize, u64, u64) {
     let mut kill = (rng.below(4) == 0).then(|| rng.below(6));
     let context = format!("{context}, {limits:?}");
 
+    #[cfg(feature = "replication")]
+    let view = NodeView::new(threads as u32);
     let mut nodes: Vec<Node> = (0..threads)
         .map(|id| {
             let mut dispatcher = Dispatcher::new(id, threads, Engine::new());
@@ -151,11 +261,20 @@ fn run(seed: u64, threads: usize, hot: bool) -> (usize, u64, u64) {
                 cooldown: 0,
             }));
             // Any time after the deadlines "in the past" of the scripts.
-            dispatcher.set_now_ms(1_700_000_000_000 + id as u64);
-            Node {
+            let now_ms = 1_700_000_000_000 + id as u64;
+            dispatcher.set_now_ms(now_ms);
+            #[cfg_attr(not(feature = "replication"), allow(unused_mut))]
+            let mut node = Node {
                 dispatcher,
                 parser: Parser::new(),
+                #[cfg(feature = "replication")]
+                log: None,
+            };
+            #[cfg(feature = "replication")]
+            if replicated {
+                node.replicate(id, threads, &view, now_ms);
             }
+            node
         })
         .collect();
     let mut conns: Vec<Conn> = (0..rng.between(1, 6))
@@ -237,6 +356,15 @@ fn run(seed: u64, threads: usize, hot: bool) -> (usize, u64, u64) {
                     actions.push(Action::Receive(from, to));
                 }
             }
+            #[cfg(feature = "replication")]
+            if let Some(log) = &node.log {
+                if log.dirty {
+                    actions.push(Action::Finish(from));
+                }
+                if log.unsynced.is_some() {
+                    actions.push(Action::Sync(from));
+                }
+            }
         }
         if actions.is_empty() {
             break;
@@ -292,7 +420,24 @@ fn run(seed: u64, threads: usize, hot: bool) -> (usize, u64, u64) {
                         conn.replies.complete(ticket.slot, body);
                     });
                 assert!(batch.is_empty());
+                #[cfg(feature = "replication")]
+                if let Some(log) = &mut nodes[to].log {
+                    log.dirty = true;
+                }
             }
+            #[cfg(feature = "replication")]
+            Action::Finish(id) => {
+                let node = &mut nodes[id];
+                let log = node.log.as_mut().unwrap();
+                // The thread's clock moves, or stands still.
+                log.now_ms += rng.below(3) as u64;
+                if rng.below(8) == 0 {
+                    node.dispatcher.replica_mut().unwrap().tick(&view);
+                }
+                node.finish(id, &mut conns, &context);
+            }
+            #[cfg(feature = "replication")]
+            Action::Sync(id) => nodes[id].sync(),
         }
 
         for (id, conn) in conns.iter_mut().enumerate() {
@@ -384,6 +529,12 @@ fn run(seed: u64, threads: usize, hot: bool) -> (usize, u64, u64) {
     }
     for node in &nodes {
         assert_eq!(node.dispatcher.awaiting(), 0, "{context}");
+        // Nothing is left waiting for a log.
+        #[cfg(feature = "replication")]
+        if let Some(replica) = node.dispatcher.replica() {
+            assert_eq!(replica.queued(), 0, "{context}");
+            assert_eq!(node.dispatcher.parked_reads(), 0, "{context}");
+        }
     }
     // ...and the shards together hold what the models hold, every key on
     // the shard it hashes to.
@@ -391,7 +542,8 @@ fn run(seed: u64, threads: usize, hot: bool) -> (usize, u64, u64) {
     for (id, conn) in conns.iter().enumerate().filter(|(_, conn)| !conn.killed) {
         for n in 0..MAX_KEYS {
             let key = key_name(&format!("c{id}"), n);
-            // Asked of the thread that owns the key, so answered at once.
+            // Asked of the thread that owns the key, so answered at once
+            // (also by a replicated shard: this goes past its log).
             let node = &mut nodes[shard_of(&key, threads)];
             let mut queue = ReplyQueue::new();
             let mut raw = Vec::new();
@@ -434,7 +586,7 @@ fn replies_match_the_model_under_random_interleavings() {
         for hot in [false, true] {
             let (mut held, mut hits, mut writes) = (0, 0, 0);
             for seed in 0..seeds {
-                let run = run(seed, threads, hot);
+                let run = run(seed, threads, hot, false);
                 held += run.0;
                 hits += run.1;
                 writes += run.2;
@@ -459,5 +611,27 @@ fn replies_match_the_model_under_random_interleavings() {
                 eprintln!("{threads} threads: {hits} reads from copies, {writes} held writes");
             }
         }
+    }
+}
+
+#[cfg(feature = "replication")]
+#[test]
+fn replies_match_the_model_when_every_shard_waits_for_its_log() {
+    let seeds = std::env::var("SHARDCOREDB_SIMULATION_SEEDS")
+        .ok()
+        .and_then(|seeds| seeds.parse().ok())
+        .unwrap_or(150);
+    let mut counts = vec![1, 2, 3, 5, 8];
+    counts.extend(common::many_threads());
+    for threads in counts {
+        let mut held = 0;
+        for seed in 0..seeds {
+            let (waiting, hits, writes) = run(seed, threads, false, true);
+            held += waiting;
+            // A replicated shard has no copies of hot keys.
+            assert_eq!((hits, writes), (0, 0), "{threads} threads, seed {seed}");
+        }
+        // Even with one thread a reply waits now: for the log.
+        assert_eq!(held == 0, seeds == 0, "{threads} threads");
     }
 }
