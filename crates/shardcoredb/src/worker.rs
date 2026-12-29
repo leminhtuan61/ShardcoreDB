@@ -765,7 +765,7 @@ impl Worker {
                     OP_WAKE => self.on_wake(result)?,
                     OP_CANCEL => self.on_cancel(slot, result),
                     #[cfg(feature = "replication")]
-                    crate::peer::OP_PEER_ACCEPT..=crate::peer::OP_PEER_CONNECT => {
+                    crate::peer::OP_PEER_ACCEPT..=crate::peer::OP_PEER_CANCEL => {
                         self.on_peer((user_data, result, flags))?;
                     }
                     // Completions of file operations (`OP_FILE`) are handled

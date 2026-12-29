@@ -127,6 +127,15 @@ const JOBS: usize = 2;
 #[cfg(feature = "replication")]
 const JOB_WAL: u32 = JOBS as u32;
 
+/// The first of the jobs that read and write the snapshots which travel
+/// between the nodes of a replicated shard; see
+/// [`Shard::set_lanes`](Shard::set_lanes). They are not in the table
+/// either. The low byte of the number such a request comes back with is
+/// this plus the number of the lane, and the three bytes above it are the
+/// generation of the lane's job.
+#[cfg(feature = "replication")]
+const JOB_LANE: u32 = JOBS as u32 + 1;
+
 /// The `user_data` of the requests of a shard's log.
 #[cfg(feature = "replication")]
 pub(crate) const WAL_USER_DATA: u64 = (OP_FILE << 32) | JOB_WAL as u64;
@@ -300,6 +309,10 @@ pub(crate) struct Shard {
     /// its request in the kernel points into it.
     #[cfg(feature = "replication")]
     wal: Option<Box<WalFile>>,
+    /// The file jobs of the snapshots that travel between this node and
+    /// the others, if the shard is replicated.
+    #[cfg(feature = "replication")]
+    lanes: Vec<replicated::Lane>,
 }
 
 impl Shard {
@@ -333,6 +346,8 @@ impl Shard {
             exhausted: false,
             #[cfg(feature = "replication")]
             wal: None,
+            #[cfg(feature = "replication")]
+            lanes: Vec::new(),
         }
     }
 
@@ -358,6 +373,11 @@ impl Shard {
                 if let Some(wal) = &mut self.wal {
                     wal.complete(cqe.result());
                 }
+                continue;
+            }
+            #[cfg(feature = "replication")]
+            if job_id & 0xff >= JOB_LANE {
+                replicated::lane_completed(&mut self.lanes, job_id, cqe.result());
                 continue;
             }
             let Some(Finished::Written(mut buffer)) = self.jobs.complete(job_id, cqe.result())

@@ -30,8 +30,8 @@
 //!   (`remove`, `syncdir`);
 //! * `log-append-<operation>` and `log-start-<operation>`: the others of
 //!   the log.
-//! * `send-chunk`: a piece of a snapshot is about to be handed to the
-//!   shard's member for another node;
+//! * `send-chunk`: a piece of a snapshot was read and is about to be
+//!   handed to the shard's member for another node;
 //! * `install-chunk`, `install-sync`, `install-rename` and
 //!   `install-syncdir`: a piece of a snapshot that another node sends is
 //!   about to be written and loaded, and the file operations that make the

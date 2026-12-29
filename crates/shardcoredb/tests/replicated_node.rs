@@ -256,6 +256,9 @@ fn a_restart_restores_what_was_written() {
     // Twice: executing the log again leaves the log as it was.
     for _ in 0..2 {
         let server = start(dir.path(), threads).unwrap();
+        // A node that is alone has executed its log before it accepts a
+        // connection, and says so.
+        assert!(server.ready(), "a node that accepts connections is ready");
         let mut c = Client::new(server.connect());
         check(&mut c, false);
         // The key whose time ran out while the server was down may still
