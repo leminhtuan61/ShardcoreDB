@@ -52,7 +52,25 @@ that node ending itself while a snapshot arrives, before its file is synced, bef
 renamed, between the rename and the sync of the directory, and before its log has the
 mark of the snapshot (`install-chunk`, `install-sync`, `install-rename`,
 `install-syncdir`, `log-cut-create`), and with the leader ending itself in the middle of
-sending (`send-chunk`).
+sending (`send-chunk`). Further tests there use snapshots of about 24 MiB per shard, which
+take hundreds of pieces: one is sent and loaded; the test kills the node that receives, or
+the node that sends, with `SIGKILL` at a moment when a snapshot is on its way, and every
+write that was answered is read afterwards from the node that was sent it; a node is
+stopped (`SIGSTOP`) just after it began a snapshot of its own and is sent one when it goes
+on, which it takes in place of its own; and two nodes of five are sent the snapshots of
+their shards at the same time (the nodes that stayed stand still until both are back, and
+the test goes round again if no shard was seen sending to both at once). A transfer of
+hundreds of megabytes is a test of its own that is not run by default (it writes and
+holds that much on each of three nodes; it has been run with 256 and with 512):
+
+```sh
+SHARDCOREDB_TEST_TRANSFER_MB=256 cargo test -p shardcoredb --features replication \
+    --test replicated_transfer -- --ignored --nocapture hundreds_of_megabytes
+```
+
+These tests find the node that leads, and wait for a node that was started, by asking
+the nodes (`ready` and `shards_served` of `INFO replication`), not by sending writes until
+one is taken.
 
 `crates/shardcoredb/tests/replicated_rules.rs` holds the tests of what keeps the copies of a
 replicated shard the same, without threads or I/O and on every platform: a shard with a
