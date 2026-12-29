@@ -4,6 +4,8 @@ FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+# Cargo features of the server to build with, comma separated; none by default.
+ARG FEATURES=""
 # The target directory is a cache shared by every build of this Dockerfile on
 # the machine, whichever checkout or commit it comes from. Cargo decides that
 # a crate is fresh by comparing file times, so sources older than the last
@@ -14,7 +16,7 @@ COPY crates crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     find Cargo.toml Cargo.lock crates -type f -exec touch {} + \
-    && cargo build --release --locked -p shardcoredb \
+    && cargo build --release --locked -p shardcoredb ${FEATURES:+--features "$FEATURES"} \
     && cp target/release/shardcoredb /usr/local/bin/shardcoredb
 
 # Same base as the kevy target; it has the shell tools run.sh uses to read /proc.
