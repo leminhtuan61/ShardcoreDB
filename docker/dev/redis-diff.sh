@@ -4,6 +4,7 @@
 #
 #   docker/dev/redis-diff.sh                               # 100000 commands, random seed
 #   COMMANDS=10000000 SEED=1 docker/dev/redis-diff.sh
+#   REPLICATED=1 docker/dev/redis-diff.sh                  # a single replicated node
 #
 # Redis runs in a container of its own, from the image named below. On Linux
 # the server and the test program are built and run on the host; elsewhere
@@ -17,6 +18,9 @@
 #   THREADS      threads of the ShardcoreDB server [default: 4]
 #   SERVER_ARGS  more options for the ShardcoreDB server, separated by blanks
 #                (optional), e.g. "--output-buffer-limit 64"
+#   REPLICATED   1: ShardcoreDB runs as a single replicated node, built with
+#                the feature `replication`, with its data in a directory that
+#                is removed afterwards [default: 0]
 #   REDIS_IMAGE  the Redis to compare with [default: the pinned one below]
 set -euo pipefail
 
@@ -35,14 +39,14 @@ if [[ "${1:-}" != "--inner" ]]; then
   trap cleanup EXIT
   redis=(redis-server --save "" --appendonly no)
   export COMMANDS="$commands" THREADS="$threads" REDIS_VERSION="${redis_image##*:}"
-  export SERVER_ARGS="${SERVER_ARGS:-}"
+  export SERVER_ARGS="${SERVER_ARGS:-}" REPLICATED="${REPLICATED:-0}"
   if [[ "$(uname -s)" == Linux ]]; then
     docker run --detach --name "$container" --publish 127.0.0.1::6379 "$redis_image" "${redis[@]}" >/dev/null
     port="$(docker port "$container" 6379/tcp | head -n 1 | sed 's/.*://')"
     REDIS_ADDR="127.0.0.1:$port" "$here/redis-diff.sh" --inner
   else
     docker run --detach --name "$container" "$redis_image" "${redis[@]}" >/dev/null
-    DOCKER_ARGS="${DOCKER_ARGS:-} --network container:$container --env COMMANDS --env THREADS --env REDIS_VERSION --env SERVER_ARGS --env SEED=${SEED:-}" \
+    DOCKER_ARGS="${DOCKER_ARGS:-} --network container:$container --env COMMANDS --env THREADS --env REDIS_VERSION --env SERVER_ARGS --env REPLICATED --env SEED=${SEED:-}" \
       "$here/run.sh" docker/dev/redis-diff.sh --inner
   fi
   exit
@@ -51,14 +55,23 @@ fi
 # From here on: where the server can run, with Redis reachable at REDIS_ADDR.
 redis_addr="${REDIS_ADDR:-127.0.0.1:6379}"
 
-cargo build --release --package shardcoredb --bin shardcoredb --example redis_diff
+features=()
+[[ "${REPLICATED:-0}" == 1 ]] && features=(--features replication)
+cargo build --release --package shardcoredb --bin shardcoredb --example redis_diff \
+  ${features[@]+"${features[@]}"}
 target_dir="$(cargo metadata --format-version 1 --no-deps | sed -E 's/.*"target_directory":"([^"]+)".*/\1/')"
 
 log="$(mktemp)"
+data_dir=""
 read -r -a server_args <<<"${SERVER_ARGS:-}"
-"$target_dir/release/shardcoredb" --port 0 --threads "$threads" "${server_args[@]}" >"$log" &
+if [[ "${REPLICATED:-0}" == 1 ]]; then
+  data_dir="$(mktemp -d)"
+  # The peer port is never listened on: the node is alone.
+  server_args+=(--peers 1=127.0.0.1:1 --node-id 1 --cluster-id 1 --data-dir "$data_dir")
+fi
+"$target_dir/release/shardcoredb" --port 0 --threads "$threads" ${server_args[@]+"${server_args[@]}"} >"$log" &
 server_pid=$!
-trap 'kill "$server_pid" 2>/dev/null || true; rm -f "$log"' EXIT
+trap 'kill "$server_pid" 2>/dev/null || true; rm -rf "$log" "$data_dir"' EXIT
 
 # The server's first line of output ends with "listening on <ip>:<port>".
 for _ in $(seq 100); do
@@ -77,6 +90,7 @@ done
 args=(--redis "$redis_addr" --shardcoredb "$shardcoredb_addr" --commands "$commands")
 [[ -n "${SEED:-}" ]] && args+=(--seed "$SEED")
 [[ -n "${REDIS_VERSION:-}" ]] && args+=(--redis-version "$REDIS_VERSION")
+[[ "${REPLICATED:-0}" == 1 ]] && args+=(--replicated-node)
 "$target_dir/release/examples/redis_diff" "${args[@]}"
 
 kill -0 "$server_pid" 2>/dev/null || { echo "the server died during the test" >&2; exit 1; }
