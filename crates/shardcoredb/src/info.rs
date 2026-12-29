@@ -23,9 +23,52 @@ const REDIS_VERSION: &str = "7.4.0";
 
 /// Milliseconds since the Unix epoch.
 pub fn unix_time_ms() -> u64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    #[cfg(feature = "replication")]
+    let now = now.saturating_add_signed(test_clock::offset_ms());
+    now
+}
+
+/// For tests only: a wall clock that is off. If the environment variable
+/// `SHARDCOREDB_TEST_CLOCK_OFFSET_FILE` names a file, the number of
+/// milliseconds in it (signed; anything else counts as 0) is added to every
+/// reading of the clock. The file is read again at most every 20 ms, so a
+/// test can move the clock of a running node, as a clock that is stepped.
+/// Without the variable nothing is read.
+#[cfg(feature = "replication")]
+mod test_clock {
+    use std::cell::Cell;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+    thread_local! {
+        static LAST: Cell<Option<(Instant, i64)>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn offset_ms() -> i64 {
+        let file = FILE.get_or_init(|| {
+            std::env::var_os("SHARDCOREDB_TEST_CLOCK_OFFSET_FILE").map(PathBuf::from)
+        });
+        let Some(file) = file else {
+            return 0;
+        };
+        LAST.with(|last| match last.get() {
+            Some((read, offset)) if read.elapsed() < Duration::from_millis(20) => offset,
+            _ => {
+                let offset = std::fs::read_to_string(file)
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok())
+                    .unwrap_or(0);
+                last.set(Some((Instant::now(), offset)));
+                offset
+            }
+        })
+    }
 }
 
 /// Figures of one shard, or their sum over all shards.
