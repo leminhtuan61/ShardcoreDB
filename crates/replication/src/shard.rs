@@ -120,7 +120,10 @@
 //!   at that point of the steps the store holds exactly what the snapshot
 //!   has to. The owner writes it in its own time and reports
 //!   [`snapshot_durable`](Shard::snapshot_durable) when no crash can take
-//!   it any more. One snapshot is asked for at a time.
+//!   it any more. One snapshot is asked for at a time. Between two
+//!   iterations [`Shard::applied_mark`] says whether the store is at the
+//!   end of an entry, and of which, and [`Shard::begin_snapshot`] lets the
+//!   owner take the snapshot there instead.
 //! * **Truncating.** Only after that report: the log goes on in a new
 //!   segment, which begins with the snapshot's mark, the entries behind it
 //!   and the hard state, so that it does not need the segments before it.
@@ -414,7 +417,9 @@ pub enum Do<T> {
     /// Take a snapshot of the store as it is at this step, to stand for
     /// what is given here. It need not be written before the next step;
     /// when it is kept, report [`Shard::snapshot_durable`], and if it
-    /// cannot be, [`Shard::snapshot_failed`].
+    /// cannot be, [`Shard::snapshot_failed`]. An owner that cannot begin a
+    /// snapshot in the middle of the steps begins it after them, where
+    /// [`Shard::begin_snapshot`] says what it then stands for.
     Snapshot(SnapshotMeta),
 }
 
@@ -1135,6 +1140,44 @@ impl<T> Shard<T> {
     /// last entry applied that carried one.
     pub fn applied(&self) -> (SnapshotMark, u64) {
         (self.applied, self.applied_stamp)
+    }
+
+    /// The entry that the store is exactly at, once the steps of the last
+    /// [`Output`] are run: its effect is in the store in full, and nothing
+    /// of the entry behind it. `None` while an entry is applied in part
+    /// (its remaining steps come with a later iteration), while the shard
+    /// is [empty](Self::empty), and before it has started.
+    pub fn applied_mark(&self) -> Option<SnapshotMark> {
+        let whole = self.started && !self.stopped && !self.empty && self.applying.is_none();
+        whole.then_some(self.applied)
+    }
+
+    /// The owner begins a snapshot of the store between two iterations,
+    /// with the steps of the last [`Output`] run: of its own accord, or
+    /// because it could not take the one a [`Do::Snapshot`] asked for at
+    /// that step. Returns what the snapshot stands for, which is reported
+    /// with [`snapshot_durable`](Self::snapshot_durable) or
+    /// [`snapshot_failed`](Self::snapshot_failed) like one that was asked
+    /// for, and which takes the place of one that was asked for and not
+    /// reported. `None` if the store is not at the end of an entry (see
+    /// [`applied_mark`](Self::applied_mark)) or holds nothing that the
+    /// latest snapshot does not: there is no snapshot to take now.
+    pub fn begin_snapshot(&mut self) -> Option<SnapshotMeta> {
+        let mark = self.applied_mark()?;
+        let have = self
+            .durable
+            .as_ref()
+            .map_or(0, |durable| durable.mark.index);
+        if mark.index <= have || self.compact.is_some() {
+            return None;
+        }
+        let meta = SnapshotMeta {
+            mark,
+            voters: self.config.node.voters.clone(),
+            now_ms: self.applied_stamp,
+        };
+        self.taking = Some(meta.clone());
+        Some(meta)
     }
 
     /// What the latest snapshot of the store that is kept stands for.

@@ -302,6 +302,10 @@ impl Host {
                 }
             }
         }
+        // Between two iterations the shard knows where the store is.
+        if let Some(mark) = self.node.shard(shard).applied_mark() {
+            assert_eq!(mark.index, self.applied[at], "the end of an entry");
+        }
         for read in out.reads.drain(..) {
             let driver = self.node.shard_mut(shard);
             match &self.snapshots[at] {
@@ -1029,6 +1033,47 @@ fn a_log_is_cut_only_behind_a_snapshot_that_is_kept() {
     // A leader was elected in the meantime, with an entry of its own.
     assert!(cluster.host(leader).applied[0] >= applied);
     assert_eq!(cluster.host(leader).take_replies(), []);
+}
+
+#[test]
+fn the_owner_takes_a_snapshot_between_two_iterations() {
+    fn large(config: &mut ShardConfig) {
+        config.keep_bytes = 0;
+    }
+    let mut host = Host::open(1, vec![None], large);
+    // Before the shard has started the store is nowhere.
+    assert_eq!(host.shard(0).applied_mark(), None);
+    assert_eq!(host.shard(0).begin_snapshot(), None);
+    drop(host);
+
+    let mut cluster = Cluster::with(1, large);
+    let (leader, ..) = cluster.roles();
+    for ticket in 0..4 {
+        cluster.write(leader, ticket);
+    }
+    let host = cluster.host(leader);
+    let applied = host.applied[0];
+    let mark = host
+        .shard(0)
+        .applied_mark()
+        .expect("at the end of an entry");
+    assert_eq!(mark.index, applied);
+    // The shard has asked for none: the log is short.
+    assert_eq!(host.shard(0).stats().snapshots_asked, 0);
+    let meta = host.shard(0).begin_snapshot().expect("a snapshot to take");
+    assert_eq!(meta.mark, mark);
+    let bytes = store_bytes(applied, &host.stores[0]);
+    host.taken[0] = Some((meta.clone(), bytes));
+    assert_eq!(host.keep_snapshot(0), applied);
+    host.finish(0, 0);
+    let shard = host.node.shard(0);
+    assert_eq!(shard.snapshot(), Some(&meta));
+    assert_eq!((shard.segment(), shard.stats().compactions), (1, 1));
+    assert_eq!(shard.group().log().first_index(), applied + 1);
+    // The store holds nothing that the snapshot does not.
+    assert_eq!(host.shard(0).begin_snapshot(), None);
+    cluster.write(leader, 9);
+    assert!(cluster.host(leader).shard(0).begin_snapshot().is_some());
 }
 
 #[test]

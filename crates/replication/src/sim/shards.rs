@@ -579,6 +579,8 @@ struct Local {
     writing: Option<(u64, Vec<u8>)>,
     /// The indexes of the snapshots that have a file, whole or not.
     files: BTreeSet<u64>,
+    /// The shard asked for a snapshot that is not begun yet.
+    snapshot_due: bool,
     arriving: Option<Arriving>,
     /// Number of snapshots that began to arrive.
     arrivals: u64,
@@ -826,6 +828,7 @@ impl ShardNode {
             snapshot: None,
             writing: None,
             files: BTreeSet::new(),
+            snapshot_due: false,
             arriving: None,
             arrivals: 0,
             leaving: BTreeMap::new(),
@@ -1177,7 +1180,19 @@ impl ShardNode {
                             out.applied_state(entry.index, local.store.digest(), time);
                         }
                     }
-                    Do::Snapshot(meta) => {
+                    // The snapshot is taken behind the steps, where the
+                    // shard is asked what the store then holds.
+                    Do::Snapshot(_) => local.snapshot_due = true,
+                }
+            }
+            if std::mem::take(&mut local.snapshot_due) {
+                match driver.begin_snapshot() {
+                    // With [`Fault::ReadBeforeApplied`] the store is not
+                    // where the shard has it.
+                    Some(meta) if meta.mark.index != local.store.applied() => {
+                        driver.snapshot_failed(meta.mark.index);
+                    }
+                    Some(meta) => {
                         let index = meta.mark.index;
                         let bytes = encode_snapshot(&meta, &local.store);
                         let name = snapshot_file(shard, index);
@@ -1196,6 +1211,9 @@ impl ShardNode {
                             out.sync(self.tokens.token(done), &name);
                         }
                     }
+                    // An entry is applied in part: after the steps that
+                    // end it. Or there is nothing to take any more.
+                    None => local.snapshot_due = driver.applied_mark().is_none(),
                 }
             }
             let mut refused = Vec::new();
