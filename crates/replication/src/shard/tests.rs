@@ -10,6 +10,7 @@ use super::*;
 use crate::group::silent;
 use crate::wal::SEGMENT_HEADER_LEN;
 
+mod damage;
 mod wal_failed;
 
 /// What a client was told.
@@ -482,8 +483,10 @@ fn a_file_that_is_not_a_log_is_not_opened() {
         let config = settings(1, 2, shard);
         Shard::<u32>::open(config, SnapshotMark::default(), Some(file), &silent())
     };
-    assert!(matches!(open(b"", 0), Err(OpenError::Header(_))));
     assert!(matches!(open(&[7; 200], 0), Err(OpenError::Header(_))));
+    // An empty file is one that was never written to: a new log.
+    let (_, start) = open(b"", 0).unwrap();
+    assert_eq!((start.len, start.write.len()), (0, SEGMENT_HEADER_LEN));
 
     // The log of another shard.
     let host = Host::open(1, vec![None, None], |_| {});

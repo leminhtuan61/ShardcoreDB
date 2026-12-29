@@ -2,7 +2,7 @@
 //! drives it.
 //!
 //! [`Shard`] puts the parts of a replica together: the member of the
-//! shard's group ([`Group`], with its [`ShardLog`](crate::log::ShardLog)),
+//! shard's group ([`Group`], with its [`ShardLog`]),
 //! the writer of the shard's write-ahead log, the queue of the operations
 //! that wait for the log ([`CommitQueue`]) and the shard's part of the
 //! node's leadership policy ([`ShardPolicy`]). Like the parts it does no
@@ -67,6 +67,35 @@
 //! acknowledged them again from memory would have promised what a power
 //! loss can still take.
 //!
+//! **A file that is damaged where it had been synced is not opened.** A
+//! member that came back with less than it had acknowledged, entries or a
+//! vote, would break what the group relies on, so [`Shard::open`] cuts a
+//! file only where its bytes can be the tail of a write that was never
+//! reported as synced, and refuses every other file that does not read
+//! ([`OpenError`]). It tells the two apart by the sync marks in the file
+//! ([`crate::wal`]): the bytes of an [`Output::wal`] begin with one
+//! whenever everything handed out before was reported as synced
+//! ([`Shard::wal_synced`]) by the time of that [`finish`](Shard::finish).
+//! So, for a file that does not read at some offset:
+//!
+//! * a sync mark anywhere behind that offset: the bytes there were synced.
+//!   The file is refused ([`ReplayError::Damaged`], with both offsets);
+//! * no sync mark behind it: the bytes are part of what was handed out
+//!   since the last sync mark, and are cut off. This is the limit: damage
+//!   in that last part of the file, the last sync mark included, is not
+//!   told from an interrupted write even if the bytes had been synced, and
+//!   the member comes back without the records from there on;
+//! * a header that does not read: refused if the file holds anything
+//!   behind the place of the header, because records are written only
+//!   after the header was synced. A file with nothing there is begun anew:
+//!   its shard never wrote, so it never acknowledged;
+//! * a log that reads and ends before the entry that its own hard state
+//!   says is committed: refused ([`RecoverError::CommitBeyondLog`]).
+//!
+//! Nothing here repairs a file that was refused. The member stays down
+//! until an operator has dealt with it; a member that is rebuilt from the
+//! others is not something this crate does.
+//!
 //! From then on [`Output::wal`] is appended at [`Output::wal_offset`], and
 //! the owner reports how far the file is written and how far it is synced.
 //! Offsets are those of the file. What the protocol may only say once its
@@ -124,7 +153,10 @@ use crate::node::{NodeConfig, NodeView, ShardPolicy, ShardStatus};
 use crate::peer::{
     Event, Frame, FrameKind, Hello, Inbound, InboundError, MAX_PAYLOAD_LEN, Mismatch, encode_frame,
 };
-use crate::wal::{Identity, RecordWriter, Replay, ReplayError, SegmentHeader, SnapshotMark};
+use crate::wal::{
+    HeaderError, Identity, RecordWriter, Replay, ReplayError, SegmentHeader, SnapshotMark,
+    holds_no_record,
+};
 
 /// The longest request [`Shard::write`] takes: a log entry with one such
 /// request still fits into a frame, with room for what the protocol adds.
@@ -205,16 +237,19 @@ impl ShardConfig {
     }
 }
 
-/// Why a shard cannot be opened.
+/// Why a shard cannot be opened. None of these is what a crash or a power
+/// loss leaves of a file that was written as [`Start`] and [`Output`] say:
+/// the file needs an operator, and the member stays down until then.
 #[derive(Debug)]
 pub enum OpenError {
-    /// The file does not begin with the header of a segment. A file whose
-    /// header was written and never synced looks like this after a power
-    /// loss, and so does a file that is not a log at all; only the owner
-    /// can tell which. If the header never reached the disk, the shard has
-    /// never acknowledged anything and may be opened as new.
+    /// The file does not begin with the header of a segment and holds
+    /// something behind the place of one: its header was synced once and
+    /// is damaged, or the file is not a log, or it is of another version
+    /// of the format. (A file that holds nothing behind the place of a
+    /// header is not refused: it is begun anew.)
     Header(ReplayError),
-    /// The file is the log of another shard, or is damaged before its end.
+    /// The file is the log of another shard, or is damaged in a part that
+    /// was synced ([`ReplayError::Damaged`]).
     Replay(ReplayError),
     /// The log does not fit the snapshot the store was loaded from, or
     /// contradicts itself.
@@ -478,6 +513,9 @@ pub struct Shard<T> {
     policy: ShardPolicy,
 
     wal: RecordWriter,
+    /// The checksum of the header of the file: what its sync marks are
+    /// seeded with.
+    segment: u64,
     /// Bytes of the file that were handed out to be written, or were there
     /// at the start.
     wal_len: u64,
@@ -517,12 +555,13 @@ impl<T> Shard<T> {
     ///
     /// `base` is where the snapshot ends that the shard's store was loaded
     /// from; the default if there was none. `segment` is what the shard's
-    /// log file holds, or `None` if there is no file, or if the owner
-    /// knows that the file's header never reached the disk (see
-    /// [`OpenError::Header`]). `logger` gets what the protocol has to say.
+    /// log file holds, or `None` if there is no file. `logger` gets what
+    /// the protocol has to say.
     ///
     /// Returns the shard and what to do with the file before the shard
-    /// does anything; see [`Start`].
+    /// does anything; see [`Start`]. A file that is damaged where it had
+    /// been synced is refused; see the
+    /// [module](self#the-write-ahead-log).
     pub fn open(
         config: ShardConfig,
         base: SnapshotMark,
@@ -530,7 +569,16 @@ impl<T> Shard<T> {
         logger: &slog::Logger,
     ) -> Result<(Self, Start), OpenError> {
         let identity = config.identity();
-        let (log, wal, start) = match segment {
+        // A file whose header does not read and that holds nothing else
+        // was begun and never synced: whoever begins a file syncs the
+        // header before anything is written behind it.
+        let unbegun = |bytes: &[u8]| {
+            matches!(
+                SegmentHeader::decode(bytes),
+                Err(HeaderError::Truncated | HeaderError::BadMagic | HeaderError::BadChecksum)
+            ) && holds_no_record(bytes)
+        };
+        let (log, wal, seed, start) = match segment.filter(|bytes| !unbegun(bytes)) {
             Some(bytes) => {
                 let mut replay = Replay::new(identity);
                 let report = replay.segment(bytes).map_err(|error| match error {
@@ -547,7 +595,7 @@ impl<T> Shard<T> {
                     write: Vec::new(),
                     end: len,
                 };
-                (log, RecordWriter::new(report.chain), start)
+                (log, RecordWriter::new(report.chain), report.segment, start)
             }
             None => {
                 let header = SegmentHeader {
@@ -556,12 +604,13 @@ impl<T> Shard<T> {
                     first_index: base.index + 1,
                 };
                 let mut write = Vec::new();
-                let wal = RecordWriter::new(header.encode(&mut write));
+                let seed = header.encode(&mut write);
                 let log =
                     ShardLog::recover(&config.node.voters, Replay::new(identity).state(), base)
                         .map_err(OpenError::Recover)?;
                 let end = write.len() as u64;
-                (log, wal, Start { len: 0, write, end })
+                let start = Start { len: 0, write, end };
+                (log, RecordWriter::new(seed), seed, start)
             }
         };
         let mut group_config = config.node.group(config.shard);
@@ -573,6 +622,7 @@ impl<T> Shard<T> {
             config,
             group,
             wal,
+            segment: seed,
             wal_len: start.end,
             written: 0,
             synced: 0,
@@ -902,7 +952,24 @@ impl<T> Shard<T> {
         let mut any = false;
         loop {
             let before = out.wal.len();
-            let Some(ready) = self.group.ready(&mut self.wal, &mut out.wal) else {
+            // What this iteration appends begins with a sync mark if the
+            // file is synced up to there: whatever does not read before the
+            // mark, later, is damage and not the tail of a write. Under a
+            // policy that does not sync every append, and whenever an
+            // append is handed out before the sync of the one before it is
+            // reported, there is none.
+            let unmarked = self.wal;
+            if before == 0 && self.synced >= self.wal_len {
+                self.wal.sync_mark(&mut out.wal, self.segment, self.wal_len);
+            }
+            let marked = out.wal.len();
+            let ready = self.group.ready(&mut self.wal, &mut out.wal);
+            if out.wal.len() == marked {
+                // Nothing to vouch for was written behind the mark.
+                out.wal.truncate(before);
+                self.wal = unmarked;
+            }
+            let Some(ready) = ready else {
                 break;
             };
             any = true;

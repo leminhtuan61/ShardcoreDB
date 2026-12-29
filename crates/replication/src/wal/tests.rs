@@ -37,6 +37,8 @@ enum Action {
         back: u8,
         entries: Vec<ModelEntry>,
     },
+    /// A sync mark: the log holds what it held.
+    SyncMark,
 }
 
 /// What a log should hold.
@@ -93,6 +95,7 @@ impl Model {
                 self.entries.extend(entries.iter().cloned());
                 (Some(first), None)
             }
+            Action::SyncMark => (None, None),
         }
     }
 
@@ -132,9 +135,29 @@ struct Written {
     ends: Vec<(usize, usize)>,
     /// `models[k]` is the log after `k` records.
     models: Vec<Model>,
+    /// For each sync mark, the segment it is in and where it starts there.
+    marks: Vec<(usize, usize)>,
 }
 
 impl Written {
+    /// Where the first sync mark of `segment` starts that starts at
+    /// `from` or behind it.
+    fn mark_from(&self, segment: usize, from: usize) -> Option<usize> {
+        self.marks
+            .iter()
+            .find(|&&(of, start)| of == segment && start >= from)
+            .map(|&(_, start)| start)
+    }
+
+    /// Where the record of `segment` ends that holds `byte`.
+    fn end_of_record_at(&self, segment: usize, byte: usize) -> usize {
+        self.ends
+            .iter()
+            .find(|&&(of, end)| of == segment && end > byte)
+            .map(|&(_, end)| end)
+            .expect("a record")
+    }
+
     /// The records of segment 0 end at these offsets.
     fn ends_in_first(&self) -> Vec<usize> {
         self.ends
@@ -161,18 +184,26 @@ fn write_log(actions: &[Action], splits: &[bool]) -> Written {
         segments: vec![Vec::new()],
         ends: Vec::new(),
         models: vec![model.clone()],
+        marks: Vec::new(),
     };
-    let mut writer = RecordWriter::new(header(10, 1).encode(&mut written.segments[0]));
+    let mut seed = header(10, 1).encode(&mut written.segments[0]);
+    let mut writer = RecordWriter::new(seed);
     for (i, action) in actions.iter().enumerate() {
         if i > 0 && splits.get(i).copied().unwrap_or(false) {
             let sequence = 10 + written.segments.len() as u64;
             let next = model.last().map_or(1, |last| last + 1);
             let mut segment = Vec::new();
-            writer = RecordWriter::new(header(sequence, next).encode(&mut segment));
+            seed = header(sequence, next).encode(&mut segment);
+            writer = RecordWriter::new(seed);
             written.segments.push(segment);
         }
+        let number = written.segments.len() - 1;
         let out = written.segments.last_mut().unwrap();
         match (action, model.apply(action)) {
+            (Action::SyncMark, _) => {
+                written.marks.push((number, out.len()));
+                writer.sync_mark(out, seed, out.len() as u64);
+            }
             (Action::HardState(state), _) => writer.hard_state(out, *state),
             (Action::Snapshot { .. }, (_, Some(mark))) => writer.snapshot(out, mark),
             (Action::Append { entries, .. }, (Some(first), _)) => {
@@ -231,7 +262,8 @@ fn check_cut(written: &Written, len: usize) {
 }
 
 /// A single-segment log with one bit changed must read as the records
-/// before the one the bit is in.
+/// before the one the bit is in if no sync mark follows that record, and
+/// must not read at all if one does.
 fn check_flip(written: &Written, bit: usize) {
     let mut segment = written.segments[0].clone();
     let byte = bit / 8;
@@ -252,6 +284,16 @@ fn check_flip(written: &Written, bit: usize) {
     } else {
         ends[before - 1]
     };
+    if let Some(synced) = written.mark_from(0, written.end_of_record_at(0, byte)) {
+        let damaged = ReplayError::Damaged {
+            offset: valid_len,
+            synced,
+        };
+        assert_eq!(replay.segment(&segment), Err(damaged), "bit {bit}");
+        assert!(last_sync_mark(&segment).is_some_and(|last| last > byte));
+        return;
+    }
+    assert!(last_sync_mark(&segment).is_none_or(|last| last <= byte));
     let report = replay.segment(&segment).unwrap();
     assert_eq!(report.records, before as u64, "bit {bit}");
     assert_eq!(report.valid_len, valid_len, "bit {bit}");
@@ -261,6 +303,21 @@ fn check_flip(written: &Written, bit: usize) {
         report.stop
     );
     written.models[before].assert_matches(replay.state());
+}
+
+/// The log of [`sample`] as a writer writes it that syncs: what is
+/// appended at once begins with a sync mark, except where the append
+/// before it was not synced yet.
+fn marked_sample() -> Vec<Action> {
+    let mut actions = Vec::new();
+    for (at, action) in sample().into_iter().enumerate() {
+        // The fourth and the last append follow one that was not synced.
+        if at != 3 && at != 6 {
+            actions.push(Action::SyncMark);
+        }
+        actions.push(action);
+    }
+    actions
 }
 
 fn entry(term: u64, data: &[u8]) -> ModelEntry {
@@ -372,17 +429,270 @@ fn a_run_without_entries_is_not_written() {
 
 #[test]
 fn a_log_cut_at_any_length_ends_with_its_last_complete_record() {
-    let written = write_log(&sample(), &[]);
-    for len in 0..=written.segments[0].len() {
-        check_cut(&written, len);
+    for actions in [sample(), marked_sample()] {
+        let written = write_log(&actions, &[]);
+        for len in 0..=written.segments[0].len() {
+            check_cut(&written, len);
+        }
     }
 }
 
 #[test]
-fn a_flipped_bit_anywhere_ends_the_log_before_its_record() {
-    let written = write_log(&sample(), &[]);
-    for bit in 0..written.segments[0].len() * 8 {
-        check_flip(&written, bit);
+fn a_flipped_bit_anywhere_ends_the_log_before_its_record_or_refuses_it() {
+    for actions in [sample(), marked_sample()] {
+        let written = write_log(&actions, &[]);
+        for bit in 0..written.segments[0].len() * 8 {
+            check_flip(&written, bit);
+        }
+    }
+}
+
+/// A log of two appends, each begun with a sync mark: a hard state, and
+/// two entries with the hard state that commits them. Returns the segment
+/// and where the two marks start.
+fn two_appends() -> (Vec<u8>, usize, usize) {
+    let mut segment = Vec::new();
+    let seed = header(10, 1).encode(&mut segment);
+    let mut writer = RecordWriter::new(seed);
+    let first = segment.len();
+    writer.sync_mark(&mut segment, seed, first as u64);
+    let vote = HardState {
+        term: 1,
+        vote: 2,
+        commit: 0,
+    };
+    writer.hard_state(&mut segment, vote);
+    let second = segment.len();
+    writer.sync_mark(&mut segment, seed, second as u64);
+    let entries = [b"one", b"two"].map(|data| EntryRef {
+        term: 1,
+        kind: 0,
+        data,
+    });
+    assert_eq!(writer.entries(&mut segment, 1, entries), 2);
+    writer.hard_state(&mut segment, HardState { commit: 2, ..vote });
+    (segment, first, second)
+}
+
+#[test]
+fn a_sync_mark_is_a_record_that_changes_nothing() {
+    let (segment, first, second) = two_appends();
+    assert_eq!(first, SEGMENT_HEADER_LEN);
+    let (_, mut scanner) = Scanner::new(&segment).unwrap();
+    let mut records = Vec::new();
+    while let Some(raw) = scanner.next_record() {
+        records.push((raw.offset, raw.kind));
+        assert!(Record::decode(raw.kind, raw.payload).is_ok());
+    }
+    assert_eq!(scanner.stop(), Some(Stop::End));
+    assert_eq!(scanner.sync_mark_behind(), None);
+    assert_eq!(
+        records,
+        [
+            (first, RecordKind::SyncMark),
+            (first + SYNC_MARK_RECORD_LEN, RecordKind::HardState),
+            (second, RecordKind::SyncMark),
+            (second + SYNC_MARK_RECORD_LEN, RecordKind::Entries),
+            (
+                segment.len() - RECORD_HEADER_LEN - HARD_STATE_LEN,
+                RecordKind::HardState
+            ),
+        ]
+    );
+    assert_eq!(last_sync_mark(&segment), Some(second));
+
+    let mut replay = Replay::new(IDENTITY);
+    let report = replay.segment(&segment).unwrap();
+    assert_eq!((report.records, report.stop), (5, Stop::End));
+    assert_eq!(report.segment, scanner.segment());
+    let state = replay.into_state();
+    assert_eq!(state.last_index(), Some(2));
+    assert_eq!(state.hard_state().map(|state| state.commit), Some(2));
+
+    // The same log without the marks holds the same.
+    let mut plain = LogState::new();
+    let (_, mut scanner) = Scanner::new(&segment).unwrap();
+    while let Some(raw) = scanner.next_record() {
+        if raw.kind != RecordKind::SyncMark {
+            plain
+                .apply(Record::decode(raw.kind, raw.payload).unwrap())
+                .unwrap();
+        }
+    }
+    assert_eq!(plain, state);
+}
+
+/// Damage before a sync mark is damage to bytes that were synced: the log
+/// is not cut there, it is refused, with the place of the damage and of
+/// the mark.
+#[test]
+fn damage_before_a_sync_mark_refuses_the_log() {
+    let (segment, first, second) = two_appends();
+    for byte in SEGMENT_HEADER_LEN..second {
+        let mut damaged = segment.clone();
+        damaged[byte] ^= 0x10;
+        // The mark and the hard state behind it.
+        let offset = if byte < first + SYNC_MARK_RECORD_LEN {
+            first
+        } else {
+            first + SYNC_MARK_RECORD_LEN
+        };
+        let error = Replay::new(IDENTITY).segment(&damaged).unwrap_err();
+        let synced = second;
+        assert_eq!(error, ReplayError::Damaged { offset, synced }, "{byte}");
+    }
+    let error = ReplayError::Damaged {
+        offset: 88,
+        synced: 128,
+    };
+    assert_eq!(
+        error.to_string(),
+        "the log segment is damaged at offset 88: what is there is not a record, and it was \
+         synced before the record at offset 128 was written"
+    );
+}
+
+/// The limit. From the last sync mark on, that mark included, nothing in
+/// the file says whether the bytes were synced: damage there reads as the
+/// tail of a write that was interrupted, and the log ends before it, also
+/// when the records were synced and acknowledged.
+#[test]
+fn damage_from_the_last_sync_mark_on_is_cut_like_a_torn_tail() {
+    let (segment, _, second) = two_appends();
+    let whole = Replay::new(IDENTITY).segment(&segment).unwrap();
+    assert_eq!(whole.valid_len, segment.len());
+    for byte in second..segment.len() {
+        let mut damaged = segment.clone();
+        damaged[byte] ^= 0x10;
+        let mut replay = Replay::new(IDENTITY);
+        let report = replay.segment(&damaged).unwrap();
+        assert!(matches!(report.stop, Stop::Invalid(_)), "{byte}");
+        assert!(
+            (second..=byte).contains(&report.valid_len),
+            "{byte}: {report:?}"
+        );
+        // The entries are gone with the first byte of their record, and
+        // with the mark in front of it.
+        let entries_end = segment.len() - RECORD_HEADER_LEN - HARD_STATE_LEN;
+        let kept = if byte < entries_end { None } else { Some(2) };
+        assert_eq!(replay.state().last_index(), kept, "{byte}");
+    }
+    // A cut is the same: the tail of the last append, at any length.
+    for len in second..segment.len() {
+        let report = Replay::new(IDENTITY).segment(&segment[..len]).unwrap();
+        assert!(report.valid_len >= second && report.valid_len <= len);
+    }
+}
+
+/// The mark is looked for at every offset, not where records would begin:
+/// behind a record that does not verify nothing says where the next one
+/// starts.
+#[test]
+fn a_sync_mark_is_found_wherever_it_is_behind_the_damage() {
+    let (segment, first, second) = two_appends();
+    let hard_state = first + SYNC_MARK_RECORD_LEN;
+    // The length of the hard state: a record that reaches beyond the file,
+    // one that ends in the middle of the next, one of no length.
+    for len in [u32::MAX, 1 << 20, 30, 25, 23, 1, 0] {
+        let mut damaged = segment.clone();
+        damaged[hard_state..hard_state + 4].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(
+            Replay::new(IDENTITY).segment(&damaged),
+            Err(ReplayError::Damaged {
+                offset: hard_state,
+                synced: second
+            }),
+            "length {len}"
+        );
+    }
+    // Bytes that are missing or added before the mark move it: it is a
+    // mark of the offset it was written at and of no other.
+    let mut shorter = segment.clone();
+    shorter.remove(hard_state + 20);
+    let report = Replay::new(IDENTITY).segment(&shorter).unwrap();
+    assert_eq!(report.valid_len, hard_state);
+    assert_eq!(last_sync_mark(&shorter), Some(first));
+    let mut longer = segment.clone();
+    longer.insert(hard_state + 20, 0);
+    let report = Replay::new(IDENTITY).segment(&longer).unwrap();
+    assert_eq!(report.valid_len, hard_state);
+    assert_eq!(last_sync_mark(&longer), Some(first));
+}
+
+/// Sync marks that happen to be in a file, of another segment or of
+/// another place, are not sync marks of this segment: they prove nothing
+/// and are not read as records.
+#[test]
+fn a_sync_mark_of_another_segment_or_offset_is_none() {
+    let (segment, first, second) = two_appends();
+    let mark = |at: usize| segment[at..at + SYNC_MARK_RECORD_LEN].to_vec();
+
+    // The same records in the next segment of the log, and in the log of
+    // another node: every mark is seeded with its header.
+    for other in [
+        header(11, 1),
+        SegmentHeader {
+            identity: Identity {
+                node: 9,
+                ..IDENTITY
+            },
+            ..header(10, 1)
+        },
+    ] {
+        let mut stale = Vec::new();
+        other.encode(&mut stale);
+        stale.extend_from_slice(&segment[SEGMENT_HEADER_LEN..]);
+        assert_eq!(last_sync_mark(&stale), None);
+        let (_, mut scanner) = Scanner::new(&stale).unwrap();
+        assert!(scanner.next_record().is_none());
+        assert_eq!(scanner.stop(), Some(Stop::Invalid(Invalid::Checksum)));
+        assert_eq!(scanner.sync_mark_behind(), None);
+    }
+
+    // A mark behind the records, where it was not written.
+    let mut moved = segment.clone();
+    moved.extend_from_slice(&mark(second));
+    let report = Replay::new(IDENTITY).segment(&moved).unwrap();
+    assert_eq!(report.valid_len, segment.len());
+    assert_eq!(report.stop, Stop::Invalid(Invalid::Checksum));
+    assert_eq!(last_sync_mark(&moved), Some(second));
+
+    // A mark at its own offset behind other records than it was written
+    // behind. It is a mark of this segment and offset, so the bytes before
+    // it were synced once, and they are not what they were: the log is
+    // refused, with the damage where the mark is.
+    let mut other = Vec::new();
+    let seed = header(10, 1).encode(&mut other);
+    let mut writer = RecordWriter::new(seed);
+    writer.sync_mark(&mut other, seed, first as u64);
+    writer.hard_state(&mut other, HardState::default());
+    assert_eq!(other.len(), second);
+    other.extend_from_slice(&mark(second));
+    assert_eq!(
+        Replay::new(IDENTITY).segment(&other),
+        Err(ReplayError::Damaged {
+            offset: second,
+            synced: second
+        })
+    );
+}
+
+/// What a file is that does not begin with a header: one that was begun
+/// and never synced only if it holds nothing else.
+#[test]
+fn a_file_without_a_header_is_new_only_if_it_holds_nothing_else() {
+    let (segment, _, _) = two_appends();
+    for len in 0..=SEGMENT_HEADER_LEN {
+        assert!(holds_no_record(&segment[..len]), "{len} bytes");
+    }
+    // Space that was reserved behind the header.
+    let mut reserved = segment[..SEGMENT_HEADER_LEN].to_vec();
+    reserved.resize(4096, 0);
+    assert!(holds_no_record(&reserved));
+    reserved[4095] = 1;
+    assert!(!holds_no_record(&reserved));
+    for len in SEGMENT_HEADER_LEN + 1..=segment.len() {
+        assert!(!holds_no_record(&segment[..len]), "{len} bytes");
     }
 }
 
@@ -431,8 +741,8 @@ fn the_reasons_a_log_ends() {
     );
 
     let mut kind = segment.clone();
-    kind[len + 4] = 4;
-    assert_eq!(stop(&kind), Stop::Invalid(Invalid::UnknownKind(4)));
+    kind[len + 4] = 5;
+    assert_eq!(stop(&kind), Stop::Invalid(Invalid::UnknownKind(5)));
 
     let mut reserved = segment.clone();
     reserved[len + 6] = 1;
@@ -603,11 +913,19 @@ fn headers_that_are_not_headers() {
         bytes[56..64].copy_from_slice(&checksum.to_le_bytes());
     };
     let mut version = segment.clone();
-    version[8] = 2;
+    version[8] = 3;
     resum(&mut version);
     assert_eq!(
         SegmentHeader::decode(&version),
-        Err(HeaderError::UnknownVersion(2))
+        Err(HeaderError::UnknownVersion(3))
+    );
+    // A segment of the format before sync marks is not read as one of
+    // this format: nothing in it says what was synced.
+    version[8] = 1;
+    resum(&mut version);
+    assert_eq!(
+        SegmentHeader::decode(&version),
+        Err(HeaderError::UnknownVersion(1))
     );
     let mut reserved = segment.clone();
     reserved[20] = 1;
@@ -898,8 +1216,8 @@ fn errors_say_what_is_wrong() {
          index 9, the log ends before 8"
     );
     assert_eq!(
-        ReplayError::Header(HeaderError::UnknownVersion(2)).to_string(),
-        "the log segment has format version 2, this server reads version 1"
+        ReplayError::Header(HeaderError::UnknownVersion(1)).to_string(),
+        "the log segment has format version 1, this server reads version 2"
     );
     assert_eq!(
         Invalid::Checksum.to_string(),
@@ -922,6 +1240,7 @@ fn action() -> impl Strategy<Value = Action> {
         1 => (any::<u64>(), any::<u64>(), any::<u64>())
             .prop_map(|(term, vote, commit)| Action::HardState(HardState { term, vote, commit })),
         1 => (0u8..3, 1u64..6).prop_map(|(ahead, term)| Action::Snapshot { ahead, term }),
+        2 => Just(Action::SyncMark),
     ]
 }
 
@@ -987,12 +1306,40 @@ proptest! {
     }
 
     #[test]
-    fn a_flipped_bit_ends_the_log_before_the_record_it_is_in(
+    fn a_flipped_bit_ends_the_log_before_the_record_it_is_in_or_refuses_it(
         actions in actions(),
         bit in any::<proptest::sample::Index>(),
     ) {
         let written = write_log(&actions, &[]);
         check_flip(&written, bit.index(written.segments[0].len() * 8));
+    }
+
+    /// What `last_sync_mark` promises: a flipped bit anywhere before the
+    /// last sync mark of a segment refuses the segment, and one from there
+    /// on does not.
+    #[test]
+    fn a_log_is_refused_exactly_for_damage_before_its_last_sync_mark(
+        actions in actions(),
+        bit in any::<proptest::sample::Index>(),
+    ) {
+        let written = write_log(&actions, &[]);
+        let mut segment = written.segments[0].clone();
+        let last = last_sync_mark(&segment);
+        prop_assert_eq!(last, written.marks.last().map(|&(_, start)| start));
+        let bit = bit.index(segment.len() * 8);
+        segment[bit / 8] ^= 1 << (bit % 8);
+        let read = Replay::new(IDENTITY).segment(&segment);
+        if last.is_some_and(|last| bit / 8 < last) {
+            let refused = matches!(
+                read,
+                Err(ReplayError::Header(_) | ReplayError::Damaged { .. })
+            );
+            prop_assert!(refused, "{:?}", read);
+        } else if bit / 8 >= SEGMENT_HEADER_LEN {
+            let report = read.unwrap();
+            prop_assert!(matches!(report.stop, Stop::Invalid(_)));
+            prop_assert!(last.is_none_or(|last| report.valid_len >= last));
+        }
     }
 
     /// A flipped bit in any segment of a log of several: the log is either
@@ -1018,6 +1365,8 @@ proptest! {
                 Ok(report) => {
                     records += report.records as usize;
                     if number == which {
+                        let end = written.end_of_record_at(which, bit / 8);
+                        prop_assert_eq!(written.mark_from(which, end), None);
                         prop_assert!(matches!(report.stop, Stop::Invalid(_)));
                     } else {
                         prop_assert_eq!(report.stop, Stop::End);
@@ -1041,6 +1390,12 @@ proptest! {
                 prop_assert_eq!(number, which);
                 prop_assert!(bit / 8 < SEGMENT_HEADER_LEN);
             }
+            // A sync mark behind the damaged record.
+            Some((number, ReplayError::Damaged { synced, .. })) => {
+                prop_assert_eq!(number, which);
+                let end = written.end_of_record_at(which, bit / 8);
+                prop_assert_eq!(written.mark_from(which, end), Some(synced));
+            }
             // The segment behind the damaged one.
             Some((number, ReplayError::DamagedBefore)) => {
                 prop_assert_eq!(number, which + 1);
@@ -1060,7 +1415,7 @@ proptest! {
     #[test]
     fn arbitrary_bytes_are_read_without_panic(
         bytes in proptest::collection::vec(any::<u8>(), 0..200),
-        kind in 0u8..5,
+        kind in 0u8..6,
         len in 0u32..64,
     ) {
         let mut segment = Vec::new();
@@ -1089,7 +1444,8 @@ proptest! {
         kind in prop_oneof![
             Just(RecordKind::Entries),
             Just(RecordKind::HardState),
-            Just(RecordKind::Snapshot)
+            Just(RecordKind::Snapshot),
+            Just(RecordKind::SyncMark)
         ],
         count in 0u32..4,
     ) {

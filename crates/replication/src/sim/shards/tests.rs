@@ -294,6 +294,13 @@ fn finish(world: &mut World<ShardNode>) -> Result<Tally, Violation> {
     // lived through the faults.
     let before = counters(world);
     world.settle(20 * SECOND)?;
+    conclude(world, before)
+}
+
+/// The end of a run whose group has come to rest: the last reads, that
+/// no request is left waiting, and the history of the clients. `before`
+/// is what the nodes had counted when the faults ended.
+fn conclude(world: &mut World<ShardNode>, before: Counters) -> Result<Tally, Violation> {
     let last_rounds = last_reads(world)?;
     let after = counters(world);
 
@@ -432,14 +439,25 @@ fn one_seed() {
         .unwrap();
     let (_, settings) = PRESETS
         .into_iter()
-        .chain([faults::CORRUPTION])
+        .chain([faults::CORRUPTION, faults::CORRUPTION_UNGUARDED])
         .find(|preset| preset.0 == name)
         .expect("a preset");
     let settings = Config {
         record_trace: true,
         ..settings(seed, nodes_of(seed), node_of(seed))
     };
-    let (world, result) = run(seed, settings);
+    // A run with flipped bits ends with the members that will not start
+    // left down.
+    let (world, result) = if name.starts_with("corruption") {
+        let (world, result) = faults::run_refusing(seed, settings);
+        let result = result.map(|end| {
+            println!("refused: {:?}", end.refused);
+            end.tally
+        });
+        (world, result)
+    } else {
+        run(seed, settings)
+    };
     let trace = world.trace();
     for line in &trace[trace.len().saturating_sub(200)..] {
         println!("{line}");
@@ -1008,11 +1026,7 @@ fn caught(fault: Fault, preset: Preset, seeds: u64) -> (u64, Result<Violation, S
     // within the last second stops answering soon after it is cut off,
     // and a read from its own store is then seldom old enough to be seen.
     // The member that reads so takes requests whenever it leads.
-    let config = |fault| ShardNodeConfig {
-        admit_early: true,
-        fault,
-        ..ShardNodeConfig::default()
-    };
+    let config = faulty;
     let found = (0..seeds).find_map(|seed| {
         let settings = (preset.1)(seed, 3, config(fault));
         let run = std::panic::AssertUnwindSafe(|| run(seed, settings).1);
@@ -1041,6 +1055,15 @@ fn caught(fault: Fault, preset: Preset, seeds: u64) -> (u64, Result<Violation, S
         );
     }
     (seed, how)
+}
+
+/// The settings of the nodes that [`caught`] runs.
+fn faulty(fault: Fault) -> ShardNodeConfig {
+    ShardNodeConfig {
+        admit_early: true,
+        fault,
+        ..ShardNodeConfig::default()
+    }
 }
 
 const POWER: Preset = ("power", power);

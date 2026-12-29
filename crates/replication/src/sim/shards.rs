@@ -17,7 +17,10 @@
 //!   the shard, which stops ([`Shard::wal_failed`]); the node goes on for
 //!   the rest of its tick, with whatever its disk still completes, and
 //!   then ends and starts over from the disk. A node that cannot read a
-//!   file when it starts ends at once.
+//!   file when it starts ends at once, and so does a node with a file
+//!   that a shard will not open ([`OpenError`]): one that is damaged where
+//!   it had been synced. Such a node ends again every time it is started
+//!   ([`refusal`] says why); nothing in the simulation repairs its file.
 //! * **The network**, in one of two ways ([`Transport`]). Either every
 //!   packet is a connection of its own, with the handshake in front of its
 //!   frames, so that the protocol sees every loss, duplicate and
@@ -56,7 +59,7 @@ use crate::wal::SnapshotMark;
 use super::history::{Action, History, Outcome};
 use super::store::Op;
 use super::world::ClientEvent;
-use super::{Boot, EntryId, Input, KvStore, Node, NodeId, Now, Output, Replica, Rng, View};
+use super::{Boot, Disk, EntryId, Input, KvStore, Node, NodeId, Now, Output, Replica, Rng, View};
 
 /// A token is the shard, what the completion means, and an offset of the
 /// shard's file.
@@ -78,6 +81,48 @@ fn token(shard: u32, kind: u64, offset: u64) -> u64 {
 /// The file a node keeps the log of a shard in.
 pub fn file(shard: u32) -> String {
     format!("wal-{shard}")
+}
+
+/// The settings of a shard of node `id` in a group of `nodes` nodes.
+fn settings(
+    id: NodeId,
+    nodes: usize,
+    seed: u64,
+    config: &ShardNodeConfig,
+    shard: u32,
+) -> ShardConfig {
+    let voters: Vec<u64> = (1..=nodes as u64).collect();
+    let mut node = NodeConfig::new(id as u64 + 1, &voters, config.shards);
+    node.election_ticks = config.election_ticks;
+    node.shard_election_ticks = config.shard_election_ticks;
+    node.heartbeat_ticks = config.heartbeat_ticks;
+    node.election_seed = Some(seed);
+    ShardConfig {
+        cluster: 1,
+        shard_layout: 0x5eed,
+        snapshot_format: 1,
+        max_message_bytes: config.max_message_bytes,
+        admit_leading: config.admit_early,
+        ..ShardConfig::new(node, shard)
+    }
+}
+
+/// Why node `id` of a group of `nodes` nodes does not start from what
+/// `disk` holds: the refusal of the first shard that will not open its
+/// file, which names the node, the file and where the file does not read.
+/// `None` if every shard opens its file.
+pub fn refusal(id: NodeId, nodes: usize, config: &ShardNodeConfig, disk: &Disk) -> Option<String> {
+    (0..config.shards).find_map(|shard| {
+        let settings = settings(id, nodes, 0, config, shard);
+        let file = file(shard);
+        let held = disk.read(&file);
+        let opened: Result<(Shard<()>, Start), _> =
+            Shard::open(settings, SnapshotMark::default(), held, &silent());
+        match opened {
+            Ok(_) | Err(OpenError::Settings(_)) => None,
+            Err(error) => Some(format!("node {id}, file {file}: {error}")),
+        }
+    })
 }
 
 /// The shard a key belongs to on a node with `shards` shards.
@@ -527,43 +572,31 @@ impl ShardNode {
         sum
     }
 
-    /// Opens a shard from what its file holds and does what its [`Start`]
-    /// says.
+    /// Opens a shard from `held`, what its file holds, and does what its
+    /// [`Start`] says. An error is the shard's refusal to open the file,
+    /// with the node and the file in front.
     ///
     /// # Panics
     ///
-    /// If the file holds a log that cannot be used.
+    /// If the settings are not usable.
     fn open(
         shard: u32,
+        held: Option<&[u8]>,
         boot: &Boot<'_, ShardNodeConfig>,
         out: &mut Output<Packet>,
-    ) -> (Shard<Ticket>, Local) {
+    ) -> Result<(Shard<Ticket>, Local), String> {
         let config = *boot.config;
-        let voters: Vec<u64> = (1..=boot.nodes as u64).collect();
-        let mut node = NodeConfig::new(boot.id as u64 + 1, &voters, config.shards);
-        node.election_ticks = config.election_ticks;
-        node.shard_election_ticks = config.shard_election_ticks;
-        node.heartbeat_ticks = config.heartbeat_ticks;
-        node.election_seed = Some(boot.seed);
-        let settings = ShardConfig {
-            cluster: 1,
-            shard_layout: 0x5eed,
-            snapshot_format: 1,
-            max_message_bytes: config.max_message_bytes,
-            admit_leading: config.admit_early,
-            ..ShardConfig::new(node, shard)
-        };
+        let settings = settings(boot.id, boot.nodes, boot.seed, &config, shard);
         let file = file(shard);
-        let held = boot.disk.read(&file);
         let base = SnapshotMark::default();
-        let opened = match Shard::open(settings.clone(), base, held, &silent()) {
-            // A header that does not read was never synced: the simulated
-            // disk damages nothing that was. The shard has done nothing.
-            Err(OpenError::Header(_)) => Shard::open(settings, base, None, &silent()),
-            opened => opened,
-        };
         let (mut opened, start): (Shard<Ticket>, Start) =
-            opened.unwrap_or_else(|error| panic!("node {}, shard {shard}: {error}", boot.id));
+            match Shard::open(settings, base, held, &silent()) {
+                Ok(opened) => opened,
+                Err(OpenError::Settings(error)) => {
+                    panic!("node {}, shard {shard}: {error}", boot.id)
+                }
+                Err(error) => return Err(format!("node {}, file {file}: {error}", boot.id)),
+            };
 
         let len = held.map_or(0, |bytes| bytes.len() as u64);
         let mut shift = 0;
@@ -587,7 +620,7 @@ impl ShardNode {
             late: VecDeque::new(),
             peers: vec![Peer::default(); boot.nodes],
         };
-        (opened, local)
+        Ok((opened, local))
     }
 
     /// The side that makes the connection to `peer` names the node it
@@ -958,19 +991,31 @@ impl Node for ShardNode {
     type Message = Packet;
     type Config = ShardNodeConfig;
 
-    /// # Panics
-    ///
-    /// If a file of the node holds a log that cannot be used: one that is
-    /// damaged before its end, or whose records contradict each other.
-    /// Neither a crash nor a power loss of the simulated disk leaves one.
+    /// A node with a file that its shard will not open (one that is
+    /// damaged where it had been synced, or whose records contradict each
+    /// other) does nothing to any file and ends. Neither a crash nor a
+    /// power loss of the simulated disk leaves such a file; a flipped bit
+    /// does.
     fn start(boot: Boot<'_, ShardNodeConfig>, out: &mut Output<Packet>) -> Self {
         let config = *boot.config;
         assert!(config.checked_shard < config.shards, "no such shard");
         let unread = (0..config.shards).any(|shard| boot.disk.load(&file(shard)).is_err());
+        let mut refused = None;
         let (shards, local): (Vec<_>, Vec<_>) = (0..config.shards)
-            .map(|shard| Self::open(shard, &boot, out))
+            .map(|shard| {
+                let held = boot.disk.read(&file(shard));
+                Self::open(shard, held, &boot, out).unwrap_or_else(|error| {
+                    refused.get_or_insert(error);
+                    // In the place of the shard that is not there, one
+                    // that never starts: the node ends before it could.
+                    Self::open(shard, None, &boot, out).expect("a shard without a file")
+                })
+            })
             .unzip();
-        if unread {
+        if let Some(reason) = refused {
+            *out = Output::new();
+            out.exit_because(reason);
+        } else if unread {
             // What a file holds is not known: nothing is done to any of
             // them, and the node ends.
             *out = Output::new();
@@ -994,6 +1039,13 @@ impl Node for ShardNode {
             }
         }
         node
+    }
+
+    /// A shard finds every damage before the last sync mark of its file,
+    /// and takes damage from there on for what a crash left of a write;
+    /// see [`crate::wal`].
+    fn guarded_len(_file: &str, bytes: &[u8]) -> usize {
+        crate::wal::last_sync_mark(bytes).unwrap_or(0)
     }
 
     fn step(&mut self, now: Now, input: Input<Packet>, out: &mut Output<Packet>) {

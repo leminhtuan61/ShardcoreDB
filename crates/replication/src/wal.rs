@@ -1,12 +1,14 @@
 //! The write-ahead log of one shard: its format, and reading it back.
 //!
 //! A log is a sequence of *segments*, numbered consecutively, each a header
-//! followed by *records*. A record is one of three things:
+//! followed by *records*. A record is one of four things:
 //!
 //! * a run of consecutive log entries;
 //! * the hard state of the consensus protocol (term, vote and commit index);
 //! * the mark of a snapshot that replaced the shard's contents, and with
-//!   them every entry before it.
+//!   them every entry before it;
+//! * a sync mark, which says nothing about the log itself: its writer had
+//!   been told that everything before it in the segment was synced.
 //!
 //! Records are only ever appended. Entries that turn out to be wrong (a
 //! follower's entries that conflict with its leader's) are not erased: a run
@@ -21,7 +23,7 @@
 //! ```text
 //! header, 64 bytes
 //!    0   8  magic "SCDBWAL1"
-//!    8   4  format version (1)
+//!    8   4  format version (2)
 //!   12   4  number of the shard
 //!   16   4  number of shards
 //!   20   4  reserved, zero
@@ -33,10 +35,11 @@
 //!
 //! record, any number of them
 //!    0   4  length of the payload in bytes
-//!    4   1  kind: 1 entries, 2 hard state, 3 snapshot mark
+//!    4   1  kind: 1 entries, 2 hard state, 3 snapshot mark, 4 sync mark
 //!    5   3  reserved, zero
 //!    8   8  checksum of bytes 0..8 and the payload, seeded with the
-//!           checksum of the record before it (of the header, for the first)
+//!           checksum of the record before it (of the header, for the
+//!           first); for a sync mark see below
 //!   16      payload
 //! ```
 //!
@@ -45,6 +48,7 @@
 //! | entries | index of the first entry (8), number of entries (4, at least one), then for each entry: term (8), kind (1), length of its data (4), data |
 //! | hard state | term (8), vote (8), commit index (8) |
 //! | snapshot mark | index (8) and term (8) of the last entry the snapshot includes |
+//! | sync mark | the checksum of the record before it (8) |
 //!
 //! **The checksums form a chain.** A record is valid only as the successor
 //! of the record before it in this very segment, because the checksum of
@@ -54,14 +58,43 @@
 //! blocks left there, or records of another segment) are never taken for
 //! records, and neither is a record that has been moved or left out.
 //!
-//! **Where a segment ends.** A segment has no end marker and no count: it
-//! ends where the next record is not valid ([`Stop`]). A file may be longer
-//! than what has been written to it (space reserved in advance reads as
-//! zeroes), which is a clean end. Anything else that is not a valid record
-//! is what a crash in the middle of a write leaves behind, in the last
-//! segment of a log; anywhere else it is damage. The format cannot tell the
-//! two apart, the position can: [`Replay`] accepts an invalid tail only in
-//! the last segment it is given.
+//! **A sync mark is a link of the chain that can also be checked alone.**
+//! Its checksum is that of its offset in the segment (8), bytes 0..8 and
+//! the payload, seeded with the checksum of the header. The chain goes
+//! through its payload: as a record it is valid only if the payload is the
+//! checksum of the record before it, and the record behind it is seeded
+//! with its checksum like behind any other record. But whether the bytes
+//! at some offset are a sync mark of this segment can be told from those
+//! 24 bytes and the header, whatever is between the two. A sync mark is
+//! written only by a writer that has been told that every byte of the
+//! segment before it was synced ([`RecordWriter::sync_mark`]), so one that
+//! is found proves that those bytes were once safe on the disk.
+//!
+//! **Where a segment ends.** A segment has no end marker and no count: its
+//! records end where the next one is not valid ([`Stop`]). A file may be
+//! longer than what has been written to it (space reserved in advance reads
+//! as zeroes), which is a clean end. Anything else that is not a valid
+//! record is one of two things, which look the same where they are:
+//!
+//! * what a crash in the middle of a write leaves behind. The bytes were
+//!   never reported as synced, nothing was promised for them, and the log
+//!   ends before them;
+//! * damage to bytes that were synced. Records that were acknowledged may
+//!   be among them, and a log that ended before them would have forgotten
+//!   what its node promised.
+//!
+//! What comes behind tells them apart, in two ways. A segment that is
+//! followed by another one was complete: [`Replay`] accepts an invalid
+//! tail only in the last segment it is given. And a sync mark anywhere
+//! behind the first invalid record shows that the record was synced before
+//! the mark was written: such a segment is damaged
+//! ([`ReplayError::Damaged`]) and its log must not be used.
+//!
+//! **What cannot be told.** Everything from the last sync mark of the last
+//! segment on, that mark included, has nothing behind it that vouches for
+//! it. Damage there is taken for the tail of an interrupted write and cut
+//! off, also when the bytes had been synced. [`last_sync_mark`] says where
+//! that part of a segment begins.
 //!
 //! # Reading
 //!
@@ -77,7 +110,7 @@ use std::collections::VecDeque;
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 /// The version of the format this code writes and reads.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Length of the header of a segment.
 pub const SEGMENT_HEADER_LEN: usize = 64;
@@ -88,6 +121,9 @@ const MAGIC: &[u8; 8] = b"SCDBWAL1";
 
 const HARD_STATE_LEN: usize = 24;
 const SNAPSHOT_MARK_LEN: usize = 16;
+const SYNC_MARK_LEN: usize = 8;
+/// Length of a sync mark, header and payload.
+pub const SYNC_MARK_RECORD_LEN: usize = RECORD_HEADER_LEN + SYNC_MARK_LEN;
 /// Bytes of an entries payload before the entries.
 const RUN_HEADER_LEN: usize = 12;
 /// Bytes of an entry in a run before its data.
@@ -221,6 +257,9 @@ pub enum RecordKind {
     HardState,
     /// The mark of a snapshot that replaced the shard's contents.
     Snapshot,
+    /// A sync mark: everything before it in the segment was reported as
+    /// synced when it was written.
+    SyncMark,
 }
 
 impl RecordKind {
@@ -229,6 +268,7 @@ impl RecordKind {
             Self::Entries => 1,
             Self::HardState => 2,
             Self::Snapshot => 3,
+            Self::SyncMark => 4,
         }
     }
 
@@ -237,6 +277,7 @@ impl RecordKind {
             1 => Self::Entries,
             2 => Self::HardState,
             3 => Self::Snapshot,
+            4 => Self::SyncMark,
             _ => return None,
         })
     }
@@ -317,6 +358,30 @@ impl RecordWriter {
         self.seal(out, at);
     }
 
+    /// Appends a sync mark, which will be at `offset` of the segment whose
+    /// header has the checksum `segment` (what [`SegmentHeader::encode`]
+    /// returned, or [`SegmentReport::segment`]).
+    ///
+    /// The mark is a statement about the file, and the caller vouches for
+    /// it: **every byte of the segment before `offset` has been reported as
+    /// synced.** Whoever reads the segment back takes a record that does
+    /// not verify for damage, not for the tail of an interrupted write, if
+    /// a sync mark follows it anywhere. A mark behind bytes that were only
+    /// written makes a log that a power loss cut short unusable.
+    pub fn sync_mark(&mut self, out: &mut Vec<u8>, segment: u64, offset: u64) {
+        let at = begin(out, RecordKind::SyncMark);
+        out.extend_from_slice(&self.chain.to_le_bytes());
+        out[at..at + 4].copy_from_slice(&(SYNC_MARK_LEN as u32).to_le_bytes());
+        let checksum = sync_mark_checksum(
+            segment,
+            offset,
+            &out[at..at + 8],
+            &out[at + RECORD_HEADER_LEN..],
+        );
+        out[at + 8..at + RECORD_HEADER_LEN].copy_from_slice(&checksum.to_le_bytes());
+        self.chain = checksum;
+    }
+
     /// Appends a record with the entries `first_index`, `first_index + 1`
     /// and so on. If the log already has an entry `first_index`, that entry
     /// and all after it are replaced.
@@ -395,6 +460,71 @@ fn record_checksum(chain: u64, head: &[u8], payload: &[u8]) -> u64 {
     hasher.digest()
 }
 
+/// The checksum of a sync mark: of its offset in the segment, the first
+/// half of its header and its payload, seeded with the checksum of the
+/// header of the segment.
+fn sync_mark_checksum(segment: u64, offset: u64, head: &[u8], payload: &[u8]) -> u64 {
+    let mut hasher = Xxh3::with_seed(segment);
+    hasher.update(&offset.to_le_bytes());
+    hasher.update(head);
+    hasher.update(payload);
+    hasher.digest()
+}
+
+/// Bytes 0..8 of every sync mark: the length of its payload, its kind, and
+/// the reserved bytes.
+const SYNC_MARK_HEAD: [u8; 8] = [SYNC_MARK_LEN as u8, 0, 0, 0, 4, 0, 0, 0];
+
+/// Whether the bytes at `at` are a sync mark of the segment whose header
+/// has the checksum `segment`, whatever comes before them.
+fn sync_mark_at(bytes: &[u8], segment: u64, at: usize) -> bool {
+    let Some(mark) = bytes
+        .get(at..)
+        .and_then(|rest| rest.get(..SYNC_MARK_RECORD_LEN))
+    else {
+        return false;
+    };
+    mark[..8] == SYNC_MARK_HEAD
+        && u64_at(mark, 8)
+            == sync_mark_checksum(segment, at as u64, &mark[..8], &mark[RECORD_HEADER_LEN..])
+}
+
+/// The first sync mark of the segment that starts at `from` or behind it.
+fn sync_mark_from(bytes: &[u8], segment: u64, from: usize) -> Option<usize> {
+    let last = bytes.len().checked_sub(SYNC_MARK_RECORD_LEN)?;
+    (from..=last).find(|&at| sync_mark_at(bytes, segment, at))
+}
+
+/// Where the last sync mark of a segment starts: the first byte of the
+/// part of the segment in which damage cannot be told from the tail of an
+/// interrupted write (see the [module](self)). Damage anywhere before it
+/// is found when the segment is read back, whatever else is damaged, as
+/// long as the header and this mark are whole.
+///
+/// `None` if the bytes do not begin with a header or hold no sync mark.
+/// This looks at every offset and at no record, so it finds a mark behind
+/// records that do not verify.
+pub fn last_sync_mark(segment: &[u8]) -> Option<usize> {
+    let (_, seed) = SegmentHeader::decode(segment).ok()?;
+    let last = segment.len().checked_sub(SYNC_MARK_RECORD_LEN)?;
+    (SEGMENT_HEADER_LEN..=last)
+        .rev()
+        .find(|&at| sync_mark_at(segment, seed, at))
+}
+
+/// Whether a file whose first bytes are not the header of a segment can
+/// only be a file that was begun and never synced: it holds nothing behind
+/// the place of a header. Whoever begins a segment syncs its header before
+/// it writes a record, so a file with anything behind that place had a
+/// header that was safe on the disk, and it is damaged now.
+///
+/// This says nothing about the files next to it: whether a log may begin
+/// anew is for whoever knows what else it consisted of.
+pub fn holds_no_record(file: &[u8]) -> bool {
+    file.get(SEGMENT_HEADER_LEN..)
+        .is_none_or(|rest| rest.iter().all(|&byte| byte == 0))
+}
+
 /// Why the bytes at some position of a segment are not a record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Invalid {
@@ -432,8 +562,9 @@ pub enum Stop {
     /// and never written.
     Unwritten,
     /// What follows the last record is not a record. In the last segment of
-    /// a log this is what a crash during a write leaves behind, and the log
-    /// ends before it; in any other segment it is damage.
+    /// a log, and with no sync mark behind it
+    /// ([`Scanner::sync_mark_behind`]), this is what a crash during a write
+    /// leaves behind, and the log ends before it; otherwise it is damage.
     Invalid(Invalid),
 }
 
@@ -456,6 +587,8 @@ pub struct RawRecord<'a> {
 pub struct Scanner<'a> {
     bytes: &'a [u8],
     at: usize,
+    /// The checksum of the header.
+    segment: u64,
     chain: u64,
     stop: Option<Stop>,
 }
@@ -468,6 +601,7 @@ impl<'a> Scanner<'a> {
         let scanner = Self {
             bytes: segment,
             at: SEGMENT_HEADER_LEN,
+            segment: chain,
             chain,
             stop: None,
         };
@@ -513,7 +647,16 @@ impl<'a> Scanner<'a> {
             return Err(Stop::Invalid(Invalid::PayloadCut));
         }
         let payload = &payload[..len];
-        let checksum = record_checksum(self.chain, &header[..8], payload);
+        let checksum = if kind == RecordKind::SyncMark {
+            // Part of the chain through what it says of the record before
+            // it.
+            if payload != self.chain.to_le_bytes() {
+                return Err(Stop::Invalid(Invalid::Checksum));
+            }
+            sync_mark_checksum(self.segment, self.at as u64, &header[..8], payload)
+        } else {
+            record_checksum(self.chain, &header[..8], payload)
+        };
         if checksum != u64_at(header, 8) {
             return Err(Stop::Invalid(Invalid::Checksum));
         }
@@ -540,10 +683,28 @@ impl<'a> Scanner<'a> {
         self.chain
     }
 
+    /// The checksum of the header of the segment: what its sync marks are
+    /// seeded with ([`RecordWriter::sync_mark`]).
+    pub fn segment(&self) -> u64 {
+        self.segment
+    }
+
     /// Why the records ended; `None` as long as
     /// [`next_record`](Self::next_record) has not returned `None`.
     pub fn stop(&self) -> Option<Stop> {
         self.stop
+    }
+
+    /// Where the first sync mark starts that is not among the records
+    /// returned: at [`valid_len`](Self::valid_len) or anywhere behind it,
+    /// at whatever offset. After a [`Stop::Invalid`] such a mark says that
+    /// the bytes that are not a record were synced once, as records: the
+    /// segment is damaged, and what was read of it is not all it held.
+    ///
+    /// A mark at `valid_len` itself is one that names another record as
+    /// the one before it: the damage is in what was read.
+    pub fn sync_mark_behind(&self) -> Option<usize> {
+        sync_mark_from(self.bytes, self.segment, self.at)
     }
 }
 
@@ -723,6 +884,8 @@ pub enum Record<'a> {
     HardState(HardState),
     /// The mark of a snapshot.
     Snapshot(SnapshotMark),
+    /// A sync mark. It changes nothing in the log.
+    SyncMark,
 }
 
 impl<'a> Record<'a> {
@@ -748,6 +911,12 @@ impl<'a> Record<'a> {
                     index: u64_at(payload, 0),
                     term: u64_at(payload, 8),
                 }))
+            }
+            RecordKind::SyncMark => {
+                if payload.len() != SYNC_MARK_LEN {
+                    return Err(Malformed::Length);
+                }
+                Ok(Self::SyncMark)
             }
         }
     }
@@ -835,6 +1004,7 @@ impl LogState {
     pub fn apply(&mut self, record: Record<'_>) -> Result<(), Malformed> {
         match record {
             Record::HardState(state) => self.hard_state = Some(state),
+            Record::SyncMark => {}
             Record::Snapshot(mark) => {
                 // The snapshot replaced the shard's contents; no entry
                 // written before it says anything about them.
@@ -916,6 +1086,17 @@ pub enum ReplayError {
     /// is what a crash leaves at the end of a log; with a segment after it,
     /// it is damage in the middle, and records are missing.
     DamagedBefore,
+    /// The segment is damaged in a part that was synced: at `offset` its
+    /// records end with something that is not a record, and the sync mark
+    /// at `synced` says that everything before it was safe on the disk
+    /// when it was written. Records that the node acknowledged may be gone,
+    /// so the log is not cut there: it cannot be used.
+    Damaged {
+        /// Where the first bytes are that are not a record.
+        offset: usize,
+        /// Where the sync mark starts.
+        synced: usize,
+    },
     /// A record with a valid checksum makes no sense.
     Malformed {
         /// Where the record starts in its segment.
@@ -953,6 +1134,11 @@ impl std::fmt::Display for ReplayError {
                 "the log segment before this one is damaged: it ends with something that is \
                  not a record"
             ),
+            Self::Damaged { offset, synced } => write!(
+                f,
+                "the log segment is damaged at offset {offset}: what is there is not a \
+                 record, and it was synced before the record at offset {synced} was written"
+            ),
             Self::Malformed { offset, problem } => {
                 write!(
                     f,
@@ -979,6 +1165,9 @@ pub struct SegmentReport {
     /// The checksum the next record of this segment has to be chained to;
     /// see [`RecordWriter::new`].
     pub chain: u64,
+    /// The checksum of the header: what the sync marks of this segment are
+    /// seeded with; see [`RecordWriter::sync_mark`].
+    pub segment: u64,
     /// Why the records end at `valid_len`.
     pub stop: Stop,
 }
@@ -989,8 +1178,10 @@ pub struct SegmentReport {
 /// with the oldest one kept. For every segment it reports where the records
 /// end and why. An end that is not clean ([`Stop::Invalid`]) is accepted in
 /// the segment given last and nowhere else: a segment given after it is
-/// refused. After an error the replay holds a log that is not complete and
-/// must not be used.
+/// refused. It is accepted only as the tail of a write that was
+/// interrupted: a segment with a sync mark behind such an end is refused
+/// ([`ReplayError::Damaged`]). After an error the replay holds a log that
+/// is not complete and must not be used.
 #[derive(Clone, Debug)]
 pub struct Replay {
     identity: Identity,
@@ -1048,11 +1239,20 @@ impl Replay {
         // The loop ends only when the scanner has stopped.
         let stop = scanner.stop().unwrap_or(Stop::End);
         self.damaged = matches!(stop, Stop::Invalid(_));
+        if self.damaged
+            && let Some(synced) = scanner.sync_mark_behind()
+        {
+            return Err(ReplayError::Damaged {
+                offset: scanner.valid_len(),
+                synced,
+            });
+        }
         Ok(SegmentReport {
             header,
             records,
             valid_len: scanner.valid_len(),
             chain: scanner.chain(),
+            segment: scanner.segment(),
             stop,
         })
     }

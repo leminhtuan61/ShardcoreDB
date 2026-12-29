@@ -101,14 +101,62 @@ disk; the `disk-errors` preset runs this under power losses. The disk can rename
 sync its directory, with a rename that is lost by a power loss unless the directory was
 synced; nothing in the replication crate renames a file yet.
 
-Flipped bits are a separate, ignored run, because it is not one that violates nothing. The
-checksums of the write-ahead log notice every flipped bit, but a member treats the damage
-as the torn tail of an interrupted write: it cuts its log there and comes back without
-entries and votes that it had acknowledged. `flipped_bit_seeds` shows how such runs end:
+### Flipped bits in a log file
+
+The checksums of the write-ahead log notice every flipped bit. What a member does about one
+depends on where it is, because a record that does not verify is also what a power loss
+leaves of a write that was interrupted, and that must be cut off, not refused.
+
+The driver tells the two apart by *sync marks* (`crates/replication/src/wal.rs`). The bytes
+it hands out for one append begin with a sync mark whenever everything it handed out before
+has been reported as synced. A sync mark can be verified by itself, from its own bytes, its
+offset and the header of the file, so it is found behind records that do not verify. When a
+shard is opened (`Shard::open` in `crates/replication/src/shard.rs`):
+
+- A record that does not verify, with a sync mark anywhere behind it: the record had been
+  synced. The file is refused, with an error that says where it stops reading and where the
+  sync mark is (`ReplayError::Damaged`).
+- A record that does not verify, with no sync mark behind it: the tail of the last write.
+  The file is cut there, as before.
+- A header that does not verify: refused if the file holds anything behind the place of
+  the header, since records are written only after the header was synced. A file that holds
+  nothing else is begun anew; its shard never wrote, so it never acknowledged anything.
+- A log that reads and ends before the entry that its own hard state says is committed:
+  refused (`RecoverError::CommitBeyondLog`).
+
+A member whose file is refused does not start. In the simulation its node ends at once, every
+time it is started, and its file is left as it is; the other members carry on if they are a
+majority. Nothing in the code repairs such a file or rebuilds a member from the others: a
+member that refused to start stays down until an operator has dealt with its file.
+
+**The limit.** From the last sync mark of a file on, that mark included, nothing in the file
+says whether the bytes were synced. That part is what was handed out since the driver last
+saw everything synced: the last append, and those before it that were handed out while a
+sync was still on its way, or that were written without one. Damage there is taken for an
+interrupted write and cut off, also if the bytes had been synced, and the member comes back
+without the records from there on. A record is covered from the moment anything is appended
+behind bytes that are synced; for an entry that is usually the append that records it as
+committed.
+
+Flipped bits are two runs of their own, not among the presets of `many_seeds`, because they
+do not end with every node up:
 
 ```sh
-SIM_SEEDS=0..300 cargo test -p shardcoredb-replication --release -- --ignored --nocapture flipped_bit_seeds
+# Bits flipped anywhere before the last sync mark of a file: fails at the first violation or panic.
+SIM_SEEDS=0..1000 cargo test -p shardcoredb-replication --release -- --ignored --nocapture flipped_bit_seeds
+# The limit: bits flipped from the last sync mark on. Prints how the runs end; they are not safe.
+SIM_SEEDS=0..300 cargo test -p shardcoredb-replication --release -- --ignored --nocapture flipped_bits_behind_the_last_sync_mark_seeds
 ```
+
+In the first run every member with a flipped bit refuses to start and is down at the end,
+no other node is, and the remaining members, if they are a majority, agree and have given
+their clients the replies of a single store; without a majority nothing more is asked than
+that nothing was violated. `cargo test` runs it on a few seeds, with a scripted case of a
+member whose record of an acknowledged entry is damaged. In the second run a member that
+cut off records it had acknowledged is most often stopped by the consensus library, which
+panics when the leader tells the member to commit an entry it no longer holds, and sometimes
+a committed entry is lost and the checks report it. `one_seed` knows the two runs as
+`corruption` and `corruption-unguarded`.
 
 `cargo test` runs every preset of faults on a few seeds. The long run is an ignored test,
 which CI runs in release mode:
@@ -138,7 +186,7 @@ Each layer of the server has its own kind of test. Status labels are defined in
 | Log and cleaner | Model tests: random sets, overwrites of the same and of another size, deletes, deadline changes, sweep steps, cleaner steps and snapshot steps interleaved over many seeds; after every step every key reads back as the model says, every index entry points at a well-formed log entry, and the live bytes counted per log segment equal a recount. Overwrites of the same size must leave the log byte for byte as it was. A log limited to a few segments refuses writes with an error and recovers. Memory, by the engine's accounting: after a random 90% of the keys are deleted or expire the log shrinks to the live data plus a stated slack; a hot-counter workload does not grow the log; an overwrite-heavy workload with changing sizes reaches a steady state. A step of the cleaner is bounded by its budget, moving an entry during a snapshot serializes its index segment first, and a step serializes at most one. The model test also runs under two thousand seeds in release mode in CI. A server test deletes most keys and checks through `INFO` that the idle server gives the segments back. The parts of the log's dead bytes that `INFO` reports are recounted from the segments after every step of the model test | Implemented |
 | Memory limit | Engine: a log with a limit refuses writes when it is full of live data and takes them again after deletes; large items count; a refused write succeeds once the cleaner has released a segment. Server: bursts of overwrites from several connections against a small limit must all succeed (the cleaner runs on demand); a server full of live data refuses writes with `-OOM`, keeps serving reads and takes writes again after deletes; a limit that is too small is a startup error | Implemented |
 | Multi-core | A deterministic simulation of several dispatchers with a seeded scheduler, and tests against the real server: random pipelines mixing local, cross-shard and multi-key commands from concurrent connections, compared reply by reply with a model, over many seeds and thread counts (including 16 threads, more than the cores of the CI machine, pinned and not); pipelines, multi-key commands, `DBSIZE`, `INFO` and a snapshot with a restart over 16 shards; clients disconnecting with results pending; signals; the SPSC ring under Miri with several schedules | Implemented |
-| Replication (not yet part of the server) | Unit tests of the per-shard driver on hand-driven nodes. A deterministic simulation of a group of replicas that runs that driver: the consensus protocol, write-ahead log, recovery, peer handshake and frames and request queue as they are, on simulated clocks, disks (lost unsynced data, torn writes, renames lost without a directory sync) and network (delay, loss, duplication, partitions), under crashes, power losses, stalls, clock jumps and disks that fail, write short and cannot be read, with one or several shards per node and their leaders kept on one node. Election safety, log matching, commit safety, leader completeness and state machine safety are checked for every shard after every step, convergence and the linearizability of the client history at the end; replicas with one rule left out show that the checks fire | Implemented |
+| Replication (not yet part of the server) | Unit tests of the per-shard driver on hand-driven nodes. A deterministic simulation of a group of replicas that runs that driver: the consensus protocol, write-ahead log, recovery, peer handshake and frames and request queue as they are, on simulated clocks, disks (lost unsynced data, torn writes, renames lost without a directory sync) and network (delay, loss, duplication, partitions), under crashes, power losses, stalls, clock jumps and disks that fail, write short and cannot be read, with one or several shards per node and their leaders kept on one node. Bits flipped in a log file before its last sync mark: the member refuses to start and the others violate nothing; from the last sync mark on is the stated limit ([above](#flipped-bits-in-a-log-file)). Election safety, log matching, commit safety, leader completeness and state machine safety are checked for every shard after every step, convergence and the linearizability of the client history at the end; replicas with one rule left out show that the checks fire | Implemented |
 | Semantics | Differential test: the same seeded random command stream on a pinned Redis and on ShardcoreDB with 4 threads, every reply compared; run in CI with a fresh seed each time | Implemented |
 | Snapshot | Engine: random writes, deletes, expiry changes, sweeps, cleaner steps and snapshot steps interleaved over many seeds, the loaded snapshot compared with the model as it was when the snapshot began; a bound on the engine's extra memory during a snapshot. Server: connections writing during `BGSAVE` on several thread counts, restart (also with a different thread count), comparison with a model per connection; the server killed in the middle of a snapshot; heavy writes during a snapshot. Files: truncation at every length and a flipped bit at every position are detected; wrong version and missing files are startup errors | Implemented |
 | Mass expiry | An engine test expires a large number of keys that nobody reads and checks that the engine's accounted memory comes back down; another checks that log segments in which everything has expired are dropped by the cleaner without a sweep; a server test checks that expired keys are swept while the server is idle | Implemented |

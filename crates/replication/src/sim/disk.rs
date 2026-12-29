@@ -499,17 +499,30 @@ impl Disk {
     /// disk holds. Returns the file and the number of the bit in it, or
     /// `None` if no file has any content.
     pub fn flip_bit(&mut self, rng: &mut Rng) -> Option<(String, u64)> {
-        let candidates: Vec<&String> = self
+        self.flip_bit_in(rng, |_, bytes| 0..bytes.len())
+    }
+
+    /// Flips one bit of one file like [`flip_bit`](Self::flip_bit), in the
+    /// part of the file that `part` names for it, given the name of the
+    /// file and what it holds. Returns `None` if that part is empty in
+    /// every file.
+    pub fn flip_bit_in(
+        &mut self,
+        rng: &mut Rng,
+        part: impl Fn(&str, &[u8]) -> std::ops::Range<usize>,
+    ) -> Option<(String, u64)> {
+        let candidates: Vec<(&String, std::ops::Range<usize>)> = self
             .files
             .iter()
-            .filter(|(_, file)| !file.data.is_empty())
-            .map(|(name, _)| name)
+            .map(|(name, file)| (name, part(name, &file.data)))
+            .filter(|(_, part)| !part.is_empty())
             .collect();
         if candidates.is_empty() {
             return None;
         }
-        let name = candidates[rng.index(candidates.len())].clone();
-        let bit = rng.below(self.files[&name].data.len() as u64 * 8);
+        let (name, part) = candidates[rng.index(candidates.len())].clone();
+        let name = name.clone();
+        let bit = part.start as u64 * 8 + rng.below(part.len() as u64 * 8);
         self.flip(&name, bit);
         Some((name, bit))
     }
