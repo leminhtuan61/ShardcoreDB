@@ -40,6 +40,21 @@
 //! stored its pairs. So does a command about the whole server (`DBSIZE`,
 //! `INFO`), with one part per shard.
 //!
+//! A part can also say that its shard did not carry the command out
+//! ([`Body::Failed`]). The first such part decides the reply: it is that
+//! part's error, sent when the last part is in, and the parts that arrive
+//! in between are only counted.
+//!
+//! # A result that closes the connection
+//!
+//! When it is not known whether a command was carried out, no reply is
+//! true, and the connection has to be closed in its place
+//! ([`Body::Abort`]). The slot of such a result stays in the queue for
+//! good: the replies to the requests before it are released as usual, and
+//! nothing after it ever is. [`ReplyQueue::is_aborted`] and
+//! [`ReplyQueue::is_cut_off`] tell the connection when to stop taking
+//! requests and when the last reply it will send has been released.
+//!
 //! # How much output is pending
 //!
 //! The queue knows how many bytes of replies it holds
@@ -75,6 +90,33 @@ pub enum Body<'a> {
     Status { error: &'a [u8], keys: u32 },
     /// The figures of one shard, for a `DBSIZE` or `INFO`.
     Stats(ShardStats),
+    /// One shard did not carry out its part of a command that gathers its
+    /// reply: `error` is the error reply, and `keys` is how many
+    /// outstanding results the part stands for (the keys it had of a
+    /// multi-key command, or 1 for the figures of a shard). The first such
+    /// part of a command becomes its reply.
+    Failed { error: &'a [u8], keys: u32 },
+    /// It is not known whether the command, or one shard's part of it, was
+    /// carried out, so there is no reply to give: the connection is to be
+    /// closed once the replies to the requests before this one have been
+    /// sent. `keys` is how many outstanding results it stands for, as for
+    /// [`Failed`](Self::Failed); 1 for a command that does not gather.
+    Abort { keys: u32 },
+}
+
+impl Body<'_> {
+    /// How many outstanding results a part of a gathered reply stands for.
+    /// For the parts that arrive after the reply has been decided.
+    fn results(&self) -> usize {
+        match *self {
+            Body::Bytes(_) | Body::Stats(_) => 1,
+            Body::Elements(elements) => Elements::new(elements).count(),
+            Body::Count { keys, .. }
+            | Body::Status { keys, .. }
+            | Body::Failed { keys, .. }
+            | Body::Abort { keys } => keys as usize,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -105,6 +147,43 @@ enum Slot {
         total: Box<ShardStats>,
         reply: StatsReply,
     },
+    /// A slot that gathers parts, after a part that failed
+    /// ([`Body::Failed`]): `error` is the reply, and `missing` counts the
+    /// results still to arrive, which change nothing any more.
+    Failed { missing: usize, error: Vec<u8> },
+    /// A slot whose result was a [`Body::Abort`]. `missing` counts the
+    /// results still to arrive. It is never completed, so that it keeps
+    /// everything behind it in the queue.
+    Aborted { missing: usize },
+}
+
+impl Slot {
+    /// Results the slot is waiting for.
+    fn missing(&self) -> usize {
+        match self {
+            Slot::Ready(_) => 0,
+            Slot::Pending => 1,
+            Slot::Mget { missing, .. }
+            | Slot::Count { missing, .. }
+            | Slot::Status { missing, .. }
+            | Slot::Stats { missing, .. }
+            | Slot::Failed { missing, .. }
+            | Slot::Aborted { missing } => *missing,
+        }
+    }
+
+    /// Bytes of parts the slot holds, as counted in [`ReplyQueue::held`].
+    fn parts_len(&self) -> usize {
+        match self {
+            Slot::Mget { data, .. } => data.len(),
+            Slot::Status { error, .. } | Slot::Failed { error, .. } => error.len(),
+            Slot::Ready(_)
+            | Slot::Pending
+            | Slot::Count { .. }
+            | Slot::Stats { .. }
+            | Slot::Aborted { .. } => 0,
+        }
+    }
 }
 
 /// Elements of an `MGET` reply as they travel between threads: for each
@@ -182,6 +261,8 @@ pub struct ReplyQueue {
     estimate: usize,
     /// The replies are not wanted any more; see [`abandon`](Self::abandon).
     abandoned: bool,
+    /// A result was a [`Body::Abort`]; see [`is_aborted`](Self::is_aborted).
+    aborted: bool,
     /// The slot whose reply the ready replies are waiting for before they
     /// are sent; see [`hold_back`](Self::hold_back).
     wait_for: Option<u64>,
@@ -201,6 +282,7 @@ impl Default for ReplyQueue {
             outstanding: 0,
             estimate: MIN_RESULT_ESTIMATE,
             abandoned: false,
+            aborted: false,
             wait_for: None,
             spare: Vec::new(),
         }
@@ -267,10 +349,27 @@ impl ReplyQueue {
         self.wait_for = None;
     }
 
-    /// `true` if no reply is outstanding: everything requested so far is in
-    /// the ready buffer (or has been taken from it).
+    /// `true` if no result is outstanding. Everything requested so far is
+    /// then in the ready buffer (or has been taken from it), unless the
+    /// queue is [cut off](Self::is_cut_off).
     pub fn is_settled(&self) -> bool {
-        self.slots.is_empty()
+        // A slot is open exactly while a result is outstanding for it or
+        // for an earlier one, except for a slot that aborted, which stays.
+        self.outstanding == 0
+    }
+
+    /// `true` once a result has said that the connection must be closed
+    /// ([`Body::Abort`]). The replies to the requests before that one are
+    /// still released as they complete; nothing after it is.
+    pub fn is_aborted(&self) -> bool {
+        self.aborted
+    }
+
+    /// `true` if the queue is [aborted](Self::is_aborted) and every reply
+    /// to a request before the one that aborted has been released: no more
+    /// will be.
+    pub fn is_cut_off(&self) -> bool {
+        matches!(self.slots.front(), Some(Slot::Aborted { .. }))
     }
 
     /// Number of results other threads still owe to this queue: one per
@@ -314,8 +413,8 @@ impl ReplyQueue {
             match slot {
                 Slot::Ready(reply) => *reply = Vec::new(),
                 Slot::Mget { data, .. } => *data = Vec::new(),
-                Slot::Status { error, .. } => *error = Vec::new(),
-                Slot::Pending | Slot::Count { .. } | Slot::Stats { .. } => {}
+                Slot::Status { error, .. } | Slot::Failed { error, .. } => *error = Vec::new(),
+                Slot::Pending | Slot::Count { .. } | Slot::Stats { .. } | Slot::Aborted { .. } => {}
             }
         }
         self.held = 0;
@@ -418,7 +517,9 @@ impl ReplyQueue {
     /// the slot and every slot before it, their replies move to the ready
     /// buffer.
     ///
-    /// A result that does not match an open slot is ignored.
+    /// A part that failed ([`Body::Failed`]) fits every slot that gathers
+    /// parts, and a [`Body::Abort`] fits every slot. A result that does not
+    /// match an open slot is ignored.
     pub fn complete(&mut self, slot: u64, body: Body<'_>) {
         let index = slot
             .checked_sub(self.first)
@@ -537,6 +638,86 @@ impl ReplyQueue {
                 }
                 *missing == 0
             }
+            // No reply is true any more. The slot stays where it is for
+            // good, whatever else arrives for it, and holds back everything
+            // behind it.
+            (slot, Body::Abort { keys }) if slot.missing() > 0 => {
+                let missing = slot.missing();
+                results = keys as usize;
+                debug_assert!(results <= missing, "more results aborted than asked for");
+                self.held -= slot.parts_len();
+                *slot = Slot::Aborted {
+                    missing: missing.saturating_sub(results),
+                };
+                self.aborted = true;
+                false
+            }
+            // The first part that failed: its error is the reply, unless a
+            // shard of an `MSET` has sent an error before.
+            (
+                slot @ (Slot::Mget { .. }
+                | Slot::Count { .. }
+                | Slot::Status { .. }
+                | Slot::Stats { .. }),
+                Body::Failed {
+                    error: failed,
+                    keys,
+                },
+            ) if slot.missing() > 0 => {
+                let missing = slot.missing();
+                results = keys as usize;
+                debug_assert!(results <= missing, "more keys failed than asked for");
+                let missing = missing.saturating_sub(results);
+                let error = match slot {
+                    Slot::Status { error, .. } if !error.is_empty() => std::mem::take(error),
+                    _ => {
+                        self.held -= slot.parts_len();
+                        let mut error = Vec::new();
+                        if keep {
+                            error.extend_from_slice(failed);
+                            self.held += failed.len();
+                        }
+                        error
+                    }
+                };
+                if missing == 0 {
+                    out.extend_from_slice(&error);
+                    self.held -= error.len();
+                }
+                *slot = Slot::Failed { missing, error };
+                missing == 0
+            }
+            // The reply is decided: what else arrives is only counted.
+            (
+                Slot::Failed { missing, error },
+                body @ (Body::Elements(_)
+                | Body::Count { .. }
+                | Body::Status { .. }
+                | Body::Stats(_)
+                | Body::Failed { .. }),
+            ) if *missing > 0 => {
+                results = body.results();
+                debug_assert!(results <= *missing, "more results than asked for");
+                *missing = missing.saturating_sub(results);
+                if *missing == 0 {
+                    out.extend_from_slice(error);
+                    self.held -= error.len();
+                }
+                *missing == 0
+            }
+            (
+                Slot::Aborted { missing },
+                body @ (Body::Elements(_)
+                | Body::Count { .. }
+                | Body::Status { .. }
+                | Body::Stats(_)
+                | Body::Failed { .. }),
+            ) if *missing > 0 => {
+                results = body.results();
+                debug_assert!(results <= *missing, "more results than asked for");
+                *missing = missing.saturating_sub(results);
+                false
+            }
             (slot, body) => {
                 debug_assert!(false, "result {body:?} does not fit {slot:?}");
                 return;
@@ -547,6 +728,8 @@ impl ReplyQueue {
             Body::Bytes(bytes) | Body::Elements(bytes) => bytes.len(),
             Body::Status { error, .. } => error.len(),
             Body::Count { .. } | Body::Stats(_) => 0,
+            Body::Failed { error, .. } => error.len(),
+            Body::Abort { .. } => 0,
         };
         // A peak that decays: see `pending_output`. A part of a multi-key
         // command counts as that many results of its average size.
@@ -628,6 +811,11 @@ impl ReplyQueue {
                 Slot::Count { missing, .. } | Slot::Stats { missing, .. } => {
                     outstanding += missing;
                 }
+                Slot::Failed { missing, error } => {
+                    held += error.len();
+                    outstanding += missing;
+                }
+                Slot::Aborted { missing } => outstanding += missing,
             }
         }
         (held, outstanding)
@@ -1293,5 +1481,446 @@ mod tests {
         let unlimited = OutputLimits::unlimited();
         assert!(!unlimited.is_over(&queue, usize::MAX) && unlimited.is_under(&queue, usize::MAX));
         assert!(!unlimited.is_exceeded(&queue, usize::MAX));
+    }
+
+    #[test]
+    fn a_slot_keeps_its_size() {
+        assert_eq!(size_of::<Slot>(), 56);
+    }
+
+    /// A command that gathers its reply from parts.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Gather {
+        Mget,
+        /// `DEL` and `EXISTS` use the same slot; they differ in what a shard
+        /// counts.
+        Del,
+        Exists,
+        Mset,
+    }
+
+    const GATHERS: [Gather; 4] = [Gather::Mget, Gather::Del, Gather::Exists, Gather::Mset];
+
+    impl Gather {
+        fn open(self, queue: &mut ReplyQueue, keys: usize) -> u64 {
+            match self {
+                Gather::Mget => queue.mget(keys),
+                Gather::Del | Gather::Exists => queue.count(keys),
+                Gather::Mset => queue.status(keys),
+            }
+        }
+
+        /// Delivers the part of a shard that carried out the keys at
+        /// `positions`.
+        fn deliver(self, queue: &mut ReplyQueue, slot: u64, positions: &[u32]) {
+            let keys = positions.len() as u32;
+            match self {
+                Gather::Mget => {
+                    let mut part = Vec::new();
+                    for &position in positions {
+                        part.extend(element(
+                            position,
+                            format!("$1\r\n{position}\r\n").as_bytes(),
+                        ));
+                    }
+                    queue.complete(slot, Body::Elements(&part));
+                }
+                Gather::Del => queue.complete(slot, Body::Count { found: keys, keys }),
+                Gather::Exists => queue.complete(slot, Body::Count { found: 1, keys }),
+                Gather::Mset => queue.complete(slot, Body::Status { error: b"", keys }),
+            }
+        }
+
+        /// The reply when the shards carried out their parts, of sizes
+        /// `parts`.
+        fn reply(self, parts: &[Vec<u32>]) -> String {
+            let keys: usize = parts.iter().map(Vec::len).sum();
+            match self {
+                Gather::Mget => {
+                    let elements: String =
+                        (0..keys).map(|key| format!("$1\r\n{key}\r\n")).collect();
+                    format!("*{keys}\r\n{elements}")
+                }
+                Gather::Del => format!(":{keys}\r\n"),
+                Gather::Exists => format!(":{}\r\n", parts.len()),
+                Gather::Mset => "+OK\r\n".to_owned(),
+            }
+        }
+    }
+
+    /// Every order of `0..n`.
+    fn orders(n: usize) -> Vec<Vec<usize>> {
+        if n == 0 {
+            return vec![Vec::new()];
+        }
+        let mut all = Vec::new();
+        for order in orders(n - 1) {
+            for at in 0..n {
+                let mut order = order.clone();
+                order.insert(at, n - 1);
+                all.push(order);
+            }
+        }
+        all
+    }
+
+    /// The error with which the shard of part `part` refuses its keys.
+    fn refusal(part: usize) -> Vec<u8> {
+        format!("-TRYAGAIN shard {part} does not lead\r\n").into_bytes()
+    }
+
+    /// The keys of a command of six keys, shard by shard: parts of one,
+    /// two, one and two keys.
+    fn four_parts() -> Vec<Vec<u32>> {
+        vec![vec![3], vec![0, 4], vec![1], vec![5, 2]]
+    }
+
+    #[test]
+    fn a_failed_part_in_any_position_is_the_reply() {
+        let parts = four_parts();
+        let failing: [&[usize]; 8] = [&[], &[0], &[1], &[2], &[3], &[0, 2], &[1, 3], &[0, 1, 2, 3]];
+        for gather in GATHERS {
+            for failed in failing {
+                for order in orders(parts.len()) {
+                    // At the front of the queue, and behind another slot.
+                    for blocked in [false, true] {
+                        let context = format!("{gather:?}, {failed:?} fail, order {order:?}");
+                        let mut queue = ReplyQueue::new();
+                        let blocker = blocked.then(|| queue.pending());
+                        let slot = gather.open(&mut queue, 6);
+                        queue.local().extend_from_slice(b"+after\r\n");
+                        let mut outstanding = 6 + usize::from(blocked);
+                        for &part in &order {
+                            assert_eq!(ready(&mut queue), "", "{context}");
+                            if failed.contains(&part) {
+                                let body = Body::Failed {
+                                    error: &refusal(part),
+                                    keys: parts[part].len() as u32,
+                                };
+                                queue.complete(slot, body);
+                            } else {
+                                gather.deliver(&mut queue, slot, &parts[part]);
+                            }
+                            outstanding -= parts[part].len();
+                            check(&queue);
+                            assert_eq!(queue.outstanding(), outstanding, "{context}");
+                            assert_eq!(
+                                queue.pending_output(),
+                                queue.buffered() + outstanding * queue.estimate,
+                                "{context}"
+                            );
+                        }
+                        // The part that failed first decides.
+                        let reply = match order.iter().find(|part| failed.contains(part)) {
+                            Some(&part) => String::from_utf8(refusal(part)).unwrap(),
+                            None => gather.reply(&parts),
+                        };
+                        let mut expected = String::new();
+                        if let Some(blocker) = blocker {
+                            assert_eq!(ready(&mut queue), "", "{context}");
+                            // Only the reply is kept, not the parts.
+                            assert_eq!(queue.buffered(), reply.len() + 8, "{context}");
+                            queue.complete(blocker, Body::Bytes(b"+first\r\n"));
+                            expected.push_str("+first\r\n");
+                        }
+                        expected.push_str(&reply);
+                        expected.push_str("+after\r\n");
+                        assert_eq!(ready(&mut queue), expected, "{context}");
+                        assert!(queue.is_settled() && !queue.is_aborted(), "{context}");
+                        assert_eq!(queue.recount(), (0, 0), "{context}");
+                        assert_eq!(queue.buffered(), expected.len(), "{context}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_that_fails_frees_the_parts_gathered_so_far() {
+        let mut queue = ReplyQueue::new();
+        let blocker = queue.pending();
+        let mget = queue.mget(3);
+        queue.complete(mget, Body::Elements(&element(2, &[b'x'; 500])));
+        assert_eq!(queue.buffered(), 500);
+        let error = b"-READONLY not the leader\r\n";
+        queue.complete(mget, Body::Failed { error, keys: 1 });
+        check(&queue);
+        assert_eq!(queue.buffered(), error.len());
+        // What arrives afterwards is not kept either.
+        queue.complete(mget, Body::Elements(&element(0, &[b'y'; 500])));
+        check(&queue);
+        assert_eq!((queue.buffered(), queue.outstanding()), (error.len(), 1));
+        queue.complete(blocker, Body::Bytes(b"+x\r\n"));
+        assert_eq!(ready(&mut queue), "+x\r\n-READONLY not the leader\r\n");
+        assert_eq!(queue.recount(), (0, 0));
+    }
+
+    #[test]
+    fn the_first_error_of_an_mset_is_its_reply_whatever_its_kind() {
+        let stored = Body::Status {
+            error: b"",
+            keys: 1,
+        };
+        let full = Body::Status {
+            error: b"-OOM full\r\n",
+            keys: 1,
+        };
+        let refused = Body::Failed {
+            error: b"-TRYAGAIN later\r\n",
+            keys: 1,
+        };
+        let cases: [(&[Body<'_>], &str); 6] = [
+            (&[full, refused, stored], "-OOM full\r\n"),
+            (&[refused, full, stored], "-TRYAGAIN later\r\n"),
+            (&[stored, full, refused], "-OOM full\r\n"),
+            (&[stored, refused, full], "-TRYAGAIN later\r\n"),
+            (&[refused, stored, refused], "-TRYAGAIN later\r\n"),
+            (&[full, stored, full], "-OOM full\r\n"),
+        ];
+        for (parts, reply) in cases {
+            for blocked in [false, true] {
+                let mut queue = ReplyQueue::new();
+                let blocker = blocked.then(|| queue.pending());
+                let mset = queue.status(3);
+                for &part in parts {
+                    queue.complete(mset, part);
+                    check(&queue);
+                }
+                if let Some(blocker) = blocker {
+                    assert_eq!(queue.buffered(), reply.len());
+                    queue.complete(blocker, Body::Bytes(b""));
+                }
+                assert_eq!(ready(&mut queue), reply, "{parts:?}");
+                assert_eq!(queue.recount(), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn stats_fail_with_the_shard_that_failed_first() {
+        let mut queue = ReplyQueue::new();
+        let dbsize = queue.stats(3, StatsReply::Dbsize);
+        queue.complete(dbsize, Body::Stats(ShardStats::default()));
+        for error in [&b"-TRYAGAIN one\r\n"[..], b"-TRYAGAIN two\r\n"] {
+            check(&queue);
+            assert_eq!(ready(&mut queue), "");
+            queue.complete(dbsize, Body::Failed { error, keys: 1 });
+        }
+        assert_eq!(ready(&mut queue), "-TRYAGAIN one\r\n");
+        assert!(queue.is_settled());
+    }
+
+    #[test]
+    fn failed_parts_count_towards_the_estimate_as_their_keys() {
+        let mut queue = ReplyQueue::with_estimate(1000);
+        let mget = queue.mget(4);
+        let error = [b'e'; 20];
+        queue.complete(
+            mget,
+            Body::Failed {
+                error: &error,
+                keys: 2,
+            },
+        );
+        check(&queue);
+        // Two results, each an eighth below the one before.
+        assert_eq!(queue.estimate, 766);
+        assert_eq!((queue.buffered(), queue.outstanding()), (20, 2));
+        assert_eq!(queue.pending_output(), 20 + 2 * 766);
+        // A part that is dropped still tells how large the values are.
+        queue.complete(mget, Body::Elements(&element(1, &[b'x'; 5000])));
+        check(&queue);
+        assert_eq!(queue.pending_output(), 20 + 5008);
+        // An error much longer than a value raises the estimate at once.
+        let slot = queue.count(2);
+        queue.complete(
+            slot,
+            Body::Failed {
+                error: &[b'e'; 9000],
+                keys: 1,
+            },
+        );
+        check(&queue);
+        assert_eq!(queue.estimate, 9000);
+        assert_eq!(queue.pending_output(), 20 + 9000 + 2 * 9000);
+        // A result that closes the connection has no size.
+        queue.complete(slot, Body::Abort { keys: 1 });
+        check(&queue);
+        assert_eq!(queue.estimate, 9000 - 9000 / 8);
+        assert_eq!(queue.pending_output(), 20 + queue.estimate);
+    }
+
+    #[test]
+    fn an_abort_lets_out_what_came_before_it_and_nothing_after() {
+        let mut queue = ReplyQueue::new();
+        queue.local().extend_from_slice(b"+0\r\n");
+        let first = queue.pending();
+        queue.local().extend_from_slice(b"+2\r\n");
+        let unknown = queue.pending();
+        queue.local().extend_from_slice(b"+4\r\n");
+        let after = queue.pending();
+        let gathered = queue.count(2);
+        assert!(!queue.is_aborted() && !queue.is_cut_off());
+
+        queue.complete(after, Body::Bytes(b"+5\r\n"));
+        queue.complete(unknown, Body::Abort { keys: 1 });
+        check(&queue);
+        // Known at once, although the replies before it are not all in.
+        assert!(queue.is_aborted() && !queue.is_cut_off());
+        assert_eq!(ready(&mut queue), "+0\r\n");
+        assert_eq!(queue.outstanding(), 3);
+
+        queue.complete(first, Body::Bytes(b"+1\r\n"));
+        check(&queue);
+        assert!(queue.is_aborted() && queue.is_cut_off());
+        assert_eq!(ready(&mut queue), "+0\r\n+1\r\n+2\r\n");
+        assert!(!queue.is_settled());
+
+        // Whatever is asked for or arrives afterwards stays in the queue.
+        queue.local().extend_from_slice(b"+8\r\n");
+        let late = queue.pending();
+        queue.complete(gathered, Body::Count { found: 2, keys: 2 });
+        queue.complete(late, Body::Bytes(b"+9\r\n"));
+        check(&queue);
+        assert!(queue.is_settled() && queue.is_cut_off());
+        queue.local().extend_from_slice(b"+10\r\n");
+        check(&queue);
+        assert!(queue.hold_back());
+        assert_eq!(ready(&mut queue), "+0\r\n+1\r\n+2\r\n");
+        assert_eq!(queue.pending_output(), queue.buffered());
+
+        // The connection is closed: the rest is freed.
+        queue.ready_mut().clear();
+        queue.abandon();
+        check(&queue);
+        assert_eq!((queue.buffered(), queue.outstanding()), (0, 0));
+        assert!(queue.is_settled());
+    }
+
+    #[test]
+    fn an_abort_at_the_front_cuts_the_queue_off_at_once() {
+        let mut queue = ReplyQueue::new();
+        queue.local().extend_from_slice(b"+before\r\n");
+        let unknown = queue.pending();
+        let after = queue.pending();
+        queue.complete(unknown, Body::Abort { keys: 1 });
+        assert!(queue.is_aborted() && queue.is_cut_off() && !queue.is_settled());
+        queue.complete(after, Body::Bytes(b"+after\r\n"));
+        queue.local().extend_from_slice(b"+local\r\n");
+        check(&queue);
+        assert!(queue.is_settled());
+        assert_eq!(ready(&mut queue), "+before\r\n");
+        // A second one changes nothing.
+        let again = queue.pending();
+        queue.complete(again, Body::Abort { keys: 1 });
+        check(&queue);
+        assert!(queue.is_settled() && queue.is_cut_off());
+        assert_eq!(ready(&mut queue), "+before\r\n");
+    }
+
+    #[test]
+    fn an_aborted_part_aborts_its_command_in_any_position() {
+        let parts = four_parts();
+        for gather in GATHERS {
+            for aborted in 0..parts.len() {
+                // Another part fails as well, before or after: no error is
+                // a true reply either.
+                for failed in [None, Some((aborted + 1) % parts.len())] {
+                    for order in orders(parts.len()) {
+                        let context = format!("{gather:?}, part {aborted}, order {order:?}");
+                        let mut queue = ReplyQueue::new();
+                        let before = queue.pending();
+                        let slot = gather.open(&mut queue, 6);
+                        queue.local().extend_from_slice(b"+after\r\n");
+                        let mut outstanding = 7;
+                        let mut seen = false;
+                        for &part in &order {
+                            let keys = parts[part].len() as u32;
+                            if part == aborted {
+                                queue.complete(slot, Body::Abort { keys });
+                                seen = true;
+                            } else if failed == Some(part) {
+                                let error = &refusal(part);
+                                queue.complete(slot, Body::Failed { error, keys });
+                            } else {
+                                gather.deliver(&mut queue, slot, &parts[part]);
+                            }
+                            outstanding -= parts[part].len();
+                            check(&queue);
+                            assert_eq!(queue.outstanding(), outstanding, "{context}");
+                            assert_eq!(queue.is_aborted(), seen, "{context}");
+                            assert!(!queue.is_cut_off() && !queue.is_settled(), "{context}");
+                        }
+                        // Nothing of the command is kept.
+                        assert_eq!(queue.buffered(), 8, "{context}");
+                        queue.complete(before, Body::Bytes(b"+before\r\n"));
+                        check(&queue);
+                        assert!(queue.is_cut_off() && queue.is_settled(), "{context}");
+                        assert_eq!(ready(&mut queue), "+before\r\n", "{context}");
+                    }
+                }
+            }
+        }
+        // The figures of the shards, likewise.
+        let mut queue = ReplyQueue::new();
+        let dbsize = queue.stats(3, StatsReply::Dbsize);
+        queue.complete(dbsize, Body::Stats(ShardStats::default()));
+        queue.complete(dbsize, Body::Abort { keys: 1 });
+        assert!(queue.is_cut_off() && !queue.is_settled());
+        queue.complete(dbsize, Body::Stats(ShardStats::default()));
+        check(&queue);
+        assert!(queue.is_settled());
+        assert_eq!(ready(&mut queue), "");
+    }
+
+    #[test]
+    fn a_queue_given_up_while_parts_are_outstanding_still_settles() {
+        let parts = four_parts();
+        for gather in GATHERS {
+            // Given up after `given_up` of the parts; the one at `failed`
+            // fails, before or after that, and in one round the last part
+            // is an abort.
+            for given_up in 0..parts.len() {
+                for failed in 0..parts.len() {
+                    for abort_last in [false, true] {
+                        let context = format!("{gather:?}, {given_up} parts in, {failed} fails");
+                        let mut queue = ReplyQueue::new();
+                        queue.local().extend_from_slice(b"+ready\r\n");
+                        let blocker = queue.pending();
+                        let slot = gather.open(&mut queue, 6);
+                        queue.local().extend_from_slice(b"+tail\r\n");
+                        let mut outstanding = 7;
+                        for (part, positions) in parts.iter().enumerate() {
+                            if part == given_up {
+                                queue.abandon();
+                                assert_eq!(queue.buffered(), 0, "{context}");
+                            }
+                            let keys = positions.len() as u32;
+                            if abort_last && part + 1 == parts.len() {
+                                queue.complete(slot, Body::Abort { keys });
+                            } else if part == failed {
+                                let error = &refusal(part);
+                                queue.complete(slot, Body::Failed { error, keys });
+                            } else {
+                                gather.deliver(&mut queue, slot, positions);
+                            }
+                            outstanding -= positions.len();
+                            check(&queue);
+                            assert_eq!(queue.outstanding(), outstanding, "{context}");
+                            assert!(!queue.is_settled(), "{context}");
+                            if part >= given_up {
+                                assert_eq!(queue.buffered(), 0, "{context}");
+                            }
+                        }
+                        queue.complete(blocker, Body::Bytes(&[b'z'; 100]));
+                        check(&queue);
+                        assert!(queue.is_settled(), "{context}");
+                        assert_eq!((queue.buffered(), queue.outstanding()), (0, 0));
+                        assert_eq!(queue.spare_buffers(), 0);
+                        assert_eq!(ready(&mut queue), "", "{context}");
+                    }
+                }
+            }
+        }
     }
 }
