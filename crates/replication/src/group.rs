@@ -110,13 +110,21 @@ pub struct GroupConfig {
     /// a late answer does not interrupt service, and not more than
     /// `election_ticks`.
     pub contact_ticks: usize,
+    /// `true`: a ready carries the committed entries
+    /// ([`Ready::committed`]). `false`: it only says how far the log is
+    /// committed and may be applied ([`Ready::committed_to`]), and the
+    /// caller takes the entries from [`Group::log`] when it applies them,
+    /// as many at a time as it wants. After a restart, or on a member that
+    /// was behind, the entries to apply are a long stretch of the log, and
+    /// a ready that carried them would be a copy of it.
+    pub committed_in_ready: bool,
 }
 
 impl GroupConfig {
     /// The settings of member `id` with the defaults for everything else:
     /// an election after 10 to 19 ticks of silence, a heartbeat every tick,
-    /// nothing applied, 1 MiB of entries per message and 256 messages on
-    /// their way.
+    /// nothing applied, 1 MiB of entries per message, 256 messages on
+    /// their way, and committed entries handed out with the ready.
     pub fn new(id: u64) -> Self {
         Self {
             id,
@@ -127,6 +135,7 @@ impl GroupConfig {
             max_inflight_messages: 256,
             election_seed: None,
             contact_ticks: 10,
+            committed_in_ready: true,
         }
     }
 }
@@ -182,10 +191,21 @@ pub struct Ready {
     /// a new term or vote. Otherwise it has at most a new commit index,
     /// which a restart could also do without.
     pub must_sync: bool,
+    /// `true` if the ready has a new term or vote, or a snapshot: what
+    /// the protocol's safety rests on. A member that says something on the
+    /// strength of a vote it can still lose may vote twice in a term. A
+    /// caller that lets entries go without a sync, and with them what was
+    /// acknowledged if the power fails, still syncs these.
+    pub sync_state: bool,
     /// Messages to send now.
     pub messages: Vec<Message>,
-    /// Entries to apply now, in this order.
+    /// Entries to apply now, in this order; none with
+    /// [`GroupConfig::committed_in_ready`] off.
     pub committed: Vec<Committed>,
+    /// The index of the last entry that may be applied now, if this ready
+    /// moved it: the entry is committed and in this member's log, and so
+    /// are all before it.
+    pub committed_to: Option<u64>,
     /// Read requests that were answered.
     pub reads: Vec<Read>,
     /// The contexts of read requests that will not be answered, because
@@ -319,6 +339,9 @@ pub struct Group {
     reads_asked: Vec<u64>,
     reads_lost: Vec<u64>,
     read_term: u64,
+    committed_in_ready: bool,
+    /// The term and the vote of the last hard state handed out.
+    voted: (u64, u64),
 }
 
 impl Group {
@@ -364,6 +387,7 @@ impl Group {
         };
         let others = log.voters().iter().filter(|voter| **voter != config.id);
         let heard = others.map(|voter| (*voter, None)).collect();
+        let voted = (log.hard_state().term, log.hard_state().vote);
         let raw = RawNode::new(&raft_config, log, logger)?;
         let mut group = Self {
             raw,
@@ -379,6 +403,8 @@ impl Group {
             reads_asked: Vec::new(),
             reads_lost: Vec::new(),
             read_term: 0,
+            committed_in_ready: config.committed_in_ready,
+            voted,
         };
         group.draw_timeout();
         Ok(group)
@@ -659,9 +685,14 @@ impl Group {
                 });
             }
         }
+        // The only entries the protocol reads here are the committed ones
+        // it hands out.
+        self.raw.store().name_committed(!self.committed_in_ready);
         let mut ready = self.raw.ready();
+        self.raw.store().name_committed(false);
         let log = self.raw.mut_store();
         let mut snapshot = None;
+        let mut sync_state = !ready.snapshot().is_empty();
         if !ready.snapshot().is_empty() {
             let metadata = ready.snapshot().get_metadata();
             let mark = SnapshotMark {
@@ -674,6 +705,9 @@ impl Group {
         log.append(wal, out, ready.entries());
         if let Some(hard_state) = ready.hs() {
             log.set_hard_state(wal, out, from_raft(hard_state));
+            let voted = (hard_state.term, hard_state.vote);
+            sync_state |= voted != self.voted;
+            self.voted = voted;
         }
         let number = ready.number();
         self.number = number;
@@ -681,13 +715,18 @@ impl Group {
         if !held.is_empty() {
             self.held.push_back((number, held));
         }
+        let mut committed = ready.take_committed_entries();
+        let committed_to = committed.last().map(|entry| entry.index);
+        if !self.committed_in_ready {
+            committed.clear();
+        }
         let mut result = Ready {
             number,
             snapshot,
             must_sync: ready.must_sync(),
+            sync_state,
             messages: ready.take_messages(),
-            committed: ready
-                .take_committed_entries()
+            committed: committed
                 .into_iter()
                 .map(|entry| Committed {
                     index: entry.index,
@@ -695,6 +734,7 @@ impl Group {
                     data: entry.data,
                 })
                 .collect(),
+            committed_to,
             reads: ready
                 .take_read_states()
                 .into_iter()

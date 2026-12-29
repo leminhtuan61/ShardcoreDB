@@ -810,6 +810,108 @@ fn a_group_of_one_commits_only_what_is_on_its_disk() {
     assert!(group.ready(&mut node.wal, &mut node.segment).is_none());
 }
 
+/// A group of one whose member was never started, with `config` changed
+/// by `tune`, its segment and the writer of it.
+fn alone(tune: fn(&mut GroupConfig)) -> (Group, RecordWriter, Vec<u8>) {
+    let mut segment = Vec::new();
+    let header = SegmentHeader {
+        identity: Node::identity(1),
+        sequence: 0,
+        first_index: 1,
+    };
+    let wal = RecordWriter::new(header.encode(&mut segment));
+    let mut config = GroupConfig::new(1);
+    config.election_seed = Some(1);
+    tune(&mut config);
+    let group = Group::new(&config, ShardLog::new(&[1]), &silent()).unwrap();
+    (group, wal, segment)
+}
+
+#[test]
+fn a_ready_names_the_committed_entries_where_they_are_taken_from_the_log() {
+    let (mut group, mut wal, mut segment) = alone(|config| config.committed_in_ready = false);
+    group.campaign();
+    let first = group.ready(&mut wal, &mut segment).unwrap();
+    assert_eq!(first.committed_to, None);
+    assert_eq!(group.propose(b"a".to_vec()), Ok(2));
+    assert_eq!(group.propose(vec![7; 4000]), Ok(3));
+    let second = group.ready(&mut wal, &mut segment).unwrap();
+    assert_eq!(second.committed_to, None, "nothing is on the disk");
+    assert!(group.persisted(second.number).is_empty());
+
+    let third = group.ready(&mut wal, &mut segment).unwrap();
+    assert_eq!(third.committed, [], "the entries are not copied");
+    assert_eq!(third.committed_to, Some(3));
+    // They are in the log, whole.
+    let log = group.log();
+    assert_eq!(log.entry(1).unwrap().data, b"");
+    assert_eq!(log.entry(2).unwrap().data, b"a");
+    assert_eq!(log.entry(3).unwrap().data, vec![7; 4000]);
+    // Each range is named once.
+    group.applied(3);
+    assert!(group.ready(&mut wal, &mut segment).is_none());
+    assert_eq!(group.propose(b"c".to_vec()), Ok(4));
+    let fourth = group.ready(&mut wal, &mut segment).unwrap();
+    group.persisted(fourth.number);
+    let fifth = group.ready(&mut wal, &mut segment).unwrap();
+    assert_eq!((fifth.committed.len(), fifth.committed_to), (0, Some(4)));
+}
+
+#[test]
+fn a_ready_with_the_entries_says_how_far_they_go_as_well() {
+    let (mut group, mut wal, mut segment) = alone(|_| {});
+    group.campaign();
+    let first = group.ready(&mut wal, &mut segment).unwrap();
+    group.persisted(first.number);
+    let second = group.ready(&mut wal, &mut segment).unwrap();
+    assert_eq!(second.committed.len(), 1);
+    assert_eq!(second.committed_to, Some(1));
+}
+
+#[test]
+fn a_ready_says_whether_it_holds_a_term_or_a_vote() {
+    let (mut group, mut wal, mut segment) = alone(|_| {});
+    group.campaign();
+    // The term, the member's vote for itself and the first entry.
+    let first = group.ready(&mut wal, &mut segment).unwrap();
+    assert!(first.must_sync && first.sync_state);
+    group.persisted(first.number);
+    // The commit index alone.
+    let second = group.ready(&mut wal, &mut segment).unwrap();
+    assert!(!second.must_sync && !second.sync_state);
+    // An entry, with the same term and vote.
+    group.propose(b"a".to_vec()).unwrap();
+    let third = group.ready(&mut wal, &mut segment).unwrap();
+    assert!(third.must_sync && !third.sync_state);
+    group.persisted(third.number);
+    // An entry and the commit index of the one before in one ready.
+    group.propose(b"b".to_vec()).unwrap();
+    let fourth = group.ready(&mut wal, &mut segment).unwrap();
+    assert_eq!(group.log().hard_state().commit, 2);
+    assert!(fourth.must_sync && !fourth.sync_state);
+}
+
+#[test]
+fn a_member_that_starts_again_has_no_new_term_or_vote_to_sync() {
+    let (mut group, mut wal, mut segment) = alone(|_| {});
+    group.campaign();
+    let first = group.ready(&mut wal, &mut segment).unwrap();
+    group.persisted(first.number);
+    group.ready(&mut wal, &mut segment).unwrap();
+
+    let mut replay = Replay::new(Node::identity(1));
+    replay.segment(&segment).unwrap();
+    let log = ShardLog::recover(&[1], replay.state(), SnapshotMark::default()).unwrap();
+    let mut config = GroupConfig::new(1);
+    config.election_seed = Some(1);
+    let mut again = Group::new(&config, log, &silent()).unwrap();
+    assert_eq!(again.term(), 1);
+    // What it read back is applied again; nothing of it is new.
+    let ready = again.ready(&mut wal, &mut segment).unwrap();
+    assert!(!ready.sync_state, "the term and the vote are on the disk");
+    assert_eq!(ready.committed_to, Some(1));
+}
+
 #[test]
 #[should_panic(expected = "ready 1 was not handed out")]
 fn a_ready_that_was_not_handed_out_cannot_be_persisted() {
