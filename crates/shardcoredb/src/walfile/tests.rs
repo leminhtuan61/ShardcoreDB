@@ -1209,7 +1209,9 @@ fn files_the_log_does_not_consist_of_are_removed_at_the_start() {
         disk.run();
         let ops = disk.take_ops();
         assert_eq!(ops[0], "remove wal-0000000000000007.log");
-        assert!(ops[1].starts_with("reopen wal-0000000000000005.log at "));
+        // Before a name is used again.
+        assert_eq!(ops[1], "syncdir");
+        assert!(ops[2].starts_with("reopen wal-0000000000000005.log at "));
         assert_eq!(ops.last().unwrap(), "syncdir");
         assert!(!shard_dir.join(segment_name(7)).exists());
         assert!(disk.durable.listed.len() == 3);
