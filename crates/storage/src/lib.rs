@@ -66,7 +66,9 @@
 //!
 //! * **Lazily.** Every operation that finds an expired key removes it on the
 //!   spot and carries on as if it had not been there. That is why the read
-//!   operations take `&mut self`.
+//!   operations take `&mut self`. ([`Engine::peek`] and
+//!   [`Engine::peek_expiry`] are reads that do not; see
+//!   [*Replicated apply*](#replicated-apply).)
 //! * **By sweeping.** [`ShardStore::sweep`] looks at a bounded number of slots
 //!   per call, continuing where the previous call stopped, and removes the
 //!   expired keys among them. Called regularly, it reclaims the keys that
@@ -235,11 +237,53 @@
 //! caller controls; nothing is added per key. The stream of records it
 //! produces is described in [`snapshot`].
 //!
+//! ## Replicated apply
+//!
+//! Several copies of a shard that are given the same writes, each with the
+//! same time, hold the same keys with the same values and deadlines, as
+//! seen at any time from the last write's on, and every write returns the
+//! same on each of them, on three conditions. What the copies do between
+//! the writes (sweeps, cleaner steps, snapshots, reads) may differ from
+//! copy to copy, and so may their memory limits.
+//!
+//! 1. **The times of the writes never decrease, and nothing but a write
+//!    is given a time later than the last write's, except a read that
+//!    removes nothing.** [`ShardStore::sweep`] and [`Engine::clean`]
+//!    remove the keys that have expired at the time they are given, and
+//!    nothing else; given the time of the last write, or an earlier one,
+//!    they remove only keys that every later write finds expired anyway.
+//!    [`Engine::snapshot_begin`], given the time of the last write, leaves
+//!    out the keys that have expired by then. A read at a later time
+//!    is [`Engine::peek`] or [`Engine::peek_expiry`]: an expired key reads
+//!    as missing and stays. [`ShardStore::get`] and [`ShardStore::expiry`]
+//!    would remove it, and a later write with an earlier time (the time
+//!    of a read is not the time of a write) would find it gone on this
+//!    copy and live on the others.
+//! 2. **No write is refused for want of memory.** Whether an item fits
+//!    depends on how much garbage the log holds and how far the cleaner
+//!    has got, which differs between copies. [`Engine::apply_set`] and
+//!    [`Engine::apply_set_expiry`] make room if they can and go beyond
+//!    the limit if they cannot. What they can still fail with is
+//!    [`ApplyError`]: the two errors that depend on the arguments alone,
+//!    and [`ApplyError::Exhausted`], after which the copy cannot go on.
+//!    ([`ShardStore::del`] never fails.)
+//! 3. **Whether to make a write at all is decided before, once.**
+//!    [`Engine::free_bytes`], [`Engine::set_need`] and
+//!    [`Engine::set_expiry_need`] are a cheap lower bound for that
+//!    decision: a write that is accepted by them is not one that takes
+//!    the copy that accepted it beyond its limit.
+//!
+//! What stays different between copies: which expired keys are still
+//! held (so [`ShardStore::len`] and [`ShardStore::expiring`], which count
+//! them, can differ), where items are in the log, and how much memory is
+//! in use.
+//!
 //! ## Not implemented yet
 //!
 //! * There is no eviction. A write that finds no memory (the limit given
 //!   to [`Engine::with_memory_limit`], or else what an item reference can
-//!   address, 512 GiB) fails with [`StoreError::OutOfMemory`].
+//!   address, 512 GiB) fails with [`StoreError::OutOfMemory`], or with
+//!   [`Engine::apply_set`] is stored beyond the limit.
 //! * The cleaner's step is fixed by its caller; nothing slows writers down
 //!   when they produce garbage faster than the steps collect it.
 //! * An item that shrinks or grows is appended, even by a single byte.
@@ -256,6 +300,8 @@ mod log;
 mod model;
 pub mod snapshot;
 
+#[cfg(test)]
+mod apply_tests;
 #[cfg(test)]
 mod cleaner_tests;
 #[cfg(test)]
@@ -528,6 +574,50 @@ impl std::fmt::Display for StoreError {
 }
 
 impl std::error::Error for StoreError {}
+
+/// Why an [`Engine::apply_set`] or [`Engine::apply_set_expiry`] failed.
+///
+/// There is no counterpart of [`StoreError::OutOfMemory`]: these writes
+/// are not refused for the memory limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyError {
+    /// The key is longer than [`MAX_KEY_LEN`]. Depends on the key alone.
+    KeyTooLong,
+    /// The value is longer than [`MAX_VALUE_LEN`]. Depends on the value
+    /// alone.
+    ValueTooLong,
+    /// The item could not be stored at all: the allocator has no memory to
+    /// give, or the log holds as many segments as an item reference can
+    /// address. Unlike the other two this depends on the state of this
+    /// copy of the shard, so a caller that keeps copies identical cannot
+    /// treat it as the result of the write: the copy has to stop.
+    Exhausted,
+}
+
+impl ApplyError {
+    /// The error of a write that was made without the memory limit: the
+    /// only [`StoreError::OutOfMemory`] such a write can fail with is that
+    /// nothing could be had beyond the limit either.
+    pub(crate) const fn from_store(error: StoreError) -> Self {
+        match error {
+            StoreError::KeyTooLong => Self::KeyTooLong,
+            StoreError::ValueTooLong => Self::ValueTooLong,
+            StoreError::OutOfMemory => Self::Exhausted,
+        }
+    }
+}
+
+impl std::fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::KeyTooLong => write!(f, "key is longer than {MAX_KEY_LEN} bytes"),
+            Self::ValueTooLong => write!(f, "value is longer than {MAX_VALUE_LEN} bytes"),
+            Self::Exhausted => write!(f, "the shard cannot get memory for the item"),
+        }
+    }
+}
+
+impl std::error::Error for ApplyError {}
 
 /// `true` if a key with this deadline is expired at `now_ms`.
 #[inline]
