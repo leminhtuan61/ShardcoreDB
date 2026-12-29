@@ -41,6 +41,9 @@ func fakeOptions(t *testing.T, name string, nodes int, nodeOptions ...string) op
 		readers:      2,
 		keys:         3,
 		rate:         300,
+		workload:     workloadRegister,
+		election:     time.Second,
+		clockSkew:    3 * time.Second,
 		faultEvery:   time.Second,
 		faultFor:     1200 * time.Millisecond,
 		opTimeout:    time.Second,
@@ -59,21 +62,31 @@ func fakeOptions(t *testing.T, name string, nodes int, nodeOptions ...string) op
 // after each run's last fault.
 func TestSafeFakeUnderFaults(t *testing.T) {
 	cases := []struct {
-		nemeses string
-		nodes   int
+		nemeses  string
+		nodes    int
+		workload string
 	}{
-		{"partition-isolate", 3},
-		{"partition-split", 5},
-		{"partition-bridge", 5},
-		{"partition-oneway", 3},
-		{"delay", 3},
-		{"kill,pause", 3},
-		{"partition,delay,kill,pause", 5},
+		{"partition-isolate", 3, workloadRegister},
+		{"partition-split", 5, workloadMultiKey},
+		{"partition-bridge", 5, workloadRegister},
+		{"partition-oneway", 3, workloadCounter},
+		{"partition-leader", 3, workloadMultiKey},
+		{"partition-flap", 3, workloadCounter},
+		{"delay", 3, workloadMultiKey},
+		{"kill,pause", 3, workloadRegister},
+		{"kill-leader,pause-leader", 3, workloadCounter},
+		{"kill-majority", 3, workloadMultiKey},
+		{"partition,delay,kill,pause", 5, workloadRegister},
+		{"partition-leader,partition-flap,delay,kill-leader,kill-majority,pause-leader,clock-skew", 3, workloadMultiKey},
 	}
 	for _, c := range cases {
 		t.Run(c.nemeses, func(t *testing.T) {
 			o := fakeOptions(t, "safe-"+strings.ReplaceAll(c.nemeses, ",", "+"), c.nodes)
 			o.nemeses = c.nemeses
+			o.workload = c.workload
+			if c.workload == workloadMultiKey {
+				o.keys = 5
+			}
 			if status := run(o); status != exitOK {
 				t.Fatalf("exit status %d, want %d; see %s", status, exitOK, o.out)
 			}
@@ -121,7 +134,7 @@ func TestClusterNodes(t *testing.T) {
 	if err := servers.Start(); err != nil {
 		t.Fatal(err)
 	}
-	load := newWorkload(servers.Addrs(), 1, newHistory(), o.opTimeout, 0)
+	load := newWorkload(workloadRegister, servers.Addrs(), 1, newHistory(), o.opTimeout, 0)
 	if err := load.waitServing(time.Now().Add(o.recovery)); err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +231,7 @@ func startScripted(t *testing.T, name string, nodeOptions ...string) *scripted {
 		t.Fatal(err)
 	}
 	history := newHistory()
-	load := newWorkload(servers.Addrs(), 1, history, o.opTimeout, 0)
+	load := newWorkload(workloadRegister, servers.Addrs(), 1, history, o.opTimeout, 0)
 	if err := load.waitServing(time.Now().Add(o.recovery)); err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +354,7 @@ func TestUnsafeFakeIsRejected(t *testing.T) {
 						}
 						continue
 					}
-					verdict := checkHistory(ops, time.Minute)
+					verdict := checkHistory(ops, checkOptions{timeout: time.Minute})
 					if verdict.Result != want {
 						t.Fatalf("the checker says %v, want %v; history: %+v", verdict.Result, want, ops)
 					}

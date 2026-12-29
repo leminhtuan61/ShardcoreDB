@@ -191,7 +191,7 @@ func TestChecker(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			verdict := checkHistory(c.ops, time.Minute)
+			verdict := checkHistory(c.ops, checkOptions{timeout: time.Minute})
 			if verdict.Result != c.want {
 				t.Fatalf("result %v, want %v", verdict.Result, c.want)
 			}
@@ -227,7 +227,7 @@ func TestHistoryFileAndVisualization(t *testing.T) {
 		t.Fatalf("read back\n%+v\n%+v\n%+v\nwant\n%+v\n%+v\n%+v", gotRun, gotOps, gotFaults, run, ops, faults)
 	}
 
-	verdict := checkHistory(gotOps, time.Minute)
+	verdict := checkHistory(gotOps, checkOptions{timeout: time.Minute})
 	if verdict.Result != porcupine.Illegal {
 		t.Fatalf("result %v, want %v", verdict.Result, porcupine.Illegal)
 	}

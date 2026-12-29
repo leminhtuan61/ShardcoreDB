@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -269,17 +270,30 @@ func TestNetworkDelay(t *testing.T) {
 	roundTrip("warm-up")
 
 	const delay = 200 * time.Millisecond
-	network.Delay(1, 2, delay)
+	network.Delay(1, 2, delay, 0)
 	if took := roundTrip("one way"); took < delay {
 		t.Fatalf("a round trip with one delayed direction took %v, want at least %v", took, delay)
 	}
-	network.Delay(2, 1, delay)
+	network.Delay(2, 1, delay, 0)
 	if took := roundTrip("both ways"); took < 2*delay {
 		t.Fatalf("a round trip with both directions delayed took %v, want at least %v", took, 2*delay)
 	}
 	network.HealAll()
 	if took := roundTrip("healed"); took >= 2*delay {
 		t.Fatalf("a round trip after the heal took %v", took)
+	}
+
+	// With jitter every piece is late by the delay and a part of the
+	// jitter, which differs from piece to piece, and the order is kept.
+	const jitter = 150 * time.Millisecond
+	network.Delay(1, 2, delay/4, jitter)
+	least, most := time.Hour, time.Duration(0)
+	for i := 0; i < 12; i++ {
+		took := roundTrip("jitter " + strconv.Itoa(i))
+		least, most = min(least, took), max(most, took)
+	}
+	if least < delay/4 || most-least < jitter/10 {
+		t.Fatalf("round trips with jitter took between %v and %v, want at least %v and apart", least, most, delay/4)
 	}
 }
 

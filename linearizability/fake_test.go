@@ -175,9 +175,6 @@ func fakeMain(args []string) error {
 	if taken := err == nil; taken != (state == "existing") {
 		return fmt.Errorf("--cluster-state %s on a data directory that was taken before: %v", state, taken)
 	}
-	if err := os.WriteFile(marker, []byte(strconv.Itoa(id)), 0o644); err != nil {
-		return err
-	}
 
 	n := &fakeNode{
 		id:        id,
@@ -236,6 +233,11 @@ func fakeMain(args []string) error {
 	}
 	listener, err := net.Listen("tcp", localAddr(port))
 	if err != nil {
+		return err
+	}
+	// The directory is this node's once the node has its ports, not before:
+	// a start that fails on a port that is taken leaves it as it was.
+	if err := os.WriteFile(marker, []byte(strconv.Itoa(id)), 0o644); err != nil {
 		return err
 	}
 	go serveListener(listener, n.serveClient)
@@ -519,6 +521,16 @@ func (n *fakeNode) execute(args []string) (string, bool) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if name == "INFO" {
+		// As much of the replication section as the harness reads. A node
+		// that does not lead names no leader.
+		role, leader := "slave", 0
+		if n.role == fakeLeader {
+			role, leader = "master", n.id
+		}
+		text := fmt.Sprintf("# Replication\r\nrole:%s\r\nnode_id:%d\r\nleader_node_id:%d\r\n", role, n.id, leader)
+		return fmt.Sprintf("$%d\r\n%s\r\n", len(text), text), true
+	}
 	switch n.role {
 	case fakeFollower:
 		return "-READONLY this node does not serve clients\r\n", true
@@ -557,13 +569,30 @@ func (n *fakeNode) execute(args []string) (string, bool) {
 		number++
 		n.Data[args[1]] = strconv.FormatInt(number, 10)
 		reply = fmt.Sprintf(":%d\r\n", number)
-	case name == "DEL" && len(args) == 2:
-		if _, present := n.Data[args[1]]; present {
-			delete(n.Data, args[1])
-			reply = ":1\r\n"
-		} else {
-			reply = ":0\r\n"
+	case name == "DEL" && len(args) >= 2:
+		removed := 0
+		for _, key := range args[1:] {
+			if _, present := n.Data[key]; present {
+				delete(n.Data, key)
+				removed++
+			}
 		}
+		reply = fmt.Sprintf(":%d\r\n", removed)
+	case name == "MGET" && len(args) >= 2:
+		write = false
+		reply = fmt.Sprintf("*%d\r\n", len(args)-1)
+		for _, key := range args[1:] {
+			if value, present := n.Data[key]; present {
+				reply += fmt.Sprintf("$%d\r\n%s\r\n", len(value), value)
+			} else {
+				reply += "$-1\r\n"
+			}
+		}
+	case name == "MSET" && len(args) >= 3 && len(args)%2 == 1:
+		for i := 1; i < len(args); i += 2 {
+			n.Data[args[i]] = args[i+1]
+		}
+		reply = "+OK\r\n"
 	default:
 		return "-ERR unknown command or wrong number of arguments\r\n", true
 	}

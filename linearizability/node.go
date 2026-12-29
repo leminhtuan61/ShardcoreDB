@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -25,11 +27,24 @@ type Node interface {
 	// Pause stops the server from running (SIGSTOP) until Resume (SIGCONT).
 	Pause() error
 	Resume() error
+	// SetClock moves the node's wall clock to the given distance from the
+	// real one, now and across restarts. It needs a server that takes its
+	// clock's offset from the file named by clockOffsetEnv; any other
+	// server ignores it.
+	SetClock(offset time.Duration) error
 }
+
+// The environment variable through which a node is told the file that holds
+// the offset of its wall clock, in milliseconds. The server reads it only
+// when it is built with its `replication` feature; it is there for tests.
+const clockOffsetEnv = "SHARDCOREDB_TEST_CLOCK_OFFSET_FILE"
 
 // errNoProgress means that the server did not answer within the bound after
 // it was started or after a fault was healed.
 var errNoProgress = errors.New("the server did not answer in time")
+
+// errNodeGone means that a server ended that the test had not ended.
+var errNodeGone = errors.New("a server exited on its own")
 
 // processNode runs the server as a child process on this machine.
 type processNode struct {
@@ -38,6 +53,8 @@ type processNode struct {
 	args []string
 	addr string
 	log  *os.File
+	// The file with the offset of the node's clock; see SetClock.
+	clock string
 	// How long the server may take to answer after a start.
 	ready time.Duration
 
@@ -56,7 +73,20 @@ func newProcessNode(id int, bin string, args []string, addr, logPath string, rea
 	if err != nil {
 		return nil, err
 	}
-	return &processNode{id: id, bin: bin, args: args, addr: addr, log: log, ready: ready}, nil
+	node := &processNode{id: id, bin: bin, args: args, addr: addr, log: log, ready: ready}
+	if node.clock, err = filepath.Abs(logPath + ".clock-offset"); err != nil {
+		return nil, err
+	}
+	return node, node.SetClock(0)
+}
+
+func (n *processNode) SetClock(offset time.Duration) error {
+	// Renamed into place, so that the server never reads half a number.
+	next := n.clock + ".next"
+	if err := os.WriteFile(next, []byte(strconv.FormatInt(offset.Milliseconds(), 10)+"\n"), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(next, n.clock)
 }
 
 func (n *processNode) ID() int { return n.id }
@@ -69,6 +99,23 @@ func (n *processNode) Start() error {
 	if n.cmd != nil {
 		return errors.New("the server is already running")
 	}
+	// The ports of a server that was killed can stay taken for a moment,
+	// and a server that finds one of them taken exits, possibly after it
+	// has answered a first PING. So a server that exits at once is started
+	// again a few times before that counts as a failure.
+	deadline := time.Now().Add(n.ready)
+	for attempt := 1; ; attempt++ {
+		err := n.startOnce(deadline)
+		if err == nil || errors.Is(err, errNoProgress) || attempt == 5 {
+			return err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// startOnce starts the server and returns once it has answered PING and is
+// still running a moment later.
+func (n *processNode) startOnce(deadline time.Time) error {
 	// A server takes an empty data directory only when it is told that
 	// this is the first start of a new cluster.
 	state := "new"
@@ -82,6 +129,7 @@ func (n *processNode) Start() error {
 	cmd := exec.Command(n.bin, args...)
 	cmd.Stdout = n.log
 	cmd.Stderr = n.log
+	cmd.Env = append(os.Environ(), clockOffsetEnv+"="+n.clock)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -90,21 +138,28 @@ func (n *processNode) Start() error {
 		_ = cmd.Wait()
 		close(exited)
 	}()
-	n.cmd, n.exited = cmd, exited
-
-	deadline := time.Now().Add(n.ready)
+	gone := func() error {
+		return fmt.Errorf("node %d exited during start (%v); see %s", n.id, cmd.ProcessState, n.log.Name())
+	}
 	for {
 		select {
 		case <-exited:
-			n.cmd = nil
-			return fmt.Errorf("node %d exited during start (%v); see %s", n.id, cmd.ProcessState, n.log.Name())
+			return gone()
 		default:
 		}
 		if ping(n.addr, 200*time.Millisecond) == nil {
+			select {
+			case <-exited:
+				return gone()
+			case <-time.After(100 * time.Millisecond):
+			}
+			n.cmd, n.exited = cmd, exited
 			n.started = true
 			return nil
 		}
 		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			<-exited
 			return fmt.Errorf("%w: node %d gave no reply to PING within %v of its start", errNoProgress, n.id, n.ready)
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -116,6 +171,14 @@ func (n *processNode) Kill() error {
 	defer n.mu.Unlock()
 	if n.cmd == nil {
 		return nil
+	}
+	select {
+	case <-n.exited:
+		// Nothing of this test ended it: the server gave up or crashed.
+		state := n.cmd.ProcessState
+		n.cmd = nil
+		return fmt.Errorf("%w: node %d (%v); see %s", errNodeGone, n.id, state, n.log.Name())
+	default:
 	}
 	// SIGKILL also ends a process that is stopped.
 	err := n.cmd.Process.Kill()
@@ -132,7 +195,7 @@ func (n *processNode) signal(sig syscall.Signal) error {
 	}
 	select {
 	case <-n.exited:
-		return fmt.Errorf("node %d exited on its own (%v); see %s", n.id, n.cmd.ProcessState, n.log.Name())
+		return fmt.Errorf("%w: node %d (%v); see %s", errNodeGone, n.id, n.cmd.ProcessState, n.log.Name())
 	default:
 	}
 	return n.cmd.Process.Signal(sig)
@@ -140,6 +203,22 @@ func (n *processNode) signal(sig syscall.Signal) error {
 
 func (n *processNode) Pause() error  { return n.signal(syscall.SIGSTOP) }
 func (n *processNode) Resume() error { return n.signal(syscall.SIGCONT) }
+
+// gone reports whether the server has ended without the test ending it, and
+// how.
+func (n *processNode) gone() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.cmd == nil {
+		return nil
+	}
+	select {
+	case <-n.exited:
+		return fmt.Errorf("%w: node %d (%v); see %s", errNodeGone, n.id, n.cmd.ProcessState, n.log.Name())
+	default:
+		return nil
+	}
+}
 
 // Close ends the server and closes its log.
 func (n *processNode) Close() {
