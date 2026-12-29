@@ -265,10 +265,16 @@ does:
   until it has heard from a leader it executes nothing of its own log and answers
   `-TRYAGAIN`. With no snapshots, a node that starts with an empty data directory is sent
   the whole log.
-- **Expiry is not yet the same on every node.** Each node still removes expired keys by
-  its own clock. A key with a deadline can therefore be gone on one node and still there
-  on another for a moment around its deadline, and a change of leader at that moment can
-  show the difference. Keys without a deadline are not affected.
+- **Keys expire by the time of the log, the same on every node.** No node removes a key by
+  its own clock: a write finds a key expired by the time of its log entry, and the expiry
+  sweep and the log cleaner of every node go by the time the log has been executed up to,
+  which the leader moves about once a second on a shard that gets no writes. A node that
+  takes over holds the keys and the deadlines the leader before it held.
+- **`--max-memory` is checked by the leader**, as on a single replicated node, and should
+  be the same on every node. The other nodes store what the log says; one with less room
+  (a smaller limit, more of its log not cleaned yet) goes beyond its limit rather than
+  differ, and when it leads it refuses the writes that need room. The same holds for what
+  a new leader finds in its log from the leader before it.
 
 **The default build does not include the replication crate.** The server is built without
 it unless the `replication` feature is on:

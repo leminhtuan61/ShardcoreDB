@@ -46,7 +46,9 @@ killing the node that never was down), a node that does not lead answers `-READO
 the leader's id and one that knows no leader `-TRYAGAIN`, for a command on several shards
 as a whole, `HELLO` and `INFO replication` say what the node is, and a node started with
 another `--threads` or `--cluster-id` stops with both values in its message while the
-others go on. `make check-linux` also runs a go-redis client against three nodes whose
+others go on, keys with a deadline go on every node of a cluster that gets no commands and
+are gone on the node that leads next, and a full leader answers `-OOM` while the node that
+leads after it holds every acknowledged write and is as full. `make check-linux` also runs a go-redis client against three nodes whose
 leader it kills (`crates/shardcoredb/tests/clients/run.sh --cluster`). The
 [linearizability test](../linearizability/README.md) runs against three real nodes with
 `-nodes 3`; it is not part of `make check`.
