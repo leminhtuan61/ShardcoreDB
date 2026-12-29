@@ -117,8 +117,14 @@ fn threads_arg(threads: usize) -> [String; 2] {
 
 /// Starts a replicated node with `threads` threads on `dir`.
 fn start(dir: &Path, threads: usize) -> Option<Server> {
+    start_syncing(dir, threads, "always")
+}
+
+/// Starts a replicated node with `threads` threads on `dir` and the given
+/// `--wal-sync`.
+fn start_syncing(dir: &Path, threads: usize, sync: &str) -> Option<Server> {
     let args = threads_arg(threads);
-    Server::start_node(dir, &[&args[0], &args[1]])
+    Server::start_node(dir, &[&args[0], &args[1], "--wal-sync", sync])
 }
 
 /// How a server that was expected to end has ended.
@@ -203,6 +209,7 @@ fn a_restart_restores_what_was_written() {
     assert_eq!(c.integer(&del), 50);
     // Deadlines: one far away, one that passes while the server is down,
     // one that is taken off again.
+    let set_at = Instant::now();
     c.call(&[b"SET", b"lasting", b"v", b"EX", b"1000"]);
     c.call(&[b"SET", b"brief", b"v", b"PX", b"300"]);
     c.call(&[b"SET", b"freed", b"v", b"EX", b"1000"]);
@@ -230,10 +237,13 @@ fn a_restart_restores_what_was_written() {
                 Some((rounds * 3).to_string())
             );
         }
+        // The deadlines are the ones that were set, however long the
+        // restarts took: what is left is what the clock has left of them.
+        let passed = set_at.elapsed().as_secs() as i64 + 2;
         let ttl = c.integer(&[b"TTL", b"lasting"]);
-        assert!((990..=1000).contains(&ttl), "TTL lasting: {ttl}");
+        assert!((1000 - passed..=1000).contains(&ttl), "TTL lasting: {ttl}");
         let ttl = c.integer(&[b"TTL", b"key:1"]);
-        assert!((490..=500).contains(&ttl), "TTL key:1: {ttl}");
+        assert!((500 - passed..=500).contains(&ttl), "TTL key:1: {ttl}");
         assert_eq!(c.integer(&[b"TTL", b"freed"]), -1);
         assert_eq!(c.get("brief").is_some(), brief);
     };
@@ -366,9 +376,9 @@ impl Load {
                     Err(_) => return,
                 }
                 let op = self.unanswered.remove(0);
-                for k in 0..LOAD_KEYS {
-                    if let Some(after) = op.effect(k, &self.acknowledged[k]) {
-                        self.acknowledged[k] = after;
+                for (k, value) in self.acknowledged.iter_mut().enumerate() {
+                    if let Some(after) = op.effect(k, value) {
+                        *value = after;
                     }
                 }
                 acknowledged.fetch_add(1, Ordering::Relaxed);
@@ -406,9 +416,23 @@ impl Load {
 
 #[test]
 fn acknowledged_writes_survive_a_kill_under_load() {
+    killed_under_load("kill", "always", 6);
+}
+
+/// Without a sync per write, what was answered is in the file all the
+/// same when the process is killed: only the machine going down loses it,
+/// which this test cannot do.
+#[test]
+fn acknowledged_writes_survive_a_kill_under_load_without_syncs() {
+    killed_under_load("kill-never", "never", 4);
+}
+
+/// Writes from several connections, the server killed in the middle of
+/// them and started again `rounds` times: every write that was answered
+/// is there afterwards.
+fn killed_under_load(name: &str, sync: &str, rounds: usize) {
     const CLIENTS: usize = 6;
-    const ROUNDS: usize = 6;
-    let dir = TempDir::new("kill");
+    let dir = TempDir::new(name);
     let threads = 4;
     let mut loads: Vec<Load> = (0..CLIENTS)
         .map(|id| Load {
@@ -421,8 +445,8 @@ fn acknowledged_writes_survive_a_kill_under_load() {
         .collect();
     let acknowledged = Arc::new(AtomicU64::new(0));
 
-    for round in 0..ROUNDS {
-        let Some(server) = start(dir.path(), threads) else {
+    for round in 0..rounds {
+        let Some(server) = start_syncing(dir.path(), threads, sync) else {
             return;
         };
         // What the last round left: everything acknowledged is there.
@@ -457,14 +481,14 @@ fn acknowledged_writes_survive_a_kill_under_load() {
             .collect();
     }
 
-    let server = start(dir.path(), threads).unwrap();
+    let server = start_syncing(dir.path(), threads, sync).unwrap();
     let mut control = Client::new(server.connect());
     for load in &mut loads {
         load.verify(&mut control);
     }
     let total = acknowledged.load(Ordering::Relaxed);
-    eprintln!("{total} writes acknowledged over {ROUNDS} kills");
-    assert!(total >= 2_000 * ROUNDS as u64);
+    eprintln!("--wal-sync {sync}: {total} writes acknowledged over {rounds} kills");
+    assert!(total >= 2_000 * rounds as u64);
 }
 
 /// The one log file of the only shard of a node with one thread.
@@ -762,16 +786,14 @@ fn what_a_single_node_does_not_do_yet_is_refused() {
     let data = dir.path().join("data");
     let run = |more: &[&str]| run_node(&data, more);
 
-    for sync in ["never", "interval:10"] {
-        let exit = run(&["--wal-sync", sync]);
-        assert_eq!(exit.code, Some(1), "{}", exit.stderr);
-        assert!(
-            exit.stderr
-                .contains("--wal-sync: only 'always' is available yet"),
-            "{}",
-            exit.stderr
-        );
-    }
+    let exit = run(&["--wal-sync", "interval:10"]);
+    assert_eq!(exit.code, Some(1), "{}", exit.stderr);
+    assert!(
+        exit.stderr
+            .contains("--wal-sync: 'interval' is not available yet"),
+        "{}",
+        exit.stderr
+    );
     let exit = run(&["--threads", "1", "--max-memory", "8388608"]);
     assert_eq!(exit.code, Some(1), "{}", exit.stderr);
     assert!(

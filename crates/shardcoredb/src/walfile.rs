@@ -697,9 +697,18 @@ impl WalFile {
     }
 
     /// Takes what an iteration of the shard put out for its log: the
-    /// bytes, and the segments to remove.
-    pub fn output<T>(&mut self, out: &Output<T>) -> Result<(), Closed> {
-        self.append(out.wal_segment, out.wal_offset, &out.wal, out.sync)?;
+    /// bytes, and the segments to remove. With `sync_entries` the bytes
+    /// are synced whenever the shard asks for it (`out.sync`); without,
+    /// only when it holds what the shard waits for the sync of under
+    /// every setting (`out.must_sync`), and entries are left to the
+    /// kernel to write out.
+    pub fn output<T>(&mut self, out: &Output<T>, sync_entries: bool) -> Result<(), Closed> {
+        let sync = if sync_entries {
+            out.sync
+        } else {
+            out.must_sync
+        };
+        self.append(out.wal_segment, out.wal_offset, &out.wal, sync)?;
         self.remove(&out.remove_segments);
         Ok(())
     }

@@ -863,7 +863,7 @@ impl Worker {
     fn log_wants_loop(&self) -> bool {
         #[cfg(feature = "replication")]
         {
-            self.replication.is_some() && self.wal_wants_loop()
+            self.replication.is_some() && self.replicated_wants_loop()
         }
         #[cfg(not(feature = "replication"))]
         {

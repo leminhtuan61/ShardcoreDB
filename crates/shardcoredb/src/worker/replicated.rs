@@ -16,13 +16,17 @@
 //!                         synced; a log that failed ends the server here.
 //!                         Then one tick for every tick interval that has passed
 //! requests of clients     dispatch_replicated: writes and reads are handed in
+//!                         (not executed)
 //! batches of other threads    the same, for the keys of this shard
 //! end_replicated          once: the member puts together what follows from all
 //!                         of it. Committed writes are executed and reads run,
 //!                         their replies complete reply slots or go into the
 //!                         batches for other threads; refusals are answered.
 //!                         The bytes for the log are queued on the log file's
-//!                         job, one write and at most one sync per iteration
+//!                         job, one write and at most one sync per iteration.
+//!                         The member hands out a bounded part of what is
+//!                         committed; if more is left, the loop does not sleep
+//!                         before the next iteration
 //! sweep, cleaner          as ever
 //! send                    the replies of this iteration leave with the one
 //!                         submit that also starts the write of the log
@@ -42,8 +46,20 @@
 //! with `--peers` naming this node alone: every shard is a group of one
 //! member. The frames the member has for other nodes are dropped (there
 //! are none). Nothing is replicated to anywhere, but everything else is as
-//! it will be: a write is acknowledged only after it is in the log file and
-//! synced, and a restart rebuilds each shard from its log.
+//! it will be: a write is acknowledged only after it is in the log file
+//! (and synced, see below), and a restart rebuilds each shard from its log.
+//!
+//! # Syncing
+//!
+//! With `--wal-sync always` the file is synced whenever the member says so
+//! ([`Output::sync`]), which is after every write of entries: a write of a
+//! client is answered when its entry is on the disk. With `never` the
+//! member counts entries as safe once they are written
+//! ([`ShardConfig::sync_entries`] off) and the file is synced only for what
+//! the member waits for under every setting ([`Output::must_sync`]: a new
+//! term or vote, a new segment). Entries reach the disk when the kernel
+//! writes them out: an answered write survives the end of the process, and
+//! not a loss of power or a crash of the machine.
 //!
 //! # Starting
 //!
@@ -57,10 +73,10 @@
 //!    or begins the first file) and waits for the sync;
 //! 3. lets the member, which is alone in its group, elect itself, without
 //!    waiting for the election timeout to pass in real time: it has nobody
-//!    to wait for. On the way the member hands out every entry of the log
-//!    and they are executed like any committed write, each at the time its
-//!    entry carries, so the store is what it was when the last
-//!    acknowledged write was executed.
+//!    to wait for. On the way the member hands out every entry of the log,
+//!    a bounded number at a time, and they are executed like any committed
+//!    write, each at the time its entry carries, so the store is what it
+//!    was when the last acknowledged write was executed.
 //!
 //! Only then does the thread report that it is ready, and the server starts
 //! to accept connections when all threads are.
@@ -68,10 +84,11 @@
 //! # Time
 //!
 //! A write is executed at the time of its log entry, which is the time of
-//! the iteration that proposed it. Reads, the expiry sweep and the log
-//! cleaner go by the clock of the iteration, as on a server that is not
-//! replicated: with one member there is no other copy of the shard to
-//! differ from.
+//! the iteration that proposed it, and a read at the member's time for
+//! reads: the clock of the iteration, or the time of the log if that is
+//! later. The expiry sweep and the log cleaner go by the clock of the
+//! iteration, as on a server that is not replicated: with one member there
+//! is no other copy of the shard to differ from.
 //!
 //! The ticks of the member are counted on a monotonic clock, read once per
 //! iteration and only on a replicated server. The loop does not sleep past
@@ -87,9 +104,12 @@
 //!   it is first executed might not be when the log is executed again, and
 //!   the other way round; the server does not start with both `--peers`
 //!   and `--max-memory`.
-//! * **`--wal-sync interval` and `never`.** The member has one flag for
-//!   "sync before going on", which covers votes as well as entries, so the
-//!   file is synced whenever it says so.
+//! * **`--wal-sync interval`.** Nothing syncs the file on a timer; the
+//!   server does not start with it.
+//! * **Waiting instead of refusing.** While more than
+//!   [`ShardConfig::max_backlog`] entries of the log are not applied, the
+//!   member refuses writes (`-TRYAGAIN`). The loop does not stop reading
+//!   requests before that point.
 //!
 //! # Failures
 //!
@@ -109,7 +129,7 @@ use shardcoredb_replication::shard::{Fatal, Output, ShardConfig};
 use shardcoredb_storage::ShardStore;
 
 use super::Worker;
-use crate::cluster::Settings;
+use crate::cluster::{Settings, WalSync};
 use crate::dispatch::SHARD_LAYOUT;
 use crate::dispatch::replicated::{Replica, Waiting};
 use crate::info::unix_time_ms;
@@ -136,6 +156,9 @@ pub(super) struct Replication {
     tick: Duration,
     /// When the next tick is due.
     next_tick: Instant,
+    /// `false` with `--wal-sync never`: the log is synced only where the
+    /// member waits for the sync under every setting.
+    sync_entries: bool,
 }
 
 /// How shard `shard` of a server with `threads` threads is replicated
@@ -155,6 +178,7 @@ fn shard_config(settings: &Settings, shard: usize, threads: usize) -> ShardConfi
     config.snapshot_format = REPLICATED_FORMAT_VERSION;
     // No snapshot is ever asked for: the server takes none yet.
     config.snapshot_bytes = u64::MAX;
+    config.sync_entries = settings.wal_sync != WalSync::Never;
     config
 }
 
@@ -218,6 +242,7 @@ impl Worker {
             view,
             tick: settings.tick,
             next_tick: Instant::now() + settings.tick,
+            sync_entries: settings.wal_sync != WalSync::Never,
         }));
         // The commit of a write already gathers the replies of a
         // connection: holding them back for each other would only add a
@@ -241,23 +266,31 @@ impl Worker {
     /// [module](self) documentation. The ticks an election takes are given
     /// one after another, each followed by what the loop does for the
     /// member in an iteration, with the writes of the log waited for.
+    /// While the member has more of the log to hand out, no tick is given:
+    /// the log is executed a bounded part per iteration.
     fn elect_alone(&mut self, settings: &Settings) -> io::Result<()> {
         // The shards other than the first wait longest, twice their
         // election timeout at most.
-        let most = 4 * (2 * settings.election_ticks + SETTLE_TICKS as usize + 3) + 16;
-        for _ in 0..most {
+        let mut ticks = 4 * (2 * settings.election_ticks + SETTLE_TICKS as usize + 3) + 16;
+        loop {
             self.report_wal()?;
-            let serving = self
-                .dispatcher
-                .replica()
-                .is_some_and(|replica| replica.status() == ShardStatus::Serving);
-            if serving {
+            let more = self.wants_finish();
+            let restored = self.dispatcher.replica().is_some_and(|replica| {
+                replica.status() == ShardStatus::Serving && replica.backlog() == 0
+            });
+            if restored && !more {
                 break;
             }
-            if let (Some(replication), Some(replica)) =
-                (self.replication.as_deref(), self.dispatcher.replica_mut())
-            {
-                replica.tick(&replication.view);
+            if !more {
+                if ticks == 0 {
+                    break;
+                }
+                ticks -= 1;
+                if let (Some(replication), Some(replica)) =
+                    (self.replication.as_deref(), self.dispatcher.replica_mut())
+                {
+                    replica.tick(&replication.view);
+                }
             }
             self.now_ms = unix_time_ms();
             self.end_replicated()?;
@@ -355,7 +388,12 @@ impl Worker {
         // length of the log, see `shard_config`), sends none and is sent
         // none, and its frames have nowhere to go.
         debug_assert!(out.loads.is_empty() && out.reads.is_empty());
-        if dispatcher.store_mut().wal_output(out).is_err() {
+        let sync_entries = replication.sync_entries;
+        if dispatcher
+            .store_mut()
+            .wal_output(out, sync_entries)
+            .is_err()
+        {
             let reason = dispatcher
                 .store()
                 .wal()
@@ -377,15 +415,26 @@ impl Worker {
         )
     }
 
-    /// `true` if the log of the shard has a request to submit, or has
-    /// failed: the loop must not sleep before it has seen to it. A
-    /// completion of the log can be reaped in the middle of an iteration,
-    /// after the place where the next request is started.
-    pub(super) fn wal_wants_loop(&self) -> bool {
-        self.dispatcher
-            .store()
-            .wal()
-            .is_some_and(WalFile::wants_owner)
+    /// `true` if the member left committed entries for the next
+    /// iteration because the last one had handed out as many as one may.
+    fn wants_finish(&self) -> bool {
+        self.replication
+            .as_deref()
+            .is_some_and(|replication| replication.out.more)
+    }
+
+    /// `true` if the loop must not sleep before its next iteration: the
+    /// member has more committed entries to hand out, or the log of the
+    /// shard has a request to submit or has failed. A completion of the
+    /// log can be reaped in the middle of an iteration, after the place
+    /// where the next request is started.
+    pub(super) fn replicated_wants_loop(&self) -> bool {
+        self.wants_finish()
+            || self
+                .dispatcher
+                .store()
+                .wal()
+                .is_some_and(WalFile::wants_owner)
     }
 }
 

@@ -456,11 +456,12 @@ impl Shard {
     pub fn wal_output<T>(
         &mut self,
         out: &shardcoredb_replication::shard::Output<T>,
+        sync_entries: bool,
     ) -> Result<(), Closed> {
         let Some(wal) = &mut self.wal else {
             return Err(Closed);
         };
-        wal.output(out)?;
+        wal.output(out, sync_entries)?;
         self.start_wal();
         Ok(())
     }

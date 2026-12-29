@@ -330,12 +330,21 @@ impl Server {
             if replication.peers.len() > 1 {
                 return Err(StartError::ReplicationUnavailable);
             }
-            if replication.wal_sync != crate::cluster::WalSync::Always {
-                return Err(StartError::InvalidConfig(
-                    "--wal-sync: only 'always' is available yet. The log is synced before a \
-                     write is answered; 'interval' and 'never' are refused rather than run as \
-                     'always' under another name",
-                ));
+            match replication.wal_sync {
+                crate::cluster::WalSync::Always => {}
+                crate::cluster::WalSync::Never => eprintln!(
+                    "shardcoredb: --wal-sync never: a write is answered when it is written to \
+                     the log, not when it is synced. Writes that were answered can be lost if \
+                     the machine loses power or crashes"
+                ),
+                crate::cluster::WalSync::Interval(_) => {
+                    return Err(StartError::InvalidConfig(
+                        "--wal-sync: 'interval' is not available yet. Use 'always' (the log is \
+                         synced before a write is answered) or 'never' (it is left to the \
+                         operating system); 'interval' is refused rather than run as one of \
+                         them under its name",
+                    ));
+                }
             }
             if config.max_memory != 0 {
                 return Err(StartError::InvalidConfig(

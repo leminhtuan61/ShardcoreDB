@@ -73,7 +73,7 @@ refuses --peers without checking. BGSAVE and SAVE answer with an error, and
       --wal-sync <always|interval:<MS>|never>
                                  When the log is synced to the disk: before a write is
                                  answered, at most every MS milliseconds, or never.
-                                 Only 'always' is available yet [default: always]
+                                 'interval' is not available yet [default: always]
       --raft-tick-ms <MS>        Length of one tick [default: 100]
       --raft-election-ticks <N>  Ticks without a leader after which a node asks to
                                  be elected [default: 10]

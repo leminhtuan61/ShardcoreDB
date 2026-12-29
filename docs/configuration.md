@@ -146,7 +146,11 @@ differently from one without `--peers`:
 - **Every shard has a write-ahead log** in `<data-dir>/shard-<i>/`. A command that writes
   is put into the log of its shard, and is executed and answered once its log entry is
   written and synced to the disk (`fdatasync`). What several connections write while a sync
-  is under way goes out with the next one, so the cost of a sync is shared.
+  is under way goes out with the next one, so the cost of a sync is shared. With
+  `--wal-sync never` a write is answered once its entry is written to the file, and the
+  operating system decides when the file reaches the disk: what was answered survives the
+  end of the server process, but can be lost if the machine loses power or crashes. The
+  server says so when it starts.
 - **Reads wait their turn.** A read is answered after the writes the shard took before it,
   never from a state that an unanswered write has not reached.
 - **A restart restores the shards from the logs**, before the server accepts connections:
@@ -164,7 +168,10 @@ What is missing for now, each refused or said rather than done halfway:
   no effect. This makes a single replicated node a thing to test and measure, not to keep
   data in for long.
 - `--max-memory` is refused together with `--peers`.
-- `--wal-sync` takes `always` only; `interval:MS` and `never` are refused.
+- `--wal-sync interval:MS` is refused; `always` and `never` are there.
+- While a shard has more than 4096 log entries that it has not executed yet (many
+  connections with long pipelines, on a disk whose syncs are slow), further writes are
+  answered `-TRYAGAIN` instead of being made to wait.
 - A request longer than about 3.9 MiB is answered with an error: a log entry has to fit
   into a message to another node.
 - Replies are not held back for the rest of their pipeline, and the first requests of a
@@ -191,7 +198,7 @@ without it.
 | `--node-id N` | This node's id, 1 or higher; one of the ids of `--peers`. Required with `--peers` |
 | `--cluster-id ID` | A number that all nodes of one cluster share, and that tells it apart from another cluster. Required with `--peers` |
 | `--data-dir DIR` | Directory for the logs and snapshots of the node; created if it does not exist. Required with `--peers`. `--snapshot-dir` is refused together with `--peers` |
-| `--wal-sync always\|interval:MS\|never` | When the log is synced to the disk: before a write is answered, at most every `MS` milliseconds, or never (default `always`). Only `always` is available yet |
+| `--wal-sync always\|interval:MS\|never` | When the log is synced to the disk: before a write is answered, at most every `MS` milliseconds, or never (default `always`). `interval:MS` is not available yet |
 | `--raft-tick-ms MS` | Length of one tick, the unit of the two options below (default 100) |
 | `--raft-election-ticks N` | Ticks without a leader after which a node asks to be elected (default 10); greater than `--raft-heartbeat-ticks` |
 | `--raft-heartbeat-ticks N` | Ticks between the heartbeats of a leader (default 1) |
