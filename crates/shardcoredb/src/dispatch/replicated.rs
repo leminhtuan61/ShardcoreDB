@@ -375,6 +375,9 @@ pub(super) struct Replicated {
     /// Scratch space: the result of a step for a connection of this
     /// thread.
     reply: Vec<u8>,
+    /// One parser per step of a chunk of [`PREFETCH_BATCH`]: a write of
+    /// the log is parsed once, for its key and for its execution.
+    parsers: Vec<Parser>,
     /// What the writes that were taken and are not executed yet can need
     /// of the store's free bytes, together.
     reserved: usize,
@@ -591,6 +594,7 @@ impl<S: ServerStore> Dispatcher<S> {
             parked: Parked::default(),
             part: Vec::new(),
             reply: Vec::new(),
+            parsers: (0..PREFETCH_BATCH).map(|_| Parser::new()).collect(),
             reserved: 0,
             largest: 0,
             node: None,
@@ -1143,7 +1147,8 @@ impl<S: ServerStore> Dispatcher<S> {
     ///   before the time of an earlier read. Before each
     ///   [`PREFETCH_BATCH`] steps, what they will read is started loading
     ///   (see [`prefetch`](Self::prefetch)): by now the lines that were
-    ///   loaded when the requests arrived may be gone;
+    ///   loaded when the requests arrived may be gone. The request of a
+    ///   write is parsed once for both, its key and its execution;
     /// * the refusals, after the steps.
     ///
     /// A result for a connection of this thread is passed to `deliver`,
@@ -1213,32 +1218,41 @@ impl<S: ServerStore> Dispatcher<S> {
     ) {
         // Taken out for the loop: a request it parses borrows it.
         let mut parser = std::mem::take(&mut self.parser);
+        let mut parsers = std::mem::take(&mut state.parsers);
         for steps in out.steps.chunks(PREFETCH_BATCH) {
-            if steps.len() > 1 {
-                let mut keys: [&[u8]; PREFETCH_BATCH] = [&[]; PREFETCH_BATCH];
-                let mut n = 0;
-                for step in steps {
-                    let key = match step {
-                        Do::Write {
-                            entry,
-                            kind: Logged::Command,
-                            bytes,
-                            ..
-                        } => key_of(&mut parser, out.bytes(*entry, bytes)),
-                        Do::Read(ticket) if ticket.shape == Shape::Whole => {
-                            key_of(&mut parser, state.parked.get(ticket.parked))
+            // The requests of the writes, each parsed once and by a parser
+            // of its own, so that all of them stay while the chunk runs.
+            let mut requests: [Option<Request<'_, '_>>; PREFETCH_BATCH] = [None; PREFETCH_BATCH];
+            let mut keys: [&[u8]; PREFETCH_BATCH] = [&[]; PREFETCH_BATCH];
+            let mut n = 0;
+            for ((step, own), request) in steps.iter().zip(&mut parsers).zip(&mut requests) {
+                let key = match step {
+                    Do::Write {
+                        entry,
+                        kind: Logged::Command,
+                        bytes,
+                        ..
+                    } => {
+                        if let Ok(Parsed::Request(parsed)) = own.parse(out.bytes(*entry, bytes)) {
+                            *request = Some(parsed);
                         }
-                        // A list of keys is read one after another anyway.
-                        _ => None,
-                    };
-                    if let Some(key) = key {
-                        keys[n] = key;
-                        n += 1;
+                        request.and_then(|request| request.get(1))
                     }
+                    Do::Read(ticket) if steps.len() > 1 && ticket.shape == Shape::Whole => {
+                        key_of(&mut parser, state.parked.get(ticket.parked))
+                    }
+                    // A list of keys is read one after another anyway.
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    keys[n] = key;
+                    n += 1;
                 }
+            }
+            if steps.len() > 1 {
                 self.prefetch(&keys[..n]);
             }
-            for step in steps {
+            for (step, request) in steps.iter().zip(requests) {
                 match step {
                     Do::Write {
                         entry,
@@ -1252,19 +1266,13 @@ impl<S: ServerStore> Dispatcher<S> {
                         let Some(ticket) = ticket else {
                             // Nobody waits here for the reply.
                             state.reply.clear();
-                            Self::apply(
-                                &mut self.engine,
-                                &mut parser,
-                                *kind,
-                                bytes,
-                                &mut state.reply,
-                            );
+                            Self::apply(&mut self.engine, request, *kind, bytes, &mut state.reply);
                             continue;
                         };
                         state.release(ticket);
                         let buffer = result_buffer(&mut self.outgoing, &mut state.reply, ticket);
                         let start = buffer.len();
-                        Self::apply(&mut self.engine, &mut parser, *kind, bytes, buffer);
+                        Self::apply(&mut self.engine, request, *kind, bytes, buffer);
                         let outcome = written(ticket, buffer, start);
                         self.settle(ticket, outcome, &state.reply, deliver);
                     }
@@ -1309,23 +1317,26 @@ impl<S: ServerStore> Dispatcher<S> {
             self.settle(ticket, outcome, &state.reply, deliver);
         }
         self.parser = parser;
+        state.parsers = parsers;
         self.engine.set_now_ms(now_ms);
     }
 
     /// Executes an operation of a committed log entry and appends its
     /// reply to `out`. Every member of the group does exactly this with
     /// the same bytes, whether or not a client waits for the reply.
+    /// `request` is what the bytes of a [`Logged::Command`] parse to;
+    /// `None` if they do not.
     fn apply(
         engine: &mut Engine<S>,
-        parser: &mut Parser,
+        request: Option<Request<'_, '_>>,
         kind: Logged,
         bytes: &[u8],
         out: &mut Vec<u8>,
     ) {
         match kind {
-            Logged::Command => match parser.parse(bytes) {
-                Ok(Parsed::Request(request)) => engine.execute(request, out),
-                _ => encode::error(out, BAD_REQUEST),
+            Logged::Command => match request {
+                Some(request) => engine.execute(request, out),
+                None => encode::error(out, BAD_REQUEST),
             },
             Logged::DelKey => {
                 let removed = engine.del_key(bytes);
@@ -1682,6 +1693,52 @@ mod tests {
         }
         assert!(dispatcher.store().take_hints().is_empty());
         assert_eq!(dispatcher.parked_reads(), 0);
+    }
+
+    #[test]
+    fn every_write_of_a_chunk_runs_as_the_request_it_was() {
+        let (mut dispatcher, _view) = serving();
+        let mut queue = ReplyQueue::new();
+        // More than two chunks of writes in one entry, each with a value
+        // of its own and arguments of its own number.
+        let keys = keys_of_shard(0, 1, 2 * PREFETCH_BATCH + 3);
+        for (at, key) in keys.iter().enumerate() {
+            let value = format!("value-{at}");
+            if at % 3 == 0 {
+                let argv: [&[u8]; 5] = [b"SET", key.as_bytes(), value.as_bytes(), b"EX", b"100"];
+                send(&mut dispatcher, &mut queue, &argv);
+            } else {
+                send(
+                    &mut dispatcher,
+                    &mut queue,
+                    &[b"SET", key.as_bytes(), value.as_bytes()],
+                );
+            }
+        }
+        send(&mut dispatcher, &mut queue, &[b"APPEND", b"k", b"v"]);
+        while !queue.is_settled() {
+            finish(&mut dispatcher, &mut queue);
+        }
+        let replies = String::from_utf8(std::mem::take(queue.ready_mut())).unwrap();
+        let unknown = replies.strip_prefix(&"+OK\r\n".repeat(keys.len())).unwrap();
+        assert!(unknown.starts_with("-ERR unknown command"), "{unknown}");
+
+        for key in &keys {
+            send(&mut dispatcher, &mut queue, &[b"GET", key.as_bytes()]);
+            send(&mut dispatcher, &mut queue, &[b"TTL", key.as_bytes()]);
+        }
+        while !queue.is_settled() {
+            finish(&mut dispatcher, &mut queue);
+        }
+        let replies = String::from_utf8(std::mem::take(queue.ready_mut())).unwrap();
+        let expected: String = (0..keys.len())
+            .map(|at| {
+                let value = format!("value-{at}");
+                let ttl = if at % 3 == 0 { 100 } else { -1 };
+                format!("${}\r\n{value}\r\n:{ttl}\r\n", value.len())
+            })
+            .collect();
+        assert_eq!(replies, expected);
     }
 
     #[test]

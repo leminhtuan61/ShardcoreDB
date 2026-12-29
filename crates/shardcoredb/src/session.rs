@@ -97,10 +97,23 @@ impl Session {
         on_request: impl FnMut(Request<'_, '_>, &[u8]) -> Flow,
     ) -> Result<(), ProtocolError> {
         let mut on_request = on_request;
-        self.feed_ahead(data, parser, |input| match input {
+        self.feed_once(data, parser, |input| match input {
             Input::Request(request, raw) => on_request(request, raw),
             Input::Ahead(_) => Flow::Continue,
         })
+    }
+
+    /// The same as [`feed_ahead`](Self::feed_ahead) for a caller that has
+    /// no use for the keys of the requests to come: nothing is looked
+    /// ahead at, there is no [`Input::Ahead`], and every request is parsed
+    /// once.
+    pub fn feed_once(
+        &mut self,
+        data: &[u8],
+        parser: &mut Parser,
+        handle: impl FnMut(Input<'_, '_, '_>) -> Flow,
+    ) -> Result<(), ProtocolError> {
+        self.feed_each::<false>(data, parser, handle)
     }
 
     /// The same as [`feed`](Self::feed), with one more kind of call: before
@@ -118,11 +131,23 @@ impl Session {
         &mut self,
         data: &[u8],
         parser: &mut Parser,
+        handle: impl FnMut(Input<'_, '_, '_>) -> Flow,
+    ) -> Result<(), ProtocolError> {
+        self.feed_each::<true>(data, parser, handle)
+    }
+
+    /// [`feed_ahead`](Self::feed_ahead) if `AHEAD`, else
+    /// [`feed_once`](Self::feed_once).
+    #[inline(always)]
+    fn feed_each<const AHEAD: bool>(
+        &mut self,
+        data: &[u8],
+        parser: &mut Parser,
         mut handle: impl FnMut(Input<'_, '_, '_>) -> Flow,
     ) -> Result<(), ProtocolError> {
         let result = if self.buffered() == 0 {
             self.release();
-            drain(data, parser, &mut handle).map(|(consumed, missing)| {
+            drain::<AHEAD>(data, parser, &mut handle).map(|(consumed, missing)| {
                 self.pending.extend_from_slice(&data[consumed..]);
                 missing
             })
@@ -131,10 +156,12 @@ impl Session {
             if self.buffered() < self.needed {
                 return self.check_limit();
             }
-            drain(&self.pending[self.head..], parser, &mut handle).map(|(consumed, missing)| {
-                self.head += consumed;
-                missing
-            })
+            drain::<AHEAD>(&self.pending[self.head..], parser, &mut handle).map(
+                |(consumed, missing)| {
+                    self.head += consumed;
+                    missing
+                },
+            )
         };
         match result {
             Ok(missing) => {
@@ -205,8 +232,9 @@ impl Session {
 /// Passes the complete requests at the front of `buf` to `on_request`, until
 /// it asks to stop. Returns how many bytes the handled requests occupy and a
 /// lower bound on how many more bytes the request after them needs (0 if
-/// that is not known because `on_request` stopped).
-fn drain(
+/// that is not known because `on_request` stopped). With `AHEAD`, the keys
+/// of the requests of a pipeline are passed on before the requests.
+fn drain<const AHEAD: bool>(
     buf: &[u8],
     parser: &mut Parser,
     handle: &mut impl FnMut(Input<'_, '_, '_>) -> Flow,
@@ -216,7 +244,8 @@ fn drain(
     let mut looked_at = 0;
     loop {
         let mut parsed = parser.parse(&buf[pos..])?;
-        if let Parsed::Request(request) = &parsed
+        if AHEAD
+            && let Parsed::Request(request) = &parsed
             && pos >= looked_at
             && pos + request.consumed() < buf.len()
         {
@@ -602,6 +631,45 @@ mod tests {
         // Completed by the second read, alone: not looked ahead of.
         expected.push("GET kx".into());
         assert_eq!(events, expected);
+    }
+
+    #[test]
+    fn feed_once_passes_the_same_requests_and_nothing_ahead() {
+        let input: Vec<u8> = (0..50).flat_map(|i| get(&format!("key{i}"))).collect();
+        let requests: Vec<String> = (0..50).map(|i| format!("GET key{i}")).collect();
+        for split in [1, 7, 23, 100, input.len()] {
+            for stop_every in [1, 3, 16, usize::MAX] {
+                let mut session = Session::new();
+                let mut parser = Parser::new();
+                let (mut events, mut handled) = (Vec::new(), 0);
+                let mut chunks: Vec<&[u8]> = input.chunks(split).collect();
+                // A stop leaves input behind: fed nothing, the session
+                // goes on with it.
+                chunks.extend(std::iter::repeat_n(&[][..], 50));
+                for chunk in chunks {
+                    session
+                        .feed_once(chunk, &mut parser, |input| match input {
+                            Input::Request(request, raw) => {
+                                assert_eq!(raw.len(), request.consumed());
+                                let args: Vec<_> = request
+                                    .args()
+                                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                                    .collect();
+                                events.push(args.join(" "));
+                                handled += 1;
+                                if handled % stop_every == 0 {
+                                    Flow::Stop
+                                } else {
+                                    Flow::Continue
+                                }
+                            }
+                            Input::Ahead(_) => panic!("nothing is looked ahead at"),
+                        })
+                        .unwrap();
+                }
+                assert_eq!(events, requests, "split {split}, stop every {stop_every}");
+            }
+        }
     }
 
     #[test]

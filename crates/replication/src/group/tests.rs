@@ -57,7 +57,7 @@ impl Node {
         self.applied
             .iter()
             .filter(|entry| !entry.data.is_empty())
-            .map(|entry| (entry.index, entry.data.clone()))
+            .map(|entry| (entry.index, entry.data.to_vec()))
             .collect()
     }
 
@@ -185,10 +185,10 @@ impl Cluster {
                 let known = self
                     .ledger
                     .entry(entry.index)
-                    .or_insert_with(|| (entry.term, entry.data.clone()));
+                    .or_insert_with(|| (entry.term, entry.data.to_vec()));
                 assert_eq!(
                     *known,
-                    (entry.term, entry.data.clone()),
+                    (entry.term, entry.data.to_vec()),
                     "member {id} applies another entry {} than was applied before",
                     entry.index
                 );
@@ -432,7 +432,7 @@ fn three_members_elect_one_leader() {
         // The new leader's first entry carries nothing and is committed.
         assert_eq!(group.commit_index(), 1);
         assert_eq!(node.applied.len(), 1);
-        assert_eq!(node.applied[0].data, b"");
+        assert_eq!(&node.applied[0].data[..], b"");
         // The vote is on disk.
         assert_eq!(group.log().hard_state().term, 1);
         assert_eq!(group.log().hard_state().vote, leader);
@@ -678,8 +678,8 @@ fn a_new_leader_replaces_what_the_old_one_did_not_commit() {
     // The old leader's disk says the same after the entries were replaced.
     let state = cluster.replay(old);
     assert_eq!(state.last_index(), Some(4));
-    assert_eq!(state.entry(3).unwrap().data, b"");
-    assert_eq!(state.entry(4).unwrap().data, b"other");
+    assert_eq!(&state.entry(3).unwrap().data[..], b"");
+    assert_eq!(&state.entry(4).unwrap().data[..], b"other");
 }
 
 #[test]
@@ -794,7 +794,7 @@ fn a_group_of_one_commits_only_what_is_on_its_disk() {
         [Committed {
             index: 1,
             term: 1,
-            data: Vec::new()
+            data: Bytes::new()
         }]
     );
     // Only the commit index is new, and that needs no sync.
@@ -806,7 +806,7 @@ fn a_group_of_one_commits_only_what_is_on_its_disk() {
     assert_eq!(group.commit_index(), 3);
     let fourth = group.ready(&mut node.wal, &mut node.segment).unwrap();
     assert_eq!(fourth.committed.len(), 2);
-    assert_eq!(fourth.committed[1].data, b"b");
+    assert_eq!(&fourth.committed[1].data[..], b"b");
     assert!(group.ready(&mut node.wal, &mut node.segment).is_none());
 }
 
@@ -844,8 +844,8 @@ fn a_ready_names_the_committed_entries_where_they_are_taken_from_the_log() {
     assert_eq!(third.committed_to, Some(3));
     // They are in the log, whole.
     let log = group.log();
-    assert_eq!(log.entry(1).unwrap().data, b"");
-    assert_eq!(log.entry(2).unwrap().data, b"a");
+    assert_eq!(&log.entry(1).unwrap().data[..], b"");
+    assert_eq!(&log.entry(2).unwrap().data[..], b"a");
     assert_eq!(log.entry(3).unwrap().data, vec![7; 4000]);
     // Each range is named once.
     group.applied(3);
@@ -1483,7 +1483,10 @@ fn random_run(seed: u64) -> (usize, usize, usize) {
     cluster.ticks(5);
     let last = cluster.node(leader).last_applied();
     cluster.assert_applied_alike(last);
-    assert_eq!(cluster.node(leader).applied.last().unwrap().data, b"last");
+    assert_eq!(
+        &cluster.node(leader).applied.last().unwrap().data[..],
+        b"last"
+    );
     // Every read that a member took and that did not go down with it was
     // answered or reported lost.
     assert_eq!(cluster.reading, BTreeMap::new(), "seed {seed}");
@@ -1500,7 +1503,7 @@ fn random_run(seed: u64) -> (usize, usize, usize) {
             assert_eq!(&entry.data, data, "seed {seed}");
             committed += 1;
         } else {
-            assert!(!applied.iter().any(|entry| &entry.data == data));
+            assert!(!applied.iter().any(|entry| entry.data == data));
         }
     }
     let with_payload = applied.iter().filter(|e| !e.data.is_empty()).count();

@@ -378,7 +378,7 @@ fn read_back(identity: Identity, bytes: &[u8]) -> ReadBack {
             let entries = replay
                 .state()
                 .entries()
-                .map(|(index, entry)| (index, entry.term, entry.data.clone()))
+                .map(|(index, entry)| (index, entry.term, entry.data.to_vec()))
                 .collect();
             ReadBack::Read(report.valid_len, report.stop, entries)
         }

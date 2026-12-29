@@ -408,7 +408,10 @@ impl Conn {
         // requests of this input, not for each of them.
         #[cfg(feature = "replication")]
         if dispatcher.is_replicated() {
-            return self.feed_with(
+            // Nothing is looked ahead at: a replicated shard reads its
+            // store when the log lets a command run, and starts loading
+            // what the command reads then.
+            return self.feed_with::<false>(
                 slot,
                 data,
                 dispatcher,
@@ -418,7 +421,7 @@ impl Conn {
                 Dispatcher::dispatch_replicated,
             );
         }
-        self.feed_with(
+        self.feed_with::<true>(
             slot,
             data,
             dispatcher,
@@ -430,10 +433,11 @@ impl Conn {
     }
 
     /// [`feed`](Self::feed), with the function of the dispatcher that
-    /// takes a request.
+    /// takes a request. With `AHEAD`, what the requests of a pipeline read
+    /// is started loading before they are dispatched.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn feed_with(
+    fn feed_with<const AHEAD: bool>(
         &mut self,
         slot: u32,
         data: &[u8],
@@ -445,7 +449,7 @@ impl Conn {
     ) {
         let unsent = self.unsent();
         let replies = &mut self.replies;
-        let fed = self.session.feed_ahead(data, parser, |input| match input {
+        let handle = |input: Input<'_, '_, '_>| match input {
             Input::Request(request, raw) => {
                 dispatch(dispatcher, slot, replies, request, raw);
                 // Beyond the hard limit the connection is about to be closed
@@ -460,7 +464,12 @@ impl Conn {
                 dispatcher.prefetch(keys);
                 Flow::Continue
             }
-        });
+        };
+        let fed = if AHEAD {
+            self.session.feed_ahead(data, parser, handle)
+        } else {
+            self.session.feed_once(data, parser, handle)
+        };
         match fed {
             Ok(()) => {
                 let over = limits.is_over(&self.replies, unsent);
