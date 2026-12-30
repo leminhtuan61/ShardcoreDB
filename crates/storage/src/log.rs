@@ -271,7 +271,8 @@ pub(crate) struct Log {
     scan_next: u32,
     best: Option<(f64, u32)>,
     /// The last search found nothing to clean, or the cleaner could not get
-    /// memory. Cleared when an entry dies or a segment is closed.
+    /// memory. Cleared when an entry dies, a segment is closed or an append
+    /// is refused.
     futile: bool,
     /// The last append was refused for lack of room. Until one succeeds,
     /// the cleaner goes after whatever garbage there is, as it does when
@@ -380,7 +381,19 @@ impl Log {
     ) -> Result<ItemRef, StoreError> {
         let result = self.append_to(target, key, value, deadline_ms);
         self.starved = result.is_err();
+        if self.starved {
+            self.refused();
+        }
         result
+    }
+
+    /// An append has just been refused. The caller may run the cleaner to
+    /// make room and try again, until the cleaner has nothing left to
+    /// reclaim, so what the cleaner concludes from here on must hold for
+    /// the log as it is now: its search for a segment starts afresh.
+    #[cold]
+    fn refused(&mut self) {
+        self.search_afresh();
     }
 
     /// Lifts the memory limit for the appends at the head that follow
