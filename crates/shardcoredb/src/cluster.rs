@@ -70,7 +70,7 @@ pub mod names;
 #[cfg(feature = "replication")]
 mod status;
 #[cfg(feature = "replication")]
-pub use status::{NodeStatus, ShardFigures};
+pub use status::{MemberFigures, NodeStatus, ShardFigures, ShardMembers};
 
 /// Name of the file in the data directory.
 pub const META_NAME: &str = "node.meta";

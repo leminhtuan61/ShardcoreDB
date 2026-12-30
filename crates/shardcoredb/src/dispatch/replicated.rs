@@ -178,6 +178,8 @@
 //! the log has the write, so a replicated shard has none:
 //! [`Dispatcher::replicate`] turns them off.
 
+mod members;
+
 use std::sync::Arc;
 
 use shardcoredb_replication::entry::OpKind as Logged;
@@ -194,6 +196,9 @@ use crate::cluster::NodeStatus;
 use crate::command::{self, Command, Engine, Routing, store_error};
 use crate::info::{Section, StatsReply};
 use crate::replies::{Body, ReplyQueue};
+
+pub use self::members::describe as describe_members;
+use self::members::{Asked, Changes, Ended};
 
 /// The member of a shard's replication group, with the server's ticket.
 pub type Replica = shardcoredb_replication::shard::Shard<Waiting>;
@@ -405,6 +410,9 @@ pub(super) struct Replicated {
     /// What the shards of the node say about themselves; `None` if the
     /// owner has not said ([`Dispatcher::set_node`]).
     node: Option<Arc<NodeStatus>>,
+    /// On the thread of the first shard: the `MEMBER` commands that wait
+    /// for their change.
+    members: Changes,
 }
 
 impl Replicated {
@@ -616,6 +624,7 @@ impl<S: ServerStore> Dispatcher<S> {
             reserved: 0,
             largest: 0,
             node: None,
+            members: Changes::default(),
         }));
         self.engine.store_mut().apply_writes();
     }
@@ -714,6 +723,7 @@ impl<S: ServerStore> Dispatcher<S> {
                 // begins the shard's own snapshot at the end of a log
                 // entry.
                 Some(ServerCommand::Info) => return self.info_replicated(conn, queue, request),
+                Some(ServerCommand::Member) => return self.member(conn, queue, request, raw),
                 Some(ServerCommand::Dbsize) if request.len() == 1 => {
                     return self.gather_replicated(conn, queue, StatsReply::Dbsize, Shape::Stats);
                 }
@@ -772,6 +782,71 @@ impl<S: ServerStore> Dispatcher<S> {
             }
             _ => self.engine.execute(request, queue.local()),
         }
+    }
+
+    /// `MEMBER`; see the module `members`. `LIST` is answered here, from
+    /// what the threads of the node say of their shards. A command that
+    /// changes the members is for the thread of the first shard: it is
+    /// handed over, or looked at here if this is that thread, and its
+    /// reply slot stays open until the change is made.
+    fn member(&mut self, conn: u32, queue: &mut ReplyQueue, request: Request<'_, '_>, raw: &[u8]) {
+        let Some(asked) = members::parse(request, queue.local()) else {
+            return;
+        };
+        let change = match asked {
+            Asked::Change(change) => change,
+            Asked::List => {
+                let state = self.replicated.as_deref();
+                return match state.and_then(|state| state.node.as_deref()) {
+                    Some(node) => members::list(node, queue.local()),
+                    None => encode::array_header(queue.local(), 0),
+                };
+            }
+        };
+        let slot = queue.pending();
+        let ticket = Ticket { conn, slot };
+        if self.id != 0 {
+            return self.send(0, OpKind::Member, ticket, raw);
+        }
+        let state = self.replicated.as_deref_mut().expect(NOT_REPLICATED);
+        if let Some(reply) = state.member_change(LOCAL, ticket, change) {
+            queue.complete(slot, Body::Bytes(&reply));
+        }
+    }
+
+    /// The `MEMBER` commands that waited and have ended: their replies
+    /// go to the connections of this thread through `deliver`, and into
+    /// the batches for the threads the others came from.
+    fn settle_members(
+        &mut self,
+        state: &mut Replicated,
+        deliver: &mut impl FnMut(Ticket, Body<'_>),
+    ) {
+        let Some(node) = state.node.as_deref() else {
+            return;
+        };
+        let outgoing = &mut self.outgoing;
+        (state.members).settle(&state.replica, node, |from, ticket, ended| {
+            if from == LOCAL {
+                return deliver(
+                    ticket,
+                    match ended {
+                        Ended::Done => Body::Bytes(b"+OK\r\n"),
+                        Ended::Unknown => Body::Abort { keys: 1 },
+                    },
+                );
+            }
+            let back = &mut outgoing[from as usize];
+            let start = back.data.len();
+            let outcome = match ended {
+                Ended::Done => {
+                    back.data.extend_from_slice(b"+OK\r\n");
+                    Outcome::Bytes(start..back.data.len())
+                }
+                Ended::Unknown => Outcome::Abort { keys: 1 },
+            };
+            back.replies.push(Reply { ticket, outcome });
+        });
     }
 
     /// `DEBUG KEYS`, the one subcommand of `DEBUG` that reads the store.
@@ -1150,6 +1225,39 @@ impl<S: ServerStore> Dispatcher<S> {
                     debug_assert!(false, "a replicated shard is sent no hot-key copy");
                     self.outgoing[from].push_ack(op.ticket.slot);
                 }
+                // The thread that sent it has read these very bytes as a
+                // change of the members.
+                OpKind::Member => {
+                    let mut reply = Vec::new();
+                    let asked = match parser.parse(bytes) {
+                        Ok(Parsed::Request(request)) => members::parse(request, &mut reply),
+                        _ => {
+                            encode::error(&mut reply, BAD_REQUEST);
+                            None
+                        }
+                    };
+                    let state = self.replicated.as_deref_mut().expect(NOT_REPLICATED);
+                    let reply = match asked {
+                        Some(Asked::Change(change)) => {
+                            state.member_change(sender, op.ticket, change)
+                        }
+                        // Answered by the thread that is asked.
+                        Some(Asked::List) => {
+                            encode::error(&mut reply, BAD_REQUEST);
+                            Some(reply)
+                        }
+                        None => Some(reply),
+                    };
+                    if let Some(reply) = reply {
+                        let back = &mut self.outgoing[from];
+                        let start = back.data.len();
+                        back.data.extend_from_slice(&reply);
+                        back.replies.push(Reply {
+                            ticket: op.ticket,
+                            outcome: Outcome::Bytes(start..back.data.len()),
+                        });
+                    }
+                }
             }
         }
         self.parser = parser;
@@ -1221,6 +1329,9 @@ impl<S: ServerStore> Dispatcher<S> {
         let mut finished = state.replica.finish(now_ms, out).map_err(Stop::Log);
         if finished.is_ok() {
             self.run(&mut state, now_ms, out, &mut deliver);
+            if !state.members.is_empty() {
+                self.settle_members(&mut state, &mut deliver);
+            }
             if self.engine.store().exhausted() {
                 finished = Err(Stop::Memory);
             }
