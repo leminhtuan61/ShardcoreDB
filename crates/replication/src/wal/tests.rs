@@ -780,6 +780,32 @@ fn a_sync_mark_of_another_segment_or_offset_is_none() {
     );
 }
 
+/// Unwritten space is told from written bytes wherever the last written
+/// byte is, at the edges of the blocks that are compared too.
+#[test]
+fn the_zero_bytes_at_the_end_are_found_whatever_their_number() {
+    for len in [0, 1, 4095, 4096, 4097, 8192, 12345] {
+        let mut bytes = vec![0_u8; len];
+        assert!(is_unwritten(&bytes), "{len} zero bytes");
+        assert_eq!(written_len(&bytes), 0, "{len} zero bytes");
+        for at in [0, 1, 4094, 4095, 4096, 4097, 8191, 12344] {
+            if at >= len {
+                continue;
+            }
+            bytes[at] = 7;
+            assert!(!is_unwritten(&bytes), "a byte at {at} of {len}");
+            assert_eq!(written_len(&bytes), at + 1, "a byte at {at} of {len}");
+            // A written byte before the last one changes nothing.
+            if at > 0 {
+                bytes[at / 2] = 9;
+                assert_eq!(written_len(&bytes), at + 1, "a byte at {at} of {len}");
+                bytes[at / 2] = 0;
+            }
+            bytes[at] = 0;
+        }
+    }
+}
+
 /// What a file is that does not begin with a header: one that was begun
 /// and never synced only if it holds nothing else.
 #[test]

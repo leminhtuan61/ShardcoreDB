@@ -27,6 +27,27 @@
 //! on the member that took it says so ([`Ready::snapshot`]) and has
 //! written the snapshot's mark to the log.
 //!
+//! # A member that is behind
+//!
+//! A leader that has no answer yet from a member in its term does not
+//! know where that member's log ends. It sends the member the entries
+//! behind its guess, up to [`GroupConfig::max_message_bytes`] of them, and
+//! waits for the answer. Because the entries may have been lost on the
+//! way, the protocol sends them again whenever the member answers a
+//! heartbeat. A leader sends heartbeats not only at its ticks: every
+//! request for a consistent read asks the members with one of its own. A
+//! member that has come back answers them at once, while its answer to the
+//! entries waits for its disk, so a leader whose clients read would send
+//! the same entries once per batch of reads, hundreds of times before the
+//! first answer to them, and do little else meanwhile.
+//!
+//! [`Group::step`] therefore lets the answer to a heartbeat have the
+//! entries sent again at most once per tick and member. The other answers
+//! of that tick do what they are for (they confirm reads and say that the
+//! member is there), and the leader goes on waiting. An answer to the
+//! entries themselves is not held back: it says where the logs agree, and
+//! what follows it is sent at once.
+//!
 //! # Members
 //!
 //! The members of a group change one at a time, by entries of the log
@@ -120,7 +141,7 @@ use raft::eraftpb::{
     HardState as RaftHardState, MessageType,
 };
 use raft::protocompat::PbMessageExt;
-use raft::{ProgressState, RawNode, ReadOnlyOption, SnapshotStatus, StateRole};
+use raft::{Progress, ProgressState, RawNode, ReadOnlyOption, SnapshotStatus, StateRole};
 
 pub use raft::eraftpb::Message;
 
@@ -699,6 +720,11 @@ pub struct Group {
     heard: Vec<(u64, Option<u64>)>,
     /// The term `heard` is about.
     heard_term: u64,
+    /// The members whose answer to a heartbeat had this member, as the
+    /// leader, send them entries whose answer it then waited for, each
+    /// with the tick at which that last happened; see
+    /// *A member that is behind* in the [module](self) documentation.
+    resent: Vec<(u64, u64)>,
     /// Read requests taken as the leader of `read_term`, in three stages:
     /// those that wait for the first commit of the term, those the protocol
     /// has and will answer, and those that are lost and not yet reported.
@@ -768,6 +794,7 @@ impl Group {
             now: 0,
             heard,
             heard_term: 0,
+            resent: Vec::new(),
             reads_waiting: Vec::new(),
             reads_asked: Vec::new(),
             reads_lost: Vec::new(),
@@ -831,7 +858,26 @@ impl Group {
                 last_index,
             }));
         }
+        // See *A member that is behind* in the module documentation.
+        let heartbeat = message.get_msg_type() == MessageType::MsgHeartbeatResponse;
+        let hold =
+            heartbeat && self.waits_for_entries_of(from) && self.resent.contains(&(from, self.now));
+        self.raw.store().hold_sends(hold);
         let result = self.raw.step(message).map_err(StepError::Refused);
+        self.raw.store().hold_sends(false);
+        if hold {
+            // The protocol ended the wait to send the entries again, and
+            // sent nothing.
+            if let Some(progress) = self.raw.raft.mut_prs().get_mut(from)
+                && progress.state == ProgressState::Probe
+            {
+                progress.pause();
+            }
+        } else if heartbeat && self.waits_for_entries_of(from) {
+            // It has sent the entries, for the first time or again.
+            self.resent.retain(|(id, _)| *id != from);
+            self.resent.push((from, self.now));
+        }
         if answers && result.is_ok() && term == self.raw.raft.term {
             if term != self.heard_term {
                 self.heard_term = term;
@@ -843,6 +889,14 @@ impl Group {
         }
         self.draw_timeout();
         result
+    }
+
+    /// `true` if this member leads, has sent `id` entries without knowing
+    /// where the log of `id` ends, and waits for the answer.
+    fn waits_for_entries_of(&self, id: u64) -> bool {
+        let raft = &self.raw.raft;
+        let waits = |progress: &Progress| progress.state == ProgressState::Probe && progress.paused;
+        raft.state == StateRole::Leader && raft.prs().get(id).is_some_and(waits)
     }
 
     /// Proposes an entry with this payload, and returns the index it will
