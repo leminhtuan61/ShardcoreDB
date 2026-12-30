@@ -208,10 +208,64 @@ fn clients_that_never_read_are_paused_and_later_get_every_reply_in_order() {
         ),
         0
     );
+    // What is left then is the emptied batches that carried the replies
+    // between the threads, of which each thread keeps a bounded amount
+    // for reuse, and again memory of the allocator.
     let grown = server.resident_memory().saturating_sub(memory_before);
+    eprintln!("paused clients: resident memory grew by {grown} bytes when all was read");
     assert!(
         grown <= BUFFER_BOUND + used,
-        "the server's memory grew by {grown} bytes, {used} of them in the store"
+        "the server's memory grew by {grown} bytes when all was read, {used} of them in the store"
+    );
+}
+
+/// Replies that cross threads travel in batches, and a thread keeps
+/// emptied batches for reuse. What it keeps is bounded in bytes, not only
+/// in number: clients that read large replies leave the batches behind
+/// that carried them, each with room for the most it has carried at once.
+#[test]
+fn a_thread_keeps_a_bounded_amount_of_the_batches_that_carried_replies() {
+    const CLIENTS: usize = 16;
+    // About 42 MiB of replies per client.
+    const ROUNDS: usize = 300;
+    // What a thread may keep in emptied batches.
+    const KEPT_PER_THREAD: u64 = 4 * MIB;
+    // Everything else that is left when the clients are gone: the receive
+    // buffers that were used (1 MiB per thread), the open batch for each
+    // other thread, and memory of the allocator that is free but not
+    // returned to the system. Measured with the batches kept: 14 to 19 MiB
+    // in all, on a replicated node and on one that is not. A replicated
+    // node hands a connection the replies that one turn of the log
+    // releases in one batch per thread, up to half a megabyte each here;
+    // with the number of batches as the only bound (64 per thread) it
+    // grew by 30 to 52 MiB.
+    const REST: u64 = 8 * MIB;
+
+    let Some(server) = Server::start(&[&["--threads", "4"], &SMALL_RING[..]].concat()) else {
+        return;
+    };
+    let mut control = server.connect();
+    store_big_values(&mut control);
+    let memory_before = server.resident_memory();
+
+    // One after another, so that each of them has the server to itself;
+    // which threads they are on is up to the kernel.
+    for id in 0..CLIENTS {
+        let tag = format!("reader:{id}");
+        let mut stream = server.connect();
+        stream.write_all(&pipeline(&tag, ROUNDS)).unwrap();
+        for r in 0..ROUNDS {
+            expect(&mut stream, &round(&tag, r).1);
+        }
+        roundtrip(&mut stream, &[b"PING", b"end"], b"$3\r\nend\r\n");
+    }
+    wait_for(&mut control, "clients", "connected_clients", 1);
+    let grown = server.resident_memory().saturating_sub(memory_before);
+    eprintln!("batches kept: resident memory grew by {grown} bytes");
+    let bound = 4 * KEPT_PER_THREAD + REST;
+    assert!(
+        grown <= bound,
+        "the server's memory grew by {grown} bytes, {bound} are allowed"
     );
 }
 
