@@ -197,8 +197,8 @@ use crate::command::{self, Command, Engine, Routing, store_error};
 use crate::info::{Section, StatsReply};
 use crate::replies::{Body, ReplyQueue};
 
-pub use self::members::describe as describe_members;
 use self::members::{Asked, Changes, Ended};
+pub use self::members::{asked as members_asked, describe as describe_members};
 
 /// The member of a shard's replication group, with the server's ticket.
 pub type Replica = shardcoredb_replication::shard::Shard<Waiting>;
@@ -822,16 +822,13 @@ impl<S: ServerStore> Dispatcher<S> {
         state: &mut Replicated,
         deliver: &mut impl FnMut(Ticket, Body<'_>),
     ) {
-        let Some(node) = state.node.as_deref() else {
-            return;
-        };
         let outgoing = &mut self.outgoing;
-        (state.members).settle(&state.replica, node, |from, ticket, ended| {
+        state.settle_changes(|from, ticket, ended| {
             if from == LOCAL {
                 return deliver(
                     ticket,
-                    match ended {
-                        Ended::Done => Body::Bytes(b"+OK\r\n"),
+                    match &ended {
+                        Ended::Reply(reply) => Body::Bytes(reply),
                         Ended::Unknown => Body::Abort { keys: 1 },
                     },
                 );
@@ -839,8 +836,8 @@ impl<S: ServerStore> Dispatcher<S> {
             let back = &mut outgoing[from as usize];
             let start = back.data.len();
             let outcome = match ended {
-                Ended::Done => {
-                    back.data.extend_from_slice(b"+OK\r\n");
+                Ended::Reply(reply) => {
+                    back.data.extend_from_slice(&reply);
                     Outcome::Bytes(start..back.data.len())
                 }
                 Ended::Unknown => Outcome::Abort { keys: 1 },

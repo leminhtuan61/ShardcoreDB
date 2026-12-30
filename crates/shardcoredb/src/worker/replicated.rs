@@ -369,7 +369,7 @@ use crate::cluster::names::Answer;
 use crate::cluster::{
     META_NAME, NodeMeta, NodeStatus, Peer, Settings, ShardFigures, WalSync, removed_message,
 };
-use crate::dispatch::replicated::{Replica, Stop, Waiting, describe_members};
+use crate::dispatch::replicated::{Replica, Stop, Waiting, describe_members, members_asked};
 use crate::dispatch::{SHARD_LAYOUT, ShardOutcome};
 use crate::info::unix_time_ms;
 use crate::peer::{self, Event, Peers, Why};
@@ -765,6 +765,9 @@ pub(super) struct Replication {
     /// The members of the shard's group that the transport was last set
     /// up for ([`Replica::members_version`]); 0 for none.
     members_seen: u64,
+    /// The last question of a `MEMBER` command to the members that this
+    /// thread has passed on to its group ([`NodeStatus::ask_members`]).
+    asked: u64,
     /// Ticks until the nodes whose address is not there are asked for
     /// again; 0 if there is none.
     resolve_in: u32,
@@ -1034,6 +1037,7 @@ impl Worker {
                 true => 0,
                 false => members_seen,
             },
+            asked: 0,
             resolve_in: 0,
             unfound: Vec::new(),
             version_refused: false,
@@ -1221,6 +1225,11 @@ impl Worker {
         // Every tick that is due, however late the thread is: the member
         // counts its timeouts in them, and so does the transport.
         while now >= replication.next_tick {
+            // The thread of the first shard asks its own group when it
+            // takes the command.
+            if id != 0 {
+                members_asked(replica, &replication.status, &mut replication.asked);
+            }
             // The place is named where the shard is about to propose the
             // change that has it follow the first one.
             replica.tick_with(&replication.status.view, &mut |_| {
@@ -1928,7 +1937,7 @@ fn say_members(id: u32, replication: &Replication, replica: &Replica) {
     let peers = replication.peers.as_ref();
     let connected = |node: u64| peers.is_some_and(|peers| peers.connected(node));
     (replication.status).publish_members(id, |members| {
-        describe_members(replica, members, connected);
+        describe_members(replica, members, replication.asked, connected);
     });
 }
 

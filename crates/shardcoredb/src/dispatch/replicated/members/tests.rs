@@ -122,71 +122,130 @@ fn the_members_say_what_is_done_what_fits_and_what_does_not() {
         |id| MemberChange::Remove { id },
     );
 
-    assert_eq!(fit(&table, &add(5, "10.0.0.5:7000")), Fit::Fits);
-    assert_eq!(fit(&table, &add(9, "10.0.0.5:7000")), Fit::Fits);
-    assert_eq!(fit(&table, &add(2, "10.0.0.2:7000")), Fit::Done);
+    assert_eq!(fit(&table, &add(5, "10.0.0.5:7000"), 2), Fit::Fits);
+    assert_eq!(fit(&table, &add(9, "10.0.0.5:7000"), 2), Fit::Fits);
+    assert_eq!(fit(&table, &add(2, "10.0.0.2:7000"), 2), Fit::Done);
     assert_eq!(
-        fit(&table, &add(2, "10.0.0.9:7000")),
+        fit(&table, &add(2, "10.0.0.9:7000"), 2),
         refused("node 2 is a member at another address")
+    );
+    // An id far above the highest: a mistake would spend every id below
+    // it. The highest that is taken, and the one above it.
+    assert_eq!(fit(&table, &add(1004, "10.0.0.5:7000"), 2), Fit::Fits);
+    assert_eq!(
+        fit(&table, &add(1005, "10.0.0.5:7000"), 2),
+        refused(
+            "node id 1005 is more than 1000 above the highest id this cluster has had (4); \
+             the lowest free id is 5"
+        )
+    );
+    let last = fit(&table, &add(u64::MAX, "10.0.0.5:7000"), 2);
+    assert!(
+        matches!(&last, Fit::Refused(why) if why.starts_with("node id 18446744073709551615 is more than 1000 above")),
+        "{last:?}"
+    );
+    // The ports of its threads: they exist, and no member on the same
+    // host has one of them.
+    assert_eq!(fit(&table, &add(5, "10.0.0.5:65534"), 2), Fit::Fits);
+    assert_eq!(
+        fit(&table, &add(5, "10.0.0.5:65535"), 2),
+        refused(
+            "node 5 at 10.0.0.5:65535 needs the ports 65535 to 65536 with 2 threads, and the \
+             highest port is 65535"
+        )
+    );
+    assert_eq!(fit(&table, &add(5, "10.0.0.5:65535"), 1), Fit::Fits);
+    for (address, takes) in [
+        ("10.0.0.2:7001", "7001 to 7002"),
+        ("10.0.0.2:6999", "6999 to 7000"),
+    ] {
+        assert_eq!(
+            fit(&table, &add(5, address), 2),
+            refused(&format!(
+                "node 5 at {address} would take the ports {takes}, and node 2 at 10.0.0.2:7000 \
+                 has 7000 to 7001"
+            ))
+        );
+        assert_eq!(fit(&table, &add(5, address), 1), Fit::Fits);
+    }
+    assert_eq!(fit(&table, &add(5, "10.0.0.2:7002"), 2), Fit::Fits);
+    assert_eq!(
+        fit(&table, &add(5, "10.0.0.3:7001"), 3),
+        refused(
+            "node 5 at 10.0.0.3:7001 would take the ports 7001 to 7003, and node 3 at 10.0.0.3:7000 \
+         has 7000 to 7002"
+        )
     );
     // The id of a node that was removed, whatever the address.
     for address in ["10.0.0.4:7000", "10.0.0.9:7000", "10.0.0.2:7000"] {
         assert_eq!(
-            fit(&table, &add(4, address)),
+            fit(&table, &add(4, address), 2),
             refused(
-                "node id 4 has been used in this cluster; ids are never reused. The lowest free \
-                 id is 5"
+                "node id 4 is not above the highest id this cluster has had (4); ids are never \
+                 reused. The lowest free id is 5"
             )
         );
     }
     assert_eq!(
-        fit(&table, &add(5, "10.0.0.2:7000")),
+        fit(&table, &add(5, "10.0.0.2:7000"), 2),
         refused("the address is that of node 2")
     );
 
-    assert_eq!(fit(&table, &promote(2)), Fit::Done);
-    assert_eq!(fit(&table, &promote(4)), refused("node 4 is not a learner"));
-    assert_eq!(fit(&table, &promote(9)), refused("node 9 is not a learner"));
+    assert_eq!(fit(&table, &promote(2), 2), Fit::Done);
+    assert_eq!(
+        fit(&table, &promote(4), 2),
+        refused("node 4 is not a learner")
+    );
+    assert_eq!(
+        fit(&table, &promote(9), 2),
+        refused("node 9 is not a learner")
+    );
 
-    assert_eq!(fit(&table, &remove(3)), Fit::Fits);
-    assert_eq!(fit(&table, &remove(4)), Fit::Done);
-    assert_eq!(fit(&table, &remove(5)), refused("node 5 is not a member"));
-    assert_eq!(fit(&table, &remove(9)), refused("node 9 is not a member"));
+    assert_eq!(fit(&table, &remove(3), 2), Fit::Fits);
+    assert_eq!(fit(&table, &remove(4), 2), Fit::Done);
+    assert_eq!(
+        fit(&table, &remove(5), 2),
+        refused("node 5 is not a member")
+    );
+    assert_eq!(
+        fit(&table, &remove(9), 2),
+        refused("node 9 is not a member")
+    );
 
     // With a learner.
     let learning = table.change(&add(5, "10.0.0.5:7000")).unwrap();
-    assert_eq!(fit(&learning, &add(5, "10.0.0.5:7000")), Fit::Done);
+    assert_eq!(fit(&learning, &add(5, "10.0.0.5:7000"), 2), Fit::Done);
     assert_eq!(
-        fit(&learning, &add(6, "10.0.0.6:7000")),
+        fit(&learning, &add(6, "10.0.0.6:7000"), 2),
         refused("there is a learner already (node 5): promote or remove it first")
     );
     // What is wrong with the node that is to be added comes first.
     assert_eq!(
-        fit(&learning, &add(6, "10.0.0.1:7000")),
+        fit(&learning, &add(6, "10.0.0.1:7000"), 2),
         refused("the address is that of node 1")
     );
-    assert_eq!(fit(&learning, &promote(5)), Fit::Fits);
-    assert_eq!(fit(&learning, &remove(5)), Fit::Fits);
+    assert_eq!(fit(&learning, &promote(5), 2), Fit::Fits);
+    assert_eq!(fit(&learning, &remove(5), 2), Fit::Fits);
     assert_eq!(
-        fit(&learning, &remove(6)),
+        fit(&learning, &remove(6), 2),
         refused("node 6 is not a member")
     );
 
     // Down to one voter, which stays.
     let two = table.change(&remove(3)).unwrap();
     let one = two.change(&remove(2)).unwrap();
-    assert_eq!(fit(&two, &remove(1)), Fit::Fits);
+    assert_eq!(fit(&two, &remove(1), 2), Fit::Fits);
     assert_eq!(
-        fit(&one, &remove(1)),
+        fit(&one, &remove(1), 2),
         refused("node 1 is the only member that votes")
     );
-    assert_eq!(fit(&one, &remove(2)), Fit::Done);
+    assert_eq!(fit(&one, &remove(2), 2), Fit::Done);
 }
 
 /// What the leader of a shard, node 1, says of the members `table` when
 /// the end of its log is `last` and each other member has what `of` says:
 /// the entry it is known to hold, whether it is sent entries as they come,
-/// and whether it answers.
+/// and whether it has answered since the members were asked.
 fn shard(table: &MemberTable, last: u64, of: &[(u64, u64, bool, bool)]) -> ShardMembers {
     let figures = |member: &shardcoredb_replication::members::Member| {
         let known = of.iter().find(|(id, ..)| *id == member.id);
@@ -194,6 +253,7 @@ fn shard(table: &MemberTable, last: u64, of: &[(u64, u64, bool, bool)]) -> Shard
             matched: *matched,
             replicating: *replicating,
             answers: *answers,
+            fresh: *answers,
         };
         MemberFigures {
             id: member.id,
@@ -203,6 +263,7 @@ fn shard(table: &MemberTable, last: u64, of: &[(u64, u64, bool, bool)]) -> Shard
                     matched: last,
                     replicating: true,
                     answers: true,
+                    fresh: true,
                 }),
                 _ => known.map(follower),
             },
@@ -212,6 +273,7 @@ fn shard(table: &MemberTable, last: u64, of: &[(u64, u64, bool, bool)]) -> Shard
         table: table.clone(),
         version: 1,
         diverged: false,
+        asked: 0,
         last: Some(last),
         figures: table.members().iter().map(figures).collect(),
     }
@@ -313,6 +375,49 @@ fn a_removal_is_refused_if_no_majority_of_the_voters_it_leaves_answers() {
         )
     );
     assert_eq!(affordable(1, &two, &shards, &remove(2), 4096), Ok(()));
+
+    // The voters that stay answer, and no majority of them holds the
+    // log: node 3 is being sent a snapshot, or is far behind, in a shard.
+    let wait = |ready: &str, shard: usize| {
+        Err(format!(
+            "removing node 2 would leave 2 voters of which {ready} caught up in shard {shard}: \
+             its writes would wait for the others"
+        ))
+    };
+    let loading = [
+        shard(&table, 100, &[here(2), here(3)]),
+        shard(&table, 100, &[here(2), (3, 100, false, true)]),
+    ];
+    assert_eq!(afford(&loading, 2), wait("1 is", 1));
+    assert_eq!(afford(&loading, 3), Ok(()));
+    let behind = [shard(
+        &table,
+        100 + 4097,
+        &[(2, 100 + 4097, true, true), here(3)],
+    )];
+    assert_eq!(afford(&behind, 2), wait("1 is", 0));
+    let near = [shard(
+        &table,
+        100 + 4096,
+        &[(2, 100 + 4096, true, true), here(3)],
+    )];
+    assert_eq!(afford(&near, 2), Ok(()));
+    // Of four that stay, three have to.
+    let five = table.change(&add(5, "10.0.0.5:7000")).unwrap();
+    let five = five.change(&MemberChange::Promote { id: 5 }).unwrap();
+    let five = five.change(&add(6, "10.0.0.6:7000")).unwrap();
+    let five = five.change(&MemberChange::Promote { id: 6 }).unwrap();
+    let slow = |id| (id, 100, false, true);
+    let shards = [shard(&five, 100, &[here(2), here(3), slow(5), slow(6)])];
+    assert_eq!(
+        affordable(1, &five, &shards, &remove(2), 4096),
+        Err(
+            "removing node 2 would leave 4 voters of which 2 are caught up in shard 0: its \
+             writes would wait for the others"
+                .into()
+        )
+    );
+    assert_eq!(affordable(1, &five, &shards, &remove(6), 4096), Ok(()));
 }
 
 #[test]
@@ -329,12 +434,18 @@ fn leadership_goes_to_a_voter_that_answers_and_holds_most_of_the_log() {
         ],
     )];
     assert_eq!(of(&all), Some(3));
-    // Not a voter that is silent in a shard, however much it holds.
+    // Not a voter that is silent in a shard, however much it holds, nor
+    // one that is being brought to where its log goes on.
     let silent = [
         shard(&table, 100, &[(2, 90, true, true), (3, 100, true, true)]),
         shard(&table, 100, &[(2, 100, true, true), (3, 100, true, false)]),
     ];
     assert_eq!(of(&silent), Some(2));
+    let loading = [
+        shard(&table, 100, &[(2, 90, true, true), (3, 100, true, true)]),
+        shard(&table, 100, &[(2, 100, true, true), (3, 100, false, true)]),
+    ];
+    assert_eq!(of(&loading), Some(2));
     // Never a learner, and nobody if no voter answers.
     let none = [shard(&table, 100, &[(5, 100, true, true)])];
     assert_eq!(of(&none), None);
@@ -346,6 +457,8 @@ struct Node {
     threads: Vec<Dispatcher<Recording>>,
     status: Arc<NodeStatus>,
     queue: ReplyQueue,
+    /// Per thread: the last question to the members it has passed on.
+    asked: Vec<u64>,
 }
 
 impl Node {
@@ -365,6 +478,7 @@ impl Node {
             threads: (0..shards).map(thread).collect(),
             status,
             queue: ReplyQueue::new(),
+            asked: vec![0; shards],
         };
         for _ in 0..2000 {
             if node.status.view.report().shards_served as usize == shards {
@@ -400,8 +514,9 @@ impl Node {
         };
         self.status.view.publish(thread as u32, state);
         let replica = self.threads[thread].replica().unwrap();
+        let asked = self.asked[thread];
         (self.status).publish_members(thread as u32, |members| {
-            describe(replica, members, |_| false);
+            describe(replica, members, asked, |_| false);
         });
     }
 
@@ -420,6 +535,9 @@ impl Node {
     fn round(&mut self) {
         for thread in 0..self.threads.len() {
             let replica = self.threads[thread].replica_mut().unwrap();
+            if thread != 0 {
+                super::asked(replica, &self.status, &mut self.asked[thread]);
+            }
             replica.tick(&self.status.view);
             self.finish(thread);
         }
@@ -527,8 +645,8 @@ fn the_commands_change_the_members_and_answer_again_what_they_answered() {
         node.call(0, &["MEMBER", "REMOVE", "1"]),
         "-ERR node 1 is the only member that votes\r\n"
     );
-    let used = "-ERR node id 2 has been used in this cluster; ids are never reused. The lowest \
-                free id is 3\r\n";
+    let used = "-ERR node id 2 is not above the highest id this cluster has had (2); ids are \
+                never reused. The lowest free id is 3\r\n";
     assert_eq!(node.call(0, &["MEMBER", "ADD", "2", "10.0.0.2:7000"]), used);
     // The commands on keys go on as they did.
     assert_eq!(node.call(0, &["SET", "k", "v"]), OK);
@@ -648,7 +766,7 @@ fn a_node_that_does_not_lead_changes_nothing_and_lists_what_it_has() {
 
     // The list is that of the node, as its threads have said it.
     let replica = dispatcher.replica().unwrap();
-    status.publish_members(0, |members| describe(replica, members, |node| node == 3));
+    status.publish_members(0, |members| describe(replica, members, 0, |node| node == 3));
     let reply = send(&mut dispatcher, &["MEMBER", "LIST"]);
     let lines: Vec<&str> = reply
         .split("\r\n")
@@ -669,30 +787,37 @@ fn a_node_that_does_not_lead_changes_nothing_and_lists_what_it_has() {
 fn a_command_that_waits_on_a_node_that_stops_leading_gets_no_reply() {
     // A member that does not lead stands for one that led when the
     // command was taken.
-    let (dispatcher, status) = follower(1);
-    let replica = dispatcher.replica().unwrap();
+    let (mut dispatcher, _status) = follower(1);
+    let state = dispatcher.replicated.as_deref_mut().unwrap();
+    let term = state.replica.group().term();
     let waiter = |slot: u64, change: MemberChange| Waiter {
         from: LOCAL,
         ticket: Ticket { conn: CONN, slot },
         change,
-        term: replica.group().term(),
+        term,
+        began: 0,
+        asked: None,
         applied: false,
     };
-    let mut changes = Changes::default();
-    assert!(changes.is_empty());
-    changes.waiting.push(waiter(0, add(4, "10.0.0.4:7000")));
-    changes
-        .waiting
-        .push(waiter(1, MemberChange::Remove { id: 3 }));
-    let mut ended = Vec::new();
-    changes.settle(replica, &status, |from, ticket, end| {
-        ended.push((from, ticket.slot, end));
+    assert!(state.members.is_empty());
+    let waiting = &mut state.members.waiting;
+    waiting.push(waiter(0, add(4, "10.0.0.4:7000")));
+    waiting.push(waiter(1, MemberChange::Remove { id: 3 }));
+    // One that had proposed nothing yet is told where to go.
+    waiting.push(Waiter {
+        asked: Some(1),
+        ..waiter(2, MemberChange::Remove { id: 3 })
     });
-    assert_eq!(
-        ended,
-        [(LOCAL, 0, Ended::Unknown), (LOCAL, 1, Ended::Unknown)]
-    );
-    assert!(changes.is_empty());
+    let mut ended = Vec::new();
+    state.settle_changes(|from, ticket, end| ended.push((from, ticket.slot, end)));
+    assert_eq!(ended.len(), 3, "{ended:?}");
+    assert_eq!(ended[0], (LOCAL, 0, Ended::Unknown));
+    assert_eq!(ended[1], (LOCAL, 1, Ended::Unknown));
+    let Ended::Reply(reply) = &ended[2].2 else {
+        panic!("{ended:?}");
+    };
+    assert!(reply.starts_with(b"-TRYAGAIN the cluster has no leader"));
+    assert!(state.members.is_empty());
 
     // The reply slot of such a command closes its connection.
     let mut queue = ReplyQueue::new();

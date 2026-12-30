@@ -840,8 +840,8 @@ fn a_cluster_is_moved_to_other_nodes_by_the_commands() {
     cluster.refused(
         &["MEMBER", "ADD", &id, &cluster.address(leader)],
         &format!(
-            "node id {leader} has been used in this cluster; ids are never reused. The lowest \
-             free id is 5"
+            "node id {leader} is not above the highest id this cluster has had (4); ids are \
+             never reused. The lowest free id is 5"
         ),
     );
     assert!(cluster.try_start(leader, Start::Again).is_err());
@@ -921,7 +921,8 @@ fn a_node_added_under_a_name_that_does_not_exist_is_removed_and_added_again() {
     assert_eq!(cluster.member(&["MEMBER", "REMOVE", "4"]), ok());
     cluster.refused(
         &["MEMBER", "ADD", "4", &cluster.address(4)],
-        "node id 4 has been used in this cluster; ids are never reused. The lowest free id is 5",
+        "node id 4 is not above the highest id this cluster has had (4); ids are never reused. \
+         The lowest free id is 5",
     );
     assert_eq!(
         cluster.member(&["MEMBER", "ADD", "5", &cluster.address(5)]),
@@ -937,6 +938,187 @@ fn a_node_added_under_a_name_that_does_not_exist_is_removed_and_added_again() {
         cluster.check(name, 50);
     }
     cluster.write("c", 50);
+}
+
+/// An id far above the highest the cluster has had is not taken, the
+/// last id there is least of all: ids only go up, and a mistake would
+/// spend every id below it. Nor are ports that do not exist or that a
+/// member on the same host has. Nodes are added as before afterwards.
+#[test]
+fn an_id_or_ports_that_would_cost_the_cluster_are_refused() {
+    let Some(mut cluster) = Cluster::started("ids", 4) else {
+        return;
+    };
+    cluster.write("a", 20);
+    let address = cluster.address(4);
+    for id in ["18446744073709551615", "1004"] {
+        cluster.refused(
+            &["MEMBER", "ADD", id, &address],
+            &format!(
+                "node id {id} is more than 1000 above the highest id this cluster has had (3); \
+                 the lowest free id is 4"
+            ),
+        );
+    }
+    // The second thread of node 1 listens where the first of this one
+    // would.
+    let first = cluster.address(1);
+    let port: u16 = first.rsplit(':').next().unwrap().parse().unwrap();
+    let taken = format!("127.0.0.1:{}", port + 1);
+    cluster.refused(
+        &["MEMBER", "ADD", "4", &taken],
+        &format!(
+            "node 4 at {taken} would take the ports {} to {}, and node 1 at {first} has {port} \
+             to {}",
+            port + 1,
+            port + 2,
+            port + 1
+        ),
+    );
+    cluster.refused(
+        &["MEMBER", "ADD", "4", "127.0.0.1:65535"],
+        "node 4 at 127.0.0.1:65535 needs the ports 65535 to 65536 with 2 threads, and the \
+         highest port is 65535",
+    );
+    // Nothing was spent.
+    cluster.agree(&[1, 2, 3], 0, &[1, 2, 3], &[]);
+    assert_eq!(cluster.list(cluster.leader()).highest_id, 3);
+    assert_eq!(cluster.member(&["MEMBER", "ADD", "4", &address]), ok());
+    assert!(cluster.start(4, Start::Join));
+    cluster.learning(4);
+    cluster.promote(4);
+    cluster.agree(&[1, 2, 3, 4], 2, &[1, 2, 3, 4], &[]);
+    cluster.check("a", 20);
+}
+
+/// Commands on keys and on the members in one write are answered in the
+/// order they came in, the replies behind a change that waits after it,
+/// and a read of a key sees the write before it.
+#[test]
+fn commands_in_one_write_are_answered_in_their_order() {
+    let Some(cluster) = Cluster::started("pipeline", 4) else {
+        return;
+    };
+    cluster.write("a", 20);
+    let leader = cluster.leader();
+    let four = cluster.address(4);
+    let commands: [&[&str]; 9] = [
+        &["SET", "p:1", "one"],
+        &["MEMBER", "ADD", "4", &four],
+        &["GET", "p:1"],
+        &["MEMBER", "LIST"],
+        &["SET", "p:2", "two"],
+        &["MEMBER", "PROMOTE", "9"],
+        &["MEMBER", "NOPE"],
+        &["GET", "p:2"],
+        &["MEMBER", "ADD", "4", &four],
+    ];
+    let mut bytes = Vec::new();
+    for command in commands {
+        let args: Vec<&[u8]> = command.iter().map(|arg| arg.as_bytes()).collect();
+        bytes.extend_from_slice(&request(&args));
+    }
+    let mut client = Client::new(cluster.addr(leader)).unwrap();
+    client.stream.write_all(&bytes).unwrap();
+    let mut replies = Vec::new();
+    for command in commands {
+        replies.push(
+            client
+                .reply()
+                .unwrap_or_else(|error| panic!("{command:?}: {error}")),
+        );
+    }
+    let value = |text: &str| Reply::Bulk(Some(text.to_owned()));
+    assert_eq!(replies[0], ok());
+    assert_eq!(replies[1], ok());
+    assert_eq!(replies[2], value("one"));
+    // A list is what the node has when the command is read, which can
+    // be before the change in front of it is made.
+    match &replies[3] {
+        Reply::Array(lines) => assert!(List::parse(lines).epoch <= 1),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(replies[4], ok());
+    assert_eq!(
+        replies[5],
+        Reply::Error("ERR node 9 is not a learner".to_owned())
+    );
+    assert!(matches!(&replies[6], Reply::Error(error) if error.starts_with("ERR ")));
+    assert_eq!(replies[7], value("two"));
+    // The second command for the same node finds the change made, or
+    // still being made.
+    match &replies[8] {
+        Reply::Simple(_) => {}
+        Reply::Error(error) => assert!(
+            error.starts_with("TRYAGAIN a change of the members is in progress"),
+            "{error}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    let list = cluster.list(leader);
+    assert_eq!((list.epoch, list.with_role("learner")), (1, vec![4]));
+}
+
+/// A voter has just ended: what the leader knew of it a moment ago says
+/// that it answers. A removal of the other voter would be confirmed by
+/// the node that leaves, and would leave the leader with a dead node. It
+/// is decided by answers that are newer than the command, and refused.
+#[test]
+fn a_removal_is_refused_when_a_voter_has_just_ended() {
+    let Some(mut cluster) = Cluster::started("fresh", 3) else {
+        return;
+    };
+    cluster.write("a", 20);
+    let leader = cluster.leader();
+    let ended = if leader == 3 { 2 } else { 3 };
+    let other = (1..=3).find(|node| *node != leader && *node != ended);
+    let other = other.unwrap();
+    cluster.caught_up(ended, leader);
+    cluster.caught_up(other, leader);
+
+    cluster.kill(ended);
+    let id = other.to_string();
+    let began = Instant::now();
+    let reply = cluster.try_call(leader, &["MEMBER", "REMOVE", &id]);
+    let took = began.elapsed();
+    let stop = format!(
+        "ERR removing node {other} would leave 2 voters of which 1 answers: the cluster would \
+         stop"
+    );
+    assert_eq!(reply.ok(), Some(Reply::Error(stop)));
+    // Not before the members had an election timeout to answer in.
+    let timeout = Duration::from_millis(ELECTION_TICKS * TICK_MS);
+    assert!(took >= timeout / 2, "refused after {took:?}");
+    // Nothing was done: the three are the members, and the cluster serves.
+    assert_eq!(cluster.leader(), leader);
+    let list = cluster.list(leader);
+    assert_eq!((list.epoch, list.with_role("voter")), (0, vec![1, 2, 3]));
+    cluster.write("b", 20);
+    // Nor does the leader leave: the node it would hand its shards to
+    // would be alone with a node that has ended.
+    let own = leader.to_string();
+    let reply = cluster.try_call(leader, &["MEMBER", "REMOVE", &own]);
+    let stop = format!(
+        "ERR removing node {leader} would leave 2 voters of which 1 answers: the cluster would \
+         stop"
+    );
+    assert_eq!(reply.ok(), Some(Reply::Error(stop)));
+    assert_eq!(cluster.leader(), leader);
+    // With the node back, a removal is answered as soon as the two that
+    // stay have answered.
+    assert!(cluster.start(ended, Start::Again));
+    cluster.caught_up(ended, leader);
+    let gone = (1..=3).find(|node| *node != leader).unwrap();
+    let began = Instant::now();
+    assert_eq!(
+        cluster.member(&["MEMBER", "REMOVE", &gone.to_string()]),
+        ok()
+    );
+    assert!(began.elapsed() < 5 * timeout, "{:?}", began.elapsed());
+    cluster.stopped_as_removed(gone);
+    for name in ["a", "b"] {
+        cluster.check(name, 20);
+    }
 }
 
 /// A learner that the leader does not reach is not promoted, and a
@@ -1008,7 +1190,7 @@ fn what_the_cluster_cannot_afford_is_refused() {
     }
     match cluster.member(&["MEMBER", "ADD", &id, &cluster.address(down)]) {
         Reply::Error(error) => assert!(
-            error.contains("has been used in this cluster; ids are never reused"),
+            error.contains("is not above the highest id this cluster has had"),
             "{error}"
         ),
         other => panic!("an id was used again: {other:?}"),

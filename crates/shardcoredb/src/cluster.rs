@@ -133,6 +133,9 @@ impl Peer {
         let (id, address) = entry.split_once('=').ok_or("expected <id>=<host>:<port>")?;
         let id = match id.parse::<u64>() {
             Ok(0) => return Err("a node id must be at least 1".to_owned()),
+            // An id is above every id before it: after the last there is,
+            // no node could be added.
+            Ok(u64::MAX) => return Err(format!("a node id must be below {}", u64::MAX)),
             Ok(id) => id,
             Err(_) => return Err(format!("'{id}' is not a node id")),
         };

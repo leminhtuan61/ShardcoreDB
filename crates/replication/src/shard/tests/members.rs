@@ -456,10 +456,7 @@ fn a_change_of_another_shard_than_shard_0_is_not_taken() {
         "{error:?}"
     );
     let shard = net.host(leader).shard(0);
-    let used = MemberError::IdUsed {
-        id: 2,
-        lowest_free: 4,
-    };
+    let used = MemberError::IdUsed { id: 2, highest: 3 };
     assert_eq!(
         shard.change_members(&add(2)),
         Err(ChangeError::Members(used))
@@ -656,6 +653,27 @@ fn a_leader_says_what_it_knows_of_the_members_and_hands_its_shard_to_a_voter() {
         group.follower(id).expect("a member").answers
     };
     assert!(answers(&mut net, rest[1]));
+    // Asked, it is the one that does not answer: what the leader knows
+    // from then on is newer than its question.
+    let fresh = |net: &mut Net, id: u64| {
+        let group = net.host(leader).shard(0).group();
+        group.follower(id).expect("a member").fresh
+    };
+    assert!(fresh(&mut net, leader));
+    net.host(leader).shard(0).ask_members();
+    net.settle();
+    for id in 1..=4 {
+        assert_eq!(fresh(&mut net, id), id != rest[1], "node {id}");
+    }
+    net.host(leader).shard(0).ask_members();
+    assert!(
+        !fresh(&mut net, rest[0]),
+        "an answer from before the question"
+    );
+    net.settle();
+    assert!(fresh(&mut net, rest[0]));
+    net.host(rest[0]).shard(0).ask_members();
+    assert_eq!(net.host(rest[0]).shard(0).group().follower(leader), None);
     net.ticks(timeout);
     assert!(!answers(&mut net, rest[1]));
     assert!(answers(&mut net, rest[0]) && answers(&mut net, 4));

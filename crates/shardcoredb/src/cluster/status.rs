@@ -121,6 +121,10 @@ pub struct ShardMembers {
     /// The shard is led here, and its members are more than one change
     /// from those of the first shard.
     pub diverged: bool,
+    /// The last question to the members ([`NodeStatus::ask_members`])
+    /// that the thread has passed on to its group: what `figures` say of
+    /// fresh answers is about answers after it.
+    pub asked: u64,
     /// On the node that leads the shard: the index of the last entry of
     /// its log.
     pub last: Option<u64>,
@@ -176,6 +180,8 @@ pub struct NodeStatus {
     nodes: AtomicUsize,
     voters: AtomicUsize,
     members_epoch: AtomicU64,
+    /// See [`NodeStatus::ask_members`].
+    members_asked: AtomicU64,
     /// What the start knew of the members.
     roster: Roster,
     /// The addresses of the host names of the other nodes.
@@ -230,6 +236,7 @@ impl NodeStatus {
             nodes: AtomicUsize::new(nodes),
             voters: AtomicUsize::new(nodes),
             members_epoch: AtomicU64::new(0),
+            members_asked: AtomicU64::new(0),
             roster: Roster::default(),
             names: Names::new(),
             matched: AtomicBool::new(false),
@@ -307,6 +314,21 @@ impl NodeStatus {
     /// Number of shards.
     pub fn shards(&self) -> u32 {
         self.slots.len() as u32
+    }
+
+    /// Asks every shard of the node to have its members answer now: a
+    /// `MEMBER` command decides by who is there, and wants answers that
+    /// are newer than itself. Returns the number of the question; the
+    /// thread of a shard passes it on to its group at its next tick and
+    /// says so ([`ShardMembers::asked`]).
+    pub fn ask_members(&self) -> u64 {
+        self.members_asked.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The number of the last question of [`ask_members`](Self::ask_members);
+    /// 0 if there was none.
+    pub fn members_asked(&self) -> u64 {
+        self.members_asked.load(Ordering::Relaxed)
     }
 
     /// Number of shards other than `but` whose thread has said that its
@@ -843,6 +865,7 @@ mod tests {
                     matched: if member.id == 4 { last - 7 } else { last },
                     replicating: true,
                     answers: true,
+                    fresh: false,
                 }),
             };
             table.members().iter().map(of).collect::<Vec<_>>()

@@ -1704,6 +1704,15 @@ impl<T> Shard<T> {
         true
     }
 
+    /// As the leader, asks the members of the shard's group to answer now;
+    /// see [`Group::ask_members`]. For an owner that is about to decide by who is
+    /// there, and wants answers that are newer than its question.
+    pub fn ask_members(&mut self) {
+        if self.started && !self.stopped && self.failed.is_none() && !self.empty {
+            self.group.ask_members();
+        }
+    }
+
     /// Proposes `change` in the group, with the table it makes.
     fn propose_change(&mut self, change: &MemberChange) -> Result<u64, ChangeError> {
         if !self.started || self.stopped || self.failed.is_some() || self.empty {
