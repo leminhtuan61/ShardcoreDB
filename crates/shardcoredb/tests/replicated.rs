@@ -894,8 +894,10 @@ impl Pair {
         let mut busy = false;
         for at in 0..2 {
             busy |= self.nodes[at].finish(0);
-            let out = &mut self.nodes[at].threads[0].out;
-            self.links[at].route(out);
+            let thread = &mut self.nodes[at].threads[0];
+            let replica = thread.dispatcher.replica_mut().unwrap();
+            self.links[at].route(&mut thread.out, replica);
+            let out = &mut thread.out;
             let sends = std::mem::take(&mut out.sends);
             let peer = 1 - at;
             for (connection, bytes) in sends {

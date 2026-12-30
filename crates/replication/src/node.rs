@@ -54,6 +54,27 @@
 //! * Nothing is done while everything is in place: a node that leads all
 //!   its shards, or none, never acts.
 //!
+//! # When the members change
+//!
+//! The members of a group change ([`crate::group`]), and the groups of a
+//! node do not change at the same moment: a node can vote in the anchor and
+//! be a learner in another shard for a while, or be removed from the anchor
+//! and still lead another shard. The policy works on the members each
+//! group has now, as its member on this node has applied them:
+//!
+//! * Leadership is handed only to a node that votes in the group; a
+//!   learner would not take it. The member that leads tries again once the
+//!   group has caught up with the anchor ([`crate::shard`]).
+//! * A member that does not vote in its group does not ask to be elected.
+//! * The anchor is moved only to a node that votes in the anchor.
+//! * On the node that leads the anchor, a member whose group is led by a
+//!   node that the anchor has removed takes the group over, whether or not
+//!   that leader is heard: nobody would hand the shard over otherwise,
+//!   since the removed node may never be told who leads the anchor now.
+//!
+//! The anchor's members are published with the rest of what the shards of
+//! a node know of each other ([`NodeView::publish_members`]).
+//!
 //! # What clients are told
 //!
 //! While the leaders are split, and at any other time, [`status`] says for
@@ -61,8 +82,10 @@
 //! [`NodeView::report`] says what the node is as a whole.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::group::{Group, GroupConfig, Role};
+use crate::members::{MemberTable, Standing};
 
 /// The shard whose group decides which node is the leader node.
 pub const ANCHOR: u32 = 0;
@@ -76,8 +99,17 @@ const MOVE_BACKOFF_LIMIT: u32 = 3;
 pub struct NodeConfig {
     /// The id of this node: the id of its member in every group.
     pub id: u64,
-    /// The ids of all nodes, this one included. The same on every node.
-    pub voters: Vec<u64>,
+    /// The members every group of the node began with: those of entry 0
+    /// of the logs, the same on every node that was a member then. Empty
+    /// on a node that joined the cluster later; it is told the members by
+    /// the log or by a snapshot.
+    ///
+    /// This is not the members of today. A shard takes those from the
+    /// snapshot it is opened with and from the changes in its log
+    /// ([`crate::shard::Shard::members`]), and falls back on this table
+    /// only where it has no snapshot. So the table has to stay what it
+    /// was when the node first started, however the members change.
+    pub members: MemberTable,
     /// Number of shards, at least 1.
     pub shards: u32,
     /// Election timeout of the anchor, in ticks; see
@@ -101,16 +133,22 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
-    /// The settings of node `id` among `voters` with the defaults for
-    /// everything else: the anchor elects after 10 to 19 ticks of silence
-    /// and the other shards after 25 to 49, a heartbeat every tick, the
-    /// policy acts after 2 ticks and moves the anchor after 100.
+    /// The settings of node `id` in a cluster that begins with `voters`,
+    /// with the defaults for everything else: the anchor elects after 10
+    /// to 19 ticks of silence and the other shards after 25 to 49, a
+    /// heartbeat every tick, the policy acts after 2 ticks and moves the
+    /// anchor after 100. No voters: the node joins a cluster.
     pub fn new(id: u64, voters: &[u64], shards: u32) -> Self {
+        Self::with_members(id, MemberTable::from_ids(voters, &[]), shards)
+    }
+
+    /// As [`new`](Self::new), in a cluster that begins with `members`.
+    pub fn with_members(id: u64, members: MemberTable, shards: u32) -> Self {
         assert!(shards > 0, "a node has at least one shard");
-        assert!(voters.contains(&id), "the node is one of the voters");
+        assert!(id != 0, "a node id is not 0");
         Self {
             id,
-            voters: voters.to_vec(),
+            members,
             shards,
             election_ticks: 10,
             shard_election_ticks: 25,
@@ -182,6 +220,11 @@ struct Slot {
 #[derive(Debug)]
 pub struct NodeView {
     slots: Vec<Slot>,
+    /// The members of the anchor as its member on this node has applied
+    /// them, and how often they were published. The lock is taken by a
+    /// shard only when the count has moved.
+    members: Mutex<Option<Arc<MemberTable>>>,
+    members_version: AtomicU64,
 }
 
 impl NodeView {
@@ -190,7 +233,34 @@ impl NodeView {
     pub fn new(shards: u32) -> Self {
         Self {
             slots: (0..shards).map(|_| Slot::default()).collect(),
+            members: Mutex::new(None),
+            members_version: AtomicU64::new(0),
         }
+    }
+
+    /// Publishes the members of the anchor as its member on this node has
+    /// applied them: what the node takes the members of the cluster to
+    /// be, and what its other shards follow.
+    pub fn publish_members(&self, members: &MemberTable) {
+        let mut held = self.members.lock().unwrap_or_else(|held| held.into_inner());
+        *held = Some(Arc::new(members.clone()));
+        self.members_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// How often the members of the anchor were published; 0 if they were
+    /// not.
+    pub fn members_version(&self) -> u64 {
+        self.members_version.load(Ordering::Acquire)
+    }
+
+    /// The members of the anchor as last published, with the count they
+    /// were published as; `None` before the anchor has published any.
+    pub fn members(&self) -> Option<(u64, Arc<MemberTable>)> {
+        let held = self.members.lock().unwrap_or_else(|held| held.into_inner());
+        // Under the lock, so that the count is that of these members or
+        // an earlier one: a reader that compares counts looks again.
+        let version = self.members_version();
+        held.clone().map(|members| (version, members))
     }
 
     /// Number of shards.
@@ -335,6 +405,10 @@ pub struct ShardPolicy {
     split: u32,
     moves: u32,
     next_peer: usize,
+    /// The members of the anchor as last read from the view, and the
+    /// count they were published as.
+    anchor_members: Option<Arc<MemberTable>>,
+    members_version: u64,
 }
 
 impl ShardPolicy {
@@ -352,6 +426,27 @@ impl ShardPolicy {
             split: 0,
             moves: 0,
             next_peer: 0,
+            anchor_members: None,
+            members_version: 0,
+        }
+    }
+
+    /// The members of the anchor as its member on this node has applied
+    /// them, as of the last [`tick`](Self::tick) or
+    /// [`publish`](Self::publish); `None` before the anchor has published
+    /// any.
+    pub fn anchor_members(&self) -> Option<&MemberTable> {
+        self.anchor_members.as_deref()
+    }
+
+    /// Reads the members of the anchor from `view` if they were published
+    /// anew.
+    fn read_members(&mut self, view: &NodeView) {
+        if view.members_version() != self.members_version
+            && let Some((version, members)) = view.members()
+        {
+            self.members_version = version;
+            self.anchor_members = Some(members);
         }
     }
 
@@ -363,7 +458,8 @@ impl ShardPolicy {
     /// Publishes the state of `group`, this node's member for the shard, to
     /// `view`, and does nothing else: for a member that is in no state to
     /// lead.
-    pub fn publish(&self, group: &Group, view: &NodeView) {
+    pub fn publish(&mut self, group: &Group, view: &NodeView) {
+        self.read_members(view);
         view.publish(
             self.shard,
             ShardState {
@@ -412,6 +508,9 @@ impl ShardPolicy {
             if anchor.leader == self.config.id
                 || group.transferring().is_some()
                 || self.give_wait > 0
+                // A learner of this group, or no member of it yet: it
+                // would not take the shard.
+                || !group.members().is_voter(anchor.leader)
             {
                 return None;
             }
@@ -430,9 +529,15 @@ impl ShardPolicy {
         // leader was gone. The same silence in this group is taken to mean
         // the same.
         let leaderless = group.leader() == 0 || group.silence() >= self.config.election_ticks;
+        // A leader that the anchor has removed is not waited for.
+        let removed = |leader: u64| {
+            let members = self.anchor_members.as_deref();
+            members.is_some_and(|members| members.standing(leader) == Standing::Removed)
+        };
         if anchor.leader == self.config.id
             && anchor.led
-            && leaderless
+            && (leaderless || removed(group.leader()))
+            && group.votes()
             && group.role() != Role::Candidate
             && self.take_wait == 0
         {
@@ -470,16 +575,16 @@ impl ShardPolicy {
             return None;
         }
         // The node that leads a shard this node could not get, if this
-        // node knows it; otherwise the other nodes in turn.
+        // node knows it and it votes in the anchor; otherwise the other
+        // voters in turn.
         let id = self.config.id;
+        let voters = group.members().voters();
         let known = others()
             .filter(|state| !state.led && state.leader != 0 && state.leader != id)
             .map(|state| state.leader)
-            .next();
+            .find(|leader| voters.contains(leader));
         let to = known.or_else(|| {
-            let peers: Vec<u64> = self
-                .config
-                .voters
+            let peers: Vec<u64> = voters
                 .iter()
                 .copied()
                 .filter(|voter| *voter != id)

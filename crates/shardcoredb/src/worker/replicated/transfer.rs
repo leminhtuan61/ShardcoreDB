@@ -686,7 +686,8 @@ impl Install {
                 let mark = &self.meta.mark;
                 let same = self.loader.last_included().is_some_and(|last| {
                     (last.index, last.term) == (mark.index, mark.term)
-                        && last.voters == self.meta.voters
+                        && last.voters == self.meta.members.voters()
+                        && last.learners == self.meta.members.learners()
                 });
                 if !same || header.started_ms != now_ms {
                     return Err(format!(

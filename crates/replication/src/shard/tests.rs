@@ -12,6 +12,7 @@ use crate::wal::SEGMENT_HEADER_LEN;
 
 mod apply;
 mod damage;
+mod members;
 mod sync;
 mod time;
 mod wal_failed;
@@ -86,6 +87,11 @@ struct Host {
     /// Per shard: how often a load was begun and given up.
     begun: Vec<usize>,
     aborted: Vec<usize>,
+    /// Connections the shards said to close: the shard and the
+    /// connection.
+    closes: Vec<(u32, u64)>,
+    /// Per shard: how often an output said that the members changed.
+    changes: Vec<usize>,
 }
 
 fn settings(id: u64, shards: u32, shard: u32) -> ShardConfig {
@@ -138,6 +144,8 @@ impl Host {
             hold_loads: false,
             begun: vec![0; shards],
             aborted: vec![0; shards],
+            closes: Vec::new(),
+            changes: vec![0; shards],
         };
         let mut opened = Vec::new();
         for (shard, (snapshot, segments)) in files.into_iter().enumerate() {
@@ -217,6 +225,10 @@ impl Host {
         self.node.finish(shard, now_ms, &mut out).unwrap();
         let busy = !out.is_empty();
         let at = shard as usize;
+        self.changes[at] += usize::from(out.members_changed);
+        let closes = out.closes.drain(..);
+        self.closes
+            .extend(closes.map(|connection| (shard, connection)));
         if out.wal_segment != self.segments[at] {
             assert_eq!(out.wal_segment, self.segments[at] + 1, "the next segment");
             assert_eq!(out.wal_offset, 0);
@@ -985,6 +997,11 @@ fn hello(node: u64) -> Hello {
     settings(node, 1, 0).hello()
 }
 
+/// The members the shards of these tests begin with.
+fn three() -> MemberTable {
+    MemberTable::from_ids(&[1, 2, 3], &[])
+}
+
 #[test]
 fn a_link_sends_its_handshake_once_and_reads_the_other_in_pieces() {
     let mut ours = Link::new(hello(1), Some(2));
@@ -1001,7 +1018,7 @@ fn a_link_sends_its_handshake_once_and_reads_the_other_in_pieces() {
     let mut frames = Vec::new();
     for byte in &sent {
         theirs.push(std::slice::from_ref(byte));
-        while let Some(frame) = theirs.next_frame().unwrap() {
+        while let Some(frame) = theirs.next_frame(&three()).unwrap() {
             frames.push((frame.kind, frame.payload.to_vec()));
         }
     }
@@ -1033,14 +1050,14 @@ fn a_link_fails_for_good_on_a_node_it_cannot_replicate_with() {
         encode_frame(&mut sent, FrameKind::Message, 0, b"one").unwrap();
         let mut link = Link::new(hello(1), expected);
         link.push(&sent);
-        let error = link.next_frame().unwrap_err();
+        let error = link.next_frame(&three()).unwrap_err();
         assert!(matches!(error, LinkError::Mismatch(_)), "{error}");
-        assert_eq!(link.next_frame().unwrap_err(), error);
+        assert_eq!(link.next_frame(&three()).unwrap_err(), error);
     }
     // Bytes that are no handshake at all.
     let mut link = Link::new(hello(1), None);
     link.push(&[1; 80]);
-    let error = link.next_frame().unwrap_err();
+    let error = link.next_frame(&three()).unwrap_err();
     assert!(matches!(error, LinkError::Inbound(_)), "{error}");
 }
 
@@ -1057,7 +1074,7 @@ fn frames_go_out_on_the_newest_connection_to_their_node() {
 
     // No connection: nothing is sent.
     frames(&mut out);
-    links.route(&mut out);
+    links.route(&mut out, &shard);
     assert!(out.sends.is_empty() && out.frames.is_empty());
 
     // A connection made to node 2, and one accepted from a node that has
@@ -1066,9 +1083,11 @@ fn frames_go_out_on_the_newest_connection_to_their_node() {
     links.open(11, None);
     assert_eq!((links.peer(10), links.peer(11)), (Some(2), None));
     frames(&mut out);
-    links.route(&mut out);
+    links.route(&mut out, &shard);
+    // Behind the handshake, the members of the group.
     let mut greeting = Vec::new();
     hello(1).encode(&mut greeting);
+    encode_frame(&mut greeting, FrameKind::Members, 0, &three().to_bytes()).unwrap();
     let mut first = greeting.clone();
     first.extend_from_slice(b"to two");
     assert_eq!(out.sends, [(10, first), (11, greeting.clone())]);
@@ -1080,7 +1099,7 @@ fn frames_go_out_on_the_newest_connection_to_their_node() {
     assert_eq!(links.peer(11), Some(3));
     out.clear();
     frames(&mut out);
-    links.route(&mut out);
+    links.route(&mut out, &shard);
     assert_eq!(
         out.sends,
         [(10, b"to two".to_vec()), (11, b"to three".to_vec())]
@@ -1093,7 +1112,7 @@ fn frames_go_out_on_the_newest_connection_to_their_node() {
     links.received(12, &theirs, &mut shard).unwrap();
     out.clear();
     frames(&mut out);
-    links.route(&mut out);
+    links.route(&mut out, &shard);
     let mut newest = greeting.clone();
     newest.extend_from_slice(b"to two");
     assert_eq!(out.sends, [(12, newest), (11, b"to three".to_vec())]);
@@ -1179,7 +1198,7 @@ fn a_log_is_cut_only_behind_a_snapshot_that_is_kept() {
     let (meta, bytes) = cluster.host(leader).taken[0].clone().unwrap();
     let now_ms = cluster.now_ms;
     let host = cluster.host(leader);
-    assert_eq!(meta.voters, [1, 2, 3]);
+    assert_eq!(meta.members, three());
     assert_eq!(meta.now_ms, now_ms);
     let (applied, store) = store_from(&bytes);
     assert_eq!(applied, meta.mark.index);
@@ -1367,9 +1386,12 @@ fn a_start_reads_the_segments_that_a_crash_left() {
     let config = settings(leader, 1, 0);
     let error = Shard::<u32>::open(config, None, &[&new], &silent()).unwrap_err();
     assert!(matches!(error, OpenError::Recover(_)), "{error}");
-    // A snapshot of another group is not one of this shard.
+    // A snapshot of a group that the node was removed from is not one to
+    // go on from.
     let (mut meta, _) = snapshot.clone().unwrap();
-    meta.voters = vec![1, 2];
+    meta.members = three()
+        .change(&MemberChange::Remove { id: leader })
+        .unwrap();
     let config = settings(leader, 1, 0);
     let error = Shard::<u32>::open(config, Some(&meta), &[&new], &silent()).unwrap_err();
     assert!(matches!(error, OpenError::Members), "{error}");
