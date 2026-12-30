@@ -92,6 +92,7 @@
 //! to see whether the checks notice.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
 
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -108,6 +109,7 @@ use crate::shard::{
     ChangeError, Do, Fatal, Link, Load, NodeShards, OpenError, Refusal, Shard, ShardConfig,
     SnapshotMeta, Start, Stats,
 };
+use crate::ticks::{Due, Ticker};
 use crate::wal::SnapshotMark;
 
 use super::history::{Action, History, Outcome};
@@ -380,9 +382,6 @@ pub const KNOCK_TICKS: u64 = 10;
 /// removed waits for its other shards to find out, before it ends without
 /// them: ten times the shortest election timeout of the default settings.
 pub const LEAVE_WAIT_TICKS: u64 = 100;
-
-/// Most ticks made up for at once after a stall.
-const MAX_TICKS: u64 = 100;
 
 /// The longest a node holds apply, in ticks.
 pub const MAX_HOLD_TICKS: u64 = 8;
@@ -945,7 +944,9 @@ pub struct ShardNode {
     shards: NodeShards<Ticket>,
     local: Vec<Local>,
     tokens: Tokens,
-    last_tick_ms: u64,
+    /// Which of the node's timers are ticks, by the rule of a server:
+    /// the ticks that a stalled node missed are not made up for.
+    ticker: Ticker<Duration>,
     /// A disk operation failed: the node ends with its next tick.
     disk_failed: bool,
     counters: Counters,
@@ -2192,7 +2193,10 @@ impl Node for ShardNode {
             shards: NodeShards::new(shards),
             local,
             tokens,
-            last_tick_ms: boot.now.monotonic_ms,
+            ticker: Ticker::new(
+                Duration::from_millis(boot.now.monotonic_ms),
+                Duration::from_millis(config.tick_ms),
+            ),
             disk_failed: false,
             counters,
             rng: Rng::new(boot.seed ^ 0x6170_706c_7968_6f6c),
@@ -2337,10 +2341,16 @@ impl Node for ShardNode {
             Input::Propose(payload) => self.requests(now, &payload, out),
             Input::Tick if self.disk_failed => out.exit(),
             Input::Tick => {
-                // After a stall more than one tick is due.
-                let passed = now.monotonic_ms.saturating_sub(self.last_tick_ms);
-                let ticks = (passed / self.config.tick_ms).clamp(1, MAX_TICKS);
-                self.last_tick_ms = now.monotonic_ms;
+                // One tick per timer. A timer that finds the node late
+                // by its own clock (it was stalled, or the clock jumped)
+                // is none: what arrived meanwhile is delivered after
+                // this timer, and the next timer is the tick that a
+                // server gives once it has taken it. A clock that runs
+                // slower than the timers come takes no tick away.
+                if self.ticker.due(Duration::from_millis(now.monotonic_ms)) == Due::Late {
+                    return;
+                }
+                let ticks = 1;
                 // A node that was removed from the cluster ends, once
                 // every one of its shards knows: a group that has not
                 // made the removal still counts the node, and may need
