@@ -336,14 +336,19 @@ fn clients_that_vanish_while_paused_are_released() {
     // and gone.
     let grown = server.resident_memory().saturating_sub(memory_before);
     eprintln!("vanished clients: resident memory grew by {grown} bytes");
-    // On a replicated node a connection is not charged for the size of
-    // replies it has not seen any of yet (its reads wait for the shard's
-    // log like its writes), so each of these connections held all of its
-    // replies when it was paused, and the allocator keeps some of that.
-    let bound = if replicated() { 128 } else { 32 };
+    // Nothing is left of them, so this is memory of the allocator that
+    // is free and not returned to the system: what the eight connections
+    // of a wave held together, at most. Each held its pending output (the
+    // soft limit of 1 MiB, exceeded by the replies of one round at most)
+    // in two buffers, the replies that are ready and the ones being
+    // sent, and a buffer may have twice the capacity of what is in it.
+    // The same on a replicated node, where a new connection is charged
+    // for the replies it waits for like any other.
+    let held = MIB + round("vanish:0:0", 0).1.len() as u64;
+    let bound = 8 * 2 * 2 * held;
     assert!(
-        grown <= bound * MIB,
-        "the server's memory grew by {grown} bytes"
+        grown <= bound,
+        "the server's memory grew by {grown} bytes, {bound} are allowed"
     );
 
     let mut rng = Rng::new(11);
@@ -446,6 +451,27 @@ fn the_hard_limit_closes_a_client_that_does_not_read() {
         lines[0].starts_with("shardcoredb: closing the connection from 127.0.0.1:"),
         "{logged}"
     );
+    // The line says how much the connection held when it was given up.
+    // On a replicated node one turn of the log lets all the commands run
+    // that a connection has sent, 85 MiB of replies here, so the limit is
+    // looked at after every result there: the connection holds the limit
+    // and one result more at most, of which the longest is the reply to
+    // the `MGET`. A server that is not replicated looks once per
+    // iteration, after it has taken what the other threads sent back,
+    // and what that can come to is not bounded here.
+    for line in &lines {
+        let held: u64 = line
+            .split(": ")
+            .nth(2)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|bytes| bytes.parse().ok())
+            .unwrap_or_else(|| panic!("no number of bytes in {line}"));
+        assert!(held > HARD_LIMIT, "{line}");
+        if replicated() {
+            let most = HARD_LIMIT + round("over:0:0", 0).1.len() as u64;
+            assert!(held <= most, "{line}");
+        }
+    }
 }
 
 #[test]
@@ -467,14 +493,11 @@ fn a_reply_larger_than_the_hard_limit_closes_the_connection() {
     let baseline = server.open_fds();
 
     // Replies below the hard limit are delivered however many are asked
-    // for at once: the connection is paused in time, not closed.
+    // for at once: the connection is paused in time, not closed. These
+    // are the first requests of the connection, 4 MiB of replies, so the
+    // server has not seen yet how long a reply to it is; on a replicated
+    // node none of them is answered before the log has been asked.
     let mut reader = server.connect();
-    if replicated() {
-        // There the size of a reply is only known once one has come back:
-        // the first requests of a connection are all taken, whatever their
-        // replies come to.
-        roundtrip(&mut reader, &[b"GET", &big_key(3)], &bulk(&big_value(3)));
-    }
     let rounds = 500;
     reader
         .write_all(&request(&[b"GET", &big_key(3)]).repeat(rounds))
@@ -502,6 +525,48 @@ fn a_reply_larger_than_the_hard_limit_closes_the_connection() {
     );
     server.wait_for_open_fds(baseline);
     roundtrip(&mut control, &[b"GET", &big_key(0)], &bulk(&big_value(0)));
+}
+
+/// A connection that was paused goes on as soon as its client has read,
+/// also on a replicated node, where its requests are then handed to the
+/// shard at the end of an iteration: the shard has to look at them before
+/// its thread sleeps, not at the next tick of the replication.
+#[test]
+fn a_paused_connection_goes_on_before_the_next_tick() {
+    if !replicated() {
+        return;
+    }
+    // A tick so long that requests which wait for one do not get done.
+    const TICK: Duration = Duration::from_secs(5);
+    let tick = TICK.as_millis().to_string();
+    // Paused at two replies of 8 KiB.
+    let args = [
+        &["--threads", "4", "--output-buffer-limit", "16384"],
+        &["--raft-tick-ms", &tick][..],
+    ]
+    .concat();
+    let Some(server) = Server::start(&args) else {
+        return;
+    };
+    let mut control = server.connect();
+    store_big_values(&mut control);
+
+    // Keys of every shard, so that some are of the thread the connection
+    // is on, whichever that is: 200 requests, taken two at a time.
+    let mut reader = server.connect();
+    let rounds = 200;
+    let requests: Vec<u8> = (0..rounds)
+        .flat_map(|i| request(&[b"GET", &big_key(i % BIG_KEYS)]))
+        .collect();
+    let began = Instant::now();
+    reader.write_all(&requests).unwrap();
+    for i in 0..rounds {
+        expect(&mut reader, &bulk(&big_value(i % BIG_KEYS)));
+    }
+    // If the requests of the connection's own shard waited for a tick
+    // each time the connection goes on, that would be some 25 ticks.
+    let took = began.elapsed();
+    assert!(took < 2 * TICK, "{rounds} replies took {took:?}");
 }
 
 #[test]
