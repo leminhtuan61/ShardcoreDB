@@ -301,8 +301,16 @@ impl NodeStatus {
 
     /// Lets the thread of `shard` say what the members of its group are:
     /// `say` is given what the thread said last, to bring up to date.
+    ///
+    /// The number of changes the shard has been through is said with it,
+    /// and not only at the thread's next tick: a client that has been
+    /// told that a change is made finds it in `INFO` as well.
     pub fn publish_members(&self, shard: u32, say: impl FnOnce(&mut ShardMembers)) {
-        say(&mut self.shard_members(shard));
+        let mut members = self.shard_members(shard);
+        say(&mut members);
+        let slot = &self.slots[shard as usize];
+        slot.members_epoch
+            .store(members.table.epoch(), Ordering::Relaxed);
     }
 
     /// What the thread of `shard` last said of the members of its group.

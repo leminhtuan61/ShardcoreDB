@@ -832,8 +832,9 @@ the first port of its range of peer ports, as in `--peers`.
 
 `+OK` means that the change is made **in every shard of the leader node**: each shard is
 a group of its own, the change is made in the first and the others follow it within a
-few ticks. For `MEMBER REMOVE` it means that the node is a member of no shard there. The
-other nodes apply the change as they apply any entry of the log.
+few ticks. For `MEMBER REMOVE` it means that the node is a member of no shard there.
+`MEMBER LIST` and `INFO` on that node, asked on any connection after the `+OK`, have the
+change. The other nodes apply the change as they apply any entry of the log.
 
 A command that asks for what is the case already answers `+OK` again: it can be sent a
 second time when the reply was lost. If the node stops leading while a command waits,

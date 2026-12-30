@@ -991,6 +991,117 @@ fn an_id_or_ports_that_would_cost_the_cluster_are_refused() {
     cluster.check("a", 20);
 }
 
+/// A client that has its `+OK` and asks at once is told of the change by
+/// `MEMBER LIST` and `INFO`, whichever thread of the node it asks and
+/// whichever thread the command was sent to.
+#[test]
+fn what_a_node_says_after_ok_has_the_change() {
+    let Some(mut cluster) = Cluster::started("said", 4) else {
+        return;
+    };
+    cluster.write("a", 20);
+    let leader = cluster.leader();
+    // A connection to every thread of the node that leads.
+    let mut clients: Vec<Option<Client>> = (0..THREADS).map(|_| None).collect();
+    eventually("no connection to every thread of the node", || {
+        let mut client = Client::new(cluster.addr(leader)).unwrap();
+        let Ok(Reply::Integer(core)) = client.try_call(&["DEBUG", "CORE"]) else {
+            panic!("DEBUG CORE is answered with an integer");
+        };
+        clients[core as usize].get_or_insert(client);
+        clients.iter().all(Option::is_some)
+    });
+    let mut clients: Vec<Client> = clients.into_iter().flatten().collect();
+    let mut both = request(&[&b"MEMBER"[..], b"LIST"]);
+    both.extend(request(&[&b"INFO"[..], b"replication"]));
+    // Sends `args` on the connection of thread `through` until it is
+    // taken, and returns what every thread says right after the `+OK`.
+    let mut said = |through: usize, args: &[&str]| -> Vec<(List, String)> {
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            match clients[through].try_call(args) {
+                Ok(Reply::Simple(_)) => break,
+                Ok(Reply::Error(error)) if error.contains("is not caught up") => {
+                    assert!(Instant::now() < deadline, "{error}");
+                    thread::sleep(Duration::from_millis(50));
+                }
+                other => panic!("{args:?}: {other:?}"),
+            }
+        }
+        // Asked of every thread before any of the answers is read.
+        for client in &mut clients {
+            client.stream.write_all(&both).unwrap();
+        }
+        let answers = |client: &mut Client| match (client.reply(), client.reply()) {
+            (Ok(Reply::Array(lines)), Ok(Reply::Bulk(Some(info)))) => (List::parse(&lines), info),
+            other => panic!("{other:?}"),
+        };
+        clients.iter_mut().map(answers).collect()
+    };
+    let has = |info: &str, line: &str| info.lines().any(|found| found == line);
+    let epochs = |info: &str, epoch: u64| {
+        let of_shard = format!(",members_epoch={epoch}");
+        has(info, &format!("members_epoch:{epoch}"))
+            && info
+                .lines()
+                .filter(|line| line.ends_with(&of_shard))
+                .count()
+                == THREADS
+    };
+
+    let address = cluster.address(4);
+    for (thread, (list, info)) in said(1, &["MEMBER", "ADD", "4", &address])
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            (list.epoch, list.with_role("learner")),
+            (1, vec![4]),
+            "thread {thread}"
+        );
+        assert!(
+            epochs(info, 1) && has(info, "cluster_learners:1"),
+            "thread {thread}: {info}"
+        );
+        assert!(info.contains("\r\nmember_4:"), "thread {thread}: {info}");
+    }
+    assert!(cluster.start(4, Start::Join));
+    cluster.learning(4);
+    for (thread, (list, info)) in said(0, &["MEMBER", "PROMOTE", "4"]).iter().enumerate() {
+        assert_eq!(
+            (list.epoch, list.with_role("voter")),
+            (2, vec![1, 2, 3, 4]),
+            "thread {thread}"
+        );
+        assert!(epochs(info, 2), "thread {thread}: {info}");
+        assert!(
+            has(info, "cluster_voters:4") && has(info, "cluster_learners:0"),
+            "thread {thread}: {info}"
+        );
+    }
+    let gone = (1..=3).find(|node| *node != leader).unwrap();
+    let rest: Vec<u64> = (1..=4).filter(|node| *node != gone).collect();
+    let id = gone.to_string();
+    for (thread, (list, info)) in said(1, &["MEMBER", "REMOVE", &id]).iter().enumerate() {
+        assert_eq!(
+            (list.epoch, list.with_role("voter")),
+            (3, rest.clone()),
+            "thread {thread}"
+        );
+        assert_eq!(list.get(gone), None, "thread {thread}");
+        assert!(
+            epochs(info, 3) && has(info, "cluster_voters:3"),
+            "thread {thread}: {info}"
+        );
+        assert!(
+            !info.contains(&format!("\r\nmember_{gone}:")),
+            "thread {thread}: {info}"
+        );
+    }
+    cluster.stopped_as_removed(gone);
+    cluster.check("a", 20);
+}
+
 /// Commands on keys and on the members in one write are answered in the
 /// order they came in, the replies behind a change that waits after it,
 /// and a read of a key sees the write before it.

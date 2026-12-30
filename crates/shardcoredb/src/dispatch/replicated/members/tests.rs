@@ -459,6 +459,27 @@ struct Node {
     queue: ReplyQueue,
     /// Per thread: the last question to the members it has passed on.
     asked: Vec<u64>,
+    /// What the node said of its members at the moment each `+OK`
+    /// reached the connection: the lines of `MEMBER LIST`, and `INFO`.
+    at_ok: Vec<(Vec<String>, String)>,
+}
+
+/// Completes a reply slot of the connection, and keeps what the node
+/// says of its members if the reply is `+OK`.
+fn complete(
+    queue: &mut ReplyQueue,
+    status: &NodeStatus,
+    at_ok: &mut Vec<(Vec<String>, String)>,
+    ticket: Ticket,
+    body: Body<'_>,
+) {
+    assert_eq!(ticket.conn, CONN);
+    if matches!(&body, Body::Bytes(reply) if *reply == OK.as_bytes()) {
+        let mut info = String::new();
+        status.info_section(&mut info);
+        at_ok.push((status.member_lines(), info));
+    }
+    queue.complete(ticket.slot, body);
 }
 
 impl Node {
@@ -479,6 +500,7 @@ impl Node {
             status,
             queue: ReplyQueue::new(),
             asked: vec![0; shards],
+            at_ok: Vec::new(),
         };
         for _ in 0..2000 {
             if node.status.view.report().shards_served as usize == shards {
@@ -495,11 +517,10 @@ impl Node {
     fn finish(&mut self, thread: usize) {
         let dispatcher = &mut self.threads[thread];
         let mut out = Output::new();
-        let queue = &mut self.queue;
+        let (queue, status, at_ok) = (&mut self.queue, &*self.status, &mut self.at_ok);
         dispatcher
             .finish_iteration(NOW_MS, &mut out, |ticket, body| {
-                assert_eq!(ticket.conn, CONN);
-                queue.complete(ticket.slot, body);
+                complete(queue, status, at_ok, ticket, body);
             })
             .unwrap();
         let (segment, end) = (out.wal_segment, out.wal_end());
@@ -523,10 +544,9 @@ impl Node {
     /// Hands what thread `from` has for thread `to` over.
     fn pass(&mut self, from: usize, to: usize) {
         let mut batch = std::mem::take(self.threads[from].outgoing_mut(to));
-        let queue = &mut self.queue;
+        let (queue, status, at_ok) = (&mut self.queue, &*self.status, &mut self.at_ok);
         self.threads[to].receive(from, &mut batch, |ticket, body| {
-            assert_eq!(ticket.conn, CONN);
-            queue.complete(ticket.slot, body);
+            complete(queue, status, at_ok, ticket, body);
         });
     }
 
@@ -573,6 +593,39 @@ impl Node {
             self.round();
         }
         panic!("{argv:?} is not answered");
+    }
+
+    /// The number of changes the node had made by each `+OK` since the
+    /// last call, as the client would have read it right then; what
+    /// `MEMBER LIST` and `INFO` said at that moment was of every shard.
+    fn epochs_at_ok(&mut self) -> Vec<u64> {
+        let shards = self.threads.len();
+        let epoch = |(lines, info): (Vec<String>, String)| {
+            let epoch = lines[0].split(' ').next().unwrap().to_owned();
+            let all = format!(" shards={shards}/{shards} ");
+            for line in &lines[1..] {
+                assert!(line.contains(&all), "{lines:?}");
+            }
+            let epoch = epoch.strip_prefix("epoch=").expect(&lines[0]);
+            assert!(
+                info.contains(&format!("\r\nmembers_epoch:{epoch}\r\n")),
+                "{info}"
+            );
+            let of_shard = format!(",members_epoch={epoch}\r\n");
+            assert_eq!(info.matches(&of_shard).count(), shards, "{info}");
+            let learner = |line: &&String| line.contains(" role=learner ");
+            let learners = lines[1..].iter().filter(learner).count();
+            let counts = format!(
+                "\r\ncluster_voters:{}\r\ncluster_learners:{learners}\r\n",
+                lines.len() - 1 - learners
+            );
+            assert!(info.contains(&counts), "{info}");
+            epoch.parse().unwrap()
+        };
+        std::mem::take(&mut self.at_ok)
+            .into_iter()
+            .map(epoch)
+            .collect()
     }
 
     fn table(&self, thread: usize) -> &MemberTable {
@@ -693,6 +746,8 @@ fn a_change_is_answered_when_every_shard_of_the_node_has_it() {
         )
         .expect(&replies);
     let rest = rest.strip_prefix(OK).expect(&replies);
+    // At either `+OK`, every thread had said that it has the change.
+    assert_eq!(node.epochs_at_ok(), [1, 1]);
     // The list is what the threads had said when it was asked for.
     assert!(
         rest.contains("id=2 addr=10.0.0.2:7000 role=learner shards=1/3 "),
@@ -714,6 +769,7 @@ fn a_change_is_answered_when_every_shard_of_the_node_has_it() {
         assert_eq!(node.table(thread).epoch(), 2, "shard {thread}");
     }
     assert_eq!(node.call(2, &["MEMBER", "REMOVE", "2"]), OK);
+    assert_eq!(node.epochs_at_ok(), [2, 2]);
 }
 
 /// The dispatcher of the first shard of node `id` of a cluster of three,

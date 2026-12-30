@@ -265,6 +265,27 @@ pub fn describe(
     (members.figures).extend(replica.members().members().iter().map(figures));
 }
 
+/// Says what the first shard of the node has of its members, and with it
+/// what the node says of the cluster, before a client is told that a
+/// change is made: the thread of the first shard says both by itself when
+/// it next looks, which is after the reply is on its way. `MEMBER LIST`
+/// and `INFO` on any thread of the node, asked after the `+OK`, then have
+/// the change; the other shards have said theirs, or there would be no
+/// `+OK`.
+fn say_first(replica: &Replica, node: &NodeStatus) {
+    node.set_members(replica.members());
+    let asked = node.members_asked();
+    node.publish_members(FIRST, |members| {
+        // The connections are the thread's to know: as it said last.
+        let before = std::mem::take(&mut members.figures);
+        let connected = |id: u64| {
+            let was = |figures: &MemberFigures| figures.id == id && figures.connected;
+            before.iter().any(was)
+        };
+        describe(replica, members, asked, connected);
+    });
+}
+
 /// Has the group of a shard ask its members to answer now, if a `MEMBER`
 /// command has asked for that since the thread last looked
 /// ([`NodeStatus::ask_members`]); `seen` is what the thread has passed on
@@ -607,6 +628,7 @@ impl Replicated {
                     place("member-applied");
                 }
                 if 1 + node.shards_with(table, FIRST) == node.shards() as usize {
+                    say_first(&self.replica, &node);
                     ended(
                         waiter.from,
                         waiter.ticket,
@@ -657,6 +679,7 @@ impl Replicated {
         let with = shards.iter().filter(|shard| shard.table == table).count();
         if fit == Fit::Done {
             if with == shards.len() {
+                say_first(replica, node);
                 encode::simple_string(&mut out, "OK");
                 return Step::Reply(out);
             }
