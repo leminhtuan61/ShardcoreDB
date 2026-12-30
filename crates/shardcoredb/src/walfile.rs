@@ -118,7 +118,7 @@ use std::path::{Path, PathBuf};
 use io_uring::squeue;
 use shardcoredb_replication::shard::{OpenError, Output, Start};
 use shardcoredb_replication::wal::{
-    Identity, Invalid, Replay, ReplayError, Scanner, SegmentHeader, Stop,
+    Identity, Invalid, Replay, ReplayError, Scanner, SegmentHeader, Stop, written_len,
 };
 
 use crate::filejob::{Finished, Job, Step, c_name};
@@ -401,10 +401,7 @@ impl WalFile {
         for &first_index in &found {
             let file = path.join(segment_name(first_index));
             let bytes = fs::read(&file).map_err(io_error(&file))?;
-            let used = bytes
-                .iter()
-                .rposition(|&byte| byte != 0)
-                .map_or(0, |last| last as u64 + 1);
+            let used = written_len(&bytes) as u64;
             if found.len() == 1 && used == 0 {
                 // Created, and its header never synced: there is no log.
                 fs::remove_file(&file).map_err(io_error(&file))?;

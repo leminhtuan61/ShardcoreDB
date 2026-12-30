@@ -256,6 +256,8 @@ pub struct ShardLog {
     wanted: Cell<u64>,
     /// See [`name_committed`](Self::name_committed).
     name_committed: Cell<bool>,
+    /// See [`hold_sends`](Self::hold_sends).
+    hold_sends: Cell<bool>,
 }
 
 impl ShardLog {
@@ -286,6 +288,7 @@ impl ShardLog {
             snapshot: None,
             wanted: Cell::new(0),
             name_committed: Cell::new(false),
+            hold_sends: Cell::new(false),
         }
     }
 
@@ -671,6 +674,19 @@ impl ShardLog {
         self.name_committed.set(on);
     }
 
+    /// While `on`, the protocol gets no entries to send to another member:
+    /// [`Storage::entries`] answers a request for them with "temporarily
+    /// unavailable", which makes the protocol send nothing where it would
+    /// have sent them, and leaves everything else as it is. Entries for any
+    /// other purpose are handed out as always.
+    ///
+    /// For a step of the protocol that would send a member entries it was
+    /// sent a moment ago; see *A member that is behind* in
+    /// [`group`](crate::group).
+    pub(crate) fn hold_sends(&self, on: bool) {
+        self.hold_sends.set(on);
+    }
+
     /// The index to [`compact`](Self::compact) to after a snapshot that
     /// ends at `index`, if the entries before the snapshot's end are kept
     /// until they add up to `bytes` of payload: with them a member that is
@@ -775,8 +791,12 @@ impl Storage for ShardLog {
         low: u64,
         high: u64,
         max_size: impl Into<Option<u64>>,
-        _context: GetEntriesContext,
+        context: GetEntriesContext,
     ) -> raft::Result<Vec<Entry>> {
+        // Only a request for entries to send may be answered this way.
+        if self.hold_sends.get() && context.can_async() {
+            return Err(StorageError::LogTemporarilyUnavailable.into());
+        }
         if low < self.first_index() {
             return Err(StorageError::Compacted.into());
         }
@@ -1414,6 +1434,18 @@ mod tests {
         let named = log.entries(1, 4, None, context()).unwrap();
         assert_eq!(named, [entry(3, 1, b"")]);
         log.name_committed(false);
+        // While sends are held, entries to send are not handed out, and
+        // entries for anything else are.
+        log.hold_sends(true);
+        let to_send = log.entries(1, 5, None, GetEntriesContext::empty(true));
+        assert!(matches!(
+            to_send,
+            Err(Error::Store(StorageError::LogTemporarilyUnavailable))
+        ));
+        assert_eq!(log.entries(1, 5, None, context()).unwrap(), entries);
+        log.hold_sends(false);
+        let to_send = log.entries(1, 5, None, GetEntriesContext::empty(true));
+        assert_eq!(to_send.unwrap(), entries);
 
         // A restart finds the same, from the records as they were written
         // and from those written anew behind a snapshot.
