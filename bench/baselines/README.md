@@ -10,6 +10,16 @@ Runs recorded before the project was renamed to ShardcoreDB name the server `ove
 their recorded files (target names, image names, directory names); the READMEs call it
 `shardcoredb`.
 
+## 2026-12-30-docker-desktop-write-cost
+
+The replicated write path before and after a write is copied and parsed less often:
+replication off, one replicated node and three nodes (`get` and `set`, pipeline 1 and 16,
+1 server thread, 3 to 6 runs per side), and profiles of a leader and a follower on both
+sides as time per operation: the source of
+[`docs/benchmarks.md`](../../docs/benchmarks.md#the-replicated-write-path-2026-12-30). One
+CSV file with the rows of all 48 invocations; its README gives the commands, the
+conditions and what each file holds.
+
 ## 2026-12-30-docker-desktop-cluster
 
 Three replicated nodes against one replicated node and against replication off (`get`,

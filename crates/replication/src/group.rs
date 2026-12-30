@@ -69,6 +69,8 @@
 
 use std::collections::VecDeque;
 
+use bytes::Bytes;
+
 use raft::eraftpb::{HardState as RaftHardState, MessageType};
 use raft::{RawNode, ReadOnlyOption, SnapshotStatus, StateRole};
 
@@ -164,8 +166,9 @@ pub struct Committed {
     /// The term in which the entry was proposed.
     pub term: u64,
     /// What was proposed. Empty for the entry a new leader begins its term
-    /// with; there is nothing to apply then, but the index counts.
-    pub data: Vec<u8>,
+    /// with; there is nothing to apply then, but the index counts. The
+    /// bytes are those the log holds, shared and not copied.
+    pub data: Bytes,
 }
 
 /// The answer to a [`Group::read_index`].
@@ -751,7 +754,9 @@ impl Group {
             log.install_snapshot(wal, out, mark);
             snapshot = Some(mark);
         }
-        log.append(wal, out, ready.entries());
+        // The protocol has its own copy of the entries until they are
+        // persisted; this one is the log's to keep.
+        log.append(wal, out, ready.take_entries());
         if let Some(hard_state) = ready.hs() {
             log.set_hard_state(wal, out, from_raft(hard_state));
             let voted = (hard_state.term, hard_state.vote);
@@ -780,7 +785,7 @@ impl Group {
                 .map(|entry| Committed {
                     index: entry.index,
                     term: entry.term,
-                    data: entry.data,
+                    data: entry.data.into(),
                 })
                 .collect(),
             committed_to,

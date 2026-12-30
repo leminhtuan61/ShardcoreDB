@@ -559,7 +559,7 @@ wait_leader() {
       info="$(resp "$(port_of "$service")" "INFO replication")"
       if echo "$info" | grep -q '^role:master$' \
         && echo "$info" | grep -q "^shards_served:$SHARDCOREDB_THREADS\$" \
-        && [ "$(echo "$info" | grep -c '^shard_[0-9]*:role=leader,serving=1,.*,peers_connected=2$')" = "$SHARDCOREDB_THREADS" ]; then
+        && [ "$(echo "$info" | grep -c '^shard_[0-9]*:role=leader,serving=1,.*,peers_connected=2\(,\|$\)')" = "$SHARDCOREDB_THREADS" ]; then
         LEADER_SERVICE="$service"
         return 0
       fi

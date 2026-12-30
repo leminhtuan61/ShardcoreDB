@@ -116,6 +116,8 @@
 
 use std::collections::VecDeque;
 
+use bytes::Bytes;
+
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 /// The version of the format this code writes and reads.
@@ -963,8 +965,9 @@ pub struct StoredEntry {
     pub term: u64,
     /// The kind of entry; see [`EntryRef::kind`].
     pub kind: u8,
-    /// The payload of the entry.
-    pub data: Vec<u8>,
+    /// The payload of the entry. Shared, not copied, with whoever is
+    /// handed the entry to apply it.
+    pub data: Bytes,
 }
 
 /// What the records of a log add up to: the latest hard state, the latest
@@ -1106,7 +1109,7 @@ impl LogState {
                 self.entries.extend(run.entries().map(|entry| StoredEntry {
                     term: entry.term,
                     kind: entry.kind,
-                    data: entry.data.to_vec(),
+                    data: Bytes::copy_from_slice(entry.data),
                 }));
             }
         }

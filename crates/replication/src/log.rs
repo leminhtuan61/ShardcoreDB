@@ -285,7 +285,7 @@ impl ShardLog {
     /// behind the entries held, or are not plain entries (see
     /// [`plain_entry`]). The consensus protocol never appends such entries
     /// from messages that passed [`Group::step`](crate::group::Group::step).
-    pub fn append(&mut self, wal: &mut RecordWriter, out: &mut Vec<u8>, entries: &[Entry]) {
+    pub fn append(&mut self, wal: &mut RecordWriter, out: &mut Vec<u8>, entries: Vec<Entry>) {
         let Some(first) = entries.first() else {
             return;
         };
@@ -311,11 +311,14 @@ impl ShardLog {
         );
         self.entries
             .truncate((first.index - self.first_index()) as usize);
-        self.entries.extend(entries.iter().map(|entry| StoredEntry {
-            term: entry.term,
-            kind: KIND_NORMAL,
-            data: entry.data.to_vec(),
-        }));
+        // The payloads are moved, not copied: the log keeps the very
+        // allocation the protocol handed over.
+        self.entries
+            .extend(entries.into_iter().map(|entry| StoredEntry {
+                term: entry.term,
+                kind: KIND_NORMAL,
+                data: entry.data.into(),
+            }));
     }
 
     /// Records that the shard's contents were replaced by a snapshot that
@@ -496,7 +499,7 @@ impl Storage for ShardLog {
             entries.push(Entry {
                 term: stored.term,
                 index,
-                data: stored.data.clone(),
+                data: stored.data.to_vec(),
                 ..Default::default()
             });
             // An entry is longer than its payload, so once the payloads
@@ -638,9 +641,9 @@ mod tests {
         log.append(
             &mut wal,
             &mut bytes,
-            &[entry(1, 1, b"a"), entry(2, 1, b"b"), entry(3, 1, b"c")],
+            vec![entry(1, 1, b"a"), entry(2, 1, b"b"), entry(3, 1, b"c")],
         );
-        log.append(&mut wal, &mut bytes, &[]);
+        log.append(&mut wal, &mut bytes, vec![]);
         assert_eq!(log.last_index(), 3);
         let read = log.entries(1, 4, None, context()).unwrap();
         assert_eq!(
@@ -650,7 +653,7 @@ mod tests {
         assert_eq!(log.entries(2, 3, None, context()).unwrap().len(), 1);
         assert!(log.entries(2, 2, None, context()).unwrap().is_empty());
 
-        log.append(&mut wal, &mut bytes, &[entry(2, 2, b"x")]);
+        log.append(&mut wal, &mut bytes, vec![entry(2, 2, b"x")]);
         assert_eq!(log.last_index(), 2);
         assert_eq!(Storage::term(&log, 2).unwrap(), 2);
         assert_eq!(
@@ -668,7 +671,7 @@ mod tests {
         let (mut bytes, mut wal) = segment();
         let mut log = ShardLog::new(&[1]);
         let entries: Vec<Entry> = (1..=10).map(|i| entry(i, 1, &[7; 100])).collect();
-        log.append(&mut wal, &mut bytes, &entries);
+        log.append(&mut wal, &mut bytes, entries.clone());
         let all = log.entries(1, 11, None, context()).unwrap();
         assert_eq!(all.len(), 10);
         let one = u64::from(raft::util::entry_approximate_size(&all[0]) as u32);
@@ -685,7 +688,7 @@ mod tests {
     fn entries_beyond_the_end_are_a_bug_of_the_caller() {
         let (mut bytes, mut wal) = segment();
         let mut log = ShardLog::new(&[1]);
-        log.append(&mut wal, &mut bytes, &[entry(1, 1, b"a")]);
+        log.append(&mut wal, &mut bytes, vec![entry(1, 1, b"a")]);
         let _ = log.entries(1, 3, None, context());
     }
 
@@ -694,7 +697,7 @@ mod tests {
     fn a_gap_is_not_appended() {
         let (mut bytes, mut wal) = segment();
         let mut log = ShardLog::new(&[1]);
-        log.append(&mut wal, &mut bytes, &[entry(2, 1, b"a")]);
+        log.append(&mut wal, &mut bytes, vec![entry(2, 1, b"a")]);
     }
 
     #[test]
@@ -704,7 +707,7 @@ mod tests {
         let mut log = ShardLog::new(&[1]);
         let mut with_context = entry(1, 1, b"a");
         with_context.context = b"c".to_vec();
-        log.append(&mut wal, &mut bytes, &[with_context]);
+        log.append(&mut wal, &mut bytes, vec![with_context]);
     }
 
     #[test]
@@ -712,7 +715,7 @@ mod tests {
         let (mut bytes, mut wal) = segment();
         let mut log = ShardLog::new(&[1]);
         let entries: Vec<Entry> = (1..=5).map(|i| entry(i, i, b"d")).collect();
-        log.append(&mut wal, &mut bytes, &entries);
+        log.append(&mut wal, &mut bytes, entries.clone());
         log.set_hard_state(
             &mut wal,
             &mut bytes,
@@ -765,7 +768,7 @@ mod tests {
         let (mut bytes, mut wal) = segment();
         let mut log = ShardLog::new(&[1, 2]);
         let entries: Vec<Entry> = (1..=4).map(|i| entry(i, 1, b"data")).collect();
-        log.append(&mut wal, &mut bytes, &entries);
+        log.append(&mut wal, &mut bytes, entries.clone());
         let hard_state = HardState {
             term: 1,
             vote: 1,
@@ -807,7 +810,7 @@ mod tests {
         let (mut bytes, mut wal) = segment();
         let mut log = ShardLog::new(&[1]);
         let entries: Vec<Entry> = (1..=6).map(|i| entry(i, 1, b"0123456789")).collect();
-        log.append(&mut wal, &mut bytes, &entries);
+        log.append(&mut wal, &mut bytes, entries.clone());
         assert_eq!(log.keep_before(5, 0), 5);
         assert_eq!(log.keep_before(5, 1), 4);
         assert_eq!(log.keep_before(5, 10), 4);
@@ -821,7 +824,7 @@ mod tests {
     fn an_entry_that_no_snapshot_holds_is_not_compacted() {
         let (mut bytes, mut wal) = segment();
         let mut log = ShardLog::new(&[1]);
-        log.append(&mut wal, &mut bytes, &[entry(1, 1, b"a")]);
+        log.append(&mut wal, &mut bytes, vec![entry(1, 1, b"a")]);
         let hard_state = HardState {
             term: 1,
             vote: 1,
@@ -836,7 +839,7 @@ mod tests {
     fn an_uncommitted_entry_is_not_compacted() {
         let (mut bytes, mut wal) = segment();
         let mut log = ShardLog::new(&[1]);
-        log.append(&mut wal, &mut bytes, &[entry(1, 1, b"a")]);
+        log.append(&mut wal, &mut bytes, vec![entry(1, 1, b"a")]);
         log.compact(1);
     }
 
@@ -847,7 +850,7 @@ mod tests {
         log.append(
             &mut wal,
             &mut bytes,
-            &[entry(1, 1, b"a"), entry(2, 1, b"b")],
+            vec![entry(1, 1, b"a"), entry(2, 1, b"b")],
         );
         let mark = SnapshotMark { index: 9, term: 3 };
         log.install_snapshot(&mut wal, &mut bytes, mark);
@@ -855,7 +858,7 @@ mod tests {
         assert_eq!(log.first_index(), 10);
         assert_eq!(log.last_index(), 9);
         assert_eq!(log.hard_state().commit, 9);
-        log.append(&mut wal, &mut bytes, &[entry(10, 3, b"c")]);
+        log.append(&mut wal, &mut bytes, vec![entry(10, 3, b"c")]);
 
         let state = replay(&bytes);
         let recovered = ShardLog::recover(&[1, 2], &state, mark).unwrap();

@@ -111,7 +111,7 @@ impl Model {
         );
         let held: Vec<(u64, ModelEntry)> = state
             .entries()
-            .map(|(index, entry)| (index, (entry.term, entry.kind, entry.data.clone())))
+            .map(|(index, entry)| (index, (entry.term, entry.kind, entry.data.to_vec())))
             .collect();
         let expected: Vec<(u64, ModelEntry)> =
             (self.first..).zip(self.entries.iter().cloned()).collect();
@@ -382,7 +382,7 @@ fn a_log_reads_back_as_written() {
     assert_eq!(state.snapshot(), Some(SnapshotMark { index: 8, term: 2 }));
     assert_eq!(state.first_index(), Some(9));
     assert_eq!(state.last_index(), Some(10));
-    assert_eq!(state.entry(9).unwrap().data, b"after the snapshot");
+    assert_eq!(&state.entry(9).unwrap().data[..], b"after the snapshot");
     assert_eq!(state.entry(8), None);
 }
 
@@ -393,7 +393,7 @@ fn a_run_replaces_the_entries_from_its_first_index_on() {
     let entries: Vec<_> = replay
         .state()
         .entries()
-        .map(|(index, entry)| (index, entry.term, entry.kind, entry.data.as_slice()))
+        .map(|(index, entry)| (index, entry.term, entry.kind, &entry.data[..]))
         .collect();
     assert_eq!(
         entries,
@@ -972,8 +972,8 @@ fn writing_goes_on_behind_the_last_valid_record() {
     let state_read = replay.into_state();
     assert_eq!(state_read.hard_state(), Some(state));
     assert_eq!(state_read.last_index(), Some(4));
-    assert_eq!(state_read.entry(4).unwrap().data, b"d");
-    assert_eq!(state_read.entry(3).unwrap().data, b"conf");
+    assert_eq!(&state_read.entry(4).unwrap().data[..], b"d");
+    assert_eq!(&state_read.entry(3).unwrap().data[..], b"conf");
 }
 
 #[test]
