@@ -1730,7 +1730,7 @@ impl Node {
             self.shard.wal_failed();
         }
         self.shard.finish(self.now_ms, &mut self.out).unwrap();
-        self.links.route(&mut self.out);
+        self.links.route(&mut self.out, &self.shard);
         busy |= !self.out.is_empty();
         let taken = self.disk.wal.output(&self.out, true);
         assert_eq!(taken.is_err(), self.disk.wal.failed().is_some());

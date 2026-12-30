@@ -213,7 +213,7 @@ impl Side {
             }
         }
         self.refused.append(&mut out.rejected);
-        self.links.route(&mut out);
+        self.links.route(&mut out, &self.shard);
         self.peers.send(&mut self.ring, &mut out.sends).unwrap();
         let from = self.events.len();
         self.events.extend(self.peers.events());
@@ -260,7 +260,7 @@ impl Side {
     fn send_frames(&mut self, node: u64, frames: Vec<u8>) {
         let mut out = Output::<u32>::new();
         out.frames.push((node, frames));
-        self.links.route(&mut out);
+        self.links.route(&mut out, &self.shard);
         self.peers.send(&mut self.ring, &mut out.sends).unwrap();
     }
 
@@ -785,6 +785,8 @@ fn a_peer_that_does_not_read_is_sent_a_bounded_amount() {
         loop {
             match inbound.next_event().unwrap() {
                 Some(Wire::Hello(hello)) => assert_eq!(hello.node, 1),
+                // The members, which a node says after its hello.
+                Some(Wire::Frame(frame)) if frame.kind == FrameKind::Members => {}
                 Some(Wire::Frame(frame)) => {
                     assert_eq!(frame.payload.len(), FRAME);
                     let id = frame.payload.first_chunk::<8>().unwrap();
