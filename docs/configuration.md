@@ -247,10 +247,18 @@ What is missing for now, each refused or said rather than done halfway:
   answered `-TRYAGAIN` instead of being made to wait.
 - A request longer than about 3.9 MiB is answered with an error: a log entry has to fit
   into a message to another node.
-- Replies are not held back for the rest of their pipeline, and the first requests of a
-  new connection are all taken before the size of their replies is known: the
-  [soft limit](architecture.md#clients-that-do-not-read) pauses such a connection only once replies have come
-  back, and the hard limit still closes it.
+- Replies are not held back for the rest of their pipeline.
+- The [output buffer limits](architecture.md#clients-that-do-not-read) hold as on a server
+  that is not replicated, although no command on a key is answered before the log has
+  been asked, and one turn of the log lets every command run that a connection has sent.
+  A new connection gets one such command through at first, and twice as many with every
+  reply that turns out to be short, until the server has seen how long its replies are (a
+  few turns of the log for the first pipeline of a connection); and a connection is given
+  up as soon as what it holds is above the hard limit, between two replies of the same
+  turn. Since every command on a key waits here, what [limitations](limitations.md) says
+  of results of other threads holds for all of them: a connection that goes from short
+  replies to long ones within one pipeline can be above the soft limit by the replies
+  then waited for (1024 at most), and is closed if that takes it above the hard limit.
 
 ### A cluster of nodes
 

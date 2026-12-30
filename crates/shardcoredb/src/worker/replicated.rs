@@ -362,7 +362,6 @@ use crate::info::unix_time_ms;
 use crate::peer::{self, Event, Peers, Why};
 use crate::persist::replicated::Refused;
 use crate::persist::{Shard, SnapshotDir, WAL_USER_DATA};
-use crate::replies::MIN_RESULT_ESTIMATE;
 use crate::server::StartError;
 use crate::shardsnap::{Mark, recover_engine, shard_dir_name};
 use crate::snapshot::{
@@ -1042,11 +1041,13 @@ impl Worker {
         // connection: holding them back for each other would only add a
         // wake-up per millisecond.
         self.hold_ms = 0;
-        // Nearly every result of a connection now waits for the log. If a
-        // new connection were charged the soft limit for each, as on a
-        // server that executes most commands at once, it would get one
-        // request through per commit until enough results were in.
-        self.result_estimate = MIN_RESULT_ESTIMATE;
+        // Nearly every result of a connection now waits for the log. A
+        // new connection is charged the soft limit for each, as on a
+        // server that executes most commands at once, or its first
+        // pipeline would have all its replies made before any of them
+        // counts. It is let off sooner, so that it does not get one
+        // request through per commit for long.
+        self.quick_estimate = true;
 
         if alone {
             self.elect_alone(settings)
@@ -1453,6 +1454,7 @@ impl Worker {
     /// queues what the member wants in its log.
     pub(super) fn end_replicated(&mut self) -> io::Result<()> {
         let now_ms = self.now_ms;
+        self.fed_late = false;
         let Self {
             id,
             dispatcher,
@@ -1460,6 +1462,7 @@ impl Worker {
             dirty,
             replication,
             state,
+            limits,
             ..
         } = self;
         let Some(replication) = replication.as_deref_mut() else {
@@ -1481,6 +1484,13 @@ impl Worker {
                     return;
                 };
                 conn.replies.complete(ticket.slot, body);
+                // One commit can release every command a connection has
+                // sent: the hard limit holds between two of their
+                // replies, not only once all of them are there.
+                conn.give_up_over(limits, state);
+                if conn.dead {
+                    conn.replies.abandon();
+                }
                 if !conn.dirty {
                     conn.dirty = true;
                     dirty.push(ticket.conn);
@@ -1730,12 +1740,15 @@ impl Worker {
     }
 
     /// `true` if the loop must not sleep before its next iteration: the
-    /// member has more committed entries to hand out, or the log of the
+    /// member has more committed entries to hand out, a connection that
+    /// had been paused handed it requests after it was last asked what
+    /// there is to do (they would wait for the next tick), or the log of the
     /// shard has a request to submit or has failed. A completion of the
     /// log can be reaped in the middle of an iteration, after the place
     /// where the next request is started.
     pub(super) fn replicated_wants_loop(&self) -> bool {
         self.wants_finish()
+            || self.fed_late
             || self
                 .dispatcher
                 .store()

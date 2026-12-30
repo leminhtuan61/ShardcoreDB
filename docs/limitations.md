@@ -99,7 +99,9 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   connection; raise the limit to read values or `MGET` results of that size.
 - The size of a result produced by another thread is only known when it arrives, so a
   connection that switches from small to large values within one pipeline can exceed the
-  output buffer limit by the results then outstanding (at most 1024).
+  output buffer limit by the results then outstanding (at most 1024). On a replicated
+  node that is so for every command on a key, also of the connection's own thread: none
+  is answered before the log has been asked.
 - There are no idle timeouts: a paused connection whose client never reads stays open,
   holding at most its pending output.
 - Shutdown is not graceful: on `SIGINT`/`SIGTERM` requests in progress are abandoned and
