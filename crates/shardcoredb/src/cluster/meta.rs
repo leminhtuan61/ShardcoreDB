@@ -378,10 +378,7 @@ impl Claim {
             }
             // A file of an earlier version is brought forward.
             Some(version) if version != META_VERSION => {
-                self.meta
-                    .write_temporary(dir)
-                    .map_err(io("write", META_TMP_NAME))?;
-                publish(dir).map_err(io("put in place", META_NAME))?;
+                self.meta.write(dir).map_err(io("write anew", META_NAME))?;
             }
             Some(_) => {}
         }
@@ -791,8 +788,8 @@ impl NodeMeta {
     /// Writes the file anew in `dir`, where there is one: under its
     /// temporary name, synced, renamed over the file, and the directory
     /// synced. The file is the old one or the new one whenever the server
-    /// goes down. For the members of today, after a change of them; one
-    /// call at a time.
+    /// goes down. For the members of today, after a change of them, and
+    /// for a file of an earlier version at the start; one call at a time.
     pub fn write(&self, dir: &Path) -> io::Result<()> {
         crate::cluster::place("meta-write");
         self.write_temporary(dir)?;
