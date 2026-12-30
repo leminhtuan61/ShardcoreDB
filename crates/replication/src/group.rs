@@ -1206,6 +1206,23 @@ impl Group {
         self.draw_timeout();
     }
 
+    /// What this member answers a heartbeat of `to` with, without a
+    /// heartbeat: it tells the leader of this member's term that the
+    /// member is there, and nothing else. It confirms no read, which only
+    /// the answer to the heartbeat of that read does. For a member that
+    /// cannot take the heartbeats for a while; see
+    /// [`Shard::snapshot_waits`](crate::shard::Shard::snapshot_waits).
+    pub fn here(&self, to: u64) -> Message {
+        let raft = &self.raw.raft;
+        let mut message = Message::default();
+        message.set_msg_type(MessageType::MsgHeartbeatResponse);
+        message.from = raft.id;
+        message.to = to;
+        message.term = raft.term;
+        message.commit = raft.raft_log.committed;
+        message
+    }
+
     /// As the leader, asks `to` to take leadership over. Proposals are
     /// dropped until that has happened or an election timeout has passed.
     pub fn transfer_leader(&mut self, to: u64) {

@@ -866,6 +866,12 @@ impl Worker {
         // counts its timeouts in them, and so does the transport.
         while now >= replication.next_tick {
             replica.tick(&replication.status.view);
+            // The thread takes nothing from the other nodes while it has
+            // more of a snapshot than it has loaded: the member answers
+            // for the heartbeats it does not see meanwhile.
+            if replication.transfers.congested() {
+                replica.snapshot_waits();
+            }
             if let Some(peers) = &mut replication.peers {
                 peers.tick(store, &mut replication.links)?;
             }

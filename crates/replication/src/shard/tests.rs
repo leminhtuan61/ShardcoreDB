@@ -1535,6 +1535,106 @@ fn a_transfer_that_ends_early_is_begun_again() {
     assert_eq!(host.shard(0).stats().loads_done, 1);
 }
 
+/// A member whose owner takes no frames for a while, because it loads
+/// what it has of a snapshot, says so at every tick. Then the leader that
+/// needs it for a majority keeps its place and the transfer goes on where
+/// it was; without, the leader gives up its place and the member what it
+/// has of the snapshot, and nothing is left of the transfer.
+#[test]
+fn a_member_that_loads_slowly_keeps_its_leader_and_its_snapshot() {
+    for says in [true, false] {
+        let (mut cluster, leader, behind) = one_behind();
+        let third = (1..=3).find(|&id| id != leader && id != behind).unwrap();
+        // The leader has the member that is behind and nobody else.
+        cluster.cut = vec![third];
+        let mut sending = false;
+        for _ in 0..200 {
+            cluster.now_ms += 100;
+            for id in 1..=3 {
+                cluster.host(id).node.tick();
+                cluster.iterate(id, 0, 0);
+            }
+            while let Some((to, shard, from, bytes)) = cluster.wire.pop_front() {
+                if to != third && from != third {
+                    cluster.host(to).node.received(shard, from, &bytes).unwrap();
+                }
+            }
+            if cluster.host(leader).node.shard(0).sending() > 0 && cluster.host(behind).begun[0] > 0
+            {
+                sending = true;
+                break;
+            }
+            let driver = cluster.host(leader).node.shard_mut(0);
+            (1..=3).for_each(|peer| driver.snapshot_sent(peer));
+        }
+        assert!(sending, "no transfer was begun");
+        let term = cluster.host(leader).node.shard(0).group().term();
+        let failed = cluster.host(leader).node.shard(0).stats().sends_failed;
+
+        // The member takes nothing for four election timeouts: what the
+        // leader sends it waits, heartbeats and all, and no further piece
+        // of the snapshot leaves the leader.
+        let ticks = 4 * cluster
+            .host(leader)
+            .node
+            .shard(0)
+            .config()
+            .node
+            .election_ticks;
+        let mut waits = VecDeque::new();
+        for _ in 0..ticks {
+            cluster.now_ms += 100;
+            for id in 1..=3 {
+                cluster.host(id).node.tick();
+                if says && id == behind {
+                    cluster.host(id).node.shard_mut(0).snapshot_waits();
+                }
+                cluster.iterate(id, 0, 0);
+            }
+            while let Some((to, shard, from, bytes)) = cluster.wire.pop_front() {
+                if to == behind {
+                    waits.push_back((shard, from, bytes));
+                } else if to != third && from != third {
+                    cluster.host(to).node.received(shard, from, &bytes).unwrap();
+                }
+            }
+        }
+        let host = cluster.host(leader);
+        let group = host.node.shard(0).group();
+        let leads = group.role() == Role::Leader && group.term() == term;
+        assert_eq!(leads, says, "the leader, told {says}");
+        assert_eq!(host.node.shard(0).stats().sends_failed, failed);
+        let host = cluster.host(behind);
+        assert_eq!(host.begun[0], 1);
+        assert_eq!(host.aborted[0], usize::from(!says), "told {says}");
+        if !says {
+            continue;
+        }
+
+        // What waited arrives, and the rest of the same snapshot after it.
+        for (shard, from, bytes) in waits {
+            cluster
+                .host(behind)
+                .node
+                .received(shard, from, &bytes)
+                .unwrap();
+        }
+        cluster.cut.clear();
+        for _ in 0..60 {
+            cluster.tick();
+        }
+        let group = cluster.host(leader).node.shard(0).group();
+        assert_eq!((group.role(), group.term()), (Role::Leader, term));
+        let sender = cluster.host(leader).node.shard(0).stats();
+        assert_eq!(sender.sends_failed, failed);
+        let store = cluster.host(leader).stores[0].clone();
+        let host = cluster.host(behind);
+        assert_eq!(host.stores[0], store);
+        assert_eq!((host.begun[0], host.aborted[0]), (1, 0));
+        assert_eq!(host.shard(0).stats().loads_done, 1);
+    }
+}
+
 #[test]
 fn a_start_from_a_snapshot_that_the_log_does_not_reach_goes_on_behind_it() {
     let (mut cluster, leader, behind) = one_behind();

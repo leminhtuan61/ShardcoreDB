@@ -274,7 +274,10 @@
 //!   is taken, and the member does not ask to be elected. While a snapshot
 //!   that arrived in full is being loaded, entries that the leader sends
 //!   are not answered and another snapshot is not begun: the answer could
-//!   only make the leader send the snapshot again. If the frames do
+//!   only make the leader send the snapshot again. An owner that stops
+//!   taking frames for a while, to load what it has of the snapshot,
+//!   says so at every tick ([`Shard::snapshot_waits`]): the member then
+//!   answers for the heartbeats it does not see. If the frames do
 //!   not arrive in order, the connection ends, the load fails or the
 //!   protocol does not go on from the snapshot after all, the owner is
 //!   told to drop what it loaded ([`Load::Abort`]) and the shard stays
@@ -1723,6 +1726,34 @@ impl<T> Shard<T> {
         };
         if overdue {
             self.abort_install();
+        }
+    }
+
+    /// The owner takes no frames from the other members for the time
+    /// being, because more of the snapshot that arrives has come in than
+    /// it has loaded. To be called at every tick for which that is so,
+    /// after [`tick`](Self::tick).
+    ///
+    /// The frames of the snapshot are not missing then, so the tick does
+    /// not count as one without a frame of it. And the member that sends
+    /// the snapshot is told that this one is there, as the answer to its
+    /// heartbeat would tell it: the heartbeat waits behind the bytes of
+    /// the snapshot, a leader that hears nothing from a majority for an
+    /// election timeout gives up its place, and the snapshot of a leader
+    /// that has gone is of no use, so that the next one begins another.
+    pub fn snapshot_waits(&mut self) {
+        if !self.started || self.stopped || self.failed.is_some() {
+            return;
+        }
+        let Some(install) = &mut self.install else {
+            return;
+        };
+        install.idle = 0;
+        let to = install.from;
+        let message = self.group.here(to).encode_to_vec();
+        let mut frames = Vec::new();
+        if encode_frame(&mut frames, FrameKind::Message, self.config.shard, &message).is_ok() {
+            self.outbox.push((to, frames));
         }
     }
 
