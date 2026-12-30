@@ -11,7 +11,7 @@ make baseline
 Published results, with the raw CSV behind every number, are in
 [`bench/baselines/`](../bench/baselines/).
 
-Ten sets of results are published. All come from one laptop, not from real Linux hardware:
+Eleven sets of results are published. All come from one laptop, not from real Linux hardware:
 
 | Results | Section |
 |---|---|
@@ -24,6 +24,7 @@ Ten sets of results are published. All come from one laptop, not from real Linux
 | Hot keys: reads of the most read keys answered from copies on every thread, against the same server without them | [Hot keys, 2026-12-29](#hot-keys-2026-12-29) |
 | Three replicated nodes against one replicated node and against replication off, snapshots during the run, and the time until writes are accepted again after the leader is stopped | [Three replicated nodes, 2026-12-30](#three-replicated-nodes-2026-12-30) |
 | The replicated write path: where a leader and a follower spend their time on a write, and one node and three nodes before and after a write is copied and parsed less often | [The replicated write path, 2026-12-30](#the-replicated-write-path-2026-12-30) |
+| `main` after four performance changes against `main` before them and against Valkey: 1, 2 and 4 cores, pipeline 1 and 16, eight tests, memory, churn and a store after mass deletes | [The four performance changes together, 2026-12-30](#the-four-performance-changes-together-2026-12-30) |
 | Memory per key and after deletes, against Valkey and Dragonfly | [Memory](#memory) |
 
 Earlier throughput runs (2026-12-20 to 2026-12-22, on 2 cores, with an older harness and an
@@ -1967,6 +1968,340 @@ The tables come from the committed files:
 
 ```sh
 python3 bench/baselines/2026-12-30-docker-desktop-cluster/tables.py
+```
+
+## The four performance changes together, 2026-12-30
+
+**What this is:** one set of figures for `main` after four performance changes, measured
+in one day on one machine: multi-key commands as
+[one operation per shard](#multi-key-commands-one-operation-per-shard-2026-12-28),
+[prefetch hints for batched index lookups](#faster-index-lookups-2026-12-28),
+[io_uring deferred task running](#the-io_uring-network-path-2026-12-29) and
+[hot keys](#hot-keys-2026-12-29). Each of those sections measured its own change, on its own
+day, against the `main` of that day. Here three servers run interleaved in every
+invocation: `shardcoredb` (`main` at `77b89fe`), `shardcoredb-base` (`main` at `83d3e5b`,
+the last commit before the first of the four changes) and Valkey 9.2.2. **These are laptop
+VM figures**, from the same laptop and VM as every other section; nothing here says
+anything about more than 4 cores or about real Linux hardware.
+
+| | |
+|---|---|
+| Server | 1 core (vCPU `0`), 2 cores (`0-1`) and 4 cores (`0-3`); ShardcoreDB with one thread per core, default build (the `replication` feature off, hot keys at their defaults); Valkey as one process with `io-threads` 1, 2 and 3, persistence off |
+| Load generator | memtier 2.6.2 on the other vCPUs, 6 threads × 25 connections = 150, pipeline 1 and 16, every connection with a random key sequence of its own (`hw` profile), loopback |
+| Tests, in this order | `get`, `set`, `mixed` (1 `SET` to 10 `GET`) on 1,000,000 keys of 16 bytes with values of 32 bytes and a TTL; `mget16` (`MGET` of 16 random keys); `get-zipf-e1.5` (the hottest key takes about 38% of the requests); `get-hot` and `mixed-hot` (every request to one key); `mset16` (`MSET` of 16 random keys) |
+| Runs | 3 per server and test, servers interleaved, each run in a fresh server with its own load; 30 s per test |
+| Builds | `shardcoredb`: `77b89fe`, which also has the index segments that shrink below half full and the cleaner fix on refused writes. `shardcoredb-base`: `83d3e5b`; it has no `MSET`, so `mset16` has no base column. Every `env.txt` records the same two binaries by sha256 |
+| Machine | 2026-12-30 from 12:18 to 23:28, one invocation per core count and pipeline depth, 38 to 42 minutes each. The bench lock kept every other benchmark off the machine; the containers of other work in the VM were paused during every invocation and none was running; `STRICT=1` preflight without warnings; no sleep, wake or thermal event in `pmset -g log`. The Mac was not idle: its 1-minute load average was below 8 at the start of every invocation, 3.5 to 7.7 during the 1-core invocations, and above 8 for part of the 2-core and most of the 4-core invocations, where the benchmark itself keeps 8 vCPUs busy. Times, load and containers of every invocation are in the [README of the results](../bench/baselines/2026-12-30-docker-desktop-combined/README.md) |
+
+How to read a row: commands per second, **median of the 3 runs with the lowest and the
+highest run in brackets**. A ratio is the ratio of the medians, with the lowest run of one
+server over the highest of the other and the reverse in brackets. "Spread" is (highest run −
+lowest run) / median of each of the two servers. A server is named as ahead only when
+every one of its runs is above every run of the other **and** the ratio differs from 1 by
+more than the larger of the two spreads; everything else is **overlap**. A server in bold
+in an "ahead" column is a loss for `main`. **†** marks a server whose memtier used 70% or
+more of its vCPUs in at least one run (client-bound: a lower bound for that server).
+Compare servers within one table only: the tables were measured at different hours.
+
+### 1 core, pipeline 1
+
+| test | `main` | base | `valkey-io1` | `main` / base | spread `main` / base | ahead | `main` / Valkey | spread `main` / Valkey | ahead |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---|
+| get | 197,943 [179,181..198,300] | 190,964 [170,547..192,628] | 131,576 [131,433..133,196] | 1.04 [0.93..1.16] | 9.7% / 11.6% | overlap | 1.50 [1.35..1.51] | 9.7% / 1.3% | `main` |
+| set | 198,348 [181,388..198,533] | 191,023 [168,800..191,922] | 123,865 [123,558..123,932] | 1.04 [0.95..1.18] | 8.6% / 12.1% | overlap | 1.60 [1.46..1.61] | 8.6% / 0.3% | `main` |
+| mixed | 193,496 [177,475..198,237] | 189,662 [167,051..190,730] | 131,264 [131,049..132,604] | 1.02 [0.93..1.19] | 10.7% / 12.5% | overlap | 1.47 [1.34..1.51] | 10.7% / 1.2% | `main` |
+| mget16 | 112,844 [106,597..114,668] | 88,501 [84,378..91,681] | 97,488 [96,947..98,039] | 1.28 [1.16..1.36] | 7.2% / 8.3% | `main` | 1.16 [1.09..1.18] | 7.2% / 1.1% | `main` |
+| get-zipf-e1.5 | 211,382 [195,441..212,299] | 206,974 [183,813..207,992] | 138,053 [136,935..138,312] | 1.02 [0.94..1.15] | 8.0% / 11.7% | overlap | 1.53 [1.41..1.55] | 8.0% / 1.0% | `main` |
+| get-hot | 216,562 [193,683..219,224] | 208,427 [188,160..208,992] | 141,254 [139,405..142,076] | 1.04 [0.93..1.17] | 11.8% / 10.0% | overlap | 1.53 [1.36..1.57] | 11.8% / 1.9% | `main` |
+| mixed-hot | 215,583 [196,906..219,338] | 213,208 [183,932..213,388] | 140,472 [140,303..141,129] | 1.01 [0.92..1.19] | 10.4% / 13.8% | overlap | 1.53 [1.40..1.56] | 10.4% / 0.6% | `main` |
+| mset16 | 89,485 [86,157..91,555] | no `MSET` | 69,181 [68,871..69,466] |  |  | not in the base build | 1.29 [1.24..1.33] | 6.0% / 0.9% | `main` |
+
+### 1 core, pipeline 16
+
+| test | `main` | base | `valkey-io1` | `main` / base | spread `main` / base | ahead | `main` / Valkey | spread `main` / Valkey | ahead |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---|
+| get | 1,917,317 [1,898,984..1,950,559] | 1,270,463 [1,269,853..1,308,236] | 1,217,570 [1,194,620..1,230,040] | 1.51 [1.45..1.54] | 2.7% / 3.0% | `main` | 1.57 [1.54..1.63] | 2.7% / 2.9% | `main` |
+| set | 1,757,189 [1,709,568..1,775,543] | 1,262,705 [1,237,964..1,266,366] | 762,400 [754,875..772,175] | 1.39 [1.35..1.43] | 3.8% / 2.2% | `main` | 2.30 [2.21..2.35] | 3.8% / 2.3% | `main` |
+| mixed | 1,886,181 [1,871,303..1,936,844] | 1,281,741 [1,275,912..1,298,121] | 1,141,281 [1,112,575..1,146,290] | 1.47 [1.44..1.52] | 3.5% / 1.7% | `main` | 1.65 [1.63..1.74] | 3.5% / 3.0% | `main` |
+| mget16 | 241,824 [232,684..245,093] | 163,036 [160,610..164,240] | 260,766 [260,404..267,239] | 1.48 [1.42..1.53] | 5.1% / 2.2% | `main` | 0.93 [0.87..0.94] | 5.1% / 2.6% | **Valkey** |
+| get-zipf-e1.5 | 2,352,917 [2,352,133..2,407,541] | 2,442,484 [2,412,653..2,470,921] | 1,336,374 [1,327,446..1,350,876] | 0.96 [0.95..1.00] | 2.4% / 2.4% | **base** | 1.76 [1.74..1.81] | 2.4% / 1.8% | `main` |
+| get-hot | 2,475,666 [2,467,155..2,526,008] | 2,613,599 [2,514,226..2,624,634] | 1,410,580 [1,367,977..1,413,370] | 0.95 [0.94..1.00] | 2.4% / 4.2% | overlap | 1.76 [1.75..1.85] | 2.4% / 3.2% | `main` |
+| mixed-hot | 2,431,244 [2,422,419..2,500,344] | 2,603,989 [2,522,209..2,636,339] | 1,339,431 [1,316,210..1,342,600] | 0.93 [0.92..0.99] | 3.2% / 4.4% | **base** | 1.82 [1.80..1.90] | 3.2% / 2.0% | `main` |
+| mset16 | 150,597 [145,539..151,479] | no `MSET` | 131,865 [131,076..132,463] |  |  | not in the base build | 1.14 [1.10..1.16] | 3.9% / 1.1% | `main` |
+
+### 2 cores, pipeline 1
+
+| test | `main` | base | `valkey-io2` | `main` / base | spread `main` / base | ahead | `main` / Valkey | spread `main` / Valkey | ahead |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---|
+| get | 335,531 [335,125..340,922] † | 326,033 [325,678..328,668] † | 147,536 [147,361..151,079] | 1.03 [1.02..1.05] | 1.7% / 0.9% | `main` | 2.27 [2.22..2.31] | 1.7% / 2.5% | `main` |
+| set | 337,143 [336,070..338,580] † | 325,498 [325,107..326,639] † | 146,834 [146,680..148,458] | 1.04 [1.03..1.04] | 0.7% / 0.5% | `main` | 2.30 [2.26..2.31] | 0.7% / 1.2% | `main` |
+| mixed | 342,519 [336,833..343,169] † | 329,100 [319,158..333,904] † | 151,607 [150,901..152,312] | 1.04 [1.01..1.08] | 1.8% / 4.5% | overlap | 2.26 [2.21..2.27] | 1.8% / 0.9% | `main` |
+| mget16 | 145,471 [142,998..149,086] | 120,952 [119,504..123,046] | 135,707 [133,514..135,926] | 1.20 [1.16..1.25] | 4.2% / 2.9% | `main` | 1.07 [1.05..1.12] | 4.2% / 1.8% | `main` |
+| get-zipf-e1.5 | 383,215 [383,162..384,403] † | 358,225 [356,388..361,102] † | 151,322 [145,719..151,731] | 1.07 [1.06..1.08] | 0.3% / 1.3% | `main` | 2.53 [2.53..2.64] | 0.3% / 4.0% | `main` |
+| get-hot | 399,730 [397,098..401,338] † | 296,048 [295,442..301,033] | 154,467 [151,320..156,620] | 1.35 [1.32..1.36] | 1.1% / 1.9% | `main` | 2.59 [2.54..2.65] | 1.1% / 3.4% | `main` |
+| mixed-hot | 300,834 [297,477..306,807] | 295,289 [290,250..311,873] | 153,578 [152,232..156,288] | 1.02 [0.95..1.06] | 3.1% / 7.3% | overlap | 1.96 [1.90..2.02] | 3.1% / 2.6% | `main` |
+| mset16 | 127,029 [126,460..127,181] | no `MSET` | 128,037 [124,744..130,760] |  |  | not in the base build | 0.99 [0.97..1.02] | 0.6% / 4.7% | overlap |
+
+### 2 cores, pipeline 16
+
+| test | `main` | base | `valkey-io2` | `main` / base | spread `main` / base | ahead | `main` / Valkey | spread `main` / Valkey | ahead |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---|
+| get | 2,560,880 [2,560,536..2,580,535] | 1,907,837 [1,885,384..1,932,657] | 1,654,863 [1,649,779..1,663,992] | 1.34 [1.32..1.37] | 0.8% / 2.5% | `main` | 1.55 [1.54..1.56] | 0.8% / 0.9% | `main` |
+| set | 2,374,153 [2,369,896..2,386,177] | 1,844,541 [1,831,736..1,860,840] | 1,370,437 [1,367,905..1,379,958] | 1.29 [1.27..1.30] | 0.7% / 1.6% | `main` | 1.73 [1.72..1.74] | 0.7% / 0.9% | `main` |
+| mixed | 2,533,359 [2,527,762..2,537,678] | 1,908,476 [1,872,565..1,913,574] | 1,603,507 [1,591,963..1,605,737] | 1.33 [1.32..1.36] | 0.4% / 2.1% | `main` | 1.58 [1.57..1.59] | 0.4% / 0.9% | `main` |
+| mget16 | 290,813 [246,099..291,299] | 209,506 [194,979..219,406] | 370,254 [367,838..371,866] | 1.39 [1.12..1.49] | 15.5% / 11.7% | `main` | 0.79 [0.66..0.79] | 15.5% / 1.1% | **Valkey** |
+| get-zipf-e1.5 | 3,718,223 [3,534,088..3,940,174] † | 3,231,140 [3,126,960..3,237,266] | 1,701,834 [1,689,028..1,709,941] | 1.15 [1.09..1.26] | 10.9% / 3.4% | `main` | 2.18 [2.07..2.33] | 10.9% / 1.2% | `main` |
+| get-hot | 4,244,234 [4,183,068..4,255,320] † | 3,530,445 [3,530,285..3,635,338] † | 1,711,252 [1,707,855..1,724,586] | 1.20 [1.15..1.21] | 1.7% / 3.0% | `main` | 2.48 [2.43..2.49] | 1.7% / 1.0% | `main` |
+| mixed-hot | 2,994,654 [2,844,471..3,070,455] | 3,533,653 [3,526,434..3,583,082] † | 1,650,960 [1,628,785..1,662,918] | 0.85 [0.79..0.87] | 7.5% / 1.6% | **base** | 1.81 [1.71..1.89] | 7.5% / 2.1% | `main` |
+| mset16 | 206,259 [203,478..206,456] | no `MSET` | 165,477 [164,621..165,760] |  |  | not in the base build | 1.25 [1.23..1.25] | 1.4% / 0.7% | `main` |
+
+### 4 cores, pipeline 1
+
+| test | `main` | base | `valkey-io3` | `main` / base | spread `main` / base | ahead | `main` / Valkey | spread `main` / Valkey | ahead |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---|
+| get | 354,596 [352,887..363,936] † | 348,532 [347,085..355,111] † | 265,950 [263,953..270,677] † | 1.02 [0.99..1.05] | 3.1% / 2.3% | overlap | 1.33 [1.30..1.38] | 3.1% / 2.5% | `main` |
+| set | 350,686 [346,526..351,248] † | 348,421 [341,503..349,752] † | 264,869 [264,234..265,615] † | 1.01 [0.99..1.03] | 1.3% / 2.4% | overlap | 1.32 [1.30..1.33] | 1.3% / 0.5% | `main` |
+| mixed | 354,162 [351,363..354,205] † | 345,882 [344,882..347,113] † | 267,837 [265,268..268,537] † | 1.02 [1.01..1.03] | 0.8% / 0.6% | `main` | 1.32 [1.31..1.34] | 0.8% / 1.2% | `main` |
+| mget16 | 194,451 [192,854..196,161] † | 163,284 [160,525..172,208] † | 229,140 [228,622..230,106] † | 1.19 [1.12..1.22] | 1.7% / 7.2% | `main` | 0.85 [0.84..0.86] | 1.7% / 0.6% | **Valkey** |
+| get-zipf-e1.5 | 407,017 [390,814..418,864] † | 358,914 [355,446..361,458] † | 267,254 [264,462..267,334] † | 1.13 [1.08..1.18] | 6.9% / 1.7% | `main` | 1.52 [1.46..1.58] | 6.9% / 1.1% | `main` |
+| get-hot | 421,994 [413,462..428,072] † | 377,386 [362,735..380,193] † | 270,051 [266,958..270,630] † | 1.12 [1.09..1.18] | 3.5% / 4.6% | `main` | 1.56 [1.53..1.60] | 3.5% / 1.4% | `main` |
+| mixed-hot | 368,701 [368,396..382,975] † | 376,886 [376,783..378,369] † | 267,768 [262,837..268,198] † | 0.98 [0.97..1.02] | 4.0% / 0.4% | overlap | 1.38 [1.37..1.46] | 4.0% / 2.0% | `main` |
+| mset16 | 192,643 [189,310..194,190] † | no `MSET` | 150,757 [150,137..150,982] |  |  | not in the base build | 1.28 [1.25..1.29] | 2.5% / 0.6% | `main` |
+
+### 4 cores, pipeline 16
+
+| test | `main` | base | `valkey-io3` | `main` / base | spread `main` / base | ahead | `main` / Valkey | spread `main` / Valkey | ahead |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---|
+| get | 3,044,292 [3,002,602..3,067,584] † | 2,789,055 [2,641,775..2,794,718] † | 2,794,360 [2,724,517..2,835,340] † | 1.09 [1.07..1.16] | 2.1% / 5.5% | `main` | 1.09 [1.06..1.13] | 2.1% / 4.0% | `main` |
+| set | 2,746,110 [2,700,181..2,767,210] † | 2,586,380 [2,581,255..2,618,659] † | 1,393,804 [1,374,331..1,402,400] | 1.06 [1.03..1.07] | 2.4% / 1.4% | `main` | 1.97 [1.93..2.01] | 2.4% / 2.0% | `main` |
+| mixed | 2,821,817 [2,788,625..2,895,457] † | 2,656,672 [2,616,601..2,685,477] † | 2,478,338 [2,455,137..2,491,223] † | 1.06 [1.04..1.11] | 3.8% / 2.6% | `main` | 1.14 [1.12..1.18] | 3.8% / 1.5% | `main` |
+| mget16 | 497,995 [485,362..508,852] † | 443,961 [431,544..449,208] † | 381,765 [381,436..383,475] | 1.12 [1.08..1.18] | 4.7% / 4.0% | `main` | 1.30 [1.27..1.33] | 4.7% / 0.5% | `main` |
+| get-zipf-e1.5 | 3,343,926 [3,272,784..3,359,356] † | 3,173,535 [3,074,360..3,213,009] † | 2,835,944 [2,791,010..2,870,051] † | 1.05 [1.02..1.09] | 2.6% / 4.4% | `main` | 1.18 [1.14..1.20] | 2.6% / 2.8% | `main` |
+| get-hot | 3,991,683 [3,969,467..4,048,982] † | 3,627,884 [3,600,700..3,736,506] † | 2,935,399 [2,922,411..2,950,495] † | 1.10 [1.06..1.12] | 2.0% / 3.7% | `main` | 1.36 [1.35..1.39] | 2.0% / 1.0% | `main` |
+| mixed-hot | 3,219,881 [3,217,860..3,332,047] † | 3,427,877 [3,394,103..3,459,736] † | 2,685,026 [2,349,054..2,726,986] † | 0.94 [0.93..0.98] | 3.5% / 1.9% | **base** | 1.20 [1.18..1.42] | 3.5% / 14.1% | `main` |
+| mset16 | 432,564 [431,908..434,430] † | no `MSET` | 166,892 [157,892..168,238] |  |  | not in the base build | 2.59 [2.57..2.75] | 0.6% / 6.2% | `main` |
+
+### What the four changes gained together
+
+`main` against the base build, cell by cell:
+
+- **Pipeline 16 is where the gain is.** `get`, `set` and `mixed` run 1.51, 1.39 and 1.47
+  times the base build at 1 core and 1.34, 1.29 and 1.33 times at 2 cores, in cells that are
+  not client-bound. At 4 cores the same three are at 1.09, 1.06 and 1.06, with both builds
+  client-bound, so these are lower bounds for both.
+- **At pipeline 1 the uniform tests gain little or nothing.** `get`, `set` and `mixed` are at
+  1.02 to 1.04 at 1 core and all three overlap (one run of each build was about 10% below
+  its other two). At 2 cores `get` and `set` are ahead by 1.03 and 1.04 and `mixed`
+  overlaps; at 4 cores `mixed` is ahead by 1.02 and `get` and `set` overlap. Both builds are
+  client-bound in all of these 2-core and 4-core cells.
+- **`mget16` gains in every cell**: 1.28 and 1.48 times at 1 core, 1.20 and 1.39 at 2 cores,
+  1.19 and 1.12 at 4 cores (pipeline 1 and 16).
+- **One hot key, reads only (`get-hot`)**: 1.35 times at 2 cores and 1.12 at 4 cores at
+  pipeline 1, 1.20 and 1.10 at pipeline 16. At 1 core there is one shard and nothing to
+  copy: overlap at both depths.
+- **Zipf 1.5**: 1.07 and 1.13 times at 2 and 4 cores at pipeline 1, 1.15 and 1.05 at
+  pipeline 16.
+- **Losses against the base build.** `mixed-hot` (one key, written once per 10 reads) at
+  pipeline 16 is **0.85 times the base at 2 cores, 0.94 at 4 cores and 0.93 at 1 core**; at
+  pipeline 1 it overlaps at every core count. At 1 core and pipeline 16 `get-zipf-e1.5` is at
+  **0.96**, and `get-hot` at 0.95 with overlapping runs. In no other cell is the base build
+  ahead. Why was not looked into in this round; the hot-key section already
+  [reports](#what-hot-keys-did-and-did-not-do) that writes to a hot key gain nothing.
+
+`main` against Valkey:
+
+- **Ahead in 44 of 48 cells, behind in 3, overlap in 1.** `get`, `set` and `mixed`: 1.47 to 1.60 times at 1 core and
+  pipeline 1, 1.57 to 2.30 at 1 core and pipeline 16, 2.26 to 2.30 at 2 cores and pipeline 1
+  (ShardcoreDB client-bound, so lower bounds), 1.55 to 1.73 at 2 cores and pipeline 16. At 4
+  cores: 1.32 to 1.33 at pipeline 1 with both servers client-bound, and at pipeline 16 1.09
+  (`get`), 1.14 (`mixed`) and 1.97 (`set`, where only ShardcoreDB is client-bound).
+- **`mget16` loses in three cells: 0.93 at 1 core and pipeline 16, 0.79 at 2 cores and
+  pipeline 16, 0.85 at 4 cores and pipeline 1** (all servers client-bound in the last). It
+  is ahead at pipeline 1 on 1 core (1.16) and 2 cores (1.07), and at 4 cores and pipeline 16
+  (1.30, ShardcoreDB client-bound).
+- **`mset16`**: ahead by 1.29 and 1.14 at 1 core, 1.25 at 2 cores and pipeline 16, 1.28 and
+  2.59 at 4 cores; **overlap at 2 cores and pipeline 1 (0.99)**.
+- Skewed and hot keys: 1.53 to 1.82 at 1 core, 1.81 to 2.59 at 2 cores, 1.18 to 1.56 at 4
+  cores.
+
+### Latency
+
+p99 and p99.9 in milliseconds at each server's own peak, median of the runs with the lowest
+and the highest run. This is the latency of a saturated server with 150 connections waiting
+on it, so it follows the throughput; p50, RSS, server CPU and memtier CPU of every cell are
+in [`tables.md`](../bench/baselines/2026-12-30-docker-desktop-combined/tables.md).
+
+| cores | pipeline | test | `main` p99 ms | base p99 ms | Valkey p99 ms | `main` p99.9 ms | base p99.9 ms | Valkey p99.9 ms |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | get | 1.24 [1.07..1.43] | 1.03 [0.99..1.24] | 2.17 [2.16..2.19] | 1.64 [1.57..2.03] | 1.82 [1.57..1.95] | 2.58 [2.46..2.72] |
+| 1 | 1 | set | 1.36 [1.22..1.39] | 0.98 [0.97..1.22] | 2.32 [2.32..2.32] | 1.79 [1.73..1.91] | 1.59 [1.58..1.88] | 2.59 [2.58..2.65] |
+| 1 | 1 | mget16 | 2.61 [2.56..2.73] | 2.72 [2.37..2.80] | 2.90 [2.88..2.91] | 3.20 [2.94..3.92] | 3.44 [3.13..4.05] | 3.29 [3.20..3.39] |
+| 1 | 1 | get-hot | 1.20 [1.15..1.29] | 0.98 [0.97..1.17] | 2.04 [2.02..2.08] | 1.66 [1.65..1.73] | 1.66 [1.61..1.80] | 2.37 [2.25..3.52] |
+| 1 | 1 | mixed-hot | 1.14 [1.08..1.26] | 1.07 [0.90..1.15] | 2.04 [2.03..2.05] | 1.62 [1.44..1.74] | 1.70 [1.49..1.91] | 2.37 [2.33..2.54] |
+| 1 | 16 | get | 2.46 [2.42..2.50] | 3.13 [3.12..3.17] | 3.63 [3.58..3.73] | 2.94 [2.94..3.44] | 4.19 [4.16..4.38] | 4.22 [4.16..5.05] |
+| 1 | 16 | set | 2.69 [2.65..2.78] | 3.28 [3.25..3.36] | 5.54 [5.41..5.70] | 3.34 [3.31..4.74] | 4.06 [3.73..4.38] | 7.42 [6.46..7.65] |
+| 1 | 16 | mget16 | 14.78 [14.34..15.49] | 20.99 [20.61..22.78] | 12.16 [11.90..12.54] | 22.78 [22.02..32.00] | 26.50 [26.11..43.77] | 22.66 [19.71..26.37] |
+| 1 | 16 | get-hot | 1.92 [1.88..1.94] | 1.77 [1.77..1.85] | 3.10 [3.09..3.23] | 2.38 [2.30..2.65] | 2.45 [2.17..3.04] | 3.69 [3.44..3.79] |
+| 1 | 16 | mixed-hot | 1.97 [1.91..1.98] | 1.81 [1.78..1.87] | 3.17 [3.17..3.26] | 2.61 [2.42..2.72] | 2.59 [2.08..3.07] | 3.81 [3.63..3.95] |
+| 2 | 1 | get | 1.01 [0.95..1.10] | 0.98 [0.93..0.99] | 1.53 [1.32..1.70] | 1.88 [1.82..2.69] | 1.56 [1.55..1.70] | 3.38 [2.73..4.19] |
+| 2 | 1 | set | 1.03 [0.97..1.06] | 0.99 [0.98..1.01] | 1.34 [1.33..1.38] | 2.10 [1.85..2.27] | 1.87 [1.57..2.40] | 2.45 [2.17..3.13] |
+| 2 | 1 | mget16 | 1.86 [1.76..1.92] | 2.25 [2.19..2.29] | 1.41 [1.38..2.35] | 2.61 [2.58..3.23] | 3.52 [2.80..3.62] | 2.56 [2.25..5.73] |
+| 2 | 1 | get-hot | 0.96 [0.92..0.96] | 0.97 [0.96..0.99] | 1.21 [1.18..1.40] | 2.05 [1.98..2.08] | 1.58 [1.57..1.80] | 2.05 [1.91..2.43] |
+| 2 | 1 | mixed-hot | 0.97 [0.94..0.97] | 0.97 [0.97..1.03] | 1.27 [1.23..1.33] | 1.53 [1.33..1.69] | 1.76 [1.61..2.25] | 2.62 [2.22..2.75] |
+| 2 | 16 | get | 1.61 [1.60..1.65] | 2.29 [2.25..2.30] | 1.75 [1.75..1.79] | 2.43 [2.38..3.06] | 3.26 [3.21..3.38] | 2.78 [2.54..3.26] |
+| 2 | 16 | set | 1.70 [1.67..1.72] | 2.37 [2.32..2.38] | 2.27 [2.21..2.42] | 2.40 [2.38..2.73] | 3.55 [3.04..3.77] | 4.13 [3.97..4.80] |
+| 2 | 16 | mget16 | 14.21 [13.95..16.25] | 19.45 [18.05..20.09] | 8.83 [8.26..9.21] | 18.94 [17.02..25.47] | 24.70 [20.48..29.82] | 15.74 [13.89..16.77] |
+| 2 | 16 | get-hot | 1.70 [1.68..1.71] | 1.34 [1.29..1.39] | 1.75 [1.73..1.79] | 2.43 [2.33..2.88] | 2.42 [2.37..2.53] | 3.49 [2.77..4.32] |
+| 2 | 16 | mixed-hot | 1.44 [1.43..1.44] | 1.46 [1.38..1.47] | 1.80 [1.77..1.85] | 2.51 [2.27..3.10] | 2.42 [2.42..2.50] | 2.98 [2.67..3.57] |
+| 4 | 1 | get | 1.55 [1.55..1.59] | 1.55 [1.55..1.65] | 1.26 [1.00..1.51] | 2.77 [2.64..2.93] | 2.86 [2.72..3.33] | 4.22 [2.88..4.54] |
+| 4 | 1 | set | 1.63 [1.58..1.67] | 1.58 [1.53..1.67] | 1.18 [1.15..1.21] | 3.04 [2.81..3.13] | 2.77 [2.70..3.17] | 3.41 [3.34..3.46] |
+| 4 | 1 | mget16 | 1.57 [1.49..1.59] | 1.81 [1.70..1.87] | 3.50 [3.46..3.76] | 3.04 [2.65..3.58] | 3.66 [3.52..3.74] | 13.38 [13.38..13.44] |
+| 4 | 1 | get-hot | 4.38 [4.22..4.38] | 1.84 [1.65..1.99] | 1.08 [1.01..1.09] | 13.31 [12.99..13.38] | 4.29 [3.28..4.80] | 2.93 [2.88..2.98] |
+| 4 | 1 | mixed-hot | 1.97 [1.66..2.01] | 1.98 [1.85..1.98] | 1.19 [1.05..1.37] | 4.13 [3.46..4.16] | 4.29 [4.29..4.45] | 3.92 [3.17..4.32] |
+| 4 | 16 | get | 1.53 [1.52..1.62] | 1.69 [1.66..2.10] | 2.03 [1.74..2.70] | 2.70 [2.45..4.06] | 3.06 [2.75..6.91] | 6.69 [5.60..7.55] |
+| 4 | 16 | set | 1.70 [1.67..1.84] | 1.84 [1.75..1.86] | 2.29 [2.27..2.78] | 3.26 [2.75..4.13] | 3.60 [2.67..3.74] | 5.21 [4.64..6.94] |
+| 4 | 16 | mget16 | 9.21 [9.15..10.56] | 10.94 [10.11..12.86] | 8.77 [8.32..9.60] | 15.87 [13.57..23.04] | 27.39 [22.66..34.56] | 15.81 [14.65..18.82] |
+| 4 | 16 | get-hot | 12.35 [12.29..12.48] | 3.18 [2.51..3.21] | 1.91 [1.86..1.92] | 13.76 [13.70..13.76] | 6.37 [4.48..6.56] | 5.47 [5.28..5.60] |
+| 4 | 16 | mixed-hot | 2.38 [2.21..2.45] | 3.01 [2.90..3.04] | 2.37 [1.90..3.89] | 4.32 [3.81..4.83] | 5.54 [5.31..5.57] | 6.56 [6.30..10.18] |
+
+- **`get-hot` at 4 cores: `main` has the lower p50 and the higher tail.** At pipeline 1 its
+  p50 is 0.17 ms against 0.30 for the base build, its p99 4.4 against 1.8 ms and its p99.9
+  13.3 against 4.3 ms; at pipeline 16, p99 12.4 against 3.2 ms. memtier was at 97% and 99%
+  of its vCPUs in these two cells, so part of that tail is requests waiting in the load
+  generator; how much was not separated here. At 2 cores the tails of the two builds are
+  within 0.5 ms of each other.
+- In the other rows the order of the p99 values follows the order of the throughput, and
+  the p99.9 ranges of the two builds overlap in most cells.
+
+### Memory at 1,000,000 keys and after churn
+
+Memory was measured twice: by the memory suite on a fresh store (random values, 100
+connections, 2 cores, `main` and Valkey), and from the load step of every throughput
+invocation (values of one repeated byte, 150 connections), which is where the base build's
+figures come from. MB is 2^20 bytes in these tables.
+
+| cell | server | repeats | memory by RSS, MiB | bytes per key (RSS) | memory by `used_memory`, MiB | bytes per key (`used_memory`) |
+|---|---|---:|---:|---:|---:|---:|
+| k1000000-v32-ttl | `shardcoredb` | 3 | 82.9 [82.9..83.0] | 86.9 [86.9..87.0] | 72.6 [72.6..72.6] | 76.1 [76.1..76.2] |
+| k1000000-v32-ttl | `valkey` | 3 | 118.5 [117.9..118.6] | 124.3 [123.7..124.4] | 118.3 [118.1..118.3] | 124.1 [123.9..124.1] |
+| k1000000-vmixed-ttl | `shardcoredb` | 3 | 160.1 [159.9..160.2] | 167.9 [167.6..168.0] | 148.6 [148.6..148.6] | 155.8 [155.8..155.9] |
+| k1000000-vmixed-ttl | `valkey` | 3 | 200.1 [200.0..200.7] | 209.8 [209.7..210.5] | 200.5 [200.5..200.7] | 210.2 [210.2..210.5] |
+
+After the load of the throughput invocations:
+
+| cell | server | RSS after load, MB | RSS empty, MB | bytes per key (RSS) | `used_memory`, MB |
+|---|---|---:|---:|---:|---:|
+| 1c p1 | `shardcoredb` | 79.9 [79.8..79.9] | 1.8 | 81.9 [81.8..81.9] | 72.6 [72.6..72.6] |
+| 1c p1 | `shardcoredb-base` | 79.8 [79.4..80.0] | 1.8 | 81.8 [81.4..82.0] | 72.6 [72.6..72.6] |
+| 1c p1 | `valkey-io1` | 129.6 [129.3..129.6] | 11.5 | 123.8 [123.6..123.8] | 119.4 [119.4..119.4] |
+| 1c p16 | `shardcoredb` | 79.8 [79.8..79.9] | 1.8 | 81.8 [81.8..81.9] | 72.6 [72.6..72.6] |
+| 1c p16 | `shardcoredb-base` | 80.0 [79.9..80.0] | 1.8 | 82.0 [81.9..82.0] | 72.6 [72.6..72.6] |
+| 1c p16 | `valkey-io1` | 130.5 [130.4..130.6] | 11.5 | 124.8 [124.7..124.9] | 119.6 [119.6..119.6] |
+| 2c p1 | `shardcoredb` | 84.9 [84.8..84.9] | 1.8 | 87.1 [87.0..87.1] | 72.6 [72.6..72.6] |
+| 2c p1 | `shardcoredb-base` | 84.8 [84.8..84.9] | 1.8 | 87.0 [87.0..87.1] | 72.6 [72.6..72.6] |
+| 2c p1 | `valkey-io2` | 131.2 [131.0..131.4] | 12.4 | 124.6 [124.4..124.8] | 120.3 [120.2..120.3] |
+| 2c p16 | `shardcoredb` | 91.6 [91.5..91.8] | 1.8 | 94.2 [94.1..94.4] | 72.6 [72.6..72.6] |
+| 2c p16 | `shardcoredb-base` | 92.0 [91.9..92.2] | 1.8 | 94.6 [94.5..94.8] | 72.6 [72.6..72.6] |
+| 2c p16 | `valkey-io2` | 131.1 [131.0..131.2] | 12.4 | 124.6 [124.5..124.6] | 120.1 [120.0..120.1] |
+| 4c p1 | `shardcoredb` | 93.6 [93.6..93.8] | 1.8 | 96.3 [96.2..96.7] | 74.6 [74.6..74.6] |
+| 4c p1 | `shardcoredb-base` | 93.5 [93.5..93.8] | 1.6 | 96.4 [96.4..96.7] | 74.6 [74.6..74.6] |
+| 4c p1 | `valkey-io3` | 130.8 [130.3..131.9] | 12.6 | 123.9 [123.6..125.1] | 120.0 [120.0..120.5] |
+| 4c p16 | `shardcoredb` | 97.9 [96.8..97.9] | 1.6 | 100.8 [99.8..101.0] | 74.6 [74.6..74.6] |
+| 4c p16 | `shardcoredb-base` | 97.2 [97.1..97.4] | 1.6 | 100.2 [100.1..100.5] | 74.6 [74.6..74.6] |
+| 4c p16 | `valkey-io3` | 131.4 [131.4..131.5] | 12.6 | 124.6 [124.6..124.7] | 120.2 [120.1..120.2] |
+
+- **`main` and the base build hold the same memory after the load**: `used_memory` agrees
+  to 0.1 MB in every cell, and RSS differs by at most 0.7 MB. The four changes
+  did not change what a key costs.
+- ShardcoreDB's RSS after the same load grows with the core count and the pipeline depth
+  (80 MB at 1 core, 85 and 92 MB at 2 cores, 94 and 98 MB at 4 cores) while its
+  `used_memory` stays at 72.6 to 74.6 MB: the difference is per-thread buffers, which the
+  RSS delta counts as key cost.
+
+The churn steps of the [memory suite](#churn-memory-after-deleting-90-of-the-keys), on
+`main` only, 3 repeats: load 1,000,000 keys, delete a random 90%, wait for RSS to settle,
+load 900,000 new keys with 100-byte values, and the survivors alone in a fresh server.
+
+| cell | phase | repeats | memory by RSS, MiB | returned by RSS | memory by `used_memory`, MiB | returned by `used_memory` |
+|---|---|---:|---:|---:|---:|---:|
+| k1000000-v32-ttl | load | 3 | 82.9 [82.8..82.9] |  | 72.6 [72.6..72.6] |  |
+| k1000000-v32-ttl | after_delete | 3 | 32.4 [31.7..32.5] | 60.9 [60.8..61.6]% | 13.7 [13.7..13.7] | 81.2 [81.2..81.2]% |
+| k1000000-v32-ttl | after_reload | 3 | 143.2 [143.0..143.4] |  | 134.5 [134.5..134.5] |  |
+| k1000000-v32-ttl | survivors_fresh | 3 | 11.6 [11.5..11.6] |  | 9.1 [9.1..9.1] |  |
+| k1000000-vmixed-ttl | load | 3 | 160.1 [159.9..160.6] |  | 148.6 [148.6..148.6] |  |
+| k1000000-vmixed-ttl | after_delete | 3 | 43.6 [43.3..43.9] | 72.8 [72.7..72.9]% | 23.7 [23.7..23.7] | 84.1 [84.1..84.1]% |
+| k1000000-vmixed-ttl | after_reload | 3 | 153.7 [153.4..153.7] |  | 142.5 [142.5..142.5] |  |
+| k1000000-vmixed-ttl | survivors_fresh | 3 | 19.2 [19.1..19.2] |  | 15.1 [15.1..15.1] |  |
+
+Against the published figures of 2026-12-21, which predate the index segments that shrink
+below half full: after the delete 32.4 and 43.6 MiB of RSS (published 32.3 and 44.1),
+60.9% and 72.8% returned (61.2% and 72.5%), after the reload 143.2 and 153.7 MiB (143.7
+and 153.4). **By RSS nothing moved beyond the spread of the repeats** (2.3% after the
+delete in the 32-byte cell). By the server's own accounting slightly more is freed:
+`used_memory` fell by 81.2% and 84.1%, against 79.5% and 83.2% then.
+
+### After mass deletes
+
+`get` and `mget16` on a freshly loaded store against the same tests after `del1`, `del4`
+and `del16`, each of which loads 2,400,000 keys of its own and deletes them all. `main`
+only, 2 cores, pipeline 1, one run per invocation, fresh and after-delete invocations
+alternating.
+
+| test | fresh | after the deletes | after / fresh | spread fresh / after | ahead |
+|---|---:|---:|---:|---:|---|
+| get | 304,828 [303,526..305,377] | 307,399 [288,503..311,587] † | 1.01 [0.94..1.03] | 0.6% / 7.5% | overlap |
+| mget16 | 134,211 [132,443..142,291] | 127,331 [110,653..139,050] | 0.95 [0.78..1.05] | 7.3% / 22.3% | overlap |
+
+| | fresh | after the deletes |
+|---|---:|---:|
+| `used_memory` before `get`, MB | 76.1 [76.1..76.2] | 84.8 [84.7..84.8] |
+| `used_memory` after `mget16`, MB | 76.1 [76.1..76.2] | 84.8 [84.7..84.8] |
+
+`used_memory` is in units of 10^6 bytes here, as in the earlier figure it is compared
+with. † marks a side with one run in which memtier reached 70% of its vCPUs.
+
+- **Both tests overlap: 1.01 for `get` and 0.95 for `mget16`, after the deletes against
+  fresh.** The 3 fresh and 5 after-delete invocations are single runs spread over two and a
+  half hours on a Mac whose load moved between them: `mget16` after the deletes ranges from
+  110,653 (measured at a load average of 11.7) to 139,050, on a fresh store from 132,443
+  to 142,291. A cost of the deletes of a few percent is neither shown nor excluded.
+- **After the deletes the server holds 84.8 MB by its own accounting against 76.1 MB
+  fresh, 11% more for the same keys.** Before index segments shrank below half full, a run
+  of the same steps on 2026-12-29 (the check described under
+  [What the change did and did not do](#what-the-change-did-and-did-not-do); its files are
+  not committed) left 103.7 MB against 76.2 MB, 36% more. So about two thirds of what the
+  deletes used to leave behind is now given back.
+- Two more invocations of each kind were started and ended at the preflight without
+  measuring anything; the
+  [README of the results](../bench/baselines/2026-12-30-docker-desktop-combined/README.md#discarded-and-notes)
+  says why.
+
+### What these results do not show
+
+- **Nothing beyond 4 cores, and nothing about real hardware.** Client and server share one
+  laptop VM; at 4 cores nearly every cell is client-bound.
+- **Each change on its own.** The four changes are measured together; which of them
+  produced a gain or a loss in a cell is not separated here.
+- **The cause of the `mixed-hot` loss at pipeline 16 and of the two small losses at 1 core
+  and pipeline 16**, and how much of the `get-hot` tail at 4 cores belongs to the load
+  generator.
+- **Three runs per server.** A difference smaller than the spread of three runs is reported
+  as overlap; more runs could rank some of those cells.
+- **`main` after `77b89fe`.** `main` moved while these runs were taken (membership changes
+  for replicated nodes, #87 to #93, which also touch the server's worker and connection
+  code); the later `main` was not measured.
+- A Valkey cluster, latency at a fixed rate, more than 150 connections and values other
+  than 32 bytes were not measured in this round.
+
+### Reproducing these results
+
+The commands in the order they ran, the conditions of every invocation and the test order
+are in the
+[README of the results](../bench/baselines/2026-12-30-docker-desktop-combined/README.md).
+The tables come from the committed files:
+
+```sh
+python3 bench/baselines/2026-12-30-docker-desktop-combined/tables.py
 ```
 
 ## Memory

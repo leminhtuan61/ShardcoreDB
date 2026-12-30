@@ -1,0 +1,35 @@
+start: 2026-12-30 13:16:01
+macOS load average: { 7.20 8.05 9.04 }
+macOS swap: total = 10240.00M  used = 9265.50M  free = 974.50M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded 
+containers (docker ps):
+  rtl-load shardcoredb-dev Up 4 minutes (Paused)
+  rtl-a shardcoredb-dev Up 40 minutes (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  rtl-load 85.35MiB / 7.667GiB
+  rtl-a 719.3MiB / 7.667GiB
+docker VM memory: MemAvailable 6788 MB
+end: 2026-12-30 13:57:23
+macOS load average: { 4.47 5.06 5.25 }
+macOS swap: total = 10240.00M  used = 8869.56M  free = 1370.44M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded 
+containers (docker ps):
+  rtl-load shardcoredb-dev Up 46 minutes (Paused)
+  rtl-a shardcoredb-dev Up About an hour (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  rtl-load 85.35MiB / 7.667GiB
+  rtl-a 719.3MiB / 7.667GiB
+docker VM memory: MemAvailable 6770 MB
+pmset -g log from 2026-12-30 13:16:01 to 2026-12-30 13:57:23: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (42 samples):
+  macOS load average (1 min): lowest 4.09, mean 5.11, highest 7.18
+  containers of other work seen running: 
+  containers of other work seen paused: rtl-load,rtl-a, 
+server binaries in the images after the invocation (sha256):
+  scbench-shardcoredb:local 54124d9851ac4a46dd0e7e99b08965e5eff04c00e70c3ab5ac0e031b37d60356
+  scbench-shardcoredb-base:local b9a28a0d0ab28d5926d7389304478ddbc8d12a7877994931be6b92fd95c8cad2

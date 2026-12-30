@@ -1,0 +1,6 @@
+05:30:09Z churn/k1000000-v32-ttl/shardcoredb/rep1: available=7151MB estimated_need=294MB headroom=2048MB; other containers: 
+05:30:55Z churn/k1000000-vmixed-ttl/shardcoredb/rep1: available=7152MB estimated_need=483MB headroom=2048MB; other containers: 
+05:31:43Z churn/k1000000-v32-ttl/shardcoredb/rep2: available=7147MB estimated_need=294MB headroom=2048MB; other containers: 
+05:32:30Z churn/k1000000-vmixed-ttl/shardcoredb/rep2: available=7158MB estimated_need=483MB headroom=2048MB; other containers: 
+05:33:17Z churn/k1000000-v32-ttl/shardcoredb/rep3: available=7160MB estimated_need=294MB headroom=2048MB; other containers: 
+05:34:04Z churn/k1000000-vmixed-ttl/shardcoredb/rep3: available=7163MB estimated_need=483MB headroom=2048MB; other containers: 

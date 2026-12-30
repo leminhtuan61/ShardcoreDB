@@ -1,0 +1,12 @@
+05:27:31Z static/k1000000-v32-ttl/shardcoredb/rep1: available=7157MB estimated_need=154MB headroom=2048MB; other containers: 
+05:27:37Z static/k1000000-v32-ttl/valkey/rep1: available=7154MB estimated_need=154MB headroom=2048MB; other containers: 
+05:27:46Z static/k1000000-vmixed-ttl/shardcoredb/rep1: available=7147MB estimated_need=254MB headroom=2048MB; other containers: 
+05:27:51Z static/k1000000-vmixed-ttl/valkey/rep1: available=7155MB estimated_need=254MB headroom=2048MB; other containers: 
+05:28:01Z static/k1000000-v32-ttl/shardcoredb/rep2: available=7151MB estimated_need=154MB headroom=2048MB; other containers: 
+05:28:06Z static/k1000000-v32-ttl/valkey/rep2: available=7150MB estimated_need=154MB headroom=2048MB; other containers: 
+05:28:16Z static/k1000000-vmixed-ttl/shardcoredb/rep2: available=7144MB estimated_need=254MB headroom=2048MB; other containers: 
+05:28:21Z static/k1000000-vmixed-ttl/valkey/rep2: available=7155MB estimated_need=254MB headroom=2048MB; other containers: 
+05:28:30Z static/k1000000-v32-ttl/shardcoredb/rep3: available=7145MB estimated_need=154MB headroom=2048MB; other containers: 
+05:28:35Z static/k1000000-v32-ttl/valkey/rep3: available=7146MB estimated_need=154MB headroom=2048MB; other containers: 
+05:28:44Z static/k1000000-vmixed-ttl/shardcoredb/rep3: available=7148MB estimated_need=254MB headroom=2048MB; other containers: 
+05:28:49Z static/k1000000-vmixed-ttl/valkey/rep3: available=7150MB estimated_need=254MB headroom=2048MB; other containers: 
