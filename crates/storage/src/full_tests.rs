@@ -229,6 +229,48 @@ fn dead_entries_in_the_survivor_segment_are_reclaimed() {
     }
 }
 
+/// A search for a segment to clean that is spread over several steps has
+/// passed a segment by the time entries die in it. The write that then
+/// finds the log full gets that room all the same: it does not take the
+/// word of a search that began before it.
+#[test]
+fn garbage_behind_a_search_under_way_is_reclaimed() {
+    const MAX: usize = 8;
+    // The search is still under way when the write comes, or a later step
+    // of the cleaner has brought it to its end, without a segment.
+    for search_ended in [false, true] {
+        let mut engine = Engine::with_config(config(MAX));
+        // A key with a deadline, so that the cleaner looks through the
+        // segment table for segments of expired items whenever it is
+        // called.
+        let expiring = SetOptions::new().expire_at(1_000);
+        assert_eq!(engine.set(b"deadline", &VALUE, expiring, 0), STORED);
+        let full = fill(&mut engine, 0);
+        assert_eq!(engine.log_segments(), MAX - 1);
+        assert_eq!(engine.log_stats().dead_bytes, 0);
+        assert!(!engine.room_pending(0));
+        // A step with a budget for two entries of the segment table leaves
+        // the search in the middle.
+        assert!(engine.clean(32, 0).pending);
+        // One item's worth of the first segment, which the search has
+        // passed, dies: just enough for the cleaner to take the segment.
+        for i in 0..(MAX_ITEM / ITEM) as u32 {
+            assert!(engine.del(&key(i), 0));
+        }
+        assert_eq!(engine.log_stats().dead_closed_bytes, MAX_ITEM);
+        if search_ended {
+            let step = engine.clean(SEGMENT, 0);
+            assert_eq!((step.segments_freed, step.relocated), (0, 0));
+        }
+
+        assert_eq!(put(&mut engine, full), STORED, "{search_ended}");
+        // All that died is room again, to the last item.
+        assert_eq!(fill(&mut engine, full + 1), full + (MAX_ITEM / ITEM) as u32);
+        assert_eq!(engine.log_stats().dead_bytes, 0);
+        engine.check_invariants();
+    }
+}
+
 /// The garbage a write cannot get at: a closed segment is only worth
 /// cleaning when it has at least one item's worth (the largest the log
 /// stores) of dead bytes, because moving its live entries can lose that
