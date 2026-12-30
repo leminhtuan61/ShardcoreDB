@@ -105,6 +105,8 @@ pub struct NodeStatus {
     memory: Box<[PeerMemory]>,
     /// The data directory, if this start has written its `node.meta`.
     new_directory: Option<PathBuf>,
+    /// See [`NodeStatus::set_refused`].
+    refused: AtomicBool,
 }
 
 /// What another node said its memory limit is.
@@ -135,6 +137,7 @@ impl NodeStatus {
             max_memory: 0,
             memory: Box::default(),
             new_directory: None,
+            refused: AtomicBool::new(false),
         }
     }
 
@@ -204,6 +207,18 @@ impl NodeStatus {
     /// another node.
     pub fn matched(&self) -> bool {
         self.matched.load(Ordering::Relaxed)
+    }
+
+    /// A thread of this node stops the server because another node
+    /// refused it, or it the other, before any node had accepted it.
+    pub fn set_refused(&self) {
+        self.refused.store(true, Ordering::Relaxed);
+    }
+
+    /// `true` once a thread has stopped the server for a refusal; see
+    /// [`set_refused`](Self::set_refused).
+    pub fn refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
     }
 
     /// Publishes the figures of `shard`.
@@ -483,6 +498,9 @@ mod tests {
             ]
         );
         assert_eq!(status.new_directory(), None);
+        assert!(!status.refused());
+        status.set_refused();
+        assert!(status.refused());
         let status = status.with_new_directory(Path::new("/data/n2"));
         assert_eq!(status.new_directory(), Some(Path::new("/data/n2")));
     }

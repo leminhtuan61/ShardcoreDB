@@ -145,6 +145,11 @@ impl Claim {
         !self.found
     }
 
+    /// `true` if the directory was there when it was checked.
+    pub fn directory_exists(&self) -> bool {
+        self.lock.is_some()
+    }
+
     /// Makes the directory this node's: creates it if it is missing, locks
     /// it if that was not done yet, and writes `node.meta` if there is
     /// none. Returns the lock, which the server holds for as long as it
@@ -168,6 +173,32 @@ impl Claim {
         self.meta.open(dir)?;
         Ok(lock)
     }
+}
+
+/// Removes what the first start of a node wrote to its data directory
+/// `dir`: `node.meta` and the directories of the shards, and with
+/// `created` the lock file and the directory itself, which that start
+/// made. For a node that stops before it has taken part in its cluster;
+/// the caller still holds the lock. Anything else in the directory stays,
+/// and then so does the directory.
+pub fn discard_first_start(dir: &Path, created: bool) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == META_NAME || name == META_TMP_NAME {
+            fs::remove_file(entry.path())?;
+        } else if name.starts_with("shard-") {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    if created {
+        fs::remove_file(dir.join(LOCK_NAME))?;
+        fs::remove_dir(dir)?;
+    }
+    Ok(())
 }
 
 /// What `node.meta` records about the node a data directory belongs to.
@@ -497,6 +528,55 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn what_a_first_start_wrote_is_removed_and_nothing_else() {
+        let dir = TempDir::new();
+        let mut settings = settings();
+        settings.cluster_state = ClusterState::New;
+        let shards = |data: &Path| {
+            for shard in ["shard-0", "shard-1"] {
+                fs::create_dir(data.join(shard)).unwrap();
+                fs::write(data.join(shard).join("wal-0000000000000001.log"), b"log").unwrap();
+            }
+        };
+        let names = |data: &Path| {
+            let entries = fs::read_dir(data).unwrap();
+            let mut names: Vec<String> = entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // A directory the start made: it goes.
+        settings.data_dir = dir.0.join("data");
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(claim.first_start() && !claim.directory_exists());
+        let lock = claim.open(&settings.data_dir).unwrap();
+        shards(&settings.data_dir);
+        discard_first_start(&settings.data_dir, false).unwrap();
+        assert_eq!(names(&settings.data_dir), [LOCK_NAME]);
+        shards(&settings.data_dir);
+        discard_first_start(&settings.data_dir, true).unwrap();
+        assert!(!settings.data_dir.exists());
+        drop(lock);
+
+        // A directory that was there, empty or with a file of someone
+        // else: it stays, with that file and the lock file.
+        fs::create_dir(&settings.data_dir).unwrap();
+        fs::write(settings.data_dir.join("notes"), b"kept").unwrap();
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(claim.first_start() && claim.directory_exists());
+        let _lock = claim.open(&settings.data_dir).unwrap();
+        shards(&settings.data_dir);
+        assert!(settings.data_dir.join(META_NAME).exists());
+        discard_first_start(&settings.data_dir, false).unwrap();
+        assert_eq!(names(&settings.data_dir), [LOCK_NAME, "notes"]);
+        // And is as good as new for the next start.
+        drop(_lock);
+        assert!(settings.prepare(4, client(6379)).unwrap().first_start());
     }
 
     #[test]

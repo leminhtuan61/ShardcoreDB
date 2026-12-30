@@ -226,15 +226,21 @@ among nodes with 2 gets as far as listening, and then:
 
 ```text
 shardcoredb: shard 0: refused a connection with another node of --peers: the peer runs 2 threads, this server runs 4
+shardcoredb: this start was the first on the data directory /data/n3 and the node has taken no part in its cluster: what the start wrote there is removed
 shardcoredb: event loop failed: this node cannot join its cluster: the peer runs 2 threads, this server runs 4. No other node of --peers has accepted this one since it started, so the server stops; start it with the settings of the other nodes
 ```
 
 It exits with status 1. The other nodes log the same refusal and go on. This is the one
 refusal that comes after the data directory was written, because only another node can
-tell: when the directory was new at this start, the message goes on to say so and names
-it. Remove that directory before the node is started with the right settings. A node that has been accepted by any other node since
-it started does not stop for a later mismatch, it only logs it. Of two nodes that meet
-first and differ, both stop.
+tell. A node that stops this way has taken nothing from another node and sent nothing to
+one, so when the directory was new at this start, the node removes what it wrote there
+(`node.meta` and the directories of its shards) once its threads have ended, and leaves the
+directory as it found it: missing if the start had made it, otherwise with nothing but the
+`LOCK` file and whatever else was there before. The node can then be started with the right
+settings and `--cluster-state new`, like a node that was never started. A directory that
+was the node's before this start is not touched. A node that has been accepted by any other
+node since it started does not stop for a later mismatch, it only logs it. Of two nodes
+that meet first and differ, both stop.
 
 ## How a client finds the leader
 
@@ -292,7 +298,7 @@ max_memory_mismatches:0
 | `node_id`, `leader_node_id` | This node, and the node that leads shard 0; 0 while none is known |
 | `cluster_nodes` | Number of nodes in `--peers` |
 | `shards_led`, `shards_served` | Shards this node leads, and shards it answers commands for. The leader node serves clients fully when `shards_served` equals the number of shards: each shard elects on its own and the nodes then bring the leaders to the node that leads shard 0, so for a moment after an election a node can be `master` and still answer `-TRYAGAIN` or `-READONLY` for the keys of some shards |
-| `shards_ready`, `ready` | Shards that are ready, and `1` when every shard is. A node answers `PING` as soon as it listens, before its shards know a leader. A shard is ready once it knows a leader, has executed its log up to what was committed when it first knew one after the start, and is not in the middle of being sent a snapshot; on the node that leads, once it also serves. Wait for `ready:1` after starting a node rather than sending a command until it is taken. It does not say that a follower has everything the leader has: compare `applied` with the leader's `commit` for that |
+| `shards_ready`, `ready` | Shards that are ready, and `1` when every shard is. A node answers `PING` as soon as it listens, before its shards know a leader. A shard is ready once it knows a leader, has executed its log up to what was committed when it first knew one after the start, and is not in the middle of being sent a snapshot; on the node that leads, once it also serves. Wait for `ready:1` after starting a node rather than sending a command until it is taken. It does not say that a follower has everything the leader has: compare `applied` with the leader's `commit` for that, to within a tick: both are figures of the node's last tick, so a write that the leader has just acknowledged may not be counted in its `commit` yet |
 | `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), to how many other nodes the thread is connected (2 when all three nodes are up), whether it is ready, to how many nodes it is sending a snapshot (`sending`) and whether it is loading one (`loading`). The figures are those of the last tick, except `ready` |
 | `peer_frames_dropped` | Messages for other nodes dropped because a connection's output was full; the protocol sends again what matters |
 | `raft_*` | Counters of the shards' members, added up; among them `raft_compactions` (logs cut), `raft_snapshots_sent`, `raft_loads_done` (snapshots of another node loaded), `raft_time_entries` (see [Expiry](#expiry-and-time)), `raft_writes_shed` (writes answered `-TRYAGAIN` under backlog) |

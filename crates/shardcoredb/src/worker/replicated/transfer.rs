@@ -71,6 +71,11 @@
 //! stops receiving from the other nodes ([`Transfers::congested`]) until
 //! it is down to [`RELEASE_BELOW`], so that the bytes wait in the kernel
 //! and the sender, whose output then fills up, reads no further pieces.
+//! The heartbeats of the leader wait in the kernel with them, so at every
+//! tick of that time the member is told (`snapshot_waits`) and tells the
+//! leader that it is there: otherwise a node that loads slowly is taken
+//! for gone, the leader gives up its place if it needs the node for a
+//! majority, and the snapshot is begun again by the next one.
 //! That is all the memory a snapshot takes besides the store it becomes,
 //! whatever its length.
 //!

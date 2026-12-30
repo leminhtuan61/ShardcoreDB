@@ -872,6 +872,12 @@ impl Worker {
         // counts its timeouts in them, and so does the transport.
         while now >= replication.next_tick {
             replica.tick(&replication.status.view);
+            // The thread takes nothing from the other nodes while it has
+            // more of a snapshot than it has loaded: the member answers
+            // for the heartbeats it does not see meanwhile.
+            if replication.transfers.congested() {
+                replica.snapshot_waits();
+            }
             if let Some(peers) = &mut replication.peers {
                 peers.tick(store, &mut replication.links)?;
             }
@@ -1011,19 +1017,15 @@ impl Worker {
                 );
             }
             if !replication.status.matched() {
+                // Nothing of another node was taken in and nothing was
+                // sent to one. If this start was the first on the data
+                // directory, the server removes what it wrote there when
+                // its threads have ended.
+                replication.status.set_refused();
                 return Err(io::Error::other(format!(
                     "this node cannot join its cluster: {mismatch}. No other node of --peers \
                      has accepted this one since it started, so the server stops; start it \
-                     with the settings of the other nodes{}",
-                    replication
-                        .status
-                        .new_directory()
-                        .map_or_else(String::new, |dir| format!(
-                            ". This start has written the data directory {} with the settings it \
-                         was given: remove that directory before the node is started with \
-                         other settings",
-                            dir.display()
-                        ))
+                     with the settings of the other nodes"
                 )));
             }
         }

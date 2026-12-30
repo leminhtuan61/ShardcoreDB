@@ -263,6 +263,10 @@ pub struct Server {
     /// the server is dropped, behind its threads.
     #[cfg(feature = "replication")]
     _data_dir: Option<crate::cluster::DirLock>,
+    /// With the first start of a replicated node on its data directory:
+    /// the status of the node, and `true` if the start made the directory.
+    #[cfg(feature = "replication")]
+    first_start: Option<(Arc<crate::cluster::NodeStatus>, bool)>,
 }
 
 impl Server {
@@ -386,6 +390,8 @@ impl Server {
         #[cfg(feature = "replication")]
         let mut data_dir = None;
         #[cfg(feature = "replication")]
+        let mut new_directory = None;
+        #[cfg(feature = "replication")]
         if let (Some(replication), Some(claim)) = (&config.replication, claim) {
             let others: Vec<u64> = (replication.peers.iter().map(|peer| peer.id))
                 .filter(|id| *id != replication.node_id)
@@ -403,6 +409,7 @@ impl Server {
                 })?;
             }
             let first_start = claim.first_start();
+            let created = !claim.directory_exists();
             data_dir = Some(
                 claim
                     .open(&replication.data_dir)
@@ -417,7 +424,11 @@ impl Server {
             if first_start {
                 status = status.with_new_directory(&replication.data_dir);
             }
-            view = Some(Arc::new(status));
+            let status = Arc::new(status);
+            if first_start {
+                new_directory = Some((Arc::clone(&status), created));
+            }
+            view = Some(status);
         }
         #[cfg(feature = "replication")]
         let mut peer_listeners = peer_listeners.into_iter();
@@ -466,6 +477,8 @@ impl Server {
             workers: Vec::with_capacity(threads),
             #[cfg(feature = "replication")]
             _data_dir: data_dir,
+            #[cfg(feature = "replication")]
+            first_start: new_directory,
         };
         let (ready_tx, ready_rx) = mpsc::channel();
         let setups = listeners.into_iter().zip(inboxes).zip(outboxes).enumerate();
@@ -605,7 +618,48 @@ impl Server {
                 result = ended;
             }
         }
+        #[cfg(feature = "replication")]
+        self.discard_refused_first_start();
         result
+    }
+
+    /// A node that stopped because it was refused before any other node
+    /// had accepted it has taken nothing from the others and told them
+    /// nothing. If its start was the first on the data directory, what it
+    /// wrote there is the directory of a node with the wrong settings and
+    /// is removed, so that the directory is as it was found. Called when
+    /// every thread has ended: none can be accepted any more.
+    #[cfg(feature = "replication")]
+    fn discard_refused_first_start(&mut self) {
+        let Some((status, created)) = self.first_start.take() else {
+            return;
+        };
+        let (true, Some(dir)) = (status.refused(), status.new_directory()) else {
+            return;
+        };
+        if status.matched() {
+            // Another thread was accepted while this one was refused: the
+            // node may have voted.
+            eprintln!(
+                "shardcoredb: the data directory {} was written by this start and is kept, \
+                 because another node had accepted a thread of this one: remove it before \
+                 the node is started with other settings",
+                dir.display()
+            );
+            return;
+        }
+        match crate::cluster::discard_first_start(dir, created) {
+            Ok(()) => eprintln!(
+                "shardcoredb: this start was the first on the data directory {} and the node \
+                 has taken no part in its cluster: what the start wrote there is removed",
+                dir.display()
+            ),
+            Err(error) => eprintln!(
+                "shardcoredb: what this start wrote to the data directory {} could not be \
+                 removed ({error}): remove it before the node is started with other settings",
+                dir.display()
+            ),
+        }
     }
 }
 

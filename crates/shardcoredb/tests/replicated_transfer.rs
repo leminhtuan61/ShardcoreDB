@@ -26,8 +26,9 @@
 //!
 //! A node ends itself at a chosen place when it is started with
 //! `SHARDCOREDB_KILL_AT` (see the server's module `killpoint`). The ticks
-//! are shortened so that elections take fractions of a second, and in the
-//! tests with little data the logs are cut every 256 KiB.
+//! are shortened to 20 ms, with an election timeout of 50 of them, so that
+//! elections take a second or two, and in the tests with little data the
+//! logs are cut every 256 KiB.
 //!
 //! Whether a node is ready is asked of the node (`ready` in `INFO
 //! replication`), and the node that leads is found the same way; no test
@@ -54,6 +55,16 @@ use common::script::request;
 const THREADS: usize = 2;
 /// Length of a tick, in milliseconds.
 const TICK_MS: &str = "20";
+/// Ticks without a leader after which a node asks for votes, and without
+/// a majority after which a leader gives up its place: a second. With
+/// less, a node that loads a snapshot on a busy machine does not answer
+/// the leader in time, the leader steps down, and the snapshot is begun
+/// again in the next term, for as long as the machine stays busy.
+/// `SHARDCOREDB_TEST_ELECTION_TICKS` says another number, to run the tests
+/// through just that.
+fn election_ticks() -> String {
+    std::env::var("SHARDCOREDB_TEST_ELECTION_TICKS").unwrap_or_else(|_| "50".to_owned())
+}
 /// Bytes of log after which a shard snapshots: the least there is. A
 /// shard keeps as many bytes of the log before its snapshot in memory.
 const SNAPSHOT_BYTES: u64 = 262_144;
@@ -196,9 +207,13 @@ fn free_ports(count: u16) -> u16 {
 
 /// The nodes of a cluster, which are numbered from 1.
 struct Cluster {
+    /// Before the directories: a node is ended before its data directory
+    /// is removed. A node whose directory goes while it runs stops with
+    /// an error when it next makes a file there, which is what it does
+    /// behind every snapshot.
+    nodes: Vec<Option<Server>>,
     dirs: Vec<TempDir>,
     ports: Vec<u16>,
-    nodes: Vec<Option<Server>>,
     /// The nodes that stand still (`SIGSTOP`): they are not asked
     /// anything.
     still: Vec<bool>,
@@ -246,6 +261,7 @@ impl Cluster {
         let data = self.data(node);
         let threads = THREADS.to_string();
         let snapshot_bytes = self.snapshot_bytes.to_string();
+        let election_ticks = election_ticks();
         let args = [
             "--peers",
             &peers,
@@ -259,6 +275,8 @@ impl Cluster {
             &threads,
             "--raft-tick-ms",
             TICK_MS,
+            "--raft-election-ticks",
+            &election_ticks,
             "--raft-snapshot-bytes",
             &snapshot_bytes,
         ];
@@ -302,7 +320,11 @@ impl Cluster {
         let server = self.nodes[node as usize - 1]
             .as_ref()
             .expect("a running node");
-        server.signal(if still { libc::SIGSTOP } else { libc::SIGCONT });
+        if still {
+            server.stand_still();
+        } else {
+            server.signal(libc::SIGCONT);
+        }
         self.still[node as usize - 1] = still;
     }
 
@@ -429,8 +451,11 @@ impl Cluster {
         lengths
     }
 
-    /// Waits until `node` has applied what `leader` has committed, in
-    /// every shard.
+    /// Waits until `node` has applied what `leader` says it has
+    /// committed, in every shard. A node publishes these figures at its
+    /// ticks, so the leader can have committed and acknowledged a write
+    /// that its figure does not count yet: this is a wait for the node to
+    /// be about there, not a proof that it holds the last write.
     #[track_caller]
     fn follows(&self, node: u64, leader: u64) {
         for shard in 0..THREADS {
@@ -484,6 +509,15 @@ impl Drop for Cluster {
             };
             eprintln!("--- node {node} {state}");
         }
+    }
+}
+
+/// Sets a flag when it goes, however it goes.
+struct Done<'a>(&'a AtomicBool);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -742,6 +776,10 @@ fn caught_up_by_a_snapshot(name: &str, kill: Kill, missed: Missed) {
     let stays = stays.expect("three nodes");
     assert!(cluster.count(leader, "raft_compactions") >= THREADS as u64);
     cluster.follows(stays, leader);
+    // How far the logs go that the node which is behind has to take.
+    let wrote_to: Vec<u64> = (0..THREADS)
+        .map(|shard| cluster.shard(leader, shard, "commit"))
+        .collect();
 
     // The node that has everything goes; the one that is behind comes
     // back and can only be helped by a snapshot of the leader.
@@ -792,9 +830,26 @@ fn caught_up_by_a_snapshot(name: &str, kill: Kill, missed: Missed) {
             .matches("keys from the snapshot at log entry")
             .count() as u64;
     }
-    // Only the node that has the writes can lead, and it does not before
-    // the other one has taken what it missed.
-    assert_eq!(cluster.leader(), leader, "a node that is behind leads");
+    // Only a node that has the writes can lead: the one that had them all
+    // along, or the other one once it has taken what it missed. On a busy
+    // machine the first can miss its ticks and lose its place to the
+    // second by now; a node that leads without the writes fails here.
+    let leads = cluster.leader();
+    if leads != leader {
+        assert_eq!(leads, behind, "a node that is down leads");
+        eprintln!("{name}: node {behind}, which was behind, leads once it has caught up");
+        // The figure is that of the node's last tick, so it is given
+        // the time to get there; without the writes it never does.
+        for (shard, wrote_to) in wrote_to.iter().enumerate() {
+            let what = format!(
+                "node {behind} leads shard {shard} and has not applied its log up to \
+                 {wrote_to}, where the writes it missed end"
+            );
+            eventually(&what, || {
+                cluster.shard(behind, shard, "applied") >= *wrote_to
+            });
+        }
+    }
     cluster.wait_ready(behind);
     write(&cluster, "c", 0..40, 16);
     cluster.follows(behind, leader);
@@ -998,6 +1053,10 @@ fn two_nodes_are_sent_their_snapshots_at_the_same_time() {
             cluster.stand_still(*node, false);
         }
         thread::scope(|scope| {
+            // Also when a wait below gives up: the scope ends only when
+            // the thread that asks has ended, and a test that fails must
+            // end.
+            let _done = Done(&done);
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
                     for node in cluster.all().filter(|node| !behind.contains(node)) {
@@ -1019,7 +1078,6 @@ fn two_nodes_are_sent_their_snapshots_at_the_same_time() {
                     cluster.count(node, "raft_loads_done") == THREADS as u64
                 });
             }
-            done.store(true, Ordering::Relaxed);
         });
         if most.load(Ordering::Relaxed) == 2 {
             break wrote;
@@ -1029,16 +1087,34 @@ fn two_nodes_are_sent_their_snapshots_at_the_same_time() {
             "in {rounds} rounds no shard was sending to both nodes at once"
         );
     };
-    // Whoever leads by now; on a busy machine that can be another node
-    // than before.
-    let leader = cluster.leader();
     write(&cluster, "c", 0..40, 16);
-    // Every node holds every key, the two that came back included.
-    let expected = cluster.keys(leader);
-    assert!(expected >= (written + 80) as u64, "{expected} keys");
+    // Every node holds every key, the two that came back included. The
+    // count is that of whoever leads now, which on a busy machine can be
+    // another node than the one that led a moment ago: that one may have
+    // stopped leading because it stood still, and is then behind until
+    // it has caught up. A leader that has lost a key never gets to the
+    // count.
+    let (mut leader, mut expected) = (0, 0);
+    eventually(
+        "the leader does not hold every key that was written",
+        || {
+            leader = cluster.leader();
+            expected = cluster.keys(leader);
+            expected >= (written + 80) as u64
+        },
+    );
+    // A node gets there a moment after the leader has acknowledged the
+    // last write: an acknowledgement takes three of the five nodes. What
+    // the leader says it has committed is no measure of that moment, see
+    // `follows`, so the count itself is waited for; a node that has lost
+    // a key never gets to it.
+    let mut failed = 0;
     for node in behind {
         cluster.follows(node, leader);
-        assert_eq!(cluster.keys(node), expected, "keys on node {node}");
+        eventually(&format!("node {node} does not hold every key"), || {
+            cluster.keys(node) == expected
+        });
+        failed += cluster.count(node, "raft_loads_failed");
     }
 
     // With the two nodes that came back and one more, what there is to
@@ -1053,7 +1129,8 @@ fn two_nodes_are_sent_their_snapshots_at_the_same_time() {
     check(&cluster, "c", 40, 16);
     println!(
         "transfer-two: {written} writes of {len} bytes while two nodes were down; both were \
-         sent the snapshots of {THREADS} shards, both at a time, in round {rounds}"
+         sent the snapshots of {THREADS} shards, both at a time, in round {rounds}; {failed} \
+         snapshots that had begun to arrive were given up and sent again"
     );
 }
 
