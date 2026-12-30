@@ -1,9 +1,8 @@
 //! One member of the group of nodes that replicates one shard.
 //!
 //! [`Group`] wraps the consensus protocol (the Raft implementation of the
-//! `raft` crate) for a group with fixed members, and turns it into plain
-//! data in and plain data out. It reads no clock, sends nothing and writes
-//! nothing; the caller does:
+//! `raft` crate) and turns it into plain data in and plain data out. It
+//! reads no clock, sends nothing and writes nothing; the caller does:
 //!
 //! * time passes when the caller says so, with [`Group::tick`];
 //! * what peers sent goes in with [`Group::step`], writes for the shard
@@ -27,6 +26,51 @@
 //! leader how it went ([`Group::report_snapshot`]). The ready that follows
 //! on the member that took it says so ([`Ready::snapshot`]) and has
 //! written the snapshot's mark to the log.
+//!
+//! # Members
+//!
+//! The members of a group change one at a time, by entries of the log
+//! ([`Group::propose_conf`]): a member is added as a learner, which is sent
+//! the log and neither votes nor counts towards a majority; a learner is
+//! promoted to a voter; a member is removed. One voter changes per step, so
+//! that every majority of the members before a step and every majority of
+//! those after it have a member in common.
+//!
+//! A change takes effect on a member when that member applies the entry
+//! ([`Group::apply_conf_change`]), not when the entry is appended. Until
+//! then the member counts majorities, and asks to be elected, with the
+//! members it had. Three rules keep members that are at different places
+//! from electing two leaders:
+//!
+//! * A leader takes a change only when it has applied every earlier one,
+//!   and an entry of its own term. So a change is in the log only behind
+//!   changes that are committed.
+//! * A member does not ask to be elected while a change is committed and
+//!   not applied by it (the protocol looks for one in the log).
+//! * A member knows the changes before the last one in its log to be
+//!   committed. The commit index comes in the message that brings the
+//!   entries behind a change, and is written with them, in the records of
+//!   one ready. After a restart the log says so by itself
+//!   ([`ShardLog::recover_with`](crate::log::ShardLog::recover_with)), also
+//!   where a write was cut short between the entries and the commit index.
+//!
+//! Together: whoever asks to be elected is at most one change behind what
+//! is committed anywhere.
+//!
+//! A member that is started with no members ([`ShardLog::with_members`])
+//! joins a group: it never asks to be elected and takes what a leader
+//! sends it. It learns the members from the first change it applies (an
+//! entry that changes the members names the members it makes, since those
+//! the group began with are not in the log), or from a snapshot that names
+//! it, and is a learner from the entry that added it on.
+//!
+//! A leader that applies its own removal stops leading at once. The
+//! protocol would leave it in place, and it fails on a leader that is not
+//! among its own members as soon as the commit index moves. So that the
+//! others need not wait for an election timeout, the member asks the voter
+//! that holds most of its log to take over: when it steps down, and again
+//! at every tick for one election timeout, since a voter that has not
+//! applied the removal yet cannot.
 //!
 //! # Waiting for the disk
 //!
@@ -71,19 +115,24 @@ use std::collections::VecDeque;
 
 use bytes::Bytes;
 
-use raft::eraftpb::{HardState as RaftHardState, MessageType};
+use raft::eraftpb::{
+    ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, EntryType,
+    HardState as RaftHardState, MessageType,
+};
+use raft::protocompat::PbMessageExt;
 use raft::{RawNode, ReadOnlyOption, SnapshotStatus, StateRole};
 
 pub use raft::eraftpb::Message;
 
-use crate::log::{ShardLog, plain_entry};
+use crate::log::{Members, ShardLog, kept_entry};
 use crate::wal::{HardState, RecordWriter, SnapshotMark};
 
 /// How a member of a group is set up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupConfig {
-    /// The id of this member; one of the members of the [`ShardLog`], and
-    /// not 0.
+    /// The id of this member, not 0. One of the members of the
+    /// [`ShardLog`], unless the member joins the group or was removed from
+    /// it.
     pub id: u64,
     /// A member that has heard nothing from a leader for this many ticks,
     /// plus a random number of ticks below the same, asks to be elected.
@@ -171,6 +220,254 @@ pub struct Committed {
     pub data: Bytes,
 }
 
+/// What one change of the members does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Step {
+    /// A node that is not a member becomes a learner.
+    AddLearner,
+    /// A learner becomes a voter.
+    Promote,
+    /// A member, voter or learner, is a member no more.
+    Remove,
+}
+
+/// A change of the members of a group, by one member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfChange {
+    /// What happens to the member.
+    pub step: Step,
+    /// The member.
+    pub id: u64,
+    /// Bytes that go with the change into the entry and come back when it
+    /// is applied, e.g. the address of a new member. Opaque to the group.
+    pub context: Vec<u8>,
+}
+
+impl ConfChange {
+    /// The change as the protocol reads it: one step of one member.
+    fn single(&self) -> ConfChangeV2 {
+        let mut single = ConfChangeSingle {
+            node_id: self.id,
+            ..Default::default()
+        };
+        single.set_change_type(match self.step {
+            Step::AddLearner => ConfChangeType::AddLearnerNode,
+            Step::Promote => ConfChangeType::AddNode,
+            Step::Remove => ConfChangeType::RemoveNode,
+        });
+        ConfChangeV2 {
+            changes: vec![single],
+            ..Default::default()
+        }
+    }
+
+    /// The change as it is written into an entry: the step, and with it
+    /// the members it makes of `before` and the context.
+    ///
+    /// ```text
+    /// offset  size  field
+    ///      0     4  number of voters, LE
+    ///      4     4  number of learners, LE
+    ///      8        the voters, then the learners: 8 bytes each, LE,
+    ///               each list in ascending order
+    ///               the context of the change
+    /// ```
+    ///
+    /// These bytes are what the protocol calls the context of the change.
+    /// The step alone says what changes, not from what: a member that was
+    /// started with no members applies the log from its first entry, and
+    /// the members the group began with are not in the log.
+    fn encode(&self, before: &Members) -> ConfChangeV2 {
+        let after = self.after(before);
+        let (voters, learners) = (after.voters(), after.learners());
+        let mut named = Vec::with_capacity(8 + 8 * (voters.len() + learners.len()));
+        named.extend_from_slice(&(voters.len() as u32).to_le_bytes());
+        named.extend_from_slice(&(learners.len() as u32).to_le_bytes());
+        for id in voters.iter().chain(learners) {
+            named.extend_from_slice(&id.to_le_bytes());
+        }
+        named.extend_from_slice(&self.context);
+        let mut change = self.single();
+        change.context = named;
+        change
+    }
+
+    /// The change an entry holds and the members it names, if it is one
+    /// this crate proposes: of one member, in one step.
+    fn decode(data: &[u8]) -> Option<(Self, Members)> {
+        let mut change = ConfChangeV2::default();
+        change.merge_from_bytes(data).ok()?;
+        let [single] = change.changes.as_slice() else {
+            return None;
+        };
+        if change.get_transition() != ConfChangeTransition::Auto {
+            return None;
+        }
+        let step = match single.get_change_type() {
+            ConfChangeType::AddLearnerNode => Step::AddLearner,
+            ConfChangeType::AddNode => Step::Promote,
+            ConfChangeType::RemoveNode => Step::Remove,
+        };
+        let named = &change.context[..];
+        let count = |at: usize| {
+            let bytes = named.get(at..at + 4)?;
+            Some(u32::from_le_bytes(bytes.try_into().ok()?) as usize)
+        };
+        let (voters, learners) = (count(0)?, count(4)?);
+        let end = voters
+            .checked_add(learners)?
+            .checked_mul(8)?
+            .checked_add(8)?;
+        let ids: Vec<u64> = named
+            .get(8..end)?
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|id| u64::from_le_bytes(*id))
+            .collect();
+        // Lists that `Members` takes, as `encode` writes them.
+        let ascending = |ids: &[u64]| ids.windows(2).all(|pair| pair[0] < pair[1]);
+        let (voters, learners) = ids.split_at(voters);
+        let distinct = voters.iter().all(|id| !learners.contains(id));
+        if ids.contains(&0) || !ascending(voters) || !ascending(learners) || !distinct {
+            return None;
+        }
+        let decoded = Self {
+            step,
+            id: single.node_id,
+            context: named[end..].to_vec(),
+        };
+        Some((decoded, Members::new(voters, learners)))
+    }
+
+    /// The members after the change was made to `before`.
+    fn after(&self, before: &Members) -> Members {
+        let mut voters = before.voters().to_vec();
+        let mut learners = before.learners().to_vec();
+        voters.retain(|id| *id != self.id);
+        learners.retain(|id| *id != self.id);
+        match self.step {
+            Step::AddLearner => learners.push(self.id),
+            Step::Promote => voters.push(self.id),
+            Step::Remove => {}
+        }
+        Members::new(&voters, &learners)
+    }
+
+    /// Why the change cannot be made to `members`, if it cannot.
+    fn unfit(&self, members: &Members) -> Option<Unfit> {
+        if self.id == 0 {
+            return Some(Unfit::NoId);
+        }
+        match self.step {
+            Step::AddLearner if members.contains(self.id) => Some(Unfit::Member),
+            Step::Promote if !members.is_learner(self.id) => Some(Unfit::NotLearner),
+            Step::Remove if !members.contains(self.id) => Some(Unfit::NotMember),
+            Step::Remove if members.voters() == [self.id] => Some(Unfit::LastVoter),
+            _ => None,
+        }
+    }
+}
+
+/// Why a change does not fit the members of the group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unfit {
+    /// The id is 0, which no member has.
+    NoId,
+    /// The node to add is a member already.
+    Member,
+    /// The member to promote is not a learner: it votes already, or it is
+    /// not a member.
+    NotLearner,
+    /// The member to remove is not a member.
+    NotMember,
+    /// The member to remove is the only one that votes.
+    LastVoter,
+}
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoId => "0 is not the id of a member",
+            Self::Member => "the node is a member already",
+            Self::NotLearner => "the node is not a learner",
+            Self::NotMember => "the node is not a member",
+            Self::LastVoter => "the member is the only one that votes",
+        })
+    }
+}
+
+/// Why [`Group::propose_conf`] did not take a change. Nothing was added to
+/// the log that changes the members.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfError {
+    /// This member is not the leader.
+    NotLeader(NotLeader),
+    /// The leader is handing leadership over.
+    Transferring,
+    /// The leader has not applied an entry of its own term yet: it does
+    /// not know what the members are that it would change.
+    NewTerm,
+    /// An earlier change is in the log and not applied by the leader.
+    Pending,
+    /// The change does not fit the members as they are.
+    Unfit(Unfit),
+    /// The protocol did not take the change: the leader was removed from
+    /// the group, or too much is waiting to be committed.
+    Dropped,
+}
+
+impl std::fmt::Display for ConfError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotLeader(not_leader) => not_leader.fmt(f),
+            Self::Transferring => write!(f, "the leader is handing leadership over"),
+            Self::NewTerm => write!(f, "the leader has not applied an entry of its term yet"),
+            Self::Pending => write!(f, "an earlier change of the members is not applied yet"),
+            Self::Unfit(unfit) => unfit.fmt(f),
+            Self::Dropped => Dropped.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ConfError {}
+
+/// A committed change of the members that took effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfApplied {
+    /// The change.
+    pub change: ConfChange,
+    /// The members from this entry on.
+    pub members: Members,
+}
+
+/// A committed entry of the kind that changes the members, which changed
+/// nothing: the members are as they were. Every member that has members
+/// finds the same, since each applies the entry to the same members. A
+/// member that joins and has none cannot tell whether a change fits; it
+/// takes the members an entry names as they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfIgnored {
+    /// The entry does not hold a change of one member in one step, or
+    /// names other members than the step makes. No leader that runs this
+    /// code proposes such an entry.
+    Unreadable,
+    /// The change does not fit the members. A leader checks that before it
+    /// proposes, so no leader that runs this code proposed it.
+    Unfit(Unfit),
+}
+
+impl std::fmt::Display for ConfIgnored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable => write!(f, "the entry holds no change of one member"),
+            Self::Unfit(unfit) => unfit.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ConfIgnored {}
+
 /// The answer to a [`Group::read_index`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Read {
@@ -205,6 +502,13 @@ pub struct Ready {
     /// Entries to apply now, in this order; none with
     /// [`GroupConfig::committed_in_ready`] off.
     pub committed: Vec<Committed>,
+    /// The indices of those entries in [`committed`](Self::committed) that
+    /// are changes of the members and not payloads for the shard, in
+    /// ascending order. Each is applied with
+    /// [`Group::apply_conf_change`] when its turn comes. With
+    /// [`GroupConfig::committed_in_ready`] off there are none, and
+    /// [`ShardLog::is_conf`] says it of an entry taken from the log.
+    pub conf_changes: Vec<u64>,
     /// The index of the last entry that may be applied now, if this ready
     /// moved it: the entry is committed and in this member's log, and so
     /// are all before it.
@@ -222,8 +526,9 @@ pub struct Ready {
 /// Why a message from a peer was not taken.
 #[derive(Debug)]
 pub enum StepError {
-    /// It carries an entry that is not [plain](plain_entry). The members of
-    /// a group are fixed, and entries carry nothing but their payload.
+    /// It carries an entry that the log does not [keep](kept_entry): one
+    /// with a context, or a change of the members in the protocol's first
+    /// form, which this crate does not propose.
     Entry,
     /// It names a snapshot, which [`Group::step`] does not take, or it
     /// names none, which [`Group::step_snapshot`] does not take.
@@ -273,7 +578,11 @@ impl std::fmt::Display for Behind {
 impl std::fmt::Display for StepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Entry => write!(f, "the message carries an entry that is not a plain entry"),
+            Self::Entry => write!(
+                f,
+                "the message carries an entry that is neither a plain entry nor a change of the \
+                 members as this server makes them"
+            ),
             Self::Snapshot => write!(f, "the message is not of the kind for a snapshot"),
             Self::Refused(error) => write!(f, "the message was refused: {error}"),
             Self::Behind(behind) => behind.fmt(f),
@@ -367,9 +676,10 @@ pub struct Group {
     contact_ticks: u64,
     /// Ticks since this member started.
     now: u64,
-    /// The other members, each with the tick at which it last answered
-    /// this member as the leader of the current term, or voted for it in
-    /// that term; `None` if it has not.
+    /// The other members, voters and learners, each with the tick at which
+    /// it last answered this member as the leader of the current term, or
+    /// voted for it in that term; `None` if it has not. Learners are kept
+    /// so that one which is promoted counts from its last answer on.
     heard: Vec<(u64, Option<u64>)>,
     /// The term `heard` is about.
     heard_term: u64,
@@ -383,6 +693,9 @@ pub struct Group {
     committed_in_ready: bool,
     /// The term and the vote of the last hard state handed out.
     voted: (u64, u64),
+    /// As a member that led and was removed: the voter it asks to take
+    /// over, the term it led in, and for how many more ticks it asks.
+    heir: Option<(u64, u64, usize)>,
 }
 
 impl Group {
@@ -426,8 +739,7 @@ impl Group {
             disable_proposal_forwarding: true,
             ..Default::default()
         };
-        let others = log.voters().iter().filter(|voter| **voter != config.id);
-        let heard = others.map(|voter| (*voter, None)).collect();
+        let heard = others(log.members(), config.id, &[]);
         let voted = (log.hard_state().term, log.hard_state().vote);
         let raw = RawNode::new(&raft_config, log, logger)?;
         let mut group = Self {
@@ -446,6 +758,7 @@ impl Group {
             read_term: 0,
             committed_in_ready: config.committed_in_ready,
             voted,
+            heir: None,
         };
         group.draw_timeout();
         Ok(group)
@@ -472,6 +785,7 @@ impl Group {
     pub fn tick(&mut self) {
         self.now += 1;
         self.raw.tick();
+        self.ask_heir();
         self.draw_timeout();
     }
 
@@ -480,7 +794,7 @@ impl Group {
         if message.get_msg_type() == MessageType::MsgSnapshot {
             return Err(StepError::Snapshot);
         }
-        if !message.entries.iter().all(plain_entry) {
+        if !message.entries.iter().all(kept_entry) {
             return Err(StepError::Entry);
         }
         // What a member sends to the leader of its term, and only to it.
@@ -529,6 +843,194 @@ impl Group {
             Ok(()) => Ok(self.raw.raft.raft_log.last_index()),
             Err(_) => Err(Dropped),
         }
+    }
+
+    /// Proposes a change of the members, and returns the index its entry
+    /// will have if it is committed. As for [`propose`](Self::propose),
+    /// that the change was taken does not mean that it will be committed.
+    /// It takes effect on each member when that member applies the entry
+    /// ([`apply_conf_change`](Self::apply_conf_change)).
+    ///
+    /// Only a leader takes a change, and only one that
+    ///
+    /// * is not handing leadership over;
+    /// * has applied an entry of its own term, and with it everything that
+    ///   was committed before it was elected;
+    /// * has applied every change of the members in its log: there is one
+    ///   change under way at a time;
+    /// * finds that the change fits the members: the node to add is not a
+    ///   member, the one to promote is a learner, the one to remove is a
+    ///   member and not the only voter.
+    ///
+    /// The protocol asks for less and does not say when it refuses: it
+    /// replaces a change it does not want by an empty entry and reports
+    /// success. So after the protocol took the proposal, the last entry of
+    /// the log is looked at, and the change counts as taken only if that
+    /// entry is one.
+    pub fn propose_conf(&mut self, change: &ConfChange) -> Result<u64, ConfError> {
+        let raft = &self.raw.raft;
+        if raft.state != StateRole::Leader {
+            return Err(ConfError::NotLeader(NotLeader {
+                leader: raft.leader_id,
+            }));
+        }
+        if raft.lead_transferee.is_some() {
+            return Err(ConfError::Transferring);
+        }
+        if !raft.apply_to_current_term() {
+            return Err(ConfError::NewTerm);
+        }
+        if raft.has_pending_conf() {
+            return Err(ConfError::Pending);
+        }
+        // Nothing is pending, so the members that are applied are those the
+        // entry will be applied to.
+        if let Some(unfit) = change.unfit(self.raw.store().members()) {
+            return Err(ConfError::Unfit(unfit));
+        }
+        self.hand_conf(change)
+    }
+
+    /// Hands a change of the members to the protocol, and finds out
+    /// whether the protocol took it.
+    fn hand_conf(&mut self, change: &ConfChange) -> Result<u64, ConfError> {
+        let before = self.raw.raft.raft_log.last_index();
+        let encoded = change.encode(self.raw.store().members());
+        let result = self.raw.propose_conf_change(Vec::new(), encoded);
+        self.draw_timeout();
+        if result.is_err() {
+            return Err(ConfError::Dropped);
+        }
+        let log = &self.raw.raft.raft_log;
+        let index = log.last_index();
+        // A proposal that was taken is at the end of what is not written
+        // yet.
+        let taken = log.unstable.entries.last().is_some_and(|entry| {
+            entry.index == index && entry.get_entry_type() == EntryType::EntryConfChangeV2
+        });
+        if index == before + 1 && taken {
+            Ok(index)
+        } else {
+            Err(ConfError::Dropped)
+        }
+    }
+
+    /// Applies the committed entry `index`, a change of the members
+    /// ([`Ready::conf_changes`], or [`ShardLog::is_conf`] where the entries
+    /// are taken from the log). From here on this member counts majorities
+    /// with the new members. The caller reports the entry as applied with
+    /// [`applied`](Self::applied) afterwards, as any other.
+    ///
+    /// An entry that changes nothing is an error that says why; it counts
+    /// as applied all the same.
+    ///
+    /// # Panics
+    ///
+    /// If `index` is not the entry behind the last one applied, is not
+    /// committed, or is not a change of the members.
+    pub fn apply_conf_change(&mut self, index: u64) -> Result<ConfApplied, ConfIgnored> {
+        let raft = &self.raw.raft;
+        assert_eq!(
+            index,
+            raft.raft_log.applied + 1,
+            "changes of the members are applied in the order of the log"
+        );
+        assert!(
+            index <= raft.raft_log.committed,
+            "entry {index} is not committed (commit index {})",
+            raft.raft_log.committed
+        );
+        let log = self.raw.store();
+        assert!(log.is_conf(index), "entry {index} changes no members");
+        let data = &log.entry(index).expect("the entry is held").data;
+        let (change, named) = ConfChange::decode(data).ok_or(ConfIgnored::Unreadable)?;
+        let before = log.members();
+        let steps = if before.is_empty() {
+            // A member that joins: it applies the log from the beginning
+            // and has not been told what the members were then. It takes
+            // the entry's word for what they are now, and gets there one
+            // member at a time, as the protocol wants it.
+            let made = match change.step {
+                Step::AddLearner => named.is_learner(change.id),
+                Step::Promote => named.is_voter(change.id),
+                Step::Remove => !named.contains(change.id),
+            };
+            if !made || named.voters().is_empty() {
+                return Err(ConfIgnored::Unreadable);
+            }
+            let voters = named.voters().iter().map(|id| (Step::Promote, *id));
+            let learners = named.learners().iter().map(|id| (Step::AddLearner, *id));
+            voters.chain(learners).collect()
+        } else {
+            if let Some(unfit) = change.unfit(before) {
+                return Err(ConfIgnored::Unfit(unfit));
+            }
+            if change.after(before) != named {
+                return Err(ConfIgnored::Unreadable);
+            }
+            vec![(change.step, change.id)]
+        };
+        for (step, id) in steps {
+            let single = ConfChange {
+                step,
+                id,
+                context: Vec::new(),
+            };
+            // The protocol refuses what the checks above let through only
+            // if its members and the log's differ, and they are changed
+            // together.
+            self.raw
+                .apply_conf_change(&single.single())
+                .expect("a change that fits the members");
+        }
+        let state = self.raw.raft.prs().conf().to_conf_state();
+        let members = Members::from_conf_state(&state);
+        assert_eq!(members, named, "the members behind entry {index}");
+        self.raw.mut_store().set_members(index, members.clone());
+        self.heard = others(&members, self.raw.raft.id, &self.heard);
+        if self.raw.raft.state == StateRole::Leader && !self.raw.raft.promotable() {
+            self.step_down_removed(&members);
+        }
+        self.draw_timeout();
+        Ok(ConfApplied { change, members })
+    }
+
+    /// As a leader that has applied its own removal, stops leading and
+    /// asks a voter to take over. See "Members" in the [module](self).
+    fn step_down_removed(&mut self, members: &Members) {
+        let raft = &mut self.raw.raft;
+        // The voter that answered last and holds most of this member's
+        // log; of two alike, the one with the lower id.
+        let heir = members
+            .voters()
+            .iter()
+            .filter_map(|id| Some((raft.prs().get(*id)?, *id)))
+            .max_by_key(|(progress, id)| {
+                let held = (progress.recent_active, progress.matched);
+                (held, std::cmp::Reverse(*id))
+            })
+            .map(|(_, id)| id);
+        let term = raft.term;
+        raft.become_follower(term, 0);
+        self.heir = heir.map(|heir| (heir, term, self.election_ticks));
+        self.ask_heir();
+    }
+
+    /// Asks the voter that a removed leader chose to take over, once more.
+    /// The request does what [`take_over`](Self::take_over) does on that
+    /// voter. One that leads by now, or follows a later leader, ignores
+    /// it: it is of an earlier term.
+    fn ask_heir(&mut self) {
+        let Some((heir, term, left)) = self.heir else {
+            return;
+        };
+        let raft = &mut self.raw.raft;
+        if raft.term != term || raft.state != StateRole::Follower || left == 0 {
+            self.heir = None;
+            return;
+        }
+        raft.send_timeout_now(heir);
+        self.heir = Some((heir, term, left - 1));
     }
 
     /// Asks for an index that a read may be served at; see the
@@ -660,11 +1162,18 @@ impl Group {
         } else {
             self.raw.tick();
         }
+        self.ask_heir();
         self.draw_timeout();
     }
 
     /// Asks to be elected now, without waiting for the election timeout.
+    /// A member that does not [vote](Self::votes) does not ask.
     pub fn campaign(&mut self) {
+        if !self.raw.raft.promotable() {
+            // The protocol would let it, and count the votes of members it
+            // does not have.
+            return;
+        }
         // The only error is that of a message a peer must not send.
         let _ = self.raw.campaign();
         self.draw_timeout();
@@ -674,11 +1183,11 @@ impl Group {
     /// have heard from a leader within the election timeout and would
     /// ignore [`campaign`](Self::campaign). This is what a member does that
     /// leadership is handed to; a member that does it on its own takes
-    /// leadership from a leader that may be alive.
-    ///
+    /// leadership from a leader that may be alive. A member that does not
+    /// [vote](Self::votes) does not ask.
     pub fn take_over(&mut self) {
         let raft = &mut self.raw.raft;
-        if raft.state == StateRole::Leader {
+        if raft.state == StateRole::Leader || !raft.promotable() {
             return;
         }
         if raft.state != StateRole::Follower {
@@ -742,7 +1251,6 @@ impl Group {
         self.raw.store().name_committed(!self.committed_in_ready);
         let mut ready = self.raw.ready();
         self.raw.store().name_committed(false);
-        let log = self.raw.mut_store();
         let mut snapshot = None;
         let mut sync_state = !ready.snapshot().is_empty();
         if !ready.snapshot().is_empty() {
@@ -751,11 +1259,22 @@ impl Group {
                 index: metadata.index,
                 term: metadata.term,
             };
-            log.install_snapshot(wal, out, mark);
+            // The protocol counts with the snapshot's members since it took
+            // the message.
+            let members = Members::from_conf_state(metadata.get_conf_state());
+            self.heard = others(&members, self.raw.raft.id, &self.heard);
+            let log = self.raw.mut_store();
+            log.install_snapshot_with(wal, out, mark, members);
             snapshot = Some(mark);
         }
         // The protocol has its own copy of the entries until they are
         // persisted; this one is the log's to keep.
+        //
+        // The entries go into the buffer before the hard state, and both
+        // into the same buffer: the commit index a message came with is
+        // written with the entries of that message, and reaches the disk
+        // no later than they do. See "Members" in the [module](self).
+        let log = self.raw.mut_store();
         log.append(wal, out, ready.take_entries());
         if let Some(hard_state) = ready.hs() {
             log.set_hard_state(wal, out, from_raft(hard_state));
@@ -774,6 +1293,11 @@ impl Group {
         if !self.committed_in_ready {
             committed.clear();
         }
+        let conf_changes = committed
+            .iter()
+            .filter(|entry| entry.get_entry_type() == EntryType::EntryConfChangeV2)
+            .map(|entry| entry.index)
+            .collect();
         let mut result = Ready {
             number,
             snapshot,
@@ -788,6 +1312,7 @@ impl Group {
                     data: entry.data.into(),
                 })
                 .collect(),
+            conf_changes,
             committed_to,
             reads: ready
                 .take_read_states()
@@ -869,6 +1394,39 @@ impl Group {
         self.raw.raft.lead_transferee
     }
 
+    /// The members of the group as of the last entry this member applied.
+    pub fn members(&self) -> &Members {
+        self.raw.store().members()
+    }
+
+    /// `true` if this member votes, and so can ask to be elected. `false`
+    /// for a learner, for a member that joins and has not been told that
+    /// it is a member, and for one that was removed.
+    pub fn votes(&self) -> bool {
+        self.raw.raft.promotable()
+    }
+
+    /// As the leader: the index up to which member `id` is known to hold
+    /// this member's log, e.g. to see how far a learner has got.
+    pub fn matched(&self, id: u64) -> Option<u64> {
+        let raft = &self.raw.raft;
+        if raft.state != StateRole::Leader {
+            return None;
+        }
+        if id == raft.id {
+            return Some(raft.raft_log.last_index());
+        }
+        raft.prs().get(id).map(|progress| progress.matched)
+    }
+
+    /// `true` if the leader has an earlier change of the members in its
+    /// log that it has not applied, or has not applied what it held when
+    /// it was elected; [`propose_conf`](Self::propose_conf) then takes no
+    /// change.
+    pub fn conf_pending(&self) -> bool {
+        self.raw.raft.has_pending_conf()
+    }
+
     /// `true` if this member can serve its shard's clients:
     ///
     /// * it is the leader and is not handing leadership over;
@@ -888,20 +1446,29 @@ impl Group {
             && self.in_contact()
     }
 
-    /// `true` if a majority of the members, this one included, has
-    /// answered this member as the leader of the current term within the
-    /// last [`GroupConfig::contact_ticks`] ticks, or voted for it within
-    /// that time.
+    /// `true` if a majority of the voters, this member included if it is
+    /// one, has answered this member as the leader of the current term
+    /// within the last [`GroupConfig::contact_ticks`] ticks, or voted for
+    /// it within that time. The voters are those of the last entry this
+    /// member applied; learners do not count.
     pub fn in_contact(&self) -> bool {
         let raft = &self.raw.raft;
-        if raft.state != StateRole::Leader || self.heard_term != raft.term {
-            // A group of one has nobody to hear from.
-            return raft.state == StateRole::Leader && self.heard.is_empty();
+        if raft.state != StateRole::Leader {
+            return false;
         }
+        let members = self.raw.store().members();
+        // Nobody has answered in a term that `heard` is not about; a group
+        // of one has nobody to hear from.
+        let current = self.heard_term == raft.term;
         let recent = |at: &Option<u64>| at.is_some_and(|at| self.now - at <= self.contact_ticks);
-        let answered = self.heard.iter().filter(|(_, at)| recent(at)).count();
-        // With this member: more than half of all members.
-        2 * (answered + 1) > self.heard.len() + 1
+        let answered = self
+            .heard
+            .iter()
+            .filter(|(id, at)| current && members.is_voter(*id) && recent(at))
+            .count();
+        let own = usize::from(members.is_voter(raft.id));
+        // More than half of the voters.
+        2 * (answered + own) > members.voters().len()
     }
 
     /// For a member that is not the leader: the number of ticks since it
@@ -931,6 +1498,19 @@ impl Group {
     pub fn log(&self) -> &ShardLog {
         self.raw.store()
     }
+}
+
+/// The members other than `id`, each with the tick it was last heard at
+/// according to `heard`, if it is in there.
+fn others(members: &Members, id: u64, heard: &[(u64, Option<u64>)]) -> Vec<(u64, Option<u64>)> {
+    let known = |member: u64| heard.iter().find(|(id, _)| *id == member);
+    members
+        .voters()
+        .iter()
+        .chain(members.learners())
+        .filter(|member| **member != id)
+        .map(|member| (*member, known(*member).and_then(|(_, at)| *at)))
+        .collect()
 }
 
 fn role(state: StateRole) -> Role {
