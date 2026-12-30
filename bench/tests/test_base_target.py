@@ -4,6 +4,7 @@ service in the compose files.
 Run with: python3 -m unittest discover -s bench/tests
 """
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -121,6 +122,66 @@ class DockerfileTest(unittest.TestCase):
         self.assertIn('echo "shardcoredb binaries (sha256):$SHARDCOREDB_BINARIES"', run)
 
 
+class FeaturesTargetTest(unittest.TestCase):
+    """The shardcoredb-features target: the checkout built with cargo features."""
+
+    def test_the_build_gets_the_features_and_a_target_directory_of_its_own(self):
+        compose = (BENCH / "docker-compose.yml").read_text()
+        features = service(compose, "shardcoredb-features")
+        self.assertIn('        FEATURES: "${SHARDCOREDB_FEATURES:-}"', features)
+        self.assertIn("        TARGET_SUBDIR: features", features)
+        self.assertIn("      context: ..", features)
+        self.assertIn("      dockerfile: bench/shardcoredb.Dockerfile", features)
+        self.assertIn("    image: scbench-shardcoredb-features:local", features)
+        # The default build passes neither argument.
+        default = service(compose, "shardcoredb")
+        self.assertFalse([line for line in default if "FEATURES" in line or "TARGET_SUBDIR" in line])
+
+    def test_it_runs_with_the_command_of_the_default_build(self):
+        compose = (BENCH / "docker-compose.yml").read_text()
+        self.assertIn("    command: *shardcoredb-command", service(compose, "shardcoredb-features"))
+        # A plain server: nothing of the replicated start in its flags.
+        self.assertNotIn("--peers", compose[compose.index("command: &shardcoredb-command") :].split("\n\n")[0])
+
+    def test_the_dockerfile_builds_and_copies_from_the_same_directory(self):
+        text = (BENCH / "shardcoredb.Dockerfile").read_text()
+        self.assertIn('ARG TARGET_SUBDIR=""', text)
+        self.assertIn('${TARGET_SUBDIR:+--target-dir "target/$TARGET_SUBDIR"}', text)
+        self.assertIn('cp "target/${TARGET_SUBDIR:+$TARGET_SUBDIR/}release/shardcoredb"', text)
+
+    def test_the_default_build_runs_the_commands_it_ran_before(self):
+        # With no argument the shell words of the build step are those of the
+        # Dockerfile before the features target: the same binary.
+        text = (BENCH / "shardcoredb.Dockerfile").read_text()
+        step = text[text.index("cargo build") : text.index("# Same base")]
+        script = 'FEATURES="" TARGET_SUBDIR=""; set -- ' + step.replace("\\\n", " ").replace("&&", "")
+        words = subprocess.run(
+            ["bash", "-c", script + '\nprintf "%s " "$@"'], capture_output=True, text=True, check=True
+        ).stdout.split()
+        self.assertEqual(
+            words,
+            "cargo build --release --locked -p shardcoredb"
+            " cp target/release/shardcoredb /usr/local/bin/shardcoredb".split(),
+        )
+
+    def test_run_sh_knows_the_target(self):
+        run = (BENCH / "run.sh").read_text()
+        self.assertIn("shardcoredb|shardcoredb-base|shardcoredb-features) echo 7383 ;;", run)
+        self.assertIn('shardcoredb|shardcoredb-base|shardcoredb-features) echo "$SHARDCOREDB_THREADS" ;;', run)
+        self.assertIn('echo "shardcoredb-features: features=$SHARDCOREDB_FEATURES"', run)
+        self.assertIn("    shardcoredb|shardcoredb-base|shardcoredb-features)\n      sum=", run)
+
+    def test_run_sh_refuses_the_target_without_features(self):
+        with tempfile.TemporaryDirectory() as out:
+            env = {"PATH": os.environ["PATH"], "TARGETS": "shardcoredb-features", "TESTS": "get"}
+            result = subprocess.run(
+                [str(BENCH / "run.sh")], env={**env, "RESULTS_DIR": out},
+                capture_output=True, text=True, check=False,
+            )  # fmt: skip
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("needs SHARDCOREDB_FEATURES", result.stderr)
+
+
 class ComposeTest(unittest.TestCase):
     def test_both_builds_run_with_the_same_command(self):
         for name in ("docker-compose.yml", "docker-compose.snapshot.yml"):
@@ -142,8 +203,10 @@ class ComposeTest(unittest.TestCase):
 
     def test_run_sh_gives_the_base_target_the_port_and_threads_of_shardcoredb(self):
         run = (BENCH / "run.sh").read_text()
-        self.assertIn("    shardcoredb|shardcoredb-base) echo 7383 ;;", run)
-        self.assertIn('    shardcoredb|shardcoredb-base) echo "$SHARDCOREDB_THREADS" ;;', run)
+        self.assertIn("    shardcoredb|shardcoredb-base|shardcoredb-features) echo 7383 ;;", run)
+        self.assertIn(
+            '    shardcoredb|shardcoredb-base|shardcoredb-features) echo "$SHARDCOREDB_THREADS" ;;', run
+        )
 
 
 if __name__ == "__main__":
