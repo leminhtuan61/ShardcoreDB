@@ -290,6 +290,9 @@ pub struct ReplyQueue {
     /// What one outstanding result is expected to add to the output, in
     /// bytes; see [`pending_output`](Self::pending_output).
     estimate: usize,
+    /// The estimate is still what the queue began with and falls by half
+    /// with every result; see [`with_quick_estimate`](Self::with_quick_estimate).
+    quick: bool,
     /// The replies are not wanted any more; see [`abandon`](Self::abandon).
     abandoned: bool,
     /// A result was a [`Body::Abort`]; see [`is_aborted`](Self::is_aborted).
@@ -312,6 +315,7 @@ impl Default for ReplyQueue {
             held: 0,
             outstanding: 0,
             estimate: MIN_RESULT_ESTIMATE,
+            quick: false,
             abandoned: false,
             aborted: false,
             wait_for: None,
@@ -331,6 +335,23 @@ impl ReplyQueue {
         Self {
             estimate: estimate.max(MIN_RESULT_ESTIMATE),
             ..Self::default()
+        }
+    }
+
+    /// [`with_estimate`](Self::with_estimate) for a connection of which
+    /// nearly every result is outstanding for a while, as on a replicated
+    /// shard, where a command on a key waits for the log. Until the queue
+    /// has seen how long its results are, the estimate falls by half with
+    /// every result in place of an eighth: from a megabyte it is down to
+    /// the least there is after 14 results, and since the results a
+    /// connection may wait for double with each, that is three or four
+    /// turns of the log and not some seventy. It falls that fast until a
+    /// result is as long as the estimate or the estimate has reached
+    /// [`MIN_RESULT_ESTIMATE`], and by an eighth from then on.
+    pub fn with_quick_estimate(estimate: usize) -> Self {
+        Self {
+            quick: true,
+            ..Self::with_estimate(estimate)
         }
     }
 
@@ -846,8 +867,14 @@ impl ReplyQueue {
         // command counts as that many results of its average size.
         let size = size / results.max(1);
         let mut estimate = self.estimate;
-        for _ in 0..results.min(64) {
-            estimate -= estimate / 8;
+        if self.quick {
+            // See `with_quick_estimate`.
+            estimate >>= results.min(63);
+            self.quick = size < estimate && estimate > MIN_RESULT_ESTIMATE;
+        } else {
+            for _ in 0..results.min(64) {
+                estimate -= estimate / 8;
+            }
         }
         self.estimate = size.max(estimate).max(MIN_RESULT_ESTIMATE);
         if !finished {
@@ -1456,6 +1483,55 @@ mod tests {
         assert!(queue.is_settled());
         assert_eq!(queue.buffered(), ready.len() + 7);
         assert_eq!(queue.pending_output(), queue.buffered());
+    }
+
+    /// A connection of which every result is outstanding for a while
+    /// takes one request at first, then twice as many with every result
+    /// that turns out to be short, and is charged what a long one took as
+    /// soon as it has seen it.
+    #[test]
+    fn a_quick_estimate_halves_until_it_has_seen_a_result_of_its_size() {
+        let limits = OutputLimits::new(1 << 20, 0);
+        let short = |queue: &mut ReplyQueue| {
+            let slot = queue.pending();
+            queue.complete(slot, Body::Bytes(b"+OK\r\n"));
+            queue.ready_mut().clear();
+        };
+        for results in 0..=14 {
+            let mut queue = ReplyQueue::with_quick_estimate(limits.initial_estimate());
+            (0..results).for_each(|_| short(&mut queue));
+            assert_eq!(queue.estimate, (1 << 20) >> results);
+            assert_eq!(queue.quick, results < 14);
+            // What the connection may wait for at once.
+            let mut waits = 0;
+            while !limits.is_over(&queue, 0) {
+                queue.pending();
+                waits += 1;
+            }
+            assert_eq!(
+                waits,
+                (1 << results).min(MAX_OUTSTANDING_RESULTS),
+                "after {results} results"
+            );
+        }
+
+        // A result as long as the estimate, or longer, ends it at once,
+        // and from there on the estimate is that of any other queue.
+        let mut queue = ReplyQueue::with_quick_estimate(1 << 20);
+        short(&mut queue);
+        assert_eq!((queue.estimate, queue.quick), (1 << 19, true));
+        let slot = queue.pending();
+        queue.complete(slot, Body::Bytes(&[b'x'; 300_000]));
+        queue.ready_mut().clear();
+        assert_eq!((queue.estimate, queue.quick), (300_000, false));
+        short(&mut queue);
+        assert_eq!(queue.estimate, 300_000 - 300_000 / 8);
+
+        // Without a limit there is nothing to let go of.
+        let mut queue = ReplyQueue::with_quick_estimate(0);
+        assert_eq!(queue.estimate, MIN_RESULT_ESTIMATE);
+        short(&mut queue);
+        assert_eq!((queue.estimate, queue.quick), (MIN_RESULT_ESTIMATE, false));
     }
 
     #[test]
