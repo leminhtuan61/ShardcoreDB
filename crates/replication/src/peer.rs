@@ -15,7 +15,7 @@
 //! ```text
 //! 64 bytes, once in each direction, before the first frame
 //!    0   8  magic "SCDBPEER"
-//!    8   4  protocol version (1)
+//!    8   4  protocol version (2)
 //!   12   4  number of the sending thread
 //!   16   4  number of threads of the sending node
 //!   20   4  format version of the snapshots the node writes
@@ -112,7 +112,7 @@
 use xxhash_rust::xxh3::xxh3_64;
 
 /// The version of the protocol this code speaks.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Length of the handshake.
 pub const HELLO_LEN: usize = 64;

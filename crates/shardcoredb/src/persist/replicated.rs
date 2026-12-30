@@ -24,7 +24,7 @@
 //! The file then holds the state of the shard at that entry, whatever is
 //! applied while it is written. It is walked, paced and written like the
 //! file of any snapshot ([`Shard::tick`]); what differs is the beginning of
-//! the file (format version 2), its name, and how it ends:
+//! the file (format version 3), its name, and how it ends:
 //!
 //! * **The shard commits its file itself.** The rename is followed by a
 //!   sync of the directory. Only when that has completed is the snapshot
@@ -74,7 +74,7 @@
 //!
 //! A shard of a cluster also reads its snapshot files for other nodes and
 //! writes nothing but its own; reading is a job on the ring like writing.
-//! The shard has a number of *lanes* for that ([`Shard::set_lanes`]), each
+//! The shard has a number of *lanes* for that ([`Shard::add_lane`]), each
 //! a file job of its own that the loop fills and looks at
 //! ([`Shard::lane_queue`], [`Shard::lane`], [`Shard::lane_read`]). A lane
 //! can be begun anew while its request is in the kernel
@@ -482,12 +482,17 @@ impl Shard {
 
 #[cfg(feature = "replication")]
 impl Shard {
-    /// Gives the shard `lanes` file jobs for the snapshots that travel
-    /// between its node and the others, numbered from 0 and all empty;
-    /// see *Snapshots that travel* in the [module](self) documentation.
-    pub fn set_lanes(&mut self, lanes: usize) {
-        assert!(JOB_LANE as usize + lanes <= 0x100, "a lane is a byte");
-        self.lanes = (0..lanes).map(|_| Lane::default()).collect();
+    /// Adds a lane, a file job for a snapshot that travels between the
+    /// shard's node and another, and returns its number: lanes are
+    /// numbered from 0, and a shard begins with none. `None` if the shard
+    /// has as many as it can. See *Snapshots that travel* in the
+    /// [module](self) documentation.
+    pub fn add_lane(&mut self) -> Option<usize> {
+        if JOB_LANE as usize + self.lanes.len() >= 0x100 {
+            return None;
+        }
+        self.lanes.push(Lane::default());
+        Some(self.lanes.len() - 1)
     }
 
     /// The job of `lane`.
@@ -567,8 +572,8 @@ mod tests {
     use crate::persist::{JOB_COMMIT, SnapshotDir};
     use crate::shardsnap::{Restored, recover_engine, shard_dir_name};
     use crate::snapshot::{
-        LastIncluded, REPLICATED_FORMAT_VERSION, ShardSummary, SnapshotError, read_shard_file,
-        shard_file_name,
+        LastIncluded, MemberDetails, REPLICATED_FORMAT_VERSION, ShardSummary, SnapshotError,
+        read_shard_file, shard_file_name,
     };
 
     /// A data directory of its own for one test, removed when dropped.
@@ -608,6 +613,13 @@ mod tests {
                 term: 3,
                 voters: vec![1, 2, 3],
                 learners: vec![7],
+                details: Some(MemberDetails {
+                    epoch: 4,
+                    highest_id: 9,
+                    addresses: [1, 2, 3, 7]
+                        .map(|id| (id, format!("10.0.0.{id}:7000")))
+                        .to_vec(),
+                }),
             },
             applied_ms: APPLIED + index,
         }
@@ -1694,7 +1706,7 @@ mod tests {
         let mut shard = start(&data.0, 0, &slots).shard;
         let bytes: Vec<u8> = (0..2 * PIECE + 1000).map(|at| (at % 251) as u8).collect();
         fs::write(shard_dir(&data.0, 0).join("piece"), &bytes).unwrap();
-        shard.set_lanes(2);
+        assert_eq!((shard.add_lane(), shard.add_lane()), (Some(0), Some(1)));
 
         shard.lane_queue(0, Step::Open(c_name("piece")));
         run_lane(&mut shard, 0);

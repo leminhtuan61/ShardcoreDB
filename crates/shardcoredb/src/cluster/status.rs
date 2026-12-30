@@ -9,13 +9,23 @@
 //! `HELLO`). Everything is behind atomics that are stored one by one, so a
 //! reader can see figures of two moments next to each other; none of them
 //! decides anything.
+//!
+//! The members of the cluster change. What the node says of them (how
+//! many there are, whether it is alone) follows the members that the
+//! group of the first shard has applied, which the thread of that shard
+//! reports ([`NodeStatus::set_members`]).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use shardcoredb_replication::members::{MemberTable, Standing};
 use shardcoredb_replication::node::NodeView;
 use shardcoredb_replication::shard::Stats;
+
+use super::Roster;
+use super::names::Names;
 
 /// The figures of [`Stats`] by the names `INFO` gives them.
 fn counted(stats: &Stats) -> [(&'static str, u64); COUNTERS] {
@@ -43,11 +53,12 @@ fn counted(stats: &Stats) -> [(&'static str, u64); COUNTERS] {
         ("changes_followed", stats.changes_followed),
         ("members_diverged", stats.members_diverged),
         ("removals_told", stats.removals_told),
+        ("members_differed", stats.members_differed),
     ]
 }
 
 /// Number of figures in [`Stats`].
-const COUNTERS: usize = 23;
+const COUNTERS: usize = 24;
 
 /// What the thread of a shard says about it besides what is in the
 /// [`NodeView`].
@@ -68,6 +79,9 @@ pub struct ShardFigures {
     /// A snapshot of another node is arriving or being loaded, or the
     /// shard waits for one because its store holds nothing to go on from.
     pub loading: bool,
+    /// The number of changes the members of the shard's group have been
+    /// through.
+    pub members_epoch: u64,
     /// What the shard's member counted.
     pub stats: Stats,
 }
@@ -80,6 +94,9 @@ struct Slot {
     frames_dropped: AtomicU64,
     sending: AtomicU32,
     loading: AtomicBool,
+    members_epoch: AtomicU64,
+    /// See [`NodeStatus::set_removed`].
+    removed: AtomicBool,
     /// See [`NodeStatus::set_ready`].
     ready: AtomicBool,
     counters: [AtomicU64; COUNTERS],
@@ -93,16 +110,27 @@ pub struct NodeStatus {
     pub view: NodeView,
     /// The id of this node.
     node: u64,
-    /// Number of nodes of the cluster, this one included.
-    nodes: usize,
+    /// The members of the cluster as the first shard has applied them:
+    /// how many there are, how many of them vote, and how many changes
+    /// they have been through.
+    nodes: AtomicUsize,
+    voters: AtomicUsize,
+    members_epoch: AtomicU64,
+    /// What the start knew of the members.
+    roster: Roster,
+    /// The addresses of the host names of the other nodes.
+    names: Names,
     /// A handshake of another node was accepted on some thread since the
     /// server started.
     matched: AtomicBool,
+    /// A shard of the node has committed an entry or been ready, in this
+    /// run of the server.
+    took_part: AtomicBool,
     slots: Box<[Slot]>,
     /// The memory limit of this node (`--max-memory`; 0 for none), and of
     /// every other node once a handshake of it was accepted.
     max_memory: u64,
-    memory: Box<[PeerMemory]>,
+    memory: Mutex<Vec<PeerMemory>>,
     /// The data directory, if this start has written its `node.meta`.
     new_directory: Option<PathBuf>,
     /// See [`NodeStatus::set_refused`].
@@ -113,8 +141,8 @@ pub struct NodeStatus {
 #[derive(Debug)]
 struct PeerMemory {
     node: u64,
-    known: AtomicBool,
-    limit: AtomicU64,
+    known: bool,
+    limit: u64,
 }
 
 fn limit(max_memory: u64) -> String {
@@ -125,33 +153,82 @@ fn limit(max_memory: u64) -> String {
 }
 
 impl NodeStatus {
-    /// The status of node `node`, one of `nodes`, with `shards` shards,
-    /// none of which has said anything yet.
+    /// The status of node `node`, one of `nodes` that all vote (none, for
+    /// a node that joins a cluster and has not been told its members),
+    /// with `shards` shards, none of which has said anything yet.
     pub fn new(node: u64, nodes: usize, shards: u32) -> Self {
         Self {
             view: NodeView::new(shards),
             node,
-            nodes,
+            nodes: AtomicUsize::new(nodes),
+            voters: AtomicUsize::new(nodes),
+            members_epoch: AtomicU64::new(0),
+            roster: Roster::default(),
+            names: Names::new(),
             matched: AtomicBool::new(false),
+            took_part: AtomicBool::new(false),
             slots: (0..shards).map(|_| Slot::default()).collect(),
             max_memory: 0,
-            memory: Box::default(),
+            memory: Mutex::default(),
             new_directory: None,
             refused: AtomicBool::new(false),
         }
     }
 
     /// With the memory limit of this node, and the ids of the other nodes,
-    /// whose limits are learned from their handshakes.
+    /// whose limits are learned from their handshakes; so is that of a
+    /// node that becomes a member later.
     pub fn with_memory(mut self, max_memory: u64, others: &[u64]) -> Self {
         self.max_memory = max_memory;
         let unknown = |node: &u64| PeerMemory {
             node: *node,
-            known: AtomicBool::new(false),
-            limit: AtomicU64::new(0),
+            known: false,
+            limit: 0,
         };
-        self.memory = others.iter().map(unknown).collect();
+        self.memory = Mutex::new(others.iter().map(unknown).collect());
         self
+    }
+
+    /// With what the start knows of the members, and the members of today
+    /// among it as those of the node until the first shard says otherwise.
+    pub fn with_roster(mut self, roster: Roster) -> Self {
+        self.set_members(&roster.known);
+        self.roster = roster;
+        self
+    }
+
+    /// What the start knew of the members.
+    pub fn roster(&self) -> &Roster {
+        &self.roster
+    }
+
+    /// With the names the start has looked up already.
+    pub fn with_names(mut self, names: Names) -> Self {
+        self.names = names;
+        self
+    }
+
+    /// The addresses of the host names of the other nodes, which a thread
+    /// asks without waiting for the resolver.
+    pub fn names(&self) -> &Names {
+        &self.names
+    }
+
+    /// The members of the cluster are `members`: the group of the first
+    /// shard has applied them. What a node that is no longer among them
+    /// said about itself is forgotten.
+    pub fn set_members(&self, members: &MemberTable) {
+        self.nodes.store(members.members().len(), Ordering::Relaxed);
+        self.voters.store(members.voters().len(), Ordering::Relaxed);
+        self.members_epoch.store(members.epoch(), Ordering::Relaxed);
+        let mut memory = self.memory.lock().unwrap_or_else(|held| held.into_inner());
+        memory.retain(|peer| members.standing(peer.node) != Standing::Removed);
+    }
+
+    /// The number of changes the members of the cluster have been through,
+    /// as far as the first shard of this node has applied them.
+    pub fn members_epoch(&self) -> u64 {
+        self.members_epoch.load(Ordering::Relaxed)
     }
 
     /// With the data directory, for a start that has written its
@@ -172,9 +249,24 @@ impl NodeStatus {
     /// different limits replicate all the same: the leader decides which
     /// writes are refused, and every node stores what the log holds.
     pub fn memory_of(&self, node: u64, theirs: u64) -> Option<String> {
-        let peer = self.memory.iter().find(|peer| peer.node == node)?;
-        let before = peer.limit.swap(theirs, Ordering::Relaxed);
-        let known = peer.known.swap(true, Ordering::Relaxed);
+        let mut memory = self.memory.lock().unwrap_or_else(|held| held.into_inner());
+        let said = PeerMemory {
+            node,
+            known: true,
+            limit: theirs,
+        };
+        let (known, before) = match memory.iter_mut().find(|peer| peer.node == node) {
+            Some(peer) => {
+                let was = std::mem::replace(peer, said);
+                (was.known, was.limit)
+            }
+            None => {
+                memory.push(said);
+                memory.sort_by_key(|peer| peer.node);
+                (false, 0)
+            }
+        };
+        drop(memory);
         if theirs == self.max_memory || (known && before == theirs) {
             return None;
         }
@@ -193,9 +285,10 @@ impl NodeStatus {
         self.node
     }
 
-    /// This node is the only one of its cluster.
+    /// This node is the only one of its cluster. Not so a node that
+    /// joins a cluster and has not been told its members.
     pub fn alone(&self) -> bool {
-        self.nodes <= 1
+        self.nodes.load(Ordering::Relaxed) == 1
     }
 
     /// A handshake of another node was accepted on a thread of this node.
@@ -223,6 +316,9 @@ impl NodeStatus {
 
     /// Publishes the figures of `shard`.
     pub fn publish(&self, shard: u32, figures: &ShardFigures) {
+        if figures.commit > 0 {
+            self.took_part.store(true, Ordering::Relaxed);
+        }
         let slot = &self.slots[shard as usize];
         slot.commit.store(figures.commit, Ordering::Relaxed);
         slot.applied.store(figures.applied, Ordering::Relaxed);
@@ -232,9 +328,29 @@ impl NodeStatus {
             .store(figures.frames_dropped, Ordering::Relaxed);
         slot.sending.store(figures.sending, Ordering::Relaxed);
         slot.loading.store(figures.loading, Ordering::Relaxed);
+        slot.members_epoch
+            .store(figures.members_epoch, Ordering::Relaxed);
         for (counter, (_, value)) in slot.counters.iter().zip(counted(&figures.stats)) {
             counter.store(value, Ordering::Relaxed);
         }
+    }
+
+    /// The group of `shard` has removed this node, and the shard has had
+    /// the time to hand over what it led.
+    pub fn set_removed(&self, shard: u32) {
+        self.slots[shard as usize]
+            .removed
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// `true` once the group of every shard has removed this node
+    /// ([`set_removed`](Self::set_removed)). Until then the node is a
+    /// member of the groups that have not, with a vote they may need, and
+    /// goes on.
+    pub fn removed_everywhere(&self) -> bool {
+        self.slots
+            .iter()
+            .all(|slot| slot.removed.load(Ordering::Relaxed))
     }
 
     /// `true` if this is the leader node as far as it knows: it leads the
@@ -255,9 +371,21 @@ impl NodeStatus {
     /// that leads the shard, also that it serves it. The thread of the
     /// shard says so whenever it changes, not only at its ticks.
     pub fn set_ready(&self, shard: u32, ready: bool) {
+        if ready {
+            self.took_part.store(true, Ordering::Relaxed);
+        }
         self.slots[shard as usize]
             .ready
             .store(ready, Ordering::Relaxed);
+    }
+
+    /// `true` once a shard of the node has committed an entry or been
+    /// ready, in this run of the server: the node holds something of its
+    /// cluster, or has served it. What such a node wrote to its data
+    /// directory is never removed, and it does not stop because another
+    /// node is set up differently.
+    pub fn took_part(&self) -> bool {
+        self.took_part.load(Ordering::Relaxed)
     }
 
     /// Number of shards that are ready; see [`set_ready`](Self::set_ready).
@@ -285,6 +413,8 @@ impl NodeStatus {
              node_id:{}\r\n\
              leader_node_id:{}\r\n\
              cluster_nodes:{}\r\n\
+             cluster_learners:{}\r\n\
+             members_epoch:{}\r\n\
              shards_led:{}\r\n\
              shards_served:{}\r\n\
              shards_ready:{}\r\n\
@@ -292,7 +422,10 @@ impl NodeStatus {
             if report.leads { "master" } else { "slave" },
             self.node,
             report.leader,
-            self.nodes,
+            self.voters.load(Ordering::Relaxed),
+            (self.nodes.load(Ordering::Relaxed))
+                .saturating_sub(self.voters.load(Ordering::Relaxed)),
+            self.members_epoch(),
             report.shards_led,
             report.shards_served,
             self.shards_ready(),
@@ -305,7 +438,7 @@ impl NodeStatus {
             let _ = write!(
                 out,
                 "shard_{shard}:role={},serving={},leader={},term={},commit={},applied={},\
-                 peers_connected={},ready={},sending={},loading={}\r\n",
+                 peers_connected={},ready={},sending={},loading={},members_epoch={}\r\n",
                 if state.led { "leader" } else { "follower" },
                 u8::from(state.serving),
                 state.leader,
@@ -316,6 +449,7 @@ impl NodeStatus {
                 u8::from(slot.ready.load(Ordering::Relaxed)),
                 slot.sending.load(Ordering::Relaxed),
                 u8::from(slot.loading.load(Ordering::Relaxed)),
+                slot.members_epoch.load(Ordering::Relaxed),
             );
             dropped += slot.frames_dropped.load(Ordering::Relaxed);
             for (sum, counter) in sums.iter_mut().zip(&slot.counters) {
@@ -330,13 +464,12 @@ impl NodeStatus {
         // how many of those differ from this node's.
         let _ = write!(out, "max_memory:{}\r\n", self.max_memory);
         let mut differ = 0;
-        for peer in &self.memory {
-            if peer.known.load(Ordering::Relaxed) {
-                let theirs = peer.limit.load(Ordering::Relaxed);
-                differ += u32::from(theirs != self.max_memory);
-                let _ = write!(out, "node_{}_max_memory:{theirs}\r\n", peer.node);
-            }
+        let memory = self.memory.lock().unwrap_or_else(|held| held.into_inner());
+        for peer in memory.iter().filter(|peer| peer.known) {
+            differ += u32::from(peer.limit != self.max_memory);
+            let _ = write!(out, "node_{}_max_memory:{}\r\n", peer.node, peer.limit);
         }
+        drop(memory);
         let _ = write!(out, "max_memory_mismatches:{differ}\r\n");
     }
 }
@@ -374,6 +507,7 @@ mod tests {
             changes_followed: _,
             members_diverged: _,
             removals_told: _,
+            members_differed: _,
         } = Stats::default();
         let names: Vec<&str> = counted(&Stats::default())
             .iter()
@@ -416,6 +550,7 @@ mod tests {
             frames_dropped: 1,
             sending: 1,
             loading: false,
+            members_epoch: 0,
             stats: Stats::default(),
         };
         figures.stats.holds = 3;
@@ -433,21 +568,23 @@ mod tests {
         status.info_section(&mut text);
         let lines: Vec<&str> = text.split("\r\n").collect();
         assert_eq!(
-            &lines[..11],
+            &lines[..13],
             [
                 "# Replication",
                 "role:master",
                 "node_id:2",
                 "leader_node_id:2",
                 "cluster_nodes:3",
+                "cluster_learners:0",
+                "members_epoch:0",
                 "shards_led:1",
                 "shards_served:1",
                 "shards_ready:1",
                 "ready:0",
                 "shard_0:role=leader,serving=1,leader=2,term=7,commit=40,applied=39,\
-                 peers_connected=2,ready=0,sending=1,loading=0",
+                 peers_connected=2,ready=0,sending=1,loading=0,members_epoch=0",
                 "shard_1:role=follower,serving=0,leader=3,term=5,commit=11,applied=11,\
-                 peers_connected=1,ready=1,sending=1,loading=0",
+                 peers_connected=1,ready=1,sending=1,loading=0,members_epoch=0",
             ]
         );
         status.set_ready(0, true);
@@ -456,7 +593,7 @@ mod tests {
         assert!(lines.contains(&"raft_holds:6"));
         assert!(lines.contains(&"raft_writes_shed:8"));
         assert!(lines.contains(&"raft_frames_refused:0"));
-        assert_eq!(lines.len(), 11 + 1 + COUNTERS + 2 + 1);
+        assert_eq!(lines.len(), 13 + 1 + COUNTERS + 2 + 1);
         assert_eq!(
             &lines[lines.len() - 3..],
             ["max_memory:0", "max_memory_mismatches:0", ""]
@@ -465,11 +602,68 @@ mod tests {
     }
 
     #[test]
+    fn what_the_node_says_of_its_cluster_follows_the_members() {
+        use shardcoredb_replication::members::{MemberChange, MemberTable};
+
+        let lines = |status: &NodeStatus| {
+            let mut text = String::new();
+            status.info_section(&mut text);
+            let lines: Vec<String> = text.split("\r\n").map(str::to_owned).collect();
+            lines
+        };
+        let has = |status: &NodeStatus, line: &str| lines(status).iter().any(|l| l == line);
+        let status = NodeStatus::new(1, 3, 2).with_memory(0, &[2, 3]);
+        assert!(!status.alone());
+        status.memory_of(3, 5);
+        assert!(has(&status, "node_3_max_memory:5"));
+
+        // A learner is a node of the cluster and not one that votes.
+        let table = MemberTable::from_ids(&[1, 2, 3], &[]);
+        let add = MemberChange::Add {
+            id: 4,
+            address: "10.0.0.4:7000".to_owned(),
+        };
+        let table = table.change(&add).unwrap();
+        status.set_members(&table);
+        status.memory_of(4, 6);
+        for line in ["cluster_nodes:3", "cluster_learners:1", "members_epoch:1"] {
+            assert!(has(&status, line), "{line}: {:?}", lines(&status));
+        }
+        assert!(has(&status, "node_4_max_memory:6"));
+        assert_eq!(status.members_epoch(), 1);
+
+        // The node is removed when every shard says so, not before.
+        assert!(!status.removed_everywhere());
+        status.set_removed(1);
+        status.set_removed(1);
+        assert!(!status.removed_everywhere());
+        status.set_removed(0);
+        assert!(status.removed_everywhere());
+
+        // A node that was removed is forgotten.
+        let table = table.change(&MemberChange::Remove { id: 3 }).unwrap();
+        let table = table.change(&MemberChange::Promote { id: 4 }).unwrap();
+        status.set_members(&table);
+        for line in ["cluster_nodes:3", "cluster_learners:0", "members_epoch:3"] {
+            assert!(has(&status, line), "{line}: {:?}", lines(&status));
+        }
+        assert!(!has(&status, "node_3_max_memory:5"));
+        assert!(has(&status, "node_4_max_memory:6"));
+
+        // Down to one node, and a node that joins and knows no members.
+        let table = table.change(&MemberChange::Remove { id: 2 }).unwrap();
+        status.set_members(&table.change(&MemberChange::Remove { id: 4 }).unwrap());
+        assert!(status.alone());
+        let joining = NodeStatus::new(5, 0, 2);
+        assert!(!joining.alone());
+        assert!(has(&joining, "cluster_nodes:0"));
+    }
+
+    #[test]
     fn a_node_with_another_memory_limit_is_named_once_and_shown() {
         let status = NodeStatus::new(2, 3, 1).with_memory(64 << 20, &[1, 3]);
-        // The same limit, and a node that is not of the cluster.
+        // The same limit.
         assert_eq!(status.memory_of(1, 64 << 20), None);
-        assert_eq!(status.memory_of(9, 1), None);
         let warning = status.memory_of(3, 0).expect("the limits differ");
         for part in [
             "node 3 runs with --max-memory 0 (no limit)",

@@ -72,11 +72,67 @@
 //! set up wrongly and stops with that message. (Of two nodes that meet
 //! first and differ, both stop: neither can tell which of them is right.)
 //!
-//! A server whose `--peers` names it alone runs none of the transport:
+//! A server that is alone in its cluster runs none of the transport:
 //! every shard is a group of one member, and the frames it has are for
 //! nobody. Everything else is the same: a write is acknowledged only after
 //! it is in the log file (and synced, see below), and a restart rebuilds
-//! each shard from its newest snapshot and the log behind it.
+//! each shard from its newest snapshot and the log behind it. The thread
+//! begins to listen, and to dial, when its shard's group gets a second
+//! member.
+//!
+//! # Members
+//!
+//! The members of a shard's group change, by entries of its log
+//! ([`shardcoredb_replication::members`]). The thread follows the members
+//! of **its own shard**, whatever the other shards of the node have got
+//! to: whenever they have changed ([`Replica::members_version`]),
+//!
+//! * the transport connects to the members as they are now, and to the
+//!   nodes that `--peers` or `node.meta` name and that the group has not
+//!   left behind ([`Roster::others`](crate::cluster::Roster::others)); a
+//!   node that is no longer among them is not dialled any more, what was
+//!   being read of a snapshot for it is given up, and its connection is
+//!   closed once it has been sent the members
+//!   ([`Output::closes`]), from which it learns that it was removed;
+//! * a member is reached at the address the members have for it. Where
+//!   `--peers` of this start names another one for it, that is tried
+//!   while the member has not been connected for [`HINT_TICKS`], in turns
+//!   with the address of the members ([`try_other_addresses`]). Where
+//!   this node listens is never taken from the members: it is its own
+//!   entry in `--peers`, or `--peer-listen`;
+//! * the thread of the first shard, whose group is where a change of the
+//!   cluster is recorded, tells the node ([`NodeStatus::set_members`]) and
+//!   has `node.meta` written anew with the members of today, on a thread
+//!   of its own so that the loop does not wait for the disk. The members
+//!   the node began with stay in the file as they are: a shard without a
+//!   snapshot begins with them again at every start.
+//!
+//! **A node that was removed stops, once every shard has removed it.** A
+//! change of the cluster begins in the group of the first shard, and the
+//! other groups follow one by one; until a group has, the node is a member
+//! of it, with a vote that the group may need to get there at all (two
+//! nodes of which one is removed need both). So when the member of a
+//! shard finds that its node is no longer a member, by applying the change
+//! or by being told by another node, its thread waits for an election
+//! timeout, in which a leader that was removed hands the shard over, and
+//! for a node that stays to have the removal
+//! ([`Replica::removal_confirmed`]): a member that applied the removal
+//! itself may be the only one that knows it is committed, and the node
+//! that stays, of two, cannot go on until it has heard so. A member that
+//! was told has that from the node that told it. While no node that stays
+//! says so, the thread goes on, answers the others and says now and then
+//! what it waits for. Then it lets go of the other nodes and says so to
+//! the node ([`NodeStatus::set_removed`]). When every shard has, the
+//! thread of the first shard has `node.meta` say that the node was removed
+//! and ends the server with a message. The data directory is then of no
+//! further use: a start on it is refused. A node that is stopped earlier,
+//! with some shards removed and some not, or while a shard waits, starts
+//! again: a shard that had removed the node opens and stands back, from
+//! its log or its snapshot, the others are the members they still are,
+//! and the node finishes as it would have.
+//!
+//! Nothing in the server asks for a change of the members yet. The tests
+//! do, through a file: see [`TEST_CHANGES`].
 //!
 //! # Syncing
 //!
@@ -286,32 +342,42 @@ mod transfer;
 use std::cell::Cell;
 use std::fs::{self, File};
 use std::io;
+use std::net::{IpAddr, TcpListener};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 use std::time::{Duration, Instant};
-
-use std::net::TcpListener;
 
 use io_uring::squeue;
 use shardcoredb_replication::group::{Role, warnings_to_stderr};
-use shardcoredb_replication::members::MemberTable;
+use shardcoredb_replication::members::{Member, MemberChange, MemberRole, MemberTable};
 use shardcoredb_replication::node::{NodeConfig, ShardState, ShardStatus};
-use shardcoredb_replication::peer::Mismatch;
-use shardcoredb_replication::shard::{Do, Links, Output, ShardConfig, SnapshotMeta};
+use shardcoredb_replication::peer::{HandshakeError, InboundError, Mismatch};
+use shardcoredb_replication::shard::{
+    ChangeError, Do, LinkError, Links, Output, ShardConfig, SnapshotMeta,
+};
 use shardcoredb_replication::wal::SnapshotMark;
 use shardcoredb_storage::{Engine, ShardStore};
 
 use self::transfer::Transfers;
 use super::{RECV_GROUP, Worker};
-use crate::cluster::{NodeStatus, Settings, ShardFigures, WalSync};
+use crate::cluster::names::Answer;
+use crate::cluster::{
+    META_NAME, NodeMeta, NodeStatus, Peer, Settings, ShardFigures, WalSync, removed_message,
+};
 use crate::dispatch::replicated::{Replica, Stop, Waiting};
 use crate::dispatch::{SHARD_LAYOUT, ShardOutcome};
 use crate::info::unix_time_ms;
-use crate::peer::{self, Event, Peers};
+use crate::peer::{self, Event, Peers, Why};
 use crate::persist::replicated::Refused;
 use crate::persist::{Shard, SnapshotDir, WAL_USER_DATA};
 use crate::server::StartError;
 use crate::shardsnap::{Mark, recover_engine, shard_dir_name};
-use crate::snapshot::{LastIncluded, REPLICATED_FORMAT_VERSION, ShardFile};
+use crate::snapshot::{
+    LastIncluded, MemberDetails, REPLICATED_FORMAT_VERSION, REPLICATED_IDS_FORMAT_VERSION,
+    ShardFile,
+};
 use crate::walfile::{RESERVE_BYTES, WalConfig, WalFile};
 
 /// The policy that brings the leaders of all shards to one node acts on
@@ -350,6 +416,209 @@ const RETRY_FAILED: Duration = Duration::from_secs(1);
 /// step of one waits for the shard to let go of its store, the loop looks
 /// this often.
 const TRANSFER_POLL: Duration = Duration::from_millis(1);
+
+/// A node that the transport could not find the address of is looked up
+/// again after this many ticks.
+const RESOLVE_TICKS: u32 = 50;
+
+/// A node whose host name is being looked up is asked for again after this
+/// many ticks: at the next one.
+const WAIT_TICKS: u32 = 2;
+
+/// A shard whose node was removed, and that waits for a node that stays
+/// to have the removal, says so every this many ticks.
+const REMOVED_SAY_TICKS: usize = 500;
+
+/// A member that the thread has not been connected to for this many ticks
+/// is tried at the other address it has for it; see
+/// [`try_other_addresses`].
+const HINT_TICKS: u32 = 50;
+
+/// The name of a variable of the environment with which the thread of the
+/// first shard takes changes of the members from a file, for tests: the
+/// server has no command for them yet. With the variable set to anything,
+/// the thread looks at every tick for the file [`TEST_CHANGE_FILE`] in the
+/// data directory, which holds one line,
+///
+/// ```text
+/// add <id> <host>:<port>
+/// promote <id>
+/// remove <id>
+/// ```
+///
+/// and hands the change to the member of the first shard
+/// ([`Replica::change_members`]). When the member has taken it, the file
+/// is removed; that the change has taken effect shows in `INFO
+/// replication` (`members_epoch`). A change that the member does not take
+/// now (it does not lead, the change before is not applied) is tried
+/// again at the next tick. One that does not fit the members is not tried
+/// again: the file is replaced by `member-change.refused`, which holds the
+/// reason.
+pub(super) const TEST_CHANGES: &str = "SHARDCOREDB_TEST_MEMBER_CHANGES";
+
+/// See [`TEST_CHANGES`].
+const TEST_CHANGE_FILE: &str = "member-change";
+
+/// What a snapshot file says about the members of the shard's group, as
+/// the table of the group. A file that names its members by id alone has
+/// the members the node began with, `first`, which is where their
+/// addresses are; the error says why if it does not.
+pub(super) fn table_of_file(
+    last: &LastIncluded,
+    first: &MemberTable,
+) -> Result<MemberTable, String> {
+    let Some(details) = &last.details else {
+        if last.voters == first.voters() && last.learners == first.learners() {
+            return Ok(first.clone());
+        }
+        let ids = |ids: &[u64]| {
+            let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+            ids.join(", ")
+        };
+        return Err(format!(
+            "the file is of format version {REPLICATED_IDS_FORMAT_VERSION}, which names the \
+             members of the shard's group by their ids alone (voters {}; learners {}), and \
+             they are not the members this node began with ({first}), whose addresses \
+             {META_NAME} has. A server that writes that version does not change its members, \
+             so the file is not this node's: it is not read with addresses that are a guess",
+            ids(&last.voters),
+            ids(&last.learners),
+        ));
+    };
+    let members = details.addresses.iter().map(|(id, address)| Member {
+        id: *id,
+        role: match last.learners.binary_search(id) {
+            Ok(_) => MemberRole::Learner,
+            Err(_) => MemberRole::Voter,
+        },
+        address: address.clone(),
+    });
+    MemberTable::new(details.epoch, details.highest_id, members.collect())
+        .ok_or_else(|| "the file names more members than a group has".to_owned())
+}
+
+/// What a snapshot file is to say about the members `table`.
+fn details_of(table: &MemberTable) -> MemberDetails {
+    let address = |member: &Member| (member.id, member.address.clone());
+    MemberDetails {
+        epoch: table.epoch(),
+        highest_id: table.highest_id(),
+        addresses: table.members().iter().map(address).collect(),
+    }
+}
+
+/// Reads a change of the members as [`TEST_CHANGES`] describes it.
+fn parse_change(line: &str) -> Result<MemberChange, String> {
+    let mut words = line.split_whitespace();
+    let (what, id) = (words.next(), words.next());
+    let id = id.and_then(|id| id.parse::<u64>().ok());
+    let change = match (what, id, words.next(), words.next()) {
+        (Some("add"), Some(id), Some(address), None) => MemberChange::Add {
+            id,
+            address: Peer::at(id, address)?.address(),
+        },
+        (Some("promote"), Some(id), None, None) => MemberChange::Promote { id },
+        (Some("remove"), Some(id), None, None) => MemberChange::Remove { id },
+        _ => return Err(format!("'{line}' is not a change of the members")),
+    };
+    Ok(change)
+}
+
+/// Keeps `node.meta` in step with the members of the cluster; on the
+/// thread of the first shard. The file is written on a thread of its own,
+/// one write at a time.
+#[derive(Debug)]
+struct MetaWriter {
+    dir: PathBuf,
+    /// What the file holds, or will when the write that is under way has
+    /// ended.
+    meta: NodeMeta,
+    /// The write that is under way.
+    writing: Option<Receiver<io::Result<()>>>,
+    /// The members have changed since that write was begun, or a write
+    /// failed: another one follows.
+    pending: bool,
+}
+
+impl MetaWriter {
+    /// For the data directory `dir`, whose `node.meta` is read here.
+    /// `None` if it cannot be: the file is then left as it is.
+    fn open(dir: &Path) -> Option<Self> {
+        let (meta, _) = NodeMeta::read(dir).ok()??;
+        Some(Self {
+            dir: dir.to_owned(),
+            meta,
+            writing: None,
+            pending: false,
+        })
+    }
+
+    /// The members of the cluster are `members`. A table that has been
+    /// through fewer changes than the file's is that of a shard which has
+    /// not applied its log yet, and is not written.
+    fn members(&mut self, members: &MemberTable) {
+        if members.is_empty() || members.epoch() < self.meta.members.epoch() {
+            return;
+        }
+        if *members != self.meta.members {
+            self.meta.members = members.clone();
+            self.pending = true;
+        }
+    }
+
+    /// Begins the next write if one is due, and looks whether the one
+    /// under way has ended. Once per tick.
+    fn tick(&mut self) {
+        if let Some(writing) = &self.writing {
+            let written = match writing.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Ok(written) => written,
+                Err(TryRecvError::Disconnected) => Err(io::Error::other(
+                    "the thread that writes the file has ended",
+                )),
+            };
+            self.writing = None;
+            if let Err(error) = written {
+                eprintln!(
+                    "shardcoredb: cannot write {} with the members of today ({error}); it is \
+                     tried again. The file is as it was, and the next start goes by the \
+                     snapshots and logs",
+                    self.dir.join(META_NAME).display()
+                );
+                self.pending = true;
+                return;
+            }
+        }
+        if !std::mem::take(&mut self.pending) {
+            return;
+        }
+        let (meta, dir) = (self.meta.clone(), self.dir.clone());
+        let (report, written) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("scdb-meta".to_owned())
+            .spawn(move || {
+                // If nobody waits, nobody needs to know.
+                let _ = report.send(meta.write(&dir));
+            });
+        match spawned {
+            Ok(_) => self.writing = Some(written),
+            Err(_) => self.pending = true,
+        }
+    }
+
+    /// Has the file hold the members before the server stops, and waits
+    /// for it: a node that was removed is then refused when it is started
+    /// again. If the file cannot be written, the next start finds out
+    /// from the log as this one did.
+    fn finish(&mut self) {
+        if let Some(writing) = self.writing.take() {
+            self.pending |= !matches!(writing.recv(), Ok(Ok(())));
+        }
+        if std::mem::take(&mut self.pending) {
+            let _ = self.meta.write(&self.dir);
+        }
+    }
+}
 
 /// The snapshot a shard is writing.
 #[derive(Debug, Clone, Copy)]
@@ -404,6 +673,7 @@ pub(super) struct Restored {
 /// Returns the store, the directory and what was found. Blocks.
 pub(super) fn restore(
     settings: &Settings,
+    first: &MemberTable,
     shard: usize,
     threads: usize,
     max_memory: usize,
@@ -455,12 +725,12 @@ pub(super) fn restore(
                 index: snapshot.mark.last.index,
                 term: snapshot.mark.last.term,
             },
-            // The file names the members by id; that is all a cluster
-            // whose members never change has to know of them.
-            members: MemberTable::from_ids(
-                &snapshot.mark.last.voters,
-                &snapshot.mark.last.learners,
-            ),
+            members: table_of_file(&snapshot.mark.last, first).map_err(|problem| {
+                StartError::ReplicatedShard {
+                    shard,
+                    reason: format!("{}: {problem}", name.display()),
+                }
+            })?,
             now_ms: snapshot.mark.applied_ms,
         });
     }
@@ -480,8 +750,45 @@ pub(super) struct Replication {
     links: Links,
     /// and the sockets under them; `None` on a node that is alone.
     peers: Option<Peers>,
-    /// The other nodes.
+    /// The other nodes the shard connects to: the members of its group
+    /// and the nodes that may have become members.
     others: Vec<u64>,
+    /// The id of this node and of its cluster.
+    node: u64,
+    cluster: u64,
+    /// The address this thread listens on for other nodes, for a node
+    /// that was alone when it started and no longer is.
+    listen: Option<(IpAddr, u16)>,
+    /// The members of the shard's group that the transport was last set
+    /// up for ([`Replica::members_version`]); 0 for none.
+    members_seen: u64,
+    /// Ticks until the nodes whose address is not there are asked for
+    /// again; 0 if there is none.
+    resolve_in: u32,
+    /// The nodes whose address could not be found, which has been said.
+    unfound: Vec<u64>,
+    /// The version of the peer protocol another node spoke, if one that
+    /// is not this node's was refused; said once.
+    version_refused: bool,
+    /// Another node has other members after as many changes; said once.
+    members_differ: bool,
+    /// Ticks until the members that are not connected are tried at their
+    /// other address,
+    hint_in: u32,
+    /// and the nodes of which that was said.
+    hinted: Vec<u64>,
+    /// The ticks since the member found that the node was removed from
+    /// the shard's group,
+    removed_ticks: Option<usize>,
+    /// how many ticks that are before the thread lets go of the group,
+    removed_grace: usize,
+    /// and whether it has.
+    left: bool,
+    /// On the thread of the first shard: the writer of `node.meta`,
+    meta: Option<MetaWriter>,
+    /// and the data directory if changes of the members are taken from a
+    /// file there; see [`TEST_CHANGES`].
+    test_changes: Option<PathBuf>,
     /// Differences in setup for which a connection was refused; each is
     /// reported once.
     refused: Vec<Mismatch>,
@@ -520,12 +827,14 @@ pub(super) struct Replication {
 /// under `settings`.
 fn shard_config(
     settings: &Settings,
+    first: &MemberTable,
     shard: usize,
     threads: usize,
     max_memory: usize,
 ) -> ShardConfig {
-    let voters: Vec<u64> = settings.peers.iter().map(|peer| peer.id).collect();
-    let mut node = NodeConfig::new(settings.node_id, &voters, threads as u32);
+    // The members the groups began with, not those of today: a shard
+    // without a snapshot executes its log from the first entry.
+    let mut node = NodeConfig::with_members(settings.node_id, first.clone(), threads as u32);
     node.election_ticks = settings.election_ticks;
     // The other shards give the first one time to find a leader, and that
     // node time to ask for them.
@@ -607,7 +916,8 @@ impl Worker {
         let threads = self.outboxes.len();
         let failed = |reason: String| StartError::ReplicatedShard { shard, reason };
 
-        let config = shard_config(settings, shard, threads, max_memory);
+        let roster = status.roster();
+        let config = shard_config(settings, &roster.first, shard, threads, max_memory);
         let links = Links::new(config.hello());
         let mut wal_config = WalConfig::new(&settings.data_dir, config.identity(), WAL_USER_DATA);
         // A segment ends at about the length a snapshot is taken at.
@@ -644,9 +954,6 @@ impl Worker {
             store.snapshot_on_its_own(slots, restored.files);
         }
         store.set_wal(Box::new(wal));
-        // A file job for every other node, to read the snapshots they are
-        // sent.
-        store.set_lanes(settings.peers.len().saturating_sub(1));
         store
             .settle_wal()
             .map_err(|error| failed(format!("{}: {error}", wal_dir(settings, shard))))?;
@@ -665,21 +972,33 @@ impl Worker {
 
         // The listener is bound before the data directory is written: on
         // the address the server is bound to, at the port of this thread
-        // in the node's range.
-        let others: Vec<u64> = settings
-            .peers
-            .iter()
-            .map(|peer| peer.id)
-            .filter(|id| *id != settings.node_id)
-            .collect();
+        // in the node's range. The nodes to connect to are those of the
+        // shard's group as its files have them.
+        let (table, members_seen) = match self.dispatcher.replica() {
+            Some(replica) => (replica.members().clone(), replica.members_version()),
+            None => (MemberTable::default(), 0),
+        };
+        let wanted = roster.others(settings.node_id, &table);
+        let others: Vec<u64> = wanted.iter().map(|peer| peer.id).collect();
+        // Alone, with nobody to hear from: the member elects itself.
+        let alone = others.is_empty() && table.voters() == [settings.node_id];
         let mut peers = None;
+        let mut unresolved = false;
         if let Some(listener) = listener.filter(|_| !others.is_empty()) {
             let unreachable = |error: &dyn std::fmt::Display| StartError::Peers(error.to_string());
-            let remotes = peer::remotes(settings, shard).map_err(|error| {
-                unreachable(&format!(
-                    "thread {shard} cannot find the other nodes of --peers: {error}"
-                ))
-            })?;
+            // The start of the server has looked up the names it knew
+            // of. One that it did not is not waited for here: the thread
+            // connects to that node when its address is there.
+            let mut remotes = Vec::new();
+            for other in &wanted {
+                match status.names().lookup(&other.host) {
+                    Answer::At(ip) => remotes.push(
+                        peer::remote(other, ip, shard)
+                            .map_err(|error| unreachable(&format!("thread {shard}: {error}")))?,
+                    ),
+                    Answer::Wait | Answer::Failed(_) => unresolved = true,
+                }
+            }
             let config = peer::Config::new(settings.node_id, remotes, RECV_GROUP);
             let mut transport = Peers::new(config, listener);
             transport
@@ -687,13 +1006,42 @@ impl Worker {
                 .map_err(StartError::Uring)?;
             peers = Some(transport);
         }
+        let listen = roster.listen.map(|listen| (listen.ip(), listen.port()));
+        let first_shard = shard == 0;
+        let test_changes = (first_shard && std::env::var_os(TEST_CHANGES).is_some())
+            .then(|| settings.data_dir.clone());
+        let meta = first_shard
+            .then(|| MetaWriter::open(&settings.data_dir))
+            .flatten();
 
+        let late = peers.is_none() && !others.is_empty();
         self.replication = Some(Box::new(Replication {
             out: Output::new(),
             status,
             links,
             peers,
-            others: others.clone(),
+            others,
+            node: settings.node_id,
+            cluster: settings.cluster_id,
+            listen,
+            // The members are looked at once more by the first iteration:
+            // the node is told them, and `node.meta` is brought forward.
+            // So are they where the transport is still to be set up.
+            members_seen: match first_shard || late || unresolved {
+                true => 0,
+                false => members_seen,
+            },
+            resolve_in: 0,
+            unfound: Vec::new(),
+            version_refused: false,
+            members_differ: false,
+            hint_in: HINT_TICKS,
+            hinted: Vec::new(),
+            meta,
+            removed_ticks: None,
+            removed_grace: settings.election_ticks,
+            left: false,
+            test_changes,
             refused: Vec::new(),
             frames_dropped: 0,
             tick: settings.tick,
@@ -708,7 +1056,6 @@ impl Worker {
                 shard,
                 threads,
                 max_memory / threads,
-                others,
             ),
             began: Instant::now(),
             began_cpu: Duration::ZERO,
@@ -729,7 +1076,7 @@ impl Worker {
         // request through per commit for long.
         self.quick_estimate = true;
 
-        if settings.peers.len() == 1 {
+        if alone {
             self.elect_alone(settings)
                 .map_err(|error| failed(error.to_string()))?;
         }
@@ -741,7 +1088,6 @@ impl Worker {
         });
         // On a node of a cluster the log is executed once a leader says how
         // much of it is committed.
-        let alone = settings.peers.len() == 1;
         match restored.base {
             Some(_) if alone => eprintln!(
                 "shardcoredb: shard {shard}: loaded {} keys from the snapshot at log entry \
@@ -883,6 +1229,76 @@ impl Worker {
                 peers.tick(store, &mut replication.links)?;
             }
             replication.next_tick += replication.tick;
+            replication.resolve_in = replication.resolve_in.saturating_sub(1);
+            if replication.resolve_in == 1 {
+                // The members are gone through again.
+                replication.members_seen = 0;
+            }
+            replication.hint_in = replication.hint_in.saturating_sub(1);
+            if replication.hint_in == 0 {
+                replication.hint_in = HINT_TICKS;
+                try_other_addresses(id as usize, replication, replica.members());
+            }
+            if let Some(meta) = &mut replication.meta {
+                meta.tick();
+            }
+            if let Some(dir) = &replication.test_changes {
+                take_test_change(dir, replica);
+            }
+            if !replication.members_differ && replica.stats().members_differed > 0 {
+                replication.members_differ = true;
+                eprintln!(
+                    "shardcoredb: shard {id}: another node has other members of this shard's \
+                     group than this node ({}), after as many changes: the nodes of a cluster \
+                     have to be given the same --peers at its first start. The node goes on \
+                     with the members it has; a node that it reaches at another address than \
+                     the others do may not be reached at all (counted as \
+                     raft_members_differed in INFO replication)",
+                    replica.members()
+                );
+            }
+            // See *Members* in the module documentation.
+            if replica.removed() && !replication.left {
+                let ticks = replication.removed_ticks.get_or_insert(0);
+                *ticks += 1;
+                let waited = *ticks > replication.removed_grace;
+                // Not after a time alone: a member that applied the
+                // removal itself may be the only one that knows it is
+                // committed, and of two nodes the other then needs this
+                // one to get there.
+                if waited && replica.removal_confirmed() {
+                    replication.left = true;
+                    replication.status.set_removed(id);
+                    // The transport lets go of the other nodes.
+                    replication.members_seen = 0;
+                    eprintln!(
+                        "shardcoredb: shard {id}: this node was removed from the shard's group"
+                    );
+                } else if waited && (*ticks - replication.removed_grace) % REMOVED_SAY_TICKS == 1 {
+                    eprintln!(
+                        "shardcoredb: shard {id}: this node was removed from the shard's \
+                         group, and no node that stays has said that it has the removal: \
+                         the node goes on, for the others may need it to make the removal, \
+                         until one of them does"
+                    );
+                }
+            }
+            if id == 0 && replication.left && replication.status.removed_everywhere() {
+                // Its own members if it applied the change that removed
+                // it, and else those it was told.
+                let table = replica.removed_by().unwrap_or(replica.members());
+                let ids: Vec<u64> = table.members().iter().map(|member| member.id).collect();
+                let known = (!table.contains(replication.node)).then_some(&ids[..]);
+                if let Some(meta) = &mut replication.meta {
+                    meta.members(table);
+                    meta.finish();
+                }
+                return Err(io::Error::other(removed_message(
+                    replication.node,
+                    replication.cluster,
+                    known,
+                )));
+            }
         }
         let peers = replication.peers.as_ref();
         let connected = |node: &&u64| peers.is_some_and(|peers| peers.connected(**node));
@@ -893,6 +1309,7 @@ impl Worker {
             frames_dropped: replication.frames_dropped,
             sending: replica.sending() as u32,
             loading: replica.empty() || replica.loading(),
+            members_epoch: replica.members().epoch(),
             stats: replica.stats(),
         };
         replication.status.publish(id, &figures);
@@ -967,16 +1384,44 @@ impl Worker {
             replication.status.set_ready(id as u32, ready);
         }
 
+        // The members of the group have changed, or it is time to look
+        // for a node again whose address was not found.
+        if replica.members_version() != replication.members_seen {
+            replication.members_seen = replica.members_version();
+            follow_members(id, replication, store, replica)?;
+        }
+
         // The handshake of a new connection, and the frames by connection.
         replication.links.route(&mut replication.out, replica);
         let Some(peers) = &mut replication.peers else {
             replication.out.sends.clear();
+            replication.out.closes.clear();
             return Ok(());
         };
         peers.send(store, &mut replication.out.sends)?;
+        // A node that was removed has been sent the members, and its
+        // connection ends behind them.
+        for connection in replication.out.closes.drain(..) {
+            peers.close_when_sent(&mut replication.links, connection);
+        }
         let events: Vec<Event> = peers.events().collect();
         for event in events {
             let mismatch = event.mismatch();
+            if let Event::Down {
+                why: Why::Link(LinkError::Inbound(InboundError::Handshake(error))),
+                node,
+                ..
+            } = event
+                && matches!(error, HandshakeError::UnknownVersion(_))
+                && !std::mem::replace(&mut replication.version_refused, true)
+            {
+                let node = node.map_or_else(|| "a node".to_owned(), |node| format!("node {node}"));
+                eprintln!(
+                    "shardcoredb: shard {id}: refused a connection with {node}: {error}. Nodes \
+                     that speak different versions of the peer protocol do not replicate with \
+                     each other: run the same version of the server on every node"
+                );
+            }
             match event {
                 Event::Up { node, connection } => {
                     replication.status.set_matched();
@@ -1010,16 +1455,25 @@ impl Worker {
             let Some(mismatch) = mismatch else {
                 continue;
             };
+            // A node that holds something of its cluster, or was accepted
+            // by another node, is not the one that is set up wrongly as
+            // far as it can tell: it refuses the other node and goes on.
+            let stays = replication.status.matched() || replication.status.took_part();
             if !replication.refused.contains(&mismatch) {
                 replication.refused.push(mismatch);
+                let goes_on = match stays {
+                    true => ". This node goes on without that node",
+                    false => "",
+                };
                 eprintln!(
                     "shardcoredb: shard {id}: refused a connection with another node of \
-                     --peers: {mismatch}"
+                     --peers: {mismatch}{goes_on}"
                 );
             }
-            if !replication.status.matched() {
-                // Nothing of another node was taken in and nothing was
-                // sent to one. If this start was the first on the data
+            if !stays {
+                // Nothing of another node was taken in, nothing was sent
+                // to one, and no shard of this node has committed
+                // anything. If this start was the first on the data
                 // directory, the server removes what it wrote there when
                 // its threads have ended.
                 replication.status.set_refused();
@@ -1213,6 +1667,7 @@ impl Worker {
                         term: meta.mark.term,
                         voters: meta.members.voters(),
                         learners: meta.members.learners(),
+                        details: Some(details_of(&meta.members)),
                     },
                     applied_ms: meta.now_ms,
                 };
@@ -1350,6 +1805,186 @@ impl Worker {
     }
 }
 
+/// Brings what the thread keeps of the other nodes in step with the
+/// members of its shard's group; see *Members* in the [module](self)
+/// documentation.
+fn follow_members(
+    id: usize,
+    replication: &mut Replication,
+    store: &mut Shard,
+    replica: &Replica,
+) -> io::Result<()> {
+    let table = replica.members();
+    if id == 0 {
+        replication.status.set_members(table);
+        // That the node was removed is written down when every shard has
+        // removed it, and not here: until then it starts again as the
+        // member of the other shards that it is.
+        if let Some(meta) = replication
+            .meta
+            .as_mut()
+            .filter(|_| table.contains(replication.node))
+        {
+            meta.members(table);
+        }
+    }
+    // A thread whose shard has removed the node connects to nobody.
+    let wanted = match replication.left {
+        true => Vec::new(),
+        false => replication.status.roster().others(replication.node, table),
+    };
+    let others: Vec<u64> = wanted.iter().map(|peer| peer.id).collect();
+    if replication.peers.is_none() && !wanted.is_empty() {
+        // The node was alone, and has been since it started.
+        let Some((ip, port)) = replication.listen else {
+            return Ok(());
+        };
+        let listener = peer::listen(ip, port, id).map_err(io::Error::other)?;
+        let config = peer::Config::new(replication.node, Vec::new(), RECV_GROUP);
+        let mut transport = Peers::new(config, listener);
+        transport.start(store)?;
+        replication.peers = Some(transport);
+        eprintln!(
+            "shardcoredb: shard {id}: its group has more members than this node: listening for \
+             them on {}",
+            std::net::SocketAddr::new(ip, port.saturating_add(id as u16))
+        );
+    }
+    let Some(peers) = &mut replication.peers else {
+        return Ok(());
+    };
+    let gone: Vec<u64> = (peers.remotes().iter().map(|remote| remote.node))
+        .filter(|node| !others.contains(node))
+        .collect();
+    for node in gone {
+        peers.remove_remote(&mut replication.links, node);
+        eprintln!("shardcoredb: shard {id}: node {node} is no longer connected to");
+    }
+    // Ticks until the members are gone through again, if an address is
+    // missing.
+    let mut again = 0;
+    for other in &wanted {
+        // The thread does not wait for a host name to be looked up: it
+        // asks again at the next tick while the answer is not there, and
+        // connects to the node when it is.
+        let found = match replication.status.names().lookup(&other.host) {
+            Answer::At(ip) => peer::remote(other, ip, id).map_err(|error| error.to_string()),
+            Answer::Wait => {
+                again = WAIT_TICKS;
+                continue;
+            }
+            Answer::Failed(error) => Err(error),
+        };
+        match found {
+            Ok(remote) => {
+                replication.unfound.retain(|node| *node != other.id);
+                if !peers.remotes().contains(&remote) {
+                    peers.add_remote(remote);
+                }
+            }
+            Err(error) => {
+                if !replication.unfound.contains(&other.id) {
+                    replication.unfound.push(other.id);
+                    eprintln!(
+                        "shardcoredb: shard {id}: cannot find node {} at {}: {error}. It is \
+                         looked for again",
+                        other.id,
+                        other.address()
+                    );
+                }
+                if again == 0 {
+                    again = RESOLVE_TICKS;
+                }
+            }
+        }
+    }
+    if again > 0 {
+        replication.resolve_in = again;
+    }
+    replication.unfound.retain(|node| others.contains(node));
+    replication.transfers.keep(store, &others);
+    replication.others = others;
+    Ok(())
+}
+
+/// Where a member is reached is what the members of the shard's group say
+/// of it. `--peers` may name another address for it: the node was moved,
+/// and this node was started again with where it is now. That address is
+/// tried while the member is not connected at the one of the group, and
+/// the one of the group again after as long, until one of them answers.
+/// A node that is connected stays where it is.
+fn try_other_addresses(id: usize, replication: &mut Replication, table: &MemberTable) {
+    if replication.left {
+        return;
+    }
+    let Some(peers) = &mut replication.peers else {
+        return;
+    };
+    let roster = replication.status.roster();
+    for member in roster.others(replication.node, table) {
+        if peers.connected(member.id) {
+            continue;
+        }
+        let other = |hint: &&Peer| hint.id == member.id && **hint != member;
+        let Some(hint) = roster.hints.iter().find(other) else {
+            continue;
+        };
+        // Neither name is waited for: one that is not there yet is there
+        // the next time.
+        let names = replication.status.names();
+        let at = |peer: &Peer| match names.lookup(&peer.host) {
+            Answer::At(ip) => peer::remote(peer, ip, id).ok(),
+            Answer::Wait | Answer::Failed(_) => None,
+        };
+        let (Some(theirs), Some(hinted)) = (at(&member), at(hint)) else {
+            continue;
+        };
+        let now = (peers.remotes().iter()).find(|remote| remote.node == member.id);
+        let next = if now == Some(&theirs) { hinted } else { theirs };
+        if now == Some(&next) {
+            continue;
+        }
+        peers.add_remote(next);
+        if !replication.hinted.contains(&member.id) {
+            replication.hinted.push(member.id);
+            eprintln!(
+                "shardcoredb: shard {id}: node {} is not reached at {}, where the members of \
+                 the cluster have it; trying {} of --peers as well",
+                member.id,
+                member.address(),
+                hint.address()
+            );
+        }
+    }
+}
+
+/// Hands a change of the members that a test left in the data directory
+/// `dir` to the member of the first shard; see [`TEST_CHANGES`].
+fn take_test_change(dir: &Path, replica: &mut Replica) {
+    let path = dir.join(TEST_CHANGE_FILE);
+    let Ok(line) = fs::read_to_string(&path) else {
+        return;
+    };
+    let refused = |reason: String| {
+        let _ = fs::write(dir.join(format!("{TEST_CHANGE_FILE}.refused")), reason);
+        let _ = fs::remove_file(&path);
+    };
+    let change = match parse_change(line.trim()) {
+        Ok(change) => change,
+        Err(reason) => return refused(reason),
+    };
+    match replica.change_members(&change) {
+        Ok(_) => {
+            let _ = fs::remove_file(&path);
+        }
+        Err(error @ (ChangeError::Members(_) | ChangeError::NotAnchor)) => {
+            refused(error.to_string());
+        }
+        // Not now: it does not lead, or the change before is under way.
+        Err(ChangeError::NotRunning | ChangeError::Group(_)) => {}
+    }
+}
+
 /// The directory of the log of `shard`, for messages.
 fn wal_dir(settings: &Settings, shard: usize) -> String {
     settings
@@ -1357,4 +1992,233 @@ fn wal_dir(settings: &Settings, shard: usize) -> String {
         .join(format!("shard-{shard}"))
         .display()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::cluster::table_of;
+
+    fn peers(ports: &[(u64, u16)]) -> Vec<Peer> {
+        let peer = |(id, port): &(u64, u16)| Peer::at(*id, &format!("10.0.0.{id}:{port}")).unwrap();
+        ports.iter().map(peer).collect()
+    }
+
+    fn first() -> MemberTable {
+        table_of(&peers(&[(1, 7000), (2, 7000), (3, 7000)]))
+    }
+
+    /// The table after node 4 was added, promoted, and node 2 removed.
+    fn changed() -> MemberTable {
+        let add = MemberChange::Add {
+            id: 4,
+            address: "node-4.example:7400".to_owned(),
+        };
+        let table = first().change(&add).unwrap();
+        let table = table.change(&MemberChange::Promote { id: 4 }).unwrap();
+        let table = table.change(&MemberChange::Remove { id: 2 }).unwrap();
+        table
+            .change(&MemberChange::Add {
+                id: 5,
+                address: "[::1]:7500".to_owned(),
+            })
+            .unwrap()
+    }
+
+    fn last_of(table: &MemberTable) -> LastIncluded {
+        LastIncluded {
+            index: 9,
+            term: 2,
+            voters: table.voters(),
+            learners: table.learners(),
+            details: Some(details_of(table)),
+        }
+    }
+
+    #[test]
+    fn the_members_of_a_snapshot_file_are_those_that_were_written() {
+        for table in [first(), changed()] {
+            let last = last_of(&table);
+            // Whatever the node began with.
+            assert_eq!(table_of_file(&last, &first()), Ok(table.clone()));
+            assert_eq!(table_of_file(&last, &MemberTable::default()), Ok(table));
+        }
+        let table = changed();
+        assert_eq!((table.epoch(), table.highest_id()), (4, 5));
+        assert_eq!((table.voters(), table.learners()), (vec![1, 3, 4], vec![5]));
+    }
+
+    /// A file that names its members by id alone was written by a server
+    /// that could not change them: they are the members the node began
+    /// with, or the file is not this node's.
+    #[test]
+    fn a_file_without_addresses_has_the_members_the_node_began_with() {
+        let ids = |voters: &[u64], learners: &[u64]| LastIncluded {
+            index: 9,
+            term: 2,
+            voters: voters.to_vec(),
+            learners: learners.to_vec(),
+            details: None,
+        };
+        assert_eq!(table_of_file(&ids(&[1, 2, 3], &[]), &first()), Ok(first()));
+        for other in [
+            ids(&[1, 2], &[]),
+            ids(&[1, 2, 3, 4], &[]),
+            ids(&[1, 2], &[3]),
+            ids(&[1, 2, 4], &[]),
+        ] {
+            let error = table_of_file(&other, &first()).unwrap_err();
+            for part in [
+                "format version 2",
+                "by their ids alone",
+                "not the members this node began with",
+                "node.meta",
+            ] {
+                assert!(error.contains(part), "'{part}' is not in: {error}");
+            }
+        }
+        // A node that joined began with none.
+        let error = table_of_file(&ids(&[1, 2, 3], &[]), &MemberTable::default());
+        assert!(error.is_err());
+    }
+
+    #[test]
+    fn changes_for_tests_are_read_from_a_line() {
+        assert_eq!(
+            parse_change("add 4 Node-4.example:7400"),
+            Ok(MemberChange::Add {
+                id: 4,
+                address: "node-4.example:7400".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_change("add 5 [::1]:7500"),
+            Ok(MemberChange::Add {
+                id: 5,
+                address: "[::1]:7500".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_change("promote 4"),
+            Ok(MemberChange::Promote { id: 4 })
+        );
+        assert_eq!(
+            parse_change(" remove  2 "),
+            Ok(MemberChange::Remove { id: 2 })
+        );
+        for line in [
+            "",
+            "add",
+            "add 4",
+            "add four a:1",
+            "add 4 a:1 voter",
+            "promote",
+            "promote 4 now",
+            "remove x",
+            "drop 4",
+        ] {
+            let error = parse_change(line).unwrap_err();
+            assert!(
+                error.contains("is not a change of the members"),
+                "{line}: {error}"
+            );
+        }
+        assert!(parse_change("add 4 nowhere").is_err());
+        assert!(parse_change("add 4 a:0").is_err());
+    }
+
+    /// A data directory of node 1 of [`first`] for one test.
+    fn directory() -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "shardcoredb-meta-writer-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let settings = Settings {
+            cluster_id: 7,
+            node_id: 1,
+            peers: peers(&[(1, 7000), (2, 7000), (3, 7000)]),
+            peer_listen: None,
+            data_dir: dir.clone(),
+            cluster_state: Default::default(),
+            wal_sync: WalSync::Always,
+            tick: Settings::DEFAULT_TICK,
+            election_ticks: Settings::DEFAULT_ELECTION_TICKS,
+            heartbeat_ticks: Settings::DEFAULT_HEARTBEAT_TICKS,
+            snapshot_bytes: None,
+        };
+        NodeMeta::of(&settings, 2).open(&dir).unwrap();
+        dir
+    }
+
+    /// Ticks until the write that is under way, if any, has ended.
+    fn settle(writer: &mut MetaWriter) {
+        for _ in 0..10_000 {
+            writer.tick();
+            if writer.writing.is_none() && !writer.pending {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the file is not written");
+    }
+
+    #[test]
+    fn node_meta_follows_the_members_and_keeps_those_the_node_began_with() {
+        let dir = directory();
+        let read = || NodeMeta::read(&dir).unwrap().unwrap().0;
+        let began = read();
+        assert_eq!(began.members, first());
+        let text = fs::read_to_string(dir.join(META_NAME)).unwrap();
+
+        let mut writer = MetaWriter::open(&dir).unwrap();
+        // The members it has: nothing to write.
+        writer.members(&first());
+        writer.tick();
+        assert!(writer.writing.is_none() && !writer.pending);
+        // A shard that has no members yet says nothing.
+        writer.members(&MemberTable::default());
+        assert!(!writer.pending);
+
+        let add = MemberChange::Add {
+            id: 4,
+            address: "node-4.example:7400".to_owned(),
+        };
+        let one = first().change(&add).unwrap();
+        writer.members(&one);
+        // Another change while the file is being written follows it.
+        writer.tick();
+        writer.members(&changed());
+        settle(&mut writer);
+        let now = read();
+        assert_eq!(now.members, changed());
+        assert_eq!(now.peers, began.peers, "the first members stay");
+        assert_eq!(
+            NodeMeta {
+                members: first(),
+                ..now.clone()
+            },
+            began
+        );
+
+        // A shard that is behind, as one that has not executed its log
+        // after a start, takes nothing back.
+        writer.members(&one);
+        writer.members(&first());
+        settle(&mut writer);
+        assert_eq!(read(), now);
+
+        // Before the server stops, the file has what was said last.
+        let last = changed().change(&MemberChange::Remove { id: 1 }).unwrap();
+        writer.members(&last);
+        writer.finish();
+        assert_eq!(read().members, last);
+        assert_ne!(fs::read_to_string(dir.join(META_NAME)).unwrap(), text);
+        assert!(MetaWriter::open(&dir.join("nowhere")).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -896,6 +896,71 @@ fn a_node_that_ends_before_all_its_shards_have_removed_it_stops_them() {
     assert_eq!((tally.voters, tally.learners), (3, 0));
 }
 
+/// A node that leads two voters is removed. Its first shard makes the
+/// removal and keeps a snapshot behind it; then the node is cut off and
+/// goes down, before its other shards have made the removal. They count
+/// two voters still, and the node that stays cannot make the removal
+/// without the one that goes. So the node has to start again: the shard
+/// with the snapshot stands back, the others are the members they are,
+/// and when they have made the removal too the node ends. A node that
+/// refuses to start on such a snapshot leaves the cluster stopped.
+#[test]
+fn a_removed_node_that_goes_down_between_its_shards_starts_again() {
+    let run = |fault: Fault| {
+        let node = ShardNodeConfig {
+            shards: 3,
+            // A snapshot behind every entry.
+            snapshot_bytes: 1,
+            keep_bytes: 0,
+            ..node(fault)
+        };
+        let (cluster, result) = scripted(2, quiet(2, 3, node), |cluster| {
+            cluster.world.run_for(2 * SECOND)?;
+            let leader = cluster.leader()?;
+            // Down to two voters.
+            cluster.remove((leader + 1) % 3)?;
+            cluster.world.run_for(SECOND)?;
+            let leader = cluster.leader()?;
+            let id = leader as u64 + 1;
+            let epoch = cluster.operator.known().epoch();
+            let world = &mut cluster.world;
+            cluster.operator.begin(world, MemberChange::Remove { id })?;
+            // Shard 0 of the node has made the removal,
+            let made = |world: &World<ShardNode>| {
+                Cluster::members_on(world, leader).is_none_or(|table| table.epoch() > epoch)
+            };
+            if !cluster.until(10 * SECOND, made)? {
+                return Err(not_converged("the removal was not made".to_owned()));
+            }
+            // and no other shard does while the node is cut off.
+            cluster.world.isolate(leader);
+            let kept = |world: &World<ShardNode>| {
+                world.node(leader).is_none_or(|up| {
+                    let gone = |table: &MemberTable| table.epoch() > epoch;
+                    up.snapshot_members_of(0).is_some_and(gone)
+                })
+            };
+            if !cluster.until(10 * SECOND, kept)? {
+                return Err(not_converged("no snapshot behind the removal".to_owned()));
+            }
+            let up = cluster.world.node(leader).expect("the node is up");
+            let behind = (1..3).any(|shard| up.members_of(shard).epoch() == epoch);
+            cluster.hits += u64::from(behind && up.removed_of(0));
+            cluster.world.crash(leader, Crash::Process);
+            cluster.world.heal();
+            cluster.world.run_for(2 * SECOND)?;
+            cluster.world.restart(leader)?;
+            cluster.operator.finish(&mut cluster.world, PATIENCE)
+        });
+        assert_eq!(cluster.hits, 1, "the node went down elsewhere");
+        result
+    };
+    let violation = run(Fault::RefuseRemovedSnapshot).expect_err("the removal was made");
+    assert_eq!(violation.kind, Kind::NotConverged, "{violation}");
+    let tally = run(Fault::None).unwrap();
+    assert_eq!((tally.voters, tally.learners), (1, 0));
+}
+
 // ---- the wrong ways to bring a machine back ----
 
 /// A node that comes back on an emptied disk under its id while that id

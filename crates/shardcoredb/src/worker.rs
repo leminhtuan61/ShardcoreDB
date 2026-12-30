@@ -703,9 +703,10 @@ impl Worker {
         #[cfg(feature = "replication")]
         let mut restored = None;
         #[cfg(feature = "replication")]
-        if let Some(settings) = &config.replication {
+        if let (Some(settings), Some(view)) = (&config.replication, &setup.view) {
+            let first = &view.roster().first;
             let (store, dir, found) =
-                replicated::restore(settings, setup.id, threads, config.max_memory)?;
+                replicated::restore(settings, first, setup.id, threads, config.max_memory)?;
             (engine, snapshot_dir, restored) = (store, Some(dir), Some(found));
         }
         let shard = Shard::new(engine, ring, setup.id, threads, snapshot_dir);

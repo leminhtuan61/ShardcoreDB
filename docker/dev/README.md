@@ -14,6 +14,7 @@ docker/dev/run.sh cargo +nightly miri test -p shardcoredb --lib bufring
 docker/dev/run.sh cargo +nightly miri test -p shardcoredb-spsc --lib
 docker/dev/run.sh crates/shardcoredb/tests/clients/run.sh   # redis-cli and go-redis checks
 docker/dev/redis-diff.sh                       # compare replies with Redis (run on the host)
+docker/dev/upgrade-check.py OLD NEW            # a server on the data of the one before it (in the container; see docs/testing.md)
 make check-linux                               # all checks of the workspace, from the host
 ```
 

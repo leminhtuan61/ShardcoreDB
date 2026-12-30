@@ -452,6 +452,10 @@ pub enum Fault {
     /// The node ends when shard 0 finds that it was removed, while another
     /// of its shards has not made the removal.
     LeaveBeforeFollowed,
+    /// A node does not start if a snapshot of one of its shards says that
+    /// the node was removed from the group, although another of its
+    /// shards has not made the removal.
+    RefuseRemovedSnapshot,
 }
 
 /// How the frames of a shard travel between two nodes.
@@ -1085,6 +1089,13 @@ impl ShardNode {
         self.shards.shard(shard).removed()
     }
 
+    /// The members in the snapshot of a shard that this node would be
+    /// started from, if it has one.
+    pub fn snapshot_members_of(&self, shard: u32) -> Option<&MemberTable> {
+        let kept = self.shards.shard(shard).snapshot()?;
+        Some(&kept.members)
+    }
+
     /// An operator asks for a change of the members of the cluster, or
     /// asks again what became of one. This is the part of the owner of
     /// the shards in a change:
@@ -1242,6 +1253,15 @@ impl ShardNode {
             segments.clear();
         }
         let held: Vec<&[u8]> = segments.iter().map(|(_, bytes)| *bytes).collect();
+        let gone =
+            |base: &SnapshotMeta| base.members.standing(settings.node.id) == Standing::Removed;
+        if config.fault == Fault::RefuseRemovedSnapshot && base.is_some_and(gone) {
+            return Err(format!(
+                "node {}, shard {shard}: the snapshot is of a group that this node was \
+                 removed from",
+                boot.id
+            ));
+        }
         let (mut opened, start): (Shard<Ticket>, Start) =
             match Shard::open(settings, base, &held, &silent()) {
                 Ok(opened) => opened,

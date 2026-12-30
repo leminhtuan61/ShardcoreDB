@@ -13,11 +13,26 @@
 //! A node of a cluster of several nodes must come back with the log it
 //! had: the others count on what it acknowledged and on whom it voted for.
 //! A directory that has no `node.meta` holds none of that, so a node starts
-//! on one only when it is told that this is the first start of a new
-//! cluster ([`ClusterState::New`], `--cluster-state new`), and never when
-//! it is told so and the directory is already a node's. A node that is
-//! alone in its cluster has nobody to break a promise to, and starts on an
-//! empty directory as it is.
+//! on one only when it is told why there is none: this is the first start
+//! of a new cluster ([`ClusterState::New`], `--cluster-state new`), or the
+//! node joins a cluster that exists, under an id that was never used in it
+//! ([`ClusterState::Join`], `--cluster-state join`). Neither is taken on a
+//! directory that is already a node's. A node that is alone in its cluster
+//! has nobody to break a promise to, and starts on an empty directory as
+//! it is.
+//!
+//! # `--peers` after the first start
+//!
+//! The members of a cluster change, and a node keeps them in its data
+//! directory: in the snapshots and logs of its shards, and, for the
+//! addresses to begin with at a start, in `node.meta`. So only the first
+//! start takes the members from `--peers`. At every later start the list
+//! is a hint: it must still name this node, the node id, the cluster id
+//! and the number of threads must still be those of the directory, and a
+//! list that is not the members the directory knows is said
+//! ([`Claim::warnings`]) and then used for one thing, the addresses of
+//! nodes the directory does not know of. A start script written before
+//! the members changed keeps working.
 //!
 //! # Where a node listens, and where it is reached
 //!
@@ -49,7 +64,9 @@ pub use lock::DirLock;
 #[cfg(feature = "replication")]
 mod meta;
 #[cfg(feature = "replication")]
-pub use meta::{Claim, NodeMeta, Opened, discard_first_start};
+pub use meta::{Claim, NodeMeta, Opened, Roster, discard_first_start, peers_of, table_of};
+#[cfg(feature = "replication")]
+pub mod names;
 #[cfg(feature = "replication")]
 mod status;
 #[cfg(feature = "replication")]
@@ -59,8 +76,10 @@ pub use status::{NodeStatus, ShardFigures};
 pub const META_NAME: &str = "node.meta";
 /// Name the file is written under before it is renamed.
 pub const META_TMP_NAME: &str = "node.meta.tmp";
-/// Version of the format of `node.meta` itself.
-pub const META_VERSION: u32 = 1;
+/// Version of the format of `node.meta` itself. A file of version 1, which
+/// has the members the node was started with and nothing of what became of
+/// them, is read and written anew in this version.
+pub const META_VERSION: u32 = 2;
 /// Name of the file in the data directory that a running server holds a
 /// lock on.
 pub const LOCK_NAME: &str = "LOCK";
@@ -94,12 +113,19 @@ pub struct Peer {
 
 impl Peer {
     /// `host:port`, an IPv6 address in brackets.
-    fn address(&self) -> String {
+    pub fn address(&self) -> String {
         if self.host.contains(':') {
             format!("[{}]:{}", self.host, self.port)
         } else {
             format!("{}:{}", self.host, self.port)
         }
+    }
+
+    /// Node `id` at `address`, which is `<host>:<port>` as
+    /// [`address`](Self::address) writes it.
+    pub fn at(id: u64, address: &str) -> Result<Self, String> {
+        let (host, port) = parse_address(address)?;
+        Ok(Self { id, host, port })
     }
 
     /// Parses `<id>=<host>:<port>`.
@@ -222,6 +248,10 @@ pub enum ClusterState {
     /// The cluster is started for the first time: the data directory of
     /// this node is new.
     New,
+    /// The cluster exists and this node is new to it: its data directory
+    /// is empty or missing, it has no members and no log, and it waits to
+    /// be added and to be sent what the members have.
+    Join,
 }
 
 impl FromStr for ClusterState {
@@ -231,6 +261,7 @@ impl FromStr for ClusterState {
         match value {
             "existing" => Ok(Self::Existing),
             "new" => Ok(Self::New),
+            "join" => Ok(Self::Join),
             _ => Err(()),
         }
     }
@@ -245,8 +276,10 @@ pub struct Settings {
     /// This node's id, 1 or higher (`--node-id`). It is the id of the
     /// node's member in the group of every shard.
     pub node_id: u64,
-    /// Every node of the cluster, this one included, by ascending id
-    /// (`--peers`).
+    /// What `--peers` names, by ascending id, this node included: every
+    /// node of the cluster at the first start of a new cluster; members to
+    /// reach for a node that joins; and at any later start a hint, see the
+    /// [module](self).
     pub peers: Vec<Peer>,
     /// Where this node listens for the others, if not where they reach
     /// it (`--peer-listen`): thread `i` listens on this address at this
@@ -343,6 +376,13 @@ impl Settings {
         }
         if self.snapshot_bytes == Some(0) {
             return Err("--raft-snapshot-bytes must be at least 1, not 0".to_owned());
+        }
+        if self.cluster_state == ClusterState::Join && self.peers.len() == 1 {
+            return Err(format!(
+                "--cluster-state join: --peers names node {} alone. A node that joins a \
+                 cluster is told at least one member to reach, besides itself",
+                self.node_id
+            ));
         }
         Ok(())
     }
@@ -445,7 +485,8 @@ impl Settings {
     /// What is allowed but worth saying when the server starts.
     pub fn warning(&self) -> Option<String> {
         let nodes = self.peers.len();
-        (nodes.is_multiple_of(2)).then(|| {
+        // A node that joins names members to reach, not the cluster.
+        (nodes.is_multiple_of(2) && self.cluster_state != ClusterState::Join).then(|| {
             let failures = (nodes - 1) / 2;
             format!(
                 "--peers names {nodes} nodes: a cluster of an even number of nodes stays \
@@ -652,6 +693,24 @@ pub enum Error {
         /// What says so: `node.meta`, or the directory of a shard.
         holds: String,
     },
+    /// The node was told that it joins a cluster, and its data directory
+    /// is not empty.
+    NotEmpty {
+        /// The data directory.
+        path: PathBuf,
+        /// What is in it.
+        holds: String,
+    },
+    /// The data directory is that of a node that was removed from its
+    /// cluster.
+    Removed {
+        /// The node.
+        node: u64,
+        /// Its cluster.
+        cluster: u64,
+        /// The ids of the members as the directory last knew them.
+        members: Vec<u64>,
+    },
     /// Another server runs on the data directory.
     Locked {
         /// The lock file.
@@ -696,7 +755,7 @@ impl fmt::Display for Error {
             } => write!(f, "cannot {action} {}: {error}", path.display()),
             Self::MetaVersion { path, found } => write!(
                 f,
-                "{} has format version {found}, this server reads version {META_VERSION}",
+                "{} has format version {found}, this server reads the versions 1 and {META_VERSION}",
                 path.display()
             ),
             Self::Damaged { path, reason } => write!(
@@ -732,7 +791,9 @@ impl fmt::Display for Error {
                  node of a new cluster with --cluster-state new. If this node was part of its \
                  cluster before and has lost its data, it cannot rejoin: the nodes of a \
                  cluster are fixed, and rejoining a node that lost its data is not supported, \
-                 because the others count on what it had acknowledged and voted for",
+                 because the others count on what it had acknowledged and voted for. A node \
+                 that is new to a cluster that exists, under an id that was never used in it, \
+                 is started with --cluster-state join",
                 path.display(),
                 match found {
                     Found::Missing => "does not exist",
@@ -747,6 +808,19 @@ impl fmt::Display for Error {
                  --cluster-state new; to start a new cluster, give it a directory of its own",
                 path.display()
             ),
+            Self::NotEmpty { path, holds } => write!(
+                f,
+                "--cluster-state join is for a node that is new to its cluster and has nothing \
+                 yet, and the data directory {} holds {holds}. A node that has started before \
+                 is started without --cluster-state join; a node that joins anew does so \
+                 under an id that was never used in the cluster, with a directory of its own",
+                path.display()
+            ),
+            Self::Removed {
+                node,
+                cluster,
+                members,
+            } => write!(f, "{}", removed_message(*node, *cluster, Some(members))),
             Self::Locked { path, holder } => write!(
                 f,
                 "the data directory is in use by another server{}: it holds the lock on {}. \
@@ -763,6 +837,29 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// Names a place for the tests that end the server at one (`killpoint`,
+/// Linux only).
+#[cfg(feature = "replication")]
+pub(crate) fn place(name: &str) {
+    #[cfg(target_os = "linux")]
+    crate::killpoint::reached(name);
+    #[cfg(not(target_os = "linux"))]
+    let _ = name;
+}
+
+/// What a node says when it finds that it is no longer a member of its
+/// cluster, with the ids of the members if it knows them.
+pub fn removed_message(node: u64, cluster: u64, members: Option<&[u64]>) -> String {
+    let members = members.map_or_else(String::new, |members| {
+        let ids: Vec<String> = members.iter().map(u64::to_string).collect();
+        format!(" (members: {})", ids.join(", "))
+    });
+    format!(
+        "node {node} is no longer a member of cluster {cluster}: it was removed{members}. The \
+         server stops; its data directory is of no further use"
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -1140,9 +1237,39 @@ mod tests {
             ClusterState::Existing
         );
         assert_eq!(state(&["--cluster-state", "new"]), ClusterState::New);
+        assert_eq!(state(&["--cluster-state", "join"]), ClusterState::Join);
+        // A node that joins has someone to join.
+        refused(
+            with(&["--peers", "1=10.0.0.1:7000", "--cluster-state", "join"]),
+            &["--cluster-state join", "names node 1 alone"],
+        );
+        // It names members to reach, as many as it likes.
+        let two = "1=10.0.0.1:7000,2=10.0.0.2:7000";
+        let joining = with(&["--peers", two, "--cluster-state", "join"]);
+        assert_eq!(joining.unwrap().unwrap().warning(), None);
         refused(
             with(&["--cluster-state", "fresh"]),
             &["invalid value 'fresh' for --cluster-state"],
+        );
+    }
+
+    #[test]
+    fn an_address_reads_back_as_it_is_written() {
+        for address in ["10.0.0.1:7000", "[::1]:7100", "node-1.example:65535"] {
+            let peer = Peer::at(4, address).unwrap();
+            assert_eq!((peer.id, peer.address().as_str()), (4, address));
+        }
+        assert!(Peer::at(4, "10.0.0.1").is_err());
+        assert!(Peer::at(4, "").is_err());
+        assert_eq!(
+            removed_message(3, 7, Some(&[1, 2, 4])),
+            "node 3 is no longer a member of cluster 7: it was removed (members: 1, 2, 4). The \
+             server stops; its data directory is of no further use"
+        );
+        assert_eq!(
+            removed_message(3, 7, None),
+            "node 3 is no longer a member of cluster 7: it was removed. The server stops; its \
+             data directory is of no further use"
         );
     }
 

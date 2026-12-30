@@ -575,7 +575,7 @@ Options:
             let written = written_by_a_running_node(&dir);
             assert!(
                 written
-                    .starts_with("shardcoredb-node-meta 1\ncluster-id 7\nnode-id 1\nthreads 2\n"),
+                    .starts_with("shardcoredb-node-meta 2\ncluster-id 7\nnode-id 1\nthreads 2\n"),
                 "{written}"
             );
             started(&node(&dir, &[]));
@@ -599,14 +599,34 @@ Options:
                     "--node-id is 2 for this start and 1 in the file",
                 ],
             );
-            refused_at_start(
-                &node(&dir, &["--peers", "1=127.0.0.1:7000"]),
-                &[&format!(
-                    "--peers is 1=127.0.0.1:7000 for this start and {PEERS} in the file"
-                )],
-            );
             assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
             started(&node(&dir, &[]));
+        }
+
+        /// After the first start the members are those of the data
+        /// directory, and `--peers` is where else to look for nodes.
+        #[test]
+        fn other_peers_at_a_later_start_are_said_and_not_refused() {
+            let dir = TempDir::new();
+            let written = written_by_a_running_node(&dir);
+            let fewer = "1=127.0.0.1:7000,2=127.0.0.1:7010";
+            let exit = node(&dir, &["--peers", fewer]);
+            started(&exit);
+            let warning = format!(
+                "--peers names {fewer}, and the members of the cluster are {PEERS} as the \
+                 data directory last knew them"
+            );
+            assert!(exit.stderr.contains(&warning), "{}", exit.stderr);
+            assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
+            // The id of the node is still checked against the file,
+            refused_at_start(
+                &node(&dir, &["--peers", "2=127.0.0.1:7010", "--node-id", "2"]),
+                &["--node-id is 2 for this start and 1 in the file"],
+            );
+            // and the same list is nothing to speak of.
+            let exit = node(&dir, &[]);
+            started(&exit);
+            assert!(!exit.stderr.contains("--peers names"), "{}", exit.stderr);
         }
 
         #[test]
@@ -723,25 +743,10 @@ Options:
             assert_eq!(written, written_by_a_running_node(&fresh));
             // the next start may listen elsewhere,
             started(&node(&dir, &["--peer-listen", "0.0.0.0:7410"]));
-            // or where the node is reached, and what --peers names is
-            // compared with the file as ever.
+            // or where the node is reached.
             let exit = node(&dir, &[]);
             started(&exit);
             assert!(!exit.stderr.contains("--peer-listen"), "{}", exit.stderr);
-            refused_at_start(
-                &node(
-                    &dir,
-                    &[
-                        "--peer-listen",
-                        "127.0.0.1:7400",
-                        "--peers",
-                        "1=127.0.0.1:7400",
-                    ],
-                ),
-                &[&format!(
-                    "--peers is 1=127.0.0.1:7400 for this start and {PEERS} in the file"
-                )],
-            );
             assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
         }
 

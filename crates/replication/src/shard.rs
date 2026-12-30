@@ -186,6 +186,15 @@
 //! owner decides what becomes of the node. Believing such a frame can only
 //! make a member stand back, never vote or acknowledge.
 //!
+//! A member that applied its own removal knows it from its log, and after
+//! a restart from its log or from the snapshot it is opened with: it opens
+//! and stands back all the same, because the other shards of its node may
+//! still need the node. It answers the others as before, which a group of
+//! two needs: the node that stays counts both until it has applied the
+//! removal, and may not have heard that the removal is committed. Whether
+//! a node that goes on with the group has it is what
+//! [`Shard::removal_confirmed`] says, from the members the others send.
+//!
 //! # The write-ahead log
 //!
 //! The shard keeps its log in segment files, numbered in the order they
@@ -533,11 +542,6 @@ pub enum OpenError {
     /// The log does not fit the snapshot the store was loaded from, or
     /// contradicts itself.
     Recover(RecoverError),
-    /// The snapshot the store was loaded from is of a group that this
-    /// node was removed from: its members do not include the node, and
-    /// have held an id as high as the node's. The node's data is of no
-    /// further use.
-    Members,
     /// The settings are not usable.
     Settings(raft::Error),
 }
@@ -558,11 +562,6 @@ impl std::fmt::Display for OpenError {
                  {synced_file} was written (files counted from 0 as they were given)"
             ),
             Self::Recover(error) => error.fmt(f),
-            Self::Members => write!(
-                f,
-                "the snapshot is of a group that this node is no longer a member of: it was \
-                 removed"
-            ),
             Self::Settings(error) => error.fmt(f),
         }
     }
@@ -979,6 +978,10 @@ pub struct Stats {
     /// Times this member was told that its node was removed
     /// ([`Shard::removed`]).
     pub removals_told: u64,
+    /// Times another node said members of this group that are not this
+    /// member's and have been through as many changes: the nodes did not
+    /// begin with the same members. Nothing is done about it.
+    pub members_differed: u64,
 }
 
 impl Stats {
@@ -1007,6 +1010,7 @@ impl Stats {
         self.changes_followed += other.changes_followed;
         self.members_diverged += other.members_diverged;
         self.removals_told += other.removals_told;
+        self.members_differed += other.members_differed;
     }
 }
 
@@ -1291,6 +1295,13 @@ pub struct Shard<T> {
     unpublished: bool,
     /// This node was removed from the group.
     removed: bool,
+    /// The members another node said, if that is how this node found out
+    /// that it was removed.
+    removed_by: Option<MemberTable>,
+    /// A node whose members are as late as this member's, and do not
+    /// name this node, has said them: the removal is known where the
+    /// group goes on.
+    removal_seen: bool,
     /// As the leader: the members are more than one change away from
     /// those of shard 0.
     diverged: bool,
@@ -1331,11 +1342,13 @@ impl<T> Shard<T> {
         // the snapshot, or those the group began with.
         let table = base.map_or(&config.node.members, |base| &base.members);
         let table = table.clone();
-        // A node that joins and has not been added yet is not named
-        // either; its id is above every id the members have held.
-        if table.standing(config.node.id) == Standing::Removed {
-            return Err(OpenError::Members);
-        }
+        // A snapshot of a group that this node was removed from: the
+        // member opens and stands back, as one that applies the entry
+        // from its log does. The other shards of its node may not have
+        // made the removal yet and need the node until they have. A node
+        // that joins and has not been added yet is not named either; its
+        // id is above every id the members have held.
+        let removed = table.standing(config.node.id) == Standing::Removed;
         let durable = base.filter(|base| base.mark.index > 0).cloned();
         let mark = base.map_or(SnapshotMark::default(), |base| base.mark);
         let now_ms = base.map_or(0, |base| base.now_ms);
@@ -1578,7 +1591,9 @@ impl<T> Shard<T> {
             table_version: 1,
             table_changed: false,
             unpublished: true,
-            removed: false,
+            removed,
+            removed_by: None,
+            removal_seen: false,
             diverged: false,
             failed: None,
             stopped: false,
@@ -1619,9 +1634,30 @@ impl<T> Shard<T> {
     /// shard's group: the member applied the entry that removed it, or
     /// another node's members said so (see [the module](self#members)).
     /// The member asks for no election any more. Not kept over a restart;
-    /// it is found out again.
+    /// it is found out again: from the snapshot or the log if the member
+    /// had applied the removal, and else from the other nodes.
     pub fn removed(&self) -> bool {
         self.removed
+    }
+
+    /// `true` once the removal of this node is known to a node that goes
+    /// on with the group: another node has said members that are as late
+    /// as this member's, or later, and do not name this node. A member
+    /// that was told of its removal has that from the start. One that
+    /// applied the removal itself may be the only one that knows it is
+    /// committed: of two voters, the one that stays cannot elect itself
+    /// until it has heard so, and needs this node until then. An owner
+    /// that ends a removed node waits for this.
+    pub fn removal_confirmed(&self) -> bool {
+        self.removed && (self.removed_by.is_some() || self.removal_seen)
+    }
+
+    /// The members of the group as another node said them, if that is
+    /// how this node found out that it was removed: they are later than
+    /// [`members`](Self::members), which this member cannot bring forward
+    /// any more, and do not name this node.
+    pub fn removed_by(&self) -> Option<&MemberTable> {
+        self.removed_by.as_ref()
     }
 
     /// `true` while this member leads its group and finds the group's
@@ -1683,7 +1719,20 @@ impl<T> Shard<T> {
         let removed = theirs.standing(self.config.node.id) == Standing::Removed;
         if later && removed && !self.removed {
             self.removed = true;
+            self.removed_by = Some(theirs.clone());
             self.stats.removals_told += 1;
+        }
+        // The node that says so has applied the removal, or a later
+        // change of a group that this node is not in.
+        if removed && theirs.epoch() >= self.table.epoch() {
+            self.removal_seen = true;
+        }
+        // The same number of changes, and other members: the nodes were
+        // not started with the same list. A node that has no members yet
+        // has nothing to compare.
+        let both = !theirs.is_empty() && !self.table.is_empty();
+        if both && theirs.epoch() == self.table.epoch() && *theirs != self.table {
+            self.stats.members_differed += 1;
         }
     }
 

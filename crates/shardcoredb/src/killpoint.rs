@@ -35,7 +35,11 @@
 //! * `install-chunk`, `install-sync`, `install-rename` and
 //!   `install-syncdir`: a piece of a snapshot that another node sends is
 //!   about to be written and loaded, and the file operations that make the
-//!   snapshot durable once it has arrived.
+//!   snapshot durable once it has arrived;
+//! * `meta-write` and `meta-rename`: `node.meta` is about to be written
+//!   under its temporary name with the members of today, and to be put in
+//!   place; also at the start of a server on a directory whose `node.meta`
+//!   is of an earlier version.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
