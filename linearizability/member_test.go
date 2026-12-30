@@ -90,7 +90,7 @@ func TestNetworkHandshake(t *testing.T) {
 		t.Fatalf("node %d, %v", node, err)
 	}
 	other := newHello(7)
-	other[8] = 2
+	other[8] = helloVersion + 1
 	bad := append([]byte("NOTAPEER"), make([]byte, helloLen-8)...)
 	for _, hello := range [][]byte{other, bad, newHello(0)} {
 		if node, err := helloNode(hello); err == nil {
