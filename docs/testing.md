@@ -114,6 +114,22 @@ must be there if the read was answered before its time was up and gone if the re
 sent after, and an iteration is bounded by the processor time the thread used
 (`snapshot_longest_work_usec`), not by the clock.
 
+To run `replicated_cluster` through all of that on purpose, give its nodes an election
+timeout of a few ticks and hold their processes up from outside:
+
+```sh
+SHARDCOREDB_TEST_ELECTION_TICKS=5 cargo test -p shardcoredb --features replication \
+    --test replicated_cluster -- --nocapture --skip a_write_on_a_leader_that_lost
+# meanwhile, in the same container: stop a third of the servers for 300 ms, again and again
+while sleep 0.2; do
+  pids=$(for pid in $(pgrep -x shardcoredb); do [ $((RANDOM % 3)) -eq 0 ] && echo "$pid"; done)
+  kill -STOP $pids 2>/dev/null; sleep 0.3; kill -CONT $pids 2>/dev/null
+done
+```
+
+Every test prints how many commands were refused and how many got no reply so far in the
+run. The test that is skipped stops nodes itself and expects them to stay stopped.
+
 The workspace builds everywhere, but the server and its integration tests need Linux. On
 other hosts `make check` covers only the portable parts; run the full set in the development
 container (see [`docker/dev/`](../docker/dev/README.md)):
