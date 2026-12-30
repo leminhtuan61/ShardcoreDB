@@ -294,7 +294,7 @@ impl ConfChange {
 
     /// The change an entry holds and the members it names, if it is one
     /// this crate proposes: of one member, in one step.
-    fn decode(data: &[u8]) -> Option<(Self, Members)> {
+    pub(crate) fn decode(data: &[u8]) -> Option<(Self, Members)> {
         let mut change = ConfChangeV2::default();
         change.merge_from_bytes(data).ok()?;
         let [single] = change.changes.as_slice() else {

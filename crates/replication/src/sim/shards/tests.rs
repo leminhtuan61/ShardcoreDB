@@ -34,6 +34,7 @@ use raft::protocompat::PbMessage;
 
 mod driving;
 mod faults;
+mod members;
 mod votes;
 
 const SECOND: Micros = 1_000_000;
@@ -230,9 +231,21 @@ fn snapshots(seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
     }
 }
 
+/// The same with nodes that keep back the frames of a shard for a while
+/// when a snapshot arrives for it, for longer than an election timeout at
+/// times, and tell the shard so at every tick: the member that sends the
+/// snapshot hears that this one is there.
+fn snapshot_waits(seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
+    let node = ShardNodeConfig {
+        wait_permille: 500,
+        ..node
+    };
+    snapshots(seed, nodes, node)
+}
+
 type Preset = (&'static str, fn(u64, usize, ShardNodeConfig) -> Settings);
 
-const PRESETS: [Preset; 9] = [
+const PRESETS: [Preset; 10] = [
     ("quiet", quiet),
     ("lossy", lossy),
     ("partitions", partitions),
@@ -241,6 +254,7 @@ const PRESETS: [Preset; 9] = [
     ("time", time),
     ("chaos", chaos),
     ("snapshots", snapshots),
+    ("snapshot-waits", snapshot_waits),
     faults::DISK_ERRORS,
 ];
 
@@ -266,6 +280,9 @@ struct Tally {
     /// of nothing but the time, and syncs of a log written earlier.
     applies_cut: u64,
     holds_begun: u64,
+    /// Times the frames of a shard were kept back while a snapshot
+    /// arrived.
+    waits_begun: u64,
     writes_shed: u64,
     time_entries: u64,
     late_syncs: u64,
@@ -303,6 +320,7 @@ impl Tally {
         self.reconnects += other.reconnects;
         self.applies_cut += other.applies_cut;
         self.holds_begun += other.holds_begun;
+        self.waits_begun += other.waits_begun;
         self.writes_shed += other.writes_shed;
         self.time_entries += other.time_entries;
         self.late_syncs += other.late_syncs;
@@ -474,6 +492,7 @@ fn conclude(
         reconnects: before.reconnects.max(after.reconnects),
         applies_cut: before.shards.applies_cut.max(after.shards.applies_cut),
         holds_begun: before.holds_begun.max(after.holds_begun),
+        waits_begun: before.waits_begun.max(after.waits_begun),
         writes_shed: before.shards.writes_shed.max(after.shards.writes_shed),
         time_entries: before.shards.time_entries.max(after.shards.time_entries),
         late_syncs: before.late_syncs.max(after.late_syncs),
@@ -563,6 +582,8 @@ fn every_preset_violates_nothing() {
     // time moved without a write, and logs were synced late.
     assert!(all.applies_cut > 0 && all.holds_begun > 0, "{all:?}");
     assert!(all.time_entries > 0 && all.late_syncs > 0, "{all:?}");
+    // Frames were kept back while a snapshot arrived.
+    assert!(all.waits_begun > 0, "{all:?}");
 }
 
 fn seeds_from_env() -> std::ops::Range<u64> {
@@ -613,8 +634,10 @@ fn one_seed() {
     } else {
         run(seed, settings)
     };
+    // The last 200 lines of the trace, or as many as SIM_TRACE says.
+    let lines = std::env::var("SIM_TRACE").map_or(200, |lines| lines.parse().expect("a number"));
     let trace = world.trace();
-    for line in &trace[trace.len().saturating_sub(200)..] {
+    for line in &trace[trace.len().saturating_sub(lines)..] {
         println!("{line}");
     }
     // Why nodes ended by themselves, wherever in the run it was.
@@ -866,6 +889,9 @@ fn a_start_syncs_every_file_of_a_log_that_it_keeps() {
         let boot = Boot {
             id: 0,
             nodes: 3,
+            founders: 3,
+            join: false,
+            emptied: false,
             seed,
             now: world.clock(0),
             disk,
@@ -913,6 +939,9 @@ fn lone_node(id: NodeId, seed: u64) -> ShardNode {
     let boot = Boot {
         id,
         nodes: 3,
+        founders: 3,
+        join: false,
+        emptied: false,
         seed,
         now,
         disk: &disk,
@@ -920,11 +949,15 @@ fn lone_node(id: NodeId, seed: u64) -> ShardNode {
     };
     let mut out = Output::new();
     let mut node = ShardNode::start(boot, &mut out);
-    // A new file: its length, its header, and the sync that the shard
-    // waits for. Then the directory.
+    // The members the node is first started with: the length of their
+    // file, the table and a sync. Then a new file of the log: its length,
+    // its header, and the sync that the shard waits for. Then the
+    // directory.
     let tokens: Vec<u64> = out.disk_ops().iter().map(|(token, _)| *token).collect();
     let synced = 1;
-    assert_eq!(tokens, [NOTHING, NOTHING, synced, NOTHING]);
+    let members = [NOTHING, NOTHING, NOTHING];
+    assert_eq!(tokens[..3], members);
+    assert_eq!(tokens[3..], [NOTHING, NOTHING, synced, NOTHING]);
     assert_eq!(segment_file(0, 0), "wal-0-00000000");
     assert!(!node.shards.shard(0).started());
     let done = Input::Storage {
@@ -1245,12 +1278,21 @@ fn a_history_that_no_store_could_have_given_fails() {
 /// preset, and what it is caught at: a violation, or the message of a
 /// panic, where the protocol itself noticed that something cannot be.
 fn caught(fault: Fault, preset: Preset, seeds: u64) -> (u64, Result<Violation, String>) {
+    caught_among(fault, preset, 0..seeds)
+}
+
+/// As [`caught`], among other seeds than the first ones.
+fn caught_among(
+    fault: Fault,
+    preset: Preset,
+    mut seeds: std::ops::Range<u64>,
+) -> (u64, Result<Violation, String>) {
     // A member that takes requests only while a majority has answered it
     // within the last second stops answering soon after it is cut off,
     // and a read from its own store is then seldom old enough to be seen.
     // The member that reads so takes requests whenever it leads.
     let config = faulty;
-    let found = (0..seeds).find_map(|seed| {
+    let found = seeds.find_map(|seed| {
         let settings = (preset.1)(seed, 3, config(fault));
         let run = std::panic::AssertUnwindSafe(|| run(seed, settings).1);
         match std::panic::catch_unwind(run) {

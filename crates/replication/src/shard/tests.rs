@@ -1349,8 +1349,10 @@ fn a_start_reads_the_segments_that_a_crash_left() {
     for len in 0..=new.len() {
         let segments = vec![old.clone(), new[..len].to_vec()];
         let (segment, all) = check(&snapshot, segments, &format!("{len} bytes, snapshot"));
-        // A file without a header is not part of the log.
-        assert_eq!((segment, all), (u64::from(len >= header), len >= header));
+        // A file without a header is not part of the log, and neither is
+        // one whose beginning lost its end: the node may not go on in it.
+        let whole = len >= header && crate::wal::holds_hard_state(&new[..len]);
+        assert_eq!((segment, all), (u64::from(whole), whole), "{len} bytes");
     }
     for len in 0..=header {
         let segments = vec![old.clone(), new[..len].to_vec()];
@@ -1359,6 +1361,33 @@ fn a_start_reads_the_segments_that_a_crash_left() {
     check(&snapshot, vec![new.clone()], "the new segment alone");
     check(&snapshot, vec![old.clone()], "the old segment alone");
     check(&before, vec![old.clone()], "the old segment, no snapshot");
+
+    // The log ends before a last file whose beginning lost its end: what
+    // is appended there would need the file before it for as long as it
+    // is read, and that file is removed first. The start names the file.
+    let (meta, _) = snapshot.clone().unwrap();
+    let mut cut = 0;
+    for len in header..new.len() {
+        let config = settings(leader, 1, 0);
+        let segments = [&old[..], &new[..len]];
+        let (_, start) = Shard::<u32>::open(config, Some(&meta), &segments, &silent()).unwrap();
+        if crate::wal::holds_hard_state(&new[..len]) {
+            assert_eq!(
+                (start.segment, &start.remove[..]),
+                (1, &[][..]),
+                "{len} bytes"
+            );
+        } else {
+            assert_eq!(
+                (start.segment, &start.remove[..]),
+                (0, &[1][..]),
+                "{len} bytes"
+            );
+            assert_eq!(start.len, old.len() as u64, "{len} bytes");
+            cut += 1;
+        }
+    }
+    assert!(cut > 0);
 
     // A file from before an earlier snapshot that is still there, with
     // the ones between it and the last gone, is not part of the log.
