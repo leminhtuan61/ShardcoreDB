@@ -32,6 +32,8 @@
 //!   has one per shard.
 //! * [`history`]: the requests of clients and their replies, and whether
 //!   the replies are those of a store that took one request at a time.
+//! * [`members`]: an operator that changes the members of the groups of
+//!   such nodes, and the checks of what the members then are.
 //!
 //! # What a replica looks like to the simulation
 //!
@@ -91,6 +93,7 @@ pub mod clock;
 pub mod disk;
 pub mod every_shard;
 pub mod history;
+pub mod members;
 pub mod net;
 pub mod rng;
 pub mod shards;
@@ -184,8 +187,19 @@ pub trait Replica {
 pub struct Boot<'a, C> {
     /// Which node of the group this is.
     pub id: NodeId,
-    /// Number of nodes in the group.
+    /// Number of nodes there are, with those that are kept in reserve
+    /// ([`Config::spares`]): a node may hear from any of them.
     pub nodes: usize,
+    /// Number of nodes the group began with: the nodes `0..founders`.
+    pub founders: usize,
+    /// How the node is started if its disk holds nothing: to join a group
+    /// that exists and tells it who its members are, or (`false`) as one
+    /// of the nodes that the group began with. A node that finds on its
+    /// disk how it was first started goes by that.
+    pub join: bool,
+    /// The node ran before, and its disk was emptied since
+    /// ([`World::wipe`]).
+    pub emptied: bool,
     /// A seed for the node's own random choices (its election timeout,
     /// say). It differs between nodes and between starts of one node.
     pub seed: u64,

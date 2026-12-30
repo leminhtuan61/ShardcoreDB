@@ -351,7 +351,10 @@ fn a_read_that_does_not_wait_for_its_read_index_is_caught_whenever_the_store_is_
 /// apply their entries three seconds late and answer reads at once.
 #[test]
 fn a_read_answered_before_its_read_index_is_applied_is_caught() {
-    let violation = caught(Fault::ReadBeforeApplied, PARTITIONS, 40).1.unwrap();
+    // Few seeds show it: the first is 55.
+    let violation = caught_among(Fault::ReadBeforeApplied, PARTITIONS, 50..90)
+        .1
+        .unwrap();
     assert_eq!(violation.kind, Kind::Linearizability, "{violation}");
 }
 

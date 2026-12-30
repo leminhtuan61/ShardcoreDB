@@ -72,7 +72,7 @@ impl Sharded for ShardNode {
     }
 
     fn shard_digest(&self, shard: u32) -> u64 {
-        self.store_of(shard).digest()
+        self.digest_of(shard)
     }
 
     fn shard_applied(&self, shard: u32) -> u64 {
@@ -252,7 +252,26 @@ impl ShardCheckers {
         self.at_rest(world, true)
     }
 
+    /// Checks that every shard has come to rest in agreement among the
+    /// nodes `members`; see [`Checker::converged_among`].
+    pub fn converged_among<N: Node + Sharded>(
+        &self,
+        world: &World<N>,
+        members: &[NodeId],
+    ) -> Result<(), Violation> {
+        self.rest_of(world, true, Some(members))
+    }
+
     fn at_rest<N: Node + Sharded>(&self, world: &World<N>, all: bool) -> Result<(), Violation> {
+        self.rest_of(world, all, None)
+    }
+
+    fn rest_of<N: Node + Sharded>(
+        &self,
+        world: &World<N>,
+        all: bool,
+        only: Option<&[NodeId]>,
+    ) -> Result<(), Violation> {
         let nodes: Vec<Option<&N>> = (0..world.nodes()).map(|node| world.node(node)).collect();
         for (number, shard) in self.shards.iter().enumerate() {
             let number = number as u32;
@@ -267,10 +286,10 @@ impl ShardCheckers {
                 .collect();
             let replicas: Vec<Option<&Member<'_, N>>> =
                 members.iter().map(Option::as_ref).collect();
-            let rest = if all {
-                shard.checker.converged(&replicas)
-            } else {
-                shard.checker.converged_up(&replicas)
+            let rest = match only {
+                Some(members) => shard.checker.converged_among(&replicas, members),
+                None if all => shard.checker.converged(&replicas),
+                None => shard.checker.converged_up(&replicas),
             };
             rest.map_err(|violation| in_shard(number, violation))?;
         }

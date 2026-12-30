@@ -222,8 +222,11 @@ few entries, cuts the log behind the snapshot once it is on the disk, and keeps 
 nothing before it, so a member that was away is caught up with a snapshot sent in chunks
 instead of entries; the `snapshots` preset does this all the time while nodes are cut off,
 die and lose power, also in the middle of writing, sending, receiving and loading a
-snapshot (scripted runs put a crash at each of these points). A snapshot is the serialized
-simulated store. For these runs the checks also compare the state of every store after
+snapshot (scripted runs put a crash at each of these points). The `snapshot-waits` preset
+is the same with nodes that take no frames of a shard for up to fifteen ticks at a time
+while a snapshot arrives for it, longer than an election timeout, and tell the driver so at
+every tick (`Shard::snapshot_waits`), as an owner does that loads what it has before it
+takes more. A snapshot is the serialized simulated store. For these runs the checks also compare the state of every store after
 every entry it applied and after every snapshot it was loaded from, across all replicas,
 and fail if an applied index goes back, an entry is applied twice, or the time of an entry
 is earlier than that of the entry before it.
@@ -267,6 +270,71 @@ A failure names its preset and seed. To run that one again and see the end of it
 SIM_PRESET=chaos SIM_SEED=17 cargo test -p shardcoredb-replication -- --ignored --nocapture one_seed
 ```
 
+### Changing members
+
+A second set of presets changes the members of the cluster while it runs
+(`crates/replication/src/sim/members.rs`, `crates/replication/src/sim/shards/tests/members.rs`).
+A cluster begins with three to five nodes and has eight more in reserve, whose disks are
+empty. A node reads the members it was first started with from a file on its disk and the
+members of today from its snapshots and logs; nothing in a run is told how many nodes there
+are. An operator drawn from the seed asks the node that leads shard 0 for one change at a
+time, as the server's command will: it adds a node in reserve as a learner (started before
+or after it is added), promotes it, removes a voter, the learner or the node that leads,
+and empties the disk of a member, which is then removed under its id while the machine comes
+back under a new id, or under the old one, where it is told that the id was removed and
+ends. It sends commands twice and to nodes that do not lead, and asks for changes that the
+members do not allow. A removed node ends by itself once all its shards know, or ten
+election timeouts after shard 0 does.
+
+Besides the checks of every other run, in every shard, these hold after every step:
+
+- two members of a group that have applied as many changes have the same members, and the
+  members after one change differ from those before by one step: a learner added under an
+  id above every id the group has held, a learner promoted, or a member removed;
+- an id that has left the members is in no later ones, and an id has one address in every
+  group;
+- the members of every shard are those shard 0 had after as many changes, and no shard has
+  made a change that shard 0 has not, or is more than one change behind it;
+- a member that leads is a voter by the members it has applied, and had applied every
+  change of its group but the last when it was elected;
+- a node that lost its disk leads nothing under the id it had, and no leader counts an entry
+  as held by that id that the node did not hold when the disk was lost.
+
+At the end the faults and the changes stop, and the cluster has to come to rest: every
+member is up, every shard of every member has the members of shard 0, a node that is up
+and no member has no members of its own, one node leads every shard, the logs agree, and
+the replies the clients got are those of a single store.
+
+| Preset | What happens |
+|---|---|
+| `members-calm` | Every kind of change in a loop for twenty seconds, with clients and no faults, lost disks included |
+| `members-chaos` | The same under crashes, power losses that take what was not synced, partitions, stalls, clock jumps and a slow disk |
+| `members-partial` | The node that drives a change goes down when none, some or all of its shards have made it; another node finishes |
+| `members-leader` | The node that leads every shard is removed, then a node that leads shard 0 and not every other shard |
+| `members-snapshot` | A learner is added behind a cut log and caught up with a snapshot; the leader or the learner goes down while it arrives, or the learner is removed |
+| `members-lost-disk` | A member loses its disk under crashes and cut links, is removed and replaced; in half of the runs the machine first comes back under the id it had |
+| `members-two` | Down to two voters while one of them is cut off and the node that drove the removal goes down, and back to three |
+
+Nodes that acknowledge entries before they are synced lose no power in these runs, as in
+the others. `cargo test` runs each preset on three seeds. The long run and the run of one
+seed, with as many lines of the end of its trace as `SIM_TRACE` says:
+
+```sh
+SIM_SEEDS=0..1000 cargo test -p shardcoredb-replication --release -- --ignored --nocapture member_changes_many
+SIM_PRESET=members-chaos SIM_SEED=17 SIM_TRACE=300 cargo test -p shardcoredb-replication -- --ignored --nocapture member_changes_one
+```
+
+What these runs do not cover is the owner's part that the simulated node does not have: a
+promotion is not held back until the learner has caught up, and a removal is not refused
+because too few of the voters that would be left answer; the operator of the runs never
+asks for a change that leaves fewer voters with their disks than a majority. Two ways of
+bringing a machine back are wrong and nothing in the replication crate refuses them. A
+node that is started on an emptied disk under an id that is still a member is told by the
+leader's first message that it has lost entries it had acknowledged, and ends; until then
+it can grant a vote that it had given to another. And a node that is started as one of the
+nodes the cluster began with, on an emptied disk, goes by the members of then: the checks
+see its members at once, but the node itself is told nothing if those members are gone.
+
 ### Flipped bits in a log file
 
 The checksums of the write-ahead log notice every flipped bit. What a member does about one
@@ -295,6 +363,12 @@ also in a file whose header does not verify. When a shard is opened (`Shard::ope
   nothing else; its shard never wrote, so it never acknowledged anything. A file behind
   the first one was begun and never reported as synced, and is passed over. The first of
   several files is refused.
+- A last file, behind another, whose records verify as far as they go and that holds
+  neither a hard state nor a sync mark: the first write to it lost its end. The file is
+  passed over and removed, and the log goes on in the file before it. Going on in such a
+  file would leave a segment that cannot be read without the one before it, and the owner
+  removes the oldest file first; a power loss between two removals then left a log that no
+  longer opened (found by the `snapshots` preset).
 - A log that reads and ends before the entry that its own hard state says is committed:
   refused (`RecoverError::CommitBeyondLog`).
 
