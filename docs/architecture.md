@@ -152,8 +152,12 @@ dropped or reordered. Pending output counts the replies not yet sent, the replie
 reply slots, and an estimate for results still outstanding on other threads; a connection
 also has at most 1024 such results outstanding. The limits are checked between requests, so
 pending output can exceed the limit by the replies to one request and by the error of that
-estimate. A connection that nevertheless holds more than `--output-buffer-hard-limit`
-(64 MiB by default) of replies is closed and one line is logged. `INFO` reports
+estimate. On a replicated node every command on a key is such a result, because it waits for
+the log; a new connection there is charged the limit for each until replies have come back,
+and half as much with every short one. A connection that nevertheless holds more than `--output-buffer-hard-limit`
+(64 MiB by default) of replies is closed and one line is logged; a replicated node, where one
+turn of the log can bring all the replies of a connection at once, looks at that after each
+of them. `INFO` reports
 `connected_clients`, `clients_paused_for_output` and
 `client_output_buffer_limit_disconnections`.
 
