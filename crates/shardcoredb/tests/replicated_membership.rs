@@ -669,6 +669,12 @@ fn a_node_that_was_down_when_it_was_removed_is_told_when_it_is_back() {
     let again = cluster.try_start(down, &all, Start::Again);
     assert!(again.is_err(), "a removed node started");
 
+    // Its id is used up: a node that joins under it, on a directory of
+    // its own, is told the same.
+    fs::remove_dir_all(cluster.data(down)).unwrap();
+    assert!(cluster.start(down, &all, Start::Join));
+    cluster.stopped_as_removed(down, &members.join(", "));
+
     let leader = cluster.leader();
     assert_eq!(cluster.members(leader), counts(2, 0, 1));
     cluster.check(leader, "a", 50);
