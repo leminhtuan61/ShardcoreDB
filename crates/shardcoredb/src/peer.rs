@@ -630,6 +630,12 @@ impl Peers {
             .find(|dial| dial.remote.node == remote.node);
         if let Some(dial) = known {
             dial.remote = remote;
+            // What `remotes` says is where the node is dialled.
+            for known in &mut self.config.remotes {
+                if known.node == remote.node {
+                    *known = remote;
+                }
+            }
             return;
         }
         self.config.remotes.push(remote);

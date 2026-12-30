@@ -1459,3 +1459,21 @@ fn a_connection_is_closed_once_what_it_was_sent_has_left() {
     side.step();
     assert_eq!(side.downs()[before..], [Why::Removed]);
 }
+
+/// A node that is known is dialled where it was last said to be, and
+/// that is what `remotes` says: the owner compares with it to decide
+/// which of two addresses of a node comes next.
+#[test]
+fn remotes_names_the_address_a_known_node_is_dialled_at() {
+    let fake = Fake::new();
+    let mut side = Side::alone(1, &fake, |_| {});
+    assert_eq!(side.peers.remotes(), [fake.remote()]);
+    // Node 2 at another address: its entry in --peers.
+    let moved = Fake::node(2, 1);
+    assert_ne!(moved.remote(), fake.remote());
+    side.peers.add_remote(moved.remote());
+    assert_eq!(side.peers.remotes(), [moved.remote()]);
+    // And back, as the owner does while neither answers.
+    side.peers.add_remote(fake.remote());
+    assert_eq!(side.peers.remotes(), [fake.remote()]);
+}
