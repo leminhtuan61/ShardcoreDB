@@ -32,9 +32,9 @@
 //! it covers.
 //!
 //! ```text
-//! header, 56 bytes in version 1 and 72 in version 2
+//! header, 56 bytes in version 1 and 72 in versions 2 and 3
 //!    0   8  magic "SCDBSNAP"
-//!    8   4  format version (1 or 2)
+//!    8   4  format version (1, 2 or 3)
 //!   12   4  number of this shard
 //!   16   4  number of shards
 //!   20   4  reserved, zero
@@ -42,16 +42,30 @@
 //!   32   8  generation
 //!   40   8  the moment the snapshot of this shard shows, Unix time in ms
 //!   48   8  version 1: checksum of bytes 0..48
-//!           version 2: index of the last log entry the snapshot includes
-//!   56   8  version 2: term of that entry
-//!   64   8  version 2: checksum of bytes 0..64
+//!           versions 2, 3: index of the last log entry the snapshot includes
+//!   56   8  versions 2, 3: term of that entry
+//!   64   8  versions 2, 3: checksum of bytes 0..64
 //!
-//! membership, in version 2 only, once, right behind the header
+//! membership, in versions 2 and 3, once, right behind the header
 //!    0   4  tag "CONF"
 //!    4   4  length of the payload in bytes
 //!    8   8  checksum of the payload, seeded with the checksum of the header
-//!   16      payload: number of voters (4), number of learners (4), then the
-//!           node ids of the voters and of the learners, 8 bytes each
+//!   16      payload
+//!           version 2: number of voters (4), number of learners (4), then
+//!           the node ids of the voters and of the learners, 8 bytes each
+//!           version 3:
+//!              0   8  epoch: the number of changes the members have been
+//!                     through
+//!              8   8  the highest node id that was ever a member
+//!             16   4  number of members
+//!             20   4  number of outgoing voters; zero
+//!             24   4  number of learners to be; zero
+//!             28   4  reserved, zero
+//!             32      the members in ascending order of their ids, each:
+//!                     node id (8), role (1: 0 votes, 1 learns), length of
+//!                     the address (2), the address (UTF-8)
+//!                     then the node ids of the two other lists, 8 bytes
+//!                     each; none
 //!
 //! block, any number of them
 //!    0   4  tag "BLCK"
@@ -73,30 +87,52 @@
 //! one with a block whose checksum does not match or with blocks missing,
 //! repeated or out of order (the seed of the block checksum).
 //!
-//! # The two versions
+//! # The versions
 //!
 //! **Version 1** is the snapshot of a server that stands alone, and what
 //! such a server writes: [`ShardHeader::encode`], the manifest, and
 //! [`write_snapshot`].
 //!
-//! **Version 2** ([`REPLICATED_FORMAT_VERSION`]) is the snapshot of a shard
+//! **Version 3** ([`REPLICATED_FORMAT_VERSION`]) is the snapshot of a shard
 //! whose writes go through a replicated log. Such a snapshot stands for a
 //! prefix of that log, so the file says which ([`LastIncluded`]): the index
-//! and the term of the last entry whose effect it contains, and the nodes
-//! that were members of the shard's group at that entry. The moment in the
-//! header is then the time up to which the log had been applied, the time
-//! its last entry carries, and not what a clock said. The membership is in a
-//! block of its own because its length varies; that block is not counted as
-//! a block of records, neither in the numbering of those nor in the end
-//! marker, so everything behind it is written exactly as in version 1. Its
-//! checksum is seeded with that of the header, which ties it to this file.
+//! and the term of the last entry whose effect it contains, and the members
+//! of the shard's group at that entry. The members of a group change, and
+//! the snapshot is the only place that keeps them as of its entry, so the
+//! file holds all there is to know of them ([`MemberDetails`]): for every
+//! member its id, whether it votes, and the address the other nodes reach
+//! it at; the highest id that was ever a member, since ids are not used
+//! again; and the number of changes so far. The moment in the header is
+//! the time up to which the log had been applied, the time its last entry
+//! carries, and not what a clock said. The membership is in a block of its
+//! own because its length varies; that block is not counted as a block of
+//! records, neither in the numbering of those nor in the end marker, so
+//! everything behind it is written exactly as in version 1. Its checksum is
+//! seeded with that of the header, which ties it to this file.
 //! [`ShardHeader::encode_replicated`] writes the header and the membership.
 //!
-//! A version 2 file belongs to one shard and is complete on its own: no
-//! manifest names it. It is read with [`read_shard_file`], or loaded with
-//! [`load_shard_file`] or a [`ShardLoader`]. A snapshot found through a
-//! manifest consists of version 1 files; [`load_shard`] refuses a version 2
-//! file there. The manifest itself has version 1 only.
+//! A group that replaced a member in one step would be, between the two
+//! halves of that step, a group with two sets of voters. Nothing does that
+//! today, and the membership has room for it: two more lists of node ids
+//! (the voters that are on their way out, the learners that a voter on
+//! its way out becomes), each with its count. A file with a count other
+//! than zero there was written by a later server in the middle of such a
+//! step and is refused with a message that says so, never read as if the
+//! lists were not there.
+//!
+//! **Version 2** is what a replicated shard wrote before its members could
+//! change: the same header and a membership of node ids only, voters then
+//! learners. Such a file is still read; whoever reads it has to know the
+//! addresses from elsewhere ([`LastIncluded::details`] is `None`). It is
+//! written only by [`ShardHeader::encode_replicated`] for a
+//! [`LastIncluded`] without details, which the server never passes.
+//!
+//! A file of version 2 or 3 belongs to one shard and is complete on its
+//! own: no manifest names it. It is read with [`read_shard_file`], or
+//! loaded with [`load_shard_file`] or a [`ShardLoader`]. A snapshot found
+//! through a manifest consists of version 1 files; [`load_shard`] refuses a
+//! file of a replicated shard there. The manifest itself has version 1
+//! only.
 //!
 //! Any other version is refused with a message that names it.
 //!
@@ -173,9 +209,14 @@ use crate::dispatch::shard_of;
 pub const FORMAT_VERSION: u32 = 1;
 
 /// The version of the shard file of a replicated shard, which says what of
-/// the shard's log it includes. Also what a node tells the other nodes of
-/// its group about the snapshots it writes and reads.
-pub const REPLICATED_FORMAT_VERSION: u32 = 2;
+/// the shard's log it includes and who the members of its group are. Also
+/// what a node tells the other nodes of its group about the snapshots it
+/// writes and reads.
+pub const REPLICATED_FORMAT_VERSION: u32 = 3;
+
+/// The version of the shard file of a replicated shard that names its
+/// members by id alone. Read, and no longer written by the server.
+pub const REPLICATED_IDS_FORMAT_VERSION: u32 = 2;
 
 /// Name of the manifest in the snapshot directory.
 pub const MANIFEST_NAME: &str = "snapshot.manifest";
@@ -191,12 +232,21 @@ const END_TAG: &[u8; 4] = b"END.";
 
 /// Length of the header of a shard file of version 1.
 pub const FILE_HEADER_LEN: usize = 56;
-/// Length of the header of a shard file of version 2.
+/// Length of the header of a shard file of versions 2 and 3.
 pub const REPLICATED_HEADER_LEN: usize = 72;
 /// Most members, voters and learners together, a shard file may name.
 pub const MAX_MEMBERS: usize = 255;
-/// Bytes of the payload of a membership block before the node ids.
+/// The longest address of a member in a shard file, in bytes.
+pub const MAX_ADDRESS_LEN: usize = 255;
+/// Bytes of the payload of a membership block of version 2 before the node
+/// ids.
 const MEMBERSHIP_FIXED_LEN: usize = 8;
+/// Bytes of the payload of a membership block of version 3 before the
+/// members.
+const DETAILS_FIXED_LEN: usize = 32;
+/// Bytes of a member in a membership block of version 3 besides its
+/// address.
+const MEMBER_FIXED_LEN: usize = 11;
 /// Bytes a reader must have seen to know the magic number and the version.
 const VERSION_END: usize = 12;
 /// Length of the header in front of the payload of a block.
@@ -445,6 +495,24 @@ pub struct LastIncluded {
     pub voters: Vec<u64>,
     /// The nodes that receive the log without a vote.
     pub learners: Vec<u64>,
+    /// What a file of version 3 says of the members besides; `None` for a
+    /// file of version 2, which names them by id alone.
+    pub details: Option<MemberDetails>,
+}
+
+/// What a shard file of version 3 says about the members of the shard's
+/// group besides who votes and who does not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemberDetails {
+    /// The number of changes the members have been through.
+    pub epoch: u64,
+    /// The highest node id that was ever a member: not below the id of any
+    /// member.
+    pub highest_id: u64,
+    /// The address at which the other nodes reach each member, with its
+    /// node id: one for every voter and learner, in ascending order of the
+    /// ids. At most [`MAX_ADDRESS_LEN`] bytes each; may be empty.
+    pub addresses: Vec<(u64, String)>,
 }
 
 impl LastIncluded {
@@ -478,7 +546,144 @@ impl LastIncluded {
                 "node {both} is a voter and a learner in the membership"
             ));
         }
+        let Some(details) = &self.details else {
+            return Ok(());
+        };
+        let mut ids: Vec<u64> = self.voters.iter().chain(&self.learners).copied().collect();
+        ids.sort_unstable();
+        if !details
+            .addresses
+            .iter()
+            .map(|(id, _)| *id)
+            .eq(ids.iter().copied())
+        {
+            return Err(
+                "the addresses of the membership are not those of its voters and learners, in \
+                 ascending order of the node ids"
+                    .to_owned(),
+            );
+        }
+        if let Some((id, address)) = details
+            .addresses
+            .iter()
+            .find(|(_, address)| address.len() > MAX_ADDRESS_LEN)
+        {
+            return Err(format!(
+                "the address of node {id} in the membership is {} bytes long, more than \
+                 {MAX_ADDRESS_LEN}",
+                address.len()
+            ));
+        }
+        if let Some(highest) = ids.last().filter(|highest| **highest > details.highest_id) {
+            return Err(format!(
+                "the membership names node {highest}, above its highest node id {}",
+                details.highest_id
+            ));
+        }
         Ok(())
+    }
+
+    /// The version of the file that holds this: 3 with the details of the
+    /// members, 2 without.
+    pub fn format_version(&self) -> u32 {
+        match self.details {
+            Some(_) => REPLICATED_FORMAT_VERSION,
+            None => REPLICATED_IDS_FORMAT_VERSION,
+        }
+    }
+
+    /// Appends the membership block of a file whose header has the
+    /// checksum `header_checksum`, in the version the file has.
+    fn encode_membership(&self, out: &mut Vec<u8>, header_checksum: u64) {
+        let Some(details) = &self.details else {
+            return self.encode_members(out, header_checksum);
+        };
+        out.extend_from_slice(MEMBERSHIP_TAG);
+        let len_at = out.len();
+        out.extend_from_slice(&[0; 12]);
+        let payload = out.len();
+        out.extend_from_slice(&details.epoch.to_le_bytes());
+        out.extend_from_slice(&details.highest_id.to_le_bytes());
+        out.extend_from_slice(&(details.addresses.len() as u32).to_le_bytes());
+        // The two lists a change in two steps would need, and a reserved
+        // field.
+        out.extend_from_slice(&[0; 12]);
+        for (id, address) in &details.addresses {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.push(u8::from(self.learners.binary_search(id).is_ok()));
+            // At most `MAX_ADDRESS_LEN` bytes.
+            out.extend_from_slice(&(address.len() as u16).to_le_bytes());
+            out.extend_from_slice(address.as_bytes());
+        }
+        // At most `MAX_MEMBERS` members.
+        let len = (out.len() - payload) as u32;
+        let checksum = xxh3_64_with_seed(&out[payload..], header_checksum);
+        out[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
+        out[len_at + 4..payload].copy_from_slice(&checksum.to_le_bytes());
+    }
+
+    /// The voters, the learners and the details in the payload of a
+    /// membership block of version 3, which has passed its checksum.
+    fn decode_details(payload: &[u8]) -> Result<(Vec<u64>, Vec<u64>, MemberDetails), String> {
+        if payload.len() < DETAILS_FIXED_LEN {
+            return Err(format!(
+                "the membership is {} bytes long, shorter than its fixed part",
+                payload.len()
+            ));
+        }
+        let (outgoing, next) = (u32_at(payload, 20), u32_at(payload, 24));
+        if outgoing != 0 || next != 0 {
+            return Err(format!(
+                "the membership names {outgoing} voters on their way out and {next} learners to \
+                 be: the snapshot was taken in the middle of a change of the members in two \
+                 steps, which this server does not know"
+            ));
+        }
+        if u32_at(payload, 28) != 0 {
+            return Err("a reserved field of the membership is not zero".to_owned());
+        }
+        let count = u32_at(payload, 16) as usize;
+        let mut details = MemberDetails {
+            epoch: u64_at(payload, 0),
+            highest_id: u64_at(payload, 8),
+            addresses: Vec::new(),
+        };
+        let (mut voters, mut learners) = (Vec::new(), Vec::new());
+        let mut rest = &payload[DETAILS_FIXED_LEN..];
+        let short = || {
+            format!(
+                "the membership counts {count} members, which its {} bytes do not hold",
+                payload.len()
+            )
+        };
+        for _ in 0..count {
+            if rest.len() < MEMBER_FIXED_LEN {
+                return Err(short());
+            }
+            let id = u64_at(rest, 0);
+            let len = usize::from(u16::from_le_bytes([rest[9], rest[10]]));
+            match rest[8] {
+                0 => voters.push(id),
+                1 => learners.push(id),
+                role => {
+                    return Err(format!(
+                        "node {id} has the role {role} in the membership, which is neither \
+                         that of a voter nor that of a learner"
+                    ));
+                }
+            }
+            let address = rest
+                .get(MEMBER_FIXED_LEN..MEMBER_FIXED_LEN + len)
+                .ok_or_else(short)?;
+            let address = std::str::from_utf8(address)
+                .map_err(|_| format!("the address of node {id} in the membership is not text"))?;
+            details.addresses.push((id, address.to_owned()));
+            rest = &rest[MEMBER_FIXED_LEN + len..];
+        }
+        if !rest.is_empty() {
+            return Err(short());
+        }
+        Ok((voters, learners, details))
     }
 
     /// Appends the membership block of a file whose header has the
@@ -544,10 +749,12 @@ impl ShardHeader {
         debug_assert_eq!(out.len() - start, FILE_HEADER_LEN);
     }
 
-    /// Appends the start of a version 2 file to `out`: the header, which
-    /// names the last entry of the log the snapshot includes, and the
-    /// membership. The blocks of records and the end marker follow as in a
-    /// version 1 file, the first block of records being number 0.
+    /// Appends the start of the file of a replicated shard to `out`: the
+    /// header, which names the last entry of the log the snapshot
+    /// includes, and the membership. The blocks of records and the end
+    /// marker follow as in a version 1 file, the first block of records
+    /// being number 0. The file is of version 3 if `last` has the details
+    /// of the members, and of version 2 if not.
     ///
     /// # Panics
     ///
@@ -558,7 +765,7 @@ impl ShardHeader {
         }
         let start = out.len();
         out.extend_from_slice(FILE_MAGIC);
-        out.extend_from_slice(&REPLICATED_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&last.format_version().to_le_bytes());
         out.extend_from_slice(&self.shard.to_le_bytes());
         out.extend_from_slice(&self.shards.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
@@ -570,7 +777,7 @@ impl ShardHeader {
         let checksum = xxh3_64(&out[start..]);
         out.extend_from_slice(&checksum.to_le_bytes());
         debug_assert_eq!(out.len() - start, REPLICATED_HEADER_LEN);
-        last.encode_members(out, checksum);
+        last.encode_membership(out, checksum);
     }
 
     /// The fields both versions have, at the same place in both.
@@ -593,8 +800,8 @@ impl ShardHeader {
         Ok(Self::common(bytes))
     }
 
-    /// Reads a header of version 2, whose magic number and version have
-    /// been checked. Returns it with the index and the term of the last
+    /// Reads a header of version 2 or 3, whose magic number and version
+    /// have been checked. Returns it with the index and the term of the last
     /// entry included, and its checksum.
     fn decode_replicated(bytes: &[u8]) -> Result<(Self, u64, u64, u64), String> {
         let checksum = u64_at(bytes, 64);
@@ -752,6 +959,9 @@ pub struct ShardReader {
     header: Option<ShardHeader>,
     header_checksum: u64,
     last_included: Option<LastIncluded>,
+    /// The file is of version 3: its membership has the details of the
+    /// members.
+    detailed: bool,
     /// Blocks of records, and records, read completely.
     blocks: u64,
     records: u64,
@@ -798,6 +1008,7 @@ impl ShardReader {
             wanted: 0,
             header: None,
             header_checksum: 0,
+            detailed: false,
             last_included: None,
             blocks: 0,
             records: 0,
@@ -1012,11 +1223,12 @@ impl ShardReader {
         let version = u32_at(bytes, 8);
         let len = match version {
             FORMAT_VERSION => FILE_HEADER_LEN,
-            REPLICATED_FORMAT_VERSION => REPLICATED_HEADER_LEN,
+            REPLICATED_IDS_FORMAT_VERSION | REPLICATED_FORMAT_VERSION => REPLICATED_HEADER_LEN,
             _ => {
                 return Err(format!(
                     "unsupported format version {version} (this server reads versions \
-                     {FORMAT_VERSION} and {REPLICATED_FORMAT_VERSION})"
+                     {FORMAT_VERSION}, {REPLICATED_IDS_FORMAT_VERSION} and \
+                     {REPLICATED_FORMAT_VERSION})"
                 ));
             }
         };
@@ -1037,7 +1249,9 @@ impl ShardReader {
                 term,
                 voters: Vec::new(),
                 learners: Vec::new(),
+                details: None,
             });
+            self.detailed = version == REPLICATED_FORMAT_VERSION;
             self.stage = Stage::Membership;
         }
         self.consume(len);
@@ -1057,7 +1271,11 @@ impl ShardReader {
         }
         let len = u32_at(head, 4) as usize;
         // Before the bytes are waited for: the longest membership is short.
-        if len > MEMBERSHIP_FIXED_LEN + 8 * MAX_MEMBERS {
+        let longest = match self.detailed {
+            true => DETAILS_FIXED_LEN + (MEMBER_FIXED_LEN + MAX_ADDRESS_LEN) * MAX_MEMBERS,
+            false => MEMBERSHIP_FIXED_LEN + 8 * MAX_MEMBERS,
+        };
+        if len > longest {
             return Err(format!(
                 "the membership at byte {at} is {len} bytes long, more than {MAX_MEMBERS} \
                  nodes take"
@@ -1073,13 +1291,23 @@ impl ShardReader {
                 "checksum mismatch in the membership at byte {at}: the file is corrupt"
             ));
         }
-        let (voters, learners) = LastIncluded::decode_members(payload)?;
+        let (voters, learners, details) = match self.detailed {
+            true => {
+                let (voters, learners, details) = LastIncluded::decode_details(payload)?;
+                (voters, learners, Some(details))
+            }
+            false => {
+                let (voters, learners) = LastIncluded::decode_members(payload)?;
+                (voters, learners, None)
+            }
+        };
         let last = self
             .last_included
             .as_mut()
-            .expect("a membership follows a header of version 2");
+            .expect("a membership follows the header of a replicated shard");
         last.voters = voters;
         last.learners = learners;
+        last.details = details;
         last.check_members()?;
         self.consume(BLOCK_HEADER_LEN + len);
         self.stage = Stage::Block;
@@ -1577,8 +1805,12 @@ pub fn load_shard(
             return Err(SnapshotError::new(
                 &path,
                 format!(
-                    "the file is the snapshot of a replicated shard (format version \
-                     {REPLICATED_FORMAT_VERSION}), which a manifest does not name"
+                    "the file is the snapshot of a replicated shard (format version {}), which \
+                     a manifest does not name",
+                    summary
+                        .last_included
+                        .as_ref()
+                        .map_or(REPLICATED_FORMAT_VERSION, LastIncluded::format_version)
                 ),
             ));
         }
@@ -2000,14 +2232,14 @@ mod tests {
         // version is the only thing wrong with the file.
         let path = shard_path(&dir.0, 0);
         let good = fs::read(&path).unwrap();
-        for version in [0u32, 3, u32::MAX] {
+        for version in [0u32, 4, u32::MAX] {
             let mut bytes = good.clone();
             bytes[8..12].copy_from_slice(&version.to_le_bytes());
             let checksum = xxh3_64(&bytes[..48]);
             bytes[48..56].copy_from_slice(&checksum.to_le_bytes());
             fs::write(&path, &bytes).unwrap();
             let expected = format!(
-                "unsupported format version {version} (this server reads versions 1 and 2)"
+                "unsupported format version {version} (this server reads versions 1, 2 and 3)"
             );
             assert_load_fails(&dir.0, &path, &expected);
             // Known from the first twelve bytes, whatever follows them.
@@ -2135,6 +2367,7 @@ mod tests {
             term: 0x1112_1314,
             voters: vec![1, 2, 5],
             learners: vec![7],
+            details: None,
         }
     }
 
@@ -2215,7 +2448,7 @@ mod tests {
                     // record.
                     let header = reader.header().expect("a header before the records");
                     assert_eq!(u32_at(bytes, 12), header.shard);
-                    let replicated = u32_at(bytes, 8) == REPLICATED_FORMAT_VERSION;
+                    let replicated = u32_at(bytes, 8) >= REPLICATED_IDS_FORMAT_VERSION;
                     assert_eq!(
                         reader.last_included().is_some_and(|l| !l.voters.is_empty()),
                         replicated
@@ -2359,6 +2592,7 @@ mod tests {
                 term,
                 voters,
                 learners,
+                details: None,
             };
             let entries = small_entries(3);
             let bytes = encode_shard_file(&header(0, 1), Some(&last), &entries, 100);
@@ -3119,10 +3353,228 @@ mod tests {
 
     #[test]
     fn the_version_of_a_replicated_shard_is_the_one_its_files_carry() {
-        let bytes = encode_shard_file(&header(0, 1), Some(&last()), &[], 64);
+        let bytes = encode_shard_file(&header(0, 1), Some(&detailed()), &[], 64);
         assert_eq!(u32_at(&bytes, 8), REPLICATED_FORMAT_VERSION);
+        let bytes = encode_shard_file(&header(0, 1), Some(&last()), &[], 64);
+        assert_eq!(u32_at(&bytes, 8), REPLICATED_IDS_FORMAT_VERSION);
         let bytes = encode_shard_file(&header(0, 1), None, &[], 64);
         assert_eq!(u32_at(&bytes, 8), FORMAT_VERSION);
-        assert_eq!((FORMAT_VERSION, REPLICATED_FORMAT_VERSION), (1, 2));
+        assert_eq!(
+            (
+                FORMAT_VERSION,
+                REPLICATED_IDS_FORMAT_VERSION,
+                REPLICATED_FORMAT_VERSION
+            ),
+            (1, 2, 3)
+        );
+    }
+
+    // Version 3.
+
+    /// The members of [`last`] with all a file of version 3 says of them.
+    fn detailed() -> LastIncluded {
+        LastIncluded {
+            details: Some(MemberDetails {
+                epoch: 9,
+                highest_id: 8,
+                addresses: vec![
+                    (1, "10.0.0.1:7000".to_owned()),
+                    (2, "[::1]:7100".to_owned()),
+                    (5, "node-five.example:7200".to_owned()),
+                    (7, String::new()),
+                ],
+            }),
+            ..last()
+        }
+    }
+
+    #[test]
+    fn the_members_of_a_version_3_file_round_trip() {
+        let dir = TempDir::new("v3-members");
+        let path = dir.0.join("shard.scdb");
+        let entries = small_entries(7);
+        let long = "a".repeat(MAX_ADDRESS_LEN);
+        let many: Vec<u64> = (1..=MAX_MEMBERS as u64).collect();
+        let full = LastIncluded {
+            voters: many.clone(),
+            learners: Vec::new(),
+            details: Some(MemberDetails {
+                epoch: u64::MAX,
+                highest_id: u64::MAX,
+                addresses: many.iter().map(|id| (*id, long.clone())).collect(),
+            }),
+            ..last()
+        };
+        let one = LastIncluded {
+            voters: vec![3],
+            learners: Vec::new(),
+            details: Some(MemberDetails {
+                epoch: 0,
+                highest_id: 3,
+                addresses: vec![(3, "localhost:1".to_owned())],
+            }),
+            ..last()
+        };
+        for last in [detailed(), full, one] {
+            let bytes = encode_shard_file(&header(0, 1), Some(&last), &entries, 100);
+            let (summary, records) = read_both_ways(&path, &bytes).unwrap();
+            assert_eq!(summary.last_included, Some(last));
+            assert_eq!(records, entries);
+        }
+        // The records behind the membership are those of a version 2 file.
+        let old = encode_shard_file(&header(0, 1), Some(&last()), &entries, 100);
+        let new = encode_shard_file(&header(0, 1), Some(&detailed()), &entries, 100);
+        let behind = |file: &[u8]| {
+            let at = REPLICATED_HEADER_LEN;
+            file[at + BLOCK_HEADER_LEN + u32_at(file, at + 4) as usize..].to_vec()
+        };
+        assert_eq!(behind(&old), behind(&new));
+    }
+
+    /// The payload of the membership of [`detailed`], as the writer
+    /// builds it.
+    fn details_payload() -> Vec<u8> {
+        let file = encode_shard_file(&header(0, 1), Some(&detailed()), &[], 64);
+        let at = REPLICATED_HEADER_LEN;
+        file[at + BLOCK_HEADER_LEN..at + BLOCK_HEADER_LEN + u32_at(&file, at + 4) as usize].to_vec()
+    }
+
+    #[test]
+    fn a_version_3_membership_that_makes_no_sense_is_refused() {
+        let dir = TempDir::new("v3-membership");
+        let path = dir.0.join("shard.scdb");
+        let file = encode_shard_file(&header(0, 1), Some(&detailed()), &small_entries(5), 64);
+        let payload = details_payload();
+        assert_eq!(with_membership(&file, &payload), file);
+        let set = |at: usize, bytes: &[u8]| {
+            let mut payload = payload.clone();
+            payload[at..at + bytes.len()].copy_from_slice(bytes);
+            payload
+        };
+        // The first member begins at 32: id, role, length, address.
+        let cases: [(Vec<u8>, &str); 11] = [
+            (
+                set(20, &2u32.to_le_bytes()),
+                "the membership names 2 voters on their way out and 0 learners to be: the \
+                 snapshot was taken in the middle of a change of the members in two steps, \
+                 which this server does not know",
+            ),
+            (
+                set(24, &1u32.to_le_bytes()),
+                "the membership names 0 voters on their way out and 1 learners to be: the \
+                 snapshot was taken in the middle of a change of the members in two steps, \
+                 which this server does not know",
+            ),
+            (
+                set(28, &1u32.to_le_bytes()),
+                "a reserved field of the membership is not zero",
+            ),
+            (
+                set(16, &5u32.to_le_bytes()),
+                "the membership counts 5 members, which its 121 bytes do not hold",
+            ),
+            (
+                set(16, &3u32.to_le_bytes()),
+                "the membership counts 3 members, which its 121 bytes do not hold",
+            ),
+            (
+                payload[..31].to_vec(),
+                "the membership is 31 bytes long, shorter than its fixed part",
+            ),
+            (
+                set(40, &[2]),
+                "node 1 has the role 2 in the membership, which is neither that of a voter \
+                 nor that of a learner",
+            ),
+            (
+                set(32, &6u64.to_le_bytes()),
+                "the voters of the membership are not in ascending order",
+            ),
+            (
+                set(32, &0u64.to_le_bytes()),
+                "the voters of the membership include node 0",
+            ),
+            (
+                set(8, &6u64.to_le_bytes()),
+                "the membership names node 7, above its highest node id 6",
+            ),
+            (
+                set(43, &[0xff]),
+                "the address of node 1 in the membership is not text",
+            ),
+        ];
+        for (payload, expected) in cases {
+            let damaged = with_membership(&file, &payload);
+            assert_eq!(
+                read_both_ways(&path, &damaged),
+                Err(expected.to_owned()),
+                "{payload:?}"
+            );
+        }
+        // No voter: every member a learner.
+        let mut learners = payload.clone();
+        let mut at = DETAILS_FIXED_LEN;
+        for _ in 0..4 {
+            learners[at + 8] = 1;
+            at += MEMBER_FIXED_LEN
+                + usize::from(u16::from_le_bytes([learners[at + 9], learners[at + 10]]));
+        }
+        assert_eq!(
+            read_both_ways(&path, &with_membership(&file, &learners)),
+            Err("the membership has no voters".to_owned())
+        );
+        // Longer than any membership: refused before the bytes are waited
+        // for.
+        let longest = DETAILS_FIXED_LEN + (MEMBER_FIXED_LEN + MAX_ADDRESS_LEN) * MAX_MEMBERS;
+        let damaged = with_membership(&file, &vec![0; longest + 1]);
+        assert_eq!(
+            read_both_ways(&path, &damaged),
+            Err(format!(
+                "the membership at byte 72 is {} bytes long, more than 255 nodes take",
+                longest + 1
+            ))
+        );
+        // The membership of one version behind the header of the other.
+        let old = encode_shard_file(&header(0, 1), Some(&last()), &small_entries(5), 64);
+        let at = REPLICATED_HEADER_LEN;
+        let mut mixed = file[..at].to_vec();
+        mixed.extend_from_slice(&old[at..]);
+        assert_eq!(
+            read_both_ways(&path, &mixed),
+            Err("checksum mismatch in the membership at byte 72: the file is corrupt".into())
+        );
+    }
+
+    #[test]
+    fn details_that_do_not_fit_the_members_are_not_written() {
+        let with = |change: &dyn Fn(&mut LastIncluded)| {
+            let mut last = detailed();
+            change(&mut last);
+            last.check_members().unwrap_err()
+        };
+        fn details(last: &mut LastIncluded) -> &mut MemberDetails {
+            last.details.as_mut().unwrap()
+        }
+        assert_eq!(
+            with(&|last| details(last).addresses.truncate(3)),
+            "the addresses of the membership are not those of its voters and learners, in \
+             ascending order of the node ids"
+        );
+        assert_eq!(
+            with(&|last| details(last).addresses.swap(0, 1)),
+            "the addresses of the membership are not those of its voters and learners, in \
+             ascending order of the node ids"
+        );
+        assert_eq!(
+            with(&|last| details(last).addresses[2].1 = "b".repeat(256)),
+            "the address of node 5 in the membership is 256 bytes long, more than 255"
+        );
+        assert_eq!(
+            with(&|last| details(last).highest_id = 6),
+            "the membership names node 7, above its highest node id 6"
+        );
+        assert_eq!(detailed().check_members(), Ok(()));
+        assert_eq!(detailed().format_version(), 3);
+        assert_eq!(last().format_version(), 2);
     }
 }

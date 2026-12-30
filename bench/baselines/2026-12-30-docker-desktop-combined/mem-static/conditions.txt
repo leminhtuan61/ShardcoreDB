@@ -1,0 +1,17 @@
+start: 2026-12-30 12:25:54
+macOS load average: { 6.68 8.29 10.96 }
+macOS swap: total = 10240.00M  used = 9228.06M  free = 1011.94M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded 
+containers (docker ps):
+end: 2026-12-30 12:29:04
+macOS load average: { 4.99 6.33 9.56 }
+macOS swap: total = 10240.00M  used = 9128.88M  free = 1111.12M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded 
+containers (docker ps):
+pmset -g log from 2026-12-30 12:25:54 to 2026-12-30 12:29:04: sleep, wake, thermal or CPU limit events:
+  none
+server binaries in the images after the invocation (sha256):
+  scbench-shardcoredb:local 54124d9851ac4a46dd0e7e99b08965e5eff04c00e70c3ab5ac0e031b37d60356
+  scbench-shardcoredb-base:local b9a28a0d0ab28d5926d7389304478ddbc8d12a7877994931be6b92fd95c8cad2

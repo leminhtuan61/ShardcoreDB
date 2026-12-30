@@ -37,7 +37,9 @@
 //! ([`Replica::snapshot_unread`]) and the protocol tries again with the
 //! snapshot the shard has then. Every node that is sent a snapshot has a
 //! lane of its own, so two nodes are sent theirs at the same time, each
-//! as fast as it takes it.
+//! as fast as it takes it. A node gets its lane when it is first sent a
+//! snapshot, and the lane is free for another node once it has left the
+//! group ([`Transfers::keep`]): the members of a group change.
 //!
 //! The member asks for the next piece when it is told that the one before
 //! has left ([`Replica::snapshot_sent`]). It is told once the frames were
@@ -204,8 +206,9 @@ pub(super) struct Transfers {
     shards: usize,
     /// The memory limit of the shard's store, or 0.
     limit: usize,
-    /// The other nodes. The lane of a node is its place here.
-    others: Vec<u64>,
+    /// The node each lane of the shard belongs to; `None` for a lane that
+    /// is free.
+    lanes: Vec<Option<u64>>,
     /// What each lane is reading for its node.
     sending: Vec<Option<Sending>>,
     /// The nodes that are being sent a snapshot, each with whether the
@@ -223,29 +226,56 @@ pub(super) struct Transfers {
 
 impl Transfers {
     /// For shard `shard` of `shards`, whose directory is `dir` and whose
-    /// store has the memory limit `limit` (or none, if that is 0), on a
-    /// node whose cluster has the nodes `others` besides. The shard needs
-    /// a lane for each of them ([`Shard::set_lanes`]).
-    pub(super) fn new(
-        dir: PathBuf,
-        shard: usize,
-        shards: usize,
-        limit: usize,
-        others: Vec<u64>,
-    ) -> Self {
+    /// store has the memory limit `limit` (or none, if that is 0). The
+    /// shard is given a lane for every node that is sent a snapshot
+    /// ([`Shard::add_lane`]); it has none to begin with.
+    pub(super) fn new(dir: PathBuf, shard: usize, shards: usize, limit: usize) -> Self {
         Self {
             dir,
             shard,
             shards,
             limit,
-            sending: others.iter().map(|_| None).collect(),
-            others,
+            lanes: Vec::new(),
+            sending: Vec::new(),
             leaving: Vec::new(),
             waiting: VecDeque::new(),
             waiting_bytes: 0,
             congested: false,
             install: None,
             keeping: None,
+        }
+    }
+
+    /// The lane of `node`: the one it has, or one that is free, or a new
+    /// one; `None` if the shard has as many lanes as it can and all are
+    /// taken.
+    fn lane_of(&mut self, store: &mut Shard, node: u64) -> Option<usize> {
+        let of = |wanted: Option<u64>| move |held: &Option<u64>| *held == wanted;
+        let lane = (self.lanes.iter().position(of(Some(node))))
+            .or_else(|| self.lanes.iter().position(of(None)))
+            .or_else(|| {
+                let lane = store.add_lane()?;
+                debug_assert_eq!(lane, self.lanes.len());
+                self.lanes.push(None);
+                self.sending.push(None);
+                Some(lane)
+            })?;
+        self.lanes[lane] = Some(node);
+        Some(lane)
+    }
+
+    /// The nodes the shard connects to are `nodes` from now on: what was
+    /// on its way to any other node is given up, and its lane is free.
+    pub(super) fn keep(&mut self, store: &mut Shard, nodes: &[u64]) {
+        for lane in 0..self.lanes.len() {
+            let Some(node) = self.lanes[lane].filter(|node| !nodes.contains(node)) else {
+                continue;
+            };
+            self.leaving.retain(|(to, _)| *to != node);
+            if self.sending[lane].take().is_some() {
+                store.lane_reset(lane);
+            }
+            self.lanes[lane] = None;
         }
     }
 
@@ -283,7 +313,7 @@ impl Transfers {
         reads: &[SnapshotRead],
     ) {
         for read in reads {
-            let Some(lane) = self.others.iter().position(|node| *node == read.to) else {
+            let Some(lane) = self.lane_of(store, read.to) else {
                 replica.snapshot_unread(read.to);
                 continue;
             };
@@ -455,7 +485,7 @@ impl Transfers {
     /// piece that is being read for it is not handed in.
     pub(super) fn lost(&mut self, store: &mut Shard, node: u64) {
         self.leaving.retain(|(to, _)| *to != node);
-        if let Some(lane) = self.others.iter().position(|other| *other == node)
+        if let Some(lane) = self.lanes.iter().position(|held| *held == Some(node))
             && self.sending[lane].take().is_some()
         {
             store.lane_reset(lane);
@@ -689,10 +719,19 @@ impl Install {
             {
                 // The keys taken before this are dropped with the store.
                 let mark = &self.meta.mark;
+                // A file that names its members by id alone (written
+                // before the members of a group could change) is compared
+                // by the ids.
+                let members = &self.meta.members;
                 let same = self.loader.last_included().is_some_and(|last| {
                     (last.index, last.term) == (mark.index, mark.term)
-                        && last.voters == self.meta.members.voters()
-                        && last.learners == self.meta.members.learners()
+                        && match last.details {
+                            Some(_) => super::table_of_file(last, members).as_ref() == Ok(members),
+                            None => {
+                                last.voters == members.voters()
+                                    && last.learners == members.learners()
+                            }
+                        }
                 });
                 if !same || header.started_ms != now_ms {
                     return Err(format!(

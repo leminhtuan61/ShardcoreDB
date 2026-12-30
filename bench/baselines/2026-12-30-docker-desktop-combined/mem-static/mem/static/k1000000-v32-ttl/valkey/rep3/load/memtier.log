@@ -1,0 +1,22 @@
+Writing results to stdout
+[RUN #1] Preparing benchmark client...
+[RUN #1] Launching threads now...
+[RUN #1 14%,   1 secs]  4 threads 25 conns:      138125 ops,  137817 (avg:  137817) ops/sec, 12.88MB/sec (avg: 12.88MB/sec),  0.72 (avg:  0.72) msec latency[RUN #1 29%,   2 secs]  4 threads 25 conns:      285672 ops,  147485 (avg:  142647) ops/sec, 13.78MB/sec (avg: 13.33MB/sec),  0.68 (avg:  0.70) msec latency[RUN #1 44%,   3 secs]  4 threads 25 conns:      437548 ops,  151806 (avg:  145698) ops/sec, 14.19MB/sec (avg: 13.62MB/sec),  0.66 (avg:  0.69) msec latency[RUN #1 58%,   4 secs]  4 threads 25 conns:      581207 ops,  143596 (avg:  145173) ops/sec, 13.42MB/sec (avg: 13.57MB/sec),  0.70 (avg:  0.69) msec latency[RUN #1 73%,   5 secs]  4 threads 25 conns:      732401 ops,  151062 (avg:  146351) ops/sec, 14.12MB/sec (avg: 13.68MB/sec),  0.66 (avg:  0.68) msec latency[RUN #1 88%,   6 secs]  4 threads 25 conns:      876154 ops,  143592 (avg:  145891) ops/sec, 13.42MB/sec (avg: 13.64MB/sec),  0.70 (avg:  0.68) msec latency[RUN #1 100%,   6 secs]  0 threads 25 conns:     1000000 ops,  143592 (avg:  146518) ops/sec, 13.42MB/sec (avg: 13.69MB/sec),  0.70 (avg:  0.68) msec latency
+
+
+CPU Utilization Summary
+  Total CPU time:   10.537s  (user 3.810s, sys 6.727s)
+  Wall time:        6.829s
+  Cores used:       1.543   (avg 38.6% across 4 worker threads)
+  Peak utilization: 162.8%
+4         Threads
+25        Connections per thread
+10000     Requests per client
+
+
+ALL STATS
+============================================================================================================================
+Type         Ops/sec     Hits/sec   Misses/sec    Avg. Latency     p50 Latency     p99 Latency   p99.9 Latency       KB/sec 
+----------------------------------------------------------------------------------------------------------------------------
+Sets       146518.28         0.00         0.00         0.68235         0.67100         0.97500         1.76700     14022.26 
+Totals     146518.28         0.00         0.00         0.68235         0.67100         0.97500         1.76700     14022.26 

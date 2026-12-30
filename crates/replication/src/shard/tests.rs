@@ -1415,15 +1415,15 @@ fn a_start_reads_the_segments_that_a_crash_left() {
     let config = settings(leader, 1, 0);
     let error = Shard::<u32>::open(config, None, &[&new], &silent()).unwrap_err();
     assert!(matches!(error, OpenError::Recover(_)), "{error}");
-    // A snapshot of a group that the node was removed from is not one to
-    // go on from.
+    // A snapshot of a group that the node was removed from is opened, by
+    // a member that stands back.
     let (mut meta, _) = snapshot.clone().unwrap();
     meta.members = three()
         .change(&MemberChange::Remove { id: leader })
         .unwrap();
     let config = settings(leader, 1, 0);
-    let error = Shard::<u32>::open(config, Some(&meta), &[&new], &silent()).unwrap_err();
-    assert!(matches!(error, OpenError::Members), "{error}");
+    let (shard, _) = Shard::<u32>::open(config, Some(&meta), &[&new], &silent()).unwrap();
+    assert!(shard.removed() && !shard.removal_confirmed());
 }
 
 /// As [`small`], with a few entries kept before a snapshot: a member

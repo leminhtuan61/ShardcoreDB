@@ -1,0 +1,14 @@
+$275
+# Memory
+used_memory:149391424
+used_memory_human:142.47M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:133211170
+log_dead_bytes:3948861
+log_dead_closed_bytes:3900839
+log_dead_tail_bytes:12877
+log_dead_open_bytes:35145
+log_segments:132
+

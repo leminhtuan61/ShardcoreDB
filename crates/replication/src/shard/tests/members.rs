@@ -1020,20 +1020,22 @@ fn a_snapshot_names_the_node_it_is_opened_by() {
     assert!(!shard.group().votes() && !shard.removed());
     assert_eq!(shard.snapshot().unwrap().members, one);
 
-    // A node that was removed: the snapshot is of no use to it.
+    // A node that was removed opens and stands back: the other shards of
+    // its node may not have made the removal yet.
     let two = one.change(&remove(2)).unwrap();
-    let error = open(2, two.clone()).unwrap_err();
-    assert!(matches!(error, OpenError::Members), "{error}");
-    assert_eq!(
-        error.to_string(),
-        "the snapshot is of a group that this node is no longer a member of: it was removed"
-    );
-    // A node that joins and was not added by then: it took entries from
-    // before it was a member, and goes on.
-    let (shard, _) = open(5, two).unwrap();
-    assert!(!shard.group().votes() && !shard.removed());
-    let (shard, _) = open(5, MemberTable::default()).unwrap();
-    assert!(shard.members().is_empty() && !shard.removed());
+    let (mut shard, start) = open(2, two.clone()).unwrap();
+    assert!(shard.removed() && !shard.group().votes());
+    assert_eq!(shard.members(), &two);
+    // Nobody that stays has said that it has the removal,
+    assert!(!shard.removal_confirmed());
+    shard.wal_synced(start.segment, start.end);
+    // and members that are behind do not say so,
+    shard.frame(FrameKind::Members, 0, &one.to_bytes());
+    assert!(!shard.removal_confirmed());
+    // while those of the same change do.
+    shard.frame(FrameKind::Members, 0, &two.to_bytes());
+    assert!(shard.removal_confirmed());
+    assert_eq!(shard.removed_by(), None, "it knew by itself");
 }
 
 #[test]
@@ -1093,10 +1095,17 @@ fn a_node_learns_that_it_was_removed_only_from_later_members_without_it() {
         (table(1, 3, &[2, 3]), true),
     ];
     for (theirs, removed) in cases {
+        assert_eq!(shard.removed_by(), None);
         shard.frame(FrameKind::Members, 0, &theirs.to_bytes());
         assert_eq!(shard.removed(), removed, "{theirs}");
     }
     assert_eq!(shard.stats().removals_told, 1);
+    // The members it was told are kept: its own are behind them.
+    assert_eq!(shard.removed_by(), Some(&table(1, 3, &[2, 3])));
+    // Other members after as many changes are counted, and that is all.
+    assert_eq!(shard.stats().members_differed, 1);
+    shard.frame(FrameKind::Members, 0, &shard.members().to_bytes());
+    assert_eq!(shard.stats().members_differed, 1);
     // Told again, it has heard it before.
     shard.frame(FrameKind::Members, 0, &table(2, 3, &[3]).to_bytes());
     assert_eq!(shard.stats().removals_told, 1);

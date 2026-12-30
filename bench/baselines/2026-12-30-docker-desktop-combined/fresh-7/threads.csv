@@ -1,0 +1,13 @@
+run_id,run,target,test,rate_pct,pid,tid,comm,last_cpu,wall_s,user_s,sys_s,cpu_pct,voluntary_cs,involuntary_cs,voluntary_cs_sec,involuntary_cs_sec
+combined-fresh-7,1,shardcoredb,get,,1,1,shardcoredb,1,30.353,0.0,0.0,0.0,0,0,0.0,0.0
+combined-fresh-7,1,shardcoredb,get,,1,7,shardcoredb-0,0,30.353,4.27,25.28,97.4,2114,892,69.6,29.4
+combined-fresh-7,1,shardcoredb,get,,1,8,shardcoredb-1,1,30.353,4.35,25.3,97.7,1583,46,52.2,1.5
+combined-fresh-7,1,shardcoredb,get,,1,9,shardcoredb-sig,0,30.353,0.0,0.0,0.0,0,0,0.0,0.0
+combined-fresh-7,1,shardcoredb,load,,1,1,shardcoredb,1,4.355,0.0,0.0,0.0,0,0,0.0,0.0
+combined-fresh-7,1,shardcoredb,load,,1,7,shardcoredb-0,0,4.355,0.33,2.71,69.8,1755,136,403.0,31.2
+combined-fresh-7,1,shardcoredb,load,,1,8,shardcoredb-1,1,4.355,0.35,3.2,81.5,338,29,77.6,6.7
+combined-fresh-7,1,shardcoredb,load,,1,9,shardcoredb-sig,0,4.355,0.0,0.0,0.0,0,0,0.0,0.0
+combined-fresh-7,1,shardcoredb,mget16,,1,1,shardcoredb,1,30.338,0.0,0.0,0.0,0,0,0.0,0.0
+combined-fresh-7,1,shardcoredb,mget16,,1,7,shardcoredb-0,0,30.338,13.5,12.81,86.7,54806,616,1806.5,20.3
+combined-fresh-7,1,shardcoredb,mget16,,1,8,shardcoredb-1,1,30.338,13.43,13.29,88.1,59351,54,1956.3,1.8
+combined-fresh-7,1,shardcoredb,mget16,,1,9,shardcoredb-sig,0,30.338,0.0,0.0,0.0,0,0,0.0,0.0
