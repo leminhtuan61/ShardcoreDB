@@ -61,6 +61,10 @@ pub enum Kind {
     /// request at a time, each at some moment between its arrival and its
     /// reply; see [`history`](super::history).
     Linearizability,
+    /// The members of the groups are not what changes made one at a time,
+    /// each begun in the group of shard 0, make them; see
+    /// [`members`](super::members).
+    Members,
 }
 
 /// A property that does not hold, with what was found.
@@ -89,6 +93,7 @@ impl fmt::Display for Violation {
             Kind::EntryTime => "entry time",
             Kind::NotConverged => "not converged",
             Kind::Linearizability => "linearizability",
+            Kind::Members => "members",
         };
         write!(f, "{name}: {}", self.detail)
     }
@@ -414,27 +419,45 @@ impl Checker {
     /// leader, all hold the same log, know all of it as committed and have
     /// applied all of it, and their state machines are the same.
     pub fn converged<R: Replica>(&self, replicas: &[Option<&R>]) -> Result<(), Violation> {
-        self.at_rest(replicas, true)
+        self.at_rest(replicas, true, None)
     }
 
     /// Checks the same of the nodes that are up, which have to be a
     /// majority: for a group of which a node stays down because it will
     /// not start from what its disk holds.
     pub fn converged_up<R: Replica>(&self, replicas: &[Option<&R>]) -> Result<(), Violation> {
-        self.at_rest(replicas, false)
+        self.at_rest(replicas, false, None)
     }
 
-    fn at_rest<R: Replica>(&self, replicas: &[Option<&R>], all: bool) -> Result<(), Violation> {
+    /// Checks the same of the nodes `members`, every one of which has to
+    /// be up, whatever the other nodes are: for a group whose members have
+    /// changed. A node that was removed, or was never added, is no part
+    /// of what has to agree.
+    pub fn converged_among<R: Replica>(
+        &self,
+        replicas: &[Option<&R>],
+        members: &[NodeId],
+    ) -> Result<(), Violation> {
+        self.at_rest(replicas, true, Some(members))
+    }
+
+    fn at_rest<R: Replica>(
+        &self,
+        replicas: &[Option<&R>],
+        all: bool,
+        only: Option<&[NodeId]>,
+    ) -> Result<(), Violation> {
         let fail = |detail: String| Err(Violation::new(Kind::NotConverged, detail));
         let mut up = Vec::with_capacity(replicas.len());
+        let counted = |node: NodeId| only.is_none_or(|only| only.contains(&node));
         for (node, replica) in replicas.iter().enumerate() {
             match replica {
-                Some(replica) => up.push((node, *replica)),
-                None if all => return fail(format!("node {node} is down")),
-                None => {}
+                Some(replica) if counted(node) => up.push((node, *replica)),
+                None if all && counted(node) => return fail(format!("node {node} is down")),
+                _ => {}
             }
         }
-        if up.len() * 2 <= replicas.len() {
+        if only.is_none() && up.len() * 2 <= replicas.len() {
             return fail(format!(
                 "{} of {} nodes are up, which is not a majority",
                 up.len(),

@@ -561,6 +561,18 @@ pub fn holds_no_record(file: &[u8]) -> bool {
         .is_none_or(|rest| rest.iter().all(|&byte| byte == 0))
 }
 
+/// Whether a file holds a hard state among the records that read, from
+/// its header on. A segment that a log goes on in behind a snapshot begins
+/// with all the log needs, written at once and ending with the hard state,
+/// and is synced before anything is said about it. A file without one has
+/// lost the end of that beginning: it does not hold the log by itself.
+pub fn holds_hard_state(file: &[u8]) -> bool {
+    let Ok((_, mut scanner)) = Scanner::new(file) else {
+        return false;
+    };
+    std::iter::from_fn(|| scanner.next_record()).any(|record| record.kind == RecordKind::HardState)
+}
+
 /// Why the bytes at some position of a segment are not a record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Invalid {

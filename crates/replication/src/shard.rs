@@ -220,6 +220,13 @@
 //!   the log, the last sync mark included, is not told from an interrupted
 //!   write even if the bytes had been synced, and the member comes back
 //!   without the records from there on;
+//! * a last file, behind another, that reads as far as it goes and holds
+//!   neither a hard state nor a sync mark: the write that began it lost
+//!   its end. The log ends before that file, and it is removed
+//!   ([`Start::remove`]). A segment begins with all that is needed to
+//!   read it without the segments before it, the owner relies on that
+//!   when it removes the oldest file first, and the records that would be
+//!   appended to such a beginning would not have it;
 //! * a first file whose header does not read: refused, unless it is the
 //!   only file, holds nothing behind the place of a header, and there is
 //!   no snapshot to go on from. Records are written only after the header
@@ -357,7 +364,7 @@ use crate::peer::{
 };
 use crate::wal::{
     HeaderError, Identity, RecordWriter, Replay, ReplayError, SegmentHeader, SegmentReport,
-    SnapshotMark, Stop, holds_no_record, sync_mark_in,
+    SnapshotMark, Stop, holds_hard_state, holds_no_record, sync_mark_in,
 };
 
 /// The longest request [`Shard::write`] takes: a log entry with one such
@@ -588,8 +595,9 @@ pub struct Start {
     /// The length of the file after `write`.
     pub end: u64,
     /// Segments that were handed in and are not part of the log: files
-    /// that were begun and never synced, and files from before a snapshot
-    /// whose removal a crash interrupted.
+    /// that were begun and never synced, a last file whose first write
+    /// lost its end, and files from before a snapshot whose removal a
+    /// crash interrupted.
     pub remove: Vec<u64>,
 }
 
@@ -1373,12 +1381,37 @@ impl<T> Shard<T> {
             [only] if mark.index == 0 && unbegun(only) => &[],
             segments => segments,
         };
+        // A file that follows `previous` in the log and has lost the end
+        // of its beginning to a crash: no hard state, and no sync mark,
+        // which would say that the beginning had been synced.
+        let cut_short = |bytes: &[u8], previous: &SegmentReport| {
+            let follows = |(header, _): (SegmentHeader, u64)| {
+                header.identity == identity && header.sequence == previous.header.sequence + 1
+            };
+            SegmentHeader::decode(bytes).is_ok_and(follows)
+                && !holds_hard_state(bytes)
+                && sync_mark_in(bytes).is_none()
+        };
 
         let mut replay = Replay::new(identity);
         let mut last = None;
         let mut before = Vec::new();
         let mut remove = Vec::new();
         for (at, bytes) in segments.iter().enumerate() {
+            // The last file, behind another, without the end of what a
+            // segment begins with and without a sync mark: it was begun
+            // behind a snapshot and never synced. What it holds of its
+            // beginning the files before it hold as well, and those are
+            // removed only when it is synced. The log ends before it. A
+            // log that went on in it would have a segment that needs the
+            // one before, and the owner removes the older one first.
+            if let Some(previous) = &last
+                && at + 1 == segments.len()
+                && cut_short(bytes, previous)
+            {
+                remove.push(previous.header.sequence + 1);
+                break;
+            }
             let mut read = replay.segment(bytes);
             // Segments are missing before this one: it is behind a
             // snapshot, where a segment begins with all that the log
