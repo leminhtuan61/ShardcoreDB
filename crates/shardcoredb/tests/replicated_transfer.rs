@@ -512,6 +512,15 @@ impl Drop for Cluster {
     }
 }
 
+/// Sets a flag when it goes, however it goes.
+struct Done<'a>(&'a AtomicBool);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Waits for `done` to hold.
 #[track_caller]
 fn eventually(what: &str, mut done: impl FnMut() -> bool) {
@@ -1023,6 +1032,10 @@ fn two_nodes_are_sent_their_snapshots_at_the_same_time() {
             cluster.stand_still(*node, false);
         }
         thread::scope(|scope| {
+            // Also when a wait below gives up: the scope ends only when
+            // the thread that asks has ended, and a test that fails must
+            // end.
+            let _done = Done(&done);
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
                     for node in cluster.all().filter(|node| !behind.contains(node)) {
@@ -1044,7 +1057,6 @@ fn two_nodes_are_sent_their_snapshots_at_the_same_time() {
                     cluster.count(node, "raft_loads_done") == THREADS as u64
                 });
             }
-            done.store(true, Ordering::Relaxed);
         });
         if most.load(Ordering::Relaxed) == 2 {
             break wrote;
