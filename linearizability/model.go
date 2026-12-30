@@ -227,10 +227,6 @@ type checkOptions struct {
 	// answered. It covers the clocks of the nodes being apart and a server
 	// that reads its clock a little before it runs a command.
 	clockBound time.Duration
-	// Take a command on several keys that was refused with an error for one
-	// with an unknown outcome: each of its keys may have been written or
-	// not. Without it such a command must have had no effect.
-	refusedMayApply bool
 }
 
 // perKey splits a command on several keys into one operation per key, with
@@ -301,9 +297,6 @@ func porcupineOps(ops []Op, options checkOptions) []porcupine.Operation {
 	out := make([]porcupine.Operation, 0, len(ops))
 	for _, whole := range ops {
 		outcome := whole.Outcome
-		if outcome == outcomeFail && options.refusedMayApply && (whole.Kind == opMSet || whole.Kind == opMDel) {
-			outcome = outcomeUnknown
-		}
 		for _, op := range perKey(whole) {
 			input := modelInput{kind: op.Kind, key: op.Key, arg: op.Arg, call: op.Call, ret: op.Return}
 			checked := porcupine.Operation{ClientId: op.Client, Call: op.Call}
@@ -468,7 +461,7 @@ func checkHistory(ops []Op, options checkOptions) Verdict {
 			verdict.Result = porcupine.Unknown
 		}
 	}
-	verdict.Problems = append(checkCounters(ops), checkRefused(ops, options.refusedMayApply)...)
+	verdict.Problems = append(checkCounters(ops), checkRefused(ops)...)
 	if len(verdict.IllegalKeys) > 0 || len(verdict.Problems) > 0 {
 		verdict.Result = porcupine.Illegal
 	}

@@ -124,7 +124,7 @@ func TestCheckersAgree(t *testing.T) {
 	verdicts := map[porcupine.CheckResult]int{}
 	for i := 0; i < histories; i++ {
 		ops := randomHistory(rng)
-		options := checkOptions{timeout: time.Minute, clockBound: time.Duration(rng.Intn(30)), refusedMayApply: rng.Intn(2) == 0}
+		options := checkOptions{timeout: time.Minute, clockBound: time.Duration(rng.Intn(30))}
 		for _, part := range registerModel.Partition(porcupineOps(ops, options)) {
 			want := porcupine.CheckOperations(registerModel, part)
 			result := porcupine.Ok

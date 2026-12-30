@@ -322,18 +322,29 @@ func (w *workload) finalReads(deadline time.Time) bool {
 	return true
 }
 
-// waitServing waits until one node answers a read of every key, which in a
-// cluster means that there is a node that serves clients and can reach
-// enough of the others. Nothing is recorded: reads have no effect.
+// waitServing waits until the cluster serves clients: every node says that
+// it is ready (`ready:1` in `INFO replication`: each of its shards knows a
+// leader and holds what was committed when the node started) and one of them
+// that it serves every shard, and then that node answers a read of every
+// key. A server that does not say whether it is ready is only asked for the
+// reads, from one node after the other. Nothing is recorded: reads have no
+// effect.
 func (w *workload) waitServing(deadline time.Time) error {
 	var last string
 	for node := 0; ; node = (node + 1) % len(w.addrs) {
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%w: no node answered a read of every key (last: %s)", errNoProgress, last)
+			return fmt.Errorf("%w: %s", errNoProgress, last)
+		}
+		if leader, waiting := w.ready(); waiting != "" {
+			last = waiting
+			time.Sleep(20 * time.Millisecond)
+			continue
+		} else if leader >= 0 {
+			node = leader
 		}
 		c, err := dial(w.addrs[node], w.opTimeout)
 		if err != nil {
-			last = err.Error()
+			last = fmt.Sprintf("no node answered a read of every key (last: %v)", err)
 			time.Sleep(20 * time.Millisecond)
 			continue
 		}
@@ -342,7 +353,7 @@ func (w *workload) waitServing(deadline time.Time) error {
 			reply, err := c.do(w.opTimeout, "GET", key)
 			if err != nil || reply[0] == '-' {
 				served = false
-				last = fmt.Sprintf("node %d: %s %v", node+1, reply, err)
+				last = fmt.Sprintf("no node answered a read of every key (last: node %d: %s %v)", node+1, reply, err)
 				break
 			}
 		}
@@ -352,6 +363,32 @@ func (w *workload) waitServing(deadline time.Time) error {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// ready asks every node whether it is ready. It returns what is still waited
+// for, or "" and the index of the node that serves clients; the index is -1
+// when the nodes do not say whether they are ready.
+func (w *workload) ready() (leader int, waiting string) {
+	leader = -1
+	for i, addr := range w.addrs {
+		info, err := askInfo(addr, w.opTimeout)
+		if err != nil {
+			return -1, fmt.Sprintf("node %d does not answer INFO: %v", i+1, err)
+		}
+		if !info.saysReady {
+			return -1, ""
+		}
+		if !info.ready {
+			return -1, fmt.Sprintf("node %d is not ready", i+1)
+		}
+		if info.servesAll() {
+			leader = i
+		}
+	}
+	if leader < 0 {
+		return -1, "every node is ready and none serves every shard"
+	}
+	return leader, ""
 }
 
 // sleep waits for the duration or until the context ends.

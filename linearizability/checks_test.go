@@ -29,12 +29,10 @@ func readAt(client int, key string, call, ret time.Duration, reply string) Op {
 func TestMultiKeyHistories(t *testing.T) {
 	ab := []string{"a", "b"}
 	cases := []struct {
-		name string
-		ops  []Op
-		// Whether the history passes as it is, and with refused commands
-		// on several keys taken as possibly applied.
-		want, lenient porcupine.CheckResult
-		problem       string
+		name    string
+		ops     []Op
+		want    porcupine.CheckResult
+		problem string
 	}{
 		{
 			name: "MSET, MGET and DEL of several keys",
@@ -46,7 +44,7 @@ func TestMultiKeyHistories(t *testing.T) {
 				multi(0, opMDel, ab, nil, 8, 9, outcomeOK, ":1"),
 				multi(0, opMDel, ab, nil, 10, 11, outcomeOK, ":0"),
 			},
-			want: porcupine.Ok, lenient: porcupine.Ok,
+			want: porcupine.Ok,
 		},
 		{
 			name: "one key of an MGET is stale",
@@ -55,7 +53,7 @@ func TestMultiKeyHistories(t *testing.T) {
 				multi(0, opMSet, ab, []string{"3", "4"}, 2, 3, outcomeOK, "+OK"),
 				multi(1, opMGet, ab, nil, 4, 5, outcomeOK, "*$3 $2"),
 			},
-			want: porcupine.Illegal, lenient: porcupine.Illegal,
+			want: porcupine.Illegal,
 		},
 		{
 			name: "a DEL that says it removed every key and did not",
@@ -64,7 +62,7 @@ func TestMultiKeyHistories(t *testing.T) {
 				multi(0, opMDel, ab, nil, 2, 3, outcomeOK, ":2"),
 				multi(1, opMGet, ab, nil, 4, 5, outcomeOK, "*nil $2"),
 			},
-			want: porcupine.Illegal, lenient: porcupine.Illegal,
+			want: porcupine.Illegal,
 		},
 		{
 			name: "an MSET without a reply may be applied to one key only",
@@ -72,7 +70,7 @@ func TestMultiKeyHistories(t *testing.T) {
 				multi(0, opMSet, ab, []string{"1", "2"}, 0, 1, outcomeUnknown, ""),
 				multi(1, opMGet, ab, nil, 2, 3, outcomeOK, "*$1 nil"),
 			},
-			want: porcupine.Ok, lenient: porcupine.Ok,
+			want: porcupine.Ok,
 		},
 		{
 			name: "a refused MSET was applied to one of its keys",
@@ -80,7 +78,7 @@ func TestMultiKeyHistories(t *testing.T) {
 				multi(0, opMSet, ab, []string{"1", "2"}, 0, 1, outcomeFail, "-TRYAGAIN"),
 				multi(1, opMGet, ab, nil, 2, 3, outcomeOK, "*nil $2"),
 			},
-			want: porcupine.Illegal, lenient: porcupine.Ok,
+			want:    porcupine.Illegal,
 			problem: "a refused command took effect: mset of b=2",
 		},
 		{
@@ -91,7 +89,7 @@ func TestMultiKeyHistories(t *testing.T) {
 				answered(0, opIncr, "a", "", 4, 5, ":8"),
 				answered(1, opGet, "a", "", 6, 7, "$8"),
 			},
-			want: porcupine.Ok, lenient: porcupine.Ok,
+			want: porcupine.Ok,
 		},
 		{
 			name: "a refused DEL removed one of its keys",
@@ -100,7 +98,7 @@ func TestMultiKeyHistories(t *testing.T) {
 				multi(0, opMDel, ab, nil, 2, 3, outcomeFail, "-READONLY"),
 				multi(1, opMGet, ab, nil, 4, 5, outcomeOK, "*$1 nil"),
 			},
-			want: porcupine.Illegal, lenient: porcupine.Ok,
+			want: porcupine.Illegal,
 		},
 	}
 	for _, c := range cases {
@@ -112,10 +110,6 @@ func TestMultiKeyHistories(t *testing.T) {
 			if (c.problem == "") != (len(verdict.Problems) == 0) ||
 				(c.problem != "" && !strings.Contains(verdict.Problems[0], c.problem)) {
 				t.Fatalf("problems %q, want %q", verdict.Problems, c.problem)
-			}
-			lenient := checkHistory(c.ops, checkOptions{timeout: time.Minute, refusedMayApply: true})
-			if len(lenient.IllegalKeys) > 0 != (c.lenient == porcupine.Illegal) {
-				t.Fatalf("with refused commands taken as possibly applied: illegal keys %v, want %v", lenient.IllegalKeys, c.lenient)
 			}
 		})
 	}

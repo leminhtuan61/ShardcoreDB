@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,6 +33,14 @@ type Node interface {
 	// clock's offset from the file named by clockOffsetEnv; any other
 	// server ignores it.
 	SetClock(offset time.Duration) error
+	// DataDir is the node's data directory, or "" if it has none.
+	DataDir() string
+	// Run starts the server once, as a node that has started before, on
+	// whatever its data directory holds now, and waits up to `wait` for it
+	// to end by itself. `ended` says whether it did, and `said` how, with
+	// the last line it wrote to its log. A server that
+	// has not ended runs on as after Start.
+	Run(wait time.Duration) (ended bool, said string, err error)
 }
 
 // The environment variable through which a node is told the file that holds
@@ -57,6 +66,8 @@ type processNode struct {
 	clock string
 	// How long the server may take to answer after a start.
 	ready time.Duration
+	// The data directory of a node of a cluster.
+	data string
 
 	mu  sync.Mutex
 	cmd *exec.Cmd
@@ -93,6 +104,8 @@ func (n *processNode) ID() int { return n.id }
 
 func (n *processNode) Addr() string { return n.addr }
 
+func (n *processNode) DataDir() string { return n.data }
+
 func (n *processNode) Start() error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -113,15 +126,10 @@ func (n *processNode) Start() error {
 	}
 }
 
-// startOnce starts the server and returns once it has answered PING and is
-// still running a moment later.
-func (n *processNode) startOnce(deadline time.Time) error {
-	// A server takes an empty data directory only when it is told that
-	// this is the first start of a new cluster.
-	state := "new"
-	if n.started {
-		state = "existing"
-	}
+// launch starts the server's process. A server takes an empty data directory
+// only when it is told that this is the first start of a new cluster, which
+// `state` says: `new` or `existing`.
+func (n *processNode) launch(state string) (*exec.Cmd, chan struct{}, error) {
 	args := make([]string, len(n.args))
 	for i, arg := range n.args {
 		args[i] = strings.ReplaceAll(arg, "{state}", state)
@@ -131,13 +139,27 @@ func (n *processNode) startOnce(deadline time.Time) error {
 	cmd.Stderr = n.log
 	cmd.Env = append(os.Environ(), clockOffsetEnv+"="+n.clock)
 	if err := cmd.Start(); err != nil {
-		return err
+		return nil, nil, err
 	}
 	exited := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
 		close(exited)
 	}()
+	return cmd, exited, nil
+}
+
+// startOnce starts the server and returns once it has answered PING and is
+// still running a moment later.
+func (n *processNode) startOnce(deadline time.Time) error {
+	state := "new"
+	if n.started {
+		state = "existing"
+	}
+	cmd, exited, err := n.launch(state)
+	if err != nil {
+		return err
+	}
 	gone := func() error {
 		return fmt.Errorf("node %d exited during start (%v); see %s", n.id, cmd.ProcessState, n.log.Name())
 	}
@@ -163,6 +185,45 @@ func (n *processNode) startOnce(deadline time.Time) error {
 			return fmt.Errorf("%w: node %d gave no reply to PING within %v of its start", errNoProgress, n.id, n.ready)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (n *processNode) Run(wait time.Duration) (bool, string, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.cmd != nil {
+		return false, "", errors.New("the server is already running")
+	}
+	// The ports of a server that was killed can stay taken for a moment; a
+	// server that ends because of that is started again.
+	for attempt := 1; ; attempt++ {
+		from, err := n.log.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return false, "", err
+		}
+		cmd, exited, err := n.launch("existing")
+		if err != nil {
+			return false, "", err
+		}
+		select {
+		case <-exited:
+		case <-time.After(wait):
+			n.cmd, n.exited = cmd, exited
+			return false, "", nil
+		}
+		written := make([]byte, 256*1024)
+		count, _ := n.log.ReadAt(written, from)
+		text := strings.TrimSpace(string(written[:count]))
+		if strings.Contains(text, "ddress already in use") && attempt < 5 {
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		// The reason is the last thing a server writes before it ends.
+		line := text[strings.LastIndexByte(text, '\n')+1:]
+		if len(line) > 320 {
+			line = line[:320] + "..."
+		}
+		return true, fmt.Sprintf("%v: %s", cmd.ProcessState, line), nil
 	}
 }
 

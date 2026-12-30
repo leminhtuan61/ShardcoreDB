@@ -15,7 +15,8 @@
 //
 // Exit status: 0 if the history is linearizable, 1 if it is not or if the
 // server did not come back after a fault, 2 if the test itself failed or the
-// checker ran out of time.
+// checker ran out of time, 3 if the server did not come back in a run during
+// which the test program itself was stopped for a while.
 package main
 
 import (
@@ -40,6 +41,9 @@ const (
 	exitOK        = 0
 	exitViolation = 1
 	exitError     = 2
+	// The run says nothing: the test program itself stood still while the
+	// run was under way, and the servers were not serving in time.
+	exitVoid = 3
 )
 
 type options struct {
@@ -54,7 +58,6 @@ type options struct {
 	election     time.Duration
 	clockSkew    time.Duration
 	clockBound   time.Duration
-	refusedApply bool
 	check        string
 	duration     time.Duration
 	clients      int
@@ -91,7 +94,6 @@ func main() {
 	flag.DurationVar(&o.election, "election-timeout", 2*time.Second, "the longest the nodes wait for word from a leader before they elect another; pause-leader and delay go beyond it")
 	flag.DurationVar(&o.clockSkew, "clock-skew", 3*time.Second, "the farthest the clock-skew nemesis moves a node's clock from the real time")
 	flag.DurationVar(&o.clockBound, "clock-bound", 0, "how far the end of a time to live may be from where the test expects it; 0 means 500ms, plus twice -clock-skew if that nemesis runs")
-	flag.BoolVar(&o.refusedApply, "refused-may-apply", false, "accept that a command on several keys that was answered with an error was applied to some of its keys")
 	flag.DurationVar(&o.opTimeout, "op-timeout", time.Second, "how long a client waits for a reply")
 	flag.DurationVar(&o.recovery, "recovery", 5*time.Second, "how long the servers may take to answer after a start or after a fault is healed")
 	flag.DurationVar(&o.checkTimeout, "check-timeout", 2*time.Minute, "how long the checker may search")
@@ -116,10 +118,7 @@ func checkFile(o options) int {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return exitError
 	}
-	check := checkOptions{
-		timeout: o.checkTimeout, clockBound: time.Duration(info.ClockBoundMs) * time.Millisecond,
-		refusedMayApply: o.refusedApply,
-	}
+	check := checkOptions{timeout: o.checkTimeout, clockBound: time.Duration(info.ClockBoundMs) * time.Millisecond}
 	if o.clockBound > 0 {
 		check.clockBound = o.clockBound
 	}
@@ -167,6 +166,7 @@ func run(o options) int {
 	// The faults draw from a source of their own, so that the choice of
 	// node or links does not depend on how many faults there were before.
 	history := newHistory()
+	stalls := watchStalls(history)
 	targets := faultTargets{
 		nodes:           servers.Nodes(),
 		network:         servers.network,
@@ -174,6 +174,7 @@ func run(o options) int {
 		note:            func(nemesis, detail string) { history.AddFault(nemesis, "step", detail, nil) },
 		electionTimeout: o.election,
 		clockSkew:       o.clockSkew,
+		recovery:        o.recovery,
 	}
 	nemeses, err := parseNemeses(o.nemeses, targets)
 	if err != nil {
@@ -233,6 +234,9 @@ func run(o options) int {
 	if o.nodes > 1 {
 		if err := serving(); err != nil {
 			fmt.Fprintln(os.Stderr, "error: starting the cluster:", err)
+			if stalls.Stop() > 0 {
+				return exitVoid
+			}
 			return exitError
 		}
 	}
@@ -275,23 +279,43 @@ func run(o options) int {
 		faultErr = gone
 	}
 
+	stalled := stalls.Stop()
 	ops, faults := history.Ops(), history.Faults()
 	if err := writeHistory(historyPath, info, ops, faults); err != nil {
 		fmt.Fprintln(os.Stderr, "error: writing the history:", err)
 		return exitError
 	}
 	counts := map[string]int{}
+	closed := 0
 	for _, op := range ops {
 		counts[op.Outcome]++
+		if op.Outcome == outcomeUnknown && connectionClosed(op.Error) {
+			closed++
+		}
 	}
-	injected := 0
+	injected, refusedStarts, stoppedOnCopy := 0, 0, 0
 	for _, fault := range faults {
-		if fault.Action == "inject" {
+		switch {
+		case fault.Action == "inject":
 			injected++
+			if fault.Nemesis == "restart-empty" && strings.Contains(fault.Detail, "the start was refused") {
+				refusedStarts++
+			}
+		case fault.Action == "step" && fault.Nemesis == "restart-stale" && strings.Contains(fault.Detail, "stopped by itself"):
+			stoppedOnCopy++
 		}
 	}
 	fmt.Printf("%d operations (%d ok, %d refused, %d unknown), %d faults injected, %d failed connection attempts\n",
 		len(ops), counts[outcomeOK], counts[outcomeFail], counts[outcomeUnknown], injected, load.dialFailures.Load())
+	// A server that cannot say what became of a write closes the
+	// connection instead of answering; a timeout is the test's own.
+	fmt.Printf("%d of the operations without a reply had their connection closed by the server\n", closed)
+	if refusedStarts+stoppedOnCopy > 0 {
+		fmt.Printf("%d starts on an emptied data directory refused, %d nodes started on an older copy of their data stopped by themselves\n", refusedStarts, stoppedOnCopy)
+	}
+	if stalled > 0 {
+		fmt.Printf("the test program stood still for %v in all during the run\n", stalled.Round(time.Millisecond))
+	}
 	if counters != nil {
 		total := counters.Stop()
 		fmt.Printf("%d snapshots written and logs cut, %d snapshots sent to nodes behind the logs, %d taken in, %d not\n",
@@ -300,7 +324,13 @@ func run(o options) int {
 	fmt.Println("history:", historyPath)
 
 	if faultErr != nil {
-		if errors.Is(faultErr, errNoProgress) || errors.Is(faultErr, errNodeGone) {
+		if errors.Is(faultErr, errNoProgress) && stalled > 0 {
+			// Bounds on how long the servers may take mean nothing in a
+			// run in which everything was stopped for a while.
+			fmt.Fprintln(os.Stderr, "VOID:", faultErr)
+			return exitVoid
+		}
+		if errors.Is(faultErr, errNoProgress) || errors.Is(faultErr, errNodeGone) || errors.Is(faultErr, errSafeguard) {
 			fmt.Fprintln(os.Stderr, "FAIL:", faultErr)
 			return exitViolation
 		}
@@ -311,7 +341,7 @@ func run(o options) int {
 		fmt.Fprintln(os.Stderr, "error: no operation was answered, so nothing was tested")
 		return exitError
 	}
-	check := checkOptions{timeout: o.checkTimeout, clockBound: o.clockBound, refusedMayApply: o.refusedApply}
+	check := checkOptions{timeout: o.checkTimeout, clockBound: o.clockBound}
 	return report(ops, check, filepath.Join(o.out, "violation.html"))
 }
 
@@ -385,9 +415,8 @@ func report(ops []Op, options checkOptions, visualization string) int {
 }
 
 // explain says more about a history that is not linearizable where a second
-// check under a weaker rule can: whether commands on several keys that were
-// refused and applied in part account for it, and whether keys with a time to
-// live that went away at another time than expected do.
+// check under a weaker rule can: whether keys with a time to live that went
+// away at another time than expected account for it.
 func explain(ops []Op, options checkOptions, verdict Verdict) {
 	weaker := func(change func(*checkOptions)) bool {
 		changed := options
@@ -395,15 +424,67 @@ func explain(ops []Op, options checkOptions, verdict Verdict) {
 		again := checkHistory(ops, changed)
 		return again.Result == porcupine.Ok
 	}
-	refused, volatile := false, false
+	volatile := false
 	for _, op := range ops {
-		refused = refused || (op.Outcome == outcomeFail && (op.Kind == opMSet || op.Kind == opMDel))
 		volatile = volatile || op.Kind == opSetPX
-	}
-	if refused && weaker(func(o *checkOptions) { o.refusedMayApply = true }) {
-		fmt.Fprintln(os.Stderr, "the history is linearizable if the commands on several keys that were refused with an error are taken to have been applied to some of their keys")
 	}
 	if volatile && weaker(func(o *checkOptions) { o.clockBound = 1000 * time.Hour }) {
 		fmt.Fprintf(os.Stderr, "the history is linearizable if a key with a time to live may go away at any time: a key went away, or stayed, more than %v from the end of its time to live\n", options.clockBound)
 	}
+}
+
+// connectionClosed reports whether the error of an operation without a reply
+// says that the other side ended the connection, as opposed to the client
+// giving up after its timeout.
+func connectionClosed(text string) bool {
+	return text == "EOF" || strings.Contains(text, "unexpected EOF") ||
+		strings.Contains(text, "connection reset") || strings.Contains(text, "broken pipe")
+}
+
+// stallWatch notices when the test program itself does not run: it wakes up
+// every few milliseconds and looks at how long it was away. A machine or a
+// container that is stopped as a whole stops the test program with the
+// servers, and bounds on how long the servers may take mean nothing then.
+type stallWatch struct {
+	stop  chan struct{}
+	done  chan struct{}
+	total time.Duration
+}
+
+// The shortest time away that counts. A busy machine delays a wake-up by
+// tens of milliseconds, not by seconds.
+const stallThreshold = 2 * time.Second
+
+// watchStalls starts the watch; every stall becomes a line of the history.
+func watchStalls(history *History) *stallWatch {
+	w := &stallWatch{stop: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(w.done)
+		last := time.Now()
+		for {
+			select {
+			case <-w.stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			if away := time.Since(last); away >= stallThreshold {
+				w.total += away
+				history.AddFault("stall", "step", fmt.Sprintf("the test program stood still for %v", away.Round(time.Millisecond)), nil)
+			}
+			last = time.Now()
+		}
+	}()
+	return w
+}
+
+// Stop ends the watch and returns how long the test program stood still in
+// all. It can be called more than once.
+func (w *stallWatch) Stop() time.Duration {
+	select {
+	case <-w.done:
+	default:
+		close(w.stop)
+		<-w.done
+	}
+	return w.total
 }

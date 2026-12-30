@@ -77,6 +77,10 @@ func TestSafeFakeUnderFaults(t *testing.T) {
 		{"kill-leader,pause-leader", 3, workloadCounter},
 		{"kill-majority", 3, workloadMultiKey},
 		{"partition,delay,kill,pause", 5, workloadRegister},
+		// The stand-in refuses a start without its data as the server
+		// does. It does not say how far its log goes, so `restart-stale`
+		// is a kill, a copy and a restart against it.
+		{"restart-empty,restart-stale", 3, workloadRegister},
 		{"partition-leader,partition-flap,delay,kill-leader,kill-majority,pause-leader,clock-skew", 3, workloadMultiKey},
 	}
 	for _, c := range cases {

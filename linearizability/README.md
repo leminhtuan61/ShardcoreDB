@@ -51,6 +51,7 @@ were taken in, from the `raft_*` lines of `INFO replication`, asked twice a seco
 | 0 | The history of every key is linearizable |
 | 1 | It is not, or the servers did not serve clients in time after the last fault was healed, or a server ended that the test had not ended. For a violation, the output names the first operation of each bad key that no order explains, and `results/violation.html` shows the history up to it |
 | 2 | The test could not do its work: bad options, the server did not start, no command was answered, or the checker did not finish within `-check-timeout` |
+| 3 | The run says nothing: the servers did not serve in time, and the test program itself stood still for 2 s or more during the run (the machine slept, or the container was paused). A history that is not linearizable is status 1 whether or not anything stood still |
 
 The first line of output has the seed (`-seed` sets it). The seed decides which commands
 every client sends and which faults are injected for how long; how they interleave depends
@@ -120,17 +121,23 @@ to get going again: `-recovery 15s`.
   that answers `-READONLY` sends it on to the next one, and a node that answers `-TRYAGAIN`
   makes it wait and ask again. Both replies are definite: the command had no effect, the
   operation is recorded as failed, and after a wait that grows with every refusal in a row
-  (10 ms to 200 ms) the client issues a new operation. A timeout or a broken connection
+  (10 ms to 200 ms) the client issues a new operation. A timeout or a closed connection
   leaves the outcome unknown, as for a single server, and the client moves on to the next
-  node. Nothing is retried under the same operation. The history records the node every
-  operation was sent to.
+  node. A node closes the connection instead of answering when it cannot say what became
+  of a write: one that is in its log when it loses touch with the majority, or one on
+  several shards of which some did their part and others refused. Nothing is retried under
+  the same operation. The history records the node every operation was sent to.
 - **Readers.** A cluster run has 2 clients that only read, unless `-readers` says
   otherwise. A client that also writes leaves a node as soon as a write gets no answer; a
   reader stays for as long as its reads are answered, so a node that has lost touch with
   the others and still answers reads gets caught.
-- **Progress.** Before the clients start, and again after the last fault is healed, some
-  node must answer a read of every key within `-recovery`. Clusters need longer than a
-  single server to get going again; raise `-recovery` to what an election may take.
+- **Progress.** Before the clients start, and again after the last fault is healed, the
+  cluster must serve within `-recovery`: every node says `ready:1` in `INFO replication`
+  (each of its shards knows a leader and holds what was committed when the node started),
+  one node says that it serves every shard, and that node answers a read of every key. A
+  server without the `ready` field is asked for the reads only, one node after the other.
+  Clusters need longer than a single server to get going again; raise `-recovery` to what
+  an election may take.
 - **The leader.** The nemeses that aim at the leader ask every node for `INFO replication`
   and take the node that calls itself `master`, or else the one most nodes name as
   `leader_node_id`. If none is named, as during an election, a random node is taken, and
@@ -159,9 +166,12 @@ to get going again: `-recovery 15s`.
 | `partition-flap` | A network that comes and goes: for three times the length of a fault, a partition of a random shape is cut, healed after a moment, and the next one cut a moment later. Half of the moments are 50 to 300 ms, half between 300 ms and `-election-timeout`: some partitions are over before a node acts on them, others end in the middle of an election. Every partition is a `step` of the fault in the history |
 | `delay` | Slow links, each direction of each pair with its own latency and jitter, in one of three ways: every link by up to 200 ms with up to 100 ms of jitter; the links of one node by 100 to 600 ms with up to 300 ms of jitter; or one node heard late by one to two times `-election-timeout`, so that what it sent arrives when it is long out of date. The history has the figures of every link |
 | `clock-skew` | The wall clock of one node (the leader node half of the time) is stepped to a random distance of up to `-clock-skew` (default 3 s) from the real time, forwards or backwards, and one time in four back to it. The step stays when the fault ends, so that clocks are apart while other faults change the leader, and a node keeps its offset across a restart. Only steps: a clock that runs fast or slow is not modelled |
+| `restart-empty` | `SIGKILL` of one node, its data directory emptied, and a start as for a node that has run before (`--cluster-state existing`). The node has forgotten what it acknowledged and whom it voted for: the start must be refused, which the test takes from the process ending by itself within `-recovery`, and one of the other nodes must say within `-recovery` that it serves every shard. The fault ends with the directory put back and the node started on it. A node that stays up fails the run (3 nodes or more) |
+| `restart-stale` | A node that does not lead is killed, its data directory copied, and the node started again. At the end of the fault it is killed once more and started on the copy: the leader counts on entries that the node no longer holds, and the node must stop by itself within `-recovery` when it hears from the leader. Clients go on meanwhile, so a read answered from the copy or a vote given from it shows in the history. Then the directory of the moment before is put back and the node started on it. The node is started on the copy only if one node has led every shard in the same terms since before the copy, and the node has executed entries beyond what it had committed half a second after it was ready again; otherwise the fault stays the kill and restart it began with. The history says which it was, how long the node took to stop, and the last line it wrote (3 nodes or more) |
 | `none` | No faults |
 
-All but `pause` and `kill` need a cluster. Several can be given, separated by commas; one is
+All but `pause` and `kill` need a cluster. The two `restart-` faults read the shard lines
+of `INFO replication` (`term`, `commit`, `applied`). Several can be given, separated by commas; one is
 picked at random for every fault, and the node or the links it hits are picked at random
 too. Every partition picks anew whether its links are cut (traffic held back) or dropped
 (connections broken). The history records what every fault hit.
@@ -173,7 +183,8 @@ status 1 and names the keys. The default run, with pauses only, must pass.
 
 A nemesis is anything with `Inject` and `Heal` (`nemesis.go`). The kills and pauses act on
 a `Node`, which is a child process (`node.go`); the partitions and `delay` act on the
-`Network` between the nodes (`proxy.go`); `clock-skew` writes a node's offset file.
+`Network` between the nodes (`proxy.go`); `clock-skew` writes a node's offset file; the
+`restart-` faults move a node's data directory aside and back.
 
 ## Campaigns
 
@@ -201,6 +212,7 @@ make -C linearizability campaign-linux CAMPAIGN_ARGS="-mix clock-skew"   # in th
 | `pause-leader` | `pause-leader` |
 | `clock-skew` | `clock-skew`, `kill-leader`, `pause-leader`, `partition-leader` |
 | `snapshot` | `kill`, `kill-leader`, `partition-isolate`, `partition-leader`, with faults of 2 s (`-fault-for 2s`) and every node started with `--raft-snapshot-bytes 16384`: every shard snapshots and cuts its log many times a second, so a node that was down or cut off is behind the logs of the others and has to be sent a snapshot |
+| `lost-data` | `restart-empty`, `restart-stale` |
 | `all` (the default) | every nemesis above but the single partition shapes |
 
 Any other value is taken as a list of nemeses. Run number *n* has the *n*-th of `-threads`
@@ -210,10 +222,22 @@ every pair. Every run uses 6 keys and `-recovery 20s`; options after `--` are ad
 every run, and what follows a second `--` is added to the options of every node.
 
 Every run gets a line in `results/campaign/<mix>/runs.tsv` (`-out` sets the directory): its
-number, seed, threads, workload, result, counts of operations, faults and snapshots, and
-for a failure the first thing the check reported. The directory of a run that did not pass is kept next to the table as
-`run-<number>/`, with the history, the output of the test and the logs of the nodes. The
-exit status is 0 if every run passed, 1 if a run failed, 2 if a run could not do its work.
+number, seed, threads, workload, result, counts of operations (among them those whose
+connection the server closed), faults, snapshots, starts without data that were refused and nodes that stopped on an older copy, for how long the test program stood
+still, and for a failure the first thing the check reported. The directory of a run that
+did not pass is kept next to the table as `run-<number>/`, with the history, the output of
+the test and the logs of the nodes. The exit status is 0 if every run passed, 1 if a run
+failed, 2 if a run could not do its work.
+
+A run that ends with status 3 (see [above](#what-a-run-does)) gets a line with the result
+`VOID`, is kept as `run-<number>-void-<attempt>/`, and is repeated with a new seed, up to
+three times. A run that passed although the test program stood still counts as passed:
+the order of the operations in the history does not depend on how long anything took.
+
+Two options are for a machine that is shared: `-scratch DIR` lets the runs work in another
+directory than the one the table is kept in, for instance on the container's own disk
+instead of a directory mounted from the host, and `-hold FILE` starts no run while the file
+exists.
 
 `make check-linux` at the top of the repository ends with the short campaign.
 
@@ -225,8 +249,9 @@ Every operation ends in one of three ways:
 - **fail**: the server answered with an error reply, among them `-READONLY` and
   `-TRYAGAIN` from a node of a cluster. The command had no effect and is left out of the
   check.
-- **unknown**: no reply arrived, because of a timeout (`-op-timeout`, default 1 s) or a
-  connection error. The command may have been executed, may be executed later (a paused
+- **unknown**: no reply arrived, because of a timeout (`-op-timeout`, default 1 s), or
+  because the connection was closed or broke. The summary of a run says how many of them
+  had their connection closed by the server. The command may have been executed, may be executed later (a paused
   server executes what it had already received when it continues), or never. The checker
   accepts any of these: the operation may take effect at any point after it was sent, or
   not at all. The client closes its connection and goes on under a new client number.
@@ -263,10 +288,11 @@ Before the search, two checks that need none say what they find in the words of 
 workload (`checks.go`): the bounds of the counters, and values of refused writes that a read
 returned.
 
-When a history is not linearizable, it is checked again under two weaker rules, and the
-output says if one of them accepts it: that a command on several keys which was refused
-with an error may have been applied to some of its keys (`-refused-may-apply` makes this
-the rule of a run), and that a key with a time to live may go away at any time.
+A command that was answered with an error must have had no effect, on one key or on
+several, and there is no option that allows otherwise.
+
+When a history is not linearizable, it is checked again under a weaker rule, and the
+output says if that accepts it: that a key with a time to live may go away at any time.
 
 ## Tests
 
@@ -295,6 +321,10 @@ server nor Linux.
     majority killed, the leader paused, and under all of them together, with the
     `register`, `multikey` and `counter` workloads. It has no times to live, so `expiry`
     and what `clock-skew` does to it run against the real server only.
+  - It refuses a start on an emptied data directory as the server does, so `restart-empty`
+    runs against it in full. It does not say how far its log goes: `restart-stale` is a
+    kill, a copy and a restart against it, and the conditions under which a node is
+    started on the copy are tested on their own (`nemesis_test.go`).
   - It has two deliberately unsafe modes: acknowledging a write before a majority has it,
     and answering a read without checking that the node is still the leader. For each, a
     fixed sequence of steps (cut the leader off, write, wait for a new leader, read)
@@ -317,8 +347,10 @@ run on the test program's monotonic clock.
 
 `op` is `get`, `set`, `setnx`, `setpx` (with `ttl_ms`), `incr`, `del`, `mget`, `mset` or
 `mdel` (a `DEL` of several keys). `node` is the node the command was sent to, which is the
-one that answered if there is a reply. A fault has an `inject` and a `heal`, and
-`partition-flap` a `step` for every partition in between.
+one that answered if there is a reply. A fault has an `inject` and a `heal`, and a `step`
+for what it does in between: every partition of `partition-flap`, and what became of the
+node that `restart-stale` started on the copy. A `step` of the nemesis `stall` is not a
+fault of the test: it says that the test program itself stood still for that long.
 
 Replies are written as `nil` (no value), `$text` (a value), `+text` (a status), `:number`
 (an integer), `-text` (an error) or `*` followed by the elements of an array, separated by
@@ -331,6 +363,11 @@ blanks.
   after 64 MiB of log, which a run of a minute does not write: only the `snapshot` mix has
   nodes caught up by a snapshot instead of the logs of the others.
 - One fault at a time, except that a stepped clock stays stepped.
+- `restart-stale` starts a node on the copy only under the leader that it had acknowledged
+  later entries to. After a change of leader no node remembers how far the log of another
+  went, an older copy is taken for the directory itself, and the server's documentation
+  says never to put a data directory back from a copy; that case is not injected. Whether
+  the node voted before it stopped is not observed directly, only through the history.
 - `clock-skew` steps clocks; it does not make one run fast or slow. The bound that the
   `expiry` workload allows around the end of a time to live grows with the skew (twice the
   skew, plus 500 ms), so under `clock-skew` the workload shows that a value seen gone stays
