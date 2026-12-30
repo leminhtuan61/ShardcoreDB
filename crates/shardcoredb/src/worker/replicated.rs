@@ -353,6 +353,7 @@ use shardcoredb_storage::{Engine, ShardStore};
 
 use self::transfer::Transfers;
 use super::{RECV_GROUP, Worker};
+use crate::cluster::names::Answer;
 use crate::cluster::{
     META_NAME, NodeMeta, NodeStatus, Peer, Settings, ShardFigures, WalSync, removed_message,
 };
@@ -410,6 +411,10 @@ const TRANSFER_POLL: Duration = Duration::from_millis(1);
 /// A node that the transport could not find the address of is looked up
 /// again after this many ticks.
 const RESOLVE_TICKS: u32 = 50;
+
+/// A node whose host name is being looked up is asked for again after this
+/// many ticks: at the next one.
+const WAIT_TICKS: u32 = 2;
 
 /// A member that the thread has not been connected to for this many ticks
 /// is tried at the other address it has for it; see
@@ -744,9 +749,11 @@ pub(super) struct Replication {
     /// The members of the shard's group that the transport was last set
     /// up for ([`Replica::members_version`]); 0 for none.
     members_seen: u64,
-    /// Ticks until the nodes whose address could not be found are looked
-    /// up again; 0 if there is none.
+    /// Ticks until the nodes whose address is not there are asked for
+    /// again; 0 if there is none.
     resolve_in: u32,
+    /// The nodes whose address could not be found, which has been said.
+    unfound: Vec<u64>,
     /// The version of the peer protocol another node spoke, if one that
     /// is not this node's was refused; said once.
     version_refused: bool,
@@ -963,18 +970,21 @@ impl Worker {
         // Alone, with nobody to hear from: the member elects itself.
         let alone = others.is_empty() && table.voters() == [settings.node_id];
         let mut peers = None;
+        let mut unresolved = false;
         if let Some(listener) = listener.filter(|_| !others.is_empty()) {
             let unreachable = |error: &dyn std::fmt::Display| StartError::Peers(error.to_string());
+            // The start of the server has looked up the names it knew
+            // of. One that it did not is not waited for here: the thread
+            // connects to that node when its address is there.
             let mut remotes = Vec::new();
             for other in &wanted {
-                remotes.push(peer::remote(other, shard).map_err(|error| {
-                    unreachable(&format!(
-                        "thread {shard} cannot find the other nodes of --peers, or of the \
-                         members its shard has: node {} at {}: {error}",
-                        other.id,
-                        other.address()
-                    ))
-                })?);
+                match status.names().lookup(&other.host) {
+                    Answer::At(ip) => remotes.push(
+                        peer::remote(other, ip, shard)
+                            .map_err(|error| unreachable(&format!("thread {shard}: {error}")))?,
+                    ),
+                    Answer::Wait | Answer::Failed(_) => unresolved = true,
+                }
             }
             let config = peer::Config::new(settings.node_id, remotes, RECV_GROUP);
             let mut transport = Peers::new(config, listener);
@@ -1004,8 +1014,12 @@ impl Worker {
             // The members are looked at once more by the first iteration:
             // the node is told them, and `node.meta` is brought forward.
             // So are they where the transport is still to be set up.
-            members_seen: if first_shard || late { 0 } else { members_seen },
+            members_seen: match first_shard || late || unresolved {
+                true => 0,
+                false => members_seen,
+            },
             resolve_in: 0,
+            unfound: Vec::new(),
             version_refused: false,
             members_differ: false,
             hint_in: HINT_TICKS,
@@ -1812,17 +1826,31 @@ fn follow_members(
         peers.remove_remote(&mut replication.links, node);
         eprintln!("shardcoredb: shard {id}: node {node} is no longer connected to");
     }
+    // Ticks until the members are gone through again, if an address is
+    // missing.
+    let mut again = 0;
     for other in &wanted {
-        // A host name is looked up here, which can take a moment: once
-        // for a node that is new, and again if its address has changed.
-        match peer::remote(other, id) {
+        // The thread does not wait for a host name to be looked up: it
+        // asks again at the next tick while the answer is not there, and
+        // connects to the node when it is.
+        let found = match replication.status.names().lookup(&other.host) {
+            Answer::At(ip) => peer::remote(other, ip, id).map_err(|error| error.to_string()),
+            Answer::Wait => {
+                again = WAIT_TICKS;
+                continue;
+            }
+            Answer::Failed(error) => Err(error),
+        };
+        match found {
             Ok(remote) => {
+                replication.unfound.retain(|node| *node != other.id);
                 if !peers.remotes().contains(&remote) {
                     peers.add_remote(remote);
                 }
             }
             Err(error) => {
-                if replication.resolve_in == 0 {
+                if !replication.unfound.contains(&other.id) {
+                    replication.unfound.push(other.id);
                     eprintln!(
                         "shardcoredb: shard {id}: cannot find node {} at {}: {error}. It is \
                          looked for again",
@@ -1830,10 +1858,16 @@ fn follow_members(
                         other.address()
                     );
                 }
-                replication.resolve_in = RESOLVE_TICKS;
+                if again == 0 {
+                    again = RESOLVE_TICKS;
+                }
             }
         }
     }
+    if again > 0 {
+        replication.resolve_in = again;
+    }
+    replication.unfound.retain(|node| others.contains(node));
     replication.transfers.keep(store, &others);
     replication.others = others;
     Ok(())
@@ -1861,7 +1895,14 @@ fn try_other_addresses(id: usize, replication: &mut Replication, table: &MemberT
         let Some(hint) = roster.hints.iter().find(other) else {
             continue;
         };
-        let (Ok(theirs), Ok(hinted)) = (peer::remote(&member, id), peer::remote(hint, id)) else {
+        // Neither name is waited for: one that is not there yet is there
+        // the next time.
+        let names = replication.status.names();
+        let at = |peer: &Peer| match names.lookup(&peer.host) {
+            Answer::At(ip) => peer::remote(peer, ip, id).ok(),
+            Answer::Wait | Answer::Failed(_) => None,
+        };
+        let (Some(theirs), Some(hinted)) = (at(&member), at(hint)) else {
             continue;
         };
         let now = (peers.remotes().iter()).find(|remote| remote.node == member.id);

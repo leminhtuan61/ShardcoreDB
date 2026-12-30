@@ -788,6 +788,15 @@ command that asks for one.
   no connection to one with a lower id for 50 ticks connects itself, so that a node which
   was removed while it was down, and to which nobody connects any more, asks, is told
   the members and stops.
+- A member can be named by a host name. The names the start knows of are looked up
+  before anything is served, and a name that does not resolve refuses the start, as
+  before. A name that comes with a change of the members is looked up on a thread of its
+  own (`scdb-names`), not on the thread of a shard, which would keep its clients and the
+  heartbeats of its group waiting for the name server: the shard asks at every tick
+  whether the answer is there and connects to the node when it is. An answer is kept;
+  one that is older than 30 seconds is looked up again the next time a shard asks for
+  it, and a name that is not found is said once in the log (`cannot find node 4 at
+  db4.example:7000`) and looked up again every 50 ticks.
 - **A node that was removed stops, once every one of its shards has removed it.** The
   change begins in the first shard and the others follow; until a shard has, the node is
   a member of its group, with a vote the group may need. Each shard says so in the log

@@ -118,7 +118,7 @@
 
 use std::io;
 use std::mem;
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::time::Duration;
 
@@ -198,36 +198,31 @@ pub struct Remote {
 /// The other nodes of `settings` as thread `thread` reaches them: every
 /// peer but this node, at its peer port plus `thread`.
 ///
-/// Host names are resolved here, once, with the resolver of the operating
-/// system, which may block: call it before the thread serves anything.
+/// Host names are resolved here with the resolver of the operating system,
+/// which may block: not for a thread that serves a shard, which asks
+/// [`Names`](crate::cluster::names::Names) and uses [`remote`].
 pub fn remotes(settings: &Settings, thread: usize) -> io::Result<Vec<Remote>> {
     let mut remotes = Vec::new();
     for peer in &settings.peers {
         if peer.id == settings.node_id {
             continue;
         }
-        remotes.push(remote(peer, thread)?);
+        let ip = crate::cluster::names::resolve(&peer.host).map_err(|error| {
+            let message = format!("the host of node {}: {error}", peer.id);
+            io::Error::new(error.kind(), message)
+        })?;
+        remotes.push(remote(peer, ip, thread)?);
     }
     Ok(remotes)
 }
 
-/// The node `peer` as thread `thread` reaches it: at its peer port plus
-/// `thread`. A host name is resolved here, as in [`remotes`].
-pub fn remote(peer: &Peer, thread: usize) -> io::Result<Remote> {
+/// The node `peer`, whose host has the address `ip`, as thread `thread`
+/// reaches it: at its peer port plus `thread`.
+pub fn remote(peer: &Peer, ip: IpAddr, thread: usize) -> io::Result<Remote> {
     let port = thread_port(peer.port, thread)?;
-    let addr = (peer.host.as_str(), port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| {
-            let message = format!(
-                "the host '{}' of node {} has no address",
-                peer.host, peer.id
-            );
-            io::Error::new(io::ErrorKind::NotFound, message)
-        })?;
     Ok(Remote {
         node: peer.id,
-        addr,
+        addr: SocketAddr::new(ip, port),
     })
 }
 

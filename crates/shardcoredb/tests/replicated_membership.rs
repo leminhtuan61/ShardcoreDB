@@ -22,6 +22,8 @@
 //! * a node that is removed stops and says why, whether it was running
 //!   when it was removed or comes back later, and is not started again;
 //! * a node that was alone in its cluster gets a second node;
+//! * a member that is named by a host name is looked up apart from the
+//!   threads that serve, which go on while the resolver takes its time;
 //! * what `--cluster-state join` is not for is refused.
 //!
 //! The ticks are shortened to 20 ms, and a node asks for votes after 50 of
@@ -169,6 +171,10 @@ struct Cluster {
     /// The place at which the next node that is started ends itself
     /// (`SHARDCOREDB_KILL_AT`), if it is to.
     kill_at: Option<&'static str>,
+    /// Every lookup of a host name takes the nodes that are started this
+    /// many milliseconds longer (`SHARDCOREDB_TEST_SLOW_LOOKUP_MS`), if
+    /// any.
+    slow_lookup: Option<&'static str>,
 }
 
 impl Cluster {
@@ -179,6 +185,7 @@ impl Cluster {
             ports: (0..nodes).map(|_| free_ports(PORT_STRIDE)).collect(),
             nodes: (0..nodes).map(|_| None).collect(),
             kill_at: None,
+            slow_lookup: None,
         }
     }
 
@@ -250,6 +257,9 @@ impl Cluster {
         let mut envs = vec![CHANGES];
         if let Some(place) = self.kill_at.take() {
             envs.push(("SHARDCOREDB_KILL_AT", place));
+        }
+        if let Some(millis) = self.slow_lookup {
+            envs.push(("SHARDCOREDB_TEST_SLOW_LOOKUP_MS", millis));
         }
         let Some(server) = Server::start_logging_with(&args, &envs, &self.log(node))? else {
             return Ok(false);
@@ -711,6 +721,106 @@ fn a_node_that_was_alone_gets_a_second_node() {
     assert_eq!(cluster.members(leader), counts(2, 0, 2));
     cluster.check(leader, "a", 100);
     cluster.check(leader, "b", 100);
+}
+
+/// A member can be named by a host name, and the resolver can take long
+/// to say where that is. The threads of the shards do not wait for it:
+/// the clients are answered and the leader keeps its place meanwhile, and
+/// the node is connected to when the answer is there.
+#[test]
+fn a_slow_lookup_of_a_new_member_does_not_hold_up_the_shards() {
+    use std::net::ToSocketAddrs;
+    /// How much longer the lookup takes: more than the second without a
+    /// leader after which a node asks for votes.
+    const SLOW: Duration = Duration::from_millis(3000);
+    // Where `localhost` is on this machine, which is where the node that
+    // is added has to listen.
+    let Some(local) = ("localhost", 0)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut all| all.next())
+    else {
+        eprintln!("skipped: this machine does not know localhost");
+        return;
+    };
+    let mut cluster = Cluster::new("members-lookup", 4);
+    cluster.slow_lookup = Some("3000");
+    let all = [1, 2, 3];
+    if !all
+        .iter()
+        .all(|node| cluster.start(*node, &all, Start::New))
+    {
+        return;
+    }
+    cluster.write("a", 100);
+    let leader = cluster.leader();
+    let terms: Vec<u64> = (0..THREADS)
+        .map(|shard| cluster.shard(leader, shard, "term"))
+        .collect();
+
+    let port = cluster.ports[3];
+    let listens = std::net::SocketAddr::new(local.ip(), port).to_string();
+    let peers = cluster.peers(&[1, 2, 3, 4]);
+    assert!(
+        cluster
+            .try_start_with(4, &peers, &["--peer-listen", &listens], Start::Join)
+            .expect("the node starts")
+    );
+    let begun = Instant::now();
+    cluster.change(&format!("add 4 localhost:{port}"), 1, &all);
+    // The members have the node long before its name is looked up.
+    let changed = begun.elapsed();
+    assert!(changed < SLOW, "the change took {changed:?}");
+
+    // While the name is looked up, and until the node is there, every
+    // node answers at once and the leader takes writes. The node itself
+    // may be there before the answer: it knows the others from its
+    // `--peers`, and connects to them when it has not heard from them.
+    let mut clients: Vec<Client> = (all.iter())
+        .map(|node| Client::new(cluster.nodes[*node as usize - 1].as_ref().unwrap().addr).unwrap())
+        .collect();
+    let mut slowest = Duration::ZERO;
+    let mut written = 0;
+    let ready =
+        |cluster: &Cluster| (cluster.info_of(4)).is_some_and(|_| cluster.info(4, "ready") == "1");
+    while !ready(&cluster) || begun.elapsed() < SLOW + Duration::from_millis(500) {
+        assert!(
+            begun.elapsed() < SETTLE,
+            "node 4 is not added: {}",
+            cluster.logged(leader)
+        );
+        for (at, client) in clients.iter_mut().enumerate() {
+            let asked = Instant::now();
+            if at as u64 + 1 == leader {
+                let key = format!("b:{written}");
+                let reply = client.try_call(&["SET", &key, &format!("value:{key}")]);
+                assert_eq!(reply.expect("a reply"), Reply::Simple("OK".to_owned()));
+                written += 1;
+            } else {
+                let reply = client.try_call(&["PING"]).expect("a reply");
+                assert_eq!(reply, Reply::Simple("PONG".to_owned()));
+            }
+            slowest = slowest.max(asked.elapsed());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // The lookup was slow,
+    let said = cluster.logged(leader);
+    assert!(
+        said.contains("the lookup of 'localhost' takes 3000 ms longer"),
+        "{said}"
+    );
+    // and no thread waited for it: one that had would have answered
+    // that much later, and would have lost its followers.
+    assert!(slowest < SLOW / 3, "a reply took {slowest:?}");
+    assert!(written > 0);
+    assert_eq!(cluster.leader(), leader);
+    for (shard, term) in terms.iter().enumerate() {
+        assert_eq!(cluster.shard(leader, shard, "term"), *term, "shard {shard}");
+    }
+    cluster.caught_up(4, leader);
+    assert_eq!(cluster.members(4), counts(3, 1, 1));
 }
 
 /// Where a member is reached is what the members say of it. `--peers` at

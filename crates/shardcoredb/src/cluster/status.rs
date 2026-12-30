@@ -25,6 +25,7 @@ use shardcoredb_replication::node::NodeView;
 use shardcoredb_replication::shard::Stats;
 
 use super::Roster;
+use super::names::Names;
 
 /// The figures of [`Stats`] by the names `INFO` gives them.
 fn counted(stats: &Stats) -> [(&'static str, u64); COUNTERS] {
@@ -117,6 +118,8 @@ pub struct NodeStatus {
     members_epoch: AtomicU64,
     /// What the start knew of the members.
     roster: Roster,
+    /// The addresses of the host names of the other nodes.
+    names: Names,
     /// A handshake of another node was accepted on some thread since the
     /// server started.
     matched: AtomicBool,
@@ -158,6 +161,7 @@ impl NodeStatus {
             voters: AtomicUsize::new(nodes),
             members_epoch: AtomicU64::new(0),
             roster: Roster::default(),
+            names: Names::new(),
             matched: AtomicBool::new(false),
             slots: (0..shards).map(|_| Slot::default()).collect(),
             max_memory: 0,
@@ -192,6 +196,18 @@ impl NodeStatus {
     /// What the start knew of the members.
     pub fn roster(&self) -> &Roster {
         &self.roster
+    }
+
+    /// With the names the start has looked up already.
+    pub fn with_names(mut self, names: Names) -> Self {
+        self.names = names;
+        self
+    }
+
+    /// The addresses of the host names of the other nodes, which a thread
+    /// asks without waiting for the resolver.
+    pub fn names(&self) -> &Names {
+        &self.names
     }
 
     /// The members of the cluster are `members`: the group of the first

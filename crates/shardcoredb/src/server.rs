@@ -400,6 +400,7 @@ impl Server {
             // --peers names beside them. A shard may know of a later
             // change, and then connects to the members it has.
             let roster = claim.roster().clone();
+            let names = crate::cluster::names::Names::new();
             let wanted = roster.others(replication.node_id, &roster.known);
             let others: Vec<u64> = wanted.iter().map(|peer| peer.id).collect();
             // Where the node listens is where --peers says it is reached,
@@ -413,8 +414,10 @@ impl Server {
                         .map_err(|error| unreachable(&error))?;
                     peer_listeners.push(listener);
                 }
+                // Looked up here, where the resolver may take its time:
+                // the threads find the answers and do not wait for it.
                 for other in &wanted {
-                    crate::peer::remote(other, 0).map_err(|error| {
+                    names.lookup_now(&other.host).map_err(|error| {
                         unreachable(&format!(
                             "cannot find the other nodes of --peers, or of the members the \
                              data directory has: node {} at {}: {error}",
@@ -437,7 +440,8 @@ impl Server {
                 threads as u32,
             )
             .with_memory(config.max_memory as u64, &others)
-            .with_roster(roster);
+            .with_roster(roster)
+            .with_names(names);
             if first_start {
                 status = status.with_new_directory(&replication.data_dir);
             }
