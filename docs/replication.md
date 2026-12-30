@@ -848,8 +848,10 @@ looked for:
 |---|---|
 | The node does not lead | `-READONLY Node 2 leads the cluster; nothing was done, send the command there`, or `-TRYAGAIN the cluster has no leader that serves it right now; nothing was done, try again` |
 | `ADD` of a member at another address than it has | `-ERR node 4 is a member at another address` |
-| `ADD` of an id that the cluster has had, a member's or a removed node's | `-ERR node id 3 has been used in this cluster; ids are never reused. The lowest free id is 5` |
+| `ADD` of an id more than 1000 above the highest the cluster has had | `-ERR node id 5000 is more than 1000 above the highest id this cluster has had (4); the lowest free id is 5` |
+| `ADD` of an id that is not above the highest the cluster has had | `-ERR node id 3 is not above the highest id this cluster has had (4); ids are never reused. The lowest free id is 5` |
 | `ADD` at the address of a member | `-ERR the address is that of node 2` |
+| `ADD` at ports that do not exist or that a member on the same host has | `-ERR node 5 at 10.0.0.5:65535 needs the ports 65535 to 65536 with 2 threads, and the highest port is 65535`, or `-ERR node 5 at 10.0.0.2:7001 would take the ports 7001 to 7002, and node 2 at 10.0.0.2:7000 has 7000 to 7001` |
 | `ADD` while there is a learner | `-ERR there is a learner already (node 4): promote or remove it first` |
 | `PROMOTE` of a node that is not a member | `-ERR node 4 is not a learner` |
 | `REMOVE` of an id above every id the cluster has had | `-ERR node 9 is not a member` |
@@ -858,30 +860,51 @@ looked for:
 | The node leads the first shard and not every other one yet | `-TRYAGAIN this node leads 1 of the 2 shards right now; nothing was done, try again` |
 | `PROMOTE` of a learner that has not caught up | `-ERR node 4 is not caught up: shard 1 is 5210 entries behind` (or `has not heard from it`, or `is still bringing it to where its log goes on`) |
 | `REMOVE` that leaves too few voters that answer | `-ERR removing node 3 would leave 2 voters of which 1 answers: the cluster would stop` |
+| `REMOVE` that leaves too few voters that are caught up | `-ERR removing node 3 would leave 2 voters of which 1 is caught up in shard 1: its writes would wait for the others` |
 | `REMOVE` of the leader itself | `-TRYAGAIN node 2 is handing leadership to node 1; send the command there` |
 
-- **Ids are never used again.** The cluster remembers the highest id it has had. A node
-  that was removed comes back as a new node, with a new id and an empty directory.
-  `REMOVE` of an id at or below the highest that is not a member answers `+OK`: it was
-  removed already.
+- **Ids are never used again.** The cluster remembers the highest id it has had, and a
+  new node gets an id above it. A node that was removed comes back as a new node, with a
+  new id and an empty directory. `REMOVE` of an id at or below the highest that is not a
+  member answers `+OK`: it was removed already.
+- **An id is at most 1000 above the highest.** An id that is added takes every id below
+  it with it, so one typed wrong costs a thousand ids at most and not all there are. The
+  last id a number can hold, 18446744073709551615, is no node's: `--peers` refuses it as
+  well.
+- **The ports are checked as a start checks them.** A node listens for the other nodes
+  on its port and the `--threads - 1` ports above it, with the number of threads of the
+  node that takes the command: they must exist, and be no port of a member on the same
+  host.
 - **A mistake in an address is repaired under a new id.** A node that was added at an
   address or under a host name where nothing answers is a learner that never catches
   up. The cluster goes on with it and its nodes start with it; remove it, and add the
   node under the next id.
 - **One learner at a time, one change at a time.** A change is finished in every shard
   before the next is taken, whichever node leads by then.
-- **Caught up** means, in every shard: the leader has heard from the learner, sends it
-  entries as they come rather than a snapshot, and the learner is within 4096 entries of
-  the end of the leader's log. The rule is about availability, not safety: a voter that
-  is far behind counts towards the majority and cannot help reach it. The command may be
-  sent again until it is taken.
-- **A voter answers** if the leader has heard from it within one election timeout, in
-  every shard. A `REMOVE` is refused when, of the voters that would be left, fewer than
-  a majority answer: no write could be confirmed afterwards, the removal itself
-  included. A node that is down can always be removed while a majority of the others
-  answers.
+- **Caught up** means, in every shard: the leader has heard from the node, sends it
+  entries as they come rather than a snapshot, and the node is within 4096 entries of
+  the end of the leader's log. A learner is promoted when it is caught up. A `REMOVE` is
+  refused when, of the voters that would be left, fewer than a majority are caught up in
+  some shard: the writes of that shard would wait until the others are. The rule is
+  about availability, not safety: a voter that is far behind counts towards the majority
+  and cannot help reach it. The command may be sent again until it is taken.
+- **`PROMOTE` and `REMOVE` are decided by answers that are newer than the command.**
+  When the command comes, every shard of the leader asks the members with a heartbeat.
+  The command is taken as soon as enough of them have answered that in every shard, which
+  takes a few ticks, and refused if they have not within one election timeout. What the
+  leader knew before does not count: a node that ended a moment ago still looked well
+  then. A `REMOVE` is refused when, of the voters that would be left, fewer than a
+  majority answer. The removal itself is confirmed by the old voters, the node that
+  leaves among them, so it would be answered `+OK`, and no write could be confirmed after
+  it. A node that is down can always be removed while a majority of the others answers.
+  The answers are from before the change is made: a voter can still end between its
+  answer and the change, as it can at any time afterwards, and a cluster left with too
+  few voters by that waits for one of them to come back.
+- **A command that waits ends.** If the change is not made in every shard within ten
+  election timeouts, the connection is closed without a reply, as when the node stops
+  leading: the change was made or it was not, and the command is sent again.
 - **The leader does not remove itself.** It hands leadership to the voter that has most
-  of its log and says so; the command is then sent to the new leader.
+  of its log among those that answered and are sent entries as they come, and says so; the command is then sent to the new leader.
 - **A node that was removed stops** by itself, once every one of its shards has removed
   it ([below](#what-carries-a-change)). While it still runs it answers `MEMBER LIST`
   with the last members it knew and refuses commands on keys with an error.
