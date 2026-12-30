@@ -989,17 +989,6 @@ impl Worker {
             )));
         }
         let synced = began.elapsed();
-        if synced >= SLOW_START {
-            // The shard takes no part in its group before this, and the
-            // node serves nobody: whoever waits for it sees why.
-            eprintln!(
-                "shardcoredb: shard {shard}: its log took {synced:.1?} to open: {read:.1?} to \
-                 read the files, {:.1?} to go through them, {:.1?} until they were synced. The \
-                 shard takes no part in its group, and the node does not serve, before that",
-                replayed - read,
-                synced - replayed,
-            );
-        }
         replica.wal_synced(start.segment, start.end);
         self.dispatcher.replicate(replica);
         self.dispatcher.set_node(Arc::clone(&status));
@@ -1137,6 +1126,17 @@ impl Worker {
                 "shardcoredb: shard {shard}: no snapshot, executed {executed} log entries"
             ),
             None => {}
+        }
+        if synced >= SLOW_START {
+            // The shard takes no part in its group before this, and the
+            // node serves nobody: whoever waits for it sees why.
+            eprintln!(
+                "shardcoredb: shard {shard}: its log took {synced:.1?} to open: {read:.1?} to \
+                 read the files, {:.1?} to go through them, {:.1?} until they were synced. The \
+                 shard takes no part in its group, and the node does not serve, before that",
+                replayed - read,
+                synced - replayed,
+            );
         }
         Ok(self.dispatcher.store().len() as u64)
     }
