@@ -24,6 +24,8 @@
 //!   It takes ticks, messages from the other members and writes to
 //!   propose, and hands out records to write, messages to send and
 //!   committed entries to apply.
+//! * [`members`]: the members of a group with their roles and addresses,
+//!   as a node keeps them, and how one group's members follow another's.
 //! * [`node`]: what makes the groups of all shards of a node choose the
 //!   same node as their leader, and what a node tells clients meanwhile.
 //! * [`shard`]: all of the above for one shard, put together the way the
@@ -69,6 +71,7 @@ pub mod commit;
 pub mod entry;
 pub mod group;
 pub mod log;
+pub mod members;
 pub mod node;
 pub mod peer;
 pub mod shard;

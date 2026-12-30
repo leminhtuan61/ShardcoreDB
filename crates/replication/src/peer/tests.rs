@@ -548,7 +548,7 @@ fn a_length_shorter_than_a_frame_is_refused() {
 
 #[test]
 fn an_unknown_kind_is_named_only_in_an_intact_frame() {
-    for kind in [0u8, 6, 0xff] {
+    for kind in [0u8, 7, 0xff] {
         let bytes = raw_frame(kind, 1, b"payload");
         assert_eq!(Frame::decode(&bytes), Err(FrameError::UnknownKind(kind)));
         for len in 0..bytes.len() {
@@ -557,8 +557,42 @@ fn an_unknown_kind_is_named_only_in_an_intact_frame() {
     }
     let mut bytes = Vec::new();
     encode_frame(&mut bytes, FrameKind::Message, 1, b"payload").unwrap();
-    bytes[4] = 6;
+    bytes[4] = 7;
     assert_eq!(Frame::decode(&bytes), Err(FrameError::BadChecksum));
+}
+
+#[test]
+fn the_members_of_a_group_travel_in_a_frame_behind_the_handshake_as_it_was() {
+    use crate::members::{MemberChange, MemberTable};
+
+    let members = MemberTable::from_ids(&[1, 2, 3], &[])
+        .change(&MemberChange::Add {
+            id: 4,
+            address: "127.0.0.1:7030".to_owned(),
+        })
+        .unwrap();
+    let mut sent = Vec::new();
+    HELLO.encode(&mut sent);
+    // The handshake has the length and the version it always had: what
+    // is new is a kind of frame.
+    assert_eq!(sent.len(), 64);
+    assert_eq!(sent[8..12], 1u32.to_le_bytes());
+    let frame = FrameWriter::begin(&mut sent, FrameKind::Members, 3);
+    members.encode(&mut sent);
+    frame.finish(&mut sent).unwrap();
+    assert_eq!(sent[HELLO_LEN + 4], 6, "the kind");
+
+    let mut inbound = Inbound::new();
+    inbound.push(&sent);
+    assert_eq!(inbound.next_event(), Ok(Some(Event::Hello(HELLO))));
+    match inbound.next_event() {
+        Ok(Some(Event::Frame(frame))) => {
+            assert_eq!((frame.kind, frame.group), (FrameKind::Members, 3));
+            assert_eq!(MemberTable::decode(frame.payload), Some(members));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(inbound.next_event(), Ok(None));
 }
 
 #[test]

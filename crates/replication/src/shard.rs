@@ -22,6 +22,7 @@
 //! | The store was loaded from a snapshot that arrived, or could not be | [`snapshot_loaded`](Shard::snapshot_loaded), [`snapshot_load_failed`](Shard::snapshot_load_failed) |
 //! | The connection to another node ended | [`peer_lost`](Shard::peer_lost) |
 //! | A write or a sync of the write-ahead log failed | [`wal_failed`](Shard::wal_failed) |
+//! | The members of the cluster are to change | [`change_members`](Shard::change_members), on shard 0 |
 //!
 //! Once per iteration of its loop, after it has reported everything that
 //! happened, the owner calls [`finish`](Shard::finish), which fills an
@@ -42,7 +43,9 @@
 //!   bytes of a snapshot to read for another node, and the steps of
 //!   replacing the store by a snapshot that arrives;
 //! * whether more is to be applied than this iteration handed out
-//!   ([`Output::more`]): the owner then does not wait before the next.
+//!   ([`Output::more`]): the owner then does not wait before the next;
+//! * whether the members of the group changed ([`Output::members_changed`])
+//!   and which connections to close for it ([`Output::closes`]).
 //!
 //! # Operations
 //!
@@ -136,6 +139,53 @@
 //! among the operations that clients wait for: it is applied with a
 //! [`Do::Applied`] alone.
 //!
+//! # Members
+//!
+//! The shard keeps the [member table](crate::members) of its group: who
+//! the members are, in which role and at which address, as of the last
+//! entry applied ([`Shard::members`]). A change of the members is an entry
+//! of the log that carries the table it makes. It has no operation for the
+//! store and takes no place among the operations that clients wait for: it
+//! is applied with a [`Do::Applied`] alone, and the member counts
+//! majorities with the new members from that step on. A snapshot stands
+//! for the table as of the entry it ends at ([`SnapshotMeta::members`]),
+//! so a member that is opened from a snapshot, or is sent one, has the
+//! table without the entries that made it.
+//!
+//! **One change of the cluster is one change in every group, and the
+//! group of shard 0 is where it is recorded.** The owner hands a change to
+//! the member that leads shard 0 ([`Shard::change_members`]). Nothing else
+//! is handed in anywhere: at every tick, the member that leads another
+//! shard compares its table with the one shard 0 has applied on its own
+//! node ([`NodeView::publish_members`]) and, if the two are one change
+//! apart, proposes that change in its group. This needs no memory of what
+//! the owner asked for. A change that was cut short, with shard 0 changed
+//! and other shards not, is finished by whichever members lead those
+//! shards next, on whichever node; nothing is taken back. While it lasts,
+//! a node can vote in one shard and be a learner in another, which costs
+//! leadership of that shard and nothing else ([`crate::node`]).
+//!
+//! The owner takes the next change only when every shard of the node has
+//! the table of shard 0, so a group is never asked to make up more than
+//! one change. Tables that are further apart are not mended here: the
+//! member proposes nothing and says so ([`Shard::members_diverged`]).
+//!
+//! **A node that joins** is opened with no members
+//! ([`NodeConfig::members`] empty). It asks for no election, takes what a
+//! leader sends, and has the table from the first change it applies, or
+//! from the snapshot it is sent. Its connections take any node of its
+//! cluster until then.
+//!
+//! **A node that was removed** may never apply the entry that removed it:
+//! the others stop sending to it. The connections tell it
+//! ([`Links`]): each side sends its table behind the handshake and again
+//! after every change ([`FrameKind::Members`]), and a table that has been
+//! through more changes than this member's, does not name this node, and
+//! has held an id as high as this node's, means that the node was removed.
+//! From then on the member asks for no election ([`Shard::removed`]); the
+//! owner decides what becomes of the node. Believing such a frame can only
+//! make a member stand back, never vote or acknowledge.
+//!
 //! # The write-ahead log
 //!
 //! The shard keeps its log in segment files, numbered in the order they
@@ -223,8 +273,8 @@
 //! The shard does not look into its store. A snapshot of the store is
 //! bytes that the owner writes, keeps, reads and loads; the shard says
 //! when, and what the snapshot stands for ([`SnapshotMeta`]): the entry it
-//! ends at, the members of the group, and the time of the last entry
-//! applied.
+//! ends at, the member table of the group as of that entry, and the time
+//! of the last entry applied.
 //!
 //! * **Loading.** [`Shard::open`] takes the [`SnapshotMeta`] of the
 //!   snapshot the store was loaded from. The applied index and time begin
@@ -297,9 +347,10 @@ use raft::protocompat::PbMessage;
 
 use crate::commit::{ClientError, CommitQueue, Step};
 use crate::entry::{Entry, EntryError, EntryWriter, OpKind};
-use crate::group::{Behind, Committed, Group, Message, Role, StepError};
-use crate::log::{RecoverError, ShardLog};
-use crate::node::{NodeConfig, NodeView, ShardPolicy, ShardStatus};
+use crate::group::{Behind, Committed, ConfChange, ConfError, Group, Message, Role, StepError};
+use crate::log::{KIND_NORMAL, Members, RecoverError, ShardLog};
+use crate::members::{Follow, MemberChange, MemberError, MemberTable, Standing};
+use crate::node::{ANCHOR, NodeConfig, NodeView, ShardPolicy, ShardStatus};
 use crate::peer::{
     Event, FRAME_OVERHEAD, Frame, FrameKind, FrameWriter, Hello, Inbound, InboundError,
     MAX_PAYLOAD_LEN, Mismatch, encode_frame,
@@ -437,8 +488,8 @@ impl ShardConfig {
 pub struct SnapshotMeta {
     /// The last entry whose effect the snapshot holds.
     pub mark: SnapshotMark,
-    /// The members of the shard's group.
-    pub voters: Vec<u64>,
+    /// The members of the shard's group as of that entry.
+    pub members: MemberTable,
     /// The time of the last entry applied that carried one, in
     /// milliseconds since the Unix epoch: the store's time.
     pub now_ms: u64,
@@ -475,8 +526,10 @@ pub enum OpenError {
     /// The log does not fit the snapshot the store was loaded from, or
     /// contradicts itself.
     Recover(RecoverError),
-    /// The snapshot the store was loaded from is of a group with other
-    /// members than this shard is set up with.
+    /// The snapshot the store was loaded from is of a group that this
+    /// node was removed from: its members do not include the node, and
+    /// have held an id as high as the node's. The node's data is of no
+    /// further use.
     Members,
     /// The settings are not usable.
     Settings(raft::Error),
@@ -498,7 +551,11 @@ impl std::fmt::Display for OpenError {
                  {synced_file} was written (files counted from 0 as they were given)"
             ),
             Self::Recover(error) => error.fmt(f),
-            Self::Members => write!(f, "the snapshot is of a group with other members"),
+            Self::Members => write!(
+                f,
+                "the snapshot is of a group that this node is no longer a member of: it was \
+                 removed"
+            ),
             Self::Settings(error) => error.fmt(f),
         }
     }
@@ -692,6 +749,16 @@ pub struct Output<T> {
     /// happen. Not set while the owner holds apply
     /// ([`Shard::hold_apply`]).
     pub more: bool,
+    /// `true` if the members of the group ([`Shard::members`]) are not
+    /// those of the output before: a change was applied, or the store was
+    /// replaced by a snapshot with other members. The owner connects to
+    /// the members it has no connection to.
+    pub members_changed: bool,
+    /// Connections to close once their bytes of `sends` have left: the
+    /// node at the other end is not one this shard talks to any more. It
+    /// was sent the members, from which it learns that. Filled by
+    /// [`Links::route`], which has forgotten these connections.
+    pub closes: Vec<u64>,
 }
 
 impl<T> Default for Output<T> {
@@ -711,6 +778,8 @@ impl<T> Default for Output<T> {
             loads: Vec::new(),
             reads: Vec::new(),
             more: false,
+            members_changed: false,
+            closes: Vec::new(),
         }
     }
 }
@@ -737,6 +806,8 @@ impl<T> Output<T> {
         self.loads.clear();
         self.reads.clear();
         self.more = false;
+        self.members_changed = false;
+        self.closes.clear();
     }
 
     /// `true` if there is nothing to do.
@@ -751,6 +822,8 @@ impl<T> Output<T> {
             && self.loads.is_empty()
             && self.reads.is_empty()
             && !self.more
+            && !self.members_changed
+            && self.closes.is_empty()
     }
 
     /// The bytes of an operation: the `bytes` of a [`Do::Write`] within
@@ -783,7 +856,43 @@ pub enum Fatal {
     /// record for its log, also not for what arrived earlier in the same
     /// iteration.
     Behind(Behind),
+    /// A committed change of the members that took effect in the group
+    /// and does not carry the table it makes. This member would not know
+    /// the addresses, the epoch or the highest id that the others have.
+    Members {
+        /// The index of the entry.
+        index: u64,
+    },
 }
+
+/// Why [`Shard::change_members`] did not take a change. Nothing was added
+/// to the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangeError {
+    /// The shard is not shard 0, where a change of the cluster begins.
+    NotAnchor,
+    /// The shard has not started, has stopped, or does not hold the
+    /// contents of its store.
+    NotRunning,
+    /// The change does not fit the members.
+    Members(MemberError),
+    /// The group did not take it: this member does not lead, or an earlier
+    /// change is not applied yet.
+    Group(ConfError),
+}
+
+impl std::fmt::Display for ChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAnchor => write!(f, "a change of the members begins in shard 0"),
+            Self::NotRunning => write!(f, "the shard is not running"),
+            Self::Members(error) => error.fmt(f),
+            Self::Group(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ChangeError {}
 
 impl std::fmt::Display for Fatal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -793,6 +902,11 @@ impl std::fmt::Display for Fatal {
                 "the committed log entry {index} cannot be applied: {error}"
             ),
             Self::Behind(behind) => behind.fmt(f),
+            Self::Members { index } => write!(
+                f,
+                "the committed log entry {index} changes the members and does not say what \
+                 they are afterwards"
+            ),
         }
     }
 }
@@ -843,6 +957,20 @@ pub struct Stats {
     /// Writes that were refused because too much of the log is not
     /// applied ([`ShardConfig::max_backlog`]).
     pub writes_shed: u64,
+    /// Changes of the members that were applied and took effect.
+    pub changes_applied: u64,
+    /// Committed entries that would change the members and changed
+    /// nothing, because they did not fit the members.
+    pub changes_ignored: u64,
+    /// Changes this member proposed in its group to follow shard 0.
+    pub changes_followed: u64,
+    /// Times this member, leading its group, found its members more than
+    /// one change away from those of shard 0
+    /// ([`Shard::members_diverged`]).
+    pub members_diverged: u64,
+    /// Times this member was told that its node was removed
+    /// ([`Shard::removed`]).
+    pub removals_told: u64,
 }
 
 impl Stats {
@@ -866,6 +994,11 @@ impl Stats {
         self.applies_cut += other.applies_cut;
         self.time_entries += other.time_entries;
         self.writes_shed += other.writes_shed;
+        self.changes_applied += other.changes_applied;
+        self.changes_ignored += other.changes_ignored;
+        self.changes_followed += other.changes_followed;
+        self.members_diverged += other.members_diverged;
+        self.removals_told += other.removals_told;
     }
 }
 
@@ -978,17 +1111,15 @@ fn take(bytes: &mut &[u8]) -> Option<u64> {
 
 impl Incoming {
     /// The payload of a [`FrameKind::SnapshotBegin`]: the sender, the
-    /// index and the term the snapshot ends at, its time, its length, the
-    /// number of members (each 8 bytes, little-endian) and the members.
+    /// index and the term the snapshot ends at, its time, its length (each
+    /// 8 bytes, little-endian) and the member table
+    /// ([`MemberTable::encode`]).
     fn encode_begin(from: u64, meta: &SnapshotMeta, len: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(48 + 8 * meta.voters.len());
+        let mut out = Vec::with_capacity(64 + 32 * meta.members.members().len());
         for value in [from, meta.mark.index, meta.mark.term, meta.now_ms, len] {
             put(&mut out, value);
         }
-        put(&mut out, meta.voters.len() as u64);
-        for voter in &meta.voters {
-            put(&mut out, *voter);
-        }
+        meta.members.encode(&mut out);
         out
     }
 
@@ -1020,14 +1151,10 @@ impl Incoming {
         match kind {
             FrameKind::SnapshotBegin => {
                 let (term, now_ms, len) = (take(bytes)?, take(bytes)?, take(bytes)?);
-                let count = take(bytes)?;
-                if count.checked_mul(8) != Some(bytes.len() as u64) {
-                    return None;
-                }
-                let voters = (0..count).map(|_| take(bytes)).collect::<Option<_>>()?;
+                let members = MemberTable::decode(bytes)?;
                 let meta = SnapshotMeta {
                     mark: SnapshotMark { index, term },
-                    voters,
+                    members,
                     now_ms,
                 };
                 Some(Self::Begin { from, meta, len })
@@ -1049,15 +1176,6 @@ impl Incoming {
             _ => None,
         }
     }
-}
-
-fn same_members(a: &[u64], b: &[u64]) -> bool {
-    let sorted = |members: &[u64]| {
-        let mut members = members.to_vec();
-        members.sort_unstable();
-        members
-    };
-    sorted(a) == sorted(b)
 }
 
 /// One replicated shard on one node; see the [module](self).
@@ -1153,6 +1271,22 @@ pub struct Shard<T> {
     /// Frames of snapshots that leave with the next output.
     outbox: Vec<(u64, Vec<u8>)>,
 
+    /// The members of the group as of the last entry applied, and how
+    /// often they were set: what a connection compares to know whether it
+    /// has sent them.
+    table: MemberTable,
+    table_version: u64,
+    /// The members were set since the last output.
+    table_changed: bool,
+    /// As shard 0: the members were set since they were published to the
+    /// other shards of the node.
+    unpublished: bool,
+    /// This node was removed from the group.
+    removed: bool,
+    /// As the leader: the members are more than one change away from
+    /// those of shard 0.
+    diverged: bool,
+
     failed: Option<Fatal>,
     /// The owner reported that the log file failed.
     stopped: bool,
@@ -1185,7 +1319,13 @@ impl<T> Shard<T> {
             "a chunk of a snapshot has 1 to {MAX_SNAPSHOT_CHUNK_LEN} bytes"
         );
         assert!(config.apply_entries > 0, "an iteration applies an entry");
-        if base.is_some_and(|base| !same_members(&base.voters, &config.node.voters)) {
+        // The members as of the entry the store was loaded at: those of
+        // the snapshot, or those the group began with.
+        let table = base.map_or(&config.node.members, |base| &base.members);
+        let table = table.clone();
+        // A node that joins and has not been added yet is not named
+        // either; its id is above every id the members have held.
+        if table.standing(config.node.id) == Standing::Removed {
             return Err(OpenError::Members);
         }
         let durable = base.filter(|base| base.mark.index > 0).cloned();
@@ -1336,8 +1476,7 @@ impl<T> Shard<T> {
                 (RecordWriter::new(seed), seed, 0, start)
             }
         };
-        let log =
-            ShardLog::recover(&config.node.voters, state, mark).map_err(OpenError::Recover)?;
+        let log = ShardLog::recover_with(table.ids(), state, mark).map_err(OpenError::Recover)?;
         // A snapshot that the entries of the files do not lead up to was
         // kept when the member went down, before the log said so. The log
         // goes on behind the snapshot, and says so now.
@@ -1402,6 +1541,12 @@ impl<T> Shard<T> {
             loads: Vec::new(),
             transfers: Vec::new(),
             outbox: Vec::new(),
+            table,
+            table_version: 1,
+            table_changed: false,
+            unpublished: true,
+            removed: false,
+            diverged: false,
             failed: None,
             stopped: false,
             stats: Stats::default(),
@@ -1422,6 +1567,130 @@ impl<T> Shard<T> {
     /// This node's member of the shard's group.
     pub fn group(&self) -> &Group {
         &self.group
+    }
+
+    /// The members of the shard's group as of the last entry applied:
+    /// those of the snapshot the store was loaded from, and the changes
+    /// applied since. Empty on a node that joins and has not been told.
+    pub fn members(&self) -> &MemberTable {
+        &self.table
+    }
+
+    /// A number that is another one whenever [`members`](Self::members)
+    /// were set, also to what they were; never 0.
+    pub fn members_version(&self) -> u64 {
+        self.table_version
+    }
+
+    /// `true` once this node is known to have been removed from the
+    /// shard's group: the member applied the entry that removed it, or
+    /// another node's members said so (see [the module](self#members)).
+    /// The member asks for no election any more. Not kept over a restart;
+    /// it is found out again.
+    pub fn removed(&self) -> bool {
+        self.removed
+    }
+
+    /// `true` while this member leads its group and finds the group's
+    /// members more than one change away from those shard 0 has applied
+    /// on this node. It proposes nothing then: no one change mends it.
+    pub fn members_diverged(&self) -> bool {
+        self.diverged
+    }
+
+    /// Proposes a change of the members of the cluster, on shard 0, whose
+    /// group is where such a change begins: the other shards of every node
+    /// follow once this group has applied it (see
+    /// [the module](self#members)). Returns the index the entry will have
+    /// if it is committed; the change has taken effect in this group when
+    /// [`members`](Self::members) are one epoch on, and in the cluster
+    /// when every shard has them.
+    ///
+    /// Only the member that leads takes a change, and only one at a time
+    /// ([`Group::propose_conf`]). Whether the cluster can afford the
+    /// change (a removal that leaves too few voters that answer, a
+    /// promotion of a learner that is far behind) is for the owner to
+    /// decide before it asks; so is not to ask while a shard of the node
+    /// has not caught up with the change before.
+    pub fn change_members(&mut self, change: &MemberChange) -> Result<u64, ChangeError> {
+        if self.config.shard != ANCHOR {
+            return Err(ChangeError::NotAnchor);
+        }
+        self.propose_change(change)
+    }
+
+    /// Proposes `change` in the group, with the table it makes.
+    fn propose_change(&mut self, change: &MemberChange) -> Result<u64, ChangeError> {
+        if !self.started || self.stopped || self.failed.is_some() || self.empty {
+            return Err(ChangeError::NotRunning);
+        }
+        let next = self.table.change(change).map_err(ChangeError::Members)?;
+        let change = ConfChange {
+            step: change.step(),
+            id: change.id(),
+            context: next.to_bytes(),
+        };
+        self.group.propose_conf(&change).map_err(ChangeError::Group)
+    }
+
+    /// Sets the members of the group.
+    fn set_members(&mut self, table: MemberTable) {
+        if table.standing(self.config.node.id) == Standing::Removed {
+            self.removed = true;
+        }
+        self.table = table;
+        self.table_version += 1;
+        self.table_changed = true;
+        self.unpublished = true;
+    }
+
+    /// Another node's members of this group arrived.
+    fn told_members(&mut self, theirs: &MemberTable) {
+        let later = theirs.epoch() > self.table.epoch();
+        let removed = theirs.standing(self.config.node.id) == Standing::Removed;
+        if later && removed && !self.removed {
+            self.removed = true;
+            self.stats.removals_told += 1;
+        }
+    }
+
+    /// As the leader of a shard other than shard 0, proposes the change
+    /// that brings the group's members to those shard 0 has applied on
+    /// this node, if one change does.
+    fn follow_anchor(&mut self) {
+        if self.config.shard == ANCHOR {
+            return;
+        }
+        if self.group.role() != Role::Leader {
+            self.diverged = false;
+            return;
+        }
+        // A leader that has not applied what it held when it was elected,
+        // or the change before, has members that are behind its own log.
+        // The group would take no change from it, and what it would
+        // propose could be in its log already.
+        if self.group.conf_pending() {
+            return;
+        }
+        let Some(anchor) = self.policy.anchor_members() else {
+            return;
+        };
+        match self.table.follow(anchor) {
+            Follow::Nothing => self.diverged = false,
+            Follow::Change(change) => {
+                self.diverged = false;
+                // Not taken while the change before is not applied, or
+                // before this member has applied an entry of its term:
+                // the next tick asks again.
+                if self.propose_change(&change).is_ok() {
+                    self.stats.changes_followed += 1;
+                }
+            }
+            Follow::Diverged => {
+                self.stats.members_diverged += u64::from(!self.diverged);
+                self.diverged = true;
+            }
+        }
     }
 
     /// `false` until the sync of [`Start`] has been reported.
@@ -1547,7 +1816,7 @@ impl<T> Shard<T> {
         }
         let meta = SnapshotMeta {
             mark,
-            voters: self.config.node.voters.clone(),
+            members: self.table.clone(),
             now_ms: self.applied_stamp,
         };
         self.taking = Some(meta.clone());
@@ -1696,17 +1965,29 @@ impl<T> Shard<T> {
             return;
         }
         self.age_undecided();
-        if !self.empty {
+        if self.config.shard == ANCHOR && std::mem::take(&mut self.unpublished) {
+            view.publish_members(&self.table);
+        }
+        if !self.empty && !self.removed {
             self.group.tick();
             if self.policy.tick(&mut self.group, view).is_some() {
                 self.stats.policy_actions += 1;
             }
+            self.follow_anchor();
             return;
         }
         // A member without the contents of its shard is in no state to
-        // lead.
+        // lead, and one that was removed has no say in who does.
         self.group.tick_behind();
         self.policy.publish(&self.group, view);
+        if !self.empty {
+            // Removed, and it may lead still: the others have stopped
+            // listening, or its own removal is not applied here yet. If
+            // shard 0 has it, this member proposes it like any other
+            // change.
+            self.follow_anchor();
+            return;
+        }
         let patience = 2 * self.config.node.election_ticks;
         let overdue = match &mut self.install {
             // The owner is busy with it.
@@ -1787,6 +2068,13 @@ impl<T> Shard<T> {
         }
         if group != self.config.shard {
             self.stats.frames_refused += 1;
+            return;
+        }
+        if kind == FrameKind::Members {
+            match MemberTable::decode(payload) {
+                Some(theirs) => self.told_members(&theirs),
+                None => self.stats.frames_refused += 1,
+            }
             return;
         }
         if kind != FrameKind::Message {
@@ -2091,6 +2379,7 @@ impl<T> Shard<T> {
             self.stats.applies_cut += u64::from(out.more);
         }
         out.loads.append(&mut self.loads);
+        out.members_changed = std::mem::take(&mut self.table_changed);
         self.take_rejected();
         out.rejected.append(&mut self.refused);
         Ok(())
@@ -2193,6 +2482,7 @@ impl<T> Shard<T> {
         let before = std::mem::take(&mut self.segments);
         self.removals
             .push_back(((self.segment, self.wal_len), before));
+        self.set_members(meta.members.clone());
         self.durable = Some(meta);
         self.stats.loads_done += 1;
     }
@@ -2254,10 +2544,14 @@ impl<T> Shard<T> {
                         index: metadata.index,
                         term: metadata.term,
                     };
+                    // The members the protocol will count with are those
+                    // the snapshot was announced with.
+                    let members = Members::from_conf_state(metadata.get_conf_state());
                     match &mut self.install {
                         Some(install)
                             if install.from == message.from
                                 && install.meta.mark == mark
+                                && install.meta.members.ids() == members
                                 && install.stage != Loading::Receiving =>
                         {
                             install.idle = 0;
@@ -2285,12 +2579,13 @@ impl<T> Shard<T> {
         } else {
             mark.index > commit && self.group.log().term(mark.index) != Some(mark.term)
         };
-        // A snapshot that is being loaded is not given up for another.
+        // A snapshot that is being loaded is not given up for another,
+        // and the protocol goes on only from one that names this member.
         let fits = self.group.role() == Role::Follower
             && self.applying.is_none()
             && !self.loading_whole()
             && mark.index > 0
-            && same_members(&meta.voters, &self.config.node.voters);
+            && meta.members.contains(self.config.node.id);
         if !(useful && fits) {
             self.stats.snapshots_declined += 1;
             return;
@@ -2339,7 +2634,7 @@ impl<T> Shard<T> {
         }
         let meta = SnapshotMeta {
             mark: self.applied,
-            voters: self.config.node.voters.clone(),
+            members: self.table.clone(),
             now_ms: self.applied_stamp,
         };
         self.taking = Some(meta.clone());
@@ -2375,7 +2670,7 @@ impl<T> Shard<T> {
         (log.first_index()..=log.last_index())
             .rev()
             .filter_map(|index| log.entry(index))
-            .filter(|entry| !entry.data.is_empty())
+            .filter(|entry| !entry.data.is_empty() && entry.kind == KIND_NORMAL)
             .find_map(|entry| Entry::parse(&entry.data).ok())
             .map_or(0, |entry| entry.now_ms())
     }
@@ -2604,6 +2899,25 @@ impl<T> Shard<T> {
         true
     }
 
+    /// Applies the committed entry `index`, a change of the members: the
+    /// group counts with the new members, and the shard has their table.
+    fn apply_change(&mut self, index: u64) -> Result<(), Fatal> {
+        match self.group.apply_conf_change(index) {
+            Ok(applied) => {
+                // The table the entry carries, which names the members
+                // the group has made of the step.
+                let table = MemberTable::decode(&applied.change.context)
+                    .filter(|table| table.ids() == applied.members)
+                    .ok_or(Fatal::Members { index })?;
+                self.set_members(table);
+                self.stats.changes_applied += 1;
+            }
+            // The entry changed nothing, on any member.
+            Err(_) => self.stats.changes_ignored += 1,
+        }
+        Ok(())
+    }
+
     /// Hands out committed entries until none is left, the queue holds
     /// the next operation back, the owner holds apply, or this iteration
     /// has handed out as many as one may. Returns `false` if nothing was
@@ -2648,8 +2962,12 @@ impl<T> Shard<T> {
                     self.apply_bytes += committed.data.len();
                     let mut ops = Vec::new();
                     let mut now_ms = self.applied_stamp;
-                    // The entry a leader begins its term with is empty.
-                    if !committed.data.is_empty() {
+                    if self.group.log().is_conf(index) {
+                        // Nothing for the store, and no time: the entry
+                        // changes who the members are, from here on.
+                        self.apply_change(index)?;
+                    } else if !committed.data.is_empty() {
+                        // The entry a leader begins its term with is empty.
                         let data = &committed.data;
                         let parsed = Entry::parse(data).map_err(|error| Fatal::Entry {
                             index: committed.index,
@@ -2743,6 +3061,8 @@ impl<T> std::fmt::Debug for Shard<T> {
                 &self.durable.as_ref().map(|meta| meta.mark.index),
             )
             .field("empty", &self.empty)
+            .field("members", &format_args!("{}", self.table))
+            .field("removed", &self.removed)
             .field("commit_to", &self.commit_to)
             .field("apply_held", &self.apply_held)
             .field(
@@ -2779,6 +3099,15 @@ impl std::error::Error for LinkError {}
 
 /// One connection between this shard and the same shard of another node:
 /// the handshake in both directions and the frames that arrive.
+///
+/// Whether the node at the other end is one to talk to follows from the
+/// members of the shard's group ([`Standing`]): a member is, and so is a
+/// node with an id above every id the members have held, which another
+/// group or a later change may have added. A node that was removed is
+/// not: what it sends is dropped ([`Link::refused`]), and the owner of
+/// the connection sends it the members and closes ([`Links::route`]).
+/// With no members, on a node that joins, every node of the cluster is
+/// taken.
 #[derive(Debug)]
 pub struct Link {
     ours: Hello,
@@ -2787,6 +3116,10 @@ pub struct Link {
     theirs: Option<Hello>,
     greeted: bool,
     failed: Option<LinkError>,
+    /// The version of the shard's members that was sent last
+    /// ([`Shard::members_version`]); 0 if none was.
+    told: u64,
+    refused: bool,
 }
 
 impl Link {
@@ -2801,6 +3134,8 @@ impl Link {
             theirs: None,
             greeted: false,
             failed: None,
+            told: 0,
+            refused: false,
         }
     }
 
@@ -2825,6 +3160,28 @@ impl Link {
         self.theirs
     }
 
+    /// `true` once the node at the other end has turned out to be one
+    /// that was removed from the group. Its frames are not given out.
+    pub fn refused(&self) -> bool {
+        self.refused
+    }
+
+    /// Appends the members of the shard's group to `out` as a frame
+    /// ([`FrameKind::Members`]), if they are not the ones this connection
+    /// sent last; `version` tells ([`Shard::members_version`]). To be
+    /// called behind [`greet`](Self::greet).
+    pub fn tell(&mut self, out: &mut Vec<u8>, group: u32, version: u64, members: &MemberTable) {
+        if self.told == version {
+            return;
+        }
+        self.told = version;
+        let frame = FrameWriter::begin(out, FrameKind::Members, group);
+        members.encode(out);
+        frame
+            .finish(out)
+            .expect("a member table is shorter than a frame");
+    }
+
     /// Adds bytes received on the connection, in pieces of any size.
     pub fn push(&mut self, bytes: &[u8]) {
         self.inbound.push(bytes);
@@ -2837,12 +3194,18 @@ impl Link {
     }
 
     /// The next frame the other node sent, or `None` if it has not arrived
-    /// completely. The handshake is taken and checked on the way.
+    /// completely. The handshake is taken and checked on the way, and the
+    /// node that sent it is looked up in `members`, those of the shard's
+    /// group as they are now: from a node that was removed, no frame is
+    /// given out, now or later.
     ///
     /// An error is final: the connection must be closed.
-    pub fn next_frame(&mut self) -> Result<Option<Frame<'_>>, LinkError> {
+    pub fn next_frame(&mut self, members: &MemberTable) -> Result<Option<Frame<'_>>, LinkError> {
         if let Some(error) = self.failed {
             return Err(error);
+        }
+        if self.refused {
+            return Ok(None);
         }
         if self.theirs.is_none() {
             let theirs = match self.inbound.next_event() {
@@ -2855,6 +3218,15 @@ impl Link {
                 return Err(self.fail(LinkError::Mismatch(mismatch)));
             }
             self.theirs = Some(theirs);
+        }
+        if self
+            .theirs
+            .is_some_and(|theirs| members.standing(theirs.node) == Standing::Removed)
+        {
+            // What it sent stays where it is: nothing is read from the
+            // connection again.
+            self.refused = true;
+            return Ok(None);
         }
         match self.inbound.next_event() {
             Ok(Some(Event::Frame(frame))) => Ok(Some(frame)),
@@ -2939,7 +3311,8 @@ impl Links {
     }
 
     /// Bytes arrived on a connection. The frames that are complete are
-    /// handed to `shard`.
+    /// handed to `shard`, unless the node that sent them was removed from
+    /// the shard's group; see [`Link`].
     ///
     /// After an error the connection is closed here, and the owner closes
     /// its end.
@@ -2955,9 +3328,13 @@ impl Links {
             .position(|(number, _)| *number == connection)
             .ok_or(LinkError::Closed)?;
         let link = &mut self.links[at].1;
+        if link.refused() {
+            // Nothing more is kept of what such a node sends.
+            return Ok(());
+        }
         link.push(bytes);
         loop {
-            match link.next_frame() {
+            match link.next_frame(&shard.table) {
                 Ok(Some(frame)) => shard.frame(frame.kind, frame.group, frame.payload),
                 Ok(None) => return Ok(()),
                 Err(error) => {
@@ -2968,19 +3345,36 @@ impl Links {
         }
     }
 
-    /// Turns the frames of `out` into bytes per connection
-    /// ([`Output::sends`]): the handshake of every connection that has not
-    /// sent it, and the frames for a node on the newest connection to that
-    /// node. Frames for a node without a connection are dropped; the
-    /// protocol sends again what matters.
-    pub fn route<T>(&mut self, out: &mut Output<T>) {
-        for (connection, link) in &mut self.links {
-            if !link.greeted {
-                let mut bytes = Vec::new();
-                link.greet(&mut bytes);
+    /// Turns the frames of `out`, an output of `shard`, into bytes per
+    /// connection ([`Output::sends`]):
+    ///
+    /// * the handshake of every connection that has not sent it;
+    /// * the members of the shard's group ([`FrameKind::Members`]) on
+    ///   every connection that has not sent them as they are now: behind
+    ///   the handshake, and again after every change;
+    /// * the frames for a node on the newest connection to that node.
+    ///   Frames for a node without a connection are dropped; the protocol
+    ///   sends again what matters.
+    ///
+    /// A connection to a node that was removed from the group is named in
+    /// [`Output::closes`] and forgotten here, with the members as the last
+    /// thing sent on it.
+    pub fn route<T>(&mut self, out: &mut Output<T>, shard: &Shard<T>) {
+        let (group, version, members) = (shard.shard(), shard.table_version, &shard.table);
+        self.links.retain_mut(|(connection, link)| {
+            let mut bytes = Vec::new();
+            link.greet(&mut bytes);
+            link.tell(&mut bytes, group, version, members);
+            if !bytes.is_empty() {
                 out.sends.push((*connection, bytes));
             }
-        }
+            let removed = |node: u64| members.standing(node) == Standing::Removed;
+            let close = link.peer().is_some_and(removed);
+            if close {
+                out.closes.push(*connection);
+            }
+            !close
+        });
         for (node, frames) in out.frames.drain(..) {
             let newest = self
                 .links
@@ -3067,6 +3461,18 @@ impl<T> NodeShards<T> {
         }
     }
 
+    /// The tick interval has passed, for one shard.
+    pub fn tick_shard(&mut self, shard: u32) {
+        self.shards[shard as usize].0.tick(&self.view);
+    }
+
+    /// Says on which connections the frames of an output of a shard go;
+    /// see [`Links::route`].
+    pub fn route(&mut self, shard: u32, out: &mut Output<T>) {
+        let (shard, links) = &mut self.shards[shard as usize];
+        links.route(out, shard);
+    }
+
     /// Bytes arrived on a connection of a shard; see [`Links::received`].
     pub fn received(&mut self, shard: u32, connection: u64, bytes: &[u8]) -> Result<(), LinkError> {
         let (shard, links) = &mut self.shards[shard as usize];
@@ -3085,7 +3491,7 @@ impl<T> NodeShards<T> {
     pub fn finish(&mut self, shard: u32, now_ms: u64, out: &mut Output<T>) -> Result<(), Fatal> {
         let (shard, links) = &mut self.shards[shard as usize];
         let result = shard.finish(now_ms, out);
-        links.route(out);
+        links.route(out, shard);
         result
     }
 }

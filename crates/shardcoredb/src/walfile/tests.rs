@@ -13,6 +13,7 @@ use std::os::unix::fs::MetadataExt;
 use io_uring::IoUring;
 use shardcoredb_replication::entry::Entry;
 use shardcoredb_replication::group::silent;
+use shardcoredb_replication::members::MemberTable;
 use shardcoredb_replication::node::{NodeConfig, NodeView, ShardStatus};
 use shardcoredb_replication::shard::{Do, Links, Refusal, Shard, ShardConfig, SnapshotMeta};
 use shardcoredb_replication::wal::{
@@ -302,7 +303,7 @@ fn settings(id: u64, voters: &[u64]) -> ShardConfig {
 fn meta(index: u64) -> Option<SnapshotMeta> {
     (index > 0).then(|| SnapshotMeta {
         mark: SnapshotMark { index, term: 1 },
-        voters: vec![1],
+        members: MemberTable::from_ids(&[1], &[]),
         now_ms: 0,
     })
 }
@@ -1729,7 +1730,7 @@ impl Node {
             self.shard.wal_failed();
         }
         self.shard.finish(self.now_ms, &mut self.out).unwrap();
-        self.links.route(&mut self.out);
+        self.links.route(&mut self.out, &self.shard);
         busy |= !self.out.is_empty();
         let taken = self.disk.wal.output(&self.out, true);
         assert_eq!(taken.is_err(), self.disk.wal.failed().is_some());
