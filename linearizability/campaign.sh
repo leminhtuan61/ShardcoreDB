@@ -43,7 +43,14 @@
 #   lost-data         a node started again without its data, and on an
 #                     older copy of it: it must refuse, or stop, and the
 #                     others go on
-#   all               every nemesis the test has
+#   all               every nemesis the test has but the change of members
+#   membership        the members change: nodes are added, promoted, removed
+#                     and replaced after losing their data (README.md)
+#   membership-kill   the same while nodes and the leader node are killed
+#   membership-partition  the same under partitions, also of the leader
+#   membership-snapshot   the same with nodes killed and cut off and every
+#                     shard cutting its log after every 16 KiB, so that a
+#                     node that is added is sent a snapshot
 #
 # Options after `--` go to every run, e.g. `-- -seed 42 -rate 0`, and what
 # follows a second `--` goes to every node, e.g. `-- -rate 0 -- --wal-sync never`; see
@@ -51,8 +58,9 @@
 # threads, workload, result and counts, among them how many operations had
 # their connection closed by the server, how many snapshots were written,
 # sent to another node and taken in, how many starts without data were
-# refused and how many nodes stopped on an older copy, and for how long the test program
-# itself stood still. The directory of a run that did not pass is kept as
+# refused and how many nodes stopped on an older copy, how many members were
+# added, promoted and removed and how many removed nodes had ended by
+# themselves, and for how long the test program itself stood still. The directory of a run that did not pass is kept as
 # <out>/run-<number>/ with the history, the output of the test and the logs
 # of the nodes; that of a run that passed is removed.
 #
@@ -88,7 +96,7 @@ while [[ $# -gt 0 ]]; do
     -hold) hold="$2"; shift 2 ;;
     -short) mix=all runs=4 duration=15s; shift ;;
     --) shift; break ;;
-    -h|--help) sed -n '2,72p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,80p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "campaign.sh: unknown option $1 (see -h)" >&2; exit 2 ;;
   esac
 done
@@ -108,6 +116,11 @@ case "$mix" in
             mix_options=(-fault-for 2s) mix_server=(--raft-snapshot-bytes 16384) ;;
   lost-data) nemesis=restart-empty,restart-stale ;;
   all) nemesis=partition,partition-leader,partition-flap,delay,kill,kill-leader,kill-majority,pause,pause-leader,clock-skew,restart-empty,restart-stale ;;
+  membership) nemesis=membership ;;
+  membership-kill) nemesis=membership,kill,kill-leader ;;
+  membership-partition) nemesis=membership,partition,partition-leader ;;
+  membership-snapshot) nemesis=membership,kill,partition-isolate
+                       mix_options=(-fault-for 2s) mix_server=(--raft-snapshot-bytes 16384) ;;
   *) nemesis="$mix" ;;
 esac
 out="${out:-$here/results/campaign/${mix//,/+}}"
@@ -147,7 +160,12 @@ done
 IFS=, read -r -a thread_list <<<"$threads"
 IFS=, read -r -a workload_list <<<"$workloads"
 table="$out/runs.tsv"
-[[ -s "$table" ]] || printf 'run\tmix\tseed\tthreads\tworkload\tduration\tresult\toperations\tok\trefused\tunknown\tfaults\tclosed\tsnapshots\tsent\ttaken_in\trefused_starts\tstopped_on_copy\tstood_still\tdetail\n' >"$table"
+header=$'run\tmix\tseed\tthreads\tworkload\tduration\tresult\toperations\tok\trefused\tunknown\tfaults\tclosed\tsnapshots\tsent\ttaken_in\trefused_starts\tstopped_on_copy\tadded\tpromoted\tremoved\tremoved_ended\tstood_still\tdetail'
+[[ -s "$table" ]] || printf '%s\n' "$header" >"$table"
+if [[ "$(head -n 1 "$table")" != "$header" ]]; then
+  echo "campaign.sh: $table has other columns than this version writes; give another directory with -out" >&2
+  exit 2
+fi
 
 passed=0 failed=0 broken=0 void=0
 for ((run = first; run < first + runs; run++)); do
@@ -171,6 +189,8 @@ for ((run = first; run < first + runs; run++)); do
     closed="$(sed -n -E 's/^([0-9]+) of the operations without a reply had their connection closed.*/\1/p' "$dir/output.txt")"
     snapshots="$(sed -n -E 's/^([0-9]+) snapshots written and logs cut, ([0-9]+) snapshots sent to nodes behind the logs, ([0-9]+) taken in.*/\1\t\2\t\3/p' "$dir/output.txt")"
     lost="$(sed -n -E 's/^([0-9]+) starts on an emptied data directory refused, ([0-9]+) nodes started on an older copy.*/\1\t\2/p' "$dir/output.txt")"
+    members="$(sed -n -E 's/^([0-9]+) members added, ([0-9]+) promoted, ([0-9]+) removed .*/\1\t\2\t\3/p' "$dir/output.txt")"
+    ended="$(sed -n -E 's/^[0-9]+ nodes were removed: ([0-9]+) ended by themselves.*/\1/p' "$dir/output.txt")"
     still="$(sed -n -E 's/^the test program stood still for ([^ ]+) in all.*/\1/p' "$dir/output.txt")"
     case "$status" in
       0) result=PASS detail= ;;
@@ -185,8 +205,9 @@ for ((run = first; run < first + runs; run++)); do
       *) result=ERROR
          detail="$(grep -m 1 -E '^error' "$dir/output.txt" || tail -n 1 "$dir/output.txt")" ;;
     esac
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$run" "$mix" "${seed:--}" "$node_threads" "$workload" \
-      "$duration" "$result" "${counts:-$'-\t-\t-\t-\t-'}" "${closed:--}" "${snapshots:-$'-\t-\t-'}" "${lost:-$'0\t0'}" "${still:-0}" "$detail" >>"$table"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$run" "$mix" "${seed:--}" "$node_threads" "$workload" \
+      "$duration" "$result" "${counts:-$'-\t-\t-\t-\t-'}" "${closed:--}" "${snapshots:-$'-\t-\t-'}" "${lost:-$'0\t0'}" \
+      "${members:-$'0\t0\t0'}" "${ended:-0}" "${still:-0}" "$detail" >>"$table"
     echo "run $run: $result  seed ${seed:--}, $node_threads threads, $workload${detail:+: $detail}"
     # The data directories of the nodes are large and say nothing that the
     # nodes' own output does not.

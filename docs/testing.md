@@ -368,6 +368,20 @@ the file to its wall clock (`crates/shardcoredb/tests/test_clock.rs`).
 
 `make check-linux` runs the short campaign.
 
+The test program stands between the nodes: every node is started with the same `--peers`,
+which name ports of the test program, and with `--peer-listen` for the port it listens
+on itself. The test program reads from the handshake which node has dialled.
+
+The test program also has a nemesis that changes the members of the cluster during a run
+(`membership`: nodes added with `MEMBER ADD` and started with `--cluster-state join`,
+promoted, removed, the leader among them, and replaced under a new number after they
+lost their data), alone and while nodes are killed, stopped and cut off, with the mixes
+`membership`, `membership-kill`, `membership-partition` and `membership-snapshot` of
+`campaign.sh`. Besides the history it checks that the members agree on who they are
+afterwards and that a node that was removed has ended or refuses. So far these have run
+against the test program's own stand-in for the server only, which has the commands; they
+are not part of the short campaign.
+
 ### What the campaigns have found
 
 Two campaigns ran three nodes on one arm64 machine in the development container, with a

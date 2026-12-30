@@ -113,12 +113,12 @@ func main() {
 
 // checkFile checks a history that an earlier run wrote.
 func checkFile(o options) int {
-	info, ops, _, err := readHistory(o.check)
+	info, ops, faults, err := readHistory(o.check)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return exitError
 	}
-	check := checkOptions{timeout: o.checkTimeout, clockBound: time.Duration(info.ClockBoundMs) * time.Millisecond}
+	check := checkOptions{timeout: o.checkTimeout, clockBound: time.Duration(info.ClockBoundMs) * time.Millisecond, removed: removals(faults)}
 	if o.clockBound > 0 {
 		check.clockBound = o.clockBound
 	}
@@ -169,6 +169,9 @@ func run(o options) int {
 	stalls := watchStalls(history)
 	targets := faultTargets{
 		nodes:           servers.Nodes(),
+		set:             servers.Nodes,
+		cluster:         servers,
+		history:         history,
 		network:         servers.network,
 		rng:             rand.New(rand.NewSource(o.seed ^ 0x6e656d65)),
 		note:            func(nemesis, detail string) { history.AddFault(nemesis, "step", detail, nil) },
@@ -185,6 +188,18 @@ func run(o options) int {
 		fmt.Fprintln(os.Stderr, "error: starting the server:", err)
 		return exitError
 	}
+	// The nodes must talk to each other in a way the test's network can
+	// read; if they do not, nothing below means what it says.
+	unusable := func() bool {
+		if servers.network == nil {
+			return false
+		}
+		err := servers.network.Unusable()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+		}
+		return err != nil
+	}
 
 	info := RunInfo{
 		Seed: o.seed, Workload: o.workload, Clients: o.clients, Readers: o.readers, Keys: o.keys,
@@ -196,11 +211,14 @@ func run(o options) int {
 	if o.clockBound == 0 {
 		o.clockBound = 500 * time.Millisecond
 	}
+	// Whether the members of the cluster change during the run.
+	membership := false
 	for _, nemesis := range nemeses {
 		info.Nemeses = append(info.Nemeses, nemesis.Name())
 		if nemesis.Name() == "clock-skew" && o.clockBound == 500*time.Millisecond {
 			o.clockBound += 2 * o.clockSkew
 		}
+		membership = membership || nemesis.Name() == "membership"
 	}
 	info.ClockBoundMs = o.clockBound.Milliseconds()
 	// The seed fixes which operations each client issues and which faults
@@ -222,7 +240,7 @@ func run(o options) int {
 	if o.rate > 0 {
 		think = time.Duration(float64(time.Second) / o.rate)
 	}
-	load := newWorkload(o.workload, servers.Addrs(), o.keys, history, o.opTimeout, think)
+	load := newWorkload(o.workload, servers.Endpoints, o.keys, history, o.opTimeout, think)
 	// A cluster needs a moment to agree on who serves clients. In a single
 	// server a reply to PING, which the start waited for, says it all.
 	serving := func() error {
@@ -234,6 +252,9 @@ func run(o options) int {
 	if o.nodes > 1 {
 		if err := serving(); err != nil {
 			fmt.Fprintln(os.Stderr, "error: starting the cluster:", err)
+			if unusable() {
+				return exitError
+			}
 			if stalls.Stop() > 0 {
 				return exitVoid
 			}
@@ -243,7 +264,7 @@ func run(o options) int {
 
 	var counters *counterWatch
 	if o.nodes > 1 {
-		counters = watchCounters(servers.Addrs())
+		counters = watchCounters(servers.Endpoints)
 	}
 
 	clientsCtx, stopClients := context.WithCancel(context.Background())
@@ -254,6 +275,21 @@ func run(o options) int {
 			defer clients.Done()
 			load.runClient(clientsCtx, seed, i >= o.clients)
 		}(o.seed + int64(i) + 1)
+	}
+
+	if membership {
+		// The nodes that are removed are asked for reads until the end.
+		clients.Add(1)
+		go func() {
+			defer clients.Done()
+			load.probeRemoved(clientsCtx, o.seed^0x70726f62, func() []endpoint {
+				var removed []endpoint
+				for id := range servers.Removed() {
+					removed = append(removed, endpoint{id, servers.node(id).addr})
+				}
+				return removed
+			})
+		}()
 	}
 
 	// The faults run for the given time and end healed. The clients go on
@@ -274,7 +310,17 @@ func run(o options) int {
 	if faultErr == nil && !load.finalReads(time.Now().Add(o.recovery)) {
 		faultErr = fmt.Errorf("%w: the keys could not be read within %v of the clients stopping", errNoProgress, o.recovery)
 	}
-	// A server that ended by itself has failed, whatever the history says.
+	// After a run that changed the members, the members agree on who they
+	// are, and the nodes that were removed have ended or refuse.
+	removedEnded, removedRunning := 0, 0
+	if membership && faultErr == nil {
+		faultErr = checkMembers(servers, time.Now().Add(o.recovery))
+	}
+	if membership && faultErr == nil {
+		removedEnded, removedRunning, faultErr = checkRemovedNodes(servers, load)
+	}
+	// A server that ended by itself has failed, whatever the history says,
+	// unless it was removed from the cluster.
 	if gone := servers.Gone(); gone != nil && !errors.Is(faultErr, errNodeGone) {
 		faultErr = gone
 	}
@@ -313,6 +359,14 @@ func run(o options) int {
 	if refusedStarts+stoppedOnCopy > 0 {
 		fmt.Printf("%d starts on an emptied data directory refused, %d nodes started on an older copy of their data stopped by themselves\n", refusedStarts, stoppedOnCopy)
 	}
+	for _, nemesis := range nemeses {
+		if summary, ok := nemesis.(interface{ Summary() string }); ok {
+			fmt.Println(summary.Summary())
+		}
+	}
+	if membership {
+		fmt.Printf("%d nodes were removed: %d ended by themselves, %d still ran at the end\n", len(servers.Removed()), removedEnded, removedRunning)
+	}
 	if stalled > 0 {
 		fmt.Printf("the test program stood still for %v in all during the run\n", stalled.Round(time.Millisecond))
 	}
@@ -323,6 +377,9 @@ func run(o options) int {
 	}
 	fmt.Println("history:", historyPath)
 
+	if unusable() {
+		return exitError
+	}
 	if faultErr != nil {
 		if errors.Is(faultErr, errNoProgress) && stalled > 0 {
 			// Bounds on how long the servers may take mean nothing in a
@@ -330,7 +387,7 @@ func run(o options) int {
 			fmt.Fprintln(os.Stderr, "VOID:", faultErr)
 			return exitVoid
 		}
-		if errors.Is(faultErr, errNoProgress) || errors.Is(faultErr, errNodeGone) || errors.Is(faultErr, errSafeguard) {
+		if errors.Is(faultErr, errNoProgress) || errors.Is(faultErr, errNodeGone) || errors.Is(faultErr, errSafeguard) || errors.Is(faultErr, errMembership) {
 			fmt.Fprintln(os.Stderr, "FAIL:", faultErr)
 			return exitViolation
 		}
@@ -341,7 +398,7 @@ func run(o options) int {
 		fmt.Fprintln(os.Stderr, "error: no operation was answered, so nothing was tested")
 		return exitError
 	}
-	check := checkOptions{timeout: o.checkTimeout, clockBound: o.clockBound}
+	check := checkOptions{timeout: o.checkTimeout, clockBound: o.clockBound, removed: servers.Removed()}
 	return report(ops, check, filepath.Join(o.out, "violation.html"))
 }
 

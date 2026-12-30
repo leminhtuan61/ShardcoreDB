@@ -98,17 +98,29 @@ to get going again: `-recovery 15s`.
   the options after `--`. The default is
 
   ```
-  --port {port} --node-id {id} --peers {peers} --cluster-id {cluster} --data-dir {data} --threads {threads} --cluster-state {state}
+  --port {port} --node-id {id} --peers {peers} --peer-listen {listen} --cluster-id {cluster} --data-dir {data} --threads {threads} --cluster-state {state}
   ```
 
   `{threads}` is `-node-threads` (default 2), `{cluster}` is `-cluster-id` (default 1),
-  `{state}` is `new` at a node's first start and `existing` at every later one, and
-  `{peers}` lists every node as `<id>=127.0.0.1:<port>`, where the port is the first of a
-  range of `-node-threads` consecutive ports.
-- **Network.** In a node's `{peers}`, only its own entry is its real peer port. The entries
-  of the others are ports of the test program, which forwards every connection to the same
-  port offset of the real node. Every pair of nodes therefore talks through the test
-  program, which can disturb each direction of each pair on its own, without root:
+  `{state}` is `new` at the first start of a node the cluster begins with, `join` at the
+  first start of a node that is added later, and `existing` at every later start.
+  `{peers}` lists every member as `<id>=127.0.0.1:<port>`, where the port is the first of a
+  range of `-node-threads` consecutive ports, and `{listen}` is `127.0.0.1:<port>` with
+  the first of the ports the node itself listens on for its peers.
+- **Network.** Every node has one address for its peers in `{peers}`, the same on every
+  node, and none of them is a port of a node: they are ports of the test program, which
+  forwards every connection to the same port offset of the node, where the node listens
+  because `--peer-listen` says so. The test program reads from the first 64 bytes of a
+  connection, the handshake of the server's peer protocol, which node has dialled (the
+  magic number, the version, and the node's number in bytes 32 to 40), and passes them
+  on unchanged. A handshake with another magic number or version ends the run with
+  status 2: the test could not tell whose connection it is. For a server that has no
+  `--peer-listen` and listens on its own entry of `--peers`, `-node-args` can use
+  `{own-peers}` in the place of `{peers}`: the same list with the node's own entry
+  naming the port it listens on.
+
+  Every pair of nodes therefore talks through the test program, which can disturb each
+  direction of each pair on its own, without root:
 
   | Action | Effect on the traffic from one node to another |
   |---|---|
@@ -117,6 +129,10 @@ to get going again: `-recovery 15s`.
   | delay | Everything arrives late by at least a given time |
   | heal | Ends all three |
 
+- **Members.** With the `membership` nemesis ([below](#changing-the-members)) the nodes of
+  the cluster change during a run. Clients, faults, the wait for the cluster to serve and
+  the final reads go by the members of the moment; a node that was removed keeps its
+  directory, and its number is not used again.
 - **Clients.** One node serves clients at a time. A client starts at a random node; a node
   that answers `-READONLY` sends it on to the next one, and a node that answers `-TRYAGAIN`
   makes it wait and ask again. Both replies are definite: the command had no effect, the
@@ -168,6 +184,7 @@ to get going again: `-recovery 15s`.
 | `clock-skew` | The wall clock of one node (the leader node half of the time) is stepped to a random distance of up to `-clock-skew` (default 3 s) from the real time, forwards or backwards, and one time in four back to it. The step stays when the fault ends, so that clocks are apart while other faults change the leader, and a node keeps its offset across a restart. Only steps: a clock that runs fast or slow is not modelled |
 | `restart-empty` | `SIGKILL` of one node, its data directory emptied, and a start as for a node that has run before (`--cluster-state existing`). The node has forgotten what it acknowledged and whom it voted for: the start must be refused, which the test takes from the process ending by itself within `-recovery`, and one of the other nodes must say within `-recovery` that it serves every shard. The fault ends with the directory put back and the node started on it. A node that stays up fails the run (3 nodes or more) |
 | `restart-stale` | A node that does not lead is killed, its data directory copied, and the node started again. At the end of the fault it is killed once more and started on the copy: the leader counts on entries that the node no longer holds, and the node must stop by itself within `-recovery` when it hears from the leader. Clients go on meanwhile, so a read answered from the copy or a vote given from it shows in the history. Then the directory of the moment before is put back and the node started on it. The node is started on the copy only if one node has led every shard in the same terms since before the copy, and the node has executed entries beyond what it had committed half a second after it was ready again; otherwise the fault stays the kill and restart it began with. The history says which it was, how long the node took to stop, and the last line it wrote (3 nodes or more) |
+| `membership` | The members of the cluster change, one step for every fault: a node is added, promoted, removed, or replaced after it lost its data ([below](#changing-the-members)) (3 nodes or more) |
 | `none` | No faults |
 
 All but `pause` and `kill` need a cluster. The two `restart-` faults read the shard lines
@@ -184,7 +201,72 @@ status 1 and names the keys. The default run, with pauses only, must pass.
 A nemesis is anything with `Inject` and `Heal` (`nemesis.go`). The kills and pauses act on
 a `Node`, which is a child process (`node.go`); the partitions and `delay` act on the
 `Network` between the nodes (`proxy.go`); `clock-skew` writes a node's offset file; the
-`restart-` faults move a node's data directory aside and back.
+`restart-` faults move a node's data directory aside and back; `membership` sends the
+server's `MEMBER` commands and starts and ends nodes (`member.go`).
+
+## Changing the members
+
+The `membership` nemesis changes who the members of the cluster are while the clients
+run, with the commands an operator has:
+
+| Command | Reply |
+|---|---|
+| `MEMBER LIST` | Any node, from what it has applied: a line `epoch=5 highest_id=4 leader=2`, then one per member, `id=4 addr=127.0.0.1:7030 role=learner shards=2/2 connected=1 behind=0` |
+| `MEMBER ADD id host:port` | `+OK` once the node is a learner in every shard |
+| `MEMBER PROMOTE id` | `+OK` once the node is a voter in every shard; `-ERR ... is not caught up ...` while it is behind |
+| `MEMBER REMOVE id` | `+OK` once the node is in no shard's table; `-ERR ... would leave N voters of which M answers ...` if the cluster could not go on; `-TRYAGAIN` from the leader that is to remove itself, which hands leadership over first |
+
+A node that does not lead answers `-READONLY`, and `-TRYAGAIN` is also the answer while
+another change is under way. A command that is sent again after it was done answers
+`+OK`. A number is never used twice: a node that was removed stays removed, and a node
+that comes back without its data comes back under a new number.
+
+Every fault of the nemesis is one step, which follows from where the cluster stands and
+from the seed:
+
+| The cluster has | Step |
+|---|---|
+| a learner | It is promoted, once the leader lists it as a learner in every shard and connected; one time in eight it is removed instead |
+| a voter more than at the start | A voter is removed: the leader one time in three, otherwise one that does not lead |
+| a voter less than at the start | A node with the next number is added with `MEMBER ADD` and started on an empty directory with `--cluster-state join`; one time in four it is started first and added then |
+| the voters of the start | One of: a node is added (30 in 100); a voter that does not lead is removed (20); the leader is removed (15); a voter loses its data (20): it is ended with `SIGKILL`, its data directory emptied, and the node removed, so that the steps above replace it under a new number; a removal is asked for that must be refused (7): with one of three voters ended for longer than `-election-timeout`, taking out another would leave two voters of which one answers; a node that was removed is started again (8), on its directory as it was left or, if that was emptied, with `--cluster-state join` under its old number |
+
+So a run moves between one voter less and one voter more than it began with, and a
+removal that the test expects to be done always leaves voters of which a majority runs.
+
+One command in five goes to a node that does not lead first, and one in five is sent
+once more after it was answered `+OK`, which must answer `+OK` again. When the run has
+`kill`, `pause` or `partition` nemeses as well (`-nemesis membership,kill,partition`),
+they take turns with the steps above, and one command in three is sent while a node,
+the leader half of the time, is ended and started again, stopped for longer than
+`-election-timeout`, or cut off from the others for that long. Such a command may get no
+reply, or one of the refusals that pass (`-READONLY`, `-TRYAGAIN`, a learner that is not
+caught up, voters of which too few answer at the moment): it is sent again, to the node
+that leads then, until it is answered `+OK`, for up to `-recovery` after the other fault
+has ended. Any other refusal fails the run, and so does `+OK` for the removal that had to
+be refused.
+
+What is checked beyond the history:
+
+- **The members agree.** After the last fault, every member must list the same members
+  with the same roles, each in every one of its shards, under the same epoch, and these
+  must be the members that the acknowledged commands make. The test waits for that for
+  up to `-recovery`.
+- **A removed node does not serve.** From the first time its removal is sent, a node may
+  end by itself, which is not counted as a server that ended. From the moment the removal
+  is acknowledged, every node that was removed is asked for a read a few times a second
+  until the end of the run. Any reply but an error to a command sent after that moment
+  fails the run, whatever it says (`checks.go`); the reads are part of the history, so a
+  value that is out of date fails the linearizability check as well. At the end a
+  removed node has ended, or it runs and refuses.
+- **The network is the test's.** Every node must list every member at the address the
+  test handed out. A node that has another address for a member would reach it around
+  the test program, and the run ends with status 2.
+
+The output of a run says how many members were added, promoted and removed, how many
+commands were sent again, and how many of the removed nodes had ended by themselves.
+In the history a removal that was acknowledged is a `step` with the node in `removed`,
+which is what `-check` goes by when it checks the file again.
 
 ## Campaigns
 
@@ -213,7 +295,14 @@ make -C linearizability campaign-linux CAMPAIGN_ARGS="-mix clock-skew"   # in th
 | `clock-skew` | `clock-skew`, `kill-leader`, `pause-leader`, `partition-leader` |
 | `snapshot` | `kill`, `kill-leader`, `partition-isolate`, `partition-leader`, with faults of 2 s (`-fault-for 2s`) and every node started with `--raft-snapshot-bytes 16384`: every shard snapshots and cuts its log many times a second, so a node that was down or cut off is behind the logs of the others and has to be sent a snapshot |
 | `lost-data` | `restart-empty`, `restart-stale` |
-| `all` (the default) | every nemesis above but the single partition shapes |
+| `all` (the default) | every nemesis above but the single partition shapes and `membership` |
+| `membership` | `membership` |
+| `membership-kill` | `membership`, `kill`, `kill-leader` |
+| `membership-partition` | `membership`, `partition`, `partition-leader` |
+| `membership-snapshot` | `membership`, `kill`, `partition-isolate`, with faults of 2 s and `--raft-snapshot-bytes 16384`: the log of every shard is cut all the time, so a node that is added cannot be caught up from the logs and is sent a snapshot |
+
+The four `membership` mixes need a server that has the `MEMBER` commands and
+`--cluster-state join`. They are not part of `all` nor of the short campaign.
 
 Any other value is taken as a list of nemeses. Run number *n* has the *n*-th of `-threads`
 (default `1,2,4`) and the *n*-th of `-workloads` (default
@@ -223,8 +312,9 @@ every run, and what follows a second `--` is added to the options of every node.
 
 Every run gets a line in `results/campaign/<mix>/runs.tsv` (`-out` sets the directory): its
 number, seed, threads, workload, result, counts of operations (among them those whose
-connection the server closed), faults, snapshots, starts without data that were refused and nodes that stopped on an older copy, for how long the test program stood
-still, and for a failure the first thing the check reported. The directory of a run that
+connection the server closed), faults, snapshots, starts without data that were refused
+and nodes that stopped on an older copy, members added, promoted and removed and removed
+nodes that had ended by themselves, for how long the test program stood still, and for a failure the first thing the check reported. The directory of a run that
 did not pass is kept next to the table as `run-<number>/`, with the history, the output of
 the test and the logs of the nodes. The exit status is 0 if every run passed, 1 if a run
 failed, 2 if a run could not do its work.
@@ -296,8 +386,8 @@ output says if that accepts it: that a key with a time to live may go away at an
 
 ## Tests
 
-`make -C linearizability test` takes about two and a half minutes and needs neither the
-server nor Linux.
+`make -C linearizability test` takes about four minutes and needs neither the server nor
+Linux.
 
 - **The checker** (`model_test.go`, `checks_test.go`) is fed histories written by hand,
   among them ones that are not linearizable (a stale read, an acknowledged write that is
@@ -310,7 +400,8 @@ server nor Linux.
 - **The network** (`proxy_test.go`): every port leads to the right node; a cut holds
   traffic back in its direction only and delivers it after the heal; a drop closes
   connections and refuses new ones; a delay holds every byte for its time, and jitter makes
-  the times differ.
+  the times differ; the node that dials is read from the handshake, and a handshake of
+  another version makes the network unusable.
 - **Cluster runs** (`cluster_test.go`) go against a stand-in for the replicated server
   (`fake_test.go`), which the test binary runs as real processes: it takes the options
   above, answers `-READONLY` and `-TRYAGAIN` like a node that is not the leader, and
@@ -330,6 +421,22 @@ server nor Linux.
     fixed sequence of steps (cut the leader off, write, wait for a new leader, read)
     produces a history that the checker must reject, and the same steps against the safe
     stand-in produce one that it must accept.
+- **Changes of the members** (`member_test.go`). The stand-in has the `MEMBER` commands:
+  its table of members is part of the state it replicates, one member changes at a time,
+  a learner neither votes nor counts, a node started with `--cluster-state join` takes
+  the table it is sent, and a node that was removed ends when it is told.
+  - A fixed sequence of commands gets every reply and refusal of the table above from it,
+    in the server's words.
+  - With its safeguards in place it must pass whole runs under `membership` alone and
+    together with `kill`, `partition` and `pause`.
+  - It has two more unsafe modes. A node that was removed goes on and answers reads, and
+    a leader removes itself without handing over: the read from the removed leader after
+    a write to its successor must be rejected, by the linearizability check and by the
+    check for replies of removed nodes. And nodes that keep the members they started
+    with: the comparison of the members after a node was added must fail. The same steps
+    against the safe stand-in pass.
+  - The stand-in's log is its whole state, so it has no snapshots and no learner that is
+    far behind: `membership-snapshot` says something against the real server only.
 
 ## The history file
 
@@ -348,8 +455,10 @@ run on the test program's monotonic clock.
 `op` is `get`, `set`, `setnx`, `setpx` (with `ttl_ms`), `incr`, `del`, `mget`, `mset` or
 `mdel` (a `DEL` of several keys). `node` is the node the command was sent to, which is the
 one that answered if there is a reply. A fault has an `inject` and a `heal`, and a `step`
-for what it does in between: every partition of `partition-flap`, and what became of the
-node that `restart-stale` started on the copy. A `step` of the nemesis `stall` is not a
+for what it does in between: every partition of `partition-flap`, what became of the
+node that `restart-stale` started on the copy, and a removal of a member that was
+acknowledged, which has the node's number in `removed`. The `inject` of `membership`
+says which commands were sent to which nodes and what each of them answered. A `step` of the nemesis `stall` is not a
 fault of the test: it says that the test program itself stood still for that long.
 
 Replies are written as `nil` (no value), `$text` (a value), `+text` (a status), `:number`
@@ -362,7 +471,13 @@ blanks.
   threads each, on one machine over loopback. With the server's default a shard snapshots
   after 64 MiB of log, which a run of a minute does not write: only the `snapshot` mix has
   nodes caught up by a snapshot instead of the logs of the others.
-- One fault at a time, except that a stepped clock stays stepped.
+- One fault at a time, except that a stepped clock stays stepped, and that a command of
+  `membership` can be under way while a node is ended, stopped or cut off.
+- The `membership` mixes have not run against the real server: it does not have the
+  commands yet. What is tested so far is the test program, against its stand-in. One
+  member changes at a time, a cluster of three moves between two and four voters, and at
+  most one node is a learner. Whether a removed node voted or was counted after its
+  removal is not observed directly, only through the history.
 - `restart-stale` starts a node on the copy only under the leader that it had acknowledged
   later entries to. After a change of leader no node remembers how far the log of another
   went, an older copy is taken for the directory itself, and the server's documentation
