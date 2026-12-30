@@ -188,7 +188,24 @@ Options:
         args.extend(["--cluster-id", "7", "--data-dir", data.to_str().unwrap()]);
         args.extend(["--peers", PEERS]);
         args.extend(more);
-        run(&args)
+        // The node before this one has ended, and the kernel may not have
+        // let go of its peer ports yet: what its threads had under way on
+        // them is given up a moment after the process is gone. A start
+        // that finds them taken is tried again.
+        let deadline = Instant::now() + IO_TIMEOUT;
+        loop {
+            let exit = run(&args);
+            let taken = exit.code == Some(1)
+                && ["127.0.0.1:7000:", "127.0.0.1:7001:"].iter().any(|port| {
+                    exit.stderr
+                        .contains(&format!("cannot listen for the other nodes on {port}"))
+                })
+                && exit.stderr.contains("Address already in use");
+            if !taken || Instant::now() > deadline {
+                return exit;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// The command line was refused when it was read.
