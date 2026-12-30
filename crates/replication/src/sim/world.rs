@@ -106,8 +106,12 @@ impl Default for Workload {
 /// started with ([`Node::Config`]).
 #[derive(Clone, Debug)]
 pub struct Config<C> {
-    /// Number of nodes.
+    /// Number of nodes the group begins with.
     pub nodes: usize,
+    /// Number of nodes in reserve: they have empty disks and are down
+    /// until a test starts them ([`World::enlist`]), to join the group.
+    /// They come after the others: the nodes `nodes..nodes + spares`.
+    pub spares: usize,
     /// The settings of the nodes.
     pub node: C,
     /// The interval of a node's timer on its monotonic clock, in
@@ -138,6 +142,7 @@ impl<C> Config<C> {
     pub fn new(nodes: usize, node: C) -> Self {
         Self {
             nodes,
+            spares: 0,
             node,
             tick_ms: 100,
             net: NetConfig::reliable(),
@@ -252,6 +257,13 @@ struct Slot<N> {
     /// earlier run of it are told apart.
     incarnation: u64,
     stalled_until: Micros,
+    /// The node is not there: in reserve, or its disk was emptied. It
+    /// stays down until it is enlisted.
+    absent: bool,
+    /// How the node is started on an empty disk; see [`Boot::join`].
+    join: bool,
+    /// How often the disk was emptied.
+    wipes: u64,
 }
 
 /// A simulated group of nodes; see the [module](self).
@@ -299,8 +311,9 @@ impl<N: Node> World<N> {
         assert!(config.nodes > 0, "a group has at least one node");
         assert!(config.tick_ms > 0, "the tick interval is not zero");
         let mut rng = Rng::new(seed);
-        let slots = (0..config.nodes)
-            .map(|_| {
+        let founders = config.nodes;
+        let slots = (0..config.nodes + config.spares)
+            .map(|node| {
                 let skew = i64::from(config.clock_skew_ppm);
                 let offset = i64::from(config.wall_offset_ms);
                 let rate = rng.between(0, 2 * skew as u64) as i64 - skew;
@@ -311,12 +324,15 @@ impl<N: Node> World<N> {
                     clock: NodeClock::new(rate, wall),
                     incarnation: 0,
                     stalled_until: 0,
+                    absent: node >= founders,
+                    join: node >= founders,
+                    wipes: 0,
                 }
             })
             .collect();
         let mut world = Self {
-            net: Net::new(config.nodes, config.net),
-            checker: Checker::new(config.nodes),
+            net: Net::new(config.nodes + config.spares, config.net),
+            checker: Checker::new(config.nodes + config.spares),
             config,
             rng,
             now: 0,
@@ -331,7 +347,7 @@ impl<N: Node> World<N> {
             client_log: Vec::new(),
             watcher: None,
         };
-        for node in 0..world.slots.len() {
+        for node in 0..founders {
             world
                 .boot(node)
                 .expect("a group that has just started violates nothing");
@@ -354,9 +370,28 @@ impl<N: Node> World<N> {
         self.now
     }
 
-    /// Number of nodes, up or down.
+    /// Number of nodes, up or down, with those in reserve.
     pub fn nodes(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Number of nodes the group began with: the nodes before those in
+    /// reserve.
+    pub fn founders(&self) -> usize {
+        self.config.nodes
+    }
+
+    /// `true` if the node is not there: it is in reserve, or its disk was
+    /// emptied, and it was not [enlisted](Self::enlist) since. Such a node
+    /// is down, and neither [`restart`](Self::restart) nor the nemesis
+    /// starts it.
+    pub fn is_absent(&self, node: NodeId) -> bool {
+        self.slots[node].absent
+    }
+
+    /// How often the disk of the node was emptied ([`wipe`](Self::wipe)).
+    pub fn wipes(&self, node: NodeId) -> u64 {
+        self.slots[node].wipes
     }
 
     /// A node, unless it is down.
@@ -582,6 +617,14 @@ impl<N: Node> World<N> {
         self.checker.converged_up(&replicas)
     }
 
+    /// Checks that the nodes `members`, all of them up, are at rest and
+    /// in agreement, whatever the other nodes are; see
+    /// [`Checker::converged_among`].
+    pub fn check_converged_among(&self, members: &[NodeId]) -> Result<(), Violation> {
+        let replicas: Vec<Option<&N>> = self.slots.iter().map(|slot| slot.node.as_ref()).collect();
+        self.checker.converged_among(&replicas, members)
+    }
+
     // ---- faults and requests a test makes itself ----
 
     /// Takes a node down. Nothing happens if it is down already.
@@ -599,12 +642,64 @@ impl<N: Node> World<N> {
     }
 
     /// Starts a node that is down from what its disk holds. Nothing
-    /// happens if it is up.
+    /// happens if it is up, or [absent](Self::is_absent).
     pub fn restart(&mut self, node: NodeId) -> Result<(), Violation> {
-        if self.slots[node].node.is_some() {
+        let slot = &self.slots[node];
+        if slot.node.is_some() || slot.absent {
             return Ok(());
         }
         self.boot(node)
+    }
+
+    /// Starts a node that was [absent](Self::is_absent): one in reserve,
+    /// for the first time, or one whose disk was emptied. From now on it
+    /// is a node like the others, which goes down and is started again.
+    /// With `join` it starts as a node does that joins a group
+    /// ([`Boot::join`]), without as one of the nodes the group began with.
+    pub fn enlist(&mut self, node: NodeId, join: bool) -> Result<(), Violation> {
+        trace!(self, "n{node} enlist join {join}");
+        let slot = &mut self.slots[node];
+        slot.absent = false;
+        slot.join = join;
+        self.restart(node)
+    }
+
+    /// The node loses its disk: it goes down, as with the power, and what
+    /// its disk held is gone. The node is [absent](Self::is_absent) from
+    /// then on; a test decides whether the machine comes back, as another
+    /// node or as this one ([`enlist`](Self::enlist)).
+    pub fn wipe(&mut self, node: NodeId) {
+        self.crash(node, Crash::Power);
+        trace!(self, "n{node} wipe");
+        let slot = &mut self.slots[node];
+        slot.disk = Disk::new(slot.disk.config());
+        slot.incarnation += 1;
+        slot.absent = true;
+        slot.wipes += 1;
+        self.checker.restarted(node);
+    }
+
+    /// Lets something from outside act on a node that is up, as an
+    /// operator does with a command: `act` is given the node, what its
+    /// clocks show and an [`Output`], and what the node asks for there is
+    /// carried out and checked as after an input. `what` goes into the
+    /// trace. Returns what `act` returns, or `None` if the node is down.
+    pub fn operate<T>(
+        &mut self,
+        node: NodeId,
+        what: &str,
+        act: impl FnOnce(&mut N, super::Now, &mut Output<N::Message>) -> T,
+    ) -> Result<Option<T>, Violation> {
+        let slot = &mut self.slots[node];
+        let now = slot.clock.now(self.now);
+        let Some(target) = slot.node.as_mut() else {
+            return Ok(None);
+        };
+        let mut out = Output::new();
+        let done = act(target, now, &mut out);
+        trace!(self, "n{node} operate {what}");
+        self.flush(node, out)?;
+        Ok(Some(done))
     }
 
     /// Splits the network; see [`Net::partition`].
@@ -747,7 +842,10 @@ impl<N: Node> World<N> {
         slot.disk.fail_reads(u32::from(read_fails));
         let boot = Boot {
             id: node,
-            nodes: self.config.nodes,
+            nodes: self.config.nodes + self.config.spares,
+            founders: self.config.nodes,
+            join: slot.join,
+            emptied: slot.wipes > 0,
             seed,
             now: slot.clock.now(self.now),
             disk: &slot.disk,
@@ -881,7 +979,8 @@ impl<N: Node> World<N> {
 
     fn nemesis(&mut self, nemesis: Nemesis) -> Result<(), Violation> {
         let nodes = self.slots.len();
-        let (up, down): (Vec<NodeId>, Vec<NodeId>) = (0..nodes).partition(|&node| self.is_up(node));
+        let there = (0..nodes).filter(|&node| !self.slots[node].absent);
+        let (up, down): (Vec<NodeId>, Vec<NodeId>) = there.partition(|&node| self.is_up(node));
         let any = self.rng.index(nodes);
         let other = (any + 1 + self.rng.index(nodes.saturating_sub(1))) % nodes;
         match self.rng.below(14) {

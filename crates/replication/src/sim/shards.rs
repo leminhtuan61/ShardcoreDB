@@ -60,6 +60,21 @@
 //!   ([`Output::must_sync`](crate::shard::Output::must_sync)) and
 //!   otherwise at some of its ticks. What it acknowledged in between is
 //!   lost with the power, and only then; a vote is not.
+//! * **Members.** A node writes down how it was first started, with the
+//!   members the group began with or to join a group ([`Boot::join`]), in
+//!   a file of its own, and goes by that file at every later start; the
+//!   members of today are in its snapshots and its logs. An operator
+//!   changes them with [`ShardNode::change_members`], which is the part of
+//!   the owner in it: it takes a change on the node that leads shard 0,
+//!   one at a time, and says when every shard of the node has made it. A
+//!   node that every one of its shards finds removed ends
+//!   ([`ShardNodeConfig::leave_ticks`]); until then the groups that have
+//!   not made the removal count it, for [`LEAVE_WAIT_TICKS`] at most. With a connection per packet nobody
+//!   is told the members behind a handshake, so a node that drops the
+//!   packet of a removed node answers with its members. A member that
+//!   asks for no votes and hears nothing calls the others now and then
+//!   ([`KNOCK_TICKS`]), which gets it that answer, or the members behind
+//!   the handshake of a lasting connection.
 //! * **Clients.** A request is an append to a key or a read of a key
 //!   ([`Request`]), and several may arrive together, as a pipeline does.
 //!   Each goes to the shard of its key ([`shard_of`]) as a write or a
@@ -85,12 +100,13 @@ use raft::protocompat::PbMessage;
 
 use crate::commit::ClientError;
 use crate::entry::{Entry, OpKind};
-use crate::group::{Committed, Group, Message, Role, silent};
-use crate::members::MemberTable;
+use crate::group::{Committed, ConfChange, Group, Message, Role, silent};
+use crate::members::{Follow, Member, MemberChange, MemberRole, MemberTable, Standing};
 use crate::node::{NodeConfig, NodeReport};
 use crate::peer::{Frame, FrameKind};
 use crate::shard::{
-    Do, Link, Load, NodeShards, OpenError, Refusal, Shard, ShardConfig, SnapshotMeta, Start, Stats,
+    ChangeError, Do, Fatal, Link, Load, NodeShards, OpenError, Refusal, Shard, ShardConfig,
+    SnapshotMeta, Start, Stats,
 };
 use crate::wal::SnapshotMark;
 
@@ -130,16 +146,82 @@ pub fn snapshot_file(shard: u32, index: u64) -> String {
     format!("snap-{shard}-{index:016}")
 }
 
-/// The settings of a shard of node `id` in a group of `nodes` nodes.
+/// The file a node keeps the members in that it was first started with.
+pub const MEMBERS_FILE: &str = "members";
+
+/// The address of a node, as far as a simulation has addresses: a name
+/// for the machine it runs on.
+pub fn address(node: NodeId) -> String {
+    format!("machine-{node}")
+}
+
+/// The members a group of `founders` nodes begins with: every one of them
+/// votes.
+pub fn founding(founders: usize) -> MemberTable {
+    let member = |node: NodeId| Member {
+        id: node as u64 + 1,
+        role: MemberRole::Voter,
+        address: address(node),
+    };
+    MemberTable::new(0, 0, (0..founders).map(member).collect()).expect("distinct ids")
+}
+
+/// The members a node is first started with, as the bytes of its file: the
+/// table and a checksum of it.
+fn encode_first(members: &MemberTable) -> Vec<u8> {
+    let mut out = members.to_bytes();
+    let checksum = xxh3_64(&out);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out
+}
+
+/// The members the node of this disk was first started with; `None` if
+/// the disk does not say: the node never started, or went down before
+/// the file was whole.
+pub fn first_members(disk: &Disk) -> Option<MemberTable> {
+    let (body, checksum) = disk.read(MEMBERS_FILE)?.split_last_chunk::<8>()?;
+    (xxh3_64(body) == u64::from_le_bytes(*checksum)).then(|| MemberTable::decode(body))?
+}
+
+/// The members a node goes by when its disk does not say how it was
+/// first started: none for a node that joins, and otherwise those the
+/// group began with, and the node itself if it is not one of them.
+fn first_start(id: NodeId, founders: usize, join: bool) -> MemberTable {
+    if join {
+        return MemberTable::default();
+    }
+    let mut members = founding(founders).members().to_vec();
+    if id >= founders {
+        members.push(Member {
+            id: id as u64 + 1,
+            role: MemberRole::Voter,
+            address: address(id),
+        });
+    }
+    MemberTable::new(0, 0, members).expect("distinct ids")
+}
+
+/// A checksum of a store and of the members of its group, once an entry
+/// has made them: those a group begins with are in no entry, and a node
+/// that joins has none before the first change it applies.
+fn digest_of(store: &KvStore, members: &MemberTable) -> u64 {
+    let mut bytes = store.digest().to_le_bytes().to_vec();
+    if members.epoch() > 0 {
+        members.encode(&mut bytes);
+    }
+    xxh3_64(&bytes)
+}
+
+/// The settings of a shard of node `id`, which was first started with
+/// `members`.
 fn settings(
     id: NodeId,
-    nodes: usize,
+    members: &MemberTable,
     seed: u64,
     config: &ShardNodeConfig,
     shard: u32,
 ) -> ShardConfig {
-    let voters: Vec<u64> = (1..=nodes as u64).collect();
-    let mut node = NodeConfig::new(id as u64 + 1, &voters, config.shards);
+    let mut node = NodeConfig::with_members(id as u64 + 1, members.clone(), config.shards);
     node.election_ticks = config.election_ticks;
     node.shard_election_ticks = config.shard_election_ticks;
     node.heartbeat_ticks = config.heartbeat_ticks;
@@ -200,8 +282,9 @@ fn refused(id: NodeId, shard: u32, segments: &[(u64, &[u8])], error: &OpenError)
 /// log, which names the node, the file and where the file does not read.
 /// `None` if every shard opens its log.
 pub fn refusal(id: NodeId, nodes: usize, config: &ShardNodeConfig, disk: &Disk) -> Option<String> {
+    let members = first_members(disk).unwrap_or_else(|| first_start(id, nodes, false));
     (0..config.shards).find_map(|shard| {
-        let settings = settings(id, nodes, 0, config, shard);
+        let settings = settings(id, &members, 0, config, shard);
         // The snapshot the node would load its store from.
         let base = disk
             .files()
@@ -289,11 +372,25 @@ pub const CONNECT_TICKS: u64 = 10;
 /// milliseconds of its clock: longer than an election takes.
 pub const LATE_MS: u64 = 3_000;
 
+/// After how many ticks without a packet for a shard a member that does
+/// not vote calls the other nodes.
+pub const KNOCK_TICKS: u64 = 10;
+
+/// For how many ticks a node whose shard 0 has found that the node was
+/// removed waits for its other shards to find out, before it ends without
+/// them: ten times the shortest election timeout of the default settings.
+pub const LEAVE_WAIT_TICKS: u64 = 100;
+
 /// Most ticks made up for at once after a stall.
 const MAX_TICKS: u64 = 100;
 
 /// The longest a node holds apply, in ticks.
 pub const MAX_HOLD_TICKS: u64 = 8;
+
+/// The longest a node keeps back the frames of a shard for which a
+/// snapshot arrives, in ticks: longer than the shortest election timeout
+/// of the default settings.
+pub const MAX_WAIT_TICKS: u64 = 15;
 
 /// How many entries of nothing but the time a node asks for after the
 /// last operation it applied.
@@ -349,6 +446,12 @@ pub enum Fault {
     /// ([`ShardNodeConfig::lazy_sync`]) does the same with a new term or
     /// vote: it reports them as synced when they are written.
     VoteBeforeSync,
+    /// The node hands a change of the members to shard 0 while another of
+    /// its shards has not made the change before.
+    ChangeBeforeFollowed,
+    /// The node ends when shard 0 finds that it was removed, while another
+    /// of its shards has not made the removal.
+    LeaveBeforeFollowed,
 }
 
 /// How the frames of a shard travel between two nodes.
@@ -409,12 +512,23 @@ pub struct ShardNodeConfig {
     /// tick after which it has applied an operation, for 1 to
     /// [`MAX_HOLD_TICKS`] ticks.
     pub hold_permille: u32,
+    /// The chance in a thousand that a node, at a tick before which
+    /// bytes of a snapshot arrived for a shard, begins to keep back the
+    /// frames of that shard for 1 to [`MAX_WAIT_TICKS`] ticks, as an
+    /// owner does that loads what it has of the snapshot before it takes
+    /// more. It
+    /// says so at every such tick ([`Shard::snapshot_waits`]) and takes
+    /// what arrived meanwhile when the ticks have passed.
+    pub wait_permille: u32,
     /// The node asks for entries of nothing but the time while a shard
     /// has no writes.
     pub time_entries: bool,
     /// The node syncs its log at once only where it must, and otherwise
     /// at every other tick or so ([`ShardConfig::sync_entries`] is off).
     pub lazy_sync: bool,
+    /// For how many ticks a node goes on after its shards have found that
+    /// the node was removed from the cluster, before it ends.
+    pub leave_ticks: u64,
     /// The rule to break.
     pub fault: Fault,
 }
@@ -427,7 +541,8 @@ impl Default for ShardNodeConfig {
     /// 1 GiB (never, in a simulation), snapshots sent 256 bytes at a time,
     /// the bounds of [`ShardConfig::new`] on what is applied and on what
     /// waits to be, apply never held, no entries for the time alone,
-    /// everything synced, and no fault.
+    /// everything synced, a removed node that ends at its next tick, and no
+    /// fault.
     fn default() -> Self {
         Self {
             tick_ms: 100,
@@ -446,8 +561,10 @@ impl Default for ShardNodeConfig {
             apply_bytes: 1 << 20,
             max_backlog: 4096,
             hold_permille: 0,
+            wait_permille: 0,
             time_entries: false,
             lazy_sync: false,
+            leave_ticks: 0,
             fault: Fault::None,
         }
     }
@@ -682,8 +799,17 @@ pub struct Counters {
     pub starts_from_snapshot: u64,
     /// Times a node began to hold apply.
     pub holds_begun: u64,
+    /// Times a node began to keep back the frames of a shard for which a
+    /// snapshot arrived.
+    pub waits_begun: u64,
+    /// Packets that a node kept back and took later.
+    pub packets_kept: u64,
     /// Syncs of a log that was written some time before.
     pub late_syncs: u64,
+    /// Packets of a removed node that were answered with the members.
+    pub removed_answered: u64,
+    /// Times a member that does not vote sent its members to the others.
+    pub knocks: u64,
     /// What the shards counted.
     pub shards: Stats,
 }
@@ -696,7 +822,11 @@ impl Counters {
         self.snapshots_cut += other.snapshots_cut;
         self.starts_from_snapshot += other.starts_from_snapshot;
         self.holds_begun += other.holds_begun;
+        self.waits_begun += other.waits_begun;
+        self.packets_kept += other.packets_kept;
         self.late_syncs += other.late_syncs;
+        self.removed_answered += other.removed_answered;
+        self.knocks += other.knocks;
         self.shards.add(other.shards);
     }
 }
@@ -757,6 +887,11 @@ struct Local {
     /// last synced.
     removed: BTreeSet<String>,
     store: KvStore,
+    /// The members of the group as of the last entry the store holds.
+    table: MemberTable,
+    /// With [`Transport::Datagram`]: for how many ticks no packet for the
+    /// shard was taken.
+    quiet: u64,
     /// The latest snapshot that is kept, as the bytes of its file.
     snapshot: Option<(u64, Vec<u8>)>,
     /// Earlier snapshots that are still being sent to other members:
@@ -778,6 +913,12 @@ struct Local {
     late: VecDeque<(u64, Vec<Committed>, Vec<Do<Ticket>>)>,
     /// Ticks for which apply is still held.
     held: u64,
+    /// Ticks for which the frames of the shard are still kept back, and
+    /// the packets that arrived meanwhile, with the nodes they came from.
+    waiting: u64,
+    kept: Vec<(NodeId, Packet)>,
+    /// Bytes of a snapshot arrived since the last tick.
+    arrived: bool,
     /// An operation was applied since the last tick.
     busy: bool,
     /// Entries of nothing but the time that the node may still ask for.
@@ -808,6 +949,37 @@ pub struct ShardNode {
     /// What this node said about its votes since it started: the shard,
     /// the term, and the member it voted for.
     votes: Vec<(u32, u64, u64)>,
+    /// The disk was emptied after the node had run.
+    emptied: bool,
+    /// Ticks the node still goes on once it knows that it was removed.
+    leave_left: u64,
+    /// Ticks for which shard 0 has known that the node was removed while
+    /// another shard has not.
+    leave_waited: u64,
+}
+
+/// What became of a change of the members that an operator asked a node
+/// for ([`ShardNode::change_members`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// The members are what the change makes them, in every shard of the
+    /// node: nothing is left to do.
+    Done,
+    /// Shard 0 of the node has the change, in its log or applied, and
+    /// other shards of the node have not made it yet. Asking again says
+    /// when they have.
+    Begun,
+    /// The node does not lead shard 0: the change is for the node that
+    /// does.
+    NotLeader,
+    /// A shard of the node has not made the change before this one, or
+    /// the group of shard 0 is not ready to take one. Nothing happened.
+    Busy,
+    /// There is a learner already, which is to be promoted or removed
+    /// first. Nothing happened.
+    Learner(u64),
+    /// The change does not fit the members. Nothing happened.
+    Refused(ChangeError),
 }
 
 /// The tokens of the disk operations on their way, with what their
@@ -862,6 +1034,13 @@ impl ShardNode {
         &self.local[shard as usize].store
     }
 
+    /// A checksum of the store of a shard and of the members of its group
+    /// as of the last entry the store holds.
+    pub fn digest_of(&self, shard: u32) -> u64 {
+        let local = &self.local[shard as usize];
+        digest_of(&local.store, &local.table)
+    }
+
     /// Number of requests that wait in the node's shards.
     pub fn queued(&self) -> usize {
         (0..self.config.shards)
@@ -888,6 +1067,75 @@ impl ShardNode {
             sum.shards.add(self.shards.shard(shard).stats());
         }
         sum
+    }
+
+    /// The id of the node in its groups.
+    pub fn member_id(&self) -> u64 {
+        self.id as u64 + 1
+    }
+
+    /// The members of the group of a shard as this node has applied them.
+    pub fn members_of(&self, shard: u32) -> &MemberTable {
+        self.shards.shard(shard).members()
+    }
+
+    /// Whether this node's member of a shard knows that the node was
+    /// removed from the group.
+    pub fn removed_of(&self, shard: u32) -> bool {
+        self.shards.shard(shard).removed()
+    }
+
+    /// An operator asks for a change of the members of the cluster, or
+    /// asks again what became of one. This is the part of the owner of
+    /// the shards in a change:
+    ///
+    /// * only the node that leads shard 0 takes one;
+    /// * a change that the members of shard 0 already show is not made
+    ///   again; it is done when every shard of the node shows it;
+    /// * a new change is handed to shard 0 only when every shard of the
+    ///   node has the members of shard 0, so that no group is ever asked
+    ///   to make up more than one change;
+    /// * there is one learner at a time.
+    ///
+    /// Asking again is safe at any time and on any node.
+    pub fn change_members(
+        &mut self,
+        now: Now,
+        change: &MemberChange,
+        out: &mut Output<Packet>,
+    ) -> Asked {
+        let anchor = self.shards.shard(0);
+        if !anchor.started() || anchor.group().role() != Role::Leader {
+            return Asked::NotLeader;
+        }
+        let members = anchor.members().clone();
+        let followed = (1..self.config.shards).all(|shard| *self.members_of(shard) == members);
+        let made = match change {
+            MemberChange::Add { id, address } => members
+                .get(*id)
+                .is_some_and(|member| member.address == *address),
+            MemberChange::Promote { id } => members.is_voter(*id),
+            MemberChange::Remove { id } => members.standing(*id) == Standing::Removed,
+        };
+        // With the fault the node does not look at its other shards: a
+        // change is done when shard 0 shows it, and the next may begin.
+        let followed = followed || self.config.fault == Fault::ChangeBeforeFollowed;
+        if made {
+            return if followed { Asked::Done } else { Asked::Begun };
+        }
+        if !followed {
+            return Asked::Busy;
+        }
+        if let (MemberChange::Add { .. }, Some(learner)) = (change, members.learners().first()) {
+            return Asked::Learner(*learner);
+        }
+        let asked = match self.shards.shard_mut(0).change_members(change) {
+            Ok(_) => Asked::Begun,
+            Err(ChangeError::Group(_) | ChangeError::NotRunning) => Asked::Busy,
+            Err(error) => Asked::Refused(error),
+        };
+        self.finish(0, now, &[], out);
+        asked
     }
 
     /// The votes this node has cast since it started, as far as it has
@@ -949,12 +1197,13 @@ impl ShardNode {
         shard: u32,
         files: bool,
         boot: &Boot<'_, ShardNodeConfig>,
+        members: &MemberTable,
         tokens: &mut Tokens,
         counters: &mut Counters,
         out: &mut Output<Packet>,
     ) -> Result<(Shard<Ticket>, Local), String> {
         let config = *boot.config;
-        let settings = settings(boot.id, boot.nodes, boot.seed, &config, shard);
+        let settings = settings(boot.id, members, boot.seed, &config, shard);
 
         // The newest snapshot that reads back is the one the store is
         // loaded from. The others go: a file that does not read is what a
@@ -1047,6 +1296,8 @@ impl ShardNode {
             shift,
             removed: BTreeSet::new(),
             store: KvStore::new(),
+            table: members.clone(),
+            quiet: 0,
             snapshot: None,
             writing: None,
             files: BTreeSet::new(),
@@ -1057,6 +1308,9 @@ impl ShardNode {
             entry_time: None,
             late: VecDeque::new(),
             held: 0,
+            waiting: 0,
+            kept: Vec::new(),
+            arrived: false,
             busy: false,
             time_left: TIME_ENTRIES,
             end: start.end,
@@ -1067,9 +1321,10 @@ impl ShardNode {
             let index = meta.mark.index;
             counters.starts_from_snapshot += 1;
             if shard == config.checked_shard {
-                out.restored(index, store.digest());
+                out.restored(index, digest_of(&store, &meta.members));
             }
             local.store = store;
+            local.table = meta.members;
             local.files.insert(index);
             local.snapshot = Some((index, bytes));
         }
@@ -1146,7 +1401,19 @@ impl ShardNode {
                 self.reconnect(shard, from, connection + 1);
                 break;
             }
+            self.local[shard as usize].quiet = 0;
         }
+    }
+
+    /// Takes a packet of a shard that the node has, and does what follows
+    /// from it.
+    fn receive(&mut self, from: NodeId, message: Packet, now: Now, out: &mut Output<Packet>) {
+        let shard = message.shard;
+        match self.config.transport {
+            Transport::Datagram => self.receive_datagram(from, &message, out),
+            Transport::Stream => self.receive_stream(from, message, out),
+        }
+        self.finish(shard, now, &[], out);
     }
 
     /// Gives up the connections on which a packet has been missing for
@@ -1155,6 +1422,11 @@ impl ShardNode {
     /// nothing of its own accord that would tell it.
     fn age_connections(&mut self, ticks: u64) {
         for shard in 0..self.config.shards {
+            // A node that keeps back what arrives does not read it, and
+            // cannot tell that nothing came.
+            if self.local[shard as usize].waiting > 0 {
+                continue;
+            }
             for peer in 0..self.local[shard as usize].peers.len() {
                 let state = &mut self.local[shard as usize].peers[peer];
                 if state.sent > 0 && state.received == 0 {
@@ -1163,8 +1435,19 @@ impl ShardNode {
                 if !state.early.is_empty() {
                     state.waited += ticks;
                 }
-                if state.waited >= GAP_TICKS || state.silent >= CONNECT_TICKS {
+                let gap = state.waited >= GAP_TICKS;
+                if gap || state.silent >= CONNECT_TICKS {
                     let next = state.connection + 1;
+                    // A node that was removed and does not answer is not
+                    // called again: its connection is made when it calls.
+                    // One whose packets arrive with a gap is: what it
+                    // sends behind the gap is never read otherwise, and
+                    // it is not told that it was removed.
+                    let members = self.shards.shard(shard).members();
+                    if !gap && members.standing(peer as u64 + 1) == Standing::Removed {
+                        state.silent = 0;
+                        continue;
+                    }
                     self.reconnect(shard, peer, next);
                 }
             }
@@ -1174,10 +1457,15 @@ impl ShardNode {
     /// A packet that is a connection of its own. It is taken as a whole
     /// or not at all: a handshake that is accepted, then one or more whole
     /// frames, and nothing behind them.
-    fn receive_datagram(&mut self, packet: &Packet) {
+    ///
+    /// The packet of a node that was removed from the group is not taken.
+    /// A connection would tell such a node the members and end; here the
+    /// node is sent a packet with the members.
+    fn receive_datagram(&mut self, from: NodeId, packet: &Packet, out: &mut Output<Packet>) {
         let shard = self.shards.shard_mut(packet.shard);
         let hello = shard.config().hello();
         let members = shard.members().clone();
+        let version = shard.members_version();
         let bytes = &packet.bytes;
         let mut whole = Link::new(hello, None);
         whole.push(bytes);
@@ -1189,10 +1477,27 @@ impl ShardNode {
                 Err(error) => break Err(error),
             }
         };
+        if read.is_ok() && whole.refused() && shard.started() {
+            let mut bytes = Vec::new();
+            let mut answer = Link::new(hello, Some(from as u64 + 1));
+            answer.greet(&mut bytes);
+            answer.tell(&mut bytes, packet.shard, version, &members);
+            let told = Packet {
+                shard: packet.shard,
+                connection: 0,
+                sequence: 0,
+                kind: PacketKind::Data,
+                bytes,
+            };
+            out.send(from, told);
+            self.counters.removed_answered += 1;
+            return;
+        }
         if read.is_err() || frames == 0 || whole.buffered() > 0 {
             self.counters.packets_refused += 1;
             return;
         }
+        self.local[packet.shard as usize].quiet = 0;
         // Read again as a connection is read: in pieces, here two, cut
         // somewhere that follows from the bytes.
         let cut = (xxh3_64(bytes) % (bytes.len() as u64 + 1)) as usize;
@@ -1251,12 +1556,26 @@ impl ShardNode {
             // that this iteration begins.
             let whole = driver.applied_mark().is_some() || driver.empty() || !driver.started();
             let result = self.shards.shard_mut(shard).finish(now.wall_ms, &mut todo);
-            if let Err(fatal) = result {
-                panic!("node {}, shard {shard}: {fatal}", self.id);
+            match result {
+                Ok(()) => {}
+                // A node that came back on an emptied disk under the id it
+                // had, and is told that it has lost what it acknowledged,
+                // ends, as a server does. Any other node that is told so
+                // has lost what its disk was to keep.
+                Err(fatal @ Fatal::Behind(_)) if self.emptied => {
+                    out.exit_because(format!("node {}, shard {shard}: {fatal}", self.id));
+                    return;
+                }
+                Err(fatal) => panic!("node {}, shard {shard}: {fatal}", self.id),
             }
             self.note_votes(shard, &todo.frames);
             if self.config.transport == Transport::Stream {
                 self.shards.route(shard, &mut todo);
+                // The connections to nodes that were removed are gone;
+                // one is made again when such a node calls.
+                for number in todo.closes.drain(..) {
+                    self.shards.peer_lost(shard, (number >> 32) + 1);
+                }
             }
             // What the shard promises about how much it hands out.
             let applies = |step: &Do<Ticket>| !matches!(step, Do::Read(_) | Do::Snapshot(_));
@@ -1368,7 +1687,8 @@ impl ShardNode {
             // steps below go on from.
             let driver = self.shards.shard_mut(shard);
             if checked && was_empty && !driver.empty() {
-                out.restored(driver.applied().0.index, local.store.digest());
+                let state = digest_of(&local.store, &local.table);
+                out.restored(driver.applied().0.index, state);
             }
 
             // The store and the clients.
@@ -1450,16 +1770,42 @@ impl ShardNode {
                         // carries a time, unless it is the one a leader
                         // began with.
                         let carried = || Some(Entry::parse(&entry.data).ok()?.now_ms());
-                        let time = local.entry_time.take().or_else(carried);
+                        let mut time = local.entry_time.take().or_else(carried);
+                        // A change of the members: the entry carries the
+                        // members it makes, and no time.
+                        if driver.group().log().is_conf(entry.index) {
+                            time = None;
+                            let made = ConfChange::decode(&entry.data)
+                                .and_then(|(change, _)| MemberTable::decode(&change.context))
+                                .filter(|made| {
+                                    local.table.is_empty()
+                                        || matches!(local.table.follow(made), Follow::Change(_))
+                                });
+                            if let Some(made) = made {
+                                local.table = made;
+                            }
+                        }
                         if checked {
                             out.applied(entry.index, EntryId::of(entry.term, &entry.data));
-                            out.applied_state(entry.index, local.store.digest(), time);
+                            let state = digest_of(&local.store, &local.table);
+                            out.applied_state(entry.index, state, time);
                         }
                     }
                     // The snapshot is taken behind the steps, where the
                     // shard is asked what the store then holds.
                     Do::Snapshot(_) => local.snapshot_due = true,
                 }
+            }
+            // What the node took from the entries is what the shard has,
+            // unless the store runs behind the shard or was dropped.
+            let behind = fault == Fault::ReadBeforeApplied || fault == Fault::StepBeforeLoaded;
+            if !behind && !driver.empty() && local.arriving.is_none() {
+                assert_eq!(
+                    &local.table,
+                    driver.members(),
+                    "node {}, shard {shard}: the members the entries make",
+                    self.id
+                );
             }
             if std::mem::take(&mut local.snapshot_due) {
                 match driver.begin_snapshot() {
@@ -1542,6 +1888,7 @@ impl ShardNode {
                         });
                     }
                     Load::Chunk(bytes) => {
+                        local.arrived = true;
                         let arriving = local.arriving.as_mut().expect("a snapshot was begun");
                         arriving.bytes.extend_from_slice(&bytes);
                     }
@@ -1624,6 +1971,68 @@ impl ShardNode {
         }
     }
 
+    /// A member that does not ask for votes (it joins, is a learner, or
+    /// waits for a snapshot) and has taken nothing for a shard for
+    /// [`KNOCK_TICKS`] ticks calls every node that it does not know to be
+    /// removed: it would send nothing by itself, and a node that has
+    /// removed it sends it nothing either. With a connection per packet
+    /// it sends its members and asks for nothing; a node that has removed
+    /// it answers with its own
+    /// ([`receive_datagram`](Self::receive_datagram)). With lasting
+    /// connections it begins the next connection, whose handshake such a
+    /// node answers with its members before it closes.
+    fn knock(&mut self, ticks: u64, out: &mut Output<Packet>) {
+        for shard in 0..self.config.shards {
+            let driver = self.shards.shard(shard);
+            let local = &mut self.local[shard as usize];
+            // A member that votes asks for votes when it hears nothing,
+            // unless it waits for a snapshot: it has dropped its store,
+            // and its group stands still until the snapshot is whole.
+            let asks = driver.group().votes() && !driver.empty();
+            // One that keeps back what arrives does not know that nothing
+            // has come.
+            if !driver.started() || asks || driver.removed() || local.waiting > 0 {
+                local.quiet = 0;
+                continue;
+            }
+            local.quiet += ticks;
+            if local.quiet < KNOCK_TICKS {
+                continue;
+            }
+            local.quiet = 0;
+            self.counters.knocks += 1;
+            let (hello, members) = (driver.config().hello(), driver.members());
+            let known = |peer: &NodeId| members.standing(*peer as u64 + 1) != Standing::Removed;
+            let peers = (0..local.peers.len()).filter(|&peer| peer != self.id);
+            if self.config.transport == Transport::Stream {
+                // A lasting connection that the other end has closed says
+                // nothing here: the next one is begun, and its handshake
+                // gets the answer.
+                let peers: Vec<NodeId> = peers.filter(known).collect();
+                for peer in peers {
+                    let next = self.local[shard as usize].peers[peer].connection + 1;
+                    self.reconnect(shard, peer, next);
+                }
+                continue;
+            }
+            for peer in peers.filter(known) {
+                let node = peer as u64 + 1;
+                let mut bytes = Vec::new();
+                let mut link = Link::new(hello, Some(node));
+                link.greet(&mut bytes);
+                link.tell(&mut bytes, shard, driver.members_version(), members);
+                let packet = Packet {
+                    shard,
+                    connection: 0,
+                    sequence: 0,
+                    kind: PacketKind::Data,
+                    bytes,
+                };
+                out.send(peer, packet);
+            }
+        }
+    }
+
     /// Hands the requests of one arrival to the shards of their keys.
     fn requests(&mut self, now: Now, payload: &[u8], out: &mut Output<Packet>) {
         let requests = Request::decode_all(payload).expect("what a client sends are requests");
@@ -1691,7 +2100,7 @@ impl Replica for ShardNode {
     }
 
     fn state_digest(&self) -> u64 {
-        self.store().digest()
+        self.digest_of(self.config.checked_shard)
     }
 }
 
@@ -1709,15 +2118,36 @@ impl Node for ShardNode {
         let mut tokens = Tokens::default();
         let mut counters = Counters::default();
         let unread = boot.disk.files().any(|name| boot.disk.load(name).is_err());
+        // How the node was first started: as its disk says, and on a disk
+        // that does not say, as it is started now, which is written down
+        // before anything else.
+        let members = first_members(boot.disk).unwrap_or_else(|| {
+            let members = first_start(boot.id, boot.founders, boot.join);
+            out.truncate(NOTHING, MEMBERS_FILE, 0);
+            out.write(NOTHING, MEMBERS_FILE, 0, encode_first(&members));
+            out.sync(NOTHING, MEMBERS_FILE);
+            members
+        });
         let mut refused = None;
         let (shards, local): (Vec<_>, Vec<_>) = (0..config.shards)
             .map(|shard| {
-                let opened = Self::open(shard, true, &boot, &mut tokens, &mut counters, out);
+                let opened = Self::open(
+                    shard,
+                    true,
+                    &boot,
+                    &members,
+                    &mut tokens,
+                    &mut counters,
+                    out,
+                );
                 opened.unwrap_or_else(|error| {
                     refused.get_or_insert(error);
                     // In the place of the shard that is not there, one
                     // that never starts: the node ends before it could.
-                    Self::open(shard, false, &boot, &mut tokens, &mut counters, out)
+                    // It is given no members, which every node can be
+                    // opened with.
+                    let none = MemberTable::default();
+                    Self::open(shard, false, &boot, &none, &mut tokens, &mut counters, out)
                         .expect("a shard without files")
                 })
             })
@@ -1747,6 +2177,9 @@ impl Node for ShardNode {
             counters,
             rng: Rng::new(boot.seed ^ 0x6170_706c_7968_6f6c),
             votes: Vec::new(),
+            emptied: boot.emptied,
+            leave_left: config.leave_ticks,
+            leave_waited: 0,
         };
         if config.transport == Transport::Stream {
             for shard in 0..config.shards {
@@ -1863,6 +2296,7 @@ impl Node for ShardNode {
                         {
                             let index = arriving.meta.mark.index;
                             local.store = store;
+                            local.table = arriving.meta.members.clone();
                             let sending = self.shards.shard(shard).snapshots_sending();
                             Self::keep_snapshot(
                                 local,
@@ -1887,10 +2321,36 @@ impl Node for ShardNode {
                 let passed = now.monotonic_ms.saturating_sub(self.last_tick_ms);
                 let ticks = (passed / self.config.tick_ms).clamp(1, MAX_TICKS);
                 self.last_tick_ms = now.monotonic_ms;
+                // A node that was removed from the cluster ends, once
+                // every one of its shards knows: a group that has not
+                // made the removal still counts the node, and may need
+                // its vote to make it. It does not wait for them for
+                // ever: a shard that was behind when the node went down
+                // may know only members that are gone since, and is then
+                // told by nobody.
+                let left = |shard| self.shards.shard(shard).removed();
+                if left(0) {
+                    let early = self.config.fault == Fault::LeaveBeforeFollowed;
+                    let all = early || (1..self.config.shards).all(left);
+                    if !all {
+                        self.leave_waited += ticks;
+                    }
+                    if all || self.leave_waited >= LEAVE_WAIT_TICKS {
+                        if self.leave_left == 0 {
+                            out.exit_because(format!(
+                                "node {} is no longer a member of the cluster: it was removed",
+                                self.id
+                            ));
+                            return;
+                        }
+                        self.leave_left = self.leave_left.saturating_sub(ticks);
+                    }
+                }
                 for _ in 0..ticks {
                     self.shards.tick();
                 }
                 self.age_connections(ticks);
+                self.knock(ticks, out);
                 let nodes = self.local[0].peers.len() as u64;
                 for shard in 0..self.config.shards {
                     // What a snapshot's frames of the last tick were sent
@@ -1915,6 +2375,28 @@ impl Node for ShardNode {
                         driver.hold_apply();
                         self.counters.holds_begun += 1;
                     }
+                    // The frames of the shard are kept back for a while at
+                    // some of the ticks before which bytes of a snapshot
+                    // arrived: the node has something to load. A node
+                    // that said it waits when nothing has come in would
+                    // keep a snapshot alive that nobody sends any more.
+                    let arrived = std::mem::take(&mut local.arrived);
+                    let taken = if local.waiting > 0 {
+                        driver.snapshot_waits();
+                        local.waiting = local.waiting.saturating_sub(ticks);
+                        local.waiting == 0
+                    } else {
+                        if self.config.wait_permille > 0
+                            && arrived
+                            && local.arriving.is_some()
+                            && self.rng.chance(self.config.wait_permille)
+                        {
+                            local.waiting = self.rng.between(1, MAX_WAIT_TICKS);
+                            driver.snapshot_waits();
+                            self.counters.waits_begun += 1;
+                        }
+                        false
+                    };
                     // The store's time, where no write moves it.
                     let behind = driver.applied_time() + TIME_BEHIND_MS < now.wall_ms;
                     if self.config.time_entries
@@ -1937,6 +2419,12 @@ impl Node for ShardNode {
                         self.counters.late_syncs += 1;
                     }
                     self.finish(shard, now, &[], out);
+                    if taken {
+                        let kept = std::mem::take(&mut self.local[shard as usize].kept);
+                        for (from, message) in kept {
+                            self.receive(from, message, now, out);
+                        }
+                    }
                 }
             }
             Input::Receive { from, message } => {
@@ -1945,11 +2433,13 @@ impl Node for ShardNode {
                     self.counters.packets_refused += 1;
                     return;
                 }
-                match self.config.transport {
-                    Transport::Datagram => self.receive_datagram(&message),
-                    Transport::Stream => self.receive_stream(from, message, out),
+                let local = &mut self.local[shard as usize];
+                if local.waiting > 0 {
+                    local.kept.push((from, message));
+                    self.counters.packets_kept += 1;
+                    return;
                 }
-                self.finish(shard, now, &[], out);
+                self.receive(from, message, now, out);
             }
         }
     }
