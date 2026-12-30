@@ -55,7 +55,7 @@ use std::sync::atomic::{AtomicI64, AtomicU16, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::process::{Server, TempDir, first_start_args, info_text};
+use common::process::{Server, TempDir, first_start_args, info_text, try_info_text};
 use common::script::request;
 use shardcoredb::dispatch::shard_of;
 
@@ -496,15 +496,28 @@ impl Drop for Cluster {
         }
         for node in 1..=self.nodes.len() as u64 {
             let state = match self.nodes[node as usize - 1].as_mut().map(Server::gone) {
-                None => "is down",
-                Some(true) => "ended by itself",
-                Some(false) => "runs",
+                None => "is down".to_owned(),
+                Some(true) => "ended by itself".to_owned(),
+                Some(false) => format!("runs and says:\n{}", self.says(node)),
             };
             eprintln!(
-                "--- node {node} {state}, and wrote last:\n{}",
+                "--- node {node} wrote last:\n{}\n--- node {node} {state}",
                 self.last_words(node)
             );
         }
+    }
+}
+
+impl Cluster {
+    /// What `node`, which runs, says of itself (`INFO replication`), for
+    /// the message of a test that fails. A node that stands still does
+    /// not answer, and is not waited for long.
+    fn says(&self, node: u64) -> String {
+        let said = TcpStream::connect(self.addr(node)).and_then(|mut stream| {
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            try_info_text(&mut stream, "replication")
+        });
+        said.unwrap_or_else(|error| format!("nothing ({error})"))
     }
 }
 
