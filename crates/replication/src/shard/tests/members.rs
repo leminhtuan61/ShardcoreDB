@@ -1093,10 +1093,17 @@ fn a_node_learns_that_it_was_removed_only_from_later_members_without_it() {
         (table(1, 3, &[2, 3]), true),
     ];
     for (theirs, removed) in cases {
+        assert_eq!(shard.removed_by(), None);
         shard.frame(FrameKind::Members, 0, &theirs.to_bytes());
         assert_eq!(shard.removed(), removed, "{theirs}");
     }
     assert_eq!(shard.stats().removals_told, 1);
+    // The members it was told are kept: its own are behind them.
+    assert_eq!(shard.removed_by(), Some(&table(1, 3, &[2, 3])));
+    // Other members after as many changes are counted, and that is all.
+    assert_eq!(shard.stats().members_differed, 1);
+    shard.frame(FrameKind::Members, 0, &shard.members().to_bytes());
+    assert_eq!(shard.stats().members_differed, 1);
     // Told again, it has heard it before.
     shard.frame(FrameKind::Members, 0, &table(2, 3, &[3]).to_bytes());
     assert_eq!(shard.stats().removals_told, 1);

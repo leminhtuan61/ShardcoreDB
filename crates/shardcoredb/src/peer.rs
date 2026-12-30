@@ -59,7 +59,9 @@
 //! * **Dialling.** The node with the lower id dials. A connection that
 //!   fails or ends is made again after a number of ticks that doubles with
 //!   every failure, up to a limit, and starts over when a handshake is
-//!   accepted.
+//!   accepted. The node with the higher id dials as well, once it has had
+//!   no connection with the other for [`Config::fallback_ticks`]: see
+//!   *Nodes that come and go*.
 //! * **Receiving.** One multishot receive per connection, from the buffer
 //!   ring of the thread. The bytes of a completion are copied into the link
 //!   and the buffer goes back to the ring before the handler returns. When
@@ -82,6 +84,34 @@
 //!   a node that is set up differently the reason names both values
 //!   ([`Event::mismatch`]).
 //!
+//! # Nodes that come and go
+//!
+//! The nodes a thread connects to are those of its shard's group, and the
+//! members of a group change. The owner says so: [`Peers::add_remote`] for
+//! a node to connect to from now on, [`Peers::remove_remote`] for one that
+//! is no longer dialled. A connection to a node that was removed is not
+//! simply dropped: the links send that node the members, from which it
+//! learns that it was removed, and name the connection
+//! ([`Output::closes`](shardcoredb_replication::shard::Output::closes));
+//! the owner hands it to [`Peers::close_when_sent`], which closes it once
+//! those bytes have left.
+//!
+//! **A node that was removed while it could not be reached has to be
+//! told too**, or it would wait for its cluster for ever. The members
+//! stop dialling it the moment it is removed, and may have been started
+//! again since, with nothing left that names it. So it is the node that
+//! is left alone which asks: a node dials every node it knows of, also
+//! those with a lower id, once it has had no connection with that node
+//! for [`Config::fallback_ticks`]. A member that accepts the connection
+//! of a node that was removed answers with the members and closes, as
+//! above. Among nodes that are members this costs a connection attempt
+//! now and then towards a node that is down, and nothing while they are
+//! connected. Should both ends dial at the same moment, each keeps the
+//! connection on which the other's handshake arrived last, which may be
+//! two different ones; both are then closed, the node with the lower id
+//! dials again after a tick, and the other waits out its
+//! [`Config::fallback_ticks`] first.
+//!
 //! Whether a node that is refused by everyone should go on is not decided
 //! here: [`Peers::ever_matched`] says whether any handshake was accepted on
 //! this thread since it started.
@@ -98,7 +128,7 @@ use shardcoredb_replication::shard::{LinkError, Links, Shard};
 use socket2::{Domain, Protocol, SockAddr, Socket, TcpKeepalive, Type};
 
 use crate::bufring::BufRing;
-use crate::cluster::Settings;
+use crate::cluster::{Peer, Settings};
 
 /// Operation code of the multishot accept on the peer listener.
 pub const OP_PEER_ACCEPT: u64 = 6;
@@ -176,23 +206,29 @@ pub fn remotes(settings: &Settings, thread: usize) -> io::Result<Vec<Remote>> {
         if peer.id == settings.node_id {
             continue;
         }
-        let port = thread_port(peer.port, thread)?;
-        let addr = (peer.host.as_str(), port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| {
-                let message = format!(
-                    "the host '{}' of node {} has no address",
-                    peer.host, peer.id
-                );
-                io::Error::new(io::ErrorKind::NotFound, message)
-            })?;
-        remotes.push(Remote {
-            node: peer.id,
-            addr,
-        });
+        remotes.push(remote(peer, thread)?);
     }
     Ok(remotes)
+}
+
+/// The node `peer` as thread `thread` reaches it: at its peer port plus
+/// `thread`. A host name is resolved here, as in [`remotes`].
+pub fn remote(peer: &Peer, thread: usize) -> io::Result<Remote> {
+    let port = thread_port(peer.port, thread)?;
+    let addr = (peer.host.as_str(), port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| {
+            let message = format!(
+                "the host '{}' of node {} has no address",
+                peer.host, peer.id
+            );
+            io::Error::new(io::ErrorKind::NotFound, message)
+        })?;
+    Ok(Remote {
+        node: peer.id,
+        addr,
+    })
 }
 
 /// The peer port of a thread of a node whose peer ports begin at `base`.
@@ -276,6 +312,11 @@ pub struct Config {
     /// Connections that are accepted while this many are open are closed
     /// at once.
     pub max_connections: usize,
+    /// A node with a lower id, which makes the connection to this one, is
+    /// dialled from here after this many ticks without a connection to
+    /// it, and again after as many; 0 for never. See *Nodes that come and
+    /// go* in the [module](self) documentation.
+    pub fallback_ticks: u32,
     /// A connection that failed is dialled again after this many ticks,
     pub redial_ticks: u32,
     /// and after twice as many with every failure in a row, up to this.
@@ -297,7 +338,8 @@ impl Config {
     /// The settings of node `node` with these other nodes: at most 8 MiB
     /// of output per connection, a redial after 1 tick and at most every
     /// 16, 20 ticks for a connection to be made and 20 for its handshake,
-    /// and a silent connection given up after 10 seconds.
+    /// a node with a lower id dialled after 50 ticks without a connection
+    /// to it, and a silent connection given up after 10 seconds.
     pub fn new(node: u64, remotes: Vec<Remote>, recv_group: u16) -> Self {
         let max_connections = 4 * remotes.len() + 8;
         Self {
@@ -306,6 +348,7 @@ impl Config {
             recv_group,
             max_unsent: 8 << 20,
             max_connections,
+            fallback_ticks: 50,
             redial_ticks: 1,
             max_redial_ticks: 16,
             connect_ticks: 20,
@@ -330,6 +373,9 @@ pub enum Why {
     Replaced,
     /// It was not made, or no handshake arrived on it, in time.
     Silent,
+    /// The node at its other end is no longer one to connect to: it was
+    /// removed from the group, and has been sent the members.
+    Removed,
 }
 
 /// Something that happened to a connection.
@@ -435,6 +481,9 @@ struct Conn {
     /// Ticks since the connection was begun, or made; not counted once the
     /// handshake is accepted.
     ticks: u32,
+    /// The connection is closed when its output has left, and after this
+    /// many more ticks if it has not; see [`Peers::close_when_sent`].
+    closing: Option<u32>,
 }
 
 impl Conn {
@@ -453,6 +502,7 @@ impl Conn {
             sent: 0,
             received: 0,
             ticks: 0,
+            closing: None,
         }
     }
 
@@ -495,6 +545,9 @@ struct Dial {
     wait: u32,
     /// What `wait` is set to when the next attempt fails.
     backoff: u32,
+    /// Ticks without a connection to the node, for one that this node
+    /// does not dial at once.
+    quiet: u32,
 }
 
 /// The peer connections of one thread; see the [module](self).
@@ -540,6 +593,7 @@ impl Peers {
                     connection: None,
                     wait: 0,
                     backoff: config.redial_ticks,
+                    quiet: 0,
                 }
             })
             .collect();
@@ -567,6 +621,74 @@ impl Peers {
             }
         }
         Ok(())
+    }
+
+    /// Connects to `remote` from now on: a node that became a member of
+    /// the group, or one that may have. Dialled at the next tick if this
+    /// node makes the connection. A node that is known already keeps its
+    /// connection, and is dialled at the address given here from now on.
+    pub fn add_remote(&mut self, remote: Remote) {
+        assert_ne!(remote.node, self.config.node, "a node is not its own peer");
+        let known = self
+            .dials
+            .iter_mut()
+            .find(|dial| dial.remote.node == remote.node);
+        if let Some(dial) = known {
+            dial.remote = remote;
+            return;
+        }
+        self.config.remotes.push(remote);
+        self.config.max_connections += 4;
+        self.dials.push(Dial {
+            remote,
+            dials: self.config.node < remote.node,
+            connection: None,
+            wait: 0,
+            backoff: self.config.redial_ticks,
+            quiet: 0,
+        });
+    }
+
+    /// No longer dials `node`: it was removed from the group. A connection
+    /// that was being made to it is given up. One on which its handshake
+    /// was accepted stays until the owner closes it
+    /// ([`close_when_sent`](Self::close_when_sent)), so that the node is
+    /// told first.
+    pub fn remove_remote(&mut self, links: &mut Links, node: u64) {
+        let Some(at) = self.dials.iter().position(|dial| dial.remote.node == node) else {
+            return;
+        };
+        let unmatched = self.dials[at].connection.filter(|connection| {
+            find(&mut self.slots, *connection).is_some_and(|conn| conn.node.is_none())
+        });
+        if let Some(connection) = unmatched {
+            self.close(links, connection, Why::Removed);
+        }
+        self.dials.remove(at);
+        self.config.remotes.retain(|remote| remote.node != node);
+        self.config.max_connections = self.config.max_connections.saturating_sub(4);
+    }
+
+    /// The nodes this transport connects to.
+    pub fn remotes(&self) -> &[Remote] {
+        &self.config.remotes
+    }
+
+    /// Closes `connection` once the bytes handed to [`send`](Self::send)
+    /// for it have left, or at once if none are waiting; and after
+    /// [`Config::handshake_ticks`] at the latest, if the other end does
+    /// not take them. For a connection to a node that was removed from
+    /// the group, behind the members it is sent.
+    pub fn close_when_sent(&mut self, links: &mut Links, connection: u64) {
+        let ticks = self.config.handshake_ticks;
+        let Some(conn) = find(&mut self.slots, connection) else {
+            return;
+        };
+        if conn.unsent() > 0 || conn.send_in_flight {
+            conn.closing = Some(ticks);
+            return;
+        }
+        self.close(links, connection, Why::Removed);
     }
 
     /// Handles a completion of the thread's ring if it is one of this
@@ -612,7 +734,14 @@ impl Peers {
             self.arm_accept(queue)?;
         }
         let mut overdue = Vec::new();
+        let mut unsent = Vec::new();
         for conn in self.slots.iter_mut().filter_map(|slot| slot.conn.as_mut()) {
+            if let Some(left) = &mut conn.closing {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    unsent.push(conn.number);
+                }
+            }
             if conn.node.is_some() {
                 continue;
             }
@@ -629,13 +758,32 @@ impl Peers {
         for connection in overdue {
             self.close(links, connection, Why::Silent);
         }
+        for connection in unsent {
+            self.close(links, connection, Why::Removed);
+        }
         for at in 0..self.dials.len() {
+            let connected = self.connected(self.dials[at].remote.node);
             let dial = &mut self.dials[at];
-            if !dial.dials || dial.connection.is_some() {
+            if connected {
+                dial.quiet = 0;
+            }
+            // A connection is being made, or there is one: also one that
+            // the other node made, where that is not its part.
+            if dial.connection.is_some() || connected {
                 continue;
             }
-            dial.wait = dial.wait.saturating_sub(1);
-            if dial.wait == 0 {
+            if dial.dials {
+                dial.wait = dial.wait.saturating_sub(1);
+                if dial.wait == 0 {
+                    self.dial(queue, at)?;
+                }
+                continue;
+            }
+            // The other node makes the connection, and has not for long:
+            // it may no longer know of this one.
+            dial.quiet += 1;
+            if self.config.fallback_ticks != 0 && dial.quiet >= self.config.fallback_ticks {
+                dial.quiet = 0;
                 self.dial(queue, at)?;
             }
         }
@@ -1071,7 +1219,14 @@ impl Peers {
                 return Ok(());
             }
         }
-        self.flush(queue, connection)
+        self.flush(queue, connection)?;
+        // See `close_when_sent`.
+        let sent = find(&mut self.slots, connection)
+            .is_some_and(|conn| conn.closing.is_some() && !conn.send_in_flight);
+        if sent {
+            self.close(links, connection, Why::Removed);
+        }
+        Ok(())
     }
 
     /// Puts a connection into a free slot; `None` if the table is full.

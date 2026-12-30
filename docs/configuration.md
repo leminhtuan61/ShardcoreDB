@@ -317,9 +317,9 @@ does:
 - **`HELLO`** reports `role` `master` on the leader node and `replica` elsewhere, with
   `node_id` and `leader_node_id` (0 while none is known). **`INFO replication`** (also part
   of `INFO` without arguments) has `role` (`master` or `slave`), `node_id`,
-  `leader_node_id`, `cluster_nodes`, `shards_led`, `shards_served`, `shards_ready`,
+  `leader_node_id`, `cluster_nodes`, `cluster_learners`, `members_epoch`, `shards_led`, `shards_served`, `shards_ready`,
   `ready`, one line per shard
-  (`shard_0:role=leader,serving=1,leader=1,term=3,commit=120,applied=120,peers_connected=2,ready=1,sending=0,loading=0`),
+  (`shard_0:role=leader,serving=1,leader=1,term=3,commit=120,applied=120,peers_connected=2,ready=1,sending=0,loading=0,members_epoch=0`),
   `peer_frames_dropped`, and what the members of the shards have counted, added up over
   the shards, as `raft_*` lines. `sending` is the number of nodes the shard is sending a
   snapshot to, and `loading` is 1 while a snapshot of another node arrives. The per-shard
@@ -411,7 +411,7 @@ without it.
 | `--node-id N` | This node's id, 1 or higher; one of the ids of `--peers`. Required with `--peers` |
 | `--cluster-id ID` | A number that all nodes of one cluster share, and that tells it apart from another cluster. Required with `--peers` |
 | `--data-dir DIR` | Directory for the logs and snapshots of the node. Required with `--peers`. One server at a time runs on it: a server holds an exclusive lock on the file `LOCK` in it for as long as it runs. `--snapshot-dir` is refused together with `--peers` |
-| `--cluster-state new\|existing` | `new`: this is the first start of a new cluster, the data directory is empty or missing (it is created) and becomes this node's; refused on a directory that is a node's already. `existing` (the default): the node starts only on the data directory it had; an empty or missing one is refused, because a node that lost its data cannot rejoin. A node that is alone in `--peers` starts on an empty directory with either |
+| `--cluster-state new\|existing\|join` | `new`: this is the first start of a new cluster, the data directory is empty or missing (it is created) and becomes this node's; refused on a directory that is a node's already. `existing` (the default): the node starts only on the data directory it had; an empty or missing one is refused, because a node that lost its data cannot rejoin. A node that is alone in `--peers` starts on an empty directory with either. `join`: the first start of a node that a running cluster is to add, on an empty or missing data directory, with `--peers` naming it and nodes of the cluster; it holds nothing until it is added (see [Replication](replication.md#membership-is-fixed)) |
 | `--wal-sync always\|interval:MS\|never` | When the log is synced to the disk: before a write is answered, at most every `MS` milliseconds, or never (default `always`). `interval:MS` is not available yet. Not recorded in `node.meta`: give every node the same. What `never` risks in a cluster is under [Replication](replication.md#--wal-sync) |
 | `--raft-tick-ms MS` | Length of one tick, the unit of the two options below (default 100) |
 | `--raft-election-ticks N` | Ticks without a leader after which a node asks to be elected (default 10); greater than `--raft-heartbeat-ticks` |
@@ -444,9 +444,10 @@ shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcore
 with its number of threads: unlike a [snapshot](snapshots.md), a log cannot be loaded by a
 server with another `--threads`. On its first start with a data directory a server that
 replicates writes the file `node.meta` there: the cluster id, the node id, the number of threads, the rule
-that assigns keys to shards, the versions of the log, log entry and snapshot formats, and
-the list of peers, closed by a checksum; not where the node listens (`--peer-listen`),
-which is not part of what the node is. The file is written under the name `node.meta.tmp`,
+that assigns keys to shards, the versions of the log, log entry and snapshot formats,
+the list of peers the node began with, and the members of the cluster as the node last
+knew them, closed by a checksum; not where the node listens (`--peer-listen`), which is
+not part of what the node is. It is written again when the members change. The file is written under the name `node.meta.tmp`,
 synced and renamed, so a server that dies while writing it leaves a directory that the next
 start treats as new.
 
@@ -456,11 +457,15 @@ ports, the host names of `--peers`. A start that is refused does not write the f
 does not create the directory; in a directory that exists it changes nothing but `LOCK`. A `node.meta` that is there is compared with
 the command line and the build on every start:
 
-- **Any difference refuses the start**, with a message that names every value that differs,
-  as given for this start and as found in the file. Changing `--threads`, the ids, or the
-  host or port of any peer of an existing data directory is not supported. The order of the
-  nodes in `--peers` does not matter, and the timing and `--wal-sync` options are not
-  recorded and may change between starts.
+- **A difference in what the node is refuses the start**, with a message that names every
+  value that differs, as given for this start and as found in the file: the cluster id, the
+  node id, `--threads` and the formats. Changing them for an existing data directory is not
+  supported. The timing and `--wal-sync` options are not recorded and may change between
+  starts.
+- **`--peers` is not compared after the first start.** The members are then those of the
+  data directory. A list that differs from them is said in a warning, and its addresses are
+  tried for nodes the directory does not know and for members that are not reached at the
+  address the members have for them.
 - **A damaged file refuses the start.** The file is text and can be read, but it is not
   meant to be edited: a file that is not exactly what the server wrote, checksum included,
   is damaged.

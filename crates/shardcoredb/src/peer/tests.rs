@@ -883,7 +883,10 @@ fn a_node_that_is_set_up_differently_is_refused_with_both_values() {
         // one every 16.
         let dialled = cluster.nodes[0][0].peers.stats().dialled;
         assert!((8..=24).contains(&dialled), "{dialled} attempts");
-        assert_eq!(cluster.nodes[1][0].peers.stats().dialled, 0);
+        // The other node leaves the connection to the first, and asks
+        // itself when it has had none for 50 ticks.
+        let asked = cluster.nodes[1][0].peers.stats().dialled;
+        assert!((2..=4).contains(&asked), "{asked} attempts");
     }
 }
 
@@ -1330,4 +1333,129 @@ fn soak_under_random_connection_kills() {
         sum.out_of_buffers,
         sum.bytes_received >> 20,
     );
+}
+
+/// The node with the higher id leaves the connection to the other, and
+/// makes it itself when the other has not for long: a node that was
+/// removed while it was away is dialled by nobody, and has to ask.
+#[test]
+fn a_node_that_nobody_connects_to_connects_itself() {
+    let fake = Fake::node(1, 2);
+    let mut side = Side::alone(2, &fake, |config| config.fallback_ticks = 20);
+    // 10 ticks.
+    for _ in 0..20 {
+        side.step();
+    }
+    assert_eq!(side.peers.stats().dialled, 0);
+    assert!(fake.listener.accept().is_err());
+
+    let stream = fake.accept(&mut side);
+    assert_eq!(side.peers.stats().dialled, 1);
+    write_all(&stream, &mut side, &fake.hello_bytes());
+    side.until("the handshake is accepted", |side| side.peers.connected(1));
+    // Connected, it has nothing to ask.
+    for _ in 0..100 {
+        side.step();
+    }
+    assert_eq!(side.peers.stats().dialled, 1);
+
+    // And it never does where it is told not to.
+    let fake = Fake::node(1, 2);
+    let mut side = Side::alone(2, &fake, |config| config.fallback_ticks = 0);
+    for _ in 0..200 {
+        side.step();
+    }
+    assert_eq!(side.peers.stats().dialled, 0);
+}
+
+/// A node that is added is dialled from then on, and one that is removed
+/// no longer.
+#[test]
+fn nodes_are_added_and_removed_while_the_transport_runs() {
+    let fake = Fake::new();
+    let mut side = Side::alone(1, &fake, |_| {});
+    let stream = fake.accept(&mut side);
+    write_all(&stream, &mut side, &fake.hello_bytes());
+    side.until("the handshake is accepted", |side| side.peers.connected(2));
+    assert_eq!(side.peers.remotes(), [fake.remote()]);
+
+    let third = Fake::node(3, 1);
+    side.peers.add_remote(third.remote());
+    // Said twice, it is one node.
+    side.peers.add_remote(third.remote());
+    assert_eq!(side.peers.remotes(), [fake.remote(), third.remote()]);
+    let before = side.peers.stats().dialled;
+    let dialled = third.accept(&mut side);
+    assert_eq!(side.peers.stats().dialled, before + 1);
+
+    // Removed before its handshake arrived: the connection is given up,
+    // and no other is made.
+    side.peers.remove_remote(&mut side.links, 3);
+    assert_eq!(side.peers.remotes(), [fake.remote()]);
+    side.until("the connection is given up", |side| {
+        side.downs().contains(&Why::Removed)
+    });
+    for _ in 0..100 {
+        side.step();
+    }
+    assert!(third.listener.accept().is_err());
+    assert_eq!(side.peers.stats().dialled, before + 1);
+    drop(dialled);
+    // The other node is where it was.
+    assert!(side.peers.connected(2));
+    // A node that is not known is not removed.
+    side.peers.remove_remote(&mut side.links, 9);
+    assert_eq!(side.peers.remotes(), [fake.remote()]);
+}
+
+/// A connection that is to be closed behind what it was sent delivers
+/// that first.
+#[test]
+fn a_connection_is_closed_once_what_it_was_sent_has_left() {
+    const FRAME: usize = 200_000;
+    let fake = Fake::new();
+    let mut side = Side::alone(1, &fake, |_| {});
+    let stream = fake.accept(&mut side);
+    write_all(&stream, &mut side, &fake.hello_bytes());
+    side.until("the handshake is accepted", |side| side.peers.connected(2));
+    let connection = *side.ups().last().unwrap();
+
+    side.send_frames(2, frame(7, FRAME));
+    side.peers.close_when_sent(&mut side.links, connection);
+    assert!(side.peers.connected(2), "the frame has not left yet");
+
+    let mut inbound = Inbound::new();
+    let mut arrived = Vec::new();
+    let mut open = true;
+    side.until("the connection is closed behind the frame", |_| {
+        open = open && read_some(&stream, &mut inbound);
+        loop {
+            match inbound.next_event().unwrap() {
+                Some(Wire::Hello(hello)) => assert_eq!(hello.node, 1),
+                Some(Wire::Frame(frame)) if frame.kind == FrameKind::Members => {}
+                Some(Wire::Frame(frame)) => {
+                    assert_eq!(frame.payload.len(), FRAME);
+                    let id = frame.payload.first_chunk::<8>().unwrap();
+                    arrived.push(u64::from_le_bytes(*id));
+                }
+                None => break,
+            }
+        }
+        !open
+    });
+    assert_eq!(arrived, [7]);
+    assert!(side.downs().contains(&Why::Removed), "{:?}", side.downs());
+
+    // With nothing to send, it is closed at once.
+    let stream = fake.accept(&mut side);
+    write_all(&stream, &mut side, &fake.hello_bytes());
+    side.until("the handshake is accepted", |side| side.peers.connected(2));
+    let connection = *side.ups().last().unwrap();
+    side.until("its own handshake has left", |side| {
+        side.peers.conns().all(|conn| conn.unsent() == 0)
+    });
+    let before = side.downs().len();
+    side.peers.close_when_sent(&mut side.links, connection);
+    side.step();
+    assert_eq!(side.downs()[before..], [Why::Removed]);
 }

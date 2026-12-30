@@ -393,13 +393,19 @@ impl Server {
         let mut new_directory = None;
         #[cfg(feature = "replication")]
         if let (Some(replication), Some(claim)) = (&config.replication, claim) {
-            let others: Vec<u64> = (replication.peers.iter().map(|peer| peer.id))
-                .filter(|id| *id != replication.node_id)
-                .collect();
+            for warning in claim.warnings() {
+                eprintln!("shardcoredb: {warning}");
+            }
+            // The members as the node last recorded them, and what
+            // --peers names beside them. A shard may know of a later
+            // change, and then connects to the members it has.
+            let roster = claim.roster().clone();
+            let wanted = roster.others(replication.node_id, &roster.known);
+            let others: Vec<u64> = wanted.iter().map(|peer| peer.id).collect();
             // Where the node listens is where --peers says it is reached,
-            // unless --peer-listen says otherwise.
-            let listens = replication.listens_at(config.addr.ip());
-            if let (false, Some(listens)) = (others.is_empty(), listens) {
+            // unless --peer-listen says otherwise; never what the members
+            // say of it.
+            if let (false, Some(listens)) = (others.is_empty(), roster.listen) {
                 let unreachable =
                     |error: &dyn std::fmt::Display| StartError::Peers(error.to_string());
                 for thread in 0..threads {
@@ -407,9 +413,16 @@ impl Server {
                         .map_err(|error| unreachable(&error))?;
                     peer_listeners.push(listener);
                 }
-                crate::peer::remotes(replication, 0).map_err(|error| {
-                    unreachable(&format!("cannot find the other nodes of --peers: {error}"))
-                })?;
+                for other in &wanted {
+                    crate::peer::remote(other, 0).map_err(|error| {
+                        unreachable(&format!(
+                            "cannot find the other nodes of --peers, or of the members the \
+                             data directory has: node {} at {}: {error}",
+                            other.id,
+                            other.address()
+                        ))
+                    })?;
+                }
             }
             let first_start = claim.first_start();
             let created = !claim.directory_exists();
@@ -420,10 +433,11 @@ impl Server {
             );
             let mut status = crate::cluster::NodeStatus::new(
                 replication.node_id,
-                replication.peers.len(),
+                roster.known.members().len(),
                 threads as u32,
             )
-            .with_memory(config.max_memory as u64, &others);
+            .with_memory(config.max_memory as u64, &others)
+            .with_roster(roster);
             if first_start {
                 status = status.with_new_directory(&replication.data_dir);
             }
@@ -565,8 +579,18 @@ impl Server {
             );
         }
         #[cfg(feature = "replication")]
-        if let Some(replication) = &config.replication {
-            if replication.peers.len() == 1 {
+        if let (Some(replication), Some(view)) = (&config.replication, &view) {
+            let nodes = view.roster().known.members().len();
+            if nodes == 0 {
+                eprintln!(
+                    "shardcoredb: node {} joins cluster {} with an empty data directory in {}: \
+                     it waits to be added to the cluster, by a change of the members asked of \
+                     the node that leads, and holds no data until then",
+                    replication.node_id,
+                    replication.cluster_id,
+                    replication.data_dir.display(),
+                );
+            } else if nodes == 1 {
                 eprintln!(
                     "shardcoredb: node {} of cluster {}, alone in its cluster: {} keys \
                      restored from the snapshots and logs in {}",
@@ -582,7 +606,7 @@ impl Server {
                      -TRYAGAIN until then",
                     replication.node_id,
                     replication.cluster_id,
-                    replication.peers.len(),
+                    nodes,
                     replication.data_dir.display(),
                 );
                 if let (Some(listens), Some(this)) =

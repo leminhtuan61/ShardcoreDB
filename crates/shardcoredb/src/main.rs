@@ -81,12 +81,21 @@ one. A build without the 'replication' feature refuses --peers):
       --data-dir <DIR>           Directory for the logs and snapshots of a replicated
                                  server; --snapshot-dir and --hot-keys on cannot be
                                  used with --peers. One server at a time runs on it
-      --cluster-state <new|existing>
+      --cluster-state <new|existing|join>
                                  'new' at the first start of a new cluster, on every
                                  node: the data directory is empty or missing, and
-                                 becomes this node's. Otherwise a node of several
-                                 starts only on the data directory it had; one that
-                                 lost its data cannot rejoin [default: existing]
+                                 becomes this node's. 'join' at the first start of a
+                                 node that is to be added to a running cluster, with
+                                 an id the cluster never had: the data directory is
+                                 empty or missing, --peers names this node and nodes
+                                 of the cluster, and the node holds nothing until the
+                                 cluster adds it. Otherwise a node starts only on the
+                                 data directory it had, where it keeps the members of
+                                 the cluster: --peers may then name other nodes than
+                                 it did, which is said and gives further addresses to
+                                 try. A node that lost its data cannot rejoin under
+                                 its id, and one that was removed stops
+                                 [default: existing]
       --wal-sync <always|interval:<MS>|never>
                                  When the log is synced to the disk: before a write is
                                  answered, at most every MS milliseconds, or never.

@@ -96,7 +96,7 @@ What each option is for:
 | `--cluster-id ID` | A number of your choice, the same on every node. Nodes of different clusters refuse each other |
 | `--threads N` | **The same on every node.** The number of threads is the number of shards, and thread `i` replicates with thread `i` of the others. Without `--threads` a node takes one thread per core, which differs between machines that differ: always give it |
 | `--data-dir DIR` | Where the node keeps `node.meta` and, per shard, the log and the snapshot. A directory of its own for every node, used by one server at a time; created at the first start of a new cluster if it is missing |
-| `--cluster-state new\|existing` | `new` at the first start of a new cluster, on every node: the data directory is empty or missing and becomes this node's. `existing` (the default) at every other start: the directory must be the one the node had. See [Membership is fixed](#membership-is-fixed) |
+| `--cluster-state new\|existing\|join` | `new` at the first start of a new cluster, on every node: the data directory is empty or missing and becomes this node's. `existing` (the default) at every other start: the directory must be the one the node had. `join` at the first start of a node that a running cluster is to add: see [Membership is fixed](#membership-is-fixed) |
 | `--bind ADDR` | The peer ports listen on this address too. The default, `127.0.0.1`, only works for nodes on one machine; for nodes on several machines give each the address its entry in `--peers` names |
 | `--peer-listen ADDR:PORT` | Where the node listens for the others, if not at its entry in `--peers`; see [below](#a-node-that-is-not-reached-where-it-listens) |
 | `--wal-sync always\|never` | When the log reaches the disk; see below. `always` is the default. `interval:MS` is read and refused |
@@ -171,26 +171,56 @@ starts. Give every node the same, or the weakest setting is what the cluster has
 - **`node.meta`** is written on the first start and says what the directory belongs to:
 
   ```text
-  shardcoredb-node-meta 1
+  shardcoredb-node-meta 2
   cluster-id 7
   node-id 1
   threads 2
   shard-layout ef7665726b696c6c
   log-format 2
   entry-format 1
-  snapshot-format 2
+  snapshot-format 3
   peers 3
   peer 1 127.0.0.1:7000
   peer 2 127.0.0.1:7010
   peer 3 127.0.0.1:7020
-  checksum b6687d48cfd8f542
+  members-epoch 0
+  highest-id 3
+  members 3
+  member 1 127.0.0.1:7000 voter
+  member 2 127.0.0.1:7010 voter
+  member 3 127.0.0.1:7020 voter
+  checksum 3011c135e7971e07
   ```
 
-  Every later start compares it with the command line and the build, and refuses any
-  difference. `--threads`, the ids and the host or port of any node cannot be changed for
-  an existing directory; the order of the nodes in `--peers` does not matter. The timing
-  options, `--wal-sync`, `--raft-snapshot-bytes`, `--max-memory`, `--port` and `--bind`
-  are not in the file and can change between starts.
+  The `peer` lines are the members the node began with, and are never changed: a shard
+  that has no snapshot yet executes its log from the first entry, and has to begin with
+  them. The `member` lines are the members of the cluster as the node last knew them,
+  with the number of changes they have been through (`members-epoch`) and the highest id
+  a node of the cluster ever had (`highest-id`). The file is written again, under another
+  name and renamed, when the members change; a server that dies in between keeps the
+  file it had and brings it forward from its logs at the next start.
+
+  Every later start compares the cluster id, the node id, the number of threads and the
+  formats with the command line and the build, and refuses any difference. `--peers` is
+  not compared: after the first start the members are those of the data directory, and
+  where a member is reached is what the members say. A list that differs from them is
+  said in a warning at the start. Its addresses are used for nodes the directory does
+  not know, and for a member that has not been reached for 50 ticks at the address the
+  members have for it, in turns with that address, until one answers. Where the node
+  itself listens is never taken from the members: it is its own entry in `--peers`, or
+  `--peer-listen`. The timing options, `--wal-sync`, `--raft-snapshot-bytes`,
+  `--max-memory`, `--port`, `--bind` and `--peer-listen` are not in the file and can
+  change between starts.
+
+  A file of version 1, which a server before this one wrote, is read as that of a cluster
+  whose members never changed, and written again as version 2 at the start.
+
+  **Give every node the same `--peers` at the first start of a cluster**, address for
+  address: the members of the shards begin as that list, and are passed on whole from
+  node to node, in snapshots and in changes. A node that is reached at one address and
+  listens at another says so with `--peer-listen`, not with a list of its own. Nodes
+  that began with different lists go on, each with the list it has; a node says so once
+  per shard when it finds out, and counts it (`raft_members_differed`).
 - **One server at a time.** A server takes an exclusive lock (`flock`) on the file `LOCK`
   in the directory before it reads or writes anything else there, and holds it until the
   process ends, however it ends. A second server on the same directory does not start
@@ -217,7 +247,9 @@ process id in it).
 | What was wrong | Message (exit status) |
 |---|---|
 | `--threads 4` on a directory written with 2 | `the data directory was written with other settings (/data/n3/node.meta): --threads is 4 for this start and 2 in the file` (1) |
-| Another `--cluster-id`, or another port for a node in `--peers` | The same message, naming `--cluster-id` or `--peers` with both values (1) |
+| Another `--cluster-id` or `--node-id` | The same message, naming the option with both values (1) |
+| `--cluster-state join` on a directory that holds anything | `--cluster-state join is for a node that a cluster is to add, and starts on an empty data directory: /data/n4 holds node.meta ...` (1) |
+| A node that was removed from its cluster | `node 3 is no longer a member of cluster 7: it was removed (members: 1, 2, 4). The server stops; its data directory is of no further use` (1) |
 | `node.meta` edited or damaged | `/data/n3/node.meta is damaged: its checksum is ..., its contents have ... (the server does not start on a data directory it cannot identify)` (1) |
 | An empty or missing directory, without `--cluster-state new` | `the data directory /data/n3 is empty. A node of a cluster starts on such a directory only at the first start of a new cluster, which it has to be told: start every node of a new cluster with --cluster-state new. If this node was part of its cluster before and has lost its data, it cannot rejoin: the nodes of a cluster are fixed, and rejoining a node that lost its data is not supported, because the others count on what it had acknowledged and voted for` (1); `does not exist` for a missing one |
 | Files but no `node.meta`, with or without `--cluster-state new` | The same message with `has no node.meta: it is not the directory of a node`, or, for a directory with `shard-N` directories and `--cluster-state new`, the next one (1) |
@@ -299,12 +331,14 @@ role:slave
 node_id:1
 leader_node_id:2
 cluster_nodes:3
+cluster_learners:0
+members_epoch:0
 shards_led:0
 shards_served:0
 shards_ready:2
 ready:1
-shard_0:role=follower,serving=0,leader=2,term=1,commit=6,applied=6,peers_connected=2,ready=1,sending=0,loading=0
-shard_1:role=follower,serving=0,leader=2,term=1,commit=3,applied=3,peers_connected=2,ready=1,sending=0,loading=0
+shard_0:role=follower,serving=0,leader=2,term=1,commit=6,applied=6,peers_connected=2,ready=1,sending=0,loading=0,members_epoch=0
+shard_1:role=follower,serving=0,leader=2,term=1,commit=3,applied=3,peers_connected=2,ready=1,sending=0,loading=0,members_epoch=0
 peer_frames_dropped:0
 raft_frames_refused:0
 ...
@@ -318,10 +352,10 @@ max_memory_mismatches:0
 |---|---|
 | `role` | `master` on the node that leads shard 0, `slave` elsewhere (`HELLO` says `master` and `replica`) |
 | `node_id`, `leader_node_id` | This node, and the node that leads shard 0; 0 while none is known |
-| `cluster_nodes` | Number of nodes in `--peers` |
+| `cluster_nodes`, `cluster_learners`, `members_epoch` | The nodes of the cluster that vote, those that are members and do not vote yet, and the number of changes the members have been through, as the first shard of this node has them. All 0 on a node that was started with `--cluster-state join` and has not been added |
 | `shards_led`, `shards_served` | Shards this node leads, and shards it answers commands for. The leader node serves clients fully when `shards_served` equals the number of shards: each shard elects on its own and the nodes then bring the leaders to the node that leads shard 0, so for a moment after an election a node can be `master` and still answer `-TRYAGAIN` or `-READONLY` for the keys of some shards |
 | `shards_ready`, `ready` | Shards that are ready, and `1` when every shard is. A node answers `PING` as soon as it listens, before its shards know a leader. A shard is ready once it knows a leader, has executed its log up to what was committed when it first knew one after the start, and is not in the middle of being sent a snapshot; on the node that leads, once it also serves. Wait for `ready:1` after starting a node rather than sending a command until it is taken. It does not say that a follower has everything the leader has: compare `applied` with the leader's `commit` for that, to within a tick: both are figures of the node's last tick, so a write that the leader has just acknowledged may not be counted in its `commit` yet |
-| `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), to how many other nodes the thread is connected (2 when all three nodes are up), whether it is ready, to how many nodes it is sending a snapshot (`sending`) and whether it is loading one (`loading`). The figures are those of the last tick, except `ready` |
+| `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), to how many other nodes the thread is connected (2 when all three nodes are up), whether it is ready, to how many nodes it is sending a snapshot (`sending`) whether it is loading one (`loading`), and the number of changes of the members the shard has got to (`members_epoch`; the shards follow the first one). The figures are those of the last tick, except `ready` |
 | `peer_frames_dropped` | Messages for other nodes dropped because a connection's output was full; the protocol sends again what matters |
 | `raft_*` | Counters of the shards' members, added up; among them `raft_compactions` (logs cut), `raft_snapshots_sent`, `raft_loads_done` (snapshots of another node loaded), `raft_time_entries` (see [Expiry](#expiry-and-time)), `raft_writes_shed` (writes answered `-TRYAGAIN` under backlog) |
 
@@ -727,11 +761,40 @@ restart.
 
 ## Membership is fixed
 
-**Nothing is added or removed at runtime.** The nodes of a cluster are those of `--peers`
-at its first start. There is no command and no option that adds a node, removes one, or
-replaces one, and `node.meta` refuses a start with another list, another address or port
-of a node, or another number of threads. To change any of them today, start a new cluster
-and write the data to it through a client.
+**Nothing is added or removed at runtime yet.** The nodes of a cluster are those of
+`--peers` at its first start. There is no command that adds a node, removes one, or
+replaces one. To change the nodes today, start a new cluster and write the data to it
+through a client.
+
+**What is there for it.** The groups of the shards can change their members, and the
+server carries the change through everything it keeps and does; what is missing is the
+command that asks for one.
+
+- The members of a shard, each with its address and whether it votes, are in the shard's
+  snapshot (format version 3) and in the entries of its log, and the members of the
+  cluster are in `node.meta` (above). A snapshot of format version 2 names its members by
+  id alone; it is still read, with the addresses of the members the node began with,
+  which are its members since a server that wrote that version could not change them. A
+  version 2 file whose ids are not those is refused with a message rather than read with
+  addresses that are a guess.
+- `--cluster-state join` starts a node that is to be added: on an empty or missing data
+  directory, with an id the cluster never had, and with `--peers` naming itself and
+  nodes of the cluster. It holds nothing, votes for nobody and waits until the cluster
+  adds it, after which it is sent the log or a snapshot of every shard. A node that is
+  started with `new` by mistake where `join` was meant forms a cluster of its own with
+  what `--peers` names, and stops when the real cluster tells it otherwise.
+- Every thread connects to the members of its own shard, at the addresses the members
+  have, and stops connecting to a node that was removed. The node with the lower id connects, as before; a node that has had
+  no connection to one with a lower id for 50 ticks connects itself, so that a node which
+  was removed while it was down, and to which nobody connects any more, asks, is told
+  the members and stops.
+- **A node that was removed stops**, about one election timeout after it finds out, with
+  `node 3 is no longer a member of cluster 7: it was removed (members: 1, 2, 4). The
+  server stops; its data directory is of no further use`, and is not started again on
+  that directory.
+- Nodes that speak different versions of the protocol between nodes (it is at version
+  2) refuse each other's connections and say so; run the same version of the server on
+  every node.
 
 What follows from it:
 

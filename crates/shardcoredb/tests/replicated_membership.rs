@@ -1,0 +1,882 @@
+//! Clusters whose members change: real server processes on one host, to
+//! which nodes are added, in which they are promoted, and from which they
+//! are removed.
+//!
+//! The server has no command for a change of its members yet. The tests
+//! ask for one through a file in the data directory of the node that
+//! leads, which the server reads when its environment says so
+//! (`SHARDCOREDB_TEST_MEMBER_CHANGES`); from there on everything is what a
+//! command will set off: the change is an entry of the log of the first
+//! shard, the other shards follow it, every node records the members in
+//! its `node.meta` and connects to the nodes they name.
+//!
+//! What these tests are about:
+//!
+//! * a node that is started with `--cluster-state join` holds nothing and
+//!   waits; added, it is sent what the cluster holds, as a snapshot where
+//!   the logs have been cut short; promoted, it votes, and in the end it
+//!   is the node that leads and has every write;
+//! * every node can be stopped and started after a change, with the
+//!   `--peers` it was first given, and is a node of the cluster as it is
+//!   now;
+//! * a node that is removed stops and says why, whether it was running
+//!   when it was removed or comes back later, and is not started again;
+//! * a node that was alone in its cluster gets a second node;
+//! * what `--cluster-state join` is not for is refused.
+//!
+//! The ticks are shortened to 20 ms, and a node asks for votes after 50 of
+//! them without a leader, so that an election takes a second or two and a
+//! leader that misses ticks on a busy machine keeps its place.
+#![cfg(all(target_os = "linux", feature = "replication"))]
+
+mod common;
+
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::ExitStatus;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::process::{Server, TempDir, try_info_text};
+use common::script::request;
+
+const THREADS: usize = 2;
+/// Length of a tick in the tests, in milliseconds.
+const TICK_MS: &str = "20";
+/// How long anything that depends on an election may take.
+const SETTLE: Duration = Duration::from_secs(60);
+/// Ports between the peer port ranges of two nodes.
+const PORT_STRIDE: u16 = 4;
+/// A shard snapshots, and cuts its log short, after this much of log.
+const SNAPSHOT_BYTES: &str = "16384";
+/// Ticks without a leader after which a node asks for votes: a second, so
+/// that a leader that misses ticks on a busy machine keeps its place.
+/// `SHARDCOREDB_TEST_ELECTION_TICKS` says another number.
+fn election_ticks() -> String {
+    std::env::var("SHARDCOREDB_TEST_ELECTION_TICKS").unwrap_or_else(|_| "50".to_owned())
+}
+
+/// See the module documentation.
+const CHANGES: (&str, &str) = ("SHARDCOREDB_TEST_MEMBER_CHANGES", "1");
+
+/// A reply, as far as these tests look at replies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reply {
+    Simple(String),
+    Error(String),
+    Integer(i64),
+    Bulk(Option<String>),
+}
+
+struct Client {
+    stream: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+impl Client {
+    fn new(addr: SocketAddr) -> io::Result<Self> {
+        let stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_nodelay(true)?;
+        let reader = BufReader::new(stream.try_clone()?);
+        Ok(Self { stream, reader })
+    }
+
+    fn reply(&mut self) -> io::Result<Reply> {
+        let mut line = String::new();
+        self.reader.read_line(&mut line)?;
+        if !line.ends_with("\r\n") {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        line.truncate(line.len() - 2);
+        let rest = line.get(1..).unwrap_or_default().to_owned();
+        Ok(match line.as_bytes().first() {
+            Some(b'+') => Reply::Simple(rest),
+            Some(b'-') => Reply::Error(rest),
+            Some(b':') => Reply::Integer(rest.parse().expect("an integer")),
+            Some(b'$') if rest == "-1" => Reply::Bulk(None),
+            Some(b'$') => {
+                let mut value = vec![0; rest.parse::<usize>().expect("a length") + 2];
+                self.reader.read_exact(&mut value)?;
+                value.truncate(value.len() - 2);
+                Reply::Bulk(Some(String::from_utf8(value).expect("text")))
+            }
+            _ => panic!("unexpected reply {line:?}"),
+        })
+    }
+
+    /// The reply to a command, or the error that ended the connection.
+    fn try_call(&mut self, args: &[&str]) -> io::Result<Reply> {
+        let args: Vec<&[u8]> = args.iter().map(|arg| arg.as_bytes()).collect();
+        self.stream.write_all(&request(&args))?;
+        self.reply()
+    }
+}
+
+/// The first of `count` consecutive ports that are free now, below the
+/// range from which the kernel gives a port to whoever asks for any; each
+/// call gets a range of its own.
+fn free_ports(count: u16) -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    const RANGES: u16 = 4096;
+    loop {
+        let slot = NEXT.fetch_add(1, Ordering::Relaxed);
+        // Another test binary that runs at the same time begins elsewhere.
+        let range = (std::process::id() as u16)
+            .wrapping_mul(61)
+            .wrapping_add(slot)
+            % RANGES;
+        let port = 10_000 + range * count;
+        let all: Vec<_> = (port..port + count)
+            .map(|port| TcpListener::bind(("127.0.0.1", port)))
+            .collect();
+        if all.iter().all(Result::is_ok) {
+            return port;
+        }
+    }
+}
+
+/// Waits for `done` to hold.
+#[track_caller]
+fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + SETTLE;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// How a node is started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// As a node of a cluster that is new,
+    New,
+    /// as one that is to be added to a cluster,
+    Join,
+    /// on the data directory it had.
+    Again,
+}
+
+/// Nodes on one host, numbered from 1, some of which are a cluster.
+struct Cluster {
+    dirs: Vec<TempDir>,
+    ports: Vec<u16>,
+    nodes: Vec<Option<Server>>,
+    /// The place at which the next node that is started ends itself
+    /// (`SHARDCOREDB_KILL_AT`), if it is to.
+    kill_at: Option<&'static str>,
+}
+
+impl Cluster {
+    /// Chooses the ports and directories of `nodes` nodes and starts none.
+    fn new(name: &str, nodes: usize) -> Self {
+        Self {
+            dirs: (0..nodes).map(|_| TempDir::new(name)).collect(),
+            ports: (0..nodes).map(|_| free_ports(PORT_STRIDE)).collect(),
+            nodes: (0..nodes).map(|_| None).collect(),
+            kill_at: None,
+        }
+    }
+
+    /// The data directory of `node`.
+    fn data(&self, node: u64) -> PathBuf {
+        self.dirs[node as usize - 1].path().join("data")
+    }
+
+    /// The address of `node` for the other nodes.
+    fn address(&self, node: u64) -> String {
+        format!("127.0.0.1:{}", self.ports[node as usize - 1])
+    }
+
+    /// `nodes` as `--peers` names them.
+    fn peers(&self, nodes: &[u64]) -> String {
+        let peers: Vec<String> = (nodes.iter())
+            .map(|node| format!("{node}={}", self.address(*node)))
+            .collect();
+        peers.join(",")
+    }
+
+    fn log(&self, node: u64) -> PathBuf {
+        self.dirs[node as usize - 1].path().join("server.log")
+    }
+
+    /// What node `node` has written to its error output since it was last
+    /// started.
+    fn logged(&self, node: u64) -> String {
+        fs::read_to_string(self.log(node)).unwrap_or_default()
+    }
+
+    /// Starts `node` with `peers` as its `--peers`. `Ok(false)`: io_uring
+    /// is not available. `Err` with how it ended if the node ends before
+    /// it has said where it listens.
+    fn try_start(&mut self, node: u64, peers: &[u64], how: Start) -> Result<bool, ExitStatus> {
+        let peers = self.peers(peers);
+        self.try_start_with(node, &peers, &[], how)
+    }
+
+    /// As [`try_start`](Self::try_start), with `peers` as the value of
+    /// `--peers` and the options `more` behind the others.
+    fn try_start_with(
+        &mut self,
+        node: u64,
+        peers: &str,
+        more: &[&str],
+        how: Start,
+    ) -> Result<bool, ExitStatus> {
+        let id = node.to_string();
+        let data = self.data(node);
+        let threads = THREADS.to_string();
+        let mut args = vec!["--peers", peers, "--node-id", &id];
+        args.extend(["--data-dir", data.to_str().unwrap()]);
+        args.extend(["--cluster-id", "7", "--threads", &threads]);
+        let election = election_ticks();
+        args.extend(["--raft-tick-ms", TICK_MS, "--raft-election-ticks", &election]);
+        args.extend(["--raft-snapshot-bytes", SNAPSHOT_BYTES]);
+        match how {
+            Start::New => args.extend(["--cluster-state", "new"]),
+            Start::Join => args.extend(["--cluster-state", "join"]),
+            Start::Again => {}
+        }
+        args.extend(more);
+        let mut envs = vec![CHANGES];
+        if let Some(place) = self.kill_at.take() {
+            envs.push(("SHARDCOREDB_KILL_AT", place));
+        }
+        let Some(server) = Server::start_logging_with(&args, &envs, &self.log(node))? else {
+            return Ok(false);
+        };
+        self.nodes[node as usize - 1] = Some(server);
+        Ok(true)
+    }
+
+    /// As [`try_start`](Self::try_start), for a node that is to start.
+    #[track_caller]
+    fn start(&mut self, node: u64, peers: &[u64], how: Start) -> bool {
+        self.try_start(node, peers, how).unwrap_or_else(|status| {
+            let said = self.logged(node);
+            panic!("node {node} failed to start: {status}: {said}")
+        })
+    }
+
+    /// Starts the nodes `1..=nodes` as a new cluster. `None`: io_uring is
+    /// not available.
+    fn started(name: &str, nodes: u64, room: usize) -> Option<Self> {
+        let mut cluster = Self::new(name, room);
+        let all: Vec<u64> = (1..=nodes).collect();
+        (all.iter())
+            .all(|node| cluster.start(*node, &all, Start::New))
+            .then_some(cluster)
+    }
+
+    fn kill(&mut self, node: u64) {
+        let server = self.nodes[node as usize - 1]
+            .take()
+            .expect("a running node");
+        server.stop(libc::SIGKILL);
+    }
+
+    /// Waits for `node` to end by itself, and returns how it did.
+    fn exited(&mut self, node: u64) -> ExitStatus {
+        let server = self.nodes[node as usize - 1]
+            .take()
+            .expect("a running node");
+        server.exited()
+    }
+
+    fn running(&self) -> Vec<u64> {
+        (1..=self.nodes.len() as u64)
+            .filter(|node| self.nodes[*node as usize - 1].is_some())
+            .collect()
+    }
+
+    /// The `# Replication` section of `INFO` on `node`, if it answers.
+    fn info_of(&self, node: u64) -> Option<String> {
+        let server = self.nodes[node as usize - 1].as_ref()?;
+        let mut stream = TcpStream::connect(server.addr).ok()?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        // A node that ends while it is asked says nothing.
+        try_info_text(&mut stream, "replication").ok()
+    }
+
+    /// One line of that section.
+    #[track_caller]
+    fn info(&self, node: u64, name: &str) -> String {
+        let text = self.info_of(node).expect("a node that answers");
+        text.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+            .unwrap_or_else(|| panic!("no {name} in {text:?}"))
+            .to_owned()
+    }
+
+    /// The value of `field` in the line of `shard` in `INFO` on `node`.
+    #[track_caller]
+    fn shard(&self, node: u64, shard: usize, field: &str) -> u64 {
+        let line = self.info(node, &format!("shard_{shard}"));
+        line.split(',')
+            .find_map(|part| part.strip_prefix(field)?.strip_prefix('='))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("no {field} in {line:?}"))
+    }
+
+    /// The node that serves every shard, by what the nodes say of
+    /// themselves. Waits for there to be one.
+    #[track_caller]
+    fn leader(&self) -> u64 {
+        let served = THREADS.to_string();
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            for node in self.running() {
+                let Some(text) = self.info_of(node) else {
+                    continue;
+                };
+                let says = |name: &str| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+                };
+                if says("ready") == Some("1") && says("shards_served") == Some(served.as_str()) {
+                    return node;
+                }
+            }
+            assert!(Instant::now() < deadline, "no node leads every shard");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Has the cluster change its members as `change` says, which makes
+    /// them those of epoch `epoch`, and waits until every shard of every
+    /// node in `nodes` has them.
+    #[track_caller]
+    fn change(&self, change: &str, epoch: u64, nodes: &[u64]) {
+        let deadline = Instant::now() + SETTLE;
+        'asked: loop {
+            assert!(Instant::now() < deadline, "'{change}' is not taken");
+            let leader = self.leader();
+            let file = self.data(leader).join("member-change");
+            let refused = self.data(leader).join("member-change.refused");
+            // Whole when the server sees it.
+            let written = self.data(leader).join("member-change.new");
+            fs::write(&written, change).unwrap();
+            fs::rename(&written, &file).unwrap();
+            let taken = Instant::now() + Duration::from_secs(5);
+            while file.exists() {
+                if let Ok(reason) = fs::read_to_string(&refused) {
+                    panic!("'{change}' is refused by node {leader}: {reason}");
+                }
+                if Instant::now() > taken {
+                    // The node does not lead the first shard any more.
+                    let _ = fs::remove_file(&file);
+                    continue 'asked;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            if let Ok(reason) = fs::read_to_string(&refused) {
+                panic!("'{change}' is refused by node {leader}: {reason}");
+            }
+            break;
+        }
+        for node in nodes {
+            for shard in 0..THREADS {
+                eventually(
+                    &format!("shard {shard} of node {node} does not get to epoch {epoch}"),
+                    || {
+                        self.info_of(*node).is_some()
+                            && self.shard(*node, shard, "members_epoch") == epoch
+                    },
+                );
+            }
+        }
+    }
+
+    /// Waits until `node` has executed what `leader` has committed, in
+    /// every shard.
+    #[track_caller]
+    fn caught_up(&self, node: u64, leader: u64) {
+        for shard in 0..THREADS {
+            eventually("the node does not catch up", || {
+                let commit = self.shard(leader, shard, "commit");
+                commit > 0 && self.shard(node, shard, "applied") >= commit
+            });
+        }
+    }
+
+    /// Writes the keys `name:0..count` on the node that leads, each
+    /// acknowledged; a write that a change of leader interrupts is made
+    /// again.
+    #[track_caller]
+    fn write(&self, name: &str, count: usize) {
+        let deadline = Instant::now() + SETTLE;
+        let mut at = 0;
+        while at < count {
+            assert!(Instant::now() < deadline, "the writes are not taken");
+            let leader = self.leader();
+            let Ok(mut client) =
+                Client::new(self.nodes[leader as usize - 1].as_ref().unwrap().addr)
+            else {
+                continue;
+            };
+            while at < count {
+                let (key, value) = (format!("{name}:{at}"), format!("value:{name}:{at}"));
+                match client.try_call(&["SET", &key, &value]) {
+                    Ok(Reply::Simple(_)) => at += 1,
+                    Ok(Reply::Error(_)) | Err(_) => break,
+                    Ok(other) => panic!("SET {key}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// Checks on `node`, which leads, that the keys `name:0..count` hold
+    /// what [`write`](Self::write) wrote. If the node says that it does
+    /// not lead, which a leader on a busy machine can come to, the node
+    /// that leads then is asked.
+    #[track_caller]
+    fn check(&self, mut node: u64, name: &str, count: usize) {
+        let deadline = Instant::now() + SETTLE;
+        let connect = |node: u64| {
+            let addr = self.nodes[node as usize - 1].as_ref().unwrap().addr;
+            Client::new(addr).expect("connect to the node")
+        };
+        let mut client = connect(node);
+        let mut at = 0;
+        while at < count {
+            let key = format!("{name}:{at}");
+            let expected = Reply::Bulk(Some(format!("value:{name}:{at}")));
+            match client.try_call(&["GET", &key]).expect("a reply") {
+                Reply::Error(error) => {
+                    assert!(Instant::now() < deadline, "GET {key} on node {node}: {error}");
+                    thread::sleep(Duration::from_millis(20));
+                    node = self.leader();
+                    client = connect(node);
+                }
+                reply => {
+                    assert_eq!(reply, expected, "GET {key} on node {node}");
+                    at += 1;
+                }
+            }
+        }
+    }
+
+    /// The members of the cluster as `node` says them: how many vote, how
+    /// many do not, and the epoch.
+    #[track_caller]
+    fn members(&self, node: u64) -> (String, String, String) {
+        (
+            self.info(node, "cluster_nodes"),
+            self.info(node, "cluster_learners"),
+            self.info(node, "members_epoch"),
+        )
+    }
+
+    /// Waits for `node`, which was removed from the cluster and whose
+    /// members are then `members`, to stop by itself, and checks what it
+    /// says.
+    #[track_caller]
+    fn stopped_as_removed(&mut self, node: u64, members: &str) {
+        let status = self.exited(node);
+        let said = self.logged(node);
+        assert!(!status.success(), "{status}: {said}");
+        let message = format!(
+            "node {node} is no longer a member of cluster 7: it was removed (members: \
+             {members}). The server stops; its data directory is of no further use"
+        );
+        assert!(said.contains(&message), "{said}");
+    }
+}
+
+fn counts(voters: u64, learners: u64, epoch: u64) -> (String, String, String) {
+    (voters.to_string(), learners.to_string(), epoch.to_string())
+}
+
+/// A value that makes the logs long enough to be cut short.
+const WRITES: usize = 2000;
+
+#[test]
+fn a_node_is_added_promoted_and_the_others_are_removed() {
+    let Some(mut cluster) = Cluster::started("members", 3, 4) else {
+        return;
+    };
+    let first = [1, 2, 3];
+    cluster.write("a", WRITES);
+    let leader = cluster.leader();
+    for node in first {
+        cluster.caught_up(node, leader);
+        assert_eq!(cluster.members(node), counts(3, 0, 0));
+    }
+    // The logs have been cut short on every node: whichever leads, what
+    // a new node needs of a shard it cannot get from the log.
+    for node in first {
+        eventually("a node does not cut its logs short", || {
+            cluster
+                .info(node, "raft_compactions")
+                .parse::<u64>()
+                .unwrap()
+                >= 1
+        });
+    }
+
+    // A fourth node: it knows of the cluster by --peers, and is nothing
+    // in it.
+    assert!(cluster.start(4, &[1, 2, 3, 4], Start::Join));
+    assert!(cluster.logged(4).contains("node 4 joins cluster 7"));
+    assert_eq!(cluster.members(4), counts(0, 0, 0));
+    assert_eq!(cluster.info(4, "ready"), "0");
+
+    // Added, it does not vote, and is sent what the cluster holds.
+    let add = format!("add 4 {}", cluster.address(4));
+    cluster.change(&add, 1, &[1, 2, 3, 4]);
+    let leader = cluster.leader();
+    cluster.caught_up(4, leader);
+    for node in [1, 2, 3, 4] {
+        assert_eq!(cluster.members(node), counts(3, 1, 1), "node {node}");
+    }
+    // The figure is that of the last tick.
+    eventually("the new node was sent no snapshot", || {
+        let sent = |node: &u64| {
+            cluster
+                .info(*node, "raft_snapshots_sent")
+                .parse::<u64>()
+                .unwrap()
+        };
+        first.iter().map(sent).sum::<u64>() >= 1
+    });
+    cluster.write("b", 100);
+
+    // Promoted, it votes.
+    cluster.change("promote 4", 2, &[1, 2, 3, 4]);
+    for node in [1, 2, 3, 4] {
+        eventually("the node is not told that there are four voters", || {
+            cluster.members(node) == counts(4, 0, 2)
+        });
+    }
+
+    // Every node is stopped and started, with the --peers it was first
+    // given: the three know of the fourth by their data directories.
+    for node in [1, 2, 3, 4] {
+        cluster.kill(node);
+    }
+    for node in first {
+        assert!(cluster.start(node, &first, Start::Again));
+        let said = cluster.logged(node);
+        assert!(
+            said.contains("and the members of the cluster are"),
+            "{said}"
+        );
+        assert!(
+            said.contains("(2 changes since the cluster began)"),
+            "{said}"
+        );
+    }
+    assert!(cluster.start(4, &[1, 2, 3, 4], Start::Again));
+    let said = cluster.logged(4);
+    assert!(
+        !said.contains("and the members of the cluster are"),
+        "{said}"
+    );
+    let leader = cluster.leader();
+    for node in [1, 2, 3, 4] {
+        cluster.caught_up(node, leader);
+        eventually("a node does not know the members after its start", || {
+            cluster.members(node) == counts(4, 0, 2)
+        });
+    }
+    cluster.write("c", 100);
+
+    // The first three are removed, one after the other, whichever of
+    // them leads: each stops, and what was written is on the fourth.
+    cluster.change("remove 3", 3, &[1, 2, 4]);
+    cluster.stopped_as_removed(3, "1, 2, 4");
+    // It is not started again,
+    let again = cluster.try_start(3, &first, Start::Again);
+    assert!(again.is_err(), "a removed node started");
+    let said = cluster.logged(3);
+    assert!(
+        said.contains("node 3 is no longer a member of cluster 7"),
+        "{said}"
+    );
+    // and the others go on without it.
+    cluster.write("d", 100);
+    cluster.change("remove 2", 4, &[1, 4]);
+    cluster.stopped_as_removed(2, "1, 4");
+    cluster.write("e", 100);
+    cluster.change("remove 1", 5, &[4]);
+    cluster.stopped_as_removed(1, "4");
+
+    assert_eq!(cluster.leader(), 4);
+    assert_eq!(cluster.members(4), counts(1, 0, 5));
+    cluster.check(4, "a", WRITES);
+    for name in ["b", "c", "d", "e"] {
+        cluster.check(4, name, 100);
+    }
+    cluster.write("f", 100);
+
+    // Alone, it starts again as the cluster it is.
+    cluster.kill(4);
+    assert!(cluster.start(4, &[1, 2, 3, 4], Start::Again));
+    assert_eq!(cluster.leader(), 4);
+    assert_eq!(cluster.members(4), counts(1, 0, 5));
+    cluster.check(4, "a", WRITES);
+    cluster.check(4, "f", 100);
+}
+
+#[test]
+fn a_node_that_was_down_when_it_was_removed_is_told_when_it_is_back() {
+    let Some(mut cluster) = Cluster::started("members-down", 3, 3) else {
+        return;
+    };
+    let all = [1, 2, 3];
+    cluster.write("a", 50);
+    let leader = cluster.leader();
+    // A node that does not lead goes down, and is removed while it is.
+    let down = if leader == 3 { 2 } else { 3 };
+    let left: Vec<u64> = all.into_iter().filter(|node| *node != down).collect();
+    cluster.caught_up(down, leader);
+    cluster.kill(down);
+    cluster.change(&format!("remove {down}"), 1, &left);
+    cluster.write("b", 50);
+
+    // Its data directory says that it is a member. Nobody connects to it
+    // any more; it asks, and is told.
+    assert!(cluster.start(down, &all, Start::Again));
+    let members: Vec<String> = left.iter().map(u64::to_string).collect();
+    cluster.stopped_as_removed(down, &members.join(", "));
+    let again = cluster.try_start(down, &all, Start::Again);
+    assert!(again.is_err(), "a removed node started");
+
+    let leader = cluster.leader();
+    assert_eq!(cluster.members(leader), counts(2, 0, 1));
+    cluster.check(leader, "a", 50);
+    cluster.check(leader, "b", 50);
+}
+
+#[test]
+fn a_node_that_was_alone_gets_a_second_node() {
+    let Some(mut cluster) = Cluster::started("members-alone", 1, 2) else {
+        return;
+    };
+    cluster.write("a", 100);
+    assert_eq!(cluster.members(1), counts(1, 0, 0));
+
+    assert!(cluster.start(2, &[1, 2], Start::Join));
+    let add = format!("add 2 {}", cluster.address(2));
+    cluster.change(&add, 1, &[1, 2]);
+    assert!(
+        cluster.logged(1).contains("listening for them on"),
+        "{}",
+        cluster.logged(1)
+    );
+    cluster.caught_up(2, 1);
+    cluster.change("promote 2", 2, &[1, 2]);
+    cluster.write("b", 100);
+
+    // Two voters: neither goes on alone, and both together do after a
+    // start of each.
+    cluster.kill(1);
+    cluster.kill(2);
+    assert!(cluster.start(1, &[1], Start::Again));
+    assert!(cluster.start(2, &[1, 2], Start::Again));
+    let leader = cluster.leader();
+    assert_eq!(cluster.members(leader), counts(2, 0, 2));
+    cluster.check(leader, "a", 100);
+    cluster.check(leader, "b", 100);
+}
+
+/// Where a member is reached is what the members say of it. `--peers` at
+/// a later start may name another address, which is tried while the
+/// member is not reached at the first.
+#[test]
+fn peers_names_another_address_for_a_member_that_is_not_reached() {
+    let Some(mut cluster) = Cluster::started("members-moved", 3, 3) else {
+        return;
+    };
+    cluster.write("a", 50);
+    let leader = cluster.leader();
+    cluster.caught_up(1, leader);
+    cluster.caught_up(2, leader);
+
+    // Nodes 1 and 2 come back and listen on other ports than those the
+    // members have for them, where nothing listens any more. Each is told
+    // where the other is now; node 3 is where it was.
+    cluster.kill(1);
+    cluster.kill(2);
+    let moved = [free_ports(PORT_STRIDE), free_ports(PORT_STRIDE)];
+    let listen = moved.map(|port| format!("127.0.0.1:{port}"));
+    let peers = format!("1={},2={},3={}", listen[0], listen[1], cluster.address(3));
+    for node in [1, 2] {
+        let more = ["--peer-listen", listen[node as usize - 1].as_str()];
+        let started = cluster.try_start_with(node, &peers, &more, Start::Again);
+        assert_eq!(started, Ok(true), "{}", cluster.logged(node));
+    }
+    let said = format!(
+        "node 2 is not reached at {}, where the members of the cluster have it; trying {} of \
+         --peers as well",
+        cluster.address(2),
+        listen[1]
+    );
+    eventually("node 1 does not try the address of --peers", || {
+        cluster.logged(1).contains(&said)
+    });
+    for node in [1, 2, 3] {
+        for shard in 0..THREADS {
+            eventually("the nodes are not all connected", || {
+                cluster.shard(node, shard, "peers_connected") == 2
+            });
+        }
+    }
+    // The members are what they were: --peers changed nothing in them.
+    let leader = cluster.leader();
+    assert_eq!(cluster.members(leader), counts(3, 0, 0));
+    cluster.check(leader, "a", 50);
+    cluster.write("b", 50);
+}
+
+/// `node.meta` is written anew under another name and put in place: a
+/// node that dies in between has the file it had, and brings it forward
+/// from its log at the next start.
+#[test]
+fn a_node_that_dies_while_it_records_the_members_records_them_at_its_next_start() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut cluster = Cluster::new("members-crash", 2);
+    cluster.kill_at = Some("meta-rename");
+    if !cluster.start(1, &[1], Start::New) {
+        return;
+    }
+    assert!(cluster.start(2, &[1, 2], Start::Join));
+    let meta = cluster.data(1).join("node.meta");
+    let before = fs::read_to_string(&meta).unwrap();
+    assert!(before.contains("\nmembers-epoch 0\n"), "{before}");
+    assert_eq!(cluster.leader(), 1);
+    cluster.write("a", 20);
+
+    let add = format!("add 2 {}", cluster.address(2));
+    fs::write(cluster.data(1).join("member-change"), &add).unwrap();
+    let status = cluster.exited(1);
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGKILL),
+        "{}",
+        cluster.logged(1)
+    );
+    assert_eq!(fs::read_to_string(&meta).unwrap(), before);
+    assert!(cluster.data(1).join("node.meta.tmp").exists());
+
+    // The change is in the log of the first shard: the node has the
+    // members of today once it has executed it, and writes them down.
+    assert!(cluster.start(1, &[1], Start::Again));
+    for node in [1, 2] {
+        for shard in 0..THREADS {
+            eventually("a shard does not get to the members", || {
+                cluster.shard(node, shard, "members_epoch") == 1
+            });
+        }
+    }
+    let member = format!("\nmember 2 {} learner\n", cluster.address(2));
+    eventually("node.meta is not brought forward", || {
+        let now = fs::read_to_string(&meta).unwrap_or_default();
+        now.contains("\nmembers-epoch 1\n") && now.contains(&member)
+    });
+    let now = fs::read_to_string(&meta).unwrap();
+    assert!(now.contains("\npeers 1\n"), "the first members stay: {now}");
+    assert_eq!(cluster.leader(), 1);
+    cluster.caught_up(2, 1);
+    cluster.check(1, "a", 20);
+}
+
+/// A node that joins with other settings than the cluster's is refused by
+/// the members before it has taken anything from them, stops, and leaves
+/// nothing behind. One that waits to be added keeps its directory.
+#[test]
+fn a_joiner_that_is_set_up_differently_stops_and_leaves_nothing() {
+    let Some(mut cluster) = Cluster::started("members-mismatch", 2, 3) else {
+        return;
+    };
+    cluster.write("a", 20);
+    let peers = cluster.peers(&[1, 2, 3]);
+    let other = ["--cluster-id", "8"];
+    let started = cluster.try_start_with(3, &peers, &other, Start::Join);
+    if started == Ok(true) {
+        // It asks the members, which nobody else does for it.
+        let status = cluster.exited(3);
+        assert!(!status.success(), "{status}");
+    }
+    let said = cluster.logged(3);
+    assert!(said.contains("this node cannot join its cluster"), "{said}");
+    assert!(said.contains("what the start wrote there is removed"), "{said}");
+    assert!(!cluster.data(3).exists(), "the directory is left behind");
+
+    // With the settings of the cluster it waits, however long, and its
+    // directory is its own.
+    assert!(cluster.start(3, &[1, 2, 3], Start::Join));
+    for shard in 0..THREADS {
+        eventually("the node that joins reaches no member", || {
+            cluster.shard(3, shard, "peers_connected") == 2
+        });
+    }
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(cluster.members(3), counts(0, 0, 0));
+    assert!(cluster.data(3).join("node.meta").exists());
+    assert!(!cluster.logged(3).contains("cannot join"), "{}", cluster.logged(3));
+
+    let add = format!("add 3 {}", cluster.address(3));
+    cluster.change(&add, 1, &[1, 2, 3]);
+    let leader = cluster.leader();
+    cluster.caught_up(3, leader);
+    cluster.check(leader, "a", 20);
+}
+
+#[test]
+fn what_joining_is_not_for_is_refused() {
+    let Some(mut cluster) = Cluster::started("members-refused", 1, 3) else {
+        return;
+    };
+    cluster.write("a", 10);
+
+    // A change that does not fit the members is refused where it is
+    // asked for, and changes nothing.
+    let file = cluster.data(1).join("member-change");
+    let refused = cluster.data(1).join("member-change.refused");
+    fs::write(&file, "promote 2").unwrap();
+    eventually("the change is not answered", || refused.exists());
+    assert!(!file.exists());
+    assert_eq!(cluster.members(1), counts(1, 0, 0));
+
+    // A node joins on a data directory that holds nothing: not on that of
+    // a node,
+    cluster.kill(1);
+    let status = cluster.try_start(1, &[1, 2], Start::Join).unwrap_err();
+    assert_eq!(status.code(), Some(1));
+    let said = cluster.logged(1);
+    assert!(said.contains("--cluster-state join"), "{said}");
+    assert!(said.contains("node.meta"), "{said}");
+    // and not on one that holds something else.
+    fs::create_dir_all(cluster.data(2)).unwrap();
+    fs::write(cluster.data(2).join("notes"), "x").unwrap();
+    let status = cluster.try_start(2, &[1, 2], Start::Join).unwrap_err();
+    assert_eq!(status.code(), Some(1));
+    let said = cluster.logged(2);
+    assert!(said.contains("notes"), "{said}");
+    let mut names: Vec<String> = fs::read_dir(cluster.data(2))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["LOCK", "notes"], "a refused start writes nothing");
+    // It names a node of the cluster beside itself.
+    let status = cluster.try_start(3, &[3], Start::Join).unwrap_err();
+    assert_eq!(status.code(), Some(2));
+    assert!(!cluster.data(3).exists(), "a refused start writes nothing");
+    // And a node that is not told to join does not start on nothing.
+    let status = cluster.try_start(3, &[1, 3], Start::Again).unwrap_err();
+    assert_eq!(status.code(), Some(1));
+    let said = cluster.logged(3);
+    assert!(said.contains("--cluster-state join"), "{said}");
+
+    // The node whose directory it is starts on it as before.
+    assert!(cluster.start(1, &[1], Start::Again));
+    assert_eq!(cluster.leader(), 1);
+    cluster.check(1, "a", 10);
+}

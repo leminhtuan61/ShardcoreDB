@@ -971,6 +971,10 @@ pub struct Stats {
     /// Times this member was told that its node was removed
     /// ([`Shard::removed`]).
     pub removals_told: u64,
+    /// Times another node said members of this group that are not this
+    /// member's and have been through as many changes: the nodes did not
+    /// begin with the same members. Nothing is done about it.
+    pub members_differed: u64,
 }
 
 impl Stats {
@@ -999,6 +1003,7 @@ impl Stats {
         self.changes_followed += other.changes_followed;
         self.members_diverged += other.members_diverged;
         self.removals_told += other.removals_told;
+        self.members_differed += other.members_differed;
     }
 }
 
@@ -1283,6 +1288,9 @@ pub struct Shard<T> {
     unpublished: bool,
     /// This node was removed from the group.
     removed: bool,
+    /// The members another node said, if that is how this node found out
+    /// that it was removed.
+    removed_by: Option<MemberTable>,
     /// As the leader: the members are more than one change away from
     /// those of shard 0.
     diverged: bool,
@@ -1546,6 +1554,7 @@ impl<T> Shard<T> {
             table_changed: false,
             unpublished: true,
             removed: false,
+            removed_by: None,
             diverged: false,
             failed: None,
             stopped: false,
@@ -1589,6 +1598,14 @@ impl<T> Shard<T> {
     /// it is found out again.
     pub fn removed(&self) -> bool {
         self.removed
+    }
+
+    /// The members of the group as another node said them, if that is
+    /// how this node found out that it was removed: they are later than
+    /// [`members`](Self::members), which this member cannot bring forward
+    /// any more, and do not name this node.
+    pub fn removed_by(&self) -> Option<&MemberTable> {
+        self.removed_by.as_ref()
     }
 
     /// `true` while this member leads its group and finds the group's
@@ -1650,7 +1667,15 @@ impl<T> Shard<T> {
         let removed = theirs.standing(self.config.node.id) == Standing::Removed;
         if later && removed && !self.removed {
             self.removed = true;
+            self.removed_by = Some(theirs.clone());
             self.stats.removals_told += 1;
+        }
+        // The same number of changes, and other members: the nodes were
+        // not started with the same list. A node that has no members yet
+        // has nothing to compare.
+        let both = !theirs.is_empty() && !self.table.is_empty();
+        if both && theirs.epoch() == self.table.epoch() && *theirs != self.table {
+            self.stats.members_differed += 1;
         }
     }
 

@@ -997,7 +997,8 @@ simulation), and in the server `worker/replicated.rs` (the loop), `dispatch/repl
 (connections), `persist/replicated.rs` and `worker/replicated/transfer.rs` (snapshots and
 their transfer), `cluster.rs` (options, `node.meta`, `INFO replication`).
 
-Not there: membership change, reads served by followers, hot keys on a replicated node,
+Not there: a command that changes the members (the storage, the start-up and the
+connections between nodes follow a change), reads served by followers, hot keys on a replicated node,
 `--wal-sync interval`, and any run on more than one machine.
 
 ## Observability and operations

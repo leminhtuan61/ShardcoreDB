@@ -8,24 +8,30 @@
 //! loaded with another number of threads. So the first start writes these
 //! values to the file `node.meta` in the data directory, and every later
 //! start compares the file with the command line and refuses to run on any
-//! difference, naming both values.
+//! difference in them, naming both values.
 //!
 //! The file is text, one field per line in a fixed order, closed by a
 //! checksum of everything before it:
 //!
 //! ```text
-//! shardcoredb-node-meta 1
+//! shardcoredb-node-meta 2
 //! cluster-id 7
 //! node-id 1
 //! threads 4
 //! shard-layout ef7665726b696c6c
 //! log-format 2
 //! entry-format 1
-//! snapshot-format 2
+//! snapshot-format 3
 //! peers 3
 //! peer 1 10.0.0.1:7000
 //! peer 2 10.0.0.2:7000
 //! peer 3 10.0.0.3:7000
+//! members-epoch 2
+//! highest-id 4
+//! members 3
+//! member 1 10.0.0.1:7000 voter
+//! member 2 10.0.0.2:7000 voter
+//! member 4 10.0.0.4:7000 learner
 //! checksum 0123456789abcdef
 //! ```
 //!
@@ -34,9 +40,43 @@
 //! checksum line. A file that does not read back exactly as this code would
 //! write it is damaged, and a server does not start with a damaged file.
 //!
+//! # The two lists of members
+//!
+//! **`peer` lines: the members the node began with.** They are the
+//! `--peers` of the first start of a node of a new cluster, and there are
+//! none for a node that joined a cluster later
+//! ([`ClusterState::Join`]). They are written once and never change. A
+//! shard that has no snapshot executes its log from the first entry, the
+//! changes of the members among them, and has to begin with the members
+//! the log began with ([`Roster::first`]); the members of today would make
+//! it apply every change a second time, to the wrong members. A snapshot
+//! that names its members by id alone (format version 2) was written
+//! before the members could change, so its members are these too, and
+//! this is where their addresses are.
+//!
+//! **`member` lines: the members of today**, as the group of the first
+//! shard had applied them when the file was last written, with the number
+//! of changes so far (`members-epoch`) and the highest node id that was
+//! ever a member (`highest-id`). They are for the next start, which finds
+//! in them whom to connect to before any shard has read its files, and
+//! for whoever reads the file. They decide nothing: each shard takes its
+//! members from its own snapshot and log. A file that is behind those,
+//! because the server went down between a change and the writing of the
+//! file, is written again once the first shard has applied its log
+//! ([`NodeMeta::write`]); a file that is ahead of them is left as it is.
+//!
+//! A file of version 1 has the `peer` lines and no members of today. It
+//! is read as the file of a cluster whose members never changed, which is
+//! what the servers that wrote it had, and written anew in version 2 by
+//! the start that reads it.
+//!
+//! # Writing
+//!
 //! The file is written under a temporary name, synced, renamed, and the
-//! directory is synced. A server that dies before the rename leaves no
-//! `node.meta`, and its next start is a first start again.
+//! directory is synced, at the first start and whenever the members have
+//! changed. A server that dies before the first rename leaves no
+//! `node.meta`, and its next start is a first start again; one that dies
+//! before a later rename leaves the file as it was.
 
 use std::fs::{self, File};
 use std::io::{self, Write as _};
@@ -44,6 +84,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::str::FromStr;
 
+use shardcoredb_replication::members::{Member, MemberRole, MemberTable};
 use shardcoredb_replication::{entry, wal};
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -52,7 +93,72 @@ use super::{
     META_VERSION, Peer, Settings, parse_address, peer_list,
 };
 use crate::dispatch::SHARD_LAYOUT;
-use crate::snapshot::REPLICATED_FORMAT_VERSION;
+use crate::snapshot::{REPLICATED_FORMAT_VERSION, REPLICATED_IDS_FORMAT_VERSION};
+
+/// The version of the file that has no members of today.
+const META_VERSION_1: u32 = 1;
+
+/// The members a cluster begins with when it is started with these
+/// `--peers`: all of them vote, each at its address, and nothing has
+/// changed yet.
+pub fn table_of(peers: &[Peer]) -> MemberTable {
+    let members = peers.iter().map(|peer| Member {
+        id: peer.id,
+        role: MemberRole::Voter,
+        address: peer.address(),
+    });
+    MemberTable::new(0, 0, members.collect()).unwrap_or_default()
+}
+
+/// The members of `table` as `--peers` would name them. A member whose
+/// address is not `<host>:<port>` is left out: nothing connects to it.
+pub fn peers_of(table: &MemberTable) -> Vec<Peer> {
+    let members = table.members().iter();
+    members
+        .filter_map(|member| Peer::at(member.id, &member.address).ok())
+        .collect()
+}
+
+/// What a start knows of the members of the cluster before a shard has
+/// read its files; see the [module](self).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Roster {
+    /// The members the node began with; none for a node that joined.
+    pub first: MemberTable,
+    /// The members of today as `node.meta` has them; none for a node that
+    /// joins and has not been told.
+    pub known: MemberTable,
+    /// What `--peers` names: further addresses, for nodes that are not in
+    /// the members of a shard.
+    pub hints: Vec<Peer>,
+    /// Where thread 0 of this node listens for the other nodes
+    /// ([`Settings::listens_at`]): what `--peer-listen` says, or else the
+    /// node's own entry in `--peers`. Never what the members say of this
+    /// node, which is where the others reach it.
+    pub listen: Option<SocketAddr>,
+}
+
+impl Roster {
+    /// The other nodes to connect to for a shard whose group has the
+    /// members `table` (none, on a node that joins and has not been
+    /// told), each with the address to reach it at: the members, and
+    /// every node that [`known`](Self::known) or `--peers` names and that
+    /// the members have not left behind, since a later change may have
+    /// added it.
+    pub fn others(&self, node: u64, table: &MemberTable) -> Vec<Peer> {
+        let mut others = peers_of(table);
+        let hints = peers_of(&self.known).into_iter().chain(self.hints.clone());
+        for hint in hints {
+            let unknown = table.is_empty() || hint.id > table.highest_id();
+            if unknown && !others.iter().any(|other| other.id == hint.id) {
+                others.push(hint);
+            }
+        }
+        others.retain(|other| other.id != node);
+        others.sort_by_key(|other| other.id);
+        others
+    }
+}
 
 const META_MAGIC: &str = "shardcoredb-node-meta";
 
@@ -71,11 +177,22 @@ impl Settings {
         self.validate().map_err(Error::Invalid)?;
         self.validate_ports(threads, client)
             .map_err(Error::Invalid)?;
-        let meta = NodeMeta::of(self, threads);
+        let given = NodeMeta::of(self, threads);
         let dir = &self.data_dir;
         let lock = DirLock::acquire(dir)?;
-        let found = meta.check(dir)?;
+        let stored = NodeMeta::read(dir)?;
+        if let Some((stored, _)) = &stored {
+            let differences = stored.differences(&given);
+            if !differences.is_empty() {
+                return Err(Error::Mismatch {
+                    path: dir.join(META_NAME),
+                    differences,
+                });
+            }
+        }
+        let found = stored.is_some();
         let new = self.cluster_state == ClusterState::New;
+        let join = self.cluster_state == ClusterState::Join;
         let shard = shard_directory(dir);
         if found && new {
             return Err(Error::NotNew {
@@ -89,7 +206,22 @@ impl Settings {
                 holds: format!("{shard}, the logs and snapshots of a shard, and no {META_NAME}"),
             });
         }
-        if !found && !new && self.peers.len() > 1 {
+        if join {
+            let holds = match (found, &shard) {
+                (true, _) => Some(format!("{META_NAME}, the file of a node that has started")),
+                (false, Some(shard)) => Some(format!(
+                    "{shard}, the logs and snapshots of a shard, and no {META_NAME}"
+                )),
+                (false, None) => first_file(dir).map(|name| format!("'{name}'")),
+            };
+            if let Some(holds) = holds {
+                return Err(Error::NotEmpty {
+                    path: dir.clone(),
+                    holds,
+                });
+            }
+        }
+        if !found && !new && !join && self.peers.len() > 1 {
             let found = match (&lock, shard.is_some() || holds_files(dir)) {
                 (None, _) => Found::Missing,
                 (Some(_), false) => Found::Empty,
@@ -100,8 +232,54 @@ impl Settings {
                 found,
             });
         }
-        Ok(Claim { meta, lock, found })
+        let mut warnings = Vec::new();
+        let (meta, version) = match stored {
+            Some((stored, version)) => {
+                // The directory knows that the node was removed: its first
+                // shard had applied that when the file was written.
+                let members = &stored.members;
+                if !members.is_empty()
+                    && !members.contains(self.node_id)
+                    && self.node_id <= members.highest_id()
+                {
+                    let members = members.members().iter().map(|member| member.id);
+                    return Err(Error::Removed {
+                        node: self.node_id,
+                        cluster: self.cluster_id,
+                        members: members.collect(),
+                    });
+                }
+                warnings.extend(stored.peers_warning(self));
+                (stored, Some(version))
+            }
+            None => (given, None),
+        };
+        let roster = Roster {
+            first: table_of(&meta.peers),
+            known: meta.members.clone(),
+            hints: self.peers.clone(),
+            listen: self.listens_at(client.ip()),
+        };
+        Ok(Claim {
+            meta,
+            lock,
+            version,
+            roster,
+            warnings,
+        })
     }
+}
+
+/// The name of an entry of `dir` other than the lock file and what a start
+/// that died before it had written `node.meta` left, if there is one.
+fn first_file(dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut names: Vec<String> = entries
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name != LOCK_NAME && name != META_TMP_NAME)
+        .collect();
+    names.sort();
+    names.into_iter().next()
 }
 
 /// The name of an entry of `dir` that is the directory of a shard, if
@@ -130,11 +308,16 @@ fn holds_files(dir: &Path) -> bool {
 pub struct Claim {
     meta: NodeMeta,
     lock: Option<DirLock>,
-    found: bool,
+    /// The version of the `node.meta` that was found; `None` if there is
+    /// none.
+    version: Option<u32>,
+    roster: Roster,
+    warnings: Vec<String>,
 }
 
 impl Claim {
-    /// What the directory records, or will.
+    /// What the directory records, or will: the file that was found, or,
+    /// for a first start, what this start writes.
     pub fn meta(&self) -> &NodeMeta {
         &self.meta
     }
@@ -142,7 +325,18 @@ impl Claim {
     /// `true` if the directory has no `node.meta` yet: this start is the
     /// node's first.
     pub fn first_start(&self) -> bool {
-        !self.found
+        self.version.is_none()
+    }
+
+    /// What the start knows of the members.
+    pub fn roster(&self) -> &Roster {
+        &self.roster
+    }
+
+    /// What is allowed but worth saying: a `--peers` that is not the
+    /// members the directory knows.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// `true` if the directory was there when it was checked.
@@ -170,7 +364,27 @@ impl Claim {
                 })?
             }
         };
-        self.meta.open(dir)?;
+        let io = |action, name: &str| {
+            let path = dir.join(name);
+            move |error| Error::Io {
+                action,
+                path,
+                error,
+            }
+        };
+        match self.version {
+            None => {
+                self.meta.open(dir)?;
+            }
+            // A file of an earlier version is brought forward.
+            Some(version) if version != META_VERSION => {
+                self.meta
+                    .write_temporary(dir)
+                    .map_err(io("write", META_TMP_NAME))?;
+                publish(dir).map_err(io("put in place", META_NAME))?;
+            }
+            Some(_) => {}
+        }
         Ok(lock)
     }
 }
@@ -219,8 +433,13 @@ pub struct NodeMeta {
     pub entry_format: u32,
     /// Version of the format of the snapshot of a replicated shard.
     pub snapshot_format: u32,
-    /// See [`Settings::peers`].
+    /// The members the node began with: the `--peers` of its first start
+    /// in a new cluster, none for a node that joined. Never changed; see
+    /// the [module](self).
     pub peers: Vec<Peer>,
+    /// The members of today, as the group of the first shard had applied
+    /// them when the file was written.
+    pub members: MemberTable,
 }
 
 /// Whether [`NodeMeta::open`] found the data directory new.
@@ -236,7 +455,11 @@ impl NodeMeta {
     /// What a server with these settings and `threads` threads records,
     /// with the layout and the format versions of this build.
     pub fn of(settings: &Settings, threads: usize) -> Self {
-        let mut peers = settings.peers.clone();
+        // A node that joins begins with no members: it is told them.
+        let mut peers = match settings.cluster_state {
+            ClusterState::Join => Vec::new(),
+            ClusterState::New | ClusterState::Existing => settings.peers.clone(),
+        };
         peers.sort_by_key(|peer| peer.id);
         Self {
             cluster_id: settings.cluster_id,
@@ -246,14 +469,20 @@ impl NodeMeta {
             log_format: wal::FORMAT_VERSION,
             entry_format: u32::from(entry::FORMAT_VERSION),
             snapshot_format: REPLICATED_FORMAT_VERSION,
+            members: table_of(&peers),
             peers,
         }
     }
 
     /// The contents of the file.
     pub fn encode(&self) -> String {
+        self.encode_as(META_VERSION)
+    }
+
+    /// The contents of the file in `version` of its format.
+    fn encode_as(&self, version: u32) -> String {
         let mut text = format!(
-            "{META_MAGIC} {META_VERSION}\n\
+            "{META_MAGIC} {version}\n\
              cluster-id {}\n\
              node-id {}\n\
              threads {}\n\
@@ -274,44 +503,72 @@ impl NodeMeta {
         for peer in &self.peers {
             text.push_str(&format!("peer {} {}\n", peer.id, peer.address()));
         }
+        if version != META_VERSION_1 {
+            text.push_str(&format!(
+                "members-epoch {}\nhighest-id {}\nmembers {}\n",
+                self.members.epoch(),
+                self.members.highest_id(),
+                self.members.members().len()
+            ));
+            for member in self.members.members() {
+                let role = match member.role {
+                    MemberRole::Voter => "voter",
+                    MemberRole::Learner => "learner",
+                };
+                text.push_str(&format!("member {} {} {role}\n", member.id, member.address));
+            }
+        }
         let checksum = xxh3_64(text.as_bytes());
         text.push_str(&format!("checksum {checksum:016x}\n"));
         text
     }
 
     /// Reads the contents of the file `path`; the path is only for the
-    /// error.
+    /// error. A file of version 1 is read as that of a cluster whose
+    /// members never changed.
     pub fn decode(bytes: &[u8], path: &Path) -> Result<Self, Error> {
+        Self::decode_version(bytes, path).map(|(meta, _)| meta)
+    }
+
+    /// As [`decode`](Self::decode), with the version of the file.
+    fn decode_version(bytes: &[u8], path: &Path) -> Result<(Self, u32), Error> {
         let damaged = |reason: String| Error::Damaged {
             path: path.to_owned(),
             reason,
         };
         let text = std::str::from_utf8(bytes).map_err(|_| damaged("it is not text".to_owned()))?;
         let first = text.lines().next().unwrap_or_default();
-        match first.strip_prefix(META_MAGIC).map(str::trim_start) {
+        let version = match first.strip_prefix(META_MAGIC).map(str::trim_start) {
             None if text.is_empty() => return Err(damaged("it is empty".to_owned())),
             None => return Err(damaged("it does not begin as a node.meta file".to_owned())),
-            Some(version) if version != META_VERSION.to_string() => {
+            Some(version) if version == META_VERSION.to_string() => META_VERSION,
+            Some(version) if version == META_VERSION_1.to_string() => META_VERSION_1,
+            Some(version) => {
                 return Err(Error::MetaVersion {
                     path: path.to_owned(),
                     found: version.to_owned(),
                 });
             }
-            Some(_) => {}
-        }
-        let meta = Self::fields(text).map_err(damaged)?;
+        };
+        let mut meta = Self::fields(text, version).map_err(damaged)?;
         // Whatever else differs from what this code writes: other spacing,
         // a number with leading zeros, bytes behind the checksum.
-        if meta.encode() != text {
+        if meta.encode_as(version) != text {
             return Err(damaged(
                 "its contents are not in the form the server writes".to_owned(),
             ));
         }
-        Ok(meta)
+        // The servers that wrote version 1 wrote snapshots that name their
+        // members by id; this one reads those, and writes its own.
+        if version == META_VERSION_1 && meta.snapshot_format == REPLICATED_IDS_FORMAT_VERSION {
+            meta.snapshot_format = REPLICATED_FORMAT_VERSION;
+        }
+        Ok((meta, version))
     }
 
-    /// The fields of a file whose first line has been checked.
-    fn fields(text: &str) -> Result<Self, String> {
+    /// The fields of a file of `version` whose first line has been
+    /// checked.
+    fn fields(text: &str, version: u32) -> Result<Self, String> {
         let body_len = text
             .trim_end_matches('\n')
             .rfind('\n')
@@ -366,6 +623,43 @@ impl NodeMeta {
         if !peers.is_sorted_by(|a, b| a.id < b.id) {
             return Err("its peers are not in ascending order of their ids".to_owned());
         }
+        let members = if version == META_VERSION_1 {
+            table_of(&peers)
+        } else {
+            let epoch = number("members-epoch", field("members-epoch")?)?;
+            let highest_id = number("highest-id", field("highest-id")?)?;
+            let count: usize = number("members", field("members")?)?;
+            let mut members = Vec::new();
+            for _ in 0..count {
+                let member = field("member")?;
+                let invalid = || format!("the field 'member' has the value '{member}'");
+                let mut parts = member.split(' ');
+                let (Some(id), Some(address), Some(role), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(invalid());
+                };
+                let role = match role {
+                    "voter" => MemberRole::Voter,
+                    "learner" => MemberRole::Learner,
+                    _ => return Err(invalid()),
+                };
+                parse_address(address).map_err(|_| invalid())?;
+                members.push(Member {
+                    id: id.parse().map_err(|_| invalid())?,
+                    role,
+                    address: address.to_owned(),
+                });
+            }
+            if !members.is_sorted_by(|a, b| a.id < b.id) {
+                return Err("its members are not in ascending order of their ids".to_owned());
+            }
+            if members.last().is_some_and(|last| last.id > highest_id) {
+                return Err("it has a member above its highest id".to_owned());
+            }
+            MemberTable::new(epoch, highest_id, members)
+                .ok_or("its members are not those of a cluster")?
+        };
         Ok(Self {
             cluster_id,
             node_id,
@@ -375,11 +669,14 @@ impl NodeMeta {
             entry_format,
             snapshot_format,
             peers,
+            members,
         })
     }
 
     /// Every value in which the file's contents, `self`, differ from what
-    /// the server is started with.
+    /// the server is started with, of those that have to be the same at
+    /// every start. The members are not among them: `--peers` names them
+    /// at the first start only ([`peers_warning`](Self::peers_warning)).
     pub fn differences(&self, given: &Self) -> Vec<Difference> {
         let mut differences = Vec::new();
         let mut compare = |what, stored: String, given: String| {
@@ -406,7 +703,6 @@ impl NodeMeta {
             self.threads.to_string(),
             given.threads.to_string(),
         );
-        compare("--peers", peer_list(&self.peers), peer_list(&given.peers));
         compare(
             "the rule that assigns keys to shards",
             format!("{:016x}", self.shard_layout),
@@ -430,28 +726,78 @@ impl NodeMeta {
         differences
     }
 
+    /// What there is to say about the `--peers` of a later start, if they
+    /// are not the members this file, `self`, knows.
+    pub fn peers_warning(&self, given: &Settings) -> Option<String> {
+        let stored = match self.members.is_empty() {
+            true => self.peers.clone(),
+            false => peers_of(&self.members),
+        };
+        let mut named = given.peers.clone();
+        named.sort_by_key(|peer| peer.id);
+        if stored == named {
+            return None;
+        }
+        if stored.is_empty() {
+            // A node that joined and was not told the members before it
+            // went down: `--peers` is all it has.
+            return None;
+        }
+        Some(format!(
+            "--peers names {}, and the members of the cluster are {} as the data directory \
+             last knew them ({} changes since the cluster began). The members are taken from \
+             the data directory; the addresses of --peers are tried for nodes that it does \
+             not know",
+            peer_list(&named),
+            peer_list(&stored),
+            self.members.epoch()
+        ))
+    }
+
+    /// Reads the `node.meta` of `dir` with the version of its format;
+    /// `None` if `dir` has none, which is also the case if `dir` does not
+    /// exist.
+    pub fn read(dir: &Path) -> Result<Option<(Self, u32)>, Error> {
+        let path = dir.join(META_NAME);
+        match fs::read(&path) {
+            Ok(bytes) => Self::decode_version(&bytes, &path).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::Io {
+                action: "read",
+                path,
+                error,
+            }),
+        }
+    }
+
     /// Compares the `node.meta` of `dir` with `self`, without writing
     /// anything: `true` if the file is there and agrees, `false` if `dir`
     /// has none, which is also the case if `dir` does not exist.
     pub fn check(&self, dir: &Path) -> Result<bool, Error> {
-        let path = dir.join(META_NAME);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => {
-                return Err(Error::Io {
-                    action: "read",
-                    path,
-                    error,
-                });
-            }
+        let Some((stored, _)) = Self::read(dir)? else {
+            return Ok(false);
         };
-        let differences = Self::decode(&bytes, &path)?.differences(self);
+        let differences = stored.differences(self);
         if differences.is_empty() {
             Ok(true)
         } else {
-            Err(Error::Mismatch { path, differences })
+            Err(Error::Mismatch {
+                path: dir.join(META_NAME),
+                differences,
+            })
         }
+    }
+
+    /// Writes the file anew in `dir`, where there is one: under its
+    /// temporary name, synced, renamed over the file, and the directory
+    /// synced. The file is the old one or the new one whenever the server
+    /// goes down. For the members of today, after a change of them; one
+    /// call at a time.
+    pub fn write(&self, dir: &Path) -> io::Result<()> {
+        crate::cluster::place("meta-write");
+        self.write_temporary(dir)?;
+        crate::cluster::place("meta-rename");
+        publish(dir)
     }
 
     /// Makes `dir` the data directory of the node `self` describes, or
@@ -499,6 +845,8 @@ fn publish(dir: &Path) -> io::Result<()> {
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use shardcoredb_replication::members::MemberChange;
 
     use super::super::tests::{PEERS, client, settings, with};
     use super::*;
@@ -765,10 +1113,12 @@ mod tests {
         assert_eq!(meta.snapshot_format, REPLICATED_FORMAT_VERSION);
         let text = meta.encode();
         let expected = format!(
-            "shardcoredb-node-meta 1\ncluster-id 7\nnode-id 1\nthreads 4\n\
+            "shardcoredb-node-meta 2\ncluster-id 7\nnode-id 1\nthreads 4\n\
              shard-layout {SHARD_LAYOUT:016x}\nlog-format 2\nentry-format 1\n\
-             snapshot-format 2\npeers 3\npeer 1 10.0.0.1:7000\npeer 2 10.0.0.2:7000\n\
-             peer 3 10.0.0.3:7000\nchecksum "
+             snapshot-format 3\npeers 3\npeer 1 10.0.0.1:7000\npeer 2 10.0.0.2:7000\n\
+             peer 3 10.0.0.3:7000\nmembers-epoch 0\nhighest-id 3\nmembers 3\n\
+             member 1 10.0.0.1:7000 voter\nmember 2 10.0.0.2:7000 voter\n\
+             member 3 10.0.0.3:7000 voter\nchecksum "
         );
         assert!(text.starts_with(&expected), "{text}");
         assert_eq!(text.len(), expected.len() + 17);
@@ -780,7 +1130,7 @@ mod tests {
 
     /// Where a node listens is not what it is: the file is the same with
     /// any `--peer-listen`, and a start with another one finds no
-    /// difference, while `--peers` is compared as ever.
+    /// difference.
     #[test]
     fn where_the_node_listens_is_not_recorded() {
         let of = |more: &[&str]| NodeMeta::of(&with(more).unwrap().unwrap(), 4);
@@ -802,14 +1152,8 @@ mod tests {
             &["--peer-listen", "0.0.0.0:7400"][..],
             &["--peers", "1=10.0.0.1:7400"],
         ];
-        let error = of(&other.concat()).open(&dir.0).unwrap_err();
-        let message = error.to_string();
-        assert!(
-            message.contains(&format!(
-                "--peers is 1=10.0.0.1:7400 for this start and {PEERS}"
-            )),
-            "{message}"
-        );
+        // Nor is another `--peers` a difference after the first start.
+        assert_eq!(of(&other.concat()).open(&dir.0).unwrap(), Opened::Matched);
         assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
     }
 
@@ -879,27 +1223,21 @@ mod tests {
             [difference("--node-id", "1", "2")]
         );
         assert_eq!(mismatch(&of(&[], 8)), [difference("--threads", "4", "8")]);
-        // A node more, a node fewer, another host, another port, another id.
+        // Other nodes in `--peers` are not a difference: the members are
+        // those of the directory.
+        let dir = TempDir::new();
+        of(&[], 4).open(&dir.0).unwrap();
         for peers in [
             "1=10.0.0.1:7000,2=10.0.0.2:7000,3=10.0.0.3:7000,4=10.0.0.4:7000,5=10.0.0.5:7000",
             "1=10.0.0.1:7000",
             "1=10.0.0.1:7000,2=10.0.0.2:7000,3=10.0.0.9:7000",
-            "1=10.0.0.1:7001,2=10.0.0.2:7000,3=10.0.0.3:7000",
-            "1=10.0.0.1:7000,2=10.0.0.2:7000,4=10.0.0.3:7000",
+            "3=10.0.0.3:7000,1=10.0.0.1:7000,2=10.0.0.2:7000",
         ] {
             assert_eq!(
-                mismatch(&of(&["--peers", peers], 4)),
-                [difference("--peers", PEERS, peers)]
+                of(&["--peers", peers], 4).open(&dir.0).unwrap(),
+                Opened::Matched
             );
         }
-        // The order on the command line is not a difference.
-        let reordered = "3=10.0.0.3:7000,1=10.0.0.1:7000,2=10.0.0.2:7000";
-        let dir = TempDir::new();
-        of(&[], 4).open(&dir.0).unwrap();
-        assert_eq!(
-            of(&["--peers", reordered], 4).open(&dir.0).unwrap(),
-            Opened::Matched
-        );
         // Nor is anything that is not recorded.
         let timing = of(
             &[
@@ -940,7 +1278,7 @@ mod tests {
         build.snapshot_format = 9;
         assert_eq!(
             mismatch(&build),
-            [difference("the version of the snapshot format", "2", "9")]
+            [difference("the version of the snapshot format", "3", "9")]
         );
 
         // Several at once are all named.
@@ -961,7 +1299,6 @@ mod tests {
                 "--cluster-id",
                 "--node-id",
                 "--threads",
-                "--peers",
                 "the rule that assigns keys to shards",
                 "the version of the log format",
                 "the version of the log entry format",
@@ -1062,7 +1399,7 @@ mod tests {
         );
         damaged(
             field("peers 3", "peers 2").as_bytes(),
-            "not in the form the server writes",
+            "the field 'members-epoch' is missing",
         );
         damaged(
             field("threads 4", "threads 04").as_bytes(),
@@ -1080,6 +1417,300 @@ mod tests {
             field("peer 2 10.0.0.2:7000", "peer 1 10.0.0.2:7000").as_bytes(),
             "its peers are not in ascending order of their ids",
         );
+
+        // The members of today.
+        damaged(
+            field("members-epoch 0\n", "").as_bytes(),
+            "the field 'members-epoch' is missing",
+        );
+        damaged(
+            field("highest-id 3", "highest-id three").as_bytes(),
+            "the field 'highest-id' has the value 'three'",
+        );
+        damaged(
+            field("members 3", "members 4").as_bytes(),
+            "the field 'member' is missing",
+        );
+        damaged(
+            field("members 3", "members 2").as_bytes(),
+            "not in the form the server writes",
+        );
+        damaged(
+            field(
+                "member 2 10.0.0.2:7000 voter",
+                "member 2 10.0.0.2:7000 leader",
+            )
+            .as_bytes(),
+            "the field 'member' has the value '2 10.0.0.2:7000 leader'",
+        );
+        damaged(
+            field("member 2 10.0.0.2:7000 voter", "member 2 10.0.0.2:7000").as_bytes(),
+            "the field 'member' has the value '2 10.0.0.2:7000'",
+        );
+        damaged(
+            field("member 2 10.0.0.2:7000 voter", "member 2 10.0.0.2 voter").as_bytes(),
+            "the field 'member' has the value '2 10.0.0.2 voter'",
+        );
+        damaged(
+            field(
+                "member 2 10.0.0.2:7000 voter",
+                "member 1 10.0.0.2:7000 voter",
+            )
+            .as_bytes(),
+            "its members are not in ascending order of their ids",
+        );
+        damaged(
+            field("highest-id 3", "highest-id 2").as_bytes(),
+            "it has a member above its highest id",
+        );
+        // Not the highest of its members: an id that was a member once.
+        let dir = TempDir::new();
+        fs::write(dir.meta(), field("highest-id 3", "highest-id 9")).unwrap();
+        let (read, version) = NodeMeta::read(&dir.0).unwrap().unwrap();
+        assert_eq!((read.members.highest_id(), version), (9, META_VERSION));
+    }
+
+    /// The members of `settings()` after node 3 was removed and node 4
+    /// added as a learner.
+    fn changed() -> MemberTable {
+        let table = table_of(&settings().peers);
+        let table = table.change(&MemberChange::Remove { id: 3 }).unwrap();
+        let add = MemberChange::Add {
+            id: 4,
+            address: "10.0.0.4:7000".to_owned(),
+        };
+        table.change(&add).unwrap()
+    }
+
+    #[test]
+    fn the_members_of_today_are_written_beside_those_the_node_began_with() {
+        let dir = TempDir::new();
+        let mut meta = NodeMeta::of(&settings(), 4);
+        meta.open(&dir.0).unwrap();
+        let first = meta.peers.clone();
+        meta.members = changed();
+        meta.write(&dir.0).unwrap();
+        assert!(!dir.0.join(META_TMP_NAME).exists());
+        let text = fs::read_to_string(dir.meta()).unwrap();
+        let expected = "peers 3\npeer 1 10.0.0.1:7000\npeer 2 10.0.0.2:7000\n\
+             peer 3 10.0.0.3:7000\nmembers-epoch 2\nhighest-id 4\nmembers 3\n\
+             member 1 10.0.0.1:7000 voter\nmember 2 10.0.0.2:7000 voter\n\
+             member 4 10.0.0.4:7000 learner\nchecksum ";
+        assert!(text.contains(expected), "{text}");
+        let (read, version) = NodeMeta::read(&dir.0).unwrap().unwrap();
+        assert_eq!((&read, version), (&meta, META_VERSION));
+        // However often the members change, the first ones stay.
+        for _ in 0..3 {
+            let (mut read, _) = NodeMeta::read(&dir.0).unwrap().unwrap();
+            let promote = MemberChange::Promote { id: 4 };
+            read.members = read.members.change(&promote).unwrap_or(changed());
+            read.write(&dir.0).unwrap();
+            assert_eq!(NodeMeta::read(&dir.0).unwrap().unwrap().0.peers, first);
+        }
+
+        // The next start goes by them: the identity is compared, and the
+        // roster has both lists.
+        let mut settings = settings();
+        settings.data_dir = dir.0.clone();
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        let roster = claim.roster();
+        assert_eq!(roster.first, table_of(&first));
+        assert_eq!(roster.known.voters(), [1, 2, 4]);
+        assert_eq!(roster.known.epoch(), 3);
+        assert_eq!(roster.listen, Some(client(7000)));
+        // `--peers` still names node 3 and not node 4: said, not refused.
+        let [warning] = claim.warnings() else {
+            panic!("{:?}", claim.warnings());
+        };
+        for part in [
+            PEERS,
+            "1=10.0.0.1:7000,2=10.0.0.2:7000,4=10.0.0.4:7000",
+            "3 changes since the cluster began",
+        ] {
+            assert!(warning.contains(part), "'{part}' is not in: {warning}");
+        }
+        // Whom a shard connects to: its members, and of the rest only
+        // nodes that may have been added since.
+        let ids = |peers: Vec<Peer>| peers.iter().map(|peer| peer.id).collect::<Vec<_>>();
+        assert_eq!(ids(roster.others(1, &roster.known)), [2, 4]);
+        assert_eq!(ids(roster.others(1, &roster.first)), [2, 3, 4]);
+        assert_eq!(ids(roster.others(1, &MemberTable::default())), [2, 3, 4]);
+        let mut hinted = roster.clone();
+        hinted.hints.push(Peer::at(9, "10.0.0.9:7000").unwrap());
+        assert_eq!(ids(hinted.others(1, &roster.known)), [2, 4, 9]);
+        drop(claim);
+
+        // The same members on the command line: nothing to say.
+        settings.peers = peers_of(&NodeMeta::read(&dir.0).unwrap().unwrap().0.members);
+        assert!(
+            settings
+                .prepare(4, client(6379))
+                .unwrap()
+                .warnings()
+                .is_empty()
+        );
+        // The identity is still compared.
+        settings.cluster_id = 8;
+        let error = settings.prepare(4, client(6379)).unwrap_err();
+        assert!(matches!(error, Error::Mismatch { .. }), "{error}");
+        settings.cluster_id = 7;
+        // Where the node listens is what this start says: its own entry
+        // in `--peers`, or `--peer-listen`; never what the members say
+        // of it, which is where the others reach it.
+        settings.peers[0].port = 7500;
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert_eq!(claim.roster().listen, Some(client(7500)));
+        assert_eq!(
+            claim.roster().known.get(1).unwrap().address,
+            "10.0.0.1:7000"
+        );
+        assert_eq!(claim.warnings().len(), 1, "{:?}", claim.warnings());
+        drop(claim);
+        settings.peer_listen = Some("0.0.0.0:7600".parse().unwrap());
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert_eq!(claim.roster().listen, settings.peer_listen);
+    }
+
+    #[test]
+    fn a_file_of_version_1_is_read_and_brought_forward() {
+        let dir = TempDir::new();
+        let mut settings = settings();
+        settings.data_dir = dir.0.clone();
+        let mut old = NodeMeta::of(&settings, 4);
+        old.snapshot_format = REPLICATED_IDS_FORMAT_VERSION;
+        let text = old.encode_as(META_VERSION_1);
+        assert!(text.starts_with("shardcoredb-node-meta 1\ncluster-id 7\n"));
+        assert!(text.contains("snapshot-format 2\npeers 3\n") && !text.contains("member"));
+        fs::write(dir.meta(), &text).unwrap();
+
+        // Read as the file of a cluster whose members never changed.
+        let (read, version) = NodeMeta::read(&dir.0).unwrap().unwrap();
+        assert_eq!(version, META_VERSION_1);
+        assert_eq!(read, NodeMeta::of(&settings, 4));
+        // Checked like any other, and left alone until the server starts.
+        let error = settings.prepare(8, client(6379)).unwrap_err();
+        assert!(matches!(error, Error::Mismatch { .. }), "{error}");
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(!claim.first_start() && claim.warnings().is_empty());
+        assert_eq!(claim.roster().first, claim.roster().known);
+        assert_eq!(fs::read_to_string(dir.meta()).unwrap(), text);
+        drop(claim.open(&dir.0).unwrap());
+        assert_eq!(
+            fs::read_to_string(dir.meta()).unwrap(),
+            NodeMeta::of(&settings, 4).encode()
+        );
+        assert_eq!(
+            NodeMeta::read(&dir.0).unwrap().unwrap().1,
+            META_VERSION,
+            "written anew"
+        );
+        // A file of version 1 with something of version 2 in it is not
+        // one.
+        let mixed = text.replace("checksum", "members-epoch 0\nchecksum");
+        fs::write(dir.meta(), mixed).unwrap();
+        let error = settings.prepare(4, client(6379)).unwrap_err();
+        assert!(matches!(error, Error::Damaged { .. }), "{error}");
+    }
+
+    #[test]
+    fn a_node_joins_on_an_empty_directory_only() {
+        let dir = TempDir::new();
+        let mut settings = settings();
+        settings.cluster_state = ClusterState::Join;
+        settings.node_id = 3;
+        settings.data_dir = dir.0.join("data");
+
+        // No directory, and an empty one.
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(claim.first_start() && !settings.data_dir.exists());
+        drop(claim);
+        fs::create_dir(&settings.data_dir).unwrap();
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        // It begins with no members, and has `--peers` to find some.
+        let roster = claim.roster().clone();
+        assert!(roster.first.is_empty() && roster.known.is_empty());
+        assert_eq!(roster.hints, settings.peers);
+        assert_eq!(roster.listen, Some(client(7000)));
+        let others = roster.others(3, &MemberTable::default());
+        assert_eq!(&others[..], &settings.peers[..2]);
+        assert!(claim.meta().peers.is_empty() && claim.meta().members.is_empty());
+        drop(claim.open(&settings.data_dir).unwrap());
+        let text = fs::read_to_string(settings.data_dir.join(META_NAME)).unwrap();
+        assert!(
+            text.contains("\npeers 0\nmembers-epoch 0\nhighest-id 0\nmembers 0\nchecksum "),
+            "{text}"
+        );
+
+        // Not a second time, and not on what a node left.
+        let refused = |settings: &Settings, part: &str| {
+            let error = settings.prepare(4, client(6379)).unwrap_err();
+            let message = error.to_string();
+            assert!(matches!(error, Error::NotEmpty { .. }), "{message}");
+            for part in [part, "--cluster-state join", "without --cluster-state join"] {
+                assert!(message.contains(part), "'{part}' is not in: {message}");
+            }
+        };
+        refused(&settings, "node.meta, the file of a node that has started");
+        fs::remove_file(settings.data_dir.join(META_NAME)).unwrap();
+        fs::create_dir(settings.data_dir.join("shard-1")).unwrap();
+        refused(&settings, "shard-1, the logs and snapshots of a shard");
+        fs::remove_dir(settings.data_dir.join("shard-1")).unwrap();
+        fs::write(settings.data_dir.join("notes"), "x").unwrap();
+        refused(&settings, "'notes'");
+        fs::remove_file(settings.data_dir.join("notes")).unwrap();
+
+        // The later starts are those of any node, with no members of its
+        // own until it is told: `--peers` is all it has, and says nothing.
+        drop(
+            settings
+                .prepare(4, client(6379))
+                .unwrap()
+                .open(&settings.data_dir),
+        );
+        settings.cluster_state = ClusterState::Existing;
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(!claim.first_start() && claim.warnings().is_empty());
+        assert!(claim.roster().first.is_empty() && claim.roster().known.is_empty());
+        assert_eq!(claim.roster().hints.len(), 3);
+        drop(claim);
+        // Once told, it has the members of today and still none it began
+        // with.
+        let (mut meta, _) = NodeMeta::read(&settings.data_dir).unwrap().unwrap();
+        let add = MemberChange::Add {
+            id: 3,
+            address: "10.0.0.3:7000".to_owned(),
+        };
+        let two = table_of(&settings.peers[..2]);
+        meta.members = two.change(&add).unwrap();
+        meta.write(&settings.data_dir).unwrap();
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(claim.roster().first.is_empty());
+        assert_eq!(claim.roster().known.learners(), [3]);
+    }
+
+    #[test]
+    fn a_node_that_was_removed_is_not_started_again() {
+        let dir = TempDir::new();
+        let mut settings = settings();
+        settings.data_dir = dir.0.clone();
+        settings.node_id = 3;
+        let mut meta = NodeMeta::of(&settings, 4);
+        meta.open(&dir.0).unwrap();
+        meta.members = changed();
+        meta.write(&dir.0).unwrap();
+        let error = settings.prepare(4, client(6379)).unwrap_err();
+        assert!(matches!(error, Error::Removed { .. }), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "node 3 is no longer a member of cluster 7: it was removed (members: 1, 2, 4). The \
+             server stops; its data directory is of no further use"
+        );
+        // The others start.
+        settings.node_id = 1;
+        let mut meta = NodeMeta::of(&settings, 4);
+        meta.members = changed();
+        meta.write(&dir.0).unwrap();
+        assert!(settings.prepare(4, client(6379)).is_ok());
     }
 
     #[test]
@@ -1087,14 +1718,14 @@ mod tests {
         let dir = TempDir::new();
         fs::write(
             dir.meta(),
-            sealed("shardcoredb-node-meta 2\ncluster-id 7\n"),
+            sealed("shardcoredb-node-meta 3\ncluster-id 7\n"),
         )
         .unwrap();
         let error = NodeMeta::of(&settings(), 4).open(&dir.0).unwrap_err();
         let message = error.to_string();
         assert!(matches!(error, Error::MetaVersion { .. }), "{message}");
         assert!(
-            message.contains("has format version 2, this server reads version 1"),
+            message.contains("has format version 3, this server reads the versions 1 and 2"),
             "{message}"
         );
     }
