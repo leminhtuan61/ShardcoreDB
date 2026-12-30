@@ -299,11 +299,27 @@ impl Cluster {
         }
         args.extend(more.iter().map(|arg| (*arg).to_owned()));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let Some(server) = Server::start_logging_with(&args, &[], &self.log(node))? else {
-            return Ok(false);
-        };
-        self.nodes[at] = Some(server);
-        Ok(true)
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            match Server::start_logging_with(&args, &[], &self.log(node)) {
+                Ok(Some(server)) => {
+                    self.nodes[at] = Some(server);
+                    return Ok(true);
+                }
+                Ok(None) => return Ok(false),
+                Err(status) => {
+                    // The peer ports of a node that was killed stay taken
+                    // until the kernel has let go of what its threads had
+                    // under way.
+                    let said = self.logged(node);
+                    let taken = said.contains("cannot listen") && said.contains("in use");
+                    if !taken || Instant::now() > deadline {
+                        return Err(status);
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
     }
 
     /// Waits for `node` to end by itself, and returns how it did.

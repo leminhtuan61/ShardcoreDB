@@ -26,8 +26,9 @@
 //!
 //! A node ends itself at a chosen place when it is started with
 //! `SHARDCOREDB_KILL_AT` (see the server's module `killpoint`). The ticks
-//! are shortened so that elections take fractions of a second, and in the
-//! tests with little data the logs are cut every 256 KiB.
+//! are shortened to 20 ms, with an election timeout of 50 of them, so that
+//! elections take a second or two, and in the tests with little data the
+//! logs are cut every 256 KiB.
 //!
 //! Whether a node is ready is asked of the node (`ready` in `INFO
 //! replication`), and the node that leads is found the same way; no test
@@ -54,6 +55,12 @@ use common::script::request;
 const THREADS: usize = 2;
 /// Length of a tick, in milliseconds.
 const TICK_MS: &str = "20";
+/// Ticks without a leader after which a node asks for votes, and without
+/// a majority after which a leader gives up its place: a second. With
+/// less, a node that loads a snapshot on a busy machine does not answer
+/// the leader in time, the leader steps down, and the snapshot is begun
+/// again in the next term, for as long as the machine stays busy.
+const ELECTION_TICKS: &str = "50";
 /// Bytes of log after which a shard snapshots: the least there is. A
 /// shard keeps as many bytes of the log before its snapshot in memory.
 const SNAPSHOT_BYTES: u64 = 262_144;
@@ -263,6 +270,8 @@ impl Cluster {
             &threads,
             "--raft-tick-ms",
             TICK_MS,
+            "--raft-election-ticks",
+            ELECTION_TICKS,
             "--raft-snapshot-bytes",
             &snapshot_bytes,
         ];
