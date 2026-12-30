@@ -1087,13 +1087,22 @@ fn two_nodes_are_sent_their_snapshots_at_the_same_time() {
             "in {rounds} rounds no shard was sending to both nodes at once"
         );
     };
-    // Whoever leads by now; on a busy machine that can be another node
-    // than before.
-    let leader = cluster.leader();
     write(&cluster, "c", 0..40, 16);
-    // Every node holds every key, the two that came back included.
-    let expected = cluster.keys(leader);
-    assert!(expected >= (written + 80) as u64, "{expected} keys");
+    // Every node holds every key, the two that came back included. The
+    // count is that of whoever leads now, which on a busy machine can be
+    // another node than the one that led a moment ago: that one may have
+    // stopped leading because it stood still, and is then behind until
+    // it has caught up. A leader that has lost a key never gets to the
+    // count.
+    let (mut leader, mut expected) = (0, 0);
+    eventually(
+        "the leader does not hold every key that was written",
+        || {
+            leader = cluster.leader();
+            expected = cluster.keys(leader);
+            expected >= (written + 80) as u64
+        },
+    );
     // A node gets there a moment after the leader has acknowledged the
     // last write: an acknowledgement takes three of the five nodes. What
     // the leader says it has committed is no measure of that moment, see
