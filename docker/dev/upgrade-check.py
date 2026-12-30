@@ -29,7 +29,8 @@ What is checked, each on directories of its own:
    NEW on all three directories afterwards has every write, also those
    the two nodes took meanwhile.
 5. `back`: OLD is started on a directory that NEW has written. It refuses,
-   and no file of the directory is changed.
+   and no file of the directory is changed but `LOCK`, in which every
+   server that takes a directory writes its process id.
 
 The exit status is 0 if every step holds. NEW must have been built with the
 test entry for changes of the members (`SHARDCOREDB_TEST_MEMBER_CHANGES`),
@@ -521,27 +522,32 @@ def step_mixed(base, old, new, name, most, one):
     return cluster
 
 
-def step_back(old, cluster, node):
+def step_back(old, cluster, node, peers):
     """OLD on a directory NEW has written."""
     this = cluster.nodes[node]
     before = tree(this.data)
-    started = cluster.start(old, node, (1, 2, 3), may_end=True)
+    started = cluster.start(old, node, peers, may_end=True)
     if started:
         time.sleep(3)
         still = this.process.poll() is None
         cluster.stop(node, signal.SIGKILL)
         raise Failed("OLD started on a directory of NEW%s" % (" and runs" if still else ""))
     after = tree(this.data)
+    # The lock file holds the process that has the directory, and is
+    # written by every server that takes it, before it reads anything.
     changed = sorted(
-        path for path in set(before) | set(after) if before.get(path) != after.get(path)
+        path
+        for path in set(before) | set(after)
+        if before.get(path) != after.get(path) and path != "LOCK"
     )
     refusal = this.logged().split("--- run")[-1].strip().splitlines()[1:]
     say("  OLD on the directory of node %d written by NEW ended with %s and says:" % (node, this.status))
-    for line in refusal:
+    for line in refusal[-1:]:
         say("    " + line)
     require(this.status != 0, "OLD ended with 0")
     require(not changed, "OLD changed %s" % changed)
-    say("  none of the %d files and directories was changed" % len(before))
+    say("  none of the %d files and directories was changed but LOCK, which names the "
+        "process that holds the directory" % len(before))
 
 
 def main():
@@ -563,8 +569,8 @@ def main():
         clusters.append(mixed)
         clusters.append(step_mixed(base, old, new, "mixed-old", old, new))
         say("5. back")
-        step_back(old, mixed, 2)
-        step_back(old, clusters[0], 4)
+        step_back(old, mixed, 2, (1, 2, 3))
+        step_back(old, clusters[0], 4, (1, 2, 3, 4))
     except Failed as failed:
         say("FAILED: %s" % failed)
         say("the directories and logs are in %s" % base)
