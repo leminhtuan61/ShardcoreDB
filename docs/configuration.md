@@ -374,7 +374,9 @@ does:
   `raft_snapshots_sent`, `raft_sends_failed`, `raft_loads_begun`, `raft_loads_done` and
   `raft_loads_failed` of `INFO replication` count them. A node that is sent pieces faster
   than it loads them keeps at most 4 MiB of them in memory: beyond that it stops reading
-  from the other nodes until it has worked them off, and the sender waits. Writing a
+  from the other nodes until it has worked them off, and the sender waits. Meanwhile it
+  tells the node that sends the snapshot at every tick that it is there, so that a leader
+  that needs it for a majority does not take it for gone. Writing a
   piece that arrived to its file is a write into the page cache on the shard's thread.
 - **Keys expire by the time of the log, the same on every node.** No node removes a key by
   its own clock: a write finds a key expired by the time of its log entry, and the expiry
