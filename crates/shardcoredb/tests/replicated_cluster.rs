@@ -69,6 +69,11 @@ const TICK_MS: &str = "20";
 fn election_ticks() -> String {
     std::env::var("SHARDCOREDB_TEST_ELECTION_TICKS").unwrap_or_else(|_| "50".to_owned())
 }
+/// Bytes of log after which a shard snapshots, and the size its log file
+/// is given at once: more than any test writes to a shard, and a quarter
+/// of the default, of which three nodes with two shards each take 384 MiB
+/// of the disk.
+const SNAPSHOT_BYTES: &str = "16777216";
 /// How long anything that depends on an election may take.
 const SETTLE: Duration = Duration::from_secs(60);
 /// How long a client waits for a reply.
@@ -288,6 +293,7 @@ impl Cluster {
         args.extend(option("--threads", &threads));
         args.extend(option("--raft-tick-ms", TICK_MS));
         args.extend(option("--raft-election-ticks", &election_ticks()));
+        args.extend(option("--raft-snapshot-bytes", SNAPSHOT_BYTES));
         if self.tell_new && !more.contains(&"--cluster-state") {
             args.extend(first_start_args(&data).iter().map(|arg| (*arg).to_owned()));
         }
