@@ -1,0 +1,43 @@
+start: 2026-12-30 21:00:48
+macOS load average: { 5.43 10.25 17.57 }
+macOS swap: total = 12288.00M  used = 11243.75M  free = 1044.25M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded 
+containers (docker ps):
+  bp-outlier shardcoredb-dev Up 3 minutes (Paused)
+  membership-storage shardcoredb-dev Up 21 minutes (Paused)
+  lin-membership shardcoredb-dev Up 3 hours (Paused)
+  membership-commands shardcoredb-dev Up 3 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  bp-outlier 358.6MiB / 7.667GiB
+  membership-storage 565.9MiB / 7.667GiB
+  lin-membership 244.6MiB / 7.667GiB
+  membership-commands 660.2MiB / 7.667GiB
+docker VM memory: MemAvailable 6822 MB
+end: 2026-12-30 21:03:26
+macOS load average: { 6.84 9.00 15.80 }
+macOS swap: total = 12288.00M  used = 11308.06M  free = 979.94M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded 
+containers (docker ps):
+  bp-outlier shardcoredb-dev Up 6 minutes (Paused)
+  membership-storage shardcoredb-dev Up 23 minutes (Paused)
+  lin-membership shardcoredb-dev Up 3 hours (Paused)
+  membership-commands shardcoredb-dev Up 3 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  bp-outlier 358.6MiB / 7.667GiB
+  membership-storage 565.9MiB / 7.667GiB
+  lin-membership 244.6MiB / 7.667GiB
+  membership-commands 660.2MiB / 7.667GiB
+docker VM memory: MemAvailable 6818 MB
+pmset -g log from 2026-12-30 21:00:48 to 2026-12-30 21:03:26: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (3 samples):
+  macOS load average (1 min): lowest 4.99, mean 6.85, highest 8.23
+  containers of other work seen running: 
+  containers of other work seen paused: bp-outlier,membership-storage,lin-membership,membership-commands, 
+server binaries in the images after the invocation (sha256):
+  scbench-shardcoredb:local 54124d9851ac4a46dd0e7e99b08965e5eff04c00e70c3ab5ac0e031b37d60356
+  scbench-shardcoredb-base:local b9a28a0d0ab28d5926d7389304478ddbc8d12a7877994931be6b92fd95c8cad2

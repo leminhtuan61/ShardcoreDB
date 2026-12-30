@@ -10,6 +10,18 @@ Runs recorded before the project was renamed to ShardcoreDB name the server `ove
 their recorded files (target names, image names, directory names); the READMEs call it
 `shardcoredb`.
 
+## 2026-12-30-docker-desktop-combined
+
+`main` at `77b89fe` after four performance changes (multi-key commands as one message per
+shard, prefetch hints for batched lookups, io_uring deferred task running, hot keys) against
+`main` just before the first of them (`83d3e5b`) and against Valkey 9.2.2, in one day on one
+machine: 1, 2 and 4 server cores, pipeline 1 and 16, eight tests, 3 runs per server
+interleaved; memory at 1,000,000 keys, the churn steps of the memory suite, and `get` and
+`mget16` on a store that went through mass deletes: the source of
+[`docs/benchmarks.md`](../../docs/benchmarks.md#the-four-performance-changes-together-2026-12-30).
+One directory per invocation; its README gives the commands, the conditions, the test order
+and the client-bound cells, and `tables.py` prints every table.
+
 ## 2026-12-30-docker-desktop-write-cost
 
 The replicated write path before and after a write is copied and parsed less often:

@@ -1,0 +1,22 @@
+Writing results to stdout
+[RUN #1] Preparing benchmark client...
+[RUN #1] Launching threads now...
+[RUN #1 13%,   1 secs]  4 threads 25 conns:      132284 ops,  132216 (avg:  132216) ops/sec, 12.36MB/sec (avg: 12.36MB/sec),  0.76 (avg:  0.76) msec latency[RUN #1 27%,   2 secs]  4 threads 25 conns:      269503 ops,  137103 (avg:  134660) ops/sec, 12.81MB/sec (avg: 12.59MB/sec),  0.73 (avg:  0.74) msec latency[RUN #1 42%,   3 secs]  4 threads 25 conns:      415565 ops,  145967 (avg:  138429) ops/sec, 13.64MB/sec (avg: 12.94MB/sec),  0.68 (avg:  0.72) msec latency[RUN #1 53%,   4 secs]  4 threads 25 conns:      525787 ops,  110013 (avg:  131318) ops/sec, 10.28MB/sec (avg: 12.27MB/sec),  0.91 (avg:  0.76) msec latency[RUN #1 66%,   5 secs]  4 threads 25 conns:      660926 ops,  135063 (avg:  132067) ops/sec, 12.62MB/sec (avg: 12.34MB/sec),  0.74 (avg:  0.76) msec latency[RUN #1 80%,   6 secs]  4 threads 25 conns:      798401 ops,  137407 (avg:  132957) ops/sec, 12.84MB/sec (avg: 12.43MB/sec),  0.73 (avg:  0.75) msec latency[RUN #1 93%,   7 secs]  4 threads 25 conns:      933987 ops,  135501 (avg:  133320) ops/sec, 12.66MB/sec (avg: 12.46MB/sec),  0.74 (avg:  0.75) msec latency[RUN #1 100%,   7 secs]  0 threads 25 conns:     1000000 ops,  135501 (avg:  133335) ops/sec, 12.66MB/sec (avg: 12.46MB/sec),  0.74 (avg:  0.75) msec latency
+
+
+CPU Utilization Summary
+  Total CPU time:   11.284s  (user 4.121s, sys 7.163s)
+  Wall time:        7.504s
+  Cores used:       1.504   (avg 37.6% across 4 worker threads)
+  Peak utilization: 160.1%
+4         Threads
+25        Connections per thread
+10000     Requests per client
+
+
+ALL STATS
+============================================================================================================================
+Type         Ops/sec     Hits/sec   Misses/sec    Avg. Latency     p50 Latency     p99 Latency   p99.9 Latency       KB/sec 
+----------------------------------------------------------------------------------------------------------------------------
+Sets       133335.18         0.00         0.00         0.74973         0.71900         1.45500         5.02300     12760.59 
+Totals     133335.18         0.00         0.00         0.74973         0.71900         1.45500         5.02300     12760.59 

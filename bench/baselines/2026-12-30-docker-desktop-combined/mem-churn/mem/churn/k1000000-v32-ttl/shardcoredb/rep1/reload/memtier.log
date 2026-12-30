@@ -1,0 +1,22 @@
+Writing results to stdout
+[RUN #1] Preparing benchmark client...
+[RUN #1] Launching threads now...
+[RUN #1 40%,   1 secs]  4 threads 25 conns:      363578 ops,  362495 (avg:  362495) ops/sec, 57.73MB/sec (avg: 57.73MB/sec),  0.28 (avg:  0.28) msec latency[RUN #1 78%,   2 secs]  4 threads 25 conns:      699118 ops,  335308 (avg:  348917) ops/sec, 53.40MB/sec (avg: 55.57MB/sec),  0.30 (avg:  0.29) msec latency[RUN #1 100%,   2 secs]  0 threads 25 conns:      900000 ops,  335308 (avg:  339464) ops/sec, 53.40MB/sec (avg: 54.06MB/sec),  0.30 (avg:  0.29) msec latency
+
+
+CPU Utilization Summary
+  Total CPU time:   9.023s  (user 3.358s, sys 5.666s)
+  Wall time:        2.858s
+  Cores used:       3.158   (avg 78.9% across 4 worker threads)
+  Peak utilization: 352.2%
+4         Threads
+25        Connections per thread
+9000      Requests per client
+
+
+ALL STATS
+============================================================================================================================
+Type         Ops/sec     Hits/sec   Misses/sec    Avg. Latency     p50 Latency     p99 Latency   p99.9 Latency       KB/sec 
+----------------------------------------------------------------------------------------------------------------------------
+Sets       339463.93         0.00         0.00         0.29449         0.28700         0.72700         1.23100     55361.79 
+Totals     339463.93         0.00         0.00         0.29449         0.28700         0.72700         1.23100     55361.79 
