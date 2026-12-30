@@ -334,7 +334,9 @@ does:
   command on a key is served or answered with the node that serves it (`-READONLY`).
   `ready` goes back to 0 while a shard has no leader or is being sent a snapshot. It does
   not say that the node has everything the leader has: compare `commit` and `applied` of
-  the shard's line on both nodes for that. Clients and scripts that start nodes wait for
+  the shard's line on both nodes for that, to within a tick: a node publishes these figures
+  at its ticks, so a write that the leader has just acknowledged may not be counted in its
+  `commit` yet. Clients and scripts that start nodes wait for
   `ready:1` instead of sending a command until it is taken.
 - **A node that is set up differently is refused.** Nodes compare their cluster id, their
   number of threads, the rule that assigns keys to shards and the snapshot format when they

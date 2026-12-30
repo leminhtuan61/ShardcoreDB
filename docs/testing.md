@@ -112,7 +112,10 @@ their values from whoever leads. Where a test is about a time (a key that lives 
 iteration that must stay short), it compares against what the server can answer for: a key
 must be there if the read was answered before its time was up and gone if the read was
 sent after, and an iteration is bounded by the processor time the thread used
-(`snapshot_longest_work_usec`), not by the clock.
+(`snapshot_longest_work_usec`), not by the clock. Where a test compares what two nodes
+hold, it waits for them to hold the same: `commit` and `applied` in `INFO replication` are
+figures of the node's last tick, and a node that is not needed for an acknowledgement has
+the write a moment after the client has its reply.
 
 To run `replicated_cluster` through all of that on purpose, give its nodes an election
 timeout of a few ticks and hold their processes up from outside:
