@@ -123,6 +123,9 @@ pub struct NodeStatus {
     /// A handshake of another node was accepted on some thread since the
     /// server started.
     matched: AtomicBool,
+    /// A shard of the node has committed an entry or been ready, in this
+    /// run of the server.
+    took_part: AtomicBool,
     slots: Box<[Slot]>,
     /// The memory limit of this node (`--max-memory`; 0 for none), and of
     /// every other node once a handshake of it was accepted.
@@ -163,6 +166,7 @@ impl NodeStatus {
             roster: Roster::default(),
             names: Names::new(),
             matched: AtomicBool::new(false),
+            took_part: AtomicBool::new(false),
             slots: (0..shards).map(|_| Slot::default()).collect(),
             max_memory: 0,
             memory: Mutex::default(),
@@ -312,6 +316,9 @@ impl NodeStatus {
 
     /// Publishes the figures of `shard`.
     pub fn publish(&self, shard: u32, figures: &ShardFigures) {
+        if figures.commit > 0 {
+            self.took_part.store(true, Ordering::Relaxed);
+        }
         let slot = &self.slots[shard as usize];
         slot.commit.store(figures.commit, Ordering::Relaxed);
         slot.applied.store(figures.applied, Ordering::Relaxed);
@@ -364,9 +371,21 @@ impl NodeStatus {
     /// that leads the shard, also that it serves it. The thread of the
     /// shard says so whenever it changes, not only at its ticks.
     pub fn set_ready(&self, shard: u32, ready: bool) {
+        if ready {
+            self.took_part.store(true, Ordering::Relaxed);
+        }
         self.slots[shard as usize]
             .ready
             .store(ready, Ordering::Relaxed);
+    }
+
+    /// `true` once a shard of the node has committed an entry or been
+    /// ready, in this run of the server: the node holds something of its
+    /// cluster, or has served it. What such a node wrote to its data
+    /// directory is never removed, and it does not stop because another
+    /// node is set up differently.
+    pub fn took_part(&self) -> bool {
+        self.took_part.load(Ordering::Relaxed)
     }
 
     /// Number of shards that are ready; see [`set_ready`](Self::set_ready).

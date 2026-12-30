@@ -24,7 +24,15 @@
 //! * a node that was alone in its cluster gets a second node;
 //! * a member that is named by a host name is looked up apart from the
 //!   threads that serve, which go on while the resolver takes its time;
-//! * what `--cluster-state join` is not for is refused.
+//! * what `--cluster-state join` is not for is refused;
+//! * a node that holds data keeps it, and goes on, when a node that is set
+//!   up differently reaches it, also as the first node it ever hears from;
+//! * a removed node goes on until a node that stays has the removal, and
+//!   can be stopped and started on the way: with the connection cut right
+//!   after the removal was committed, and between two of its shards;
+//! * a member whose name is not found does not keep a node from starting,
+//!   and a member that is not reached is tried at both of its addresses
+//!   in turns.
 //!
 //! The ticks are shortened to 20 ms, and a node asks for votes after 50 of
 //! them without a leader, so that an election takes a second or two and a
@@ -35,10 +43,11 @@ mod common;
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -161,6 +170,91 @@ enum Start {
     Join,
     /// on the data directory it had.
     Again,
+}
+
+/// What stands at the ports a node is reached at: every connection is
+/// passed on to the ports the node listens on, each piece of it a while
+/// later, until the wire is cut. A wire that is cut ends the connections
+/// it carries, with what was on its way, and takes no new ones.
+struct Wire {
+    /// The first port of the node's range for the other nodes.
+    announced: u16,
+    cut: Arc<AtomicBool>,
+    carried: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Wire {
+    /// A wire to the node that listens from port `listens` on, which holds
+    /// every piece back for `delay`.
+    fn new(listens: u16, delay: Duration) -> Self {
+        let wire = Self {
+            announced: free_ports(PORT_STRIDE),
+            cut: Arc::default(),
+            carried: Arc::default(),
+        };
+        for thread in 0..THREADS as u16 {
+            let listener = TcpListener::bind(("127.0.0.1", wire.announced + thread)).unwrap();
+            let (cut, carried) = (wire.cut.clone(), wire.carried.clone());
+            // Until the test process ends.
+            thread::spawn(move || {
+                for from in listener.incoming().flatten() {
+                    if cut.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let Ok(to) = TcpStream::connect(("127.0.0.1", listens + thread)) else {
+                        continue;
+                    };
+                    let mut held = carried.lock().unwrap();
+                    held.extend([from.try_clone().unwrap(), to.try_clone().unwrap()]);
+                    drop(held);
+                    Self::pass(&from, &to, delay, cut.clone());
+                    Self::pass(&to, &from, delay, cut.clone());
+                }
+            });
+        }
+        wire
+    }
+
+    /// Copies what arrives on `from` to `to`, `delay` later, until either
+    /// ends or the wire is cut; then ends both.
+    fn pass(from: &TcpStream, to: &TcpStream, delay: Duration, cut: Arc<AtomicBool>) {
+        let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+        let (sender, pieces) = mpsc::channel::<(Instant, Vec<u8>)>();
+        let ends = (from.try_clone().unwrap(), to.try_clone().unwrap());
+        thread::spawn(move || {
+            let mut piece = [0; 16 * 1024];
+            while let Ok(len @ 1..) = from.read(&mut piece) {
+                if sender
+                    .send((Instant::now() + delay, piece[..len].to_vec()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        thread::spawn(move || {
+            for (due, piece) in pieces {
+                thread::sleep(due.saturating_duration_since(Instant::now()));
+                if cut.load(Ordering::SeqCst) || to.write_all(&piece).is_err() {
+                    break;
+                }
+            }
+            let _ = ends.0.shutdown(Shutdown::Both);
+            let _ = ends.1.shutdown(Shutdown::Both);
+        });
+    }
+
+    /// Ends the connections, with what is on its way, and takes no more.
+    fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+        for stream in self.carried.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn mend(&self) {
+        self.cut.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Nodes on one host, numbered from 1, some of which are a cluster.
@@ -872,6 +966,291 @@ fn peers_names_another_address_for_a_member_that_is_not_reached() {
     cluster.write("b", 50);
 }
 
+/// What a node that was alone does when the first node it ever hears
+/// from is set up differently, with another cluster id or another number
+/// of threads: it holds acknowledged writes, so it is not the node that
+/// is wrong. It refuses the other node, goes on serving, and its data
+/// directory stays. `restarted`: the node has been started again since
+/// its first start, and has led before.
+fn a_node_with_data_meets_a_node_that_differs(name: &str, other: [&str; 2], restarted: bool) {
+    let Some(mut cluster) = Cluster::started(name, 1, 2) else {
+        return;
+    };
+    cluster.write("a", 100);
+    if restarted {
+        cluster.kill(1);
+        assert!(cluster.start(1, &[1], Start::Again));
+        assert_eq!(cluster.leader(), 1);
+    }
+    let add = format!("add 2 {}", cluster.address(2));
+    cluster.change(&add, 1, &[1]);
+    cluster.write("b", 100);
+
+    let peers = cluster.peers(&[1, 2]);
+    let started = cluster.try_start_with(2, &peers, &other, Start::Join);
+    if started == Ok(true) {
+        let status = cluster.exited(2);
+        assert!(!status.success(), "{status}");
+    }
+    // The node that joins is the one that is wrong, and leaves nothing.
+    let said = cluster.logged(2);
+    assert!(said.contains("this node cannot join its cluster"), "{said}");
+    assert!(!cluster.data(2).exists(), "the directory is left behind");
+
+    // The node with the data has refused it, and is there.
+    eventually("node 1 does not say that it refused the other", || {
+        cluster
+            .logged(1)
+            .contains("This node goes on without that node")
+    });
+    thread::sleep(Duration::from_secs(1));
+    let said = cluster.logged(1);
+    assert!(cluster.info_of(1).is_some(), "node 1 is gone: {said}");
+    assert!(!said.contains("cannot join its cluster"), "{said}");
+    assert!(
+        !said.contains("what the start wrote there is removed"),
+        "{said}"
+    );
+    for file in ["node.meta", "shard-0", "shard-1"] {
+        assert!(cluster.data(1).join(file).exists(), "{file} is gone");
+    }
+    assert_eq!(cluster.leader(), 1);
+    cluster.check(1, "a", 100);
+    cluster.check(1, "b", 100);
+    cluster.write("c", 100);
+
+    // The learner that never came is given up, and the node is as it was;
+    // started again, it has everything.
+    cluster.change("remove 2", 2, &[1]);
+    cluster.kill(1);
+    assert!(cluster.start(1, &[1], Start::Again));
+    assert_eq!(cluster.leader(), 1);
+    for name in ["a", "b", "c"] {
+        cluster.check(1, name, 100);
+    }
+}
+
+#[test]
+fn a_node_that_was_alone_keeps_its_data_when_its_first_peer_is_of_another_cluster() {
+    a_node_with_data_meets_a_node_that_differs("members-alone-id", ["--cluster-id", "8"], false);
+}
+
+#[test]
+fn a_node_that_was_alone_keeps_its_data_when_its_first_peer_has_other_threads() {
+    a_node_with_data_meets_a_node_that_differs("members-alone-threads", ["--threads", "3"], false);
+}
+
+#[test]
+fn a_node_that_led_before_goes_on_when_its_first_peer_is_of_another_cluster() {
+    a_node_with_data_meets_a_node_that_differs("members-led-id", ["--cluster-id", "8"], true);
+}
+
+#[test]
+fn a_node_that_led_before_goes_on_when_its_first_peer_has_other_threads() {
+    a_node_with_data_meets_a_node_that_differs("members-led-threads", ["--threads", "3"], true);
+}
+
+/// The members are in the data directory, and no option changes them. A
+/// member whose name is not found, by a mistake when it was added or
+/// because the host is gone, must not keep the node from starting: it
+/// says which member it does not find, starts, and looks again as the
+/// node that runs does. Only a first start is refused for a name.
+#[test]
+fn a_node_starts_with_a_member_whose_name_is_not_found() {
+    let Some(mut cluster) = Cluster::started("members-no-name", 1, 1) else {
+        return;
+    };
+    cluster.write("a", 50);
+    cluster.change("add 2 no-such-host.invalid:7000", 1, &[1]);
+    cluster.write("b", 50);
+    eventually("the node does not say that it looks for the member", || {
+        let said = cluster.logged(1);
+        said.contains("cannot find node 2 at no-such-host.invalid:7000")
+            && said.contains("It is looked for again")
+    });
+
+    cluster.kill(1);
+    let again = cluster.try_start(1, &[1], Start::Again);
+    assert_eq!(again, Ok(true), "{}", cluster.logged(1));
+    let said = cluster.logged(1);
+    assert!(
+        said.contains("cannot find node 2 at no-such-host.invalid:7000")
+            && said.contains("The node starts without a connection to it and looks for it again"),
+        "{said}"
+    );
+    assert_eq!(cluster.leader(), 1);
+    cluster.check(1, "a", 50);
+    cluster.check(1, "b", 50);
+    // And the member that is not there can be removed.
+    cluster.change("remove 2", 2, &[1]);
+    cluster.write("c", 50);
+}
+
+/// A member that is not reached where the members have it is tried where
+/// `--peers` has it, and where the members have it again, in turns: the
+/// entry of `--peers` may be the one that is out of date.
+#[test]
+fn both_addresses_of_a_member_that_is_not_reached_are_tried_in_turns() {
+    let Some(mut cluster) = Cluster::started("members-turns", 2, 2) else {
+        return;
+    };
+    cluster.write("a", 10);
+    cluster.kill(1);
+    cluster.kill(2);
+
+    // Node 2 stays down. At the port of its first thread where the
+    // members have it, and at the one `--peers` of node 1 names now, the
+    // test notes who knocks.
+    let other = free_ports(PORT_STRIDE);
+    let knocks: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    for (port, place) in [(cluster.ports[1], "members"), (other, "peers")] {
+        // The kernel lets go of what a killed server listened on a moment
+        // after the process is gone: its ring is taken down behind it.
+        let deadline = Instant::now() + SETTLE;
+        let listener = loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => break listener,
+                Err(error) => assert!(Instant::now() < deadline, "port {port}: {error}"),
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let knocks = knocks.clone();
+        thread::spawn(move || {
+            for knock in listener.incoming().flatten() {
+                let mut knocks = knocks.lock().unwrap();
+                if knocks.last() != Some(&place) {
+                    knocks.push(place);
+                }
+                drop(knock);
+            }
+        });
+    }
+    let peers = format!("1={},2=127.0.0.1:{other}", cluster.address(1));
+    let started = cluster.try_start_with(1, &peers, &[], Start::Again);
+    assert_eq!(started, Ok(true), "{}", cluster.logged(1));
+    eventually("the two addresses are not tried in turns", || {
+        knocks.lock().unwrap().len() >= 6
+    });
+    let knocks = knocks.lock().unwrap();
+    assert_eq!(
+        knocks[..6],
+        ["members", "peers", "members", "peers", "members", "peers"]
+    );
+}
+
+/// Two nodes, each reached through a wire that holds everything back for
+/// a while, so that the test can cut the wires after the node that leads
+/// has committed its own removal in the first shard and before the node
+/// that stays has heard that it is committed. The node that stays counts
+/// two voters still and can do nothing without the other.
+///
+/// The removed node does not end after a time: it goes on, and says what
+/// it waits for. With `stopped`, it is killed in that state and started
+/// again, on a shard whose snapshot says that the node was removed. Once
+/// the wires are mended the node that stays makes the removal with the
+/// help of the one that goes, every shard follows, and the removed node
+/// ends.
+fn a_removed_leader_is_cut_off_after_the_commit(name: &str, stopped: bool) {
+    const DELAY: Duration = Duration::from_millis(300);
+    // Three seconds without a leader before a node asks for votes: the
+    // wires make an answer take more than half a second.
+    let slow = ["--raft-election-ticks", "150", "--raft-snapshot-bytes", "1"];
+    let mut cluster = Cluster::new(name, 2);
+    let wires = [
+        Wire::new(cluster.ports[0], DELAY),
+        Wire::new(cluster.ports[1], DELAY),
+    ];
+    let peers = format!(
+        "1=127.0.0.1:{},2=127.0.0.1:{}",
+        wires[0].announced, wires[1].announced
+    );
+    let start = |cluster: &mut Cluster, node: u64, how: Start| {
+        let listens = cluster.address(node);
+        let more = [&slow[..], &["--peer-listen", &listens]].concat();
+        cluster.try_start_with(node, &peers, &more, how)
+    };
+    for node in [1, 2] {
+        match start(&mut cluster, node, Start::New) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(status) => panic!("{status}: {}", cluster.logged(node)),
+        }
+    }
+    // Few: every one waits for the wires.
+    cluster.write("a", 10);
+    let leader = cluster.leader();
+    let stays = 3 - leader;
+    cluster.caught_up(stays, leader);
+
+    // The removal, and the cut the moment the node that leads has applied
+    // it in the first shard: what tells the other node is on the wire.
+    let file = cluster.data(leader).join("member-change");
+    fs::write(file.with_extension("new"), format!("remove {leader}")).unwrap();
+    fs::rename(file.with_extension("new"), &file).unwrap();
+    let deadline = Instant::now() + SETTLE;
+    while cluster.shard(leader, 0, "members_epoch") == 0 {
+        assert!(Instant::now() < deadline, "the removal is not made");
+        thread::sleep(Duration::from_millis(2));
+    }
+    wires.iter().for_each(Wire::cut);
+    assert_eq!(
+        cluster.shard(stays, 0, "members_epoch"),
+        0,
+        "the node that stays heard of the commit before the cut"
+    );
+
+    // Well past the time after which it used to end.
+    thread::sleep(Duration::from_secs(8));
+    let said = cluster.logged(leader);
+    assert!(
+        cluster.info_of(leader).is_some(),
+        "the removed node ended: {said}"
+    );
+    assert!(
+        said.contains("no node that stays has said that it has the removal"),
+        "{said}"
+    );
+    assert_eq!(cluster.shard(stays, 0, "members_epoch"), 0);
+    assert_eq!(cluster.info(stays, "ready"), "0");
+
+    if stopped {
+        let applied = cluster.shard(leader, 0, "applied");
+        cluster.kill(leader);
+        let again = start(&mut cluster, leader, Start::Again);
+        assert_eq!(again, Ok(true), "{}", cluster.logged(leader));
+        // The snapshot it starts from is behind the removal.
+        let from = format!("from the snapshot at log entry {applied}\n");
+        let said = cluster.logged(leader);
+        assert!(
+            said.contains("shard 0: loaded") && said.contains(&from),
+            "{said}"
+        );
+        // Its first shard stands back and the second is a member.
+        thread::sleep(Duration::from_secs(2));
+        let said = cluster.logged(leader);
+        assert!(cluster.info_of(leader).is_some(), "it ended: {said}");
+        assert_eq!(cluster.shard(leader, 0, "members_epoch"), 1, "{said}");
+        assert_eq!(cluster.shard(leader, 1, "members_epoch"), 0, "{said}");
+    }
+
+    wires.iter().for_each(Wire::mend);
+    cluster.stopped_as_removed(leader, &stays.to_string());
+    assert_eq!(cluster.leader(), stays);
+    assert_eq!(cluster.members(stays), counts(1, 0, 1));
+    cluster.check(stays, "a", 10);
+    cluster.write("b", 50);
+}
+
+#[test]
+fn a_removed_leader_waits_for_the_node_that_stays_to_have_the_removal() {
+    a_removed_leader_is_cut_off_after_the_commit("members-cut", false);
+}
+
+#[test]
+fn a_removed_leader_that_is_stopped_while_it_waits_starts_again_and_ends() {
+    a_removed_leader_is_cut_off_after_the_commit("members-cut-stopped", true);
+}
+
 /// `node.meta` is written anew under another name and put in place: a
 /// node that dies in between has the file it had, and brings it forward
 /// from its log at the next start.
@@ -986,8 +1365,10 @@ fn what_joining_is_not_for_is_refused() {
     let file = cluster.data(1).join("member-change");
     let refused = cluster.data(1).join("member-change.refused");
     fs::write(&file, "promote 2").unwrap();
-    eventually("the change is not answered", || refused.exists());
-    assert!(!file.exists());
+    // The answer is written first, and the request taken away behind it.
+    eventually("the change is not answered", || {
+        refused.exists() && !file.exists()
+    });
     assert_eq!(cluster.members(1), counts(1, 0, 0));
 
     // A node joins on a data directory that holds nothing: not on that of

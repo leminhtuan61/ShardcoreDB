@@ -114,13 +114,22 @@
 //! nodes of which one is removed need both). So when the member of a
 //! shard finds that its node is no longer a member, by applying the change
 //! or by being told by another node, its thread waits for an election
-//! timeout, in which a leader that was removed hands the shard over, lets
-//! go of the other nodes and says so to the node
-//! ([`NodeStatus::set_removed`]). When every shard has, the thread of the
-//! first shard has `node.meta` say that the node was removed and ends the
-//! server with a message. The data directory is then of no further use: a
-//! start on it is refused. A node that is stopped earlier, with some
-//! shards removed and some not, starts again as the member it still is.
+//! timeout, in which a leader that was removed hands the shard over, and
+//! for a node that stays to have the removal
+//! ([`Replica::removal_confirmed`]): a member that applied the removal
+//! itself may be the only one that knows it is committed, and the node
+//! that stays, of two, cannot go on until it has heard so. A member that
+//! was told has that from the node that told it. While no node that stays
+//! says so, the thread goes on, answers the others and says now and then
+//! what it waits for. Then it lets go of the other nodes and says so to
+//! the node ([`NodeStatus::set_removed`]). When every shard has, the
+//! thread of the first shard has `node.meta` say that the node was removed
+//! and ends the server with a message. The data directory is then of no
+//! further use: a start on it is refused. A node that is stopped earlier,
+//! with some shards removed and some not, or while a shard waits, starts
+//! again: a shard that had removed the node opens and stands back, from
+//! its log or its snapshot, the others are the members they still are,
+//! and the node finishes as it would have.
 //!
 //! Nothing in the server asks for a change of the members yet. The tests
 //! do, through a file: see [`TEST_CHANGES`].
@@ -415,6 +424,10 @@ const RESOLVE_TICKS: u32 = 50;
 /// A node whose host name is being looked up is asked for again after this
 /// many ticks: at the next one.
 const WAIT_TICKS: u32 = 2;
+
+/// A shard whose node was removed, and that waits for a node that stays
+/// to have the removal, says so every this many ticks.
+const REMOVED_SAY_TICKS: usize = 500;
 
 /// A member that the thread has not been connected to for this many ticks
 /// is tried at the other address it has for it; see
@@ -1248,13 +1261,25 @@ impl Worker {
             if replica.removed() && !replication.left {
                 let ticks = replication.removed_ticks.get_or_insert(0);
                 *ticks += 1;
-                if *ticks > replication.removed_grace {
+                let waited = *ticks > replication.removed_grace;
+                // Not after a time alone: a member that applied the
+                // removal itself may be the only one that knows it is
+                // committed, and of two nodes the other then needs this
+                // one to get there.
+                if waited && replica.removal_confirmed() {
                     replication.left = true;
                     replication.status.set_removed(id);
                     // The transport lets go of the other nodes.
                     replication.members_seen = 0;
                     eprintln!(
                         "shardcoredb: shard {id}: this node was removed from the shard's group"
+                    );
+                } else if waited && (*ticks - replication.removed_grace) % REMOVED_SAY_TICKS == 1 {
+                    eprintln!(
+                        "shardcoredb: shard {id}: this node was removed from the shard's \
+                         group, and no node that stays has said that it has the removal: \
+                         the node goes on, for the others may need it to make the removal, \
+                         until one of them does"
                     );
                 }
             }
@@ -1430,16 +1455,25 @@ impl Worker {
             let Some(mismatch) = mismatch else {
                 continue;
             };
+            // A node that holds something of its cluster, or was accepted
+            // by another node, is not the one that is set up wrongly as
+            // far as it can tell: it refuses the other node and goes on.
+            let stays = replication.status.matched() || replication.status.took_part();
             if !replication.refused.contains(&mismatch) {
                 replication.refused.push(mismatch);
+                let goes_on = match stays {
+                    true => ". This node goes on without that node",
+                    false => "",
+                };
                 eprintln!(
                     "shardcoredb: shard {id}: refused a connection with another node of \
-                     --peers: {mismatch}"
+                     --peers: {mismatch}{goes_on}"
                 );
             }
-            if !replication.status.matched() {
-                // Nothing of another node was taken in and nothing was
-                // sent to one. If this start was the first on the data
+            if !stays {
+                // Nothing of another node was taken in, nothing was sent
+                // to one, and no shard of this node has committed
+                // anything. If this start was the first on the data
                 // directory, the server removes what it wrote there when
                 // its threads have ended.
                 replication.status.set_refused();

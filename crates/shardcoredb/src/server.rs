@@ -415,16 +415,29 @@ impl Server {
                     peer_listeners.push(listener);
                 }
                 // Looked up here, where the resolver may take its time:
-                // the threads find the answers and do not wait for it.
+                // the threads find the answers and do not wait for it. A
+                // name that is not found refuses the first start, whose
+                // names are those of --peers. Later the members are in
+                // the data directory and no option changes them: the node
+                // starts, and looks for the member again as it runs.
                 for other in &wanted {
-                    names.lookup_now(&other.host).map_err(|error| {
-                        unreachable(&format!(
-                            "cannot find the other nodes of --peers, or of the members the \
-                             data directory has: node {} at {}: {error}",
+                    let Err(error) = names.lookup_now(&other.host) else {
+                        continue;
+                    };
+                    if claim.first_start() {
+                        return Err(unreachable(&format!(
+                            "cannot find the other nodes of --peers: node {} at {}: {error}",
                             other.id,
                             other.address()
-                        ))
-                    })?;
+                        )));
+                    }
+                    eprintln!(
+                        "shardcoredb: cannot find node {} at {}, where the members of the \
+                         cluster or --peers have it: {error}. The node starts without a \
+                         connection to it and looks for it again",
+                        other.id,
+                        other.address()
+                    );
                 }
             }
             let first_start = claim.first_start();
@@ -666,7 +679,8 @@ impl Server {
     }
 
     /// A node that stopped because it was refused before any other node
-    /// had accepted it has taken nothing from the others and told them
+    /// had accepted it, and before a shard of it had committed anything,
+    /// has taken nothing from the others, told them nothing and holds
     /// nothing. If its start was the first on the data directory, what it
     /// wrote there is the directory of a node with the wrong settings and
     /// is removed, so that the directory is as it was found. Called when
@@ -679,13 +693,15 @@ impl Server {
         let (true, Some(dir)) = (status.refused(), status.new_directory()) else {
             return;
         };
-        if status.matched() {
-            // Another thread was accepted while this one was refused: the
-            // node may have voted.
+        if status.matched() || status.took_part() {
+            // Another thread was accepted while this one was refused, or
+            // a shard has committed something: the node may have voted,
+            // and may hold what nobody else does.
             eprintln!(
                 "shardcoredb: the data directory {} was written by this start and is kept, \
-                 because another node had accepted a thread of this one: remove it before \
-                 the node is started with other settings",
+                 because another node had accepted a thread of this one or a shard of it \
+                 had committed an entry: remove it before the node is started with other \
+                 settings",
                 dir.display()
             );
             return;

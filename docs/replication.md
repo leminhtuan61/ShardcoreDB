@@ -264,7 +264,7 @@ process id in it).
 | Peer port ranges that overlap | `--peers: '1=127.0.0.1:7000' and '2=127.0.0.1:7001' are on the same host and, with 2 threads, their port ranges 7000 to 7001 and 7001 to 7002 overlap` (1) |
 | The client port inside a peer port range | `--port 7020 is one of the ports 7020 to 7021 that '3=127.0.0.1:7020' of --peers takes with 2 threads` (1) |
 | A peer port that is taken | `thread 1 cannot listen for the other nodes on 127.0.0.1:7001: Address already in use (os error 98)` (1) |
-| A host name in `--peers` that does not resolve | A message that names the entry (1) |
+| A host name in `--peers` that does not resolve, at the first start (`new` or `join`) | `cannot find the other nodes of --peers: node 2 at db2.example:7000: ...` (1). A later start is not refused for a name: see [Members](#members) |
 | A log damaged where it had been synced | `cannot open shard 0 from its log: /data/n3/shard-0/wal-....log at offset 200: the checksum of a record does not match. The server does not start with a shard it cannot restore completely, and it does not repair one: an operator has to look at the files of the shard before this node can start` (1) |
 
 A node whose `--peers` names it alone has no other node that counts on it and starts on an
@@ -286,15 +286,22 @@ shardcoredb: event loop failed: this node cannot join its cluster: the peer runs
 
 It exits with status 1. The other nodes log the same refusal and go on. This is the one
 refusal that comes after the data directory was written, because only another node can
-tell. A node that stops this way has taken nothing from another node and sent nothing to
-one, so when the directory was new at this start, the node removes what it wrote there
+tell. Only a node that holds nothing stops this way: no other node has accepted it since
+it started, and no shard of it has committed an entry or been ready to serve. It has
+taken nothing from another node, sent nothing to one and stored nothing of its own, so
+when the directory was new at this start, the node removes what it wrote there
 (`node.meta` and the directories of its shards) once its threads have ended, and leaves the
 directory as it found it: missing if the start had made it, otherwise with nothing but the
 `LOCK` file and whatever else was there before. The node can then be started with the right
 settings and `--cluster-state new`, like a node that was never started. A directory that
 was the node's before this start is not touched. A node that has been accepted by any other
-node since it started does not stop for a later mismatch, it only logs it. Of two nodes
-that meet first and differ, both stop.
+node since it started, or one of whose shards has committed an entry or been ready, does
+not stop for a mismatch: it refuses the other node, says so (`refused a connection with
+another node of --peers: ... This node goes on without that node`) and goes on serving,
+and nothing in its directory is removed. That is the node that was alone and is given a
+second node, which then comes with another cluster id or number of threads: it holds
+what its clients wrote, whether or not it has been started again since its first start.
+Of two nodes that meet first, hold nothing and differ, both stop.
 
 ## How a client finds the leader
 
@@ -789,22 +796,40 @@ command that asks for one.
   was removed while it was down, and to which nobody connects any more, asks, is told
   the members and stops.
 - A member can be named by a host name. The names the start knows of are looked up
-  before anything is served, and a name that does not resolve refuses the start, as
-  before. A name that comes with a change of the members is looked up on a thread of its
+  before anything is served. At the first start (`new` or `join`) they are those of
+  `--peers`, and one that does not resolve refuses the start. At a later start the
+  members are those of the data directory, which no option changes, so a member whose
+  name is not found (a mistake when it was added, a host that is gone) does not keep the
+  node from starting: it says `cannot find node 2 at db2.example:7000, where the members
+  of the cluster or --peers have it: ... The node starts without a connection to it and
+  looks for it again`, and the member can be removed once a node leads. A name that
+  comes with a change of the members, and every name while the server runs, including
+  those of `--peers` that are tried for a member that is not reached, is looked up on a
+  thread of its
   own (`scdb-names`), not on the thread of a shard, which would keep its clients and the
   heartbeats of its group waiting for the name server: the shard asks at every tick
   whether the answer is there and connects to the node when it is. An answer is kept;
   one that is older than 30 seconds is looked up again the next time a shard asks for
   it, and a name that is not found is said once in the log (`cannot find node 4 at
   db4.example:7000`) and looked up again every 50 ticks.
-- **A node that was removed stops, once every one of its shards has removed it.** The
-  change begins in the first shard and the others follow; until a shard has, the node is
-  a member of its group, with a vote the group may need. Each shard says so in the log
-  about one election timeout after it finds out (`shard 1: this node was removed from the
-  shard's group`), and when all have, the server ends with `node 3 is no longer a member
-  of cluster 7: it was removed (members: 1, 2, 4). The server stops; its data directory
-  is of no further use`, and is not started again on that directory. A node that is
-  stopped before that starts again as the member it still is.
+- **A node that was removed stops, once every one of its shards has removed it and a
+  node that stays has the removal.** The change begins in the first shard and the others
+  follow; until a shard has, the node is a member of its group, with a vote the group may
+  need. A shard that has made the removal waits one election timeout, in which a leader
+  hands the shard over, and for a node that stays to show, with the members it sends,
+  that it has applied the removal too. A shard that was told of the removal by another
+  node has that already. A shard that applied it itself may be the only one that knows
+  it is committed: of two nodes, the one that stays still counts both until it hears so,
+  and can elect nobody without the one that goes. So while no node that stays answers,
+  the removed node goes on, answers the others, and says every 500 ticks `shard 0: this
+  node was removed from the shard's group, and no node that stays has said that it has
+  the removal: the node goes on ...`. Then the shard says `shard 1: this node was
+  removed from the shard's group`, and when all have, the server ends with `node 3 is no
+  longer a member of cluster 7: it was removed (members: 1, 2, 4). The server stops; its
+  data directory is of no further use`, and is not started again on that directory. A
+  node that is stopped before that, by hand or by a crash, starts again and finishes: a
+  shard that had made the removal opens and stands back, from its log or from a snapshot
+  that no longer names the node, and the other shards are the members they still are.
 - A node that waits to be added answers `PING` and `INFO`, with `ready:0`. Added, it is
   `ready:1` once its shards know their leader and have executed what the leader had
   committed, like any other node that does not lead.
