@@ -21,9 +21,6 @@ import (
 //	             list is the same on every node
 //	{listen}     <host>:<port> with the first of the ports the node itself
 //	             listens on for its peers
-//	{own-peers}  as {peers}, but with the node's own entry naming the port
-//	             it listens on: for a server that listens on its own entry
-//	             of the list and has no option for it
 //	{cluster}    the cluster's number, the same for every node
 //	{data}       the node's own data directory
 //	{threads}    the number of threads, the same for every node; a node
@@ -159,23 +156,17 @@ func (c *cluster) reserve(role string) (*processNode, error) {
 // peers are the members of the moment and the node itself.
 func (c *cluster) fill(node *processNode) {
 	o := c.options
-	var peers, ownPeers []string
+	var peers []string
 	for _, member := range c.all() {
 		if member.id != node.id && c.Role(member.id) == roleNone {
 			continue
 		}
 		peers = append(peers, fmt.Sprintf("%d=%s", member.id, member.peerAddr))
-		if member.id == node.id {
-			ownPeers = append(ownPeers, fmt.Sprintf("%d=%s", member.id, member.listen))
-		} else {
-			ownPeers = append(ownPeers, fmt.Sprintf("%d=%s", member.id, member.peerAddr))
-		}
 	}
 	fill := strings.NewReplacer(
 		"{id}", strconv.Itoa(node.id),
 		"{port}", node.addr[strings.LastIndexByte(node.addr, ':')+1:],
 		"{peers}", strings.Join(peers, ","),
-		"{own-peers}", strings.Join(ownPeers, ","),
 		"{listen}", node.listen,
 		"{cluster}", strconv.Itoa(o.clusterID),
 		"{data}", node.data,

@@ -378,9 +378,10 @@ promoted, removed, the leader among them, and replaced under a new number after 
 lost their data), alone and while nodes are killed, stopped and cut off, with the mixes
 `membership`, `membership-kill`, `membership-partition` and `membership-snapshot` of
 `campaign.sh`. Besides the history it checks that the members agree on who they are
-afterwards and that a node that was removed has ended or refuses. So far these have run
-against the test program's own stand-in for the server only, which has the commands; they
-are not part of the short campaign.
+afterwards and that a node that was removed has ended or refuses. These mixes need a
+server with the `MEMBER` commands and `--cluster-state join`, which the server does not
+have yet: so far they have run against the test program's own stand-in for the server
+only, and they are not part of the mix `all` nor of the short campaign.
 
 ### What the campaigns have found
 

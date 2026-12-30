@@ -114,10 +114,7 @@ to get going again: `-recovery 15s`.
   connection, the handshake of the server's peer protocol, which node has dialled (the
   magic number, the version, and the node's number in bytes 32 to 40), and passes them
   on unchanged. A handshake with another magic number or version ends the run with
-  status 2: the test could not tell whose connection it is. For a server that has no
-  `--peer-listen` and listens on its own entry of `--peers`, `-node-args` can use
-  `{own-peers}` in the place of `{peers}`: the same list with the node's own entry
-  naming the port it listens on.
+  status 2: the test could not tell whose connection it is.
 
   Every pair of nodes therefore talks through the test program, which can disturb each
   direction of each pair on its own, without root:
@@ -302,7 +299,8 @@ make -C linearizability campaign-linux CAMPAIGN_ARGS="-mix clock-skew"   # in th
 | `membership-snapshot` | `membership`, `kill`, `partition-isolate`, with faults of 2 s and `--raft-snapshot-bytes 16384`: the log of every shard is cut all the time, so a node that is added cannot be caught up from the logs and is sent a snapshot |
 
 The four `membership` mixes need a server that has the `MEMBER` commands and
-`--cluster-state join`. They are not part of `all` nor of the short campaign.
+`--cluster-state join`, which the server does not have yet. They are not part of `all`
+nor of the short campaign.
 
 Any other value is taken as a list of nemeses. Run number *n* has the *n*-th of `-threads`
 (default `1,2,4`) and the *n*-th of `-workloads` (default

@@ -216,67 +216,6 @@ func TestClusterNodes(t *testing.T) {
 	}
 }
 
-// A server that has no --peer-listen listens on its own entry of --peers.
-// With {own-peers} that entry is the node's own port, the others are ports
-// of the network, and the nodes still talk through the network.
-func TestClusterNodesOwnPeers(t *testing.T) {
-	o := fakeOptions(t, "own-peers", 3)
-	o.nodeArgs = "fake-node --port {port} --node-id {id} --peers {own-peers} --cluster-id {cluster} --data-dir {data} --threads {threads} --cluster-state {state}"
-	servers, err := newCluster(o)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer servers.Close()
-	if err := servers.Start(); err != nil {
-		t.Fatal(err)
-	}
-	load := newWorkload(workloadRegister, servers.Endpoints, 1, newHistory(), o.opTimeout, 0)
-	if err := load.waitServing(time.Now().Add(o.recovery)); err != nil {
-		t.Fatal(err)
-	}
-	for _, node := range servers.nodes {
-		var peers string
-		for j, arg := range node.args {
-			if arg == "--peers" {
-				peers = node.args[j+1]
-			}
-			if arg == "--peer-listen" {
-				t.Fatalf("node %d was given --peer-listen", node.id)
-			}
-		}
-		for j, entry := range strings.Split(peers, ",") {
-			peer := servers.node(j + 1)
-			want := peer.peerAddr
-			if peer.id == node.id {
-				want = node.listen
-			}
-			if entry != strconv.Itoa(peer.id)+"="+want {
-				t.Fatalf("node %d: peer entry %q, want %s", node.id, entry, want)
-			}
-		}
-	}
-	// The leader sends its state to the two others, and they answer.
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		busy := 0
-		for from := 1; from <= 3; from++ {
-			for to := 1; to <= 3; to++ {
-				if from != to && servers.network.Delivered(from, to) > 0 {
-					busy++
-				}
-			}
-		}
-		if busy >= 4 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("traffic went through the network on %d of the 6 links, want the 4 of the leader at least", busy)
-		}
-	}
-	if err := servers.network.Unusable(); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // scripted plays a fixed sequence of operations and faults against a
 // cluster of fake nodes, one operation at a time.
 type scripted struct {
