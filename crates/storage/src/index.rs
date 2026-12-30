@@ -60,8 +60,19 @@
 //! contains an `EMPTY` byte. A removed slot becomes `EMPTY` if its group
 //! already has one (no probe sequence can pass through such a group) and a
 //! `DELETED` tombstone otherwise. Tombstones are purged by rebuilds. A segment
-//! that drops below a quarter of its capacity is rebuilt smaller; segments are
-//! never merged and the directory never shrinks.
+//! that drops below half of its capacity is rebuilt smaller, sized to its
+//! contents as the halves of a split are; segments are never merged and the
+//! directory never shrinks.
+//!
+//! Growing and shrinking cannot alternate. A segment rebuilt smaller is about
+//! 13/14 full; it grows when it is full, by 1/8, and is then about 8/9 full;
+//! it shrinks again only below 1/2. So after a shrink to capacity `c` the next
+//! growth is about `c / 14` inserts away, and after a growth to capacity `c`
+//! the next shrink is about `c / 3` removals away, while a rebuild moves at
+//! most `c` entries. Removing every entry of a segment one by one moves about
+//! 1.2 entries per removal: each shrink moves half a capacity of entries into
+//! a capacity 7/13 as large. Segments of a few groups round these fractions;
+//! a rebuild there moves a few dozen entries at most.
 //!
 //! # Sweeping
 //!
@@ -632,11 +643,15 @@ impl Index {
             .map(|(_, _, item)| ItemRef::from_raw(item))
     }
 
-    /// Gives memory back when a segment is less than a quarter full.
+    /// Gives memory back when a segment is less than half full: rebuilds it
+    /// at the size a split would give its entries. See the module
+    /// documentation for why this cannot alternate with growth.
     fn shrink_if_sparse(segment: &mut Segment, min_groups: u32) {
-        if segment.groups > min_groups && segment.items * 4 < segment.capacity() {
-            let groups = groups_for(segment.items).clamp(min_groups, segment.groups);
-            *segment = segment.rebuilt(groups);
+        if segment.items * 2 < segment.capacity() {
+            let groups = groups_for(segment.items).max(min_groups);
+            if groups < segment.groups {
+                *segment = segment.rebuilt(groups);
+            }
         }
     }
 
@@ -916,6 +931,202 @@ mod tests {
         }
         h.check(n);
         assert_eq!(h.index.len(), 0);
+    }
+
+    /// Slots per entry and index bytes per entry.
+    fn density(index: &Index) -> (f64, f64) {
+        let slots: usize = (0..index.segment_count() as u32)
+            .map(|segment| index.segment_slots(segment))
+            .sum();
+        let len = index.len() as f64;
+        (slots as f64 / len, index.memory_bytes() as f64 / len)
+    }
+
+    /// Notices rebuilds: a rebuilt segment has a new allocation, made
+    /// before the old one is released.
+    struct Rebuilds {
+        words: Vec<*const u64>,
+    }
+
+    impl Rebuilds {
+        fn new(index: &Index) -> Self {
+            Self {
+                words: index.segments.iter().map(|s| s.words.as_ptr()).collect(),
+            }
+        }
+
+        /// The segments rebuilt since the last call, without those a split
+        /// has added.
+        fn take(&mut self, index: &Index) -> Vec<usize> {
+            let mut rebuilt = Vec::new();
+            for (id, segment) in index.segments.iter().enumerate() {
+                let words = segment.words.as_ptr();
+                match self.words.get_mut(id) {
+                    Some(seen) if *seen == words => {}
+                    Some(seen) => {
+                        *seen = words;
+                        rebuilt.push(id);
+                    }
+                    None => self.words.push(words),
+                }
+            }
+            rebuilt
+        }
+    }
+
+    /// The case of a key set that is loaded next to the keys that stay and
+    /// then deleted, or expires: the segments have grown and split for
+    /// 3.4 times the keys that are left. They must come back to at most
+    /// twice the slots of a fresh index (a segment is at least half full
+    /// after a removal, and 13/14 full when fresh), not stay at 3.3 times.
+    #[test]
+    fn a_mass_removal_gives_the_slots_back() {
+        let live: u64 = if cfg!(miri) { 300 } else { 50_000 };
+        let all = live * 34 / 10;
+        for by_sweep in [false, true] {
+            let mut h = Harness::new(IndexConfig::default(), mix);
+            h.index.reset_epochs(7);
+            for id in 0..live {
+                h.insert(id);
+            }
+            let (fresh_slots, fresh_bytes) = density(&h.index);
+            for id in live..all {
+                h.insert(id);
+            }
+            if by_sweep {
+                let mut cursor = Cursor::default();
+                sweep_pass(&mut h, &mut cursor, 1024, |id| id >= live);
+            } else {
+                // Not in the order of the hashes, as a client deletes.
+                for id in live..all {
+                    h.remove(id);
+                }
+            }
+            h.check(all);
+            assert_eq!(h.index.len() as u64, live);
+            let (slots, bytes) = density(&h.index);
+            println!(
+                "by_sweep {by_sweep}: fresh {fresh_slots:.3} slots and {fresh_bytes:.2} bytes \
+                 per entry, after the removal {slots:.3} and {bytes:.2}"
+            );
+            // 16/7 slots per entry is a segment at half of its capacity.
+            assert!(slots <= 16.0 / 7.0 + 0.05, "{slots} slots per entry");
+            assert!(slots <= fresh_slots * 2.0, "{slots} after {fresh_slots}");
+            if !cfg!(miri) {
+                // With few entries the directory and the segment headers
+                // weigh in; with many the bytes follow the slots.
+                assert!(bytes <= fresh_bytes * 2.0, "{bytes} after {fresh_bytes}");
+            }
+            // The rebuilds kept the snapshot epoch.
+            for segment in 0..h.index.segment_count() as u32 {
+                assert_eq!(h.index.segment_epoch(segment), 7);
+            }
+        }
+    }
+
+    /// Removing every entry moves about 1.2 entries per removal, all
+    /// shrinks together.
+    #[test]
+    fn shrinking_moves_little_more_than_one_entry_per_removal() {
+        let n: u64 = if cfg!(miri) { 3_000 } else { 100_000 };
+        let mut h = Harness::new(IndexConfig::default(), mix);
+        for id in 0..n {
+            h.insert(id);
+        }
+        let mut rebuilds = Rebuilds::new(&h.index);
+        let (mut moved, mut count) = (0u64, 0u64);
+        for id in 0..n {
+            h.remove(id);
+            for segment in rebuilds.take(&h.index) {
+                moved += u64::from(h.index.segments[segment].items);
+                count += 1;
+            }
+        }
+        println!("{n} removals: {count} rebuilds moved {moved} entries");
+        assert!(count > 0);
+        assert!(moved * 100 <= n * 125, "{moved} entries moved");
+    }
+
+    /// Growth and shrinking do not alternate: a segment that has shrunk
+    /// has room for a share of its entries before it grows, and one that
+    /// has grown loses a larger share before it shrinks.
+    #[test]
+    fn removals_and_inserts_around_the_shrink_threshold_do_not_rebuild_again() {
+        // One segment: 3,000 entries do not reach a split.
+        let n: u64 = if cfg!(miri) { 400 } else { 3_000 };
+        let rounds: u64 = if cfg!(miri) { 300 } else { 20_000 };
+        let mut h = Harness::new(IndexConfig::default(), mix);
+        for id in 0..n {
+            h.insert(id);
+        }
+        assert_eq!(h.index.segment_count(), 1);
+        let mut rebuilds = Rebuilds::new(&h.index);
+
+        // Remove until the segment shrinks.
+        let mut next_removed = 0;
+        while rebuilds.take(&h.index).is_empty() {
+            h.remove(next_removed);
+            next_removed += 1;
+        }
+        let groups = h.index.segments[0].groups;
+        let items = h.index.segments[0].items;
+        let capacity = h.index.segments[0].capacity();
+        assert!(items * 14 >= capacity * 12, "{items} of {capacity}");
+
+        // One entry in and out, right where it shrank: nothing is rebuilt
+        // but for the tombstones, every `groups / 2` removals at the most,
+        // and after at most one growth step the size stays.
+        let mut next = n;
+        let mut rebuilt = 0;
+        for _ in 0..rounds {
+            h.insert(next);
+            h.remove(next - 1);
+            next += 1;
+            if !rebuilds.take(&h.index).is_empty() {
+                let now = h.index.segments[0].groups;
+                assert!(now >= groups, "shrank from {groups} to {now} groups");
+                assert!(now <= groups + groups / 8, "grew twice, to {now} groups");
+                rebuilt += 1;
+            }
+        }
+        assert!(
+            rebuilt <= rounds / u64::from(groups / 2).max(1) + 1,
+            "{rebuilt} rebuilds in {rounds} rounds, {groups} groups"
+        );
+        h.check(next);
+
+        // The widest swing: insert until it grows, remove until it shrinks,
+        // again and again. Every rebuild is paid for by a share of the
+        // capacity in inserts or removals.
+        let mut h = Harness::new(IndexConfig::default(), mix);
+        for id in 0..n {
+            h.insert(id);
+        }
+        let mut rebuilds = Rebuilds::new(&h.index);
+        let (mut low, mut high) = (0, n);
+        for _ in 0..if cfg!(miri) { 3 } else { 30 } {
+            let mut removals = 0;
+            while rebuilds.take(&h.index).is_empty() {
+                h.remove(low);
+                low += 1;
+                removals += 1;
+            }
+            let capacity = h.index.segments[0].capacity();
+            // It was at least 6/7 full (full, less the tombstones that do
+            // not yet call for a purge, less one growth step).
+            assert!(removals * 4 >= capacity / 2, "{removals} of {capacity}");
+            let mut inserts = 0;
+            loop {
+                h.insert(high);
+                high += 1;
+                inserts += 1;
+                if !rebuilds.take(&h.index).is_empty() {
+                    break;
+                }
+            }
+            assert!(inserts * 15 >= capacity, "{inserts} of {capacity}");
+        }
+        h.check(high);
     }
 
     #[test]

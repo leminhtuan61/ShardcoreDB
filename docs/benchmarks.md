@@ -1185,7 +1185,11 @@ lower bound for that server).
   and `del16`, each of which loads 2,400,000 keys and deletes them; in the earlier round it
   ran on a freshly loaded server. After those deletes the index is 3.3 times as large for
   the same keys (per shard 512 segments at 25% load against 256 at 81%, 36.5 against 11.1
-  bytes per key), because a segment gives memory back only below a quarter of its capacity.
+  bytes per key), because a segment gave memory back only below a quarter of its capacity.
+  (A segment has since been made to shrink below half of its capacity: in the
+  [storage microbenchmark](#storage-microbenchmarks) `del_mass`, 500,000 keys left after
+  1,200,000 others are deleted take 19.2 index bytes per key instead of 36.5, against 11.1
+  fresh. The runs in this section were not repeated with that change.)
   What that costs `mget16` is not settled: for `1c7d3ee`, after the deletes against fresh,
   0.79 (ranked) in the first hour and 0.99 (overlap) in the second; for `main` at `1fd85e7`
   0.94 (overlap). On a freshly loaded server `main` at `1fd85e7` ran 135,458 to 143,126
