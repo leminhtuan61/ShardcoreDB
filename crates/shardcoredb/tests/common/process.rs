@@ -258,6 +258,31 @@ impl Server {
             .count()
     }
 
+    /// Number of sockets the server process has open: those it listens on
+    /// and its connections.
+    ///
+    /// Unlike [`open_fds`](Self::open_fds) this is exact at any moment for
+    /// a server whose connections are known. The process can have another
+    /// descriptor open for an instant that has nothing to do with its
+    /// clients, even after it has said where it listens: with eight
+    /// threads, the thread that waits for signals, which starts last, was
+    /// seen to open `/sys/devices/system/cpu/online` and close it again
+    /// (the C library does, on the thread's first allocation).
+    pub fn open_sockets(&self) -> usize {
+        std::fs::read_dir(format!("/proc/{}/fd", self.child.id()))
+            .expect("list the server's file descriptors")
+            .filter(|entry| {
+                // A descriptor closed since it was listed is not a socket
+                // the server has.
+                entry
+                    .as_ref()
+                    .ok()
+                    .and_then(|entry| std::fs::read_link(entry.path()).ok())
+                    .is_some_and(|target| target.to_string_lossy().starts_with("socket:"))
+            })
+            .count()
+    }
+
     /// Resident memory of the server process, in bytes.
     pub fn resident_memory(&self) -> u64 {
         let status = std::fs::read_to_string(format!("/proc/{}/status", self.child.id()))
@@ -396,6 +421,26 @@ impl Server {
             assert!(
                 Instant::now() < deadline,
                 "the server still has {open} descriptors open, expected {expected}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits until the server has exactly `expected` sockets open
+    /// ([`open_sockets`](Self::open_sockets)): it has closed the
+    /// connections that were made since the count was taken, and none of
+    /// those that were there.
+    #[track_caller]
+    pub fn wait_for_open_sockets(&self, expected: usize) {
+        let deadline = Instant::now() + IO_TIMEOUT;
+        loop {
+            let open = self.open_sockets();
+            if open == expected {
+                return;
+            }
+            assert!(
+                open > expected && Instant::now() < deadline,
+                "the server has {open} sockets open, expected {expected}"
             );
             thread::sleep(Duration::from_millis(10));
         }

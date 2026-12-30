@@ -673,15 +673,21 @@ fn client_disconnects() {
     let Some(server) = Server::start(&[]) else {
         return;
     };
-    let baseline = server.open_fds();
+    // Sockets are counted, not descriptors: a server that has just started
+    // can have a descriptor open for an instant that is not a client's
+    // (see `open_sockets`), and a count of all of them taken at that
+    // moment is one too high.
+    let baseline = server.open_sockets();
     let mut survivor = server.connect();
     roundtrip(
         &mut survivor,
         &[b"SET", b"big", &vec![b'x'; 1024 * 1024]],
         b"+OK\r\n",
     );
-    let with_survivor = server.open_fds();
+    let with_survivor = server.open_sockets();
     assert_eq!(with_survivor, baseline + 1);
+    // What the server may have open at the end, of any kind.
+    let descriptors = server.open_fds();
 
     // Idle connection closed.
     drop(server.connect());
@@ -716,7 +722,8 @@ fn client_disconnects() {
     }
 
     // The server has closed every one of those sockets and still works.
-    server.wait_for_open_fds(with_survivor);
+    server.wait_for_open_sockets(with_survivor);
+    server.wait_for_open_fds(descriptors);
     roundtrip(&mut survivor, &[b"GET", b"left"], b"$1\r\n1\r\n");
     roundtrip(&mut survivor, &[b"GET", b"right"], b"$-1\r\n");
     let mut newcomer = server.connect();
