@@ -247,15 +247,30 @@ fn time_limits_and_counters() {
 
     // SETEX, PSETEX and keys that run out of time.
     roundtrip(&mut c, &[b"SETEX", b"s", b"100", b"v"], b"+OK\r\n");
-    roundtrip(&mut c, &[b"PSETEX", b"p", b"150", b"v"], b"+OK\r\n");
-    roundtrip(&mut c, &[b"SET", b"e", b"v"], b"+OK\r\n");
-    roundtrip(&mut c, &[b"PEXPIRE", b"e", b"150"], b":1\r\n");
-    roundtrip(&mut c, &[b"SET", b"n", b"7", b"PX", b"150"], b"+OK\r\n");
-    roundtrip(
-        &mut c,
-        &[b"EXISTS", b"s", b"p", b"e", b"n", b"p", b"none"],
-        b":5\r\n",
-    );
+    // Three keys that live 150 ms are counted while they are there. How
+    // long the commands take is the machine's business, so the count says
+    // what it shows: every key must be there if the count was answered
+    // before the time of the first can be up. When the machine was too
+    // busy for that, the count says nothing and the keys are set again.
+    const BRIEF: Duration = Duration::from_millis(150);
+    // What the clocks of the test and of the server may differ by in the
+    // time the keys live.
+    const CLOCKS: Duration = Duration::from_millis(50);
+    for round in 1.. {
+        let sent = Instant::now();
+        roundtrip(&mut c, &[b"PSETEX", b"p", b"150", b"v"], b"+OK\r\n");
+        roundtrip(&mut c, &[b"SET", b"e", b"v"], b"+OK\r\n");
+        roundtrip(&mut c, &[b"PEXPIRE", b"e", b"150"], b":1\r\n");
+        roundtrip(&mut c, &[b"SET", b"n", b"7", b"PX", b"150"], b"+OK\r\n");
+        let there = integer(&mut c, &[b"EXISTS", b"s", b"p", b"e", b"n", b"p", b"none"]);
+        let answered = sent.elapsed();
+        if answered + CLOCKS < BRIEF {
+            assert_eq!(there, 5, "{answered:?} after the first key was set");
+            break;
+        }
+        assert!((1..=5).contains(&there), "EXISTS: {there}");
+        assert!(round < 20, "the keys were never counted in time");
+    }
     thread::sleep(Duration::from_millis(170));
     roundtrip(
         &mut c,
