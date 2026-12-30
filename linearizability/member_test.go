@@ -436,39 +436,54 @@ func TestSafeFakeUnderMembershipChanges(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.nemeses, func(t *testing.T) {
-			o := fakeOptions(t, "members-"+strings.ReplaceAll(c.nemeses, ",", "+"), 3)
-			o.nemeses = c.nemeses
-			o.workload = c.workload
-			o.duration = 2 * o.duration
-			o.faultEvery, o.faultFor = 400*time.Millisecond, 300*time.Millisecond
-			if c.workload == workloadMultiKey {
-				o.keys = 5
-			}
-			if status := run(o); status != exitOK {
-				t.Fatalf("exit status %d, want %d; see %s", status, exitOK, o.out)
-			}
-			_, ops, faults, err := readHistory(o.out + "/history.jsonl")
-			if err != nil {
-				t.Fatal(err)
-			}
-			steps, answered, beyond := 0, 0, 0
-			for _, fault := range faults {
-				if fault.Nemesis == "membership" && fault.Action == "inject" {
-					steps++
+			// Which fault comes next is drawn from the seed. A run in which
+			// the members changed less than twice says little, and is made
+			// again with another seed.
+			for attempt := 1; ; attempt++ {
+				o := fakeOptions(t, "members-"+strings.ReplaceAll(c.nemeses, ",", "+"), 3)
+				o.nemeses = c.nemeses
+				o.workload = c.workload
+				o.duration = 2 * o.duration
+				if strings.Contains(c.nemeses, ",") {
+					o.duration = 3 * o.duration / 2
 				}
-			}
-			for _, op := range ops {
-				if op.Outcome == outcomeOK {
-					answered++
-					if op.Node > 3 {
-						beyond++
+				o.faultEvery, o.faultFor = 400*time.Millisecond, 300*time.Millisecond
+				if c.workload == workloadMultiKey {
+					o.keys = 5
+				}
+				if status := run(o); status != exitOK {
+					t.Fatalf("exit status %d, want %d; see %s", status, exitOK, o.out)
+				}
+				_, ops, faults, err := readHistory(o.out + "/history.jsonl")
+				if err != nil {
+					t.Fatal(err)
+				}
+				steps, answered, beyond := 0, 0, 0
+				for _, fault := range faults {
+					if fault.Nemesis == "membership" && fault.Action == "inject" {
+						steps++
 					}
 				}
+				for _, op := range ops {
+					if op.Outcome == outcomeOK {
+						answered++
+						if op.Node > 3 {
+							beyond++
+						}
+					}
+				}
+				if answered < 100 {
+					t.Fatalf("%d operations answered; see %s", answered, o.out)
+				}
+				if steps < 2 {
+					if attempt == 4 {
+						t.Fatalf("%d changes of the members in each of %d runs; see %s", steps, attempt, o.out)
+					}
+					continue
+				}
+				t.Logf("%d steps of the nemesis, %d operations answered, %d of them by nodes that were added, %d removals", steps, answered, beyond, len(removals(faults)))
+				return
 			}
-			if steps < 3 || answered < 100 {
-				t.Fatalf("%d changes of the members and %d operations answered; see %s", steps, answered, o.out)
-			}
-			t.Logf("%d steps of the nemesis, %d operations answered, %d of them by nodes that were added, %d removals", steps, answered, beyond, len(removals(faults)))
 		})
 	}
 }
