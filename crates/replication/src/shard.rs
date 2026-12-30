@@ -1688,6 +1688,22 @@ impl<T> Shard<T> {
         self.propose_change(change)
     }
 
+    /// As the leader, asks the voter `to` to take the leadership of the
+    /// shard's group over, as the policy does when it brings the leaders
+    /// of the shards to one node. For the owner that is asked to remove
+    /// the node that leads: a leader does not propose its own removal.
+    /// `false`, and nothing done, if this member does not lead or `to` is
+    /// not another member that votes.
+    pub fn hand_over(&mut self, to: u64) -> bool {
+        let running = self.started && !self.stopped && self.failed.is_none() && !self.empty;
+        let leads = self.group.role() == Role::Leader;
+        if !running || !leads || to == self.config.node.id || !self.table.is_voter(to) {
+            return false;
+        }
+        self.group.transfer_leader(to);
+        true
+    }
+
     /// Proposes `change` in the group, with the table it makes.
     fn propose_change(&mut self, change: &MemberChange) -> Result<u64, ChangeError> {
         if !self.started || self.stopped || self.failed.is_some() || self.empty {
@@ -1739,7 +1755,7 @@ impl<T> Shard<T> {
     /// As the leader of a shard other than shard 0, proposes the change
     /// that brings the group's members to those shard 0 has applied on
     /// this node, if one change does.
-    fn follow_anchor(&mut self) {
+    fn follow_anchor(&mut self, about_to: &mut dyn FnMut(&MemberChange)) {
         if self.config.shard == ANCHOR {
             return;
         }
@@ -1764,6 +1780,7 @@ impl<T> Shard<T> {
                 // Not taken while the change before is not applied, or
                 // before this member has applied an entry of its term:
                 // the next tick asks again.
+                about_to(&change);
                 if self.propose_change(&change).is_ok() {
                     self.stats.changes_followed += 1;
                 }
@@ -2043,6 +2060,14 @@ impl<T> Shard<T> {
     /// know of each other; the shard publishes its state there and does
     /// what the leadership policy asks of it.
     pub fn tick(&mut self, view: &NodeView) {
+        self.tick_with(view, &mut |_| ());
+    }
+
+    /// [`tick`](Self::tick), with a word to the owner before the shard
+    /// proposes a change that has its group follow shard 0: `about_to` is
+    /// called with the change, at the one place where that is done. The
+    /// group may still not take the change at this tick.
+    pub fn tick_with(&mut self, view: &NodeView, about_to: &mut dyn FnMut(&MemberChange)) {
         if !self.started || self.stopped || self.failed.is_some() {
             return;
         }
@@ -2055,7 +2080,7 @@ impl<T> Shard<T> {
             if self.policy.tick(&mut self.group, view).is_some() {
                 self.stats.policy_actions += 1;
             }
-            self.follow_anchor();
+            self.follow_anchor(about_to);
             return;
         }
         // A member without the contents of its shard is in no state to
@@ -2067,7 +2092,7 @@ impl<T> Shard<T> {
             // listening, or its own removal is not applied here yet. If
             // shard 0 has it, this member proposes it like any other
             // change.
-            self.follow_anchor();
+            self.follow_anchor(about_to);
             return;
         }
         let patience = 2 * self.config.node.election_ticks;
@@ -3546,6 +3571,15 @@ impl<T> NodeShards<T> {
     /// The tick interval has passed, for one shard.
     pub fn tick_shard(&mut self, shard: u32) {
         self.shards[shard as usize].0.tick(&self.view);
+    }
+
+    /// [`tick`](Self::tick) with what [`Shard::tick_with`] says, and the
+    /// shard that says it.
+    pub fn tick_with(&mut self, about_to: &mut dyn FnMut(u32, &MemberChange)) {
+        for (shard, _) in &mut self.shards {
+            let number = shard.shard();
+            shard.tick_with(&self.view, &mut |change| about_to(number, change));
+        }
     }
 
     /// Says on which connections the frames of an output of a shard go;

@@ -120,7 +120,7 @@ use raft::eraftpb::{
     HardState as RaftHardState, MessageType,
 };
 use raft::protocompat::PbMessageExt;
-use raft::{RawNode, ReadOnlyOption, SnapshotStatus, StateRole};
+use raft::{ProgressState, RawNode, ReadOnlyOption, SnapshotStatus, StateRole};
 
 pub use raft::eraftpb::Message;
 
@@ -431,6 +431,22 @@ impl std::fmt::Display for ConfError {
 }
 
 impl std::error::Error for ConfError {}
+
+/// What a leader knows of a member of its group; see [`Group::follower`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Follower {
+    /// The index up to which the member is known to hold the leader's log.
+    pub matched: u64,
+    /// The leader sends the member entries as they come. `false` while it
+    /// looks for where the member's log ends, which is also the state of
+    /// a member that does not answer, and while the member is sent a
+    /// snapshot.
+    pub replicating: bool,
+    /// The member has answered this leader within the last
+    /// [`GroupConfig::contact_ticks`] ticks, the time
+    /// [`Group::in_contact`] counts with.
+    pub answers: bool,
+}
 
 /// A committed change of the members that took effect.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1434,6 +1450,32 @@ impl Group {
             return Some(raft.raft_log.last_index());
         }
         raft.prs().get(id).map(|progress| progress.matched)
+    }
+
+    /// As the leader: what it knows of member `id` of the group, itself
+    /// included. `None` on a member that does not lead, and for a node
+    /// that is not a member.
+    pub fn follower(&self, id: u64) -> Option<Follower> {
+        let raft = &self.raw.raft;
+        if raft.state != StateRole::Leader {
+            return None;
+        }
+        if id == raft.id {
+            return Some(Follower {
+                matched: raft.raft_log.last_index(),
+                replicating: true,
+                answers: true,
+            });
+        }
+        let progress = raft.prs().get(id)?;
+        let current = self.heard_term == raft.term;
+        let heard = self.heard.iter().find(|(member, _)| *member == id);
+        let recent = |at: u64| self.now - at <= self.contact_ticks;
+        Some(Follower {
+            matched: progress.matched,
+            replicating: progress.state == ProgressState::Replicate,
+            answers: current && heard.is_some_and(|(_, at)| at.is_some_and(recent)),
+        })
     }
 
     /// `true` if the leader has an earlier change of the members in its
