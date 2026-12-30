@@ -740,14 +740,17 @@ loop during which a shard wrote a snapshot or one travelled, `snapshot_longest_i
 thread used in that iteration: far less than the first means the thread was kept off the
 processor) and `snapshot_longest_work_usec` (the most processor time any such iteration used).
 
-A node that was down gets what it missed from the leader's log. If the leader has cut its
-log since, it sends the snapshot file of the shard instead, in pieces of 64 KiB between
-its other messages, read through the thread's io_uring so that the disk does not hold the
-thread up; the node gives up what it holds of the shard, loads the keys as the
-pieces come, one piece per iteration of its loop, and goes on from the snapshot once its
-file is on the disk. With
-`--raft-snapshot-bytes 1048576` on every node, node 3 down, and 40,000 writes of 1 KiB on
-the other two (42 snapshots and log cuts on the leader), node 3 came back like this:
+A node that was down gets what it missed from the leader's log, up to a megabyte per
+message. Until the node has answered the first of them the leader does not know where the
+node's log ends; it sends that message again when the node answers a heartbeat, but at
+most once per tick, however many heartbeats the reads of its clients make it send. If the
+leader has cut its log since, it sends the snapshot file of the shard instead, in pieces
+of 64 KiB between its other messages, read through the thread's io_uring so that the disk
+does not hold the thread up; the node gives up what it holds of the shard, loads the keys
+as the pieces come, one piece per iteration of its loop, and goes on from the snapshot
+once its file is on the disk. With `--raft-snapshot-bytes 1048576` on every node, node 3
+down, and 40,000 writes of 1 KiB on the other two (42 snapshots and log cuts on the
+leader), node 3 came back like this:
 
 ```text
 shardcoredb: shard 1: loaded 2 keys from the snapshot at log entry 3

@@ -763,6 +763,76 @@ fn a_large_backlog_is_sent_in_messages_of_limited_size() {
     assert!(appends >= 3, "{appends}");
 }
 
+/// The messages with entries that are on their way to `to`.
+fn backlogs_for(cluster: &Cluster, to: u64) -> Vec<&Message> {
+    let carries = |m: &&Message| {
+        m.to == to && m.get_msg_type() == MessageType::MsgAppend && !m.entries.is_empty()
+    };
+    cluster.network.iter().filter(carries).collect()
+}
+
+#[test]
+fn a_member_that_is_behind_is_sent_its_backlog_once_per_tick_not_per_heartbeat() {
+    let mut cluster = Cluster::new(3, 4);
+    // One member is away while the others elect a leader, which therefore
+    // has no answer from it: it does not know where the member's log ends.
+    let behind = 3;
+    cluster.cut = vec![behind];
+    let leader = cluster.elect();
+    // 256 KiB of entries meanwhile.
+    for i in 0u8..16 {
+        cluster.propose(leader, &vec![i + 1; 16 << 10]);
+        cluster.pump();
+    }
+    let last = cluster.group(leader).commit_index();
+
+    // The member is back. It answers heartbeats at once; the entries it is
+    // sent take it longer, so its answer to them is not there yet. Every
+    // read asks the members with a heartbeat of its own: a leader whose
+    // clients read gets many answers to heartbeats within one tick.
+    cluster.cut.clear();
+    cluster.hold = true;
+    let is = |kind: MessageType| move |m: &Message| m.get_msg_type() == kind;
+    let rounds = |cluster: &mut Cluster| {
+        for _ in 0..20 {
+            cluster.read(leader).unwrap();
+            cluster.pump();
+            cluster.deliver_where(is(MessageType::MsgHeartbeat));
+            cluster.pump();
+            cluster.deliver_where(is(MessageType::MsgHeartbeatResponse));
+            cluster.pump();
+        }
+    };
+    rounds(&mut cluster);
+    assert_eq!(
+        cluster.node(leader).reads.len(),
+        20,
+        "the reads are confirmed"
+    );
+    let sent = backlogs_for(&cluster, behind);
+    assert_eq!(
+        sent.len(),
+        1,
+        "the entries the member lacks were sent {} times for 20 answered heartbeats",
+        sent.len()
+    );
+    assert_eq!(sent[0].entries.last().map(|entry| entry.index), Some(last));
+
+    // A tick later they are sent again, once: the first time may have been
+    // lost.
+    for node in &mut cluster.nodes {
+        node.group().tick();
+    }
+    rounds(&mut cluster);
+    assert_eq!(backlogs_for(&cluster, behind).len(), 2);
+    assert_eq!(cluster.node(leader).reads.len(), 40);
+
+    // And the member catches up from what it was sent.
+    cluster.hold = false;
+    cluster.pump();
+    cluster.assert_applied_alike(last);
+}
+
 #[test]
 fn a_member_that_restarts_applies_its_log_again_and_catches_up() {
     let mut cluster = Cluster::new(3, 6);
