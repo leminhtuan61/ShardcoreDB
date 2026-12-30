@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, VecDeque};
 use raft::eraftpb::MessageType;
 
 use super::*;
+use crate::log::KIND_CONF;
 use crate::wal::{Identity, LogState, Replay, SegmentHeader, SnapshotMark, Stop};
+
+mod members;
 
 /// One member, its disk, and the shard it applies entries to.
 pub(crate) struct Node {
@@ -30,6 +33,20 @@ pub(crate) struct Node {
     /// Role and leader as last reported by a ready.
     pub(crate) role: (Role, u64),
     pub(crate) seed: u64,
+    /// The members the group began with, as this member was told: none for
+    /// a member that joins.
+    pub(crate) initial: Members,
+    /// The snapshot the shard was last made into or loaded from: where it
+    /// ends, and the members as of its end. A restart begins there.
+    pub(crate) snapshot: Option<(SnapshotMark, Members)>,
+    /// Index of the entry before the first of `applied`.
+    pub(crate) base: u64,
+    /// The changes of the members applied since the member started: the
+    /// index of the entry and what it did.
+    pub(crate) changes: Vec<(u64, Result<ConfApplied, ConfIgnored>)>,
+    /// The commit index up to which the log was searched for changes of
+    /// the members since the member started.
+    pub(crate) searched: u64,
 }
 
 impl Node {
@@ -62,7 +79,38 @@ impl Node {
     }
 
     pub(crate) fn last_applied(&self) -> u64 {
-        self.applied.last().map_or(0, |entry| entry.index)
+        self.applied.last().map_or(self.base, |entry| entry.index)
+    }
+
+    /// A member that has never run, with an empty disk.
+    fn new(id: u64, seed: Option<u64>, initial: Members) -> Self {
+        let mut segment = Vec::new();
+        let header = SegmentHeader {
+            identity: Node::identity(id),
+            sequence: 0,
+            first_index: 1,
+        };
+        let wal = RecordWriter::new(header.encode(&mut segment));
+        let synced = segment.len();
+        Self {
+            id,
+            group: None,
+            segment,
+            wal,
+            synced,
+            auto_sync: true,
+            unsynced: None,
+            applied: Vec::new(),
+            reads: Vec::new(),
+            reads_lost: Vec::new(),
+            role: (Role::Follower, 0),
+            seed: seed.map_or(0, |seed| seed.wrapping_mul(1000).wrapping_add(id)),
+            initial,
+            snapshot: None,
+            base: 0,
+            changes: Vec::new(),
+            searched: 0,
+        }
     }
 }
 
@@ -93,6 +141,22 @@ pub(crate) struct Cluster {
     /// when the request was made: the answer must not be below it.
     pub(crate) reading: BTreeMap<(u64, u64), u64>,
     pub(crate) read_contexts: u64,
+    /// What the members were given their election timeouts from.
+    pub(crate) seed: Option<u64>,
+    /// What every change of the members that any member ever applied did,
+    /// by the index of its entry. Two members must never find different
+    /// members behind one entry.
+    pub(crate) tables: BTreeMap<u64, Result<ConfApplied, ConfIgnored>>,
+    /// Indices of the changes of the members that some member knew to be
+    /// committed.
+    pub(crate) changes_committed: std::collections::BTreeSet<u64>,
+    /// Whether what a member's disk holds is looked at whenever it has
+    /// been synced; see [`Cluster::check_disk`].
+    pub(crate) disk_checked: bool,
+    /// Readies taken in [`Cluster::pump`] so far.
+    pub(crate) steps: u64,
+    /// A member to stop and start again when `steps` gets to a number.
+    pub(crate) restart_at: Option<(u64, u64)>,
 }
 
 impl Cluster {
@@ -122,30 +186,15 @@ impl Cluster {
             cut_links: Vec::new(),
             reading: BTreeMap::new(),
             read_contexts: 0,
+            seed,
+            tables: BTreeMap::new(),
+            changes_committed: std::collections::BTreeSet::new(),
+            disk_checked: false,
+            steps: 0,
+            restart_at: None,
         };
         for id in voters {
-            let mut segment = Vec::new();
-            let header = SegmentHeader {
-                identity: Node::identity(id),
-                sequence: 0,
-                first_index: 1,
-            };
-            let wal = RecordWriter::new(header.encode(&mut segment));
-            let synced = segment.len();
-            let mut node = Node {
-                id,
-                group: None,
-                segment,
-                wal,
-                synced,
-                auto_sync: true,
-                unsynced: None,
-                applied: Vec::new(),
-                reads: Vec::new(),
-                reads_lost: Vec::new(),
-                role: (Role::Follower, 0),
-                seed: seed.map_or(0, |seed| seed.wrapping_mul(1000).wrapping_add(id)),
-            };
+            let mut node = Node::new(id, seed, Members::new(&cluster.voters, &[]));
             let mut config = GroupConfig::new(id);
             config.election_ticks = election_ticks;
             config.election_seed = seed.map(|_| node.seed);
@@ -154,6 +203,21 @@ impl Cluster {
             cluster.nodes.push(node);
         }
         cluster
+    }
+
+    /// Starts one more member, with the next id and an empty disk, that
+    /// has not been told who the members are. It is not a member until a
+    /// leader adds it. Returns its id.
+    pub(crate) fn join(&mut self) -> u64 {
+        let id = self.nodes.len() as u64 + 1;
+        let mut node = Node::new(id, self.seed, Members::default());
+        let mut config = GroupConfig::new(id);
+        config.election_ticks = self.election_ticks;
+        config.election_seed = self.seed.map(|_| node.seed);
+        let log = ShardLog::with_members(Members::default());
+        node.group = Some(Group::new(&config, log, &silent()).unwrap());
+        self.nodes.push(node);
+        id
     }
 
     pub(crate) fn node(&mut self, id: u64) -> &mut Node {
@@ -179,8 +243,17 @@ impl Cluster {
             };
             any = true;
             self.network.extend(ready.messages);
+            if let Some(mark) = ready.snapshot {
+                // The shard holds the snapshot's contents since the message
+                // was taken.
+                node.applied.clear();
+                node.changes.clear();
+                node.base = mark.index;
+                node.snapshot = Some((mark, group.log().base_members().clone()));
+                group.applied(mark.index);
+            }
             for entry in ready.committed {
-                let last = node.applied.last().map_or(0, |entry| entry.index);
+                let last = node.applied.last().map_or(node.base, |entry| entry.index);
                 assert_eq!(entry.index, last + 1, "applied in order");
                 let known = self
                     .ledger
@@ -192,8 +265,43 @@ impl Cluster {
                     "member {id} applies another entry {} than was applied before",
                     entry.index
                 );
+                if ready.conf_changes.contains(&entry.index) {
+                    let outcome = group.apply_conf_change(entry.index);
+                    let known = self.tables.entry(entry.index);
+                    let known = known.or_insert_with(|| outcome.clone());
+                    assert_eq!(
+                        *known, outcome,
+                        "member {id} finds other members behind entry {} than were found before",
+                        entry.index
+                    );
+                    node.changes.push((entry.index, outcome));
+                }
                 group.applied(entry.index);
                 node.applied.push(entry);
+            }
+            // What argument the safety of a change rests on: a member asks
+            // to be elected with the members it has applied, and it has
+            // applied every change in its log but the last.
+            let commit = group.commit_index();
+            for index in node.searched + 1..=commit {
+                if group.log().is_conf(index) {
+                    self.changes_committed.insert(index);
+                }
+            }
+            node.searched = node.searched.max(commit);
+            if let Some((Role::PreCandidate | Role::Candidate, _)) = ready.role {
+                let log = group.log();
+                let waiting = (group.applied_index() + 1..=log.last_index())
+                    .filter(|index| log.is_conf(*index))
+                    .count();
+                assert!(
+                    waiting <= 1,
+                    "member {id} asks to be elected {waiting} changes of the members behind its log"
+                );
+                assert!(
+                    group.votes(),
+                    "member {id} asks to be elected and does not vote"
+                );
             }
             for read in &ready.reads {
                 let floor = self.reading.remove(&(id, read.context));
@@ -230,9 +338,40 @@ impl Cluster {
     pub(crate) fn sync(&mut self, id: u64) {
         let node = self.node(id);
         node.synced = node.segment.len();
+        if self.disk_checked {
+            self.check_disk(id);
+        }
+        let node = self.node(id);
         if let Some(number) = node.unsynced.take() {
             let messages = node.group().persisted(number);
             self.network.extend(messages);
+        }
+    }
+
+    /// What is on the disk of member `id` must do without what is not:
+    /// of the changes of the members it holds, all but the last are known
+    /// to be committed by the hard state that is on the disk with them.
+    /// The commit index a member learns with the entries of a message is
+    /// written with them, in the records of one ready, and so is synced no
+    /// later than they are.
+    pub(crate) fn check_disk(&mut self, id: u64) {
+        let node = self.node(id);
+        let mut replay = Replay::new(Node::identity(id));
+        replay.segment(&node.segment[..node.synced]).unwrap();
+        let state = replay.into_state();
+        let commit = state.hard_state().map_or(0, |hard_state| hard_state.commit);
+        let mut changes: Vec<u64> = state
+            .entries()
+            .filter(|(_, entry)| entry.kind == KIND_CONF)
+            .map(|(index, _)| index)
+            .collect();
+        let last = changes.pop();
+        if let Some(earlier) = changes.pop() {
+            assert!(
+                commit >= earlier,
+                "the disk of member {id} holds the changes of the members at {earlier} and \
+                 {last:?}, and commit index {commit}"
+            );
         }
     }
 
@@ -242,16 +381,61 @@ impl Cluster {
             || self.cut.contains(&to)
             || self.cut_links.contains(&(from, to))
             || self.cut_links.contains(&(to, from))
-            || self.nodes[(message.to - 1) as usize].group.is_none()
+            || self
+                .nodes
+                .get((message.to - 1) as usize)
+                .is_none_or(|node| node.group.is_none())
     }
 
     pub(crate) fn deliver(&mut self, message: Message) {
+        let (from, to) = (message.from, message.to);
+        let snapshot = message.get_msg_type() == MessageType::MsgSnapshot;
         if self.lost(&message) {
+            if snapshot {
+                self.report_snapshot(from, to, false);
+            }
             return;
         }
         self.trace.push(format!("{message:?}"));
-        let to = message.to;
-        self.group(to).step(message).unwrap();
+        if snapshot {
+            // The contents of a shard are the entries applied, which every
+            // member has in the ledger: there is nothing to move.
+            self.group(to).step_snapshot(message).unwrap();
+            self.report_snapshot(from, to, true);
+        } else {
+            match self.group(to).step(message) {
+                // An answer of a node that the receiver has removed.
+                Err(StepError::Refused(raft::Error::StepPeerNotFound))
+                    if !self.group(to).members().contains(from) => {}
+                result => result.unwrap(),
+            }
+        }
+    }
+
+    /// Tells `from`, if it is up, whether its snapshot got to `to`.
+    fn report_snapshot(&mut self, from: u64, to: u64, arrived: bool) {
+        if let Some(group) = self.node(from).group.as_mut() {
+            group.report_snapshot(to, arrived);
+        }
+    }
+
+    /// Member `id` keeps a snapshot of its shard as it is, and from then
+    /// on holds only the entries behind it.
+    pub(crate) fn checkpoint(&mut self, id: u64) -> SnapshotMark {
+        let node = self.node(id);
+        let group = node.group.as_mut().expect("the member is up");
+        let index = group.applied_index();
+        let mark = SnapshotMark {
+            index,
+            term: group
+                .log()
+                .term(index)
+                .expect("the term of an applied entry"),
+        };
+        group.snapshot_made(&mut node.wal, &mut node.segment, mark);
+        node.snapshot = Some((mark, group.log().snapshot_members().clone()));
+        group.compact(index);
+        mark
     }
 
     /// Delivers the queued messages that `wanted` picks; the others stay.
@@ -270,8 +454,18 @@ impl Cluster {
     pub(crate) fn pump(&mut self) {
         loop {
             let mut moved = false;
-            for id in self.voters.clone() {
-                moved |= self.process(id);
+            for id in 1..=self.nodes.len() as u64 {
+                let stepped = self.process(id);
+                moved |= stepped;
+                self.steps += u64::from(stepped);
+                if stepped && self.restart_at.is_some_and(|(at, _)| at == self.steps) {
+                    let (_, victim) = self.restart_at.take().unwrap();
+                    let node = self.nodes.get((victim - 1) as usize);
+                    if node.is_some_and(|node| node.group.is_some()) {
+                        self.crash(victim, 0);
+                        self.restart(victim);
+                    }
+                }
             }
             if !self.hold {
                 while let Some(message) = self.network.pop_front() {
@@ -323,12 +517,15 @@ impl Cluster {
     }
 
     /// `true` if `id` leads and every member that is up and reachable
-    /// follows it in its term.
+    /// follows it in its term. The members are those the leader has
+    /// applied: nobody tells a node that was removed, or has yet to be
+    /// added, who leads.
     pub(crate) fn settled_on(&self, id: u64) -> bool {
-        let term = self.nodes[(id - 1) as usize].group.as_ref().unwrap().term();
+        let leader = self.nodes[(id - 1) as usize].group.as_ref().unwrap();
+        let term = leader.term();
         self.nodes
             .iter()
-            .filter(|node| !self.cut.contains(&node.id))
+            .filter(|node| !self.cut.contains(&node.id) && leader.members().contains(node.id))
             .filter_map(|node| node.group.as_ref())
             .all(|group| group.leader() == id && group.term() == term)
     }
@@ -361,6 +558,8 @@ impl Cluster {
         node.segment.truncate(node.synced + kept.min(unsynced));
         node.unsynced = None;
         node.applied.clear();
+        node.changes.clear();
+        node.searched = 0;
         node.reads.clear();
         node.reads_lost.clear();
         // Whoever asked the member is gone with it.
@@ -380,14 +579,26 @@ impl Cluster {
         replay.into_state()
     }
 
-    /// Member `id` starts again from its disk, with an empty shard.
+    /// Member `id` starts again from its disk, with the shard as its
+    /// latest snapshot holds it: empty if there is none.
     pub(crate) fn restart(&mut self, id: u64) {
         let state = self.replay(id);
-        let voters = self.voters.clone();
         let election_ticks = self.election_ticks;
         let node = self.node(id);
-        let log = ShardLog::recover(&voters, &state, SnapshotMark::default()).unwrap();
+        let (mark, members) = match &node.snapshot {
+            Some((mark, members)) => (*mark, members.clone()),
+            None => (SnapshotMark::default(), node.initial.clone()),
+        };
+        let mut log = ShardLog::recover_with(members, &state, mark).unwrap();
+        if node.snapshot.is_some() {
+            // The log on the disk may end before the snapshot. What is
+            // written from here on follows the snapshot, and says so.
+            log.checkpoint(&mut node.wal, &mut node.segment, mark);
+            node.synced = node.segment.len();
+        }
+        node.base = mark.index;
         let mut config = GroupConfig::new(id);
+        config.applied = mark.index;
         config.election_ticks = election_ticks;
         // Another sequence than before the restart, as a real member's
         // would be.
