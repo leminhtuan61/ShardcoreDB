@@ -19,6 +19,17 @@
 //! alone in its cluster has nobody to break a promise to, and starts on an
 //! empty directory as it is.
 //!
+//! # Where a node listens, and where it is reached
+//!
+//! `--peers` names every node with the address at which the others reach
+//! it, and a node listens there for them unless it is told otherwise: on
+//! the address of `--bind`, at the port of its own entry. A node that is
+//! reached through something else (a proxy, a port that a container
+//! publishes under another number, an address that is not one of the
+//! machine's) listens elsewhere, and says where with `--peer-listen`
+//! ([`Settings::peer_listen`]). That address is the node's own business:
+//! no other node is told it, it is not recorded in `node.meta`, and it may
+//! be another one at every start.
 //!
 //! Without the `replication` feature of this crate only the options and
 //! their checks are compiled: `node.meta` records format versions that the
@@ -26,7 +37,7 @@
 //! refuses to start with `--peers`.
 use std::fmt;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -156,6 +167,19 @@ fn is_host_name(host: &str) -> bool {
         && (!numeric || host.parse::<Ipv4Addr>().is_ok())
 }
 
+/// Parses the value of `--peer-listen`: `<address>:<port>`, the address
+/// one of the machine's, or all of them (`0.0.0.0`, `[::]`).
+fn parse_listen(value: &str) -> Result<SocketAddr, String> {
+    let (host, port) = parse_address(value)?;
+    let ip = host.parse::<IpAddr>().map_err(|_| {
+        format!(
+            "'{host}' is not an address to listen on: give an IP address of this machine (an \
+             IPv6 address in brackets), or 0.0.0.0 or [::] for all of them"
+        )
+    })?;
+    Ok(SocketAddr::new(ip, port))
+}
+
 fn peer_list(peers: &[Peer]) -> String {
     let peers: Vec<String> = peers.iter().map(Peer::to_string).collect();
     peers.join(",")
@@ -224,6 +248,12 @@ pub struct Settings {
     /// Every node of the cluster, this one included, by ascending id
     /// (`--peers`).
     pub peers: Vec<Peer>,
+    /// Where this node listens for the others, if not where they reach
+    /// it (`--peer-listen`): thread `i` listens on this address at this
+    /// port plus `i`. `None`: on the address the clients connect to, at
+    /// the port of the node's entry in [`peers`](Self::peers). See *Where
+    /// a node listens* in the [module](self) documentation.
+    pub peer_listen: Option<SocketAddr>,
     /// Directory of the logs, the snapshots and `node.meta`
     /// (`--data-dir`). Created if it does not exist.
     pub data_dir: PathBuf,
@@ -256,6 +286,15 @@ impl Settings {
     /// This node's entry in [`peers`](Self::peers).
     pub fn this_node(&self) -> Option<&Peer> {
         self.peers.iter().find(|peer| peer.id == self.node_id)
+    }
+
+    /// Where thread 0 of this node listens for the other nodes, on a
+    /// server whose clients connect to the address `bind`; thread `i`
+    /// listens at the same address, `i` ports on. `None` if
+    /// [`peers`](Self::peers) does not name this node.
+    pub fn listens_at(&self, bind: IpAddr) -> Option<SocketAddr> {
+        let announced = || Some(SocketAddr::new(bind, self.this_node()?.port));
+        self.peer_listen.or_else(announced)
     }
 
     /// Checks everything that does not depend on the number of threads.
@@ -315,8 +354,50 @@ impl Settings {
     /// Nodes are taken to share a machine when `--peers` gives them the
     /// same host. With client port 0 the operating system picks the client
     /// port, and nothing is compared with it.
+    ///
+    /// The ports of `--peer-listen` are checked in the same way: against
+    /// the client port where the two addresses can be the same one, and
+    /// against the ranges of the other nodes that `--peers` names at the
+    /// address it listens on. This node's own entry in `--peers` is not
+    /// among them: what listens there, if it is not this node, passes
+    /// what it gets on to it.
     pub fn validate_ports(&self, threads: usize, client: SocketAddr) -> Result<(), String> {
         let last = |peer: &Peer| peer.port as usize + threads - 1;
+        if let Some(listen) = self.peer_listen {
+            let (first, end) = (listen.port() as usize, listen.port() as usize + threads - 1);
+            if end > u16::MAX as usize {
+                return Err(format!(
+                    "--peer-listen: '{listen}' with {threads} threads needs the ports {first} \
+                     to {end}, and the highest port is 65535"
+                ));
+            }
+            let same_address = listen.ip() == client.ip()
+                || listen.ip().is_unspecified()
+                || client.ip().is_unspecified();
+            if same_address && client.port() != 0 && (first..=end).contains(&client.port().into()) {
+                return Err(format!(
+                    "--port {} is one of the ports {first} to {end} that --peer-listen \
+                     '{listen}' takes with {threads} threads",
+                    client.port()
+                ));
+            }
+            let host = listen.ip().to_string();
+            let overlapping = self.peers.iter().find(|peer| {
+                peer.id != self.node_id
+                    && peer.host == host
+                    && peer.port as usize <= end
+                    && first <= last(peer)
+            });
+            if let Some(other) = overlapping {
+                return Err(format!(
+                    "--peer-listen: '{listen}' and '{other}' of --peers are the same address \
+                     and, with {threads} threads, their port ranges {first} to {end} and {} to \
+                     {} overlap",
+                    other.port,
+                    last(other)
+                ));
+            }
+        }
         for (index, peer) in self.peers.iter().enumerate() {
             if last(peer) > u16::MAX as usize {
                 return Err(format!(
@@ -386,6 +467,7 @@ impl Settings {
 pub struct Options {
     node_id: Option<u64>,
     peers: Option<Vec<Peer>>,
+    peer_listen: Option<SocketAddr>,
     cluster_id: Option<u64>,
     data_dir: Option<PathBuf>,
     cluster_state: Option<ClusterState>,
@@ -401,9 +483,10 @@ pub struct Options {
 
 impl Options {
     /// The options this type takes, each with a value.
-    pub const NAMES: [&'static str; 10] = [
+    pub const NAMES: [&'static str; 11] = [
         "--node-id",
         "--peers",
+        "--peer-listen",
         "--cluster-id",
         "--data-dir",
         "--cluster-state",
@@ -440,6 +523,11 @@ impl Options {
                 }
                 peers.sort_by_key(|peer| peer.id);
                 self.peers = Some(peers);
+            }
+            "--peer-listen" => {
+                let listen = parse_listen(&value)
+                    .map_err(|reason| format!("invalid value '{value}' for {name}: {reason}"))?;
+                self.peer_listen = Some(listen);
             }
             "--cluster-id" => self.cluster_id = Some(parsed(&value, invalid)?),
             "--data-dir" => self.data_dir = Some(PathBuf::from(&value)),
@@ -490,6 +578,7 @@ impl Options {
             cluster_id: self.cluster_id.ok_or("--peers needs --cluster-id")?,
             node_id: self.node_id.ok_or("--peers needs --node-id")?,
             peers,
+            peer_listen: self.peer_listen,
             data_dir: self.data_dir.ok_or("--peers needs --data-dir")?,
             cluster_state: self.cluster_state.unwrap_or_default(),
             wal_sync: self.wal_sync.unwrap_or_default(),
@@ -755,7 +844,125 @@ mod tests {
         assert_eq!(settings.snapshot_bytes, None);
         assert_eq!(peer_list(&settings.peers), PEERS);
         assert_eq!(settings.this_node().unwrap().port, 7000);
+        assert_eq!(settings.peer_listen, None);
         assert_eq!(settings.warning(), None);
+    }
+
+    #[test]
+    fn a_node_listens_where_it_is_reached_unless_it_is_told_otherwise() {
+        let bind = IpAddr::from([127, 0, 0, 1]);
+        let settings = settings();
+        assert_eq!(settings.listens_at(bind), Some(SocketAddr::new(bind, 7000)));
+        for (value, listen) in [
+            ("10.0.0.9:7500", "10.0.0.9:7500"),
+            ("0.0.0.0:7000", "0.0.0.0:7000"),
+            ("[::]:7000", "[::]:7000"),
+            ("[::1]:65535", "[::1]:65535"),
+        ] {
+            let settings = with(&["--peer-listen", value]).unwrap().unwrap();
+            let listen: SocketAddr = listen.parse().unwrap();
+            assert_eq!(settings.peer_listen, Some(listen), "{value}");
+            assert_eq!(settings.listens_at(bind), Some(listen), "{value}");
+            // It is this node's own business: the nodes are who they were.
+            assert_eq!(peer_list(&settings.peers), PEERS);
+        }
+        // A later one replaces an earlier one.
+        let twice = with(&["--peer-listen", "0.0.0.0:1", "--peer-listen", "0.0.0.0:2"]);
+        let twice = twice.unwrap().unwrap().peer_listen.unwrap();
+        assert_eq!(twice.port(), 2);
+    }
+
+    #[test]
+    fn a_listening_address_that_does_not_parse() {
+        for (value, reason) in [
+            ("", "'' is not <host>:<port>"),
+            ("7000", "'7000' is not <host>:<port>"),
+            ("0.0.0.0", "'0.0.0.0' is not <host>:<port>"),
+            ("0.0.0.0:", "'' is not a port"),
+            ("0.0.0.0:0", "'0' is not a port"),
+            ("0.0.0.0:65536", "'65536' is not a port"),
+            ("::1:7000", "an IPv6 address goes in brackets"),
+            ("[::1:7000", "is not a host"),
+            (
+                "localhost:7000",
+                "'localhost' is not an address to listen on",
+            ),
+            ("node-1.example:7000", "is not an address to listen on"),
+            ("1=10.0.0.1:7000", "is not a host"),
+        ] {
+            refused(
+                with(&["--peer-listen", value]),
+                &[
+                    &format!("invalid value '{value}' for --peer-listen"),
+                    reason,
+                ],
+            );
+        }
+        let mut options = Options::default();
+        let message = options.accept("--peer-listen", &mut std::iter::empty());
+        assert_eq!(message, Err("--peer-listen needs a value".to_owned()));
+    }
+
+    #[test]
+    fn the_ports_a_node_listens_on_are_checked_like_those_it_is_reached_at() {
+        let listening = |value: &str| with(&["--peer-listen", value]).unwrap().unwrap();
+        // The range fits in the port numbers.
+        let settings = listening("0.0.0.0:65532");
+        assert_eq!(settings.validate_ports(4, client(6379)), Ok(()));
+        let message = settings.validate_ports(5, client(6379)).unwrap_err();
+        for part in [
+            "--peer-listen",
+            "'0.0.0.0:65532'",
+            "5 threads",
+            "65532 to 65536",
+        ] {
+            assert!(message.contains(part), "'{part}' is not in: {message}");
+        }
+
+        // The client port is not one of them, where the addresses can be
+        // the same one: the same address, or all addresses on either side.
+        for listen in ["127.0.0.1:7500", "0.0.0.0:7500"] {
+            let settings = listening(listen);
+            assert_eq!(settings.validate_ports(4, client(7499)), Ok(()));
+            assert_eq!(settings.validate_ports(4, client(7504)), Ok(()));
+            assert_eq!(settings.validate_ports(4, client(0)), Ok(()));
+            for port in [7500, 7503] {
+                let message = settings.validate_ports(4, client(port)).unwrap_err();
+                for part in [
+                    &format!("--port {port}"),
+                    "7500 to 7503",
+                    &format!("--peer-listen '{listen}'"),
+                    "4 threads",
+                ] {
+                    assert!(message.contains(part), "'{part}' is not in: {message}");
+                }
+            }
+        }
+        let settings = listening("10.0.0.9:7500");
+        assert_eq!(settings.validate_ports(4, client(7501)), Ok(()));
+        let everywhere = SocketAddr::from(([0, 0, 0, 0], 7501));
+        let message = settings.validate_ports(4, everywhere).unwrap_err();
+        assert!(message.contains("--port 7501"), "{message}");
+
+        // The ports the node is reached at still are not the client port.
+        let message = listening("0.0.0.0:7500").validate_ports(4, client(7001));
+        assert!(message.unwrap_err().contains("'1=10.0.0.1:7000'"));
+
+        // Another node that --peers names at the address is in the way;
+        // this node's own entry is not, whatever listens there.
+        let settings = listening("10.0.0.2:7001");
+        assert_eq!(settings.validate_ports(1, client(6379)), Ok(()));
+        let message = settings.validate_ports(2, client(6379)).unwrap_err();
+        for part in [
+            "--peer-listen",
+            "'10.0.0.2:7001'",
+            "'2=10.0.0.2:7000'",
+            "7001 to 7002 and 7000 to 7001",
+        ] {
+            assert!(message.contains(part), "'{part}' is not in: {message}");
+        }
+        let settings = listening("10.0.0.1:7000");
+        assert_eq!(settings.validate_ports(4, client(6379)), Ok(()));
     }
 
     #[test]
@@ -910,6 +1117,7 @@ mod tests {
             let value = match name {
                 "--wal-sync" => "never",
                 "--cluster-state" => "new",
+                "--peer-listen" => "0.0.0.0:7000",
                 _ => "5",
             };
             refused(parse(&[name, value]), &[name, "needs --peers"]);
