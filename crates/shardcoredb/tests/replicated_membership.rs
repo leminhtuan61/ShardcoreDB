@@ -234,7 +234,12 @@ impl Cluster {
         args.extend(["--data-dir", data.to_str().unwrap()]);
         args.extend(["--cluster-id", "7", "--threads", &threads]);
         let election = election_ticks();
-        args.extend(["--raft-tick-ms", TICK_MS, "--raft-election-ticks", &election]);
+        args.extend([
+            "--raft-tick-ms",
+            TICK_MS,
+            "--raft-election-ticks",
+            &election,
+        ]);
         args.extend(["--raft-snapshot-bytes", SNAPSHOT_BYTES]);
         match how {
             Start::New => args.extend(["--cluster-state", "new"]),
@@ -447,7 +452,10 @@ impl Cluster {
             let expected = Reply::Bulk(Some(format!("value:{name}:{at}")));
             match client.try_call(&["GET", &key]).expect("a reply") {
                 Reply::Error(error) => {
-                    assert!(Instant::now() < deadline, "GET {key} on node {node}: {error}");
+                    assert!(
+                        Instant::now() < deadline,
+                        "GET {key} on node {node}: {error}"
+                    );
                     thread::sleep(Duration::from_millis(20));
                     node = self.leader();
                     client = connect(node);
@@ -484,6 +492,15 @@ impl Cluster {
              {members}). The server stops; its data directory is of no further use"
         );
         assert!(said.contains(&message), "{said}");
+        // It went on until every one of its shards had removed it.
+        let stops = said.find(&message).unwrap();
+        for shard in 0..THREADS {
+            let left = format!("shard {shard}: this node was removed from the shard's group");
+            assert!(
+                said.find(&left).is_some_and(|at| at < stops),
+                "{left}: {said}"
+            );
+        }
     }
 }
 
@@ -533,6 +550,12 @@ fn a_node_is_added_promoted_and_the_others_are_removed() {
     for node in [1, 2, 3, 4] {
         assert_eq!(cluster.members(node), counts(3, 1, 1), "node {node}");
     }
+    // A learner that knows its leader and has what the leader has is
+    // ready, and leads nothing.
+    eventually("the learner is not ready", || {
+        cluster.info(4, "ready") == "1"
+    });
+    assert_eq!(cluster.info(4, "shards_led"), "0");
     // The figure is that of the last tick.
     eventually("the new node was sent no snapshot", || {
         let sent = |node: &u64| {
@@ -805,7 +828,10 @@ fn a_joiner_that_is_set_up_differently_stops_and_leaves_nothing() {
     }
     let said = cluster.logged(3);
     assert!(said.contains("this node cannot join its cluster"), "{said}");
-    assert!(said.contains("what the start wrote there is removed"), "{said}");
+    assert!(
+        said.contains("what the start wrote there is removed"),
+        "{said}"
+    );
     assert!(!cluster.data(3).exists(), "the directory is left behind");
 
     // With the settings of the cluster it waits, however long, and its
@@ -819,7 +845,11 @@ fn a_joiner_that_is_set_up_differently_stops_and_leaves_nothing() {
     thread::sleep(Duration::from_secs(2));
     assert_eq!(cluster.members(3), counts(0, 0, 0));
     assert!(cluster.data(3).join("node.meta").exists());
-    assert!(!cluster.logged(3).contains("cannot join"), "{}", cluster.logged(3));
+    assert!(
+        !cluster.logged(3).contains("cannot join"),
+        "{}",
+        cluster.logged(3)
+    );
 
     let add = format!("add 3 {}", cluster.address(3));
     cluster.change(&add, 1, &[1, 2, 3]);

@@ -94,6 +94,8 @@ struct Slot {
     sending: AtomicU32,
     loading: AtomicBool,
     members_epoch: AtomicU64,
+    /// See [`NodeStatus::set_removed`].
+    removed: AtomicBool,
     /// See [`NodeStatus::set_ready`].
     ready: AtomicBool,
     counters: [AtomicU64; COUNTERS],
@@ -308,6 +310,24 @@ impl NodeStatus {
         for (counter, (_, value)) in slot.counters.iter().zip(counted(&figures.stats)) {
             counter.store(value, Ordering::Relaxed);
         }
+    }
+
+    /// The group of `shard` has removed this node, and the shard has had
+    /// the time to hand over what it led.
+    pub fn set_removed(&self, shard: u32) {
+        self.slots[shard as usize]
+            .removed
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// `true` once the group of every shard has removed this node
+    /// ([`set_removed`](Self::set_removed)). Until then the node is a
+    /// member of the groups that have not, with a vote they may need, and
+    /// goes on.
+    pub fn removed_everywhere(&self) -> bool {
+        self.slots
+            .iter()
+            .all(|slot| slot.removed.load(Ordering::Relaxed))
     }
 
     /// `true` if this is the leader node as far as it knows: it leads the
@@ -576,6 +596,14 @@ mod tests {
         }
         assert!(has(&status, "node_4_max_memory:6"));
         assert_eq!(status.members_epoch(), 1);
+
+        // The node is removed when every shard says so, not before.
+        assert!(!status.removed_everywhere());
+        status.set_removed(1);
+        status.set_removed(1);
+        assert!(!status.removed_everywhere());
+        status.set_removed(0);
+        assert!(status.removed_everywhere());
 
         // A node that was removed is forgotten.
         let table = table.change(&MemberChange::Remove { id: 3 }).unwrap();

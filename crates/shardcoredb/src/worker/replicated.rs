@@ -107,12 +107,20 @@
 //!   the node began with stay in the file as they are: a shard without a
 //!   snapshot begins with them again at every start.
 //!
-//! **A node that was removed stops.** When the member of the first shard
-//! finds that its node is no longer a member, by applying the change or
-//! by being told by another node, the thread waits for an election timeout,
-//! in which a leader that was removed hands its shards over, and then
-//! ends the server with a message that says so. Its data directory is of
-//! no further use: a start on it is refused.
+//! **A node that was removed stops, once every shard has removed it.** A
+//! change of the cluster begins in the group of the first shard, and the
+//! other groups follow one by one; until a group has, the node is a member
+//! of it, with a vote that the group may need to get there at all (two
+//! nodes of which one is removed need both). So when the member of a
+//! shard finds that its node is no longer a member, by applying the change
+//! or by being told by another node, its thread waits for an election
+//! timeout, in which a leader that was removed hands the shard over, lets
+//! go of the other nodes and says so to the node
+//! ([`NodeStatus::set_removed`]). When every shard has, the thread of the
+//! first shard has `node.meta` say that the node was removed and ends the
+//! server with a message. The data directory is then of no further use: a
+//! start on it is refused. A node that is stopped earlier, with some
+//! shards removed and some not, starts again as the member it still is.
 //!
 //! Nothing in the server asks for a change of the members yet. The tests
 //! do, through a file: see [`TEST_CHANGES`].
@@ -750,12 +758,15 @@ pub(super) struct Replication {
     hint_in: u32,
     /// and the nodes of which that was said.
     hinted: Vec<u64>,
+    /// The ticks since the member found that the node was removed from
+    /// the shard's group,
+    removed_ticks: Option<usize>,
+    /// how many ticks that are before the thread lets go of the group,
+    removed_grace: usize,
+    /// and whether it has.
+    left: bool,
     /// On the thread of the first shard: the writer of `node.meta`,
     meta: Option<MetaWriter>,
-    /// the ticks since its member found that the node was removed,
-    removed_ticks: Option<usize>,
-    /// how many ticks that are before the server stops,
-    removed_grace: usize,
     /// and the data directory if changes of the members are taken from a
     /// file there; see [`TEST_CHANGES`].
     test_changes: Option<PathBuf>,
@@ -1003,6 +1014,7 @@ impl Worker {
             meta,
             removed_ticks: None,
             removed_grace: settings.election_ticks,
+            left: false,
             test_changes,
             refused: Vec::new(),
             frames_dropped: 0,
@@ -1218,25 +1230,34 @@ impl Worker {
                 );
             }
             // See *Members* in the module documentation.
-            if id == 0 && replica.removed() {
+            if replica.removed() && !replication.left {
                 let ticks = replication.removed_ticks.get_or_insert(0);
                 *ticks += 1;
                 if *ticks > replication.removed_grace {
-                    // Its own members if it applied the change that
-                    // removed it, and else those it was told.
-                    let table = replica.removed_by().unwrap_or(replica.members());
-                    let ids: Vec<u64> = table.members().iter().map(|member| member.id).collect();
-                    let known = (!table.contains(replication.node)).then_some(&ids[..]);
-                    if let Some(meta) = &mut replication.meta {
-                        meta.members(table);
-                        meta.finish();
-                    }
-                    return Err(io::Error::other(removed_message(
-                        replication.node,
-                        replication.cluster,
-                        known,
-                    )));
+                    replication.left = true;
+                    replication.status.set_removed(id);
+                    // The transport lets go of the other nodes.
+                    replication.members_seen = 0;
+                    eprintln!(
+                        "shardcoredb: shard {id}: this node was removed from the shard's group"
+                    );
                 }
+            }
+            if id == 0 && replication.left && replication.status.removed_everywhere() {
+                // Its own members if it applied the change that removed
+                // it, and else those it was told.
+                let table = replica.removed_by().unwrap_or(replica.members());
+                let ids: Vec<u64> = table.members().iter().map(|member| member.id).collect();
+                let known = (!table.contains(replication.node)).then_some(&ids[..]);
+                if let Some(meta) = &mut replication.meta {
+                    meta.members(table);
+                    meta.finish();
+                }
+                return Err(io::Error::other(removed_message(
+                    replication.node,
+                    replication.cluster,
+                    known,
+                )));
             }
         }
         let peers = replication.peers.as_ref();
@@ -1735,11 +1756,22 @@ fn follow_members(
     let table = replica.members();
     if id == 0 {
         replication.status.set_members(table);
-        if let Some(meta) = &mut replication.meta {
+        // That the node was removed is written down when every shard has
+        // removed it, and not here: until then it starts again as the
+        // member of the other shards that it is.
+        if let Some(meta) = replication
+            .meta
+            .as_mut()
+            .filter(|_| table.contains(replication.node))
+        {
             meta.members(table);
         }
     }
-    let wanted = replication.status.roster().others(replication.node, table);
+    // A thread whose shard has removed the node connects to nobody.
+    let wanted = match replication.left {
+        true => Vec::new(),
+        false => replication.status.roster().others(replication.node, table),
+    };
     let others: Vec<u64> = wanted.iter().map(|peer| peer.id).collect();
     if replication.peers.is_none() && !wanted.is_empty() {
         // The node was alone, and has been since it started.
@@ -1801,6 +1833,9 @@ fn follow_members(
 /// the one of the group again after as long, until one of them answers.
 /// A node that is connected stays where it is.
 fn try_other_addresses(id: usize, replication: &mut Replication, table: &MemberTable) {
+    if replication.left {
+        return;
+    }
     let Some(peers) = &mut replication.peers else {
         return;
     };
