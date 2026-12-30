@@ -557,8 +557,32 @@ pub fn last_sync_mark(segment: &[u8]) -> Option<usize> {
 /// This says nothing about the files next to it: whether a log may begin
 /// anew is for whoever knows what else it consisted of.
 pub fn holds_no_record(file: &[u8]) -> bool {
-    file.get(SEGMENT_HEADER_LEN..)
-        .is_none_or(|rest| rest.iter().all(|&byte| byte == 0))
+    file.get(SEGMENT_HEADER_LEN..).is_none_or(is_unwritten)
+}
+
+/// A block of unwritten space. The file of a segment is reserved in tens
+/// of megabytes and read as a whole at a start, and most of it is zero;
+/// looking at that byte by byte takes a build that is not optimised
+/// seconds, while it compares blocks at the speed of the memory.
+const UNWRITTEN: [u8; 4096] = [0; 4096];
+
+/// Whether every one of the bytes is zero.
+pub fn is_unwritten(bytes: &[u8]) -> bool {
+    bytes
+        .chunks(UNWRITTEN.len())
+        .all(|chunk| *chunk == UNWRITTEN[..chunk.len()])
+}
+
+/// How many of the bytes are left without the zero bytes at their end.
+pub fn written_len(bytes: &[u8]) -> usize {
+    let mut len = bytes.len();
+    while len >= UNWRITTEN.len() && bytes[len - UNWRITTEN.len()..len] == UNWRITTEN {
+        len -= UNWRITTEN.len();
+    }
+    bytes[..len]
+        .iter()
+        .rposition(|&byte| byte != 0)
+        .map_or(0, |last| last + 1)
 }
 
 /// Whether a file holds a hard state among the records that read, from
@@ -678,7 +702,7 @@ impl<'a> Scanner<'a> {
         }
         // A record has a kind that is not zero, so this ends at the fifth
         // byte of every record and only goes on over unwritten space.
-        if rest.iter().all(|&byte| byte == 0) {
+        if is_unwritten(rest) {
             return Err(Stop::Unwritten);
         }
         let header = rest
