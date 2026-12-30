@@ -86,6 +86,7 @@ use raft::protocompat::PbMessage;
 use crate::commit::ClientError;
 use crate::entry::{Entry, OpKind};
 use crate::group::{Committed, Group, Message, Role, silent};
+use crate::members::MemberTable;
 use crate::node::{NodeConfig, NodeReport};
 use crate::peer::{Frame, FrameKind};
 use crate::shard::{
@@ -228,17 +229,17 @@ fn numbered(name: &str, kind: &str, shard: u32) -> Option<u64> {
 }
 
 /// A snapshot as the bytes of its file: the index and the term it ends
-/// at, its time, the number of members and the members (8 bytes each,
-/// little-endian), the store, and a checksum of all of that.
+/// at, its time and the length of the member table (8 bytes each,
+/// little-endian), the member table, the store, and a checksum of all of
+/// that.
 pub fn encode_snapshot(meta: &SnapshotMeta, store: &KvStore) -> Vec<u8> {
     let mut out = Vec::new();
-    let members = meta.voters.len() as u64;
-    for value in [meta.mark.index, meta.mark.term, meta.now_ms, members] {
+    let members = meta.members.to_bytes();
+    let length = members.len() as u64;
+    for value in [meta.mark.index, meta.mark.term, meta.now_ms, length] {
         out.extend_from_slice(&value.to_le_bytes());
     }
-    for voter in &meta.voters {
-        out.extend_from_slice(&voter.to_le_bytes());
-    }
+    out.extend_from_slice(&members);
     out.extend_from_slice(&store.to_bytes());
     let checksum = xxh3_64(&out);
     out.extend_from_slice(&checksum.to_le_bytes());
@@ -258,12 +259,13 @@ pub fn decode_snapshot(bytes: &[u8]) -> Option<(SnapshotMeta, KvStore)> {
         rest = after;
         Some(u64::from_le_bytes(*value))
     };
-    let (index, term, now_ms, members) = (number()?, number()?, number()?, number()?);
-    let voters = (0..members).map(|_| number()).collect::<Option<_>>()?;
+    let (index, term, now_ms, length) = (number()?, number()?, number()?, number()?);
+    let (members, rest) = rest.split_at_checked(usize::try_from(length).ok()?)?;
+    let members = MemberTable::decode(members)?;
     let store = KvStore::from_bytes(rest)?;
     let meta = SnapshotMeta {
         mark: SnapshotMark { index, term },
-        voters,
+        members,
         now_ms,
     };
     (store.applied() == index).then_some((meta, store))
@@ -1175,12 +1177,13 @@ impl ShardNode {
     fn receive_datagram(&mut self, packet: &Packet) {
         let shard = self.shards.shard_mut(packet.shard);
         let hello = shard.config().hello();
+        let members = shard.members().clone();
         let bytes = &packet.bytes;
         let mut whole = Link::new(hello, None);
         whole.push(bytes);
         let mut frames = 0;
         let read = loop {
-            match whole.next_frame() {
+            match whole.next_frame(&members) {
                 Ok(Some(_)) => frames += 1,
                 Ok(None) => break Ok(()),
                 Err(error) => break Err(error),
@@ -1196,7 +1199,10 @@ impl ShardNode {
         let mut link = Link::new(hello, None);
         for piece in [&bytes[..cut], &bytes[cut..]] {
             link.push(piece);
-            while let Some(frame) = link.next_frame().expect("the bytes were read before") {
+            while let Some(frame) = link
+                .next_frame(&members)
+                .expect("the bytes were read before")
+            {
                 shard.frame(frame.kind, frame.group, frame.payload);
                 frames -= 1;
             }
@@ -1250,7 +1256,7 @@ impl ShardNode {
             }
             self.note_votes(shard, &todo.frames);
             if self.config.transport == Transport::Stream {
-                self.shards.links_mut(shard).route(&mut todo);
+                self.shards.route(shard, &mut todo);
             }
             // What the shard promises about how much it hands out.
             let applies = |step: &Do<Ticket>| !matches!(step, Do::Read(_) | Do::Snapshot(_));

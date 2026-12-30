@@ -293,6 +293,7 @@ use std::net::TcpListener;
 
 use io_uring::squeue;
 use shardcoredb_replication::group::{Role, warnings_to_stderr};
+use shardcoredb_replication::members::MemberTable;
 use shardcoredb_replication::node::{NodeConfig, ShardState, ShardStatus};
 use shardcoredb_replication::peer::Mismatch;
 use shardcoredb_replication::shard::{Do, Links, Output, ShardConfig, SnapshotMeta};
@@ -455,7 +456,12 @@ pub(super) fn restore(
                 index: snapshot.mark.last.index,
                 term: snapshot.mark.last.term,
             },
-            voters: snapshot.mark.last.voters,
+            // The file names the members by id; that is all a cluster
+            // whose members never change has to know of them.
+            members: MemberTable::from_ids(
+                &snapshot.mark.last.voters,
+                &snapshot.mark.last.learners,
+            ),
             now_ms: snapshot.mark.applied_ms,
         });
     }
@@ -955,7 +961,7 @@ impl Worker {
         }
 
         // The handshake of a new connection, and the frames by connection.
-        replication.links.route(&mut replication.out);
+        replication.links.route(&mut replication.out, replica);
         let Some(peers) = &mut replication.peers else {
             replication.out.sends.clear();
             return Ok(());
@@ -1193,8 +1199,8 @@ impl Worker {
                     last: LastIncluded {
                         index,
                         term: meta.mark.term,
-                        voters: meta.voters,
-                        learners: Vec::new(),
+                        voters: meta.members.voters(),
+                        learners: meta.members.learners(),
                     },
                     applied_ms: meta.now_ms,
                 };

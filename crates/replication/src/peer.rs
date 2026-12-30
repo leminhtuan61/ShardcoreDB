@@ -55,6 +55,7 @@
 //! | 3 | [`FrameKind::SnapshotChunk`]: the next bytes of the snapshot |
 //! | 4 | [`FrameKind::SnapshotEnd`]: the snapshot is complete |
 //! | 5 | [`FrameKind::NodeState`]: what the sender knows about the node as a whole |
+//! | 6 | [`FrameKind::Members`]: the members of the group as the sender has applied them |
 //!
 //! The group is the shard the frame is about. A payload is opaque here, and
 //! at most [`MAX_PAYLOAD_LEN`] bytes long: the receiver refuses a longer
@@ -434,16 +435,23 @@ pub enum FrameKind {
     /// What the sender knows about the node as a whole, as opposed to one
     /// group.
     NodeState,
+    /// The members of the group as the sender has applied them: the epoch,
+    /// the highest id and the table
+    /// ([`MemberTable::encode`](crate::members::MemberTable::encode)).
+    /// Sent behind the handshake and again after every change. It tells a
+    /// node that was removed that it was.
+    Members,
 }
 
 impl FrameKind {
     /// Every kind, in the order of their numbers.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Message,
         Self::SnapshotBegin,
         Self::SnapshotChunk,
         Self::SnapshotEnd,
         Self::NodeState,
+        Self::Members,
     ];
 
     fn code(self) -> u8 {
@@ -453,6 +461,7 @@ impl FrameKind {
             Self::SnapshotChunk => 3,
             Self::SnapshotEnd => 4,
             Self::NodeState => 5,
+            Self::Members => 6,
         }
     }
 
@@ -463,6 +472,7 @@ impl FrameKind {
             3 => Self::SnapshotChunk,
             4 => Self::SnapshotEnd,
             5 => Self::NodeState,
+            6 => Self::Members,
             _ => return None,
         })
     }

@@ -5,8 +5,9 @@
 use raft::eraftpb::MessageType;
 
 use super::*;
-use crate::group::Dropped;
 use crate::group::tests::Cluster;
+use crate::group::{ConfChange, Dropped, Step};
+use crate::members::{Member, MemberRole};
 
 struct World {
     nodes: u64,
@@ -65,6 +66,35 @@ impl World {
 
     fn group(&mut self, id: u64, shard: u32) -> &mut Group {
         self.clusters[shard as usize].group(id)
+    }
+
+    /// Starts one more node, which is a member of no group until it is
+    /// added to it. Returns its id.
+    fn join(&mut self) -> u64 {
+        let id = self.nodes + 1;
+        for cluster in &mut self.clusters {
+            assert_eq!(cluster.join(), id);
+        }
+        self.nodes = id;
+        self.configs.push(NodeConfig::new(id, &[], self.shards));
+        self.views.push(NodeView::new(self.shards));
+        self.policies.push(self.new_policies(id));
+        self.up.push(true);
+        id
+    }
+
+    /// Changes the members of the group of one shard, through its leader.
+    fn change(&mut self, shard: u32, step: Step, id: u64) {
+        let cluster = &mut self.clusters[shard as usize];
+        let leader = cluster.leader().expect("a leader");
+        let change = ConfChange {
+            step,
+            id,
+            context: Vec::new(),
+        };
+        let index = cluster.group(leader).propose_conf(&change).unwrap();
+        cluster.pump();
+        assert!(cluster.group(leader).applied_index() >= index);
     }
 
     /// One tick on node `id`: on each of its members, then its policies.
@@ -895,4 +925,186 @@ fn a_run_of_nodes_follows_from_its_seed() {
     let one = run(1);
     assert_eq!(run(1), one);
     assert_ne!(run(2).0, one.0);
+}
+
+/// What the policies did from action `from` on: node, shard, action.
+fn acted(world: &World, from: usize) -> Vec<(u64, u32, Action)> {
+    let actions = world.actions[from..].iter();
+    actions
+        .map(|(_, id, shard, action)| (*id, *shard, *action))
+        .collect()
+}
+
+#[test]
+fn a_node_without_members_can_be_set_up_and_does_nothing() {
+    let config = NodeConfig::new(4, &[], 2);
+    assert!(config.members.is_empty());
+    let with = NodeConfig::with_members(4, MemberTable::from_ids(&[1, 2], &[4]), 2);
+    assert_eq!(with.members.learners(), [4]);
+    assert_eq!(
+        NodeConfig::new(1, &[1, 2, 3], 2).members.voters(),
+        [1, 2, 3]
+    );
+
+    // It joins a cluster of three and is added to nothing: it asks for
+    // nothing, and nobody hands it anything.
+    let mut world = World::new(3, 2, 21);
+    let leader = world.converge(400);
+    let new = world.join();
+    let before = world.actions.len();
+    world.ticks(150);
+    assert_eq!(acted(&world, before), []);
+    assert_eq!(world.report(new).shards_led, 0);
+    assert_eq!(world.report(leader).shards_led, 2);
+}
+
+#[test]
+fn a_shard_is_handed_only_to_a_node_that_votes_in_it() {
+    let mut world = World::new(3, 2, 11);
+    let leader = world.converge(400);
+    let new = world.join();
+    // The new node votes in the anchor and is a learner in shard 1: the
+    // anchor's group has made a change that the other has not.
+    world.change(ANCHOR, Step::AddLearner, new);
+    world.change(1, Step::AddLearner, new);
+    world.change(ANCHOR, Step::Promote, new);
+    world.group(leader, ANCHOR).transfer_leader(new);
+    world.ticks(5);
+    assert_eq!(world.leader_of(ANCHOR), Some(new));
+    assert!(world.group(new, ANCHOR).votes() && !world.group(new, 1).votes());
+
+    // The node that leads shard 1 would hand it to the leader node. A
+    // learner would not take it, so it is not tried, and the shard is
+    // served where it is.
+    let before = world.actions.len();
+    world.ticks(20);
+    assert_eq!(acted(&world, before), []);
+    assert_eq!(world.leader_of(1), Some(leader));
+    assert_eq!(world.status(leader, 1), ShardStatus::Serving);
+
+    // Shard 1 loses its leader. The leader node takes what has no
+    // leader, but not a shard it has no vote in.
+    world.clusters[1].cut.push(leader);
+    world.ticks(15);
+    assert!(world.group(new, 1).silence() >= 10);
+    assert_eq!(acted(&world, before), []);
+    world.heal();
+    world.ticks(5);
+    assert_eq!(world.leader_of(1), Some(leader));
+
+    // Shard 1 catches up with the anchor, and the hand-over goes through
+    // at once.
+    world.change(1, Step::Promote, new);
+    assert_eq!(world.converge(60), new);
+    let give = (leader, 1, Action::Give { to: new });
+    assert!(acted(&world, before).contains(&give), "{:?}", world.actions);
+    world.assert_one_leader_node(new);
+    world.assert_writes_go_through();
+}
+
+/// The first node that the policy of `leader` moves the anchor to when
+/// its node has not got shard 1, which `holder` leads as far as it knows.
+fn anchor_moved_to(world: &mut World, leader: u64, holder: u64) -> u64 {
+    let config = world.configs[(leader - 1) as usize].clone();
+    let mut policy = ShardPolicy::new(&config, ANCHOR);
+    let view = NodeView::new(2);
+    let state = ShardState {
+        leader: holder,
+        term: 1,
+        led: false,
+        serving: false,
+    };
+    view.publish(1, state);
+    let group = world.group(leader, ANCHOR);
+    for tick in 0..=config.split_ticks {
+        match policy.tick(group, &view) {
+            None => {}
+            Some(Action::MoveAnchor { to }) => {
+                assert_eq!(tick + 1, config.split_ticks);
+                return to;
+            }
+            Some(action) => panic!("{action:?}"),
+        }
+    }
+    panic!("the anchor was not moved");
+}
+
+#[test]
+fn the_anchor_is_moved_only_to_a_node_that_votes_in_it() {
+    // A learner of the anchor holds shard 1. The anchor cannot go to
+    // it; it goes to another voter.
+    let mut world = World::new(3, 2, 3);
+    let leader = world.converge(400);
+    let new = world.join();
+    world.change(ANCHOR, Step::AddLearner, new);
+    let to = anchor_moved_to(&mut world, leader, new);
+    assert!(to != new && to != leader, "moved to {to}");
+    assert!((1..=3).contains(&to));
+
+    // Once it votes in the anchor, it is where the anchor goes.
+    let mut world = World::new(3, 2, 3);
+    let leader = world.converge(400);
+    let new = world.join();
+    world.change(ANCHOR, Step::AddLearner, new);
+    world.change(ANCHOR, Step::Promote, new);
+    assert_eq!(anchor_moved_to(&mut world, leader, new), new);
+
+    // A node that the anchor has removed holds it: not there either.
+    let mut world = World::new(3, 2, 3);
+    let leader = world.converge(400);
+    let gone = (1..=3).find(|id| *id != leader).unwrap();
+    world.change(ANCHOR, Step::Remove, gone);
+    let to = anchor_moved_to(&mut world, leader, gone);
+    assert!(to != gone && to != leader, "moved to {to}");
+}
+
+#[test]
+fn a_shard_led_by_a_node_that_the_anchor_removed_is_taken_from_it() {
+    let mut world = World::new(3, 2, 5);
+    let leader = world.converge(400);
+    let gone = (1..=3).find(|id| *id != leader).unwrap();
+    let stays = (1..=3).find(|id| *id != leader && *id != gone).unwrap();
+
+    // The anchor removes a node, and its members stop talking to it. The
+    // node starts again: its member of the anchor knows no leader, and
+    // will not be told one. Its member of shard 1, where it is a member
+    // still, gets to lead.
+    world.change(ANCHOR, Step::Remove, gone);
+    world.clusters[ANCHOR as usize].cut.push(gone);
+    world.crash(gone);
+    world.restart(gone);
+    world.group(gone, 1).take_over();
+    world.pump();
+    world.ticks(3);
+    assert_eq!(world.leader_of(1), Some(gone));
+    assert_eq!(world.group(gone, ANCHOR).leader(), 0);
+
+    // Nothing ends that by itself: the node does not know whom to hand
+    // the shard to, and the leader node does not take a shard that has a
+    // leader it hears.
+    let before = world.actions.len();
+    world.ticks(40);
+    assert_eq!(acted(&world, before), []);
+    assert_eq!(world.leader_of(1), Some(gone));
+
+    // The leader node is told the members of the anchor, which its
+    // shards publish. Its member of shard 1 takes the shard over.
+    let member = |id: u64| Member {
+        id,
+        role: MemberRole::Voter,
+        address: String::new(),
+    };
+    let members = MemberTable::new(1, 3, vec![member(leader), member(stays)]).unwrap();
+    let view = &world.views[(leader - 1) as usize];
+    assert_eq!(view.members_version(), 0);
+    assert!(view.members().is_none());
+    view.publish_members(&members);
+    assert_eq!(view.members_version(), 1);
+    assert_eq!(*view.members().unwrap().1, members);
+    world.ticks(4);
+    assert_eq!(acted(&world, before), [(leader, 1, Action::Take)]);
+    assert_eq!(world.leader_of(1), Some(leader));
+    world.ticks(40);
+    assert_eq!(acted(&world, before).len(), 1, "and that was all");
+    assert_eq!(world.leader_node(), Some(leader));
 }
