@@ -298,7 +298,8 @@ use crate::group::{Behind, Committed, Group, Message, Role, StepError};
 use crate::log::{RecoverError, ShardLog};
 use crate::node::{NodeConfig, NodeView, ShardPolicy, ShardStatus};
 use crate::peer::{
-    Event, Frame, FrameKind, Hello, Inbound, InboundError, MAX_PAYLOAD_LEN, Mismatch, encode_frame,
+    Event, FRAME_OVERHEAD, Frame, FrameKind, FrameWriter, Hello, Inbound, InboundError,
+    MAX_PAYLOAD_LEN, Mismatch, encode_frame,
 };
 use crate::wal::{
     HeaderError, Identity, RecordWriter, Replay, ReplayError, SegmentHeader, SegmentReport,
@@ -1092,6 +1093,9 @@ pub struct Shard<T> {
     /// it has; the entries before it that are full.
     entry: Vec<u8>,
     entry_ops: usize,
+    /// The length of the last entry that was filled: what the next one is
+    /// given room for at once, in place of growing as the writes come.
+    entry_room: usize,
     full: Vec<(Vec<u8>, usize)>,
     refused: Vec<(T, Refusal)>,
     /// The last entry that may be applied: it is committed and in the
@@ -1367,6 +1371,7 @@ impl<T> Shard<T> {
             queue: CommitQueue::new(mark.index),
             entry: Vec::new(),
             entry_ops: 0,
+            entry_room: 0,
             full: Vec::new(),
             refused: Vec::new(),
             commit_to: mark.index,
@@ -1631,6 +1636,8 @@ impl<T> Shard<T> {
         }
         let mut writer = if self.entry_ops == 0 {
             self.entry.clear();
+            let room = self.entry_room.min(self.config.max_entry_bytes);
+            self.entry.reserve(room.max(request.len() + 64));
             EntryWriter::new(&mut self.entry, 0)
         } else {
             EntryWriter::resume(&mut self.entry)
@@ -2346,6 +2353,7 @@ impl<T> Shard<T> {
     fn propose(&mut self, now_ms: u64) {
         if self.entry_ops > 0 {
             let entry = std::mem::take(&mut self.entry);
+            self.entry_room = entry.len();
             self.full.push((entry, self.entry_ops));
             self.entry_ops = 0;
         }
@@ -2431,7 +2439,6 @@ impl<T> Shard<T> {
                 continue;
             }
             let to = message.to;
-            let payload = message.encode_to_vec();
             let at = match out.frames.iter().position(|(node, _)| *node == to) {
                 Some(at) => at,
                 None => {
@@ -2439,9 +2446,15 @@ impl<T> Shard<T> {
                     out.frames.len() - 1
                 }
             };
+            // Encoded where it is sent from: a message with entries is as
+            // long as they are, and need not exist anywhere else first.
             let frames = &mut out.frames[at].1;
-            let kind = FrameKind::Message;
-            if encode_frame(frames, kind, self.config.shard, &payload).is_err() {
+            frames.reserve(FRAME_OVERHEAD + message.encoded_len());
+            let frame = FrameWriter::begin(frames, FrameKind::Message, self.config.shard);
+            message
+                .encode(frames)
+                .expect("a vector grows to what is encoded into it");
+            if frame.finish(frames).is_err() {
                 self.stats.messages_too_long += 1;
             }
         }

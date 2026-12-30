@@ -910,6 +910,7 @@ dependencies = [
 name = "shardcoredb-replication"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "proptest",
  "raft",
  "slog",

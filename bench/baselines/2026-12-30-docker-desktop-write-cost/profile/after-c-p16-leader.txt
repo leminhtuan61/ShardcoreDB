@@ -1,0 +1,76 @@
+# after-c-p16-leader: 731870 ops/s, p50 1.81 ms, p99 9.92 ms; this node: 1.134 us of CPU per operation, 38.5 minor page faults per 1000 operations
+#
+# CPU time per operation by category: share of this node's samples x its CPU time per operation
+   33.2%    377 ns  kernel: tcp send
+    8.9%    101 ns  kernel: page faults (fresh memory for copies)
+    8.1%     92 ns  kernel: tcp recv
+    4.5%     51 ns  kernel: other (io_uring enter, scheduling)
+   10.2%    116 ns  kernel, io-wq worker: log write
+    2.3%     26 ns  kernel, io-wq worker: log fallocate
+    0.7%      8 ns  kernel, io-wq worker: log other
+    0.0%      0 ns  kernel, io-wq worker: log fsync
+   10.5%    119 ns  user: execute (set, store)
+    4.4%     50 ns  user: RESP parse
+    2.9%     33 ns  user: member finish (log record, apply steps)
+    2.9%     33 ns  user: raft other
+    2.2%     25 ns  user: prefetch
+    1.8%     20 ns  user: hand in (entry encoded)
+    1.7%     20 ns  user: apply loop, replies
+    1.1%     13 ns  user: replies
+    0.9%     10 ns  user: peer frames encoded
+    0.9%     10 ns  user: request dispatch
+    0.8%     10 ns  user: event loop
+    0.8%      9 ns  user: peer message decoded
+    0.8%      9 ns  user: expiry sweep
+    0.3%      3 ns  user: log file queue
+    0.1%      1 ns  user: raft: entries cloned for followers
+    0.0%      0 ns  user: raft propose, append
+
+# Self time by symbol, 0.3% of the samples and more
+  10.52%  shard thread  [k] preempt_count_sub
+   9.26%  io-wq worker  [k] __arch_copy_from_user
+   6.39%  shard thread  [k] __pi_clear_page
+   5.13%  shard thread  [.] (libc or unnamed)
+   4.43%  shard thread  [.] <shardcoredb_resp::parse::Parser>::parse
+   2.27%  shard thread  [k] __arch_copy_to_user
+   2.26%  shard thread  [.] <shardcoredb_storage::item::Item>::parse
+   2.23%  shard thread  [.] <shardcoredb::dispatch::Dispatcher<shardcoredb::persist::Shard>>::prefetch
+   2.18%  shard thread  [k] arch_counter_get_cntvct
+   2.04%  shard thread  [.] <shardcoredb_storage::engine::Engine>::lookup
+   1.68%  shard thread  [.] <shardcoredb::command::Engine<shardcoredb::persist::Shard>>::set
+   1.45%  shard thread  [k] __schedule
+   1.24%  shard thread  [k] check_preemption_disabled
+   1.09%  shard thread  [.] <shardcoredb_replication::shard::Shard<shardcoredb::dispatch::replicated::Waiting>>::finish
+   1.06%  shard thread  [.] <shardcoredb::command::Command>::parse
+   1.06%  shard thread  [.] <shardcoredb::worker::Worker>::end_replicated
+   0.97%  shard thread  [k] __arch_copy_from_user
+   0.86%  io-wq worker  [k] preempt_count_sub
+   0.83%  shard thread  [.] <shardcoredb_storage::engine::Engine>::rewrite
+   0.80%  shard thread  [k] kfree_skbmem
+   0.77%  shard thread  [.] <shardcoredb_storage::engine::Engine as shardcoredb_storage::ShardStore>::sweep
+   0.68%  shard thread  [.] <shardcoredb::replies::ReplyQueue>::complete
+   0.66%  shard thread  [.] shardcoredb::session::drain::<false, <shardcoredb::worker::Conn>::feed_with<false, <shardcoredb::dispatch::Dispatcher<shardcoredb::persist::Shard>>::dispatch_replicated>::{closure#0}>
+   0.63%  shard thread  [k] __local_bh_enable_ip
+   0.63%  shard thread  [k] __kern_my_cpu_offset
+   0.62%  shard thread  [k] preempt_count_add
+   0.55%  shard thread  [.] <shardcoredb_storage::engine::Engine as shardcoredb_storage::ShardStore>::set
+   0.53%  shard thread  [.] <shardcoredb::dispatch::Dispatcher<shardcoredb::persist::Shard>>::hand_in
+   0.50%  shard thread  [.] xxhash_rust::xxh3::xxh3_64_long_default
+   0.47%  shard thread  [.] xxhash_rust::xxh3::xxh3_stateful_consume_stripes
+   0.47%  shard thread  [k] mem_cgroup_uncharge_skmem
+   0.46%  shard thread  [k] preempt_latency_start
+   0.46%  io-wq worker  [k] xa_is_sibling
+   0.46%  shard thread  [k] try_charge_memcg
+   0.44%  shard thread  [k] __sk_mem_reduce_allocated
+   0.44%  shard thread  [k] _raw_spin_lock_bh
+   0.37%  shard thread  [.] <shardcoredb::worker::Worker>::run
+   0.37%  shard thread  [k] nf_conntrack_tcp_packet
+   0.37%  shard thread  [k] __netif_receive_skb_core.constprop.0
+   0.35%  shard thread  [.] <shardcoredb_replication::group::Group>::serving
+   0.35%  shard thread  [k] el0_da
+   0.34%  shard thread  [k] sk_clear_bit.constprop.0
+   0.34%  shard thread  [.] <shardcoredb::command::Engine<shardcoredb::persist::Shard>>::write_need
+   0.32%  shard thread  [k] __check_object_size
+   0.32%  shard thread  [k] arch_local_irq_restore
+   0.32%  shard thread  [.] _init
+   0.31%  shard thread  [k] __fget_files_rcu

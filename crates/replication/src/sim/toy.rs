@@ -580,7 +580,7 @@ impl Node for Toy {
                     .entries()
                     .map(|(_, entry)| Entry {
                         term: entry.term,
-                        data: entry.data.clone(),
+                        data: entry.data.to_vec(),
                     })
                     .collect();
                 node.commit = node.commit.min(node.last_index());

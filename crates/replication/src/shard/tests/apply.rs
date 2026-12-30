@@ -270,3 +270,24 @@ fn writes_are_refused_while_too_much_of_the_log_is_not_applied() {
     cluster.write(leader, 5);
     assert_eq!(cluster.host(leader).take_replies(), [(5, Reply::Wrote(4))]);
 }
+
+#[test]
+fn an_entry_is_handed_out_as_the_bytes_the_log_holds() {
+    let (mut host, store) = restarted(4, |_| {});
+    let mut requests = Vec::new();
+    let mut entries = 0;
+    for now_ms in 0..10 {
+        let out = finish(&mut host, 1000 + now_ms);
+        requests.extend(handed_out(&out).0);
+        for entry in &out.entries {
+            let log = host.shard(0).group().log();
+            let held = &log.entry(entry.index).expect("still in the log").data;
+            assert_eq!(entry.data, *held);
+            // Not a copy: the same allocation.
+            assert_eq!(entry.data.as_ptr(), held.as_ptr());
+            entries += usize::from(!entry.data.is_empty());
+        }
+    }
+    assert_eq!(requests, store);
+    assert_eq!(entries, 4);
+}
