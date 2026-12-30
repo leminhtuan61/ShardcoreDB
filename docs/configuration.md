@@ -414,7 +414,8 @@ without it.
 
 | Option | Meaning |
 |---|---|
-| `--peers ID=HOST:PORT,...` | Every node of the cluster, this one included. `HOST` is a host name or an IP address (an IPv6 address in brackets: `2=[::1]:7000`). `PORT` is the first port of the node's peer port range: thread `i` of a node listens for the other nodes on `PORT + i`, on the address of `--bind`. Host names are looked up once, when the server starts |
+| `--peers ID=HOST:PORT,...` | Every node of the cluster, this one included. `HOST` is a host name or an IP address (an IPv6 address in brackets: `2=[::1]:7000`). `PORT` is the first port of the node's peer port range: thread `i` of a node listens for the other nodes on `PORT + i`, on the address of `--bind`, unless `--peer-listen` says otherwise. Host names are looked up once, when the server starts |
+| `--peer-listen ADDR:PORT` | Where this node listens for the other nodes, if that is not where `--peers` says it is reached: thread `i` listens on `ADDR` at `PORT + i`. `ADDR` is an IP address of the machine (an IPv6 address in brackets), or `0.0.0.0` or `[::]` for all of them; a host name is refused. For a node behind a proxy or a port mapping, or one that listens on every address. It concerns this node alone: the other nodes are not told it, `node.meta` does not record it, and it may change between starts. The range is checked like those of `--peers`: it ends at 65535 at the latest, does not contain the client port where the two addresses can be the same, and does not overlap the range of another node that `--peers` names at `ADDR`. Default: the address of `--bind`, at the port of this node's entry in `--peers` |
 | `--node-id N` | This node's id, 1 or higher; one of the ids of `--peers`. Required with `--peers` |
 | `--cluster-id ID` | A number that all nodes of one cluster share, and that tells it apart from another cluster. Required with `--peers` |
 | `--data-dir DIR` | Directory for the logs and snapshots of the node. Required with `--peers`. One server at a time runs on it: a server holds an exclusive lock on the file `LOCK` in it for as long as it runs. `--snapshot-dir` is refused together with `--peers` |
@@ -452,7 +453,8 @@ with its number of threads: unlike a [snapshot](snapshots.md), a log cannot be l
 server with another `--threads`. On its first start with a data directory a server that
 replicates writes the file `node.meta` there: the cluster id, the node id, the number of threads, the rule
 that assigns keys to shards, the versions of the log, log entry and snapshot formats, and
-the list of peers, closed by a checksum. The file is written under the name `node.meta.tmp`,
+the list of peers, closed by a checksum; not where the node listens (`--peer-listen`),
+which is not part of what the node is. The file is written under the name `node.meta.tmp`,
 synced and renamed, so a server that dies while writing it leaves a directory that the next
 start treats as new.
 

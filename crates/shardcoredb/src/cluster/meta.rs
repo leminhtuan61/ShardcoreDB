@@ -778,6 +778,41 @@ mod tests {
         );
     }
 
+    /// Where a node listens is not what it is: the file is the same with
+    /// any `--peer-listen`, and a start with another one finds no
+    /// difference, while `--peers` is compared as ever.
+    #[test]
+    fn where_the_node_listens_is_not_recorded() {
+        let of = |more: &[&str]| NodeMeta::of(&with(more).unwrap().unwrap(), 4);
+        let meta = of(&[]);
+        let listening = of(&["--peer-listen", "0.0.0.0:7400"]);
+        assert_eq!(listening, meta);
+        assert_eq!(listening.encode(), meta.encode());
+        assert_eq!(meta.differences(&listening), []);
+
+        let dir = TempDir::new();
+        assert_eq!(listening.open(&dir.0).unwrap(), Opened::Created);
+        let written = fs::read_to_string(dir.meta()).unwrap();
+        assert!(!written.contains("7400"), "{written}");
+        assert!(!written.contains("0.0.0.0"), "{written}");
+        for listen in [&[][..], &["--peer-listen", "127.0.0.1:9000"]] {
+            assert_eq!(of(listen).open(&dir.0).unwrap(), Opened::Matched);
+        }
+        let other = [
+            &["--peer-listen", "0.0.0.0:7400"][..],
+            &["--peers", "1=10.0.0.1:7400"],
+        ];
+        let error = of(&other.concat()).open(&dir.0).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!(
+                "--peers is 1=10.0.0.1:7400 for this start and {PEERS}"
+            )),
+            "{message}"
+        );
+        assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
+    }
+
     #[test]
     fn the_file_round_trips() {
         let dir = TempDir::new();

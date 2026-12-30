@@ -396,11 +396,14 @@ impl Server {
             let others: Vec<u64> = (replication.peers.iter().map(|peer| peer.id))
                 .filter(|id| *id != replication.node_id)
                 .collect();
-            if let (false, Some(this)) = (others.is_empty(), replication.this_node()) {
+            // Where the node listens is where --peers says it is reached,
+            // unless --peer-listen says otherwise.
+            let listens = replication.listens_at(config.addr.ip());
+            if let (false, Some(listens)) = (others.is_empty(), listens) {
                 let unreachable =
                     |error: &dyn std::fmt::Display| StartError::Peers(error.to_string());
                 for thread in 0..threads {
-                    let listener = crate::peer::listen(config.addr.ip(), this.port, thread)
+                    let listener = crate::peer::listen(listens.ip(), listens.port(), thread)
                         .map_err(|error| unreachable(&error))?;
                     peer_listeners.push(listener);
                 }
@@ -582,6 +585,17 @@ impl Server {
                     replication.peers.len(),
                     replication.data_dir.display(),
                 );
+                if let (Some(listens), Some(this)) =
+                    (replication.peer_listen, replication.this_node())
+                {
+                    let last = listens.port() as usize + threads - 1;
+                    eprintln!(
+                        "shardcoredb: --peer-listen: the node listens for the other nodes on \
+                         {listens} (ports {} to {last}), and they reach it at '{this}' of \
+                         --peers",
+                        listens.port(),
+                    );
+                }
             }
         }
         Ok(server)
