@@ -19,6 +19,8 @@
 //! | `get_miss` | `get` of a key that is not there, drawn at random |
 //! | `set_same_size` | `set` of a loaded key, drawn at random, with another value of the same size (written in place) |
 //! | `insert` | `set` of a key that is not there; the keys inserted are deleted again after each batch, outside the timed part |
+//! | `del_mass` | `del` of a key that is there, in a second store that holds 500,000 keys that stay and 1,200,000 that are deleted one by one, in an order unrelated to the order of the load; when they are gone they are loaded again, outside the timed part. The index segments shrink as the keys go |
+//! | `del_shrink` | the one `del` that makes an index segment rebuild itself smaller, in a store of 3,300 keys (one index segment); the store is loaded and the keys before that one are deleted outside the timed part |
 //!
 //! The random keys are drawn before the measurement into a pool of 2^20
 //! keys (16 MiB) that is walked in order, so the time of an iteration does
@@ -48,6 +50,16 @@ const POOL: usize = 1 << 20;
 /// Keys per batch in `get_hit_batch16`: a pipeline of 16 requests, as in
 /// the harness's pipelined tests. Divides `POOL`.
 const BATCH: usize = 16;
+
+/// The second store of `del_mass`: keys that stay, and keys that are
+/// deleted and loaded again.
+const DEL_STAY: u64 = 500_000;
+const DEL_GO: u64 = 1_200_000;
+/// Coprime to `DEL_GO`: the keys are deleted in the order `n * DEL_STRIDE`
+/// modulo `DEL_GO`.
+const DEL_STRIDE: u64 = 700_001;
+/// Keys of the store of `del_shrink`: one index segment, nearly full.
+const SHRINK_KEYS: u64 = 3_300;
 
 /// `key:` and the 12 digits of `KEY_MIN + n`.
 fn key(n: u64) -> [u8; 16] {
@@ -231,6 +243,81 @@ fn main() {
             timed
         })
     });
+
+    {
+        let mut store = Engine::new();
+        for n in 0..DEL_STAY + DEL_GO {
+            store.set(&key(n), &value, opts, NOW).expect("load");
+        }
+        // Keys `DEL_STAY + (n * DEL_STRIDE) % DEL_GO` for `n` below `gone`
+        // are deleted.
+        let mut gone = 0u64;
+        group.bench_function(BenchmarkId::new("del_mass", DEL_STAY + DEL_GO), |b| {
+            b.iter_custom(|iters| {
+                let mut timed = Duration::ZERO;
+                let mut done = 0u64;
+                while done < iters {
+                    if gone == DEL_GO {
+                        for n in DEL_STAY..DEL_STAY + DEL_GO {
+                            store.set(&key(n), &value, opts, NOW).expect("load");
+                        }
+                        gone = 0;
+                    }
+                    let batch = (iters - done).min(DEL_GO - gone);
+                    let start = Instant::now();
+                    for n in gone..gone + batch {
+                        let k = key(DEL_STAY + n * DEL_STRIDE % DEL_GO);
+                        black_box(store.del(black_box(&k), NOW));
+                    }
+                    timed += start.elapsed();
+                    gone += batch;
+                    done += batch;
+                }
+                timed
+            })
+        });
+        // The rest of the keys that go, so that what is printed is the
+        // index of the keys that stay.
+        for n in gone..DEL_GO {
+            store.del(&key(DEL_STAY + n * DEL_STRIDE % DEL_GO), NOW);
+        }
+        assert_eq!(store.len() as u64, DEL_STAY);
+        println!(
+            "del_mass: {DEL_STAY} keys are left, with {:.2} index bytes per key",
+            store.memory_usage().index as f64 / DEL_STAY as f64
+        );
+    }
+
+    let mut left_at_shrink = 0;
+    group.bench_function(BenchmarkId::new("del_shrink", SHRINK_KEYS), |b| {
+        b.iter_custom(|iters| {
+            let mut timed = Duration::ZERO;
+            for _ in 0..iters {
+                let mut store = Engine::new();
+                for n in 0..SHRINK_KEYS {
+                    store.set(&key(n), &value, opts, NOW).expect("load");
+                }
+                let mut index = store.memory_usage().index;
+                for n in 0..SHRINK_KEYS {
+                    let k = key(n);
+                    let start = Instant::now();
+                    black_box(store.del(black_box(&k), NOW));
+                    let elapsed = start.elapsed();
+                    let now = store.memory_usage().index;
+                    if now < index {
+                        timed += elapsed;
+                        left_at_shrink = store.len();
+                        break;
+                    }
+                    index = now;
+                }
+            }
+            timed
+        })
+    });
+    if left_at_shrink > 0 {
+        println!("del_shrink: the segment is rebuilt with {left_at_shrink} entries");
+    }
 
     group.finish();
     assert_eq!(engine.len() as u64, keys);
