@@ -776,6 +776,10 @@ fn caught_up_by_a_snapshot(name: &str, kill: Kill, missed: Missed) {
     let stays = stays.expect("three nodes");
     assert!(cluster.count(leader, "raft_compactions") >= THREADS as u64);
     cluster.follows(stays, leader);
+    // How far the logs go that the node which is behind has to take.
+    let wrote_to: Vec<u64> = (0..THREADS)
+        .map(|shard| cluster.shard(leader, shard, "commit"))
+        .collect();
 
     // The node that has everything goes; the one that is behind comes
     // back and can only be helped by a snapshot of the leader.
@@ -826,9 +830,26 @@ fn caught_up_by_a_snapshot(name: &str, kill: Kill, missed: Missed) {
             .matches("keys from the snapshot at log entry")
             .count() as u64;
     }
-    // Only the node that has the writes can lead, and it does not before
-    // the other one has taken what it missed.
-    assert_eq!(cluster.leader(), leader, "a node that is behind leads");
+    // Only a node that has the writes can lead: the one that had them all
+    // along, or the other one once it has taken what it missed. On a busy
+    // machine the first can miss its ticks and lose its place to the
+    // second by now; a node that leads without the writes fails here.
+    let leads = cluster.leader();
+    if leads != leader {
+        assert_eq!(leads, behind, "a node that is down leads");
+        eprintln!("{name}: node {behind}, which was behind, leads once it has caught up");
+        // The figure is that of the node's last tick, so it is given
+        // the time to get there; without the writes it never does.
+        for (shard, wrote_to) in wrote_to.iter().enumerate() {
+            let what = format!(
+                "node {behind} leads shard {shard} and has not applied its log up to \
+                 {wrote_to}, where the writes it missed end"
+            );
+            eventually(&what, || {
+                cluster.shard(behind, shard, "applied") >= *wrote_to
+            });
+        }
+    }
     cluster.wait_ready(behind);
     write(&cluster, "c", 0..40, 16);
     cluster.follows(behind, leader);
