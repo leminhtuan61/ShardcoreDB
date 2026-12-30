@@ -309,6 +309,25 @@ Options:
         );
         refused_as_usage(&run(&["--peers"]), &["--peers needs a value"]);
         refused_as_usage(
+            &run(&["--peer-listen", "0.0.0.0:7000"]),
+            &["--peer-listen is an option of a replicated server and needs --peers"],
+        );
+        refused_as_usage(
+            &node(&dir, &["--peer-listen", "localhost:7000"]),
+            &[
+                "invalid value 'localhost:7000' for --peer-listen",
+                "'localhost' is not an address to listen on",
+            ],
+        );
+        refused_as_usage(
+            &node(&dir, &["--peer-listen", "0.0.0.0"]),
+            &["invalid value '0.0.0.0' for --peer-listen: '0.0.0.0' is not <host>:<port>"],
+        );
+        refused_as_usage(
+            &node(&dir, &["--peer-listen"]),
+            &["--peer-listen needs a value"],
+        );
+        refused_as_usage(
             &node(&dir, &["--node-id", "9"]),
             &["--node-id 9 is not one of the nodes of --peers"],
         );
@@ -336,7 +355,13 @@ Options:
     #[test]
     fn a_build_without_replication_refuses_peers() {
         let dir = TempDir::new();
-        for more in [&[][..], &["--threads", "3"], &["--port", "7001"]] {
+        let listening = ["--peer-listen", "0.0.0.0:7400"];
+        for more in [
+            &[][..],
+            &["--threads", "3"],
+            &["--port", "7001"],
+            &listening,
+        ] {
             let exit = node(&dir, more);
             assert_eq!(exit.code, Some(1), "{}", exit.stderr);
             for part in ["this build of the server has no replication", "--peers"] {
@@ -643,6 +668,81 @@ Options:
             );
             assert!(!dir.data().exists(), "nothing was written");
             started(&node(&dir, &["--port", "7002", "--cluster-state", "new"]));
+        }
+
+        /// `--peer-listen`: the node listens somewhere else than where
+        /// `--peers` says it is reached, which is checked like the ports
+        /// of `--peers` and is nothing the data directory records.
+        #[test]
+        fn a_node_listens_for_the_others_where_it_is_told() {
+            use std::net::TcpListener;
+
+            let dir = TempDir::new();
+            let new = |more: &[&str]| node(&dir, &[more, &NEW[..]].concat());
+            refused_at_start(
+                &new(&["--peer-listen", "127.0.0.1:65535"]),
+                &["--peer-listen: '127.0.0.1:65535' with 2 threads needs the ports 65535 to 65536"],
+            );
+            refused_at_start(
+                &new(&["--peer-listen", "127.0.0.1:7400", "--port", "7401"]),
+                &[
+                    "--port 7401 is one of the ports 7400 to 7401 that --peer-listen \
+                     '127.0.0.1:7400' takes with 2 threads",
+                ],
+            );
+            refused_at_start(
+                &new(&["--peer-listen", "0.0.0.0:7400", "--port", "7400"]),
+                &["--port 7400 is one of the ports 7400 to 7401"],
+            );
+            refused_at_start(
+                &new(&["--peer-listen", "127.0.0.1:7011"]),
+                &[
+                    "--peer-listen: '127.0.0.1:7011' and '2=127.0.0.1:7010' of --peers",
+                    "7011 to 7012 and 7010 to 7011 overlap",
+                ],
+            );
+            assert!(!dir.data().exists(), "a refused start writes nothing");
+            // A port of the range that is taken is found before anything is
+            // written, and it is the range of --peer-listen that is taken.
+            let taken = TcpListener::bind("127.0.0.1:7401").unwrap();
+            refused_at_start(
+                &new(&["--peer-listen", "127.0.0.1:7400"]),
+                &["thread 1 cannot listen for the other nodes on 127.0.0.1:7401"],
+            );
+            assert!(!dir.data().exists(), "a refused start writes nothing");
+            drop(taken);
+
+            let exit = new(&["--peer-listen", "127.0.0.1:7400"]);
+            started(&exit);
+            let said = "--peer-listen: the node listens for the other nodes on 127.0.0.1:7400 \
+                        (ports 7400 to 7401), and they reach it at '1=127.0.0.1:7000' of --peers";
+            assert!(exit.stderr.contains(said), "{}", exit.stderr);
+            // The data directory is that of the node, wherever it listens:
+            let written = fs::read_to_string(dir.meta()).unwrap();
+            let fresh = TempDir::new();
+            assert_eq!(written, written_by_a_running_node(&fresh));
+            // the next start may listen elsewhere,
+            started(&node(&dir, &["--peer-listen", "0.0.0.0:7410"]));
+            // or where the node is reached, and what --peers names is
+            // compared with the file as ever.
+            let exit = node(&dir, &[]);
+            started(&exit);
+            assert!(!exit.stderr.contains("--peer-listen"), "{}", exit.stderr);
+            refused_at_start(
+                &node(
+                    &dir,
+                    &[
+                        "--peer-listen",
+                        "127.0.0.1:7400",
+                        "--peers",
+                        "1=127.0.0.1:7400",
+                    ],
+                ),
+                &[&format!(
+                    "--peers is 1=127.0.0.1:7400 for this start and {PEERS} in the file"
+                )],
+            );
+            assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
         }
 
         #[test]

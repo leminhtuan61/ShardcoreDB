@@ -935,6 +935,7 @@ fn the_other_nodes_are_reached_at_their_port_for_the_thread() {
             peer(2, "127.0.0.1", 7100),
             peer(3, "::1", 65_534),
         ],
+        peer_listen: None,
         data_dir: PathBuf::new(),
         cluster_state: Default::default(),
         wal_sync: WalSync::Always,
