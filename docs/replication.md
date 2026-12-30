@@ -355,7 +355,7 @@ max_memory_mismatches:0
 | `cluster_nodes`, `cluster_learners`, `members_epoch` | The nodes of the cluster that vote, those that are members and do not vote yet, and the number of changes the members have been through, as the first shard of this node has them. All 0 on a node that was started with `--cluster-state join` and has not been added |
 | `shards_led`, `shards_served` | Shards this node leads, and shards it answers commands for. The leader node serves clients fully when `shards_served` equals the number of shards: each shard elects on its own and the nodes then bring the leaders to the node that leads shard 0, so for a moment after an election a node can be `master` and still answer `-TRYAGAIN` or `-READONLY` for the keys of some shards |
 | `shards_ready`, `ready` | Shards that are ready, and `1` when every shard is. A node answers `PING` as soon as it listens, before its shards know a leader. A shard is ready once it knows a leader, has executed its log up to what was committed when it first knew one after the start, and is not in the middle of being sent a snapshot; on the node that leads, once it also serves. Wait for `ready:1` after starting a node rather than sending a command until it is taken. It does not say that a follower has everything the leader has: compare `applied` with the leader's `commit` for that, to within a tick: both are figures of the node's last tick, so a write that the leader has just acknowledged may not be counted in its `commit` yet |
-| `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), to how many other nodes the thread is connected (2 when all three nodes are up), whether it is ready, to how many nodes it is sending a snapshot (`sending`) whether it is loading one (`loading`), and the number of changes of the members the shard has got to (`members_epoch`; the shards follow the first one). The figures are those of the last tick, except `ready` |
+| `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), to how many other nodes the thread is connected (2 when all three nodes are up), whether it is ready, to how many nodes it is sending a snapshot (`sending`), whether it is loading one (`loading`), and the number of changes of the members the shard has got to (`members_epoch`; the shards follow the first one). The figures are those of the last tick, except `ready` |
 | `peer_frames_dropped` | Messages for other nodes dropped because a connection's output was full; the protocol sends again what matters |
 | `raft_*` | Counters of the shards' members, added up; among them `raft_compactions` (logs cut), `raft_snapshots_sent`, `raft_loads_done` (snapshots of another node loaded), `raft_time_entries` (see [Expiry](#expiry-and-time)), `raft_writes_shed` (writes answered `-TRYAGAIN` under backlog) |
 
@@ -788,10 +788,17 @@ command that asks for one.
   no connection to one with a lower id for 50 ticks connects itself, so that a node which
   was removed while it was down, and to which nobody connects any more, asks, is told
   the members and stops.
-- **A node that was removed stops**, about one election timeout after it finds out, with
-  `node 3 is no longer a member of cluster 7: it was removed (members: 1, 2, 4). The
-  server stops; its data directory is of no further use`, and is not started again on
-  that directory.
+- **A node that was removed stops, once every one of its shards has removed it.** The
+  change begins in the first shard and the others follow; until a shard has, the node is
+  a member of its group, with a vote the group may need. Each shard says so in the log
+  about one election timeout after it finds out (`shard 1: this node was removed from the
+  shard's group`), and when all have, the server ends with `node 3 is no longer a member
+  of cluster 7: it was removed (members: 1, 2, 4). The server stops; its data directory
+  is of no further use`, and is not started again on that directory. A node that is
+  stopped before that starts again as the member it still is.
+- A node that waits to be added answers `PING` and `INFO`, with `ready:0`. Added, it is
+  `ready:1` once its shards know their leader and have executed what the leader had
+  committed, like any other node that does not lead.
 - Nodes that speak different versions of the protocol between nodes (it is at version
   2) refuse each other's connections and say so; run the same version of the server on
   every node.
