@@ -1,0 +1,39 @@
+start: 2026-12-30 16:35:51
+macOS load average: { 5.02 8.67 10.49 }
+macOS swap: total = 10240.00M  used = 9391.25M  free = 848.75M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded 
+containers (docker ps):
+  rtl-b shardcoredb-dev Up 14 minutes (Paused)
+  lin-membership shardcoredb-dev Up 20 minutes (Paused)
+  membership-storage shardcoredb-dev Up 46 minutes (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  rtl-b 356.4MiB / 7.667GiB
+  lin-membership 111.6MiB / 7.667GiB
+  membership-storage 1.08GiB / 7.667GiB
+docker VM memory: MemAvailable 7159 MB
+end: 2026-12-30 17:15:13
+macOS load average: { 5.18 6.67 7.08 }
+macOS swap: total = 10240.00M  used = 8889.19M  free = 1350.81M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded 
+containers (docker ps):
+  rtl-b shardcoredb-dev Up 54 minutes (Paused)
+  lin-membership shardcoredb-dev Up 59 minutes (Paused)
+  membership-storage shardcoredb-dev Up About an hour (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  rtl-b 356.4MiB / 7.667GiB
+  lin-membership 111.5MiB / 7.667GiB
+  membership-storage 1.08GiB / 7.667GiB
+docker VM memory: MemAvailable 7157 MB
+pmset -g log from 2026-12-30 16:35:51 to 2026-12-30 17:15:13: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (40 samples):
+  macOS load average (1 min): lowest 3.51, mean 6.67, highest 11.51
+  containers of other work seen running: 
+  containers of other work seen paused: rtl-b,lin-membership,membership-storage, 
+server binaries in the images after the invocation (sha256):
+  scbench-shardcoredb:local 54124d9851ac4a46dd0e7e99b08965e5eff04c00e70c3ab5ac0e031b37d60356
+  scbench-shardcoredb-base:local b9a28a0d0ab28d5926d7389304478ddbc8d12a7877994931be6b92fd95c8cad2

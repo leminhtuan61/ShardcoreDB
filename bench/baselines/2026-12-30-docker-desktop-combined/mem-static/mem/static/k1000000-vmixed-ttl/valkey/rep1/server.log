@@ -1,0 +1,8 @@
+7:M 30 Dec 2026 05:27:52.231 * oO0OoO0OoO0Oo Valkey is starting oO0OoO0OoO0Oo
+7:M 30 Dec 2026 05:27:52.231 * Valkey version=9.2.2, bits=64, commit=00000000, modified=0, pid=7, just started
+7:M 30 Dec 2026 05:27:52.231 * Configuration loaded
+7:M 30 Dec 2026 05:27:52.231 * monotonic clock: ARM CNTVCT @ 24 ticks/us
+7:M 30 Dec 2026 05:27:52.232 * Running mode=standalone, port=7380.
+7:M 30 Dec 2026 05:27:52.232 * Static Module 'lua' successfully loaded (version 1)
+7:M 30 Dec 2026 05:27:52.233 * Server initialized
+7:M 30 Dec 2026 05:27:52.233 * Ready to accept connections tcp

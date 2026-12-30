@@ -1,0 +1,43 @@
+start: 2026-12-30 19:35:12
+macOS load average: { 3.76 7.08 13.77 }
+macOS swap: total = 10240.00M  used = 9197.38M  free = 1042.62M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded 
+containers (docker ps):
+  membership-sim shardcoredb-dev Up 6 minutes (Paused)
+  membership-storage shardcoredb-dev Up 49 minutes (Paused)
+  lin-membership shardcoredb-dev Up 2 hours (Paused)
+  membership-commands shardcoredb-dev Up 2 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  membership-sim 252.6MiB / 7.667GiB
+  membership-storage 406.6MiB / 7.667GiB
+  lin-membership 581.4MiB / 7.667GiB
+  membership-commands 667MiB / 7.667GiB
+docker VM memory: MemAvailable 6302 MB
+end: 2026-12-30 20:13:28
+macOS load average: { 9.45 9.65 9.63 }
+macOS swap: total = 10240.00M  used = 9343.00M  free = 897.00M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded 
+containers (docker ps):
+  membership-sim shardcoredb-dev Up 44 minutes (Paused)
+  membership-storage shardcoredb-dev Up About an hour (Paused)
+  lin-membership shardcoredb-dev Up 2 hours (Paused)
+  membership-commands shardcoredb-dev Up 3 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  membership-sim 252.6MiB / 7.667GiB
+  membership-storage 406.6MiB / 7.667GiB
+  lin-membership 581.4MiB / 7.667GiB
+  membership-commands 667MiB / 7.667GiB
+docker VM memory: MemAvailable 6313 MB
+pmset -g log from 2026-12-30 19:35:12 to 2026-12-30 20:13:28: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (39 samples):
+  macOS load average (1 min): lowest 3.70, mean 8.79, highest 12.22
+  containers of other work seen running: 
+  containers of other work seen paused: membership-sim,membership-storage,lin-membership,membership-commands, 
+server binaries in the images after the invocation (sha256):
+  scbench-shardcoredb:local 54124d9851ac4a46dd0e7e99b08965e5eff04c00e70c3ab5ac0e031b37d60356
+  scbench-shardcoredb-base:local b9a28a0d0ab28d5926d7389304478ddbc8d12a7877994931be6b92fd95c8cad2
