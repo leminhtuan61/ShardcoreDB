@@ -158,6 +158,15 @@
 //! their number has a limit of its own, so a paused connection has a bounded
 //! number of operations in the batches and rings between threads as well.
 //!
+//! On a replicated shard every command on a key is a result the connection
+//! waits for, and one turn of the log can bring the results of all the
+//! commands a connection has sent. So a new connection is charged the soft
+//! limit for each of them until it has seen how long they are
+//! ([`ReplyQueue::with_quick_estimate`]), the hard limit is looked at after
+//! every result and not once per iteration, and requests that a paused
+//! connection hands in when it goes on, which is at the end of an
+//! iteration, keep the thread from sleeping before the shard has seen them.
+//!
 //! # Connection lifetime
 //!
 //! A connection slot is released only when none of its requests is
@@ -361,12 +370,18 @@ struct Conn {
 
 impl Conn {
     /// A connection that takes each result it waits for to be `estimate`
-    /// bytes long until it has seen some.
-    fn new(stream: TcpStream, estimate: usize) -> Self {
+    /// bytes long until it has seen some; with `quick`, it lets go of
+    /// that sooner ([`ReplyQueue::with_quick_estimate`]).
+    fn new(stream: TcpStream, estimate: usize, quick: bool) -> Self {
+        let replies = if quick {
+            ReplyQueue::with_quick_estimate(estimate)
+        } else {
+            ReplyQueue::with_estimate(estimate)
+        };
         Self {
             stream,
             session: Session::new(),
-            replies: ReplyQueue::with_estimate(estimate),
+            replies,
             sending: Vec::new(),
             sent: 0,
             send_in_flight: false,
@@ -386,6 +401,27 @@ impl Conn {
     /// Bytes handed to `sending` that the socket has not taken yet.
     fn unsent(&self) -> usize {
         self.sending.len() - self.sent
+    }
+
+    /// Gives the connection up if it holds more replies than the hard
+    /// limit allows: it is dead from here on, and says why.
+    fn give_up_over(&mut self, limits: &OutputLimits, state: &ServerState) {
+        if self.dead || !limits.is_exceeded(&self.replies, self.unsent()) {
+            return;
+        }
+        let peer = self
+            .stream
+            .peer_addr()
+            .map_or_else(|_| "unknown address".to_owned(), |addr| addr.to_string());
+        eprintln!(
+            "shardcoredb: closing the connection from {peer}: {} bytes of replies are \
+             waiting to be read by the client, more than the hard limit of {} bytes \
+             (--output-buffer-hard-limit)",
+            self.replies.buffered() + self.unsent(),
+            limits.hard,
+        );
+        state.client_overflowed();
+        self.dead = true;
     }
 
     fn set_paused(&mut self, paused: bool, state: &ServerState) {
@@ -554,6 +590,14 @@ pub(crate) struct Worker {
     /// What a new connection takes the size of a result to be that it
     /// waits for; see [`ReplyQueue::with_estimate`].
     result_estimate: usize,
+    /// Nearly every result of a connection is one it waits for; see
+    /// [`ReplyQueue::with_quick_estimate`].
+    quick_estimate: bool,
+    /// Requests of a connection that had been paused were taken at the
+    /// end of the iteration, after the place where a replicated shard
+    /// looks at what it was handed: it must look again before it sleeps.
+    #[cfg(feature = "replication")]
+    fed_late: bool,
     /// What the loop of a replicated shard keeps; `None` on a server that
     /// is not replicated.
     #[cfg(feature = "replication")]
@@ -695,6 +739,9 @@ impl Worker {
             clean_pending: false,
             hold_ms: HOLD_MS,
             result_estimate: limits.initial_estimate(),
+            quick_estimate: false,
+            #[cfg(feature = "replication")]
+            fed_late: false,
             #[cfg(feature = "replication")]
             replication: None,
         };
@@ -804,11 +851,15 @@ impl Worker {
                 self.shard().completions = batch;
             }
 
-            self.drain_inboxes();
             #[cfg(feature = "replication")]
             if self.replication.is_some() {
+                self.drain_inboxes::<true>();
                 self.end_replicated()?;
+            } else {
+                self.drain_inboxes::<false>();
             }
+            #[cfg(not(feature = "replication"))]
+            self.drain_inboxes::<false>();
             self.sweep(now_ms);
             self.clean(now_ms);
             self.snapshot();
@@ -1080,7 +1131,7 @@ impl Worker {
             // Replies are written in one send per batch, so there is nothing
             // for Nagle's algorithm to coalesce; it would only add latency.
             let _ = stream.set_nodelay(true);
-            let slot = self.insert(Conn::new(stream, self.result_estimate));
+            let slot = self.insert(Conn::new(stream, self.result_estimate, self.quick_estimate));
             self.arm_recv(slot)?;
         } else {
             match -result {
@@ -1216,13 +1267,21 @@ impl Worker {
     /// Takes the batches other threads have handed over: delivers the
     /// results in them to this thread's connections and executes their
     /// operations on this thread's shard.
-    fn drain_inboxes(&mut self) {
+    ///
+    /// With `BURSTS`, the hard limit is looked at after every result. A
+    /// thread of a replicated shard sends the results of everything a
+    /// commit has released at once, which can be all a connection has
+    /// asked for; a thread that executes what it is sent as it comes
+    /// sends back no more than it was sent since its last iteration.
+    fn drain_inboxes<const BURSTS: bool>(&mut self) {
         let Self {
             inboxes,
             dispatcher,
             conns,
             dirty,
             spare,
+            limits,
+            state,
             ..
         } = self;
         for (from, inbox) in inboxes {
@@ -1241,6 +1300,12 @@ impl Worker {
                         return;
                     };
                     conn.replies.complete(ticket.slot, body);
+                    if BURSTS {
+                        conn.give_up_over(limits, state);
+                        if conn.dead {
+                            conn.replies.abandon();
+                        }
+                    }
                     if !conn.dirty {
                         conn.dirty = true;
                         dirty.push(ticket.conn);
@@ -1293,6 +1358,8 @@ impl Worker {
             parser,
             limits,
             state,
+            #[cfg(feature = "replication")]
+            fed_late,
             ..
         } = self;
         let conn = conns[slot as usize].as_mut().expect("live connection");
@@ -1306,22 +1373,12 @@ impl Worker {
             // Room again: go on where parsing stopped. This may pause the
             // connection again at once.
             conn.feed(slot, &[], dispatcher, parser, limits, state);
+            #[cfg(feature = "replication")]
+            {
+                *fed_late = true;
+            }
         }
-        if !conn.dead && limits.is_exceeded(&conn.replies, conn.unsent()) {
-            let peer = conn
-                .stream
-                .peer_addr()
-                .map_or_else(|_| "unknown address".to_owned(), |addr| addr.to_string());
-            eprintln!(
-                "shardcoredb: closing the connection from {peer}: {} bytes of replies are \
-                 waiting to be read by the client, more than the hard limit of {} bytes \
-                 (--output-buffer-hard-limit)",
-                conn.replies.buffered() + conn.unsent(),
-                limits.hard,
-            );
-            state.client_overflowed();
-            conn.dead = true;
-        }
+        conn.give_up_over(limits, state);
         if conn.replies.is_aborted() && !conn.dead {
             // One of the requests cannot be answered. The replies to the
             // requests before it are still sent, as for a connection that
