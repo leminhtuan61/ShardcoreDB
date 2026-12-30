@@ -282,7 +282,7 @@ fn late_apply(committed: u64, applied: u64, wait: bool) -> Result<(), Violation>
     queue.push_write(append);
     // The entry this member began its term with is behind those of the
     // earlier leaders, and the append behind that.
-    queue.proposed(2, committed + 2, 1);
+    queue.proposed(2, committed + 2, 1).unwrap();
     let batch = queue.seal_reads().expect("a read was queued");
     queue.read_confirmed(batch, if wait { committed } else { 0 });
 

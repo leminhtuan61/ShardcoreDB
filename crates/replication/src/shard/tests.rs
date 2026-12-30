@@ -697,6 +697,133 @@ fn a_write_that_was_given_up_can_still_be_committed() {
     assert_eq!(cluster.host(leader).take_replies(), []);
 }
 
+/// The node that serves shard 1 of two, with the answers of the other
+/// members to its last messages still on their way.
+///
+/// Shard 1 and not the anchor: its leader gives up its place only after
+/// [`NodeConfig::shard_election_ticks`] without a majority, which is
+/// longer than the shard waits before it gives up what it holds.
+fn serving_with_answers_on_their_way(cluster: &mut Cluster) -> u64 {
+    let leader = cluster.serving(1);
+    for _ in 0..5 {
+        cluster.tick();
+    }
+    assert_eq!(cluster.serving(1), leader);
+    cluster.host(leader).node.tick_shard(1);
+    let now_ms = cluster.now_ms;
+    cluster.iterate(leader, 1, now_ms);
+    for (to, shard, from, bytes) in std::mem::take(&mut cluster.wire) {
+        assert_eq!((shard, from), (1, leader));
+        cluster.host(to).node.received(shard, from, &bytes).unwrap();
+        cluster.iterate(to, shard, now_ms);
+    }
+    assert!(!cluster.wire.is_empty(), "the members answer the leader");
+    leader
+}
+
+/// Gives the shard the ticks that are due after its thread was kept from
+/// running, one after another and with no iteration in between, until it
+/// has given up what waits.
+fn tick_until_given_up(cluster: &mut Cluster, leader: u64) {
+    let mut ticks = 0;
+    while cluster.host(leader).shard(1).queued() > 0 {
+        assert!(ticks < GIVEN_UP_AFTER, "the write still waits");
+        cluster.host(leader).node.tick_shard(1);
+        ticks += 1;
+    }
+    // It leads still, so that it takes what it is asked to propose.
+    assert_eq!(cluster.host(leader).shard(1).group().role(), Role::Leader);
+}
+
+#[test]
+fn a_write_that_is_given_up_before_it_was_proposed_is_not_proposed() {
+    let mut cluster = Cluster::new(2);
+    let leader = serving_with_answers_on_their_way(&mut cluster);
+    cluster.wire.clear();
+    // Handed in after the iteration has ended, as by a connection that
+    // was paused and has room again: it waits for the next one.
+    cluster.host(leader).shard(1).write(7, b"SET late 1");
+    tick_until_given_up(&mut cluster, leader);
+
+    // The client is told that nothing was done, and nothing is done.
+    cluster.settle();
+    for _ in 0..5 {
+        cluster.tick();
+    }
+    assert_eq!(
+        cluster.host(leader).take_replies(),
+        [(7, Reply::Refused(Refusal::TryAgain))]
+    );
+    for id in 1..=3 {
+        assert_eq!(cluster.host(id).stores[1], [] as [Vec<u8>; 0], "node {id}");
+    }
+    assert_eq!(cluster.host(leader).shard(1).queued(), 0);
+}
+
+#[test]
+fn a_write_is_not_answered_with_the_reply_of_one_that_was_given_up() {
+    let mut cluster = Cluster::new(2);
+    let leader = serving_with_answers_on_their_way(&mut cluster);
+    cluster.host(leader).shard(1).write(7, b"SET late 1");
+    tick_until_given_up(&mut cluster, leader);
+    // The answers arrive, the member serves again, and the next write
+    // goes into the same iteration.
+    for (to, shard, from, bytes) in std::mem::take(&mut cluster.wire) {
+        assert_eq!(to, leader);
+        cluster.host(to).node.received(shard, from, &bytes).unwrap();
+    }
+    let host = cluster.host(leader);
+    assert_eq!(host.shard(1).status(), ShardStatus::Serving);
+    host.shard(1).write(8, b"SET next 2");
+
+    cluster.settle();
+    for _ in 0..5 {
+        cluster.tick();
+    }
+    // The reply of the second write is that of its own request, the only
+    // one that was executed.
+    let mut replies = cluster.host(leader).take_replies();
+    replies.sort_by_key(|(ticket, _)| *ticket);
+    assert_eq!(
+        replies,
+        [(7, Reply::Refused(Refusal::TryAgain)), (8, Reply::Wrote(1))]
+    );
+    for id in 1..=3 {
+        assert_eq!(cluster.host(id).stores[1], [b"SET next 2".to_vec()]);
+    }
+}
+
+#[test]
+fn a_shard_that_cannot_pair_its_writes_with_their_tickets_answers_nobody() {
+    let mut cluster = Cluster::new(1);
+    let (leader, ..) = cluster.roles();
+    let host = cluster.host(leader);
+    host.shard(0).write(7, b"SET a 1");
+    // What nothing in the shard does: the ticket of a write is given up
+    // and its request stays in the entry.
+    host.shard(0).queue.leadership_lost();
+    host.shard(0).write(8, b"SET b 2");
+    let mut out = Output::new();
+    let fatal = host.node.finish(0, 5_000, &mut out).unwrap_err();
+    assert!(
+        matches!(
+            fatal,
+            Fatal::Unpaired {
+                ops: 2,
+                waiting: 1,
+                ..
+            }
+        ),
+        "{fatal}"
+    );
+    // No reply, no refusal, no record for the log and nothing for the
+    // other members; and so it stays.
+    assert!(out.is_empty(), "{out:?}");
+    assert!(out.rejected.is_empty());
+    assert_eq!(host.node.finish(0, 5_000, &mut out), Err(fatal));
+    assert!(out.is_empty(), "{out:?}");
+}
+
 #[test]
 fn a_member_that_loses_leadership_and_hears_of_the_next_leader_answers_its_writes() {
     let mut cluster = Cluster::new(1);
