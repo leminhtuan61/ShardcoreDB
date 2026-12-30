@@ -135,6 +135,7 @@ func newCluster(o options) (*cluster, error) {
 			c.Close()
 			return nil, err
 		}
+		node.data = data
 		c.nodes = append(c.nodes, node)
 	}
 	return c, nil

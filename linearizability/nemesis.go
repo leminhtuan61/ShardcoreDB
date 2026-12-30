@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -39,6 +40,39 @@ type faultTargets struct {
 	electionTimeout time.Duration
 	// The farthest a node's clock is moved from the real one.
 	clockSkew time.Duration
+	// How long the nodes may take to do what is expected of them: to serve
+	// again, or to stop.
+	recovery time.Duration
+}
+
+// errSafeguard means that a node went on where it has to refuse: it started
+// without its data, or stayed up on data older than what it had acknowledged.
+var errSafeguard = errors.New("a node that lost data went on")
+
+// infos asks every node what it is; a node that does not answer has none.
+func (t faultTargets) infos() []*nodeInfo {
+	infos := make([]*nodeInfo, len(t.nodes))
+	for i, node := range t.nodes {
+		if info, err := askInfo(node.Addr(), 300*time.Millisecond); err == nil {
+			infos[i] = &info
+		}
+	}
+	return infos
+}
+
+// othersServe waits until a node other than the given one says that it
+// serves clients on every shard.
+func (t faultTargets) othersServe(but Node) error {
+	for deadline := time.Now().Add(t.recovery); ; time.Sleep(50 * time.Millisecond) {
+		for i, info := range t.infos() {
+			if info != nil && t.nodes[i].ID() != but.ID() && info.servesAll() {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%w: with node %d down, none of the others said within %v that it serves every shard", errNoProgress, but.ID(), t.recovery)
+		}
+	}
 }
 
 func (t faultTargets) pickNode() Node {
@@ -465,6 +499,242 @@ func (n *clockSkewNemesis) Inject() (string, error) {
 
 func (n *clockSkewNemesis) Heal() error { return nil }
 
+// emptyRestartNemesis ends one node, empties its data directory and starts
+// it again the way a node is started that has run before. Such a node has
+// forgotten what it acknowledged and whom it voted for, so it must not take
+// part again: the start has to be refused, and the other nodes go on serving.
+// The fault ends with the directory put back as it was and the node started
+// on it, which to the cluster is a node that was down for a while.
+type emptyRestartNemesis struct {
+	faultTargets
+	victim Node
+}
+
+func (*emptyRestartNemesis) Name() string { return "restart-empty" }
+
+func (n *emptyRestartNemesis) Inject() (string, error) {
+	n.victim = n.pickNode()
+	detail := fmt.Sprintf("node %d", n.victim.ID())
+	data := n.victim.DataDir()
+	if err := n.victim.Kill(); err != nil {
+		return detail, err
+	}
+	if err := os.RemoveAll(data + ".kept"); err != nil {
+		return detail, err
+	}
+	if err := os.Rename(data, data+".kept"); err != nil {
+		return detail, err
+	}
+	if err := os.Mkdir(data, 0o755); err != nil {
+		return detail, err
+	}
+	ended, said, err := n.victim.Run(n.recovery)
+	if err != nil {
+		return detail, err
+	}
+	if !ended {
+		return detail, fmt.Errorf("%w: node %d was started on an emptied data directory without being told that the cluster is new, and still ran %v later", errSafeguard, n.victim.ID(), n.recovery)
+	}
+	return fmt.Sprintf("%s: data directory emptied, the start was refused (%s)", detail, said), nil
+}
+
+func (n *emptyRestartNemesis) Heal() error {
+	if err := n.othersServe(n.victim); err != nil {
+		return err
+	}
+	data := n.victim.DataDir()
+	if err := os.RemoveAll(data); err != nil {
+		return err
+	}
+	if err := os.Rename(data+".kept", data); err != nil {
+		return err
+	}
+	return n.victim.Start()
+}
+
+// staleRestartNemesis starts a node on an older copy of its own data
+// directory while the leader is the one that the node had acknowledged
+// later entries to. The fault begins with the copy: a node that does not
+// lead is ended, its directory copied, and the node started again, so that
+// it goes on acknowledging. At the end of the fault the node is ended once
+// more and started on the copy. The leader counts on entries that the node
+// no longer holds, and the node has to stop by itself when it hears from the
+// leader, before it votes or answers a read from what it holds. Then the
+// directory of the moment before is put back and the node started on it.
+//
+// The node is only started on the copy when it can be told from outside that
+// it has to stop: one node has led every shard in the same terms since
+// before the copy, and the node has executed entries beyond what it had
+// committed shortly after the copy was taken. Otherwise the fault is the
+// kill and restart it began with, and the history says why.
+type staleRestartNemesis struct {
+	faultTargets
+	victim Node
+	// The number of the leader node when the copy was taken and the term of
+	// each of its shards; no terms if the copy is not to be used.
+	leader int
+	terms  []int64
+	// How far each shard of the victim was committed shortly after the
+	// copy was taken, which is at least as far as the copy goes.
+	copied []int64
+}
+
+func (*staleRestartNemesis) Name() string { return "restart-stale" }
+
+// leaderTerms returns the number of the node that leads every one of its
+// shards and the terms of those, or 0.
+func leaderTerms(nodes []Node, infos []*nodeInfo) (int, []int64) {
+	for i, info := range infos {
+		if info == nil || !info.leadsAll() {
+			continue
+		}
+		terms := make([]int64, len(info.shards))
+		for shard, figures := range info.shards {
+			terms[shard] = figures.term
+		}
+		return nodes[i].ID(), terms
+	}
+	return 0, nil
+}
+
+// beyond reports whether any shard has executed more than the copy holds.
+func beyond(copied []int64, now []shardInfo) bool {
+	for shard, figures := range now {
+		if shard < len(copied) && figures.applied > copied[shard] {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *staleRestartNemesis) info(node Node) *nodeInfo {
+	for i, other := range n.nodes {
+		if other.ID() == node.ID() {
+			return n.infos()[i]
+		}
+	}
+	return nil
+}
+
+func (n *staleRestartNemesis) Inject() (string, error) {
+	n.terms, n.copied = nil, nil
+	leader, terms := leaderTerms(n.nodes, n.infos())
+	var others []Node
+	for _, node := range n.nodes {
+		if node.ID() != leader {
+			others = append(others, node)
+		}
+	}
+	n.victim = others[n.rng.Intn(len(others))]
+	detail := fmt.Sprintf("node %d", n.victim.ID())
+	data := n.victim.DataDir()
+	if err := n.victim.Kill(); err != nil {
+		return detail, err
+	}
+	if err := os.RemoveAll(data + ".older"); err != nil {
+		return detail, err
+	}
+	if err := os.CopyFS(data+".older", os.DirFS(data)); err != nil {
+		return detail, err
+	}
+	if err := n.victim.Start(); err != nil {
+		return detail, err
+	}
+	if leader == 0 {
+		return detail + ": killed and restarted only: no node led every shard", nil
+	}
+	// The copy ends at the node's last entry, which may not have been
+	// committed when the node was ended. Once the node is ready and has
+	// heard from the leader for a few heartbeats, its commit index is past
+	// everything it held at its start.
+	for deadline := time.Now().Add(n.recovery); ; time.Sleep(20 * time.Millisecond) {
+		if info := n.info(n.victim); info != nil && info.ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			return detail + ": killed and restarted only: the node was not ready in time", nil
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	info := n.info(n.victim)
+	if info == nil {
+		return detail + ": killed and restarted only: the node did not say how far it is", nil
+	}
+	for _, shard := range info.shards {
+		n.copied = append(n.copied, shard.commit)
+	}
+	n.leader, n.terms = leader, terms
+	return fmt.Sprintf("%s: data directory copied with the node down, node %d leads in terms %v, the node is committed up to %v", detail, leader, terms, n.copied), nil
+}
+
+// unchanged reports whether the leader of the moment of the copy still leads
+// every shard in the same terms.
+func (n *staleRestartNemesis) unchanged() bool {
+	leader, terms := leaderTerms(n.nodes, n.infos())
+	return leader == n.leader && fmt.Sprint(terms) == fmt.Sprint(n.terms)
+}
+
+func (n *staleRestartNemesis) Heal() error {
+	data := n.victim.DataDir()
+	defer os.RemoveAll(data + ".older")
+	if n.terms == nil {
+		return nil
+	}
+	now := n.info(n.victim)
+	switch {
+	case now == nil || !beyond(n.copied, now.shards):
+		n.note(n.Name(), fmt.Sprintf("node %d was not started on the copy: it has executed nothing beyond it", n.victim.ID()))
+		return nil
+	case !n.unchanged():
+		n.note(n.Name(), fmt.Sprintf("node %d was not started on the copy: the leader has changed since it was taken", n.victim.ID()))
+		return nil
+	}
+	if err := n.victim.Kill(); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(data + ".kept"); err != nil {
+		return err
+	}
+	if err := os.Rename(data, data+".kept"); err != nil {
+		return err
+	}
+	if err := os.CopyFS(data, os.DirFS(data+".older")); err != nil {
+		return err
+	}
+	started := time.Now()
+	ended, said, err := n.victim.Run(n.recovery)
+	if err != nil {
+		return err
+	}
+	took := time.Since(started).Round(time.Millisecond)
+	var failure error
+	switch {
+	case ended:
+		n.note(n.Name(), fmt.Sprintf("node %d was started on the copy and stopped by itself after %v (%s)", n.victim.ID(), took, said))
+	case !n.unchanged():
+		// A new leader does not know how far the node's log went, and
+		// takes the copy for the node's own directory.
+		n.note(n.Name(), fmt.Sprintf("node %d was started on the copy and went on: the leader changed after the start", n.victim.ID()))
+	default:
+		failure = fmt.Errorf("%w: node %d was started on an older copy of its data directory (committed up to %v, executed up to more since) under the leader it had acknowledged the later entries to, and still ran %v later", errSafeguard, n.victim.ID(), n.copied, n.recovery)
+	}
+	if !ended {
+		if err := n.victim.Kill(); err != nil {
+			return errors.Join(failure, err)
+		}
+	}
+	if failure != nil {
+		return failure
+	}
+	if err := os.RemoveAll(data); err != nil {
+		return err
+	}
+	if err := os.Rename(data+".kept", data); err != nil {
+		return err
+	}
+	return n.victim.Start()
+}
+
 // nemesisFactories maps the names accepted on the command line to the
 // nemeses.
 var nemesisFactories = map[string]struct {
@@ -490,8 +760,10 @@ var nemesisFactories = map[string]struct {
 	"partition-flap": {2, true, func(t faultTargets) Nemesis {
 		return &flapNemesis{partitionNemesis: partitionNemesis{faultTargets: t, name: "partition-flap", shapes: shapesFor(t)}}
 	}},
-	"delay":      {2, true, func(t faultTargets) Nemesis { return &delayNemesis{t} }},
-	"clock-skew": {2, false, func(t faultTargets) Nemesis { return &clockSkewNemesis{t} }},
+	"delay":         {2, true, func(t faultTargets) Nemesis { return &delayNemesis{t} }},
+	"clock-skew":    {2, false, func(t faultTargets) Nemesis { return &clockSkewNemesis{t} }},
+	"restart-empty": {3, false, func(t faultTargets) Nemesis { return &emptyRestartNemesis{faultTargets: t} }},
+	"restart-stale": {3, false, func(t faultTargets) Nemesis { return &staleRestartNemesis{faultTargets: t} }},
 }
 
 // shapesFor returns the shapes of a partition that the cluster is large
