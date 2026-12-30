@@ -908,8 +908,8 @@ at 10 million keys that stopped the server for most of a second or two.
 
 ## Replication
 
-*Status: Implemented, behind the cargo feature `replication` (off by default). Membership
-change is Future.*
+*Status: Implemented, behind the cargo feature `replication` (off by default). The members
+are changed one node at a time, with the `MEMBER` commands.*
 
 A server started with `--peers` is one node of a cluster, and the shared-nothing layout
 carries over to it: **every shard is replicated on its own**, by a Raft group with one
@@ -999,10 +999,10 @@ Where the code is: `crates/replication` (the member, the log format, the policy,
 simulation), and in the server `worker/replicated.rs` (the loop), `dispatch/replicated.rs`
 (commands, time and memory rules), `walfile.rs` (log files through io_uring), `peer.rs`
 (connections), `persist/replicated.rs` and `worker/replicated/transfer.rs` (snapshots and
-their transfer), `cluster.rs` (options, `node.meta`, `INFO replication`).
+their transfer), `cluster.rs` (options, `node.meta`, `INFO replication`),
+`dispatch/replicated/members.rs` (the `MEMBER` commands).
 
-Not there: a command that changes the members (the storage, the start-up and the
-connections between nodes follow a change), reads served by followers, hot keys on a replicated node,
+Not there: reads served by followers, hot keys on a replicated node,
 `--wal-sync interval`, and any run on more than one machine.
 
 ## Observability and operations
