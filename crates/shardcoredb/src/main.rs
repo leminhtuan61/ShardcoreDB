@@ -68,6 +68,14 @@ one. A build without the 'replication' feature refuses --peers):
                                  of a node listens for the other nodes on PORT + i,
                                  on the address of --bind. Giving this option turns
                                  replication on
+      --peer-listen <ADDR>:<PORT>
+                                 Where this node listens for the other nodes, if not
+                                 where they reach it (behind a proxy, in a container
+                                 that publishes other ports, on all addresses with
+                                 0.0.0.0 or [::]): thread i listens on ADDR at
+                                 PORT + i. The others are told nothing of it, and it
+                                 can change between starts [default: the address of
+                                 --bind, at the port of this node in --peers]
       --node-id <N>              This node's id among --peers, 1 or higher
       --cluster-id <ID>          A number all nodes of one cluster share
       --data-dir <DIR>           Directory for the logs and snapshots of a replicated

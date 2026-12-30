@@ -98,6 +98,7 @@ What each option is for:
 | `--data-dir DIR` | Where the node keeps `node.meta` and, per shard, the log and the snapshot. A directory of its own for every node, used by one server at a time; created at the first start of a new cluster if it is missing |
 | `--cluster-state new\|existing` | `new` at the first start of a new cluster, on every node: the data directory is empty or missing and becomes this node's. `existing` (the default) at every other start: the directory must be the one the node had. See [Membership is fixed](#membership-is-fixed) |
 | `--bind ADDR` | The peer ports listen on this address too. The default, `127.0.0.1`, only works for nodes on one machine; for nodes on several machines give each the address its entry in `--peers` names |
+| `--peer-listen ADDR:PORT` | Where the node listens for the others, if not at its entry in `--peers`; see [below](#a-node-that-is-not-reached-where-it-listens) |
 | `--wal-sync always\|never` | When the log reaches the disk; see below. `always` is the default. `interval:MS` is read and refused |
 | `--raft-snapshot-bytes BYTES` | Bytes of log after which a shard writes a snapshot and cuts its log (default 67108864, 64 MiB). Also the size in which a shard's log file is reserved on the disk |
 | `--max-memory BYTES` | The [memory limit](configuration.md#memory-limit). **The same on every node**; see [Memory](#memory) |
@@ -107,6 +108,27 @@ What each option is for:
 answer a read from its copy of a key without asking the shard's group whether the copy is
 current. `--snapshot-dir` is refused too; a replicated node keeps its snapshots in the
 data directory.
+
+### A node that is not reached where it listens
+
+`--peers` holds one address per node: the one at which the others reach it. It is the
+same list on every node, and by default a node listens there itself, on the address of
+`--bind` at the port of its own entry. That does not fit a node behind a proxy, in a
+container that publishes its ports under other numbers, or on a machine whose address
+the others see differently. Such a node says where it listens with `--peer-listen`:
+
+```sh
+# Reached at 10.0.0.1:7000 and 7001, where something passes the connections on
+# to the ports 17000 and 17001 of the node, which listens on every address.
+shardcoredb --threads 2 --node-id 1 --cluster-id 7 --data-dir /data/n1 --peers $PEERS \
+    --peer-listen 0.0.0.0:17000
+```
+
+Thread `i` listens on that address at the port plus `i`, and nothing listens at the
+node's entry in `--peers` unless something else does. The option is local to the node:
+no other node is told the address, it is not in `node.meta`, and it may be another one
+at the next start. The node says at its start where it listens and where it is reached.
+`--peers` stays what the nodes agree on, and is still compared with `node.meta`.
 
 ### `--wal-sync`
 
