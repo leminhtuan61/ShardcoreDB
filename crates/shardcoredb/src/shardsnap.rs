@@ -10,9 +10,10 @@
 //! <data directory>/shard-<shard>/snap-<index, 16 hex digits>-<term>.scdb
 //! ```
 //!
-//! Each is a shard file of version 2
+//! Each is a shard file of version 3
 //! ([`REPLICATED_FORMAT_VERSION`](crate::snapshot::REPLICATED_FORMAT_VERSION)),
-//! named after the last log entry whose effect it contains. It is written
+//! or of version 2 if it was written before the members of a group could
+//! change, named after the last log entry whose effect it contains. It is written
 //! under a temporary name (the final name plus `.tmp`), synced, renamed, and
 //! the directory is synced: from then on the snapshot is durable, the log up
 //! to that entry is no longer needed, and the older snapshot files of the
@@ -56,8 +57,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use shardcoredb_storage::{Engine, SetCondition, SetExpiry, SetOptions};
 
 use crate::snapshot::{
-    Expiry, LastIncluded, Loaded, REPLICATED_FORMAT_VERSION, ShardLoader, SnapshotError, Step,
-    TMP_SUFFIX,
+    Expiry, LastIncluded, Loaded, REPLICATED_FORMAT_VERSION, REPLICATED_IDS_FORMAT_VERSION,
+    ShardLoader, SnapshotError, Step, TMP_SUFFIX,
 };
 
 /// How many shards of a node write a snapshot at the same time at most, so
@@ -310,7 +311,8 @@ fn load_file<S>(
             let Some(last) = loader.last_included() else {
                 return Err(format!(
                     "the file is not the snapshot of a replicated shard (it says nothing about \
-                     a log; this server reads format version {REPLICATED_FORMAT_VERSION} here)"
+                     a log; this server reads the format versions \
+                     {REPLICATED_IDS_FORMAT_VERSION} and {REPLICATED_FORMAT_VERSION} here)"
                 ));
             };
             if (last.index, last.term) != (index, term) {
@@ -537,6 +539,7 @@ mod tests {
                 term,
                 voters: vec![1, 2, 3],
                 learners: vec![9],
+                details: None,
             },
             applied_ms: APPLIED + index,
         }

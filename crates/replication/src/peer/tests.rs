@@ -128,7 +128,7 @@ fn hello_has_the_documented_layout() {
     HELLO.encode(&mut bytes);
     assert_eq!(bytes.len(), HELLO_LEN);
     assert_eq!(&bytes[0..8], b"SCDBPEER");
-    assert_eq!(bytes[8..12], 1u32.to_le_bytes());
+    assert_eq!(bytes[8..12], 2u32.to_le_bytes());
     assert_eq!(bytes[12..16], 3u32.to_le_bytes());
     assert_eq!(bytes[16..20], 8u32.to_le_bytes());
     assert_eq!(bytes[20..24], 2u32.to_le_bytes());
@@ -205,7 +205,7 @@ fn every_flipped_bit_of_a_hello_is_refused() {
 fn another_protocol_version_is_named() {
     let mut bytes = Vec::new();
     HELLO.encode(&mut bytes);
-    for version in [0u32, 2, u32::MAX] {
+    for version in [0u32, 1, 3, u32::MAX] {
         let mut body = bytes[..HELLO_BODY_LEN].to_vec();
         body[8..12].copy_from_slice(&version.to_le_bytes());
         let other = sealed_hello(body);
@@ -223,7 +223,7 @@ fn another_protocol_version_is_named() {
     }
     // Without a matching checksum it is damage, not a version.
     let mut damaged = bytes.clone();
-    damaged[8] = 2;
+    damaged[8] = 3;
     assert_eq!(Hello::decode(&damaged), Err(HandshakeError::BadChecksum));
 }
 
@@ -573,10 +573,10 @@ fn the_members_of_a_group_travel_in_a_frame_behind_the_handshake_as_it_was() {
         .unwrap();
     let mut sent = Vec::new();
     HELLO.encode(&mut sent);
-    // The handshake has the length and the version it always had: what
-    // is new is a kind of frame.
+    // The handshake has the length it always had, and says the version
+    // of the protocol that has this kind of frame.
     assert_eq!(sent.len(), 64);
-    assert_eq!(sent[8..12], 1u32.to_le_bytes());
+    assert_eq!(sent[8..12], 2u32.to_le_bytes());
     let frame = FrameWriter::begin(&mut sent, FrameKind::Members, 3);
     members.encode(&mut sent);
     frame.finish(&mut sent).unwrap();
@@ -598,8 +598,8 @@ fn the_members_of_a_group_travel_in_a_frame_behind_the_handshake_as_it_was() {
 #[test]
 fn errors_say_what_is_wrong() {
     assert_eq!(
-        HandshakeError::UnknownVersion(2).to_string(),
-        "the peer speaks protocol version 2, this server speaks version 1"
+        HandshakeError::UnknownVersion(1).to_string(),
+        "the peer speaks protocol version 1, this server speaks version 2"
     );
     assert_eq!(
         HandshakeError::ThreadOutOfRange {

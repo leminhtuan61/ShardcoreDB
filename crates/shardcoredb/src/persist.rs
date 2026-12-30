@@ -129,7 +129,7 @@ const JOB_WAL: u32 = JOBS as u32;
 
 /// The first of the jobs that read and write the snapshots which travel
 /// between the nodes of a replicated shard; see
-/// [`Shard::set_lanes`](Shard::set_lanes). They are not in the table
+/// [`Shard::add_lane`](Shard::add_lane). They are not in the table
 /// either. The low byte of the number such a request comes back with is
 /// this plus the number of the lane, and the three bytes above it are the
 /// generation of the lane's job.
