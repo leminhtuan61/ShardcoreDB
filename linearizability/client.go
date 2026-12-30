@@ -130,11 +130,64 @@ type nodeInfo struct {
 	// What the shards of the node have counted since it started, by the
 	// name of the line without `raft_`.
 	counters map[string]int64
+	// Whether the node says if it is ready, and what it says: every shard
+	// knows a leader and holds what was committed when the node started.
+	// Only a server that has the field is asked to be ready.
+	saysReady, ready bool
+	// The number of shards the node serves clients on, or -1 if it does not
+	// say.
+	served int
+	// The figures of every shard, in the order of their numbers.
+	shards []shardInfo
+}
+
+// shardInfo is what a node says about one of its shards.
+type shardInfo struct {
+	leads bool
+	// The term the shard is in, and how far its log is committed and
+	// executed.
+	term, commit, applied int64
+}
+
+// servesAll reports whether the node says that it is the one that serves
+// clients, on every shard it has if it says on how many.
+func (i nodeInfo) servesAll() bool {
+	return i.leads && (i.served < 0 || i.served == len(i.shards))
+}
+
+// leadsAll reports whether the node leads every one of its shards.
+func (i nodeInfo) leadsAll() bool {
+	for _, shard := range i.shards {
+		if !shard.leads {
+			return false
+		}
+	}
+	return i.leads && len(i.shards) > 0
+}
+
+// parseShard reads the line of one shard: `role=leader,term=3,...`.
+func parseShard(line string) shardInfo {
+	var shard shardInfo
+	for _, field := range strings.Split(line, ",") {
+		name, value, _ := strings.Cut(field, "=")
+		n, _ := strconv.ParseInt(value, 10, 64)
+		switch name {
+		case "role":
+			shard.leads = value == "leader"
+		case "term":
+			shard.term = n
+		case "commit":
+			shard.commit = n
+		case "applied":
+			shard.applied = n
+		}
+	}
+	return shard
 }
 
 // askInfo asks the node at addr what it is.
 func askInfo(addr string, timeout time.Duration) (nodeInfo, error) {
-	var info nodeInfo
+	info := nodeInfo{served: -1}
 	c, err := dial(addr, timeout)
 	if err != nil {
 		return info, err
@@ -157,7 +210,19 @@ func askInfo(addr string, timeout time.Duration) (nodeInfo, error) {
 			info.leads = value == "master"
 		case "leader_node_id":
 			info.leader, _ = strconv.Atoi(value)
+		case "ready":
+			info.saysReady, info.ready = true, value == "1"
+		case "shards_served":
+			if n, err := strconv.Atoi(value); err == nil {
+				info.served = n
+			}
 		default:
+			if number, found := strings.CutPrefix(name, "shard_"); found {
+				if n, err := strconv.Atoi(number); err == nil && n == len(info.shards) {
+					info.shards = append(info.shards, parseShard(value))
+				}
+				continue
+			}
 			if counter, found := strings.CutPrefix(name, "raft_"); found {
 				if n, err := strconv.ParseInt(value, 10, 64); err == nil {
 					if info.counters == nil {

@@ -122,10 +122,7 @@ func checkCounters(ops []Op) []string {
 // read that returns the value of a refused write shows that part of it was
 // done. Keys that are also incremented are left to the search: an INCR makes
 // a number that a SET may have been given as well.
-//
-// With `several` set, commands on several keys are not looked at: they are
-// taken to be applied in part.
-func checkRefused(ops []Op, several bool) []string {
+func checkRefused(ops []Op) []string {
 	refused := map[string]Op{}
 	incremented := map[string]bool{}
 	for _, op := range ops {
@@ -139,9 +136,6 @@ func checkRefused(ops []Op, several bool) []string {
 		case opSet, opSetNX, opSetPX:
 			refused[op.Key+"\x00"+op.Arg] = op
 		case opMSet:
-			if several {
-				continue
-			}
 			for i, key := range op.Keys {
 				refused[key+"\x00"+op.Args[i]] = op
 			}
