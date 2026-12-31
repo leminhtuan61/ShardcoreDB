@@ -3,7 +3,7 @@
 # commit, each by one command, on the commit that is checked out:
 #
 #   ./bench/verify.sh throughput   # three nodes, one replicated node, the plain server
-#   ./bench/verify.sh failover     # the leader killed, stopped and removed
+#   ./bench/verify.sh failover     # the leader killed, frozen and removed
 #   ./bench/verify.sh start        # the start of a node until ready:1
 #   ./bench/verify.sh tables       # the tables of what has been measured, as markdown
 #   ./bench/verify.sh all          # the three, then the tables
@@ -34,7 +34,7 @@
 # 6-7 on a machine of 8: cells in which it is the limit are marked in the
 # tables. A and B0 run on the cores of node 1.
 #
-# failover: bench/failover.sh with HOW = kill, stop and remove, FAILOVER_RUNS
+# failover: bench/failover.sh with HOW = kill, pause and remove, FAILOVER_RUNS
 # (20) runs each. start: bench/node-start.sh, START_RUNS (5) starts per case,
 # START_THREADS (2) threads per node.
 #
@@ -63,7 +63,7 @@ DISK_DIR="${DISK_DIR:-/var/lib/shardcoredb-data}"
 # No run reaches it: no snapshot falls into a measurement.
 SNAPSHOT_BYTES="${SNAPSHOT_BYTES:-1099511627776}"
 FAILOVER_RUNS="${FAILOVER_RUNS:-20}"
-FAILOVER_HOW="${FAILOVER_HOW:-kill stop remove}"
+FAILOVER_HOW="${FAILOVER_HOW:-kill pause remove}"
 START_RUNS="${START_RUNS:-5}"
 START_THREADS="${START_THREADS:-2}"
 

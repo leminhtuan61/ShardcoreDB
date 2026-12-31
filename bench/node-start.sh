@@ -28,7 +28,9 @@
 #   3. Snapshot: RUNS times, a fresh cluster is brought to the state of 2,
 #      and with the node stopped the two others take SNAPSHOT_PCT percent of
 #      the writes of a full log, so that every shard of the leader has cut
-#      its log twice; the node is started and timed until ready:1, and until
+#      its log twice (after one cut a shard still holds, in memory, up to
+#      64 MiB of the entries before its snapshot, and brings a node that is
+#      no further behind up to date from them); the node is started and timed until ready:1, and until
 #      it has loaded a snapshot for every shard (raft_loads_done). A start
 #      that is not sent a snapshot for every shard within START_TIMEOUT
 #      seconds ends the script.

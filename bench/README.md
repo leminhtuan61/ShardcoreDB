@@ -1168,7 +1168,8 @@ on anything but `+OK`. `LOAD_BEFORE` seconds in it takes the leader away (`HOW`:
 `kill` or `pause` of its container, or `remove`: `MEMBER REMOVE` of the leader, sent to it
 and then to the other nodes until one answers `+OK`); the failover time of a run is the gap
 between two accepted writes of the probe that ends with the first one another node
-accepts. It writes `failover.csv` and `summary.md`, with the median and the worst run.
+accepts (for `stop`, `kill` and `pause` that is the longest gap of the run, which older
+figures give). It writes `failover.csv` and `summary.md`, with the median and the worst run.
 
 [`node-start.sh`](node-start.sh) measures how long a node of three takes from the start of
 its process until `INFO replication` says `ready:1`: stopped with a log that is nearly
@@ -1184,7 +1185,7 @@ into `bench/results/verify-<commit>/` (`RUN_ID` names another directory):
 
 ```sh
 ./bench/verify.sh throughput   # plain server, one replicated node, three nodes
-./bench/verify.sh failover     # the leader killed, stopped and removed, 20 times each
+./bench/verify.sh failover     # the leader killed, frozen and removed, 20 times each
 ./bench/verify.sh start        # node-start.sh
 ./bench/verify.sh tables       # tables.md of what is there
 ./bench/verify.sh all          # the three, then the tables

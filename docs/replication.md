@@ -798,9 +798,11 @@ executed yet, further writes are answered `-TRYAGAIN` instead of being made to w
 Every shard of every node snapshots on its own, into its directory, when its log file has
 `--raft-snapshot-bytes` bytes or when `BGSAVE` or `SAVE` asks the node. Once the snapshot
 is on the disk (file synced, renamed, directory synced), the shard goes on in a new log
-file and removes the log before it and the snapshot before. So the disk and the memory a
-node needs for its logs are bounded by the setting, not by the number of writes, and a
-restart executes only the log since the last snapshot. A snapshot does not make the
+file and removes the log before it and the snapshot before. In memory it keeps the last
+entries before the snapshot, up to `--raft-snapshot-bytes` and at most 64 MiB of them, for
+a node that is a little behind. So the disk and the memory a node needs for its logs are
+bounded by the setting, not by the number of writes, and a restart executes only the log
+since the last snapshot. A snapshot does not make the
 shard's thread wait for the disk, and at most two shards of a node write one at a time.
 The details are under [A single replicated node](configuration.md#a-single-replicated-node).
 
@@ -817,7 +819,11 @@ A node that was down gets what it missed from the leader's log, up to a megabyte
 message. Until the node has answered the first of them the leader does not know where the
 node's log ends; it sends that message again when the node answers a heartbeat, but at
 most once per tick, however many heartbeats the reads of its clients make it send. If the
-leader has cut its log since, it sends the snapshot file of the shard instead, in pieces
+leader no longer holds what the node misses, it sends the snapshot file of the shard
+instead: that is so once the leader has cut its log and the node is further behind the
+snapshot than the entries the leader keeps in memory before it (with the default setting,
+a node that missed less than 64 MiB of log before the leader's last snapshot is still
+brought up to date from the log). The snapshot goes in pieces
 of 64 KiB between its other messages, read through the thread's io_uring so that the disk
 does not hold the thread up; the node gives up what it holds of the shard, loads the keys
 as the pieces come, one piece per iteration of its loop, and goes on from the snapshot
