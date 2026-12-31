@@ -406,21 +406,35 @@ recorded for every fault (`faults.tsv`), and for the time outside of the faults.
   members must agree on who they are.
 - *Every 30 seconds* a line per node goes to `samples.tsv`: resident memory, open files
   and threads (from `/proc`), the bytes and the number of its log files and snapshot files,
-  and `used_memory`; and a line to `load.tsv`: commands answered, refused and without a
-  reply, commands per second, and the median, 99th percentile and highest latency of the
-  interval. At the end each figure is judged by its trend, not by its maximum: the time
+  `used_memory`, the part of the resident memory that is not a mapped file, connections,
+  whether the node leads, and its snapshots written, sent and taken in; and a line to
+  `load.tsv`: commands answered, refused and without a reply, commands per second, the
+  median, 99th percentile and highest latency of the interval, and what it ran under: the
+  load average, how long a write of 4 KiB with an fsync to the same disk took without a
+  server (median and 99th percentile, tried every 200 ms), and the keys in use. At the end each figure is judged by its trend, not by its maximum: the time
   after the warm-up (a sixth of the run, 5 to 30 minutes) is cut in three, and a figure has
   grown if the median of the last third lies above that of the first by more than a part of
   it and a fixed allowance (25% and 24 MiB for resident memory, 25% and 16 open files, one
   thread, 50% and 64 MiB for the log files) and the line through all samples (the median of
   the slopes between any two) rises by more than that too. Of several nodes the highest
-  counts. Throughput must not fall by a fifth from the first third to the last, and the
-  99th percentile of the latency not rise to more than twice the first third and 5 ms;
-  intervals that a fault, a check or a stall touched are left out.
+  counts.
+- *Throughput and latency* follow what else the machine and its disk do, so a change alone
+  is no failure. If throughput fell by more than a fifth from the first third to the last,
+  or the 99th percentile of the latency rose to more than twice the first third and 5 ms
+  (intervals that a fault, a check or a stall touched are left out), a new cluster with the
+  same options is started beside the old one when the time of the run is over. It is filled
+  for two minutes; then the two take the same load in turns of 30 seconds, one standing
+  still while the other works, until there are 11 pairs of turns. The run fails if in the
+  middle pair the old cluster has a 99th percentile of more than one and a half times that
+  of the new one and 5 ms more, or less than two thirds of its throughput. It also fails
+  if there are fewer than five pairs, as the change is then not explained. This takes about
+  15 minutes and happens only after such a change, or always with `-soak-compare`.
 - *Every line of every server's log* must be one of those a healthy node writes under
   these faults (`soakExpected` in `soak_sample.go`). A line that is cut, by a kill in the
   middle of it or by the line a server writes to its standard output, is put together again
-  and counted.
+  and counted. A leader that gives up because it did not hear from a majority in time
+  writes a line too; it is no failure, as a machine with too much to do is enough for it,
+  and the summary says how often it happened.
 
 A failure is printed when it is found (`FAIL (time): ...`), and again in the summary. The
 exit status is 0 if nothing was found, 1 if something was, 2 if the run itself went wrong.
@@ -442,6 +456,7 @@ test it fell into gets no verdict.
 | `events.log` | Every fault, check, stall and failure with its time; also printed as the run goes |
 | `summary.txt` | The verdicts at the end |
 | `samples.tsv`, `load.tsv`, `faults.tsv` | The samples of the nodes, the load per interval, and every fault with the time until the cluster served again and the longest time without an answered write |
+| `fresh.tsv`, `fresh/` | Only after a comparison with a new cluster: the turns of both, and the files of the new one |
 | `window-<n>.jsonl` | The history of a window that is not linearizable; `-check` reads it |
 | `node-<id>/` | The log and the data directory of every node |
 
