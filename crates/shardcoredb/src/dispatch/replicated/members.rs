@@ -183,7 +183,8 @@ pub(in crate::dispatch) fn parse(request: Request<'_, '_>, out: &mut Vec<u8>) ->
     } else if is("REMOVE") {
         ("remove", 3)
     } else {
-        command::unknown_subcommand(out, "MEMBER", sub);
+        let has = "MEMBER has LIST, ADD, PROMOTE and REMOVE.";
+        command::unknown_subcommand_of(out, sub, has);
         return None;
     };
     if request.len() != args {

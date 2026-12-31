@@ -67,6 +67,10 @@ pub enum Next {
         /// The address of `--peers` is tried for the first time since the
         /// node was last connected.
         first_turn: bool,
+        /// The name the members have for the node was not found, for
+        /// this reason, which is why the address of `--peers` is dialled
+        /// alone. Said once, until the name is found.
+        unfound: Option<String>,
     },
     /// The node has no address: the name the members have for it was not
     /// found, for this reason, and there is no other. Said once, until the
@@ -198,17 +202,33 @@ impl Reach {
             .unwrap_or(0);
         let turn = (first + (passes / TURN_PASSES) as usize) % addresses.len();
         let (addr, source) = addresses[turn];
+        // The name of the members is gone and the address of `--peers` is
+        // all there is: that is said once, with the dial if there is one.
+        let unfound = match &theirs {
+            Err(error) if !seeking.said_unfound => {
+                seeking.said_unfound = true;
+                Some(error.clone())
+            }
+            _ => None,
+        };
         if now == Some(addr) {
-            return Next::Stay;
+            return unfound.map_or(Next::Stay, Next::Unfound);
         }
         let known = |old: &SocketAddr| addresses.iter().any(|(addr, _)| addr == old);
         let first_turn = source == Source::Peers && !seeking.said_peers;
         seeking.said_peers |= first_turn;
+        // Nothing says that a name points somewhere else while the name
+        // of the members is not found.
+        let moved_from = match theirs {
+            Err(_) => None,
+            Ok(_) => now.filter(|old| !known(old)),
+        };
         Next::Dial {
             addr,
             source,
-            moved_from: now.filter(|old| !known(old)),
+            moved_from,
             first_turn,
+            unfound,
         }
     }
 }
@@ -389,18 +409,24 @@ mod tests {
         for _ in 0..200 {
             match thread.pass(&member, Some(&hint)) {
                 Next::Unfound(_) => unfound += 1,
-                next @ Next::Dial { .. } => dial = Some(next),
+                Next::Dial {
+                    addr,
+                    source,
+                    moved_from,
+                    first_turn,
+                    unfound: said,
+                } => {
+                    unfound += usize::from(said.is_some());
+                    dial = Some((addr, source, moved_from, first_turn));
+                }
                 Next::Stay => {}
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(unfound <= 1, "said {unfound} times");
-        let expected = Next::Dial {
-            addr: addr("10.0.0.7:7000"),
-            source: Source::Peers,
-            moved_from: None,
-            first_turn: true,
-        };
+        // Said once: with the dial, or before it if the name of --peers
+        // was still being looked up then.
+        assert_eq!(unfound, 1, "said {unfound} times");
+        let expected = (addr("10.0.0.7:7000"), Source::Peers, None, true);
         assert_eq!(dial, Some(expected));
         assert_eq!(thread.dials[&2], addr("10.0.0.7:7000"));
 
@@ -462,6 +488,7 @@ mod tests {
             source: Source::Members,
             moved_from: None,
             first_turn: false,
+            unfound: None,
         };
         assert_eq!(thread.pass(&member, Some(&hint)), back);
     }
@@ -519,6 +546,33 @@ mod tests {
             assert!(begun.elapsed() < Duration::from_secs(10), "not found");
             pass_all(&mut threads);
         }
+    }
+
+    /// The name the members have for a node stops being found while the
+    /// node is looked for at two addresses: that is said once, whether
+    /// the dial stands at the address of `--peers` by then or goes there.
+    #[test]
+    fn a_name_of_the_members_that_is_gone_is_said_when_the_dial_stays() {
+        let table = Table::default();
+        table.set("old.example", "10.0.0.3");
+        table.set("new.example", "10.0.0.7");
+        let mut thread = Thread::new(&table, 0, SOON);
+        let (member, hint) = (peer(2, "old.example"), peer(2, "new.example"));
+        thread.until(&member, Some(&hint), "10.0.0.3:7000", 200);
+        thread.until(&member, Some(&hint), "10.0.0.7:7000", 200);
+        table.remove("old.example");
+        let mut said = Vec::new();
+        for _ in 0..200 {
+            // Until the answer for the name is old, the two take turns.
+            match thread.pass(&member, Some(&hint)) {
+                Next::Unfound(error) => said.push(error),
+                Next::Dial { unfound, .. } => said.extend(unfound),
+                Next::Stay => {}
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(said, ["no such host"]);
+        assert_eq!(thread.dials[&2], addr("10.0.0.7:7000"));
     }
 
     #[test]

@@ -906,9 +906,11 @@ fn member_failed(shard: usize, stop: Stop) -> io::Error {
     let lost = if stop.lost_entries() {
         " without having voted or answered another node since it found out. That is what a \
          data directory that was emptied or put back from a copy looks like, or one whose \
-         disk lost what was written and not synced. Such a node cannot rejoin its cluster: \
-         the nodes of a cluster are fixed, and the others count on what this one had \
-         acknowledged. Do not start it again on this directory"
+         disk lost what was written and not synced. Such a node cannot rejoin its cluster \
+         under its id, because the others count on what it had acknowledged. Do not start \
+         it again on this directory. Replace it: start a new node under an id the cluster \
+         never had with --cluster-state join, add and promote it with MEMBER ADD and MEMBER \
+         PROMOTE on the node that leads, and take this one out with MEMBER REMOVE"
     } else {
         ""
     };
@@ -1939,7 +1941,10 @@ fn follow_members(
         .collect();
     for node in gone {
         peers.remove_remote(&mut replication.links, node);
-        eprintln!("shardcoredb: shard {id}: node {node} is no longer connected to");
+        eprintln!(
+            "shardcoredb: shard {id}: node {node} is no longer a member of the shard's group: \
+             the connection to it is given up"
+        );
     }
     replication.transfers.keep(store, &others);
     replication.others = others;
@@ -1974,6 +1979,18 @@ fn say_members(id: u32, replication: &Replication, replica: &Replica) {
 /// nothing is looked up for it.
 fn seek_members(id: usize, replication: &mut Replication, table: &MemberTable) {
     if replication.left {
+        return;
+    }
+    // With every member connected there is nobody to look for, which is
+    // the rule: nothing is built for it.
+    let connected = |peers: &Peers| {
+        let reached = |node: &u64| {
+            peers.remotes().iter().any(|remote| remote.node == *node) && peers.connected(*node)
+        };
+        replication.others.iter().all(reached)
+    };
+    if replication.peers.as_ref().is_some_and(connected) {
+        replication.reach.keep(&[]);
         return;
     }
     let Replication {
@@ -2012,6 +2029,7 @@ fn seek_members(id: usize, replication: &mut Replication, table: &MemberTable) {
                 source,
                 moved_from,
                 first_turn,
+                unfound,
             } => {
                 let remote = peer::Remote {
                     node: member.id,
@@ -2022,7 +2040,16 @@ fn seek_members(id: usize, replication: &mut Replication, table: &MemberTable) {
                     Source::Members => member,
                     Source::Peers => hint.unwrap_or(member),
                 };
-                if let Some(old) = moved_from {
+                if let Some(error) = unfound {
+                    eprintln!(
+                        "shardcoredb: shard {id}: cannot find node {} at {}, where the members \
+                         of the cluster have it: {error}. It is dialled at {addr} instead, \
+                         which is {} of --peers, and the name is looked for again",
+                        member.id,
+                        member.address(),
+                        named.address()
+                    );
+                } else if let Some(old) = moved_from {
                     eprintln!(
                         "shardcoredb: shard {id}: node {} is dialled at {addr} from now on, \
                          where {} points now; it was dialled at {old}",
