@@ -430,12 +430,15 @@ var soakExpected = compileAll(
 	`shardcoredb: \d+ threads on \d+ available cores?: the threads share cores .*`,
 	`shardcoredb: shard \d+: connected to node \d+`,
 	`shardcoredb: shard \d+: the connection to node \d+ is gone \([A-Za-z]+(\(\d+\))?\)`,
-	`shardcoredb: shard \d+: node \d+ is no longer connected to`,
+	`shardcoredb: shard \d+: node \d+ is no longer a member of the shard's group: the connection to it is given up`,
 	`shardcoredb: shard \d+: its log took \S+ to open: .*`,
 	`shardcoredb: shard \d+: no snapshot, executed \d+ log entries`,
 	`shardcoredb: shard \d+: loaded \d+ keys from the snapshot at log entry \d+(, executed \d+ log entries behind it)?`,
 	`shardcoredb: shard \d+: loaded \d+ keys from a snapshot of another node that ends at log entry \d+`,
 	`shardcoredb: shard \d+: this node was removed from the shard's group`,
+	// A node that is started right after it was killed.
+	`shardcoredb: the port for clients, \S+, was still in use, as happens for a moment after a server that listened there has ended: the start waited \d+ ms and listened at try \d+`,
+	`shardcoredb: the ports for the other nodes, from \S+ on, were still in use, as happens for a moment after a server that listened there has ended: the start waited \d+ ms and listened at try \d+`,
 	// After the members have changed: a node that is started again with the
 	// --peers of its first start, a node that joins as the fourth, and a
 	// node that was removed and ends.

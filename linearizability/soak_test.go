@@ -544,6 +544,8 @@ func TestSortLines(t *testing.T) {
 			"shardcoredb: shard 1: connected to node 3",
 			"shardcoredb: shard 0: the connection to node 2 is gone (Ended)",
 			"shardcoredb: shard 0: the connection to node 2 is gone (Io(104))",
+			"shardcoredb: shard 1: node 2 is no longer a member of the shard's group: the connection to it is given up",
+			"shardcoredb: the port for clients, 127.0.0.1:6379, was still in use, as happens for a moment after a server that listened there has ended: the start waited 250 ms and listened at try 2",
 			"shardcoredb: shard 0: loaded 1203 keys from a snapshot of another node that ends at log entry 88213",
 			"shardcoredb: shard 0: loaded 12 keys from the snapshot at log entry 400, executed 31 log entries behind it",
 			"shardcoredb: event loop failed: node 2 is no longer a member of cluster 1: it was removed (members: 1, 3, 4). The server stops; its data directory is of no further use",
