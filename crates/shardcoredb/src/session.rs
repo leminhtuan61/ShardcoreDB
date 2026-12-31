@@ -32,6 +32,9 @@ pub enum Flow {
     Continue,
     /// Stop: keep the rest of the input, unparsed, for a later call.
     Stop,
+    /// Stop like [`Stop`](Self::Stop), and keep this request too: the
+    /// later call begins with it.
+    Again,
 }
 
 /// What [`Session::feed_ahead`] passes to its caller.
@@ -257,10 +260,10 @@ fn drain<const AHEAD: bool>(
         match parsed {
             Parsed::Request(request) => {
                 let end = pos + request.consumed();
-                let flow = handle(Input::Request(request, &buf[pos..end]));
-                pos = end;
-                if flow == Flow::Stop {
-                    return Ok((pos, 0));
+                match handle(Input::Request(request, &buf[pos..end])) {
+                    Flow::Continue => pos = end,
+                    Flow::Stop => return Ok((end, 0)),
+                    Flow::Again => return Ok((pos, 0)),
                 }
             }
             Parsed::Incomplete { at_least } => return Ok((pos, at_least)),
@@ -526,6 +529,35 @@ mod tests {
             .unwrap();
         assert_eq!(seen, [b"a", b"b", b"c", b"d", b"e"]);
         assert_eq!(session.buffered(), 0);
+    }
+
+    #[test]
+    fn a_request_can_be_kept_and_handled_again() {
+        let input = b"PING a\r\nPING b\r\nPING c\r\n";
+        for chunk_size in [1, 5, input.len()] {
+            let mut session = Session::new();
+            let mut parser = Parser::new();
+            let mut seen = Vec::new();
+            let mut again = 0;
+            let mut feed = |session: &mut Session, data: &[u8]| {
+                let result = session.feed(data, &mut parser, |request, _| {
+                    seen.extend_from_slice(request.get(1).unwrap());
+                    if seen.ends_with(b"b") && again < 2 {
+                        again += 1;
+                        return Flow::Again;
+                    }
+                    Flow::Continue
+                });
+                result.unwrap();
+            };
+            for chunk in input.chunks(chunk_size) {
+                feed(&mut session, chunk);
+            }
+            while session.buffered() > 0 {
+                feed(&mut session, b"");
+            }
+            assert_eq!(seen, b"abbbc", "chunks of {chunk_size}");
+        }
     }
 
     #[test]

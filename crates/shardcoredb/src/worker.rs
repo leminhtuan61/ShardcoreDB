@@ -501,6 +501,8 @@ struct Conn {
     /// from the socket nor parsed until it has drained. Input that arrives
     /// anyway is held in `session`.
     paused: bool,
+    /// The pause is counted in `INFO` (`clients_paused_for_output`).
+    counted: bool,
     /// The peer has closed its sending side. Seen while paused; the
     /// requests held are still to be answered.
     eof: bool,
@@ -538,6 +540,7 @@ impl Conn {
             recv_armed: false,
             recv_cancelling: false,
             paused: false,
+            counted: false,
             eof: false,
             closing: false,
             dead: false,
@@ -575,7 +578,14 @@ impl Conn {
     fn set_paused(&mut self, paused: bool, state: &ServerState) {
         if self.paused != paused {
             self.paused = paused;
-            state.client_paused(paused);
+            // One that only waits for the replies to its earlier commands
+            // is not reported as paused for its output.
+            if paused {
+                self.counted = !self.replies.waits_for_replies();
+            }
+            if self.counted {
+                state.client_paused(paused);
+            }
         }
     }
 
@@ -648,7 +658,11 @@ impl Conn {
                 // Beyond the hard limit the connection is about to be closed
                 // (by `advance`): no point in taking more of its requests.
                 if limits.is_over(replies, unsent) || limits.is_exceeded(replies, unsent) {
-                    Flow::Stop
+                    if replies.take_again() {
+                        Flow::Again
+                    } else {
+                        Flow::Stop
+                    }
                 } else {
                     Flow::Continue
                 }
