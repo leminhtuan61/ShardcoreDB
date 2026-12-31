@@ -308,6 +308,21 @@ export SHARDCOREDB_THREADS="${SHARDCOREDB_THREADS:-$SERVER_NCPU}"
 # checkout, for a before/after comparison in one invocation.
 SHARDCOREDB_BASE_REF="${SHARDCOREDB_BASE_REF:-main}"
 SHARDCOREDB_BASE_COMMIT=""
+# shardcoredb-base2, shardcoredb-base3: two more builds of other commits, so
+# that one invocation can interleave up to four builds of the server. They
+# have no default commit.
+SHARDCOREDB_BASE2_REF="${SHARDCOREDB_BASE2_REF:-}"
+SHARDCOREDB_BASE3_REF="${SHARDCOREDB_BASE3_REF:-}"
+SHARDCOREDB_BASE2_COMMIT=""
+SHARDCOREDB_BASE3_COMMIT=""
+case " $TARGETS " in
+  *" shardcoredb-base2 "*)
+    [ -n "$SHARDCOREDB_BASE2_REF" ] || die "the target shardcoredb-base2 needs SHARDCOREDB_BASE2_REF, the commit to build" ;;
+esac
+case " $TARGETS " in
+  *" shardcoredb-base3 "*)
+    [ -n "$SHARDCOREDB_BASE3_REF" ] || die "the target shardcoredb-base3 needs SHARDCOREDB_BASE3_REF, the commit to build" ;;
+esac
 # shardcoredb-features: the checkout built with these cargo features (comma
 # separated), next to the default build of the `shardcoredb` target.
 export SHARDCOREDB_FEATURES="${SHARDCOREDB_FEATURES:-}"
@@ -421,7 +436,7 @@ port_of() {
     valkey) echo 7380 ;;
     dragonfly) echo 7381 ;;
     redis-1t) echo 7382 ;;
-    shardcoredb|shardcoredb-base|shardcoredb-features) echo 7383 ;;
+    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features) echo 7383 ;;
     kevy) echo 7384 ;;
     shardcoredb-2) echo 7385 ;;   # nodes 2 and 3 of a ShardcoreDB cluster
     shardcoredb-3) echo 7386 ;;
@@ -457,7 +472,7 @@ threads_of() {
     valkey-io[0-9]*) echo "${1#valkey-io}" ;;
     valkey-cluster) echo "$SERVER_NCPU" ;;
     dragonfly) echo "$DRAGONFLY_THREADS" ;;
-    shardcoredb|shardcoredb-base|shardcoredb-features) echo "$SHARDCOREDB_THREADS" ;;
+    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features) echo "$SHARDCOREDB_THREADS" ;;
     kevy) echo "$KEVY_THREADS" ;;
   esac
 }
@@ -1316,6 +1331,12 @@ write_env() {
     if [ -n "$SHARDCOREDB_BASE_COMMIT" ]; then
       echo "shardcoredb-base: ref=$SHARDCOREDB_BASE_REF commit=$SHARDCOREDB_BASE_COMMIT"
     fi
+    if [ -n "$SHARDCOREDB_BASE2_COMMIT" ]; then
+      echo "shardcoredb-base2: ref=$SHARDCOREDB_BASE2_REF commit=$SHARDCOREDB_BASE2_COMMIT"
+    fi
+    if [ -n "$SHARDCOREDB_BASE3_COMMIT" ]; then
+      echo "shardcoredb-base3: ref=$SHARDCOREDB_BASE3_REF commit=$SHARDCOREDB_BASE3_COMMIT"
+    fi
     case " $TARGETS " in
       *" shardcoredb-features "*) echo "shardcoredb-features: features=$SHARDCOREDB_FEATURES" ;;
     esac
@@ -1481,6 +1502,22 @@ case " $SERVICES " in
     export SHARDCOREDB_BASE_CONTEXT="${base#* }"
     log "shardcoredb-base: $SHARDCOREDB_BASE_REF = $SHARDCOREDB_BASE_COMMIT" ;;
 esac
+case " $SERVICES " in
+  *" shardcoredb-base2 "*)
+    base="$("$BENCH_DIR/base_source.sh" "$SHARDCOREDB_BASE2_REF" "$BENCH_DIR/results/base-src")" \
+      || die "cannot prepare shardcoredb-base2 from '$SHARDCOREDB_BASE2_REF'"
+    SHARDCOREDB_BASE2_COMMIT="${base%% *}"
+    export SHARDCOREDB_BASE2_CONTEXT="${base#* }"
+    log "shardcoredb-base2: $SHARDCOREDB_BASE2_REF = $SHARDCOREDB_BASE2_COMMIT" ;;
+esac
+case " $SERVICES " in
+  *" shardcoredb-base3 "*)
+    base="$("$BENCH_DIR/base_source.sh" "$SHARDCOREDB_BASE3_REF" "$BENCH_DIR/results/base-src")" \
+      || die "cannot prepare shardcoredb-base3 from '$SHARDCOREDB_BASE3_REF'"
+    SHARDCOREDB_BASE3_COMMIT="${base%% *}"
+    export SHARDCOREDB_BASE3_CONTEXT="${base#* }"
+    log "shardcoredb-base3: $SHARDCOREDB_BASE3_REF = $SHARDCOREDB_BASE3_COMMIT" ;;
+esac
 # shellcheck disable=SC2086
 scompose build $SERVICES >&2 || die "failed to build target images"
 # The binary in each ShardcoreDB image, so that env.txt says what was measured
@@ -1488,7 +1525,7 @@ scompose build $SERVICES >&2 || die "failed to build target images"
 SHARDCOREDB_BINARIES=""
 for service in $SERVICES; do
   case "$service" in
-    shardcoredb|shardcoredb-base|shardcoredb-features)
+    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features)
       sum="$(sdocker run --rm --entrypoint sha256sum "scbench-$service:local" /usr/local/bin/shardcoredb </dev/null 2>/dev/null)" \
         || die "cannot read the server binary of $service"
       SHARDCOREDB_BINARIES="$SHARDCOREDB_BINARIES $service=${sum%% *}" ;;
