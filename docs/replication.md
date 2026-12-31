@@ -289,7 +289,7 @@ process id in it).
 | Peer port ranges that overlap | `--peers: '1=127.0.0.1:7000' and '2=127.0.0.1:7001' are on the same host and, with 2 threads, their port ranges 7000 to 7001 and 7001 to 7002 overlap` (1) |
 | The client port inside a peer port range | `--port 7020 is one of the ports 7020 to 7021 that '3=127.0.0.1:7020' of --peers takes with 2 threads` (1) |
 | A peer port that is taken | `thread 1 cannot listen for the other nodes on 127.0.0.1:7001: Address already in use (os error 98)` (1) |
-| A host name in `--peers` that does not resolve, at the first start (`new` or `join`) | `cannot find the other nodes of --peers: node 2 at db2.example:7000: ...` (1). A later start is not refused for a name: see [Members](#members) |
+| A host name in `--peers` that does not resolve, at the first start (`new` or `join`) | `cannot find the other nodes of --peers: node 2 at db2.example:7000: ...` (1). A later start is not refused for a name: see [What carries a change](#what-carries-a-change) |
 | A log damaged where it had been synced | `cannot open shard 0 from its log: /data/n3/shard-0/wal-....log at offset 200: the checksum of a record does not match. The server does not start with a shard it cannot restore completely, and it does not repair one: an operator has to look at the files of the shard before this node can start` (1) |
 
 A node whose `--peers` names it alone has no other node that counts on it and starts on an
