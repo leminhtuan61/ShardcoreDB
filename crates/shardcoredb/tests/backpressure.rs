@@ -496,35 +496,118 @@ fn the_hard_limit_closes_a_client_that_does_not_read() {
     // One line in the log for each connection that was closed.
     let logged = std::fs::read_to_string(&log).unwrap();
     let _ = std::fs::remove_file(&log);
-    let lines: Vec<&str> = logged
-        .lines()
-        .filter(|line| line.contains("--output-buffer-hard-limit"))
-        .collect();
-    assert_eq!(lines.len(), WAVES * CLIENTS, "{logged}");
     assert!(
-        lines[0].starts_with("shardcoredb: closing the connection from 127.0.0.1:"),
+        logged.contains("shardcoredb: closing the connection from 127.0.0.1:"),
         "{logged}"
     );
-    // The line says how much the connection held when it was given up.
-    // On a replicated node one turn of the log lets all the commands run
-    // that a connection has sent, 85 MiB of replies here, so the limit is
-    // looked at after every result there: the connection holds the limit
-    // and one result more at most, of which the longest is the reply to
-    // the `MGET`. A server that is not replicated looks once per
-    // iteration, after it has taken what the other threads sent back,
-    // and what that can come to is not bounded here.
-    for line in &lines {
-        let held: u64 = line
-            .split(": ")
-            .nth(2)
-            .and_then(|rest| rest.split(' ').next())
-            .and_then(|bytes| bytes.parse().ok())
-            .unwrap_or_else(|| panic!("no number of bytes in {line}"));
-        assert!(held > HARD_LIMIT, "{line}");
-        if replicated() {
-            let most = HARD_LIMIT + round("over:0:0", 0).1.len() as u64;
-            assert!(held <= most, "{line}");
+    let held = held_when_closed(&logged);
+    assert_eq!(held.len(), WAVES * CLIENTS, "{logged}");
+    // The limit is looked at after every reply and after every result of
+    // another thread, so a connection holds the limit and one reply more
+    // at most, however many results one iteration brings; the longest
+    // reply here is the one to the `MGET`.
+    let longest = (format!("*{BIG_KEYS}\r\n").len() + BIG_KEYS * bulk(&big_value(0)).len()) as u64;
+    for held in held {
+        assert!(
+            held > HARD_LIMIT && held <= HARD_LIMIT + longest,
+            "a connection held {held} bytes"
+        );
+    }
+}
+
+/// What each connection held when it was given up for the hard limit, in
+/// bytes: the server logs a line for each that says so.
+fn held_when_closed(logged: &str) -> Vec<u64> {
+    let held: Vec<u64> = logged
+        .lines()
+        .filter(|line| line.contains("--output-buffer-hard-limit"))
+        .map(|line| {
+            line.split(": ")
+                .nth(2)
+                .and_then(|rest| rest.split(' ').next())
+                .and_then(|bytes| bytes.parse().ok())
+                .unwrap_or_else(|| panic!("no number of bytes in {line}"))
+        })
+        .collect();
+    eprintln!("hard limit: connections were closed holding {held:?} bytes");
+    held
+}
+
+/// Requests that have all arrived before the server looks at the first of
+/// them, more than a megabyte in dozens of receive buffers: the hard limit
+/// is reached within the first buffer, and none of the others may add a
+/// reply. With one thread every reply is made on the spot; with four,
+/// three in four are results of other threads, which come back together.
+#[test]
+fn the_hard_limit_holds_for_requests_that_arrived_together() {
+    const HARD_LIMIT: u64 = 4 * MIB;
+    const KEYS: usize = 16;
+    const VALUE: usize = 256 * 1024;
+    // About 10 GiB of replies, had they been made. A replicated node makes
+    // them all, also those of a connection it has given up, so it is sent
+    // a tenth, which still fills several receive buffers.
+    let requests = if replicated() { 4_000 } else { 40_000 };
+
+    for threads in ["1", "4"] {
+        let log = std::env::temp_dir().join(format!(
+            "scdb-hard-limit-together-{threads}-{}.log",
+            std::process::id()
+        ));
+        let hard_limit = HARD_LIMIT.to_string();
+        let args = [
+            "--threads",
+            threads,
+            "--output-buffer-limit",
+            "0",
+            "--output-buffer-hard-limit",
+            &hard_limit,
+        ];
+        let Some(server) = Server::start_logging_to(&args, &log) else {
+            return;
+        };
+        let mut control = server.connect();
+        let key = |i: usize| format!("large:{i}").into_bytes();
+        for i in 0..KEYS {
+            let value = vec![b'a' + i as u8; VALUE];
+            roundtrip(&mut control, &[b"SET", &key(i), &value], b"+OK\r\n");
         }
+        let pipeline: Vec<u8> = (0..requests)
+            .flat_map(|i| request(&[b"GET", &key(i % KEYS)]))
+            .collect();
+
+        let mut stream = server.connect();
+        // The connection is accepted before the server stands still.
+        roundtrip(&mut stream, &[b"GET", b"missing"], b"$-1\r\n");
+        server.stand_still();
+        let client = thread::spawn(move || {
+            // Fails if the server closes the connection first.
+            let _ = stream.write_all(&pipeline);
+            stream
+        });
+        // As much as the socket buffers take is waiting for the server.
+        thread::sleep(Duration::from_millis(300));
+        server.signal(libc::SIGCONT);
+        wait_for(
+            &mut control,
+            "stats",
+            "client_output_buffer_limit_disconnections",
+            1,
+        );
+        let read = drain_until_closed(client.join().unwrap());
+        assert!(read < requests * VALUE, "all the replies were delivered");
+        wait_for(&mut control, "clients", "connected_clients", 1);
+        roundtrip(&mut control, &[b"GET", b"missing"], b"$-1\r\n");
+
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_file(&log);
+        let held = held_when_closed(&logged);
+        assert_eq!(held.len(), 1, "{logged}");
+        let longest = bulk(&vec![0; VALUE]).len() as u64;
+        assert!(
+            held[0] > HARD_LIMIT && held[0] <= HARD_LIMIT + longest,
+            "with {threads} threads the connection held {} bytes",
+            held[0]
+        );
     }
 }
 
