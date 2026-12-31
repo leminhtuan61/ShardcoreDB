@@ -72,7 +72,7 @@ component is in
 | Idempotency keys or fixed-window rate limits | Yes: `SET ... NX PX`, and `INCR` with `PEXPIRE ... NX` ([patterns](docs/commands.md#usage-patterns)) |
 | Short locks | Partly: `SET ... NX PX` and `DEL` work; releasing a lock only if the token still matches needs a compare-and-delete command, which does not exist yet |
 | Hashes, lists, sets, sorted sets, streams, transactions or scripting | No: strings only |
-| Data that survives a crash | No: data is durable only up to the last snapshot, and snapshots are taken only on request. A [replicated cluster](docs/replication.md) of three nodes keeps every answered write through the loss of one node, but it is experimental: fixed membership, run on one machine only, never tested against power loss. Do not use ShardcoreDB as a system of record |
+| Data that survives a crash | No: data is durable only up to the last snapshot, and snapshots are taken only on request. A [replicated cluster](docs/replication.md) of three nodes keeps every answered write through the loss of one node, but it is experimental: run on one machine only, never tested against power loss. Do not use ShardcoreDB as a system of record |
 | Authentication, TLS, or a server on an untrusted network | No: neither exists. The server listens on `127.0.0.1` by default |
 | To run it on macOS or a kernel older than 6.0 | Only inside the [development container](docker/dev/README.md) |
 
@@ -123,10 +123,12 @@ write is answered once a majority of the nodes has its log entry, one
 node serves clients at a time, each shard snapshots on its own to cut
 its log short, and a restart restores the shards from their snapshots
 and logs. A node that is too far behind for the logs of the others is
-sent a snapshot. With `--peers` naming the server alone it is a cluster
-of one. The default build does not include the replication crate
-(`--features replication` adds it). How to start three nodes, what a
-client has to do to follow the leader, what the cluster guarantees and
+sent a snapshot. Nodes are added, given a vote and removed one at a
+time with the `MEMBER` commands. With `--peers` naming the server alone
+it is a cluster of one. The default build does not include the replication crate
+(`--features replication` adds it). How to start three nodes, how to
+change them, what a client has to do to follow the leader, what the
+cluster guarantees and
 what has not been verified are in
 [docs/replication.md](docs/replication.md).
 
@@ -489,6 +491,7 @@ in request order. Anything not in this table is answered with an
 | Expiry | `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, each with `NX` `XX` `GT` `LT`; `TTL`, `PTTL`, `PERSIST` |
 | Counters | `INCR`, `INCRBY`, `DECR`, `DECRBY` |
 | Server | `PING`, `DBSIZE`, `INFO`, `BGSAVE`, `SAVE`, `LASTSAVE` |
+| Members of a replicated cluster | `MEMBER LIST`, `MEMBER ADD`, `MEMBER PROMOTE`, `MEMBER REMOVE`, on a node started with `--peers` (feature `replication`) |
 | Handshake | `HELLO` (RESP2 only), `COMMAND` and its subcommands as stubs, `CLIENT SETINFO`, `CLIENT SETNAME` |
 | Diagnostics | `DEBUG CORE`, `DEBUG SHARD key` |
 
@@ -600,7 +603,7 @@ them. The ones that matter most:
   nothing is written to disk. With it, writes made after the last
   snapshot are lost when the server stops: there is no automatic save
   and no append-only log. Replication exists only behind a cargo
-  feature, with fixed membership and limits of its own
+  feature, with limits of its own
   ([docs/replication.md](docs/replication.md)).
 - **Strings only, RESP2 only.** No other data types, no `MULTI` /
   `EXEC`, no Lua scripting, no RESP3, no eviction, no cluster mode.
@@ -648,7 +651,7 @@ a configuration file, graceful shutdown and merging of emptied index
 segments. Directions after that — cluster mode, eviction, more data
 types, transactions, RESP3, TLS and ACLs, tiering — are designs, not
 commitments, and none of them is started. Replication is started: it
-runs behind the `replication` feature, without membership change.
+runs behind the `replication` feature, and has only run on one machine.
 [docs/roadmap.md](docs/roadmap.md) has the status of every
 component and the design direction for each of these.
 

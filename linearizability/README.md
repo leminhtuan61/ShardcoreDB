@@ -298,9 +298,7 @@ make -C linearizability campaign-linux CAMPAIGN_ARGS="-mix clock-skew"   # in th
 | `membership-partition` | `membership`, `partition`, `partition-leader` |
 | `membership-snapshot` | `membership`, `kill`, `partition-isolate`, with faults of 2 s and `--raft-snapshot-bytes 16384`: the log of every shard is cut all the time, so a node that is added cannot be caught up from the logs and is sent a snapshot |
 
-The four `membership` mixes need a server that has the `MEMBER` commands and
-`--cluster-state join`, which the server does not have yet. They are not part of `all`
-nor of the short campaign.
+The four `membership` mixes are not part of `all` nor of the short campaign.
 
 Any other value is taken as a list of nemeses. Run number *n* has the *n*-th of `-threads`
 (default `1,2,4`) and the *n*-th of `-workloads` (default
@@ -471,8 +469,8 @@ blanks.
   nodes caught up by a snapshot instead of the logs of the others.
 - One fault at a time, except that a stepped clock stays stepped, and that a command of
   `membership` can be under way while a node is ended, stopped or cut off.
-- The `membership` mixes have not run against the real server: it does not have the
-  commands yet. What is tested so far is the test program, against its stand-in. One
+- Against the real server the `membership` mixes have passed twelve runs of 20 seconds,
+  three per mix, and no campaign. One
   member changes at a time, a cluster of three moves between two and four voters, and at
   most one node is a learner. Whether a removed node voted or was counted after its
   removal is not observed directly, only through the history.
