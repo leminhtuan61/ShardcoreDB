@@ -200,6 +200,12 @@ pub struct ServerState {
     overflow_closed: AtomicU64,
     /// What the server does with commands on keys of several shards.
     multi_key: crate::dispatch::MultiKey,
+    /// Shards whose snapshot has more waiting for the disk than it may: no
+    /// thread takes a write from a client while there is one.
+    shards_behind: AtomicU32,
+    /// How often a connection was held back with a write for that reason,
+    /// since the server started.
+    write_holds: AtomicU64,
     /// How the threads' io_uring instances run their completion work; set
     /// by the threads when they create their rings.
     task_run: OnceLock<&'static str>,
@@ -252,6 +258,8 @@ impl ServerState {
             last_keys: AtomicU64::new(0),
             clients: AtomicU64::new(0),
             paused_clients: AtomicU64::new(0),
+            shards_behind: AtomicU32::new(0),
+            write_holds: AtomicU64::new(0),
             overflow_closed: AtomicU64::new(0),
             multi_key: crate::dispatch::MultiKey::DEFAULT,
             task_run: OnceLock::new(),
@@ -377,6 +385,28 @@ impl ServerState {
         } else {
             self.paused_clients.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    /// The snapshot of one more shard (`true`), or of one less (`false`),
+    /// has more waiting for the disk than it may.
+    pub fn shard_behind(&self, behind: bool) {
+        if behind {
+            self.shards_behind.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.shards_behind.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `true` while the snapshot of some shard has more waiting for the
+    /// disk than it may.
+    pub fn any_shard_behind(&self) -> bool {
+        self.shards_behind.load(Ordering::Relaxed) > 0
+    }
+
+    /// Counts a connection held back with a write until the disk has
+    /// caught up with a snapshot.
+    pub fn write_held(&self) {
+        self.write_holds.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts a connection closed for exceeding the hard limit of the
@@ -518,7 +548,8 @@ impl ServerState {
              aof_enabled:0\r\n\
              snapshot_enabled:{}\r\n\
              snapshot_generation:{}\r\n\
-             snapshot_last_keys:{}\r\n",
+             snapshot_last_keys:{}\r\n\
+             snapshot_write_holds:{}\r\n",
             u8::from(saving),
             self.last_save_s(),
             if self.last_ok.load(Ordering::SeqCst) {
@@ -529,6 +560,7 @@ impl ServerState {
             u8::from(self.snapshots),
             self.committed_generation.load(Ordering::SeqCst),
             self.last_keys.load(Ordering::SeqCst),
+            self.write_holds.load(Ordering::Relaxed),
         );
         if let Some(shards) = &self.shard_snapshots {
             let _ = write!(

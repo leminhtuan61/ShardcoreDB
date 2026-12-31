@@ -68,17 +68,39 @@
 //! So the memory a snapshot needs is what the writes copied while the disk
 //! was busy, plus about two buffers. (What follows is a shard of a server
 //! that stands alone; the thread of a replicated shard never waits, see
-//! [`replicated`].) Only if writes copy keys faster than
-//! the disk takes them for long enough that the queued and buffered bytes
+//! [`replicated`].) If writes copy keys faster than
+//! the disk takes them for long enough that the queued blocks
 //! exceed the *backlog limit* (a 32nd of the store's memory when the
-//! snapshot began, and at least [`MIN_BACKLOG`]) does an operation wait,
-//! right there, for queued writes to complete: rather than let a burst of
-//! writes make the memory grow without limit, the writers are slowed down
-//! to the speed of the disk. The wait is on the io_uring, so completions
-//! for connections that arrive in the meantime are kept for the event loop,
-//! but nothing else is served by this thread while it lasts. `INFO
-//! persistence` counts these waits (`snapshot_backpressure_waits`) and the
-//! keys copied ahead of a change (`snapshot_copied_keys`).
+//! snapshot began, and at least [`MIN_BACKLOG`]), the writers are slowed
+//! down to the speed of the disk, rather than let a burst of writes make
+//! the memory grow without limit:
+//!
+//! * **No write is taken from a client** while the backlog is over the
+//!   limit ([`Shard::behind_disk`]). The event loop stops in front of the
+//!   next write of a connection, on whatever thread that is, and goes on
+//!   there when the disk has caught up. The replies to what the connection
+//!   has sent before go out, and reads and all other connections are
+//!   served: a disk that is slow, or takes nothing at all, holds back
+//!   writes and nothing else.
+//! * **Nothing is taken from other threads** when the backlog is halfway
+//!   to twice the limit ([`Shard::near_last_resort`]). What they had handed
+//!   over before they knew can bring it there.
+//! * **As a last resort an operation waits**, right there, when the backlog
+//!   is over twice the limit: a single command that changes megabytes of
+//!   keys, say. The wait is on the io_uring, so completions for connections
+//!   that arrive in the meantime are kept for the event loop, but nothing
+//!   else is served by this thread while it lasts, and the replies of the
+//!   iteration it is in are not sent before it ends.
+//!
+//! The blocks that the walk fills count for the first of these limits, but
+//! not for the other two: with large values a single one, which holds a
+//! whole segment of the index, is over the limit. Then writes wait until it
+//! is written, and everything else goes on.
+//!
+//! `INFO persistence` counts how often a connection was held back
+//! (`snapshot_write_holds`), the waits of the last resort
+//! (`snapshot_backpressure_waits`) and the keys copied ahead of a change
+//! (`snapshot_copied_keys`).
 //!
 //! # A shard that snapshots on its own
 //!
@@ -169,6 +191,10 @@ const MIN_BACKLOG: usize = 8 << 20;
 /// The backlog limit is the store's memory divided by this.
 const BACKLOG_FRACTION: usize = 32;
 
+/// An operation waits in place for the disk only when the queued blocks
+/// exceed this many times the backlog limit.
+const LAST_RESORT: usize = 2;
+
 /// A thread busy with clients gives the walk of a snapshot at most one
 /// `WALK_SHARE_INV`th of its time: 2.5%.
 const WALK_SHARE_INV: u32 = 40;
@@ -240,11 +266,32 @@ struct Saving {
     walk_time: Duration,
     /// Memory held by the blocks queued or being written.
     queued: usize,
-    /// Queued and buffered bytes beyond which operations wait for the disk.
+    /// Queued bytes beyond which no write is taken from a client, and,
+    /// [`LAST_RESORT`] times over, an operation waits for the disk (see
+    /// [`walk_room`](Self::walk_room)).
     backlog_limit: usize,
+    /// The walk has added to the engine's buffer since it was last queued.
+    walk_in_buffer: bool,
+    /// Memory of the largest block so far that the walk had a part in.
+    walk_block: usize,
 }
 
 impl Saving {
+    /// What the walk itself can have waiting for the disk: one block in
+    /// flight and one behind it, since it does not go on before that one
+    /// has its turn. A block holds a whole segment of the index, which is
+    /// more than the backlog limit if the values are large. The thread must
+    /// not stop for that: there would be nothing it could do about it, and
+    /// even a read would wait for the disk.
+    fn walk_room(&self) -> usize {
+        2 * self.walk_block
+    }
+
+    /// Queued bytes beyond which an operation waits for the disk.
+    fn last_resort(&self) -> usize {
+        LAST_RESORT * self.backlog_limit + self.walk_room()
+    }
+
     /// How long the walk has to wait before it may take more of a busy
     /// thread's time, at `now`; zero if it may go on now.
     fn walk_delay(&self, now: Instant) -> Duration {
@@ -554,6 +601,9 @@ impl Shard {
         }
         saving.len += buffer.len() as u64;
         saving.unsynced += buffer.len();
+        if mem::take(&mut saving.walk_in_buffer) {
+            saving.walk_block = saving.walk_block.max(buffer.capacity());
+        }
         if !buffer.is_empty() {
             saving.queued += buffer.capacity();
             job.steps.push_back(Step::Write(buffer));
@@ -638,13 +688,42 @@ impl Shard {
             && self
                 .saving
                 .as_ref()
-                .is_some_and(|saving| saving.queued > saving.backlog_limit)
+                .is_some_and(|saving| saving.queued > saving.last_resort())
         {
             self.wait_for_disk();
         }
     }
 
-    /// Waits until the queued blocks are back under the backlog limit, or
+    /// `true` while the snapshot of a shard that stands alone has more
+    /// blocks waiting for the disk than the backlog limit: no write is to
+    /// be taken from a client. Reads, and everything else, go on.
+    #[inline]
+    pub fn behind_disk(&self) -> bool {
+        self.saving
+            .as_ref()
+            .is_some_and(|saving| self.waiting_exceeds(saving, saving.backlog_limit))
+    }
+
+    /// `true` when, in spite of that, so much is waiting that the next
+    /// writes could have to wait in place: halfway from the backlog limit
+    /// to the last resort. Nothing is to be taken from other threads, whose
+    /// requests cannot be looked at one by one.
+    #[inline]
+    pub fn near_last_resort(&self) -> bool {
+        self.saving.as_ref().is_some_and(|saving| {
+            let halfway = (1 + LAST_RESORT) * saving.backlog_limit / 2;
+            self.waiting_exceeds(saving, halfway + saving.walk_room())
+        })
+    }
+
+    /// `false` for a replicated shard, whose owner looks after that itself
+    /// ([`snapshot_backlog`](Self::snapshot_backlog)), and once the file
+    /// has failed: then nothing waits for the disk any more.
+    fn waiting_exceeds(&self, saving: &Saving, limit: usize) -> bool {
+        saving.queued > limit && self.own.is_none() && self.jobs[JOB_SHARD].error.is_none()
+    }
+
+    /// Waits until the queued blocks are back under the last resort, or
     /// the file has failed.
     #[cold]
     fn wait_for_disk(&mut self) {
@@ -657,7 +736,7 @@ impl Shard {
             match &self.saving {
                 Some(saving)
                     if self.jobs[JOB_SHARD].error.is_none()
-                        && saving.queued > saving.backlog_limit => {}
+                        && saving.queued > saving.last_resort() => {}
                 _ => return,
             }
             self.start_next(JOB_SHARD);
@@ -836,6 +915,7 @@ impl Shard {
                     let now = Instant::now();
                     if self.idle || saving.walk_delay(now).is_zero() {
                         let progress = self.engine.snapshot_step(STEP_SLOTS);
+                        saving.walk_in_buffer = true;
                         if !self.idle {
                             saving.walk_time += now.elapsed();
                         }
@@ -1002,6 +1082,8 @@ impl Shard {
             walk_time: Duration::ZERO,
             queued: 0,
             backlog_limit: (self.engine.memory_usage().total() / BACKLOG_FRACTION).max(MIN_BACKLOG),
+            walk_in_buffer: false,
+            walk_block: 0,
         });
     }
 
@@ -1161,7 +1243,7 @@ impl ShardStore for Shard {
     }
 
     fn sweep(&mut self, budget: usize, now_ms: u64) -> Sweep {
-        if self.own_backlog_over() {
+        if self.own_backlog_over() || self.behind_disk() {
             // Removing a key copies it for the snapshot first.
             return Sweep::default();
         }
@@ -1207,7 +1289,7 @@ impl ServerStore for Shard {
     }
 
     fn clean(&mut self, budget: usize, now_ms: u64) -> bool {
-        if self.own_backlog_over() {
+        if self.own_backlog_over() || self.behind_disk() {
             return false;
         }
         self.relieve();

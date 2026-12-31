@@ -8,9 +8,11 @@
 
 mod common;
 
+use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -762,6 +764,12 @@ fn killed_while_saving_the_previous_snapshot_still_loads() {
 /// pile up to the backlog limit, and only then do the writes wait for the
 /// disk: the memory stays bounded. None of the writes leaks
 /// into the snapshot.
+///
+/// How long all of it takes is up to the disk. A single reply is not: while
+/// the writes wait, the watcher is served, and the writer gets the replies
+/// to what has been executed after every block the disk takes, not after
+/// all of them. So the time limit of the clients is one for a server that
+/// makes no progress.
 #[test]
 fn heavy_writes_during_a_snapshot_copy_one_key_each() {
     const KEYS: usize = 120_000;
@@ -823,6 +831,10 @@ fn heavy_writes_during_a_snapshot_copy_one_key_each() {
         .info("persistence", "snapshot_backpressure_waits")
         .parse()
         .unwrap();
+    let holds = client.info("persistence", "snapshot_write_holds");
+    // The writes were held back, if at all, before they were executed: the
+    // thread never waited for the disk with replies in its hands.
+    assert_eq!(waits, 0, "{holds} times held back");
     // Every key is either walked or copied, never both; the overwrite came
     // right behind `BGSAVE`, so most keys were copied.
     assert!(
@@ -835,7 +847,7 @@ fn heavy_writes_during_a_snapshot_copy_one_key_each() {
     assert!(memory_before > 30 << 20, "{memory_before}");
     println!(
         "used_memory: {memory_before} before the snapshot, {peak} at most during it; {copied} \
-         keys copied, {waits} waits"
+         keys copied, {holds} times held back"
     );
     // The backlog limit, the engine's buffer and a spare one.
     assert!(
@@ -849,6 +861,252 @@ fn heavy_writes_during_a_snapshot_copy_one_key_each() {
     let server = start(1, &dir).unwrap();
     let mut client = Client::new(&server);
     assert_filled(&mut client, KEYS, "before", "loaded from the snapshot");
+}
+
+/// Puts something else in the place of the file that `shard` is going to
+/// write snapshot 1 to.
+fn in_place_of_the_file(dir: &TempDir, shard: usize, make: impl FnOnce(&Path)) -> PathBuf {
+    let path = dir.0.join(format!("{}.tmp", shard_file_name(1, shard)));
+    make(&path);
+    path
+}
+
+/// Makes the files of snapshot 1 FIFOs, which nobody reads: a disk that
+/// stands still.
+fn fifos_in_place_of_the_files(dir: &TempDir, shards: usize) -> Vec<PathBuf> {
+    (0..shards)
+        .map(|shard| {
+            in_place_of_the_file(dir, shard, |path| {
+                let path = CString::new(path.to_str().unwrap()).unwrap();
+                // SAFETY: `path` is a string that ends with a NUL byte.
+                assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            })
+        })
+        .collect()
+}
+
+/// Waits for the end of a snapshot that fails, and takes one that does not.
+fn fails_and_works_again(client: &mut Client) {
+    let deadline = Instant::now() + 3 * IO_TIMEOUT;
+    while client.info("persistence", "rdb_bgsave_in_progress") != "0" {
+        assert!(Instant::now() < deadline, "the snapshot does not end");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(client.info("persistence", "rdb_last_bgsave_status"), "err");
+    assert_eq!(client.command(&[b"SAVE"]), Reply::Simple("OK".to_owned()));
+    assert_eq!(client.info("persistence", "rdb_last_bgsave_status"), "ok");
+}
+
+/// Overwrites the store while the disk takes nothing of the snapshot: every
+/// shard writes to a FIFO, and nobody reads it. The writes fill the backlog and
+/// have to wait. Everything else goes on: what has been executed is
+/// answered, and all other connections read. Only when that has been seen
+/// does the disk move, a little, and then it fails: a server that keeps a
+/// reply back until the disk has moved never gets there, however long its
+/// clients wait. Then all the writes go on.
+fn a_disk_that_stands_still(threads: usize) {
+    const KEYS: usize = 100_000;
+    // Small enough that the walk alone, which may get ahead of the writes,
+    // cannot fill the backlog with one segment of the index.
+    const VALUE: usize = 400;
+    const WRITERS: usize = 150;
+    let context = format!("{threads} threads");
+    let dir = TempDir::new("still");
+    let Some(server) = start(threads, &dir) else {
+        return;
+    };
+    let mut client = Client::new(&server);
+    let mut other = Client::new(&server);
+    fill(&mut client, KEYS, "before", VALUE);
+    let fifos = fifos_in_place_of_the_files(&dir, threads);
+
+    let ok = Reply::Simple("OK".to_owned());
+    let mut requests = request(&[b"BGSAVE"]);
+    let mut value = b"after".to_vec();
+    value.resize(VALUE, b'.');
+    for key in 0..KEYS {
+        requests.extend(request(&[b"SET", format!("key:{key}").as_bytes(), &value]));
+    }
+    let mut stream = client.stream.try_clone().unwrap();
+    let writing = thread::spawn(move || stream.write_all(&requests).unwrap());
+    assert_eq!(
+        client.reply(),
+        Reply::Simple("Background saving started".to_owned())
+    );
+    let mut answered = 0;
+    // Once a write has to wait, it does for as long as the disk stands still.
+    let deadline = Instant::now() + 3 * IO_TIMEOUT;
+    while other.info("persistence", "snapshot_write_holds") == "0" {
+        assert!(Instant::now() < deadline, "{context}: no write has to wait");
+        thread::sleep(Duration::from_millis(2));
+    }
+    if threads == 1 {
+        // The writes executed until then are answered: at least those that
+        // had to copy their key. How many there are depends on how far the
+        // walk had got.
+        let copied: usize = other
+            .info("persistence", "snapshot_copied_keys")
+            .parse()
+            .unwrap();
+        assert!(copied > 0, "the walk alone has filled the backlog");
+        while answered < copied {
+            assert_eq!(client.reply(), ok);
+            answered += 1;
+        }
+    }
+
+    // Many more connections, on all threads, that write to one shard, to
+    // all of them at once, and read what they have written. The read in
+    // front is answered; nothing behind the first write is.
+    let mut writers: Vec<(Client, [String; 4])> = (0..WRITERS)
+        .map(|writer| {
+            let names = [0, 1, 2, 3].map(|key| format!("writer:{writer}:{key}"));
+            (Client::new(&server), names)
+        })
+        .collect();
+    for (client, names) in &mut writers {
+        let [a, b, c, d] = names.each_ref().map(|name| name.as_bytes());
+        let mut pipeline = request(&[b"GET", b"key:7"]);
+        pipeline.extend(request(&[b"GET", a]));
+        pipeline.extend(request(&[b"SET", a, b"1"]));
+        pipeline.extend(request(&[b"GET", a]));
+        pipeline.extend(request(&[b"MSET", a, b"2", b, b"3", c, b"4", d, b"5"]));
+        pipeline.extend(request(&[b"INCRBY", a, b"40"]));
+        pipeline.extend(request(&[b"GET", a]));
+        pipeline.extend(request(&[b"DEL", a, b, c]));
+        pipeline.extend(request(&[b"EXISTS", a, b, c, d]));
+        client.stream.write_all(&pipeline).unwrap();
+    }
+    for (client, _) in &mut writers {
+        assert_eq!(client.reply().text().len(), VALUE, "{context}");
+        assert_eq!(client.reply(), Reply::Bulk(None), "{context}");
+    }
+    for key in 0..200 {
+        let name = format!("key:{}", key * (KEYS / 200));
+        assert_eq!(
+            other.command(&[b"GET", name.as_bytes()]).text().len(),
+            VALUE
+        );
+        assert_eq!(other.info("persistence", "rdb_bgsave_in_progress"), "1");
+    }
+    // None of the writes was executed: the store is as large as it was.
+    assert_eq!(other.command(&[b"DBSIZE"]).integer(), KEYS as i64);
+    for (client, _) in &mut writers {
+        client.stream.set_nonblocking(true).unwrap();
+        let error = client.stream.read(&mut [0; 1]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{context}");
+        client.stream.set_nonblocking(false).unwrap();
+    }
+    // No thread waits in place, however many connections have a write.
+    let waits = other.info("persistence", "snapshot_backpressure_waits");
+    assert_eq!(waits, "0", "{context}");
+
+    // The disk takes a little and breaks.
+    for fifo in fifos {
+        let mut file = fs::File::open(fifo).unwrap();
+        assert!(file.read(&mut [0; 4096]).unwrap() > 0, "{context}");
+    }
+    for (client, _) in &mut writers {
+        let bulk = |text: &str| Reply::Bulk(Some(text.as_bytes().to_vec()));
+        for expected in [
+            ok.clone(),
+            bulk("1"),
+            ok.clone(),
+            Reply::Integer(42),
+            bulk("42"),
+            Reply::Integer(3),
+            Reply::Integer(1),
+        ] {
+            assert_eq!(client.reply(), expected, "{context}");
+        }
+    }
+    while answered < KEYS {
+        assert_eq!(client.reply(), ok, "{context}");
+        answered += 1;
+    }
+    writing.join().unwrap();
+    assert_values(&mut client, KEYS, "after", &context);
+    fails_and_works_again(&mut client);
+}
+
+#[test]
+fn a_disk_that_stands_still_holds_back_no_reply() {
+    a_disk_that_stands_still(1);
+}
+
+#[test]
+fn a_disk_that_stands_still_holds_back_no_reply_of_other_threads() {
+    a_disk_that_stands_still(3);
+}
+
+/// With large values the walk alone has more waiting for the disk than
+/// writes may: one segment of the index is enough. Nobody has to wait for
+/// that but the writes; reads of all shards go on, from connections on all
+/// threads.
+#[test]
+fn a_disk_that_stands_still_holds_back_no_read_of_large_values() {
+    const THREADS: usize = 3;
+    const READERS: usize = 12;
+    for value_len in [4_000, 8_000] {
+        let keys = 90_000_000 / value_len;
+        let context = format!("values of {value_len} bytes");
+        let dir = TempDir::new("large");
+        let Some(server) = start(THREADS, &dir) else {
+            return;
+        };
+        let mut client = Client::new(&server);
+        fill(&mut client, keys, "before", value_len);
+        let fifos = fifos_in_place_of_the_files(&dir, THREADS);
+        assert_eq!(
+            client.command(&[b"BGSAVE"]),
+            Reply::Simple("Background saving started".to_owned())
+        );
+        // No client does anything: the walk goes on as far as it can.
+        thread::sleep(Duration::from_millis(300));
+        let mut writer = Client::new(&server);
+        writer
+            .stream
+            .write_all(&request(&[b"SET", b"key:0", b"after"]))
+            .unwrap();
+        for _ in 0..READERS {
+            let mut reader = Client::new(&server);
+            for key in (0..keys).step_by(keys / 60) {
+                let name = format!("key:{key}");
+                let value = reader.command(&[b"GET", name.as_bytes()]).text();
+                assert!(value.len() == value_len || key == 0, "{context}");
+            }
+            assert_eq!(reader.command(&[b"DBSIZE"]).integer(), keys as i64);
+            assert_eq!(reader.info("persistence", "rdb_bgsave_in_progress"), "1");
+            let waits = reader.info("persistence", "snapshot_backpressure_waits");
+            assert_eq!(waits, "0", "{context}");
+        }
+        for fifo in fifos {
+            let mut file = fs::File::open(fifo).unwrap();
+            assert!(file.read(&mut [0; 4096]).unwrap() > 0, "{context}");
+        }
+        assert_eq!(writer.reply(), Reply::Simple("OK".to_owned()), "{context}");
+        fails_and_works_again(&mut client);
+    }
+}
+
+/// A full disk ends the snapshot with an error; the clients notice nothing.
+#[test]
+fn a_full_disk_fails_the_snapshot_and_nothing_else() {
+    const KEYS: usize = 40_000;
+    let dir = TempDir::new("full");
+    let Some(server) = start(2, &dir) else {
+        return;
+    };
+    let mut client = Client::new(&server);
+    fill(&mut client, KEYS, "before", 1_000);
+    in_place_of_the_file(&dir, 0, |path| symlink("/dev/full", path).unwrap());
+    assert_eq!(
+        client.command(&[b"BGSAVE"]),
+        Reply::Simple("Background saving started".to_owned())
+    );
+    fill(&mut client, KEYS, "after", 1_000);
+    fails_and_works_again(&mut client);
+    assert_filled(&mut client, KEYS, "after", "after the overwrite");
 }
 
 #[test]

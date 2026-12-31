@@ -1399,7 +1399,7 @@ sequenceDiagram
   W->>S: change to a key in a segment not yet walked
   S->>F: serialise that key first, unless it carries N
   S-->>W: then apply the change, the item now carries N
-  Note over F: blocks queued behind the write in flight, never waited for
+  Note over F: blocks queued behind the write in flight
   Note over F: end marker with counts, fsync, rename
   Note over F: all shards done: manifest written, fsync, rename (the commit)
 ```
@@ -1424,10 +1424,18 @@ sequenceDiagram
   fast as the disk allows.
 - **Bounded extra memory.** What a snapshot holds is the records waiting for the disk: the
   keys writes copied meanwhile, some 60 bytes per write for small keys, plus about two
-  buffers. Only if a burst of writes makes the queued blocks exceed a 32nd of the store's
-  memory (at least 8 MiB per thread) does the thread wait in place for the disk, so that
-  such a burst is slowed down to the speed of the disk instead of memory growing. Nothing
-  else is served by that thread during that wait.
+  buffers. If a burst of writes makes the queued blocks exceed a 32nd of the store's
+  memory (at least 8 MiB per thread), no thread takes another write from a client until the
+  disk has caught up, so that such a burst is slowed down to the speed of the disk instead
+  of memory growing. A connection is stopped in front of the write like one that does not
+  read its replies: what it was owed is sent, the rest of its input waits in order, and
+  reads and other connections go on. The threads learn of it from one counter they share,
+  which is only read while a snapshot is being taken. What was already on its way between
+  threads, or one command that changes megabytes of keys, can still add to the queue: a
+  thread takes nothing from the others when it is at one and a half times the limit, and at
+  twice the limit it waits in place for the disk, serving nothing meanwhile. Those two
+  leave out the blocks of the walk, at most two at a time: each holds a whole index
+  segment, which with large values is more than the limit, and reads must not wait for it.
 - **No blocking file calls on the event loop.** Creating, writing, syncing, renaming and
   removing files are all io_uring requests on the shard's own ring. Every 8 MiB written, a
   `sync_file_range` request starts the writeback of the file, so that the final fsync does
@@ -1445,10 +1453,13 @@ sequenceDiagram
 
 Known costs: a walk step serialises up to one index segment (about 3,500 keys) in one
 iteration, which delays the requests of that iteration; under load a snapshot takes about
-forty times the CPU time of its walk; and a burst of writes beyond the backlog limit stalls
-the thread as before. Earlier versions serialised a whole index segment ahead of the first
-change to it, and a thread whose 1 MiB buffer was full waited for the disk: on a laptop VM
-at 10 million keys that stopped the server for most of a second or two.
+forty times the CPU time of its walk; and a burst of writes beyond the backlog limit waits
+for the disk. Earlier versions let the thread wait in place at that limit, in the middle of
+an iteration that can hold 16 MiB of requests, so that no client of the thread got a reply
+until the disk had taken what they copied: 10 to 20 seconds on a disk that takes 1 MiB per
+second. Before that they serialised a whole index segment ahead of the first change to it,
+and a thread whose 1 MiB buffer was full waited for the disk: on a laptop VM at 10 million
+keys that stopped the server for most of a second or two.
 
 ## Replication
 
@@ -1581,7 +1592,7 @@ Today the server takes its options from the command line (see
 
 | Feature | Detail | Status |
 |---|---|---|
-| `INFO`, `DBSIZE` | Totals over all shards: server description and uptime, connected clients, clients paused for output, connections closed for output overflow, memory by the engine's own accounting and the memory limit, live and dead bytes and segments of the item log (the dead bytes also by where they are: in closed segments, at the unused ends of closed segments, in open segments), what the log cleaner has done (segments cleaned, items and bytes copied, expired keys dropped), snapshot state (in progress, last result and duration, keys in the last snapshot, waits for the disk), number of keys and of keys with a time limit | Implemented |
+| `INFO`, `DBSIZE` | Totals over all shards: server description and uptime, connected clients, clients paused for output, connections closed for output overflow, memory by the engine's own accounting and the memory limit, live and dead bytes and segments of the item log (the dead bytes also by where they are: in closed segments, at the unused ends of closed segments, in open segments), what the log cleaner has done (segments cleaned, items and bytes copied, expired keys dropped), snapshot state (in progress, last result and duration, keys in the last snapshot, writes held back and waits for the disk), number of keys and of keys with a time limit | Implemented |
 | `INFO`, per core | Operations, connections, share of requests that hop cores, ring depth and ring-full events, log utilisation and cleaner activity, index load factor, expired and swept keys | Planned |
 | Configuration | Threads, port, bind address, snapshot path and schedule, maximum clients; a configuration file; `CONFIG GET` (threads, port, bind address, snapshot directory and output buffer limits are command-line flags today) | Planned |
 | Prometheus endpoint | The same counters over HTTP on a separate port | Future |
@@ -1597,7 +1608,7 @@ Today the server takes its options from the command line (see
 | Reply ordering | Out-of-order or lost replies under pipelining and disconnects | Model-based ordering test over many seeds and thread counts |
 | Bytes per key | The index load factor varies as segments grow and split, so memory per key varies with the number of keys | Segments grow in small steps; the test checks a range of key counts, not a single figure |
 | Sweeper CPU | Reading item headers to find expired keys costs cache misses | Per-segment earliest-deadline summary; budget per tick |
-| Snapshot tail latency | Copy-on-write of a whole segment stalled the write that triggered it, and a thread that filled its snapshot buffer waited for the disk | Measured on a laptop VM at 10M keys under a mixed load ([benchmarks](benchmarks.md#the-cost-of-a-snapshot-under-load)): the snapshot took about 2 s and the server answered 86% to 94% fewer requests in its worst second, with 89 to 458 waits for the disk; memory rose by 0.7%. **Changed since:** a change copies one key, blocks are queued instead of waited for, and the walk is paced to a fortieth of a busy thread ([Snapshot without fork](#snapshot-without-fork)); to be measured again. Open: a write burst beyond the backlog limit still waits for the disk |
+| Snapshot tail latency | Copy-on-write of a whole segment stalled the write that triggered it, and a thread that filled its snapshot buffer waited for the disk | Measured on a laptop VM at 10M keys under a mixed load ([benchmarks](benchmarks.md#the-cost-of-a-snapshot-under-load)): the snapshot took about 2 s and the server answered 86% to 94% fewer requests in its worst second, with 89 to 458 waits for the disk; memory rose by 0.7%. **Changed since:** a change copies one key, blocks are queued instead of waited for, and the walk is paced to a fortieth of a busy thread ([Snapshot without fork](#snapshot-without-fork)); to be measured again. A write burst beyond the backlog limit holds back writes, no longer the thread |
 | Snapshot consistency | A snapshot is exact per shard but not one instant across shards | Accepted for now, in exchange for never pausing all threads |
 | Wake-up policy | **Open.** Threads block by default and can poll first (`--spin-us`). Polling burns CPU while results are outstanding; blocking adds latency | Default for `--spin-us` to be decided with measurements on real hardware |
 | Output backpressure | The hard limit closes a connection at once, even one whose client is reading, when a single reply or a burst of large results from other threads exceeds it | **Open.** Alternatives: no hard limit by default, or closing only after a grace period over the limit |
