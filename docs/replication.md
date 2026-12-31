@@ -1265,8 +1265,8 @@ Not verified:
   the nodes ended at the places between the steps of a change; not on more than one
   machine, and not with more than one change asked for at the same moment by several
   clients over a long time. The linearizability test can change the members during a run
-  (its `membership` mixes): against the server those have passed twelve runs of 20
-  seconds, three per mix, and no campaign.
+  (its `membership` mixes): against the server those have passed two campaigns of ten
+  runs of 60 seconds per mix, 80 runs in all (see [testing.md](testing.md)).
 - **Hot keys with `--peers`**: refused, so never run.
 - **Different `--max-memory` on the nodes.** The warning and the `INFO` fields are tested
   on three nodes of which one has another limit; the rule (a node stores what the log
