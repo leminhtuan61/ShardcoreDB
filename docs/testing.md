@@ -461,8 +461,7 @@ python3 docker/dev/upgrade-check.py /target/before/debug/shardcoredb "$CARGO_TAR
 | `mixed` | Two nodes of one version and one of the other, both ways round, on directories of the old server: the two go on and take writes, the new server names both versions of the protocol in its log, and the new server on all three directories afterwards has every write, also those of the meantime |
 | `back` | The old server on a directory the new one has written refuses, and changes no file of it but `LOCK`, in which every server that takes a directory writes its process id |
 
-The changes of the members go through the test entry of the server
-(`SHARDCOREDB_TEST_MEMBER_CHANGES`). The exit status is 0 if every step holds; if one does
+The changes of the members are made with the `MEMBER` commands of the new server. The exit status is 0 if every step holds; if one does
 not, the directories and logs stay where the message says.
 
 ## Linearizability campaigns against a cluster
