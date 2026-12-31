@@ -111,6 +111,29 @@ services:
     container_name: scbench-shardcoredb-features
     command: *shardcoredb-command
 
+  # This checkout again, started with `--multi-key split`: each shard runs its
+  # share of a command on several keys on its own, instead of all shards as
+  # one step. The build is that of `shardcoredb`, so the difference between
+  # the two targets is the option alone.
+  shardcoredb-split:
+    <<: *server
+    build:
+      context: ..
+      dockerfile: bench/shardcoredb.Dockerfile
+    image: scbench-shardcoredb-split:local
+    container_name: scbench-shardcoredb-split
+    command:
+      - shardcoredb
+      - --port
+      - "7383"
+      - --bind
+      - "${SERVER_ADDR:-127.0.0.1}"
+      - --threads
+      - "${SHARDCOREDB_THREADS:-2}"
+      - --exact-queue-size
+      - --multi-key
+      - split
+
   redis:
     <<: *server
     image: redis:8.12.2

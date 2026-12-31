@@ -69,6 +69,9 @@ RUNS="${RUNS:-2}"                 # full repetitions; >=2 to report run-to-run s
 #   get-hot, set-hot, mixed-hot = get, set and mixed on the HOT_KEYS keys of a
 #     key set of their own (one key by default).
 #   mget<N>, exists<N> = MGET / EXISTS of N random loaded keys per command.
+#   mget<N>-set = MGET of N random loaded keys and SET of one, 1 : 1.
+#   mget<N>-set-hot, mset<N>-hot = mget<N>-set and mset<N> on the HOT_KEYS keys
+#     of the *-hot tests, so that commands of several keys meet on few keys.
 #   del<N> = DEL of N keys per command, every key of a key set of DEL_KEYS keys
 #     deleted exactly once; the test ends when they are all gone.
 #   mset<N> = MSET of N random keys of a key set of their own, KEYS keys wide.
@@ -436,7 +439,7 @@ port_of() {
     valkey) echo 7380 ;;
     dragonfly) echo 7381 ;;
     redis-1t) echo 7382 ;;
-    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features) echo 7383 ;;
+    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features|shardcoredb-split) echo 7383 ;;
     kevy) echo 7384 ;;
     shardcoredb-2) echo 7385 ;;   # nodes 2 and 3 of a ShardcoreDB cluster
     shardcoredb-3) echo 7386 ;;
@@ -472,7 +475,7 @@ threads_of() {
     valkey-io[0-9]*) echo "${1#valkey-io}" ;;
     valkey-cluster) echo "$SERVER_NCPU" ;;
     dragonfly) echo "$DRAGONFLY_THREADS" ;;
-    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features) echo "$SHARDCOREDB_THREADS" ;;
+    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features|shardcoredb-split) echo "$SHARDCOREDB_THREADS" ;;
     kevy) echo "$KEVY_THREADS" ;;
   esac
 }
@@ -953,8 +956,9 @@ test_spec() {
       case "$exp" in ""|*[!0-9.]*) die "$1: the exponent after -e must be a number" ;; esac
       ZIPF_EXP="$exp" test_spec "$base"
       return 0 ;;
-    # One hot key (or HOT_KEYS of them) that every request goes to.
-    get-hot|set-hot|mixed-hot)
+    # One hot key (or HOT_KEYS of them) that every request goes to. With
+    # mget<N>-set and mset<N>, commands of several keys meet on few keys.
+    get-hot|set-hot|mixed-hot|mget[0-9]*-set-hot|mset[0-9]*-hot)
       test_spec "${1%-hot}"
       T_PREFIX="$HOT_PREFIX"; T_NKEYS="$HOT_KEYS"; T_HOT=1
       return 0 ;;
@@ -981,6 +985,15 @@ test_spec() {
       while [ "$i" -lt "$n" ]; do cmd="$cmd __key__ __data__"; i=$((i + 1)); done
       T_PREFIX="$MSET_PREFIX"; T_PROBE="MSET scbench:probe x scbench:probe2 y"
       T_ARGS=(--command="$cmd" --command-key-pattern=R) ;;
+    # MGET of N random loaded keys and SET of one, in equal numbers: what a
+    # single-key write pays for the keys that multi-key reads name.
+    mget[0-9]*-set)
+      local n="${1%-set}"
+      n="${n#mget}"
+      [ "$n" -ge 1 ] || die "$1: the number of keys must be at least 1"
+      T_PROBE="MGET scbench:probe scbench:probe2"
+      T_ARGS=(--command="MGET$(keys_placeholders "$n")" --command-ratio=1 --command-key-pattern=R
+              --command="$SET_CMD" --command-ratio=1 --command-key-pattern=R) ;;
     mget[0-9]*|exists[0-9]*)
       local n="${1##*[a-z]}" cmd
       cmd="$(echo "${1%%[0-9]*}" | tr "[:lower:]" "[:upper:]")"
@@ -1525,7 +1538,7 @@ scompose build $SERVICES >&2 || die "failed to build target images"
 SHARDCOREDB_BINARIES=""
 for service in $SERVICES; do
   case "$service" in
-    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features)
+    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features|shardcoredb-split)
       sum="$(sdocker run --rm --entrypoint sha256sum "scbench-$service:local" /usr/local/bin/shardcoredb </dev/null 2>/dev/null)" \
         || die "cannot read the server binary of $service"
       SHARDCOREDB_BINARIES="$SHARDCOREDB_BINARIES $service=${sum%% *}" ;;
