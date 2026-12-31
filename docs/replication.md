@@ -288,12 +288,27 @@ process id in it).
 | `--wal-sync interval:100` | `invalid configuration: --wal-sync: 'interval' is not available yet. Use 'always' ... or 'never' ...` (1) |
 | Peer port ranges that overlap | `--peers: '1=127.0.0.1:7000' and '2=127.0.0.1:7001' are on the same host and, with 2 threads, their port ranges 7000 to 7001 and 7001 to 7002 overlap` (1) |
 | The client port inside a peer port range | `--port 7020 is one of the ports 7020 to 7021 that '3=127.0.0.1:7020' of --peers takes with 2 threads` (1) |
-| A peer port that is taken | `thread 1 cannot listen for the other nodes on 127.0.0.1:7001: Address already in use (os error 98)` (1) |
+| A peer port that is taken | `thread 1 cannot listen for the other nodes on 127.0.0.1:7001: Address already in use (os error 98)` (1), after two seconds: see below |
+| The client port is taken | `cannot listen: Address already in use (os error 98)` (1), after two seconds |
 | A host name in `--peers` that does not resolve, at the first start (`new` or `join`) | `cannot find the other nodes of --peers: node 2 at db2.example:7000: ...` (1). A later start is not refused for a name: see [What carries a change](#what-carries-a-change) |
 | A log damaged where it had been synced | `cannot open shard 0 from its log: /data/n3/shard-0/wal-....log at offset 200: the checksum of a record does not match. The server does not start with a shard it cannot restore completely, and it does not repair one: an operator has to look at the files of the shard before this node can start` (1) |
 
 A node whose `--peers` names it alone has no other node that counts on it and starts on an
 empty directory without `--cluster-state new`.
+
+**A start waits up to two seconds for a port that is in use.** A node that is started
+right after its process has ended, as a supervisor does after a kill, can find its ports
+still in use for some milliseconds: the kernel lets go of the listening sockets of a
+process a moment after the process is gone. So a start that finds the client port or a
+peer port in use asks again every 50 ms, and says so when it had to:
+
+```text
+shardcoredb: the ports for the other nodes, from 127.0.0.1:7000 on, were still in use, as happens for a moment after a server that listened there has ended: the start waited 52 ms and listened at try 2
+```
+
+The line for the client port begins `the port for clients, 127.0.0.1:6381, was`. A port
+that is still in use after two seconds is another process's, and the start ends with the
+message of the table and status 1, having written nothing.
 
 An even number of nodes is allowed, with a warning: a cluster of two stays available
 through the loss of no node, no more than a cluster of one would.

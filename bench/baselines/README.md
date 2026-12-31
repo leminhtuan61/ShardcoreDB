@@ -20,6 +20,15 @@ Per-second throughput and latency, the sampler's memory readings and one sample 
 of the host and the VM are committed; `tables.py` prints the 5-minute medians, the drift
 and every dip. It replaces the disturbed run in `2026-12-28-docker-desktop-expiry/`.
 
+## 2026-12-31-docker-desktop-output-limit
+
+A plain server (no `--peers`) before and after the hard output limit is looked at after
+every reply (`84fa363` against the change), builds of ShardcoreDB only, 3 runs per build,
+interleaved, pipeline 16: `get`, `set`, `mixed` and `mget16` at 1 and 2 cores, `mget16`
+and `mset16` at 4 cores: the source of
+[`docs/benchmarks.md`](../../docs/benchmarks.md#the-hard-output-limit-looked-at-after-every-reply-2026-12-31).
+Its README names both binaries by their sha256.
+
 ## 2026-12-31-docker-desktop-plain-cost
 
 A plain server (no `--peers`) before and after three changes, builds of ShardcoreDB only,

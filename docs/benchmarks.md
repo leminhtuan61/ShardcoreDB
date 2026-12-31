@@ -11,7 +11,7 @@ make baseline
 Published results, with the raw CSV behind every number, are in
 [`bench/baselines/`](../bench/baselines/).
 
-Thirteen sets of results are published. All come from one laptop, not from real Linux hardware:
+Fourteen sets of results are published. All come from one laptop, not from real Linux hardware:
 
 | Results | Section |
 |---|---|
@@ -27,6 +27,7 @@ Thirteen sets of results are published. All come from one laptop, not from real 
 | `main` after four performance changes against `main` before them and against Valkey: 1, 2 and 4 cores, pipeline 1 and 16, eight tests, memory, churn and a store after mass deletes | [The four performance changes together, 2026-12-30](#the-four-performance-changes-together-2026-12-30) |
 | Two hours of overwrites and expiry against Valkey on 2 cores, one run per server: 5-minute medians, memory over time, drift and dips | [A two-hour run with overwrites and expiry, 2026-12-31](#a-two-hour-run-with-overwrites-and-expiry-2026-12-31) |
 | A plain server before and after the output-buffer check of replicated nodes, with replication compiled in, and before and after the bound on spare batches | [A plain server before and after three changes, 2026-12-31](#a-plain-server-before-and-after-three-changes-2026-12-31) |
+| A plain server before and after the hard output limit is looked at after every reply | [The hard output limit looked at after every reply, 2026-12-31](#the-hard-output-limit-looked-at-after-every-reply-2026-12-31) |
 | Memory per key and after deletes, against Valkey and Dragonfly | [Memory](#memory) |
 
 Earlier throughput runs (2026-12-20 to 2026-12-22, on 2 cores, with an older harness and an
@@ -2518,6 +2519,67 @@ repeat on a quiet machine with more runs.
   for pairs (a) and (b); pair (c) excludes very little.
 - 2 cores at pipeline 1 and 4 cores were not measured for pairs (a) and (b); 1 core was not
   measured for pair (c).
+
+## The hard output limit looked at after every reply, 2026-12-31
+
+A connection whose client does not read is closed when it holds more replies than
+`--output-buffer-hard-limit`. A plain server (one started without `--peers`) looked at
+that once per iteration of a thread's loop, and one iteration can bring many replies: with
+a limit of 4 MiB and no soft limit, a connection was closed holding 9 to 25 MiB in 3 of 10
+runs of a test with four threads, and 20 MiB in every run of a test with one thread, where
+each receive buffer of the connection added one more reply. The server now looks after
+every result that another thread sends back and when the input of a receive buffer has
+been parsed, so a connection is closed holding the limit and one reply more at most.
+
+That puts a comparison on the path of every result from another thread. Two builds of
+ShardcoreDB, the commit before the change (`84fa363`) and the change, interleaved, 3 runs
+per build, 30 s per test, each run on a fresh server, 150 connections, pipeline 16,
+1,000,000 keys, 32-byte values. Laptop VM figures (Apple M1 Pro, Docker Desktop, 8 vCPUs);
+they say nothing about more than 4 cores or about real Linux hardware. The sha256 of both
+binaries, conditions and commands are in
+[`2026-12-31-docker-desktop-output-limit/`](../bench/baselines/2026-12-31-docker-desktop-output-limit/README.md);
+[`tables.md`](../bench/baselines/2026-12-31-docker-desktop-output-limit/tables.md) has
+throughput, latency, RSS and CPU of both builds in every cell.
+
+A ratio is the ratio of the medians of 3 runs; the two percentages after it are the
+run-to-run spreads of the build after and the build before ((highest - lowest) / median).
+A build is "ahead" only when every run of it is above every run of the other and the ratio
+differs from 1 by more than the larger spread; everything else is "overlap".
+
+| cell | test | before, ops/s | after, ops/s | after / before | spreads | |
+|---|---|---:|---:|---:|---:|---|
+| 1 core, pipeline 16 | get | 1,908,202 | 1,914,426 | 1.003 | 3.6% / 4.4% | overlap |
+| | set | 1,752,433 | 1,771,132 | 1.011 | 0.8% / 0.7% | after ahead |
+| | mixed | 1,902,960 | 1,901,097 | 0.999 | 2.2% / 0.7% | overlap |
+| | mget16 | 251,134 | 254,312 | 1.013 | 1.4% / 4.5% | overlap |
+| 2 cores, pipeline 16 | get | 2,571,756 | 2,567,391 | 0.998 | 1.3% / 1.5% | overlap |
+| | set | 2,380,872 | 2,378,900 | 0.999 | 0.6% / 1.1% | overlap |
+| | mixed | 2,519,642 | 2,520,862 | 1.000 | 1.6% / 0.3% | overlap |
+| | mget16 | 278,814 | 287,178 | 1.030 | 5.3% / 10.4% | overlap |
+| 4 cores, pipeline 16 | mget16 | 492,229 † | 500,547 † | 1.017 | 1.9% / 3.6% | overlap |
+| | mset16 | 444,023 † | 451,958 † | 1.018 | 2.0% / 3.3% | overlap |
+
+† memtier used 70% or more of its vCPUs in at least one run: client-bound.
+
+**The check has no cost these runs can see.** Nine of ten comparisons overlap, with ratios
+of 0.998 to 1.030; no ratio is below 0.998. The tenth, `set` at 1 core, reads 1.011 for the
+build with the check, with spreads under 1%; with one core no result comes from another
+thread and nothing in the change makes `SET` faster, so it is read as what three runs can
+do. A cost of about 5% would have shown in the cells at 1 and 2 cores other than `mget16`
+at 2 cores, whose spreads are 5% and 10%; a cost of 1% or 2% would not.
+
+### What these results do not show
+
+- Nothing about a replicated node: every server here ran without `--peers`, and the
+  change leaves the path of a replicated node as it was.
+- The 4-core cell, where every command is split over the threads and the check runs most
+  often, is client-bound for both builds (memtier at 74% to 81% of its vCPUs), and the
+  laptop's load average was above 8 in 5 of its 9 one-minute samples. It shows no loss, but
+  a server that had become slower could hide behind the load generator there; it needs a
+  repeat with the load generator on more vCPUs or on another host.
+- `get`, `set` and `mixed` at 4 cores, and pipeline 1, were not measured.
+- The limit itself is checked by the tests of the server, not by these runs: no connection
+  here comes near it.
 - Nothing beyond 4 cores, and nothing about real Linux hardware.
 
 ## Memory
