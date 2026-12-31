@@ -168,5 +168,5 @@ account, with what was run, is in
   - Also: clocks that run at different speeds; three nodes with three different
     `--max-memory`; client libraries other than go-redis with a loop that follows the
     leader; snapshots of more than about half a gigabyte sent between nodes; a campaign
-    of the linearizability test that changes the members (twelve runs of 20 seconds
-    have passed).
+    of the linearizability test that changes the members of more than ten runs of a
+    minute per mix (two of that size have passed).
