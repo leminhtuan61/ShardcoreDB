@@ -1,0 +1,41 @@
+waited 180s for the macOS load average and the containers of other work before the start
+start: 2027-01-01 01:32:22
+macOS load average: { 7.65 15.94 17.23 }
+macOS swap: total = 15360.00M  used = 14964.62M  free = 395.38M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  scdb-dtypes-dev shardcoredb-dev Up 3 minutes (Paused)
+  leader-stall shardcoredb-dev Up 2 hours (Paused)
+  scdb-spare-dev shardcoredb-dev Up 4 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  scdb-dtypes-dev 17.6MiB / 7.667GiB
+  leader-stall 579MiB / 7.667GiB
+  scdb-spare-dev 597.9MiB / 7.667GiB
+docker VM: loadavg=0.59/3.19/4.57 memavailable_mb=6739 pswpin=6029199 pswpout=9776001 
+end: 2027-01-01 01:55:34
+macOS load average: { 7.17 8.05 10.52 }
+macOS swap: total = 16384.00M  used = 14903.25M  free = 1480.75M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  scdb-dtypes-dev shardcoredb-dev Up 26 minutes (Paused)
+  leader-stall shardcoredb-dev Up 2 hours (Paused)
+  scdb-spare-dev shardcoredb-dev Up 5 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  scdb-dtypes-dev 17.6MiB / 7.667GiB
+  leader-stall 579MiB / 7.667GiB
+  scdb-spare-dev 597.9MiB / 7.667GiB
+docker VM: loadavg=2.96/3.97/4.26 memavailable_mb=6737 pswpin=6029200 pswpout=9776001 
+pmset -g log from 2027-01-01 01:32:29 to 2027-01-01 01:55:34: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (25 samples):
+  macOS load average (1 min): lowest 6.22, mean 9.66, highest 14.36, above 8 in 19 of 25 samples
+  containers of other work seen running: 
+  containers of other work seen paused: leader-stall,scdb-dtypes-dev,scdb-spare-dev,
+server binaries in the images after the invocation (sha256):
+  scbench-shardcoredb-base:local c65fdfba46a68b7d219301933f681e1eee1d252301bd337fdbc5dcae4edeaae2
+  scbench-shardcoredb:local d287d32fb93527c01ff11e01efa9af9d7820d72cf8847352c1b07d70d7776217
+run.sh exit status: 0

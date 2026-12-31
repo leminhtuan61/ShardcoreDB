@@ -1,0 +1,33 @@
+waited 15s for the macOS load average and the containers of other work before the start
+start: 2026-12-31 13:45:23
+macOS load average: { 2.98 3.56 3.99 }
+macOS swap: total = 12288.00M  used = 11236.88M  free = 1051.12M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  leader-stall shardcoredb-dev Up 2 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  leader-stall 449.7MiB / 7.667GiB
+docker VM: loadavg=0.81/1.19/1.61 memavailable_mb=7078 pswpin=6026036 pswpout=9771562 
+end: 2026-12-31 14:13:59
+macOS load average: { 7.87 8.56 8.11 }
+macOS swap: total = 12288.00M  used = 11607.25M  free = 680.75M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  leader-stall shardcoredb-dev Up 3 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  leader-stall 449.6MiB / 7.667GiB
+docker VM: loadavg=5.45/6.50/5.92 memavailable_mb=7066 pswpin=6026042 pswpout=9771562 
+pmset -g log from 2026-12-31 13:45:25 to 2026-12-31 14:13:59: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (30 samples):
+  macOS load average (1 min): lowest 2.98, mean 8.78, highest 12.88, above 8 in 24 of 30 samples
+  containers of other work seen running: 
+  containers of other work seen paused: leader-stall,
+server binaries in the images after the invocation (sha256):
+  scbench-shardcoredb-base:local c65fdfba46a68b7d219301933f681e1eee1d252301bd337fdbc5dcae4edeaae2
+  scbench-shardcoredb:local d287d32fb93527c01ff11e01efa9af9d7820d72cf8847352c1b07d70d7776217
+run.sh exit status: 0

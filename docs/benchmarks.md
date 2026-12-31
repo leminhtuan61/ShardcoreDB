@@ -28,6 +28,7 @@ Fourteen sets of results are published. All come from one laptop, not from real 
 | Two hours of overwrites and expiry against Valkey on 2 cores, one run per server: 5-minute medians, memory over time, drift and dips | [A two-hour run with overwrites and expiry, 2026-12-31](#a-two-hour-run-with-overwrites-and-expiry-2026-12-31) |
 | A plain server before and after the output-buffer check of replicated nodes, with replication compiled in, and before and after the bound on spare batches | [A plain server before and after three changes, 2026-12-31](#a-plain-server-before-and-after-three-changes-2026-12-31) |
 | A plain server before and after the hard output limit is looked at after every reply | [The hard output limit looked at after every reply, 2026-12-31](#the-hard-output-limit-looked-at-after-every-reply-2026-12-31) |
+| Both of the two rows above at 4 cores again, with 5 runs per build, and the bound on spare batches with 32-byte values | [Two of these measurements repeated, 2026-12-31](#two-of-these-measurements-repeated-2026-12-31) |
 | Memory per key and after deletes, against Valkey and Dragonfly | [Memory](#memory) |
 
 Earlier throughput runs (2026-12-20 to 2026-12-22, on 2 cores, with an older harness and an
@@ -2513,7 +2514,9 @@ the server got less CPU in the runs of the build after (3.02 cores against 3.34)
 memtier (68% against 85%), which is what a busy host does as well as what a slower server
 does, and the same test at pipeline 64, with larger batches, reads 1.05 the other way.
 Whether the bound costs throughput with large batches on 4 cores is open; it needs a
-repeat on a quiet machine with more runs.
+repeat on a quiet machine with more runs. That repeat is in
+[Two of these measurements repeated](#two-of-these-measurements-repeated-2026-12-31): it
+finds a loss with 4096-byte values at 4 cores, and none with 32-byte values.
 
 ### What these results do not show
 
@@ -2579,11 +2582,125 @@ at 2 cores, whose spreads are 5% and 10%; a cost of 1% or 2% would not.
   often, is client-bound for both builds (memtier at 74% to 81% of its vCPUs), and the
   laptop's load average was above 8 in 5 of its 9 one-minute samples. It shows no loss, but
   a server that had become slower could hide behind the load generator there; it needs a
-  repeat with the load generator on more vCPUs or on another host.
+  repeat with the load generator on more vCPUs or on another host. The cell was measured
+  again with 5 runs per build, still client-bound, in
+  [Two of these measurements repeated](#two-of-these-measurements-repeated-2026-12-31).
 - `get`, `set` and `mixed` at 4 cores, and pipeline 1, were not measured.
 - The limit itself is checked by the tests of the server, not by these runs: no connection
   here comes near it.
 - Nothing beyond 4 cores, and nothing about real Linux hardware.
+
+## Two of these measurements repeated, 2026-12-31
+
+Two results of the sections above were left open: whether the bound on spare batches (#97)
+costs `get` throughput with 4096-byte values at 4 cores (0.796, in a cell with wide
+spreads), and whether the hard output limit looked at after every reply (#104) costs
+anything at 4 cores. Both were measured again on a plain server, with the same four
+binaries, 5 runs per build, interleaved, 30 s per test, each run on a fresh server, 150
+connections, pipeline 16. Laptop VM figures (Apple M1 Pro, Docker Desktop, 8 vCPUs); they
+say nothing about more than 4 cores or about real Linux hardware. The sha256 of the
+binaries, conditions and commands are in
+[`2026-12-31-docker-desktop-plain-cost-repeat/`](../bench/baselines/2026-12-31-docker-desktop-plain-cost-repeat/README.md);
+[`tables.md`](../bench/baselines/2026-12-31-docker-desktop-plain-cost-repeat/tables.md) has
+throughput, latency, RSS and CPU of every build and cell.
+
+A ratio is the ratio of the medians of 5 runs; the two percentages after it are the
+run-to-run spreads of the build after and the build before ((highest - lowest) / median).
+A build is "ahead" only when every run of it is above every run of the other and the ratio
+differs from 1 by more than the larger spread; everything else is "overlap".
+
+### The bound on spare batches, again
+
+`ea5c8c3`, the merge of #97, over `9e2a975` before it.
+
+| values | cell | test | before, ops/s | after, ops/s | after / before | spreads | |
+|---|---|---|---:|---:|---:|---:|---|
+| 4096 bytes | 4 cores | get | 676,810 † | 591,175 † | 0.873 | 3.4% / 2.5% | before ahead |
+| | | set | 677,003 | 655,528 | 0.968 | 1.6% / 2.2% | before ahead |
+| | | mixed | 703,294 † | 632,926 † | 0.900 | 8.8% / 3.4% | before ahead |
+| | | mget16 | 33,789 | 34,600 | 1.024 | 7.0% / 7.2% | overlap |
+| | | mset16 | 36,633 | 35,509 | 0.969 | 13.7% / 17.3% | overlap |
+| | 2 cores, first | get | 245,170 | 270,464 | 1.103 | 53.3% / 85.5% | overlap |
+| | | set | 187,761 | 198,761 | 1.059 | 105.9% / 72.2% | overlap |
+| | | mixed | 167,816 | 199,795 | 1.191 | 113.2% / 82.3% | overlap |
+| | | mget16 | 4,941 | 5,682 | 1.150 | 77.6% / 14.8% | overlap |
+| | | mset16 | 16,118 | 15,168 | 0.941 | 74.8% / 17.2% | overlap |
+| | 2 cores, second | get | 344,610 | 340,045 | 0.987 | 21.8% / 36.4% | overlap |
+| | | set | 355,044 | 356,232 | 1.003 | 21.8% / 39.2% | overlap |
+| | | mixed | 325,950 | 353,847 | 1.086 | 17.2% / 41.1% | overlap |
+| | | mget16 | 12,318 | 13,497 | 1.096 | 65.5% / 74.2% | overlap |
+| | | mset16 | 16,403 | 17,032 | 1.038 | 83.2% / 36.3% | overlap |
+| | 1 core | get | 409,415 | 407,363 | 0.995 | 5.5% / 7.1% | overlap |
+| | | set | 291,109 | 287,226 | 0.987 | 8.0% / 5.1% | overlap |
+| | | mixed | 422,324 | 425,465 | 1.007 | 11.8% / 13.3% | overlap |
+| | | mget16 | 16,360 | 16,675 | 1.019 | 17.0% / 9.3% | overlap |
+| 32 bytes | 4 cores | get | 2,761,909 † | 2,850,533 † | 1.032 | 3.1% / 5.4% | overlap |
+| | | set | 2,549,278 † | 2,526,600 † | 0.991 | 4.3% / 5.7% | overlap |
+| | | mixed | 2,650,520 † | 2,666,116 † | 1.006 | 2.2% / 1.5% | overlap |
+| | | mget16 | 493,989 † | 490,790 † | 0.994 | 1.9% / 3.4% | overlap |
+| | 2 cores, first | get | 2,054,594 | 2,201,920 | 1.072 | 25.1% / 20.6% | overlap |
+| | | set | 2,014,763 | 2,045,200 | 1.015 | 19.7% / 13.2% | overlap |
+| | | mixed | 2,145,948 | 2,172,114 | 1.012 | 12.3% / 19.0% | overlap |
+| | | mget16 | 248,240 | 233,754 | 0.942 | 16.8% / 31.2% | overlap |
+| | 2 cores, second | get | 2,425,125 | 2,411,744 | 0.994 | 4.1% / 3.5% | overlap |
+| | | set | 2,240,406 | 2,248,483 | 1.004 | 3.8% / 1.9% | overlap |
+| | | mixed | 2,390,889 | 2,355,087 | 0.985 | 4.5% / 5.0% | overlap |
+| | | mget16 | 279,201 | 271,108 | 0.971 | 4.5% / 2.5% | overlap |
+
+† memtier used 70% or more of its vCPUs in at least one run: client-bound.
+
+**With 4096-byte values at 4 cores the bound costs throughput, and the earlier 0.796 for
+`get` is confirmed as a loss, though not as its size:** the repeat reads 0.873, every run
+of the build after is below every run of the build before, and the spreads are 3.4% and
+2.5% where they were 12.5% and 8.9%. `mixed` (0.900) and `set` (0.968) are behind in the
+same way. How large the loss of the server is stays open: in `get` and `mixed` both builds
+are client-bound, the build before more so (memtier at 88% and 86% of its vCPUs, against
+75% and 76%).
+
+**With 32-byte values no loss is seen.** At 4 cores all four tests overlap, with ratios of
+0.991 to 1.032, but both builds are client-bound (80% to 82%), so a slower server could
+hide behind the load generator. At 2 cores, where nothing is client-bound, the first
+invocation has spreads of 12% to 31% and decides nothing (the load average of the Mac went
+up to 30 in it); the second has 1.9% to 5.0% and overlaps in every test. One of its tests
+is close to the line: in `mget16` every run of the build after is below every run of the
+build before, by a ratio of 0.971, which is less than the larger spread.
+
+With 4096-byte values at 1 core all four tests overlap, with spreads of 5% to 17%.
+**With 4096-byte values at 2 cores nothing is decided**: the cell was measured twice, with
+spreads of 15% to 113% and of 17% to 83%, and a loss as large as the one at 4 cores would
+not show in either.
+
+Why the loss appears with large values at 4 cores was not investigated.
+
+### The hard output limit, again
+
+`7bc82f0`, the merge of #104, over `84fa363` before it. 1,000,000 keys, 32-byte values, 4
+cores.
+
+| test | before, ops/s | after, ops/s | after / before | spreads | |
+|---|---:|---:|---:|---:|---|
+| mget16 | 495,732 † | 494,806 † | 0.998 | 5.1% / 1.6% | overlap |
+| mset16 | 457,813 † | 457,587 † | 1.000 | 3.3% / 2.9% | overlap |
+| get | 2,351,478 † | 2,375,131 † | 1.010 | 5.8% / 6.6% | overlap |
+| set | 2,177,720 † | 2,137,823 † | 0.982 | 2.2% / 4.6% | overlap |
+
+**No cost is seen at 4 cores, and the cell is still client-bound.** All four tests overlap,
+for both builds with memtier at 74% to 80% of its vCPUs (medians). The load generator had 4
+vCPUs, as before: the VM has 8 and the server uses the other 4. A slower server could still
+hide behind it.
+
+### What these results do not show
+
+- The size of the loss with large values: that needs a load generator with room to spare,
+  on another host.
+- Whether the loss with 4096-byte values exists at 2 cores.
+- Value sizes between 32 and 4096 bytes, and other pipeline depths than 16. The earlier
+  cell at 4 cores and pipeline 64 was not repeated.
+- A quiet laptop: every invocation started with the load average of the Mac below 8, but it
+  was above 8 in 47% to 96% of the samples of every invocation except the one at 1 core.
+  A 4-core cell brings it there by itself.
+- Nothing about a replicated node, nothing beyond 4 cores, and nothing about real Linux
+  hardware.
 
 ## Memory
 

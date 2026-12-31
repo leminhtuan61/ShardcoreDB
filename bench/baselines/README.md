@@ -29,6 +29,15 @@ and `mset16` at 4 cores: the source of
 [`docs/benchmarks.md`](../../docs/benchmarks.md#the-hard-output-limit-looked-at-after-every-reply-2026-12-31).
 Its README names both binaries by their sha256.
 
+## 2026-12-31-docker-desktop-plain-cost-repeat
+
+Two measurements of the two directories around this one, taken again with 5 runs per build
+and the same binaries: the bound on a thread's spare batches (`9e2a975` against `ea5c8c3`)
+with 4096-byte and with 32-byte values, and the 4-core cell of the hard output limit looked
+at after every reply (`84fa363` against `7bc82f0`), all at pipeline 16: the source of
+[`docs/benchmarks.md`](../../docs/benchmarks.md#two-of-these-measurements-repeated-2026-12-31).
+Its README names every binary by its sha256 and says which cells are client-bound.
+
 ## 2026-12-31-docker-desktop-plain-cost
 
 A plain server (no `--peers`) before and after three changes, builds of ShardcoreDB only,
