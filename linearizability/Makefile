@@ -1,4 +1,4 @@
-.PHONY: test run run-kill run-linux run-kill-linux campaign campaign-linux
+.PHONY: test run run-kill run-linux run-kill-linux campaign campaign-linux soak soak-linux
 
 # Static checks and the test program's own tests: the checker, the network
 # between the nodes of a cluster, and cluster runs against a stand-in for a
@@ -37,3 +37,11 @@ campaign:
 
 campaign-linux:
 	../docker/dev/run.sh linearizability/campaign.sh $(CAMPAIGN_ARGS)
+
+# One cluster of three nodes for hours under a moderate load and faults,
+# checked the whole time; see soak.sh. `make soak SOAK_ARGS="30m"`.
+soak:
+	./soak.sh $(SOAK_ARGS)
+
+soak-linux:
+	../docker/dev/run.sh linearizability/soak.sh $(SOAK_ARGS)

@@ -324,6 +324,16 @@ func (n *processNode) running() (running, stopped bool) {
 	}
 }
 
+// pid is the number of the server's process, or 0 if it is not running.
+func (n *processNode) pid() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.cmd == nil || n.cmd.Process == nil {
+		return 0
+	}
+	return n.cmd.Process.Pid
+}
+
 // lastLine is the last line the server wrote to its log.
 func (n *processNode) lastLine() string {
 	written, err := os.ReadFile(n.log.Name())
