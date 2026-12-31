@@ -6,7 +6,7 @@ of the code on `main`, then those of a [replicated cluster](#replication).
 
 ## Out of scope for the first release
 
-- `MULTI`/`EXEC`, Lua scripting, eviction, and a cluster mode in the sense of Redis
+- `MULTI`/`EXEC`, Lua scripting, and a cluster mode in the sense of Redis
   Cluster (slots, `-MOVED`, keys spread over nodes).
 - Replication in the default build. It exists behind the cargo feature `replication`, to
   be tested and measured, with limits of its own ([below](#replication)).
@@ -71,8 +71,8 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   median was 0.1 ms with an eighth of the log live, 0.5 ms with three quarters, 1.1 ms with
   seven eighths and 2.5 ms with fifteen sixteenths; the slowest single writes took up to
   17 ms, and one 0.2 s, on a machine that was busy with other work.
-- There is no eviction. The memory limit refuses writes with `-OOM` when a shard is full
-  of live data, which means: every 1 MiB segment of its share but the one kept for the
+- Without a policy (`--max-memory-policy`) nothing is evicted. The memory limit then
+  refuses writes with `-OOM` when a shard is full of live data, which means: every 1 MiB segment of its share but the one kept for the
   cleaner is held, and each has less than 4096 bytes that are dead or unused (a segment
   with less is not worth cleaning). At a refusal up to one segment plus 0.4% of the rest
   of a shard's share is therefore not live data: 25.3% of the smallest share of 4 MiB,
@@ -82,6 +82,26 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   written. It covers the log and the large items, not the index, the connections or
   the process as a whole, and every shard has a fixed, equal share of it: one shard can be
   full while others are not.
+- [Eviction](configuration.md#eviction) differs from that of Redis:
+  - The policies are `noeviction`, `allkeys-clock` and `volatile-clock`. There is no LRU,
+    LFU, random or shortest-time-to-live policy, `OBJECT IDLETIME` and `OBJECT FREQ` do not
+    exist, and the policy cannot be changed while the server runs.
+  - Every shard evicts for itself, within its equal share of the limit. A shard with larger
+    values than the others evicts while they have room.
+  - The hit ratios that are published come from a simulator with synthetic traces
+    ([Architecture](architecture.md#eviction)). In some of them it is behind an exact LRU:
+    with many writes that change the size of a value, with some moving hot sets, and with a
+    share of less than 16 MiB per thread.
+  - A write that finds no room waits while up to two 1 MiB segments are walked, of which
+    what is in use is copied. With `volatile-clock` it can be more: if few keys have a time
+    to live, a write walks as many segments as it takes until those keys add up to a segment,
+    the whole shard in the worst case.
+  - Keys are evicted a segment at a time and ahead of need, so `evicted_keys` grows in steps,
+    and a full shard has up to a segment free.
+  - A value over 4096 bytes is stored on its own, and replacing it needs room for the old one
+    and the new one. A value of more than about half a shard's share can therefore be stored
+    but not replaced.
+  - With `--peers` nothing is evicted, and a policy that evicts is refused at startup.
 - On a node started with `--peers` the memory
   limit refuses a write before it is logged, by an estimate that errs on the side of
   refusing: three segments of a shard's share are set aside instead of one (the smallest

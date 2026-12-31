@@ -27,6 +27,7 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | `--output-buffer-limit BYTES` | Replies a connection may have waiting to be read by its client before the server stops taking requests from it; it resumes at half of this (default 1048576; 0 disables) |
 | `--output-buffer-hard-limit BYTES` | Replies waiting to be read above which a connection is closed (default 67108864; 0 disables; must not be below `--output-buffer-limit`). A single reply larger than this cannot be delivered |
 | `--max-memory BYTES` | Most memory the stored items may take up, divided evenly between the threads (default 0: no limit). See [Memory limit](#memory-limit) |
+| `--max-memory-policy POLICY` | What to do with a write that finds its shard full: `noeviction` answers it with `-OOM`, `allkeys-clock` and `volatile-clock` evict other keys for it (default `noeviction`). See [Eviction](#eviction) |
 | `--hot-keys on\|off` | Copy the keys that are read far more than others to every thread, which then answers reads of them itself (default `on`; `off` with `--peers`). See [Hot keys](#hot-keys) |
 | `--exact-queue-size` | Fail to start instead of running with smaller io_uring queues when the kernel cannot allocate the preferred size; use it when measuring |
 
@@ -85,14 +86,59 @@ equal share, rounded down to whole megabytes, and at least 4 MiB per thread is r
   write is answered with `-OOM` and changes nothing. A segment with less than 4096 dead or
   unused bytes is not worth reclaiming, so a full shard can hold that much in every
   segment (see [Limitations](limitations.md)). Reads, deletes and writes that do not
-  grow a value go on working. Nothing is evicted (`maxmemory_policy` is always
-  `noeviction`).
+  grow a value go on working. With a policy that evicts, the write gets its room from other
+  keys instead; see [Eviction](#eviction).
 - **Shares are per shard.** Keys are spread over the shards by hash, so the shares fill
   evenly when there are many keys; a single shard can still be full, and refuse writes to
   its keys, while others have room.
 
 `INFO` reports the limit as `maxmemory` and what is used as `used_memory` and the `log_*`
 fields ([INFO fields](commands.md#info-fields)).
+
+### Eviction
+
+`--max-memory-policy` says what happens to a write that finds its shard full:
+
+| Policy | Meaning |
+|---|---|
+| `noeviction` | The write is answered with `-OOM` (the default) |
+| `allkeys-clock` | Keys that have not been used lately are evicted for it, whichever they are |
+| `volatile-clock` | The same, but only keys with a time to live are evicted; if there are none, the write is answered with `-OOM` |
+
+The option corresponds to `maxmemory-policy` of Redis, and the prefixes mean what they mean
+there. What follows them does not: `clock` says how the keys are chosen, which is neither by
+the time of their last use (LRU) nor by a count of their uses (LFU), but by one bit per key
+that says whether it has been used since the clock last came by
+([how it works, and how it compares](architecture.md#eviction)). So the server does not
+accept `allkeys-lru` and the other names of Redis: it refuses to start and names the nearest
+policy it has.
+
+```sh
+shardcoredb --threads 4 --max-memory 1073741824 --max-memory-policy allkeys-clock
+```
+
+- **What it needs.** `--max-memory`, with at least 8 MiB per thread; 32 MiB or more per
+  thread is better, because a small share leaves the policy little to choose from. A server
+  that is given less does not start.
+- **What counts as a use.** Reading the value (`GET`, `MGET`, the counters) and any write
+  that finds the key. `EXISTS` and `TTL` do not count, as in Redis.
+- **When a write is still refused.** If nothing more may be evicted, or if the value does not
+  fit into the shard at all. Replacing a value needs room for the old one and the new one. An
+  `MSET` whose pairs do not all fit into a shard is answered with `-OOM`; it never evicts the
+  keys it has written for the later ones. After the reply they are keys like any other new
+  ones: if a command fills more than about a third of a shard, its first keys can be the next
+  to go.
+- **Every shard evicts for itself**, when its own share is full. If values differ much in
+  size, or [hash tags](commands.md#hash-tags) put many keys on one shard, a shard evicts while
+  others have room.
+- **Snapshots.** A snapshot that does not fit into the limit is loaded as far as it fits, and
+  a line on standard error says how many keys were evicted. With `noeviction` the server does
+  not start with it.
+- **Not with `--peers`.** The nodes of a cluster have to hold the same keys, and what is
+  evicted depends on the reads a node has seen. A policy that evicts is refused at startup.
+
+`INFO` reports `maxmemory_policy`, `evicted_keys` and `evicted_used_keys`
+([INFO fields](commands.md#info-fields)). The policy cannot be changed while the server runs.
 
 On a node started with `--peers` the limit is enforced earlier and by an estimate; see
 [A single replicated node](#a-single-replicated-node) and
