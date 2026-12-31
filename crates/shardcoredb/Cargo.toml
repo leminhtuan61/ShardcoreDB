@@ -3,6 +3,7 @@ name = "shardcoredb"
 description = "In-memory KV, shared-nothing thread-per-core, RESP-compatible (work in progress)"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [features]
