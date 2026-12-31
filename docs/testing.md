@@ -539,10 +539,25 @@ promoted, removed, the leader among them, and replaced under a new number after 
 lost their data), alone and while nodes are killed, stopped and cut off, with the mixes
 `membership`, `membership-kill`, `membership-partition` and `membership-snapshot` of
 `campaign.sh`. Besides the history it checks that the members agree on who they are
-afterwards and that a node that was removed has ended or refuses. Against the
-server these mixes have passed twelve runs of 20 seconds, three per mix, with a debug
-build at commit 5e32abe; no campaign of them has been run, and they are not part of the
+afterwards and that a node that was removed has ended or refuses. They are not part of the
 mix `all` nor of the short campaign.
+
+Two campaigns of these mixes ran three nodes on one arm64 machine in the development
+container, with a release build, ten times for 60 seconds under each of the four mixes,
+with one, two and four threads and the four workloads in turn. Every run passed: no
+history that is not linearizable, no members that differ between the nodes afterwards,
+no change that did not end, no removed node that served.
+
+| Build | Runs passed | Operations | Members added | Promoted | Removed | Removed nodes that ended by themselves | Snapshots sent to nodes behind the logs (`membership-snapshot`) |
+|---|---|---|---|---|---|---|---|
+| The `MEMBER` commands at cca5590, merged with ea5c8c3 | 40 of 40 | 4,889,780 | 113 | 82 | 108 | 74 | 112, of which 100 taken in |
+| fa0f671 | 40 of 40 | 1,985,958 | 101 | 82 | 105 | 71 | 53, of which 47 taken in |
+
+The second campaign ran while the machine was busy with other work, which is why it
+has fewer operations: on the quiet machine the two builds answer the same number in the
+same seed. Under `membership` alone about six nodes are added, five promoted and six
+removed in a run; with kills or partitions in the same run, which take turns with the
+steps, one or two of each.
 
 ### What the campaigns have found
 
