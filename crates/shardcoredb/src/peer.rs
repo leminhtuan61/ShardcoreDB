@@ -621,7 +621,9 @@ impl Peers {
     /// Connects to `remote` from now on: a node that became a member of
     /// the group, or one that may have. Dialled at the next tick if this
     /// node makes the connection. A node that is known already keeps its
-    /// connection, and is dialled at the address given here from now on.
+    /// connection, and is dialled at the address given here from now on:
+    /// at another address than before without the wait that the failures
+    /// at the old one had grown to.
     pub fn add_remote(&mut self, remote: Remote) {
         assert_ne!(remote.node, self.config.node, "a node is not its own peer");
         let known = self
@@ -629,6 +631,10 @@ impl Peers {
             .iter_mut()
             .find(|dial| dial.remote.node == remote.node);
         if let Some(dial) = known {
+            if dial.remote != remote {
+                dial.backoff = self.config.redial_ticks;
+                dial.wait = dial.wait.min(dial.backoff);
+            }
             dial.remote = remote;
             // What `remotes` says is where the node is dialled.
             for known in &mut self.config.remotes {
