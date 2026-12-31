@@ -79,23 +79,63 @@ fn every_change_moves_the_epoch_and_only_an_added_id_moves_the_highest() {
 #[test]
 fn an_id_is_never_used_again() {
     let table = three();
-    let used = |id: u64, lowest_free: u64| Err(MemberError::IdUsed { id, lowest_free });
-    assert_eq!(table.change(&add(3, "x")), used(3, 4));
-    assert_eq!(table.change(&add(2, "x")), used(2, 4));
+    let used = |id: u64, highest: u64| Err(MemberError::IdUsed { id, highest });
+    assert_eq!(table.change(&add(3, "x")), used(3, 3));
+    assert_eq!(table.change(&add(2, "x")), used(2, 3));
     let table = table.change(&MemberChange::Remove { id: 3 }).unwrap();
-    assert_eq!(table.change(&add(3, "x")), used(3, 4));
+    assert_eq!(table.change(&add(3, "x")), used(3, 3));
     let table = table.change(&add(9, "n9:7000")).unwrap();
     let table = table.change(&MemberChange::Remove { id: 9 }).unwrap();
     assert_eq!(table.voters(), [1, 2]);
     for id in 3..=9 {
-        assert_eq!(table.change(&add(id, "x")), used(id, 10), "id {id}");
+        assert_eq!(table.change(&add(id, "x")), used(id, 9), "id {id}");
     }
     assert!(table.change(&add(10, "x")).is_ok());
     let message = table.change(&add(3, "x")).unwrap_err().to_string();
     assert_eq!(
         message,
-        "node id 3 has been used in this cluster; ids are never reused. The lowest free id is 10"
+        "node id 3 is not above the highest id this cluster has had (9); ids are never reused. \
+         The lowest free id is 10"
     );
+}
+
+#[test]
+fn the_last_id_there_is_is_not_taken_and_no_sum_runs_over() {
+    let table = three();
+    let last = u64::MAX;
+    assert_eq!(
+        table.change(&add(last, "x")),
+        Err(MemberError::IdTooHigh(last))
+    );
+    assert_eq!(
+        MemberError::IdTooHigh(last).to_string(),
+        "node id 18446744073709551615 is the highest id there is, and would leave none for a \
+         node after it"
+    );
+    // The one below it is the last that is taken, and after it none is.
+    let table = table.change(&add(last - 1, "n:7000")).unwrap();
+    assert_eq!(table.highest_id(), last - 1);
+    let table = table
+        .change(&MemberChange::Remove { id: last - 1 })
+        .unwrap();
+    let error = table.change(&add(4, "x")).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "node id 4 is not above the highest id this cluster has had (18446744073709551614); \
+         ids are never reused. No id is free"
+    );
+    assert_eq!(
+        table.change(&add(last, "x")),
+        Err(MemberError::IdTooHigh(last))
+    );
+    // A table that was read with the last id as its highest says so too.
+    let read = MemberTable::new(0, last, table.members().to_vec()).unwrap();
+    let error = read.change(&add(last, "x")).unwrap_err();
+    assert!(error.to_string().ends_with("No id is free"), "{error}");
+    assert_eq!(lowest_free(3), Some(4));
+    assert_eq!(lowest_free(last - 2), Some(last - 1));
+    assert_eq!(lowest_free(last - 1), None);
+    assert_eq!(lowest_free(last), None);
 }
 
 #[test]

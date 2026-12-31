@@ -26,6 +26,7 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 | `DBSIZE` | Keys on all shards, added up. Can include expired keys that have not been removed yet. On a node started with `--peers` it is a read of every shard, answered by the node that leads; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
 | `INFO [section ...]` | Sections `Server`, `Clients`, `Memory`, `Persistence`, `Stats` and `Keyspace`, added up over all shards; see [INFO fields](#info-fields). `redis_version` is reported for clients that choose their commands by it. A node started with `--peers` has a `Replication` section as well; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
 | `BGSAVE`, `SAVE`, `LASTSAVE` | See [Snapshots](snapshots.md). They need `--snapshot-dir`; without it `BGSAVE` and `SAVE` are answered with an error. On a node started with `--peers` they ask every shard of that node for its own snapshot, and `LASTSAVE` is the oldest of the shards' last ones; see [A single replicated node](configuration.md#a-single-replicated-node). |
+| `MEMBER LIST`, `MEMBER ADD id host:port`, `MEMBER PROMOTE id`, `MEMBER REMOVE id` | The members of a cluster of nodes; see [Changing the members](replication.md#changing-the-members). On a server without `--peers`, or built without the feature `replication`: `-ERR MEMBER is about the members of a cluster, and this server is not a node of one: it runs without replication`. |
 
 Replies, error messages and corner cases follow Redis; a
 [differential test](testing.md#differential-test-against-redis) compares them reply by reply.
@@ -71,6 +72,8 @@ on keys; the others refuse them.
 | `INFO` (sections `memory`, `persistence`, `stats`, `keyspace`), `DEBUG KEYS` | After the writes before them | Answered from what the node holds: diagnostics, not a read of the cluster |
 | `INFO` (sections `server`, `clients`, `replication`), `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `COMMAND`, `CLIENT` | Answered at once | Answered at once |
 | `BGSAVE`, `SAVE` | A snapshot of every shard of that node | The same |
+| `MEMBER LIST` | The members of the cluster as the node has them | The same |
+| `MEMBER ADD`, `MEMBER PROMOTE`, `MEMBER REMOVE` | Change the members, one node at a time; see [Changing the members](replication.md#changing-the-members) | `-READONLY Node N leads the cluster; nothing was done, send the command there` |
 
 Replies a server without `--peers` never gives:
 

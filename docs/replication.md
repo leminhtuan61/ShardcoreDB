@@ -16,7 +16,7 @@ measured. It has only run on one machine, with every node a process on the same 
 - [Guarantees](#guarantees)
 - [When things fail](#when-things-fail)
 - [Snapshots and catching up](#snapshots-and-catching-up)
-- [Membership is fixed](#membership-is-fixed)
+- [Changing the members](#changing-the-members)
 - [Limits and what has not been verified](#limits-and-what-has-not-been-verified)
 
 Every command and every reply on this page was run on a cluster of three nodes in the
@@ -96,7 +96,7 @@ What each option is for:
 | `--cluster-id ID` | A number of your choice, the same on every node. Nodes of different clusters refuse each other |
 | `--threads N` | **The same on every node.** The number of threads is the number of shards, and thread `i` replicates with thread `i` of the others. Without `--threads` a node takes one thread per core, which differs between machines that differ: always give it |
 | `--data-dir DIR` | Where the node keeps `node.meta` and, per shard, the log and the snapshot. A directory of its own for every node, used by one server at a time; created at the first start of a new cluster if it is missing |
-| `--cluster-state new\|existing\|join` | `new` at the first start of a new cluster, on every node: the data directory is empty or missing and becomes this node's. `existing` (the default) at every other start: the directory must be the one the node had. `join` at the first start of a node that a running cluster is to add: see [Membership is fixed](#membership-is-fixed) |
+| `--cluster-state new\|existing\|join` | `new` at the first start of a new cluster, on every node: the data directory is empty or missing and becomes this node's. `existing` (the default) at every other start: the directory must be the one the node had. `join` at the first start of a node that a running cluster is to add: see [Membership is fixed](#changing-the-members) |
 | `--bind ADDR` | The peer ports listen on this address too. The default, `127.0.0.1`, only works for nodes on one machine; for nodes on several machines give each the address its entry in `--peers` names |
 | `--peer-listen ADDR:PORT` | Where the node listens for the others, if not at its entry in `--peers`; see [below](#a-node-that-is-not-reached-where-it-listens) |
 | `--wal-sync always\|never` | When the log reaches the disk; see below. `always` is the default. `interval:MS` is read and refused |
@@ -232,7 +232,7 @@ starts. Give every node the same, or the weakest setting is what the cluster has
 - **A directory belongs to the node that wrote it, as it is.** A node does not start on an
   emptied directory, and **a data directory must never be put back from a copy** (a
   backup, a file system snapshot, a copy made while the node was stopped); see
-  [Membership is fixed](#membership-is-fixed).
+  [What does not change](#what-does-not-change).
 
 ## A start that is refused
 
@@ -359,7 +359,9 @@ max_memory_mismatches:0
 |---|---|
 | `role` | `master` on the node that leads shard 0, `slave` elsewhere (`HELLO` says `master` and `replica`) |
 | `node_id`, `leader_node_id` | This node, and the node that leads shard 0; 0 while none is known |
-| `cluster_nodes`, `cluster_learners`, `members_epoch` | The nodes of the cluster that vote, those that are members and do not vote yet, and the number of changes the members have been through, as the first shard of this node has them. All 0 on a node that was started with `--cluster-state join` and has not been added |
+| `cluster_nodes`, `cluster_voters`, `cluster_learners`, `members_epoch` | The nodes of the cluster that vote (under both names), those that are members and do not vote yet, and the number of changes the members have been through, as the first shard of this node has them. All 0 on a node that was started with `--cluster-state join` and has not been added |
+| `members_diverged` | Shards of this node whose members are more than one change away from those of the first shard: 0 unless something is wrong |
+| `member_N` | Per member: its address, `voter` or `learner`, in how many shards of this node it is that, whether every thread is connected to it and, on the node that leads every shard, how far it is behind; see [Watching a change](#watching-a-change) |
 | `shards_led`, `shards_served` | Shards this node leads, and shards it answers commands for. The leader node serves clients fully when `shards_served` equals the number of shards: each shard elects on its own and the nodes then bring the leaders to the node that leads shard 0, so for a moment after an election a node can be `master` and still answer `-TRYAGAIN` or `-READONLY` for the keys of some shards |
 | `shards_ready`, `ready` | Shards that are ready, and `1` when every shard is. A node answers `PING` as soon as it listens, before its shards know a leader. A shard is ready once it knows a leader, has executed its log up to what was committed when it first knew one after the start, and is not in the middle of being sent a snapshot; on the node that leads, once it also serves. Wait for `ready:1` after starting a node rather than sending a command until it is taken. It does not say that a follower has everything the leader has: compare `applied` with the leader's `commit` for that, to within a tick: both are figures of the node's last tick, so a write that the leader has just acknowledged may not be counted in its `commit` yet |
 | `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), to how many other nodes the thread is connected (2 when all three nodes are up), whether it is ready, to how many nodes it is sending a snapshot (`sending`), whether it is loading one (`loading`), and the number of changes of the members the shard has got to (`members_epoch`; the shards follow the first one). The figures are those of the last tick, except `ready` |
@@ -736,8 +738,9 @@ shard.
 
 **A log file is damaged.** The end of a log that a crash cut short is cut off at the
 start. A log that does not read at a place that had been synced refuses the start (see
-[the table above](#a-start-that-is-refused)) and the files are left as they are. There is
-no supported way to bring such a node back: see [Membership is fixed](#membership-is-fixed).
+[the table above](#a-start-that-is-refused)) and the files are left as they are. Such a
+node is not brought back: it is removed and a new node, with a new id and an empty
+directory, is added in its place; see [Changing the members](#changing-the-members).
 
 **The memory limit is reached.** Writes that need room are answered `-OOM`; reads and
 `DEL` go on ([Memory](#memory)). The node does not stop.
@@ -794,16 +797,171 @@ A small `--raft-snapshot-bytes` means more snapshots and more often a whole snap
 node that was away; a large one means more disk and memory for the log and a longer
 restart.
 
-## Membership is fixed
+## Changing the members
 
-**Nothing is added or removed at runtime yet.** The nodes of a cluster are those of
-`--peers` at its first start. There is no command that adds a node, removes one, or
-replaces one. To change the nodes today, start a new cluster and write the data to it
-through a client.
+The nodes of a cluster are those of `--peers` at its first start, and from then on those
+that the `MEMBER` commands make them. A node is added as a **learner**, which is sent
+everything and has no vote; it is made a voter by a second command, when it has caught
+up; and a node is removed by a third. One change is made at a time.
 
-**What is there for it.** The groups of the shards can change their members, and the
-server carries the change through everything it keeps and does; what is missing is the
-command that asks for one.
+```text
+MEMBER LIST                 the members, as the node that is asked has them
+MEMBER ADD id host:port     the node becomes a learner
+MEMBER PROMOTE id           the learner becomes a voter
+MEMBER REMOVE id            the node, voter or learner, is a member no more
+```
+
+`MEMBER LIST` is answered by every node. The other three are sent to the node that leads
+(`role:master` in `INFO replication`); any other node answers `-READONLY Node N leads
+the cluster; nothing was done, send the command there`.
+
+### Replacing a node
+
+Node 3 of a cluster of the nodes 1, 2 and 3 is replaced by a new node 4:
+
+```sh
+# 1. Start the new node: an id the cluster never had, an empty data directory,
+#    --cluster-state join, and --peers naming itself and nodes of the cluster.
+shardcoredb --port 6384 --threads 2 --node-id 4 --cluster-id 7 --data-dir /data/n4 \
+  --peers 1=10.0.0.1:7000,2=10.0.0.2:7000,4=10.0.0.4:7000 --cluster-state join &
+
+# 2. On the leader: add it, at the address the other nodes reach it at.
+redis-cli -p 6381 MEMBER ADD 4 10.0.0.4:7000        # +OK
+
+# 3. Wait until it has caught up, then give it its vote.
+redis-cli -p 6381 MEMBER LIST
+#   epoch=1 highest_id=4 leader=1
+#   id=1 addr=10.0.0.1:7000 role=voter shards=2/2 connected=1 behind=0
+#   id=2 addr=10.0.0.2:7000 role=voter shards=2/2 connected=1 behind=0
+#   id=3 addr=10.0.0.3:7000 role=voter shards=2/2 connected=0
+#   id=4 addr=10.0.0.4:7000 role=learner shards=2/2 connected=1 behind=0
+redis-cli -p 6381 MEMBER PROMOTE 4                  # +OK
+
+# 4. Remove the old node. If it still runs, it stops by itself.
+redis-cli -p 6381 MEMBER REMOVE 3                   # +OK
+```
+
+The order matters: with the new node added and promoted first, the cluster has four
+voters of which three answer while the old one is removed. Removing first leaves two
+voters, and the cluster stops if one of them fails before the new node votes.
+
+The new node answers `PING` and `INFO` from the moment it listens. Until it is added it
+holds nothing and says `ready:0`; commands on keys are answered as on any node that does
+not lead. `ready:1` means that it is a member, knows its leader and has executed the log
+up to it.
+
+`--threads` of the new node is that of the cluster, and the address of `MEMBER ADD` is
+the first port of its range of peer ports, as in `--peers`.
+
+### What the commands answer
+
+`+OK` means that the change is made **in every shard of the leader node**: each shard is
+a group of its own, the change is made in the first and the others follow it within a
+few ticks. For `MEMBER REMOVE` it means that the node is a member of no shard there.
+`MEMBER LIST` and `INFO` on that node, asked on any connection after the `+OK`, have the
+change. Wait for the `+OK` before you ask: a `MEMBER LIST` or `INFO` sent behind the
+command in the same write is answered from what the node has while the change is still
+being made. The other nodes apply the change as they apply any entry of the log.
+
+A command that asks for what is the case already answers `+OK` again: it can be sent a
+second time when the reply was lost. If the node stops leading while a command waits,
+**the connection is closed without a reply**, as for a write whose outcome is not known:
+the change was made or it was not, and sending the command again, to the node that leads
+now, finds out and makes it if it was not.
+
+A command that is refused has done nothing. The refusals, in the order in which they are
+looked for:
+
+| When | Reply |
+|---|---|
+| The node does not lead | `-READONLY Node 2 leads the cluster; nothing was done, send the command there`, or `-TRYAGAIN the cluster has no leader that serves it right now; nothing was done, try again` |
+| `ADD` of a member at another address than it has | `-ERR node 4 is a member at another address` |
+| `ADD` of an id more than 1000 above the highest the cluster has had | `-ERR node id 5000 is more than 1000 above the highest id this cluster has had (4); the lowest free id is 5` |
+| `ADD` of an id that is not above the highest the cluster has had | `-ERR node id 3 is not above the highest id this cluster has had (4); ids are never reused. The lowest free id is 5` |
+| `ADD` at the address of a member | `-ERR the address is that of node 2` |
+| `ADD` at ports that do not exist or that a member on the same host has | `-ERR node 5 at 10.0.0.5:65535 needs the ports 65535 to 65536 with 2 threads, and the highest port is 65535`, or `-ERR node 5 at 10.0.0.2:7001 would take the ports 7001 to 7002, and node 2 at 10.0.0.2:7000 has 7000 to 7001` |
+| `ADD` while there is a learner | `-ERR there is a learner already (node 4): promote or remove it first` |
+| `PROMOTE` of a node that is not a member | `-ERR node 4 is not a learner` |
+| `REMOVE` of an id above every id the cluster has had | `-ERR node 9 is not a member` |
+| `REMOVE` of the only voter | `-ERR node 1 is the only member that votes` |
+| Another change is not made in every shard yet | `-TRYAGAIN a change of the members is in progress (epoch 5, 1 of 2 shards); nothing was done, try again` |
+| The node leads the first shard and not every other one yet | `-TRYAGAIN this node leads 1 of the 2 shards right now; nothing was done, try again` |
+| `PROMOTE` of a learner that has not caught up | `-ERR node 4 is not caught up: shard 1 is 5210 entries behind` (or `has not heard from it`, or `is still bringing it to where its log goes on`) |
+| `REMOVE` that leaves too few voters that answer | `-ERR removing node 3 would leave 2 voters of which 1 answers: the cluster would stop` |
+| `REMOVE` that leaves too few voters that are caught up | `-ERR removing node 3 would leave 2 voters of which 1 is caught up in shard 1: its writes would wait for the others` |
+| `REMOVE` of the leader itself | `-TRYAGAIN node 2 is handing leadership to node 1; send the command there` |
+
+- **Ids are never used again.** The cluster remembers the highest id it has had, and a
+  new node gets an id above it. A node that was removed comes back as a new node, with a
+  new id and an empty directory. `REMOVE` of an id at or below the highest that is not a
+  member answers `+OK`: it was removed already.
+- **An id is at most 1000 above the highest.** An id that is added takes every id below
+  it with it, so one typed wrong costs a thousand ids at most and not all there are. The
+  last id a number can hold, 18446744073709551615, is no node's: `--peers` refuses it as
+  well.
+- **The ports are checked as a start checks them.** A node listens for the other nodes
+  on its port and the `--threads - 1` ports above it, with the number of threads of the
+  node that takes the command: they must exist, and be no port of a member on the same
+  host.
+- **A mistake in an address is repaired under a new id.** A node that was added at an
+  address or under a host name where nothing answers is a learner that never catches
+  up. The cluster goes on with it and its nodes start with it; remove it, and add the
+  node under the next id.
+- **One learner at a time, one change at a time.** A change is finished in every shard
+  before the next is taken, whichever node leads by then.
+- **Caught up** means, in every shard: the leader has heard from the node, sends it
+  entries as they come rather than a snapshot, and the node is within 4096 entries of
+  the end of the leader's log. A learner is promoted when it is caught up. A `REMOVE` is
+  refused when, of the voters that would be left, fewer than a majority are caught up in
+  some shard: the writes of that shard would wait until the others are. The rule is
+  about availability, not safety: a voter that is far behind counts towards the majority
+  and cannot help reach it. The command may be sent again until it is taken.
+- **`PROMOTE` and `REMOVE` are decided by answers that are newer than the command.**
+  When the command comes, every shard of the leader asks the members with a heartbeat.
+  The command is taken as soon as enough of them have answered that in every shard, which
+  takes a few ticks, and refused if they have not within one election timeout. What the
+  leader knew before does not count: a node that ended a moment ago still looked well
+  then. A `REMOVE` is refused when, of the voters that would be left, fewer than a
+  majority answer. The removal itself is confirmed by the old voters, the node that
+  leaves among them, so it would be answered `+OK`, and no write could be confirmed after
+  it. A node that is down can always be removed while a majority of the others answers.
+  The answers are from before the change is made: a voter can still end between its
+  answer and the change, as it can at any time afterwards, and a cluster left with too
+  few voters by that waits for one of them to come back.
+- **A command that waits ends.** If the change is not made in every shard within ten
+  election timeouts, the connection is closed without a reply, as when the node stops
+  leading: the change was made or it was not, and the command is sent again.
+- **The leader does not remove itself.** It hands leadership to the voter that has most
+  of its log among those that answered and are sent entries as they come, and says so; the command is then sent to the new leader.
+- **A node that was removed stops** by itself, once every one of its shards has removed
+  it ([below](#what-carries-a-change)). While it still runs it answers `MEMBER LIST`
+  with the last members it knew and refuses commands on keys with an error.
+- **`--peers` at a later start is a hint.** The members are those the node wrote down
+  (`node.meta`, above); a `--peers` that differs is said in a warning and used only to
+  find the cluster.
+- **Promotion is by hand.** Nothing promotes a learner or removes a node that is down by
+  itself.
+
+### Watching a change
+
+`MEMBER LIST` is an array of lines. The first is `epoch=E highest_id=H leader=L`: the
+number of changes made, the highest id the cluster has had, and the node that leads (0
+if none is known). Then a line per member:
+
+| Field | Meaning |
+|---|---|
+| `id`, `addr`, `role` | The member, the address the other nodes reach it at, and `voter` or `learner` |
+| `shards=k/N` | In how many of the N shards of this node the member is what the first shard says. Below N while a change is on its way through the shards |
+| `connected` | `1` if every thread of this node has a connection to the member (always `1` for the node itself) |
+| `behind` | Only on the node that leads every shard: how many entries the member is behind the end of the leader's log, in the shard where it is furthest behind. Missing for a member the leader has not heard from |
+
+`INFO replication` has the same per member (`member_4:addr=10.0.0.4:7000,role=learner,shards=2/2,connected=1,behind=0`),
+and `cluster_voters`, `cluster_learners`, `members_epoch` and `members_diverged`: the
+number of shards of this node whose members are more than one change away from those of
+the first shard. It is 0 unless something is wrong; such a shard proposes nothing and
+waits.
+
+### What carries a change
 
 - The members of a shard, each with its address and whether it votes, are in the shard's
   snapshot (format version 3) and in the entries of its log, and the members of the
@@ -812,12 +970,14 @@ command that asks for one.
   which are its members since a server that wrote that version could not change them. A
   version 2 file whose ids are not those is refused with a message rather than read with
   addresses that are a guess.
-- `--cluster-state join` starts a node that is to be added: on an empty or missing data
-  directory, with an id the cluster never had, and with `--peers` naming itself and
-  nodes of the cluster. It holds nothing, votes for nobody and waits until the cluster
-  adds it, after which it is sent the log or a snapshot of every shard. A node that is
-  started with `new` by mistake where `join` was meant forms a cluster of its own with
-  what `--peers` names, and stops when the real cluster tells it otherwise.
+- A change is one entry of the log of the first shard. Each other shard has its own log
+  and its own members; its leader proposes the same change when it sees that the first
+  shard has applied one, so that every shard ends with the same members. A node that
+  ends between the two leaves shards with different members, and whichever node leads
+  them next finishes the change.
+- A node that is started with `--cluster-state new` by mistake where `join` was meant
+  forms a cluster of its own with what `--peers` names, and stops when the real cluster
+  tells it otherwise.
 - Every thread connects to the members of its own shard, at the addresses the members
   have, and stops connecting to a node that was removed. The node with the lower id connects, as before; a node that has had
   no connection to one with a lower id for 50 ticks connects itself, so that a node which
@@ -864,11 +1024,14 @@ command that asks for one.
 - Nodes that speak different versions of the protocol between nodes (it is at version
   2) refuse each other's connections and say so; run the same version of the server on
   every node.
+- There is no joint consensus: one node is added, promoted or removed per change, which
+  is what keeps any two majorities, of the members before and after, overlapping.
 
-What follows from it:
+### What does not change
 
-- **A node that is lost for good is not replaced.** The cluster goes on with two nodes
-  and stops at the next failure.
+- **A lost majority is not recovered.** `MEMBER` needs a leader, and a leader needs a
+  majority of the voters. With two of three data directories gone, the node that is left
+  cannot be made to serve. Replace a node that is lost while the others still answer.
 - **A node must come back with the data directory it had.** A node that comes back
   without entries it had confirmed, or without the votes it gave, can make the others
   lose an answered write or elect two leaders for one term: they count on both. The
@@ -894,15 +1057,13 @@ What follows from it:
     or between its start and the leader's first message, in which it may already have
     voted. A copy of a data directory is not a backup of a node; a backup of the data is
     what a client reads from the cluster.
-- **A lost majority is not recovered.** With two of three data directories gone, the node
-  that is left cannot be made to serve.
-
 ## Limits and what has not been verified
 
 Limits:
 
 - **Linux only, feature `replication`, off by default.**
-- **Membership is fixed** ([above](#membership-is-fixed)).
+- **One node is added, promoted or removed at a time**, by hand
+  ([above](#changing-the-members)).
 - **Hot keys are off** with `--peers`.
 - **A request longer than 4,128,768 bytes (about 3.9 MiB) is refused**, since a log entry
   has to fit into a message to another node:
@@ -939,14 +1100,17 @@ Not verified:
   and `pause`, no violation) were made before the time and memory rules, the ordered
   commands without a key and the snapshots were added, and it has not been run with a
   small `--raft-snapshot-bytes`.
-- **Membership change**: there is none.
+- **Changes of the members**: tested on three to seven real nodes on one machine, with
+  the nodes ended at the places between the steps of a change; not on more than one
+  machine, not with more than one change asked for at the same moment by several
+  clients over a long time, and not under the linearizability test.
 - **Hot keys with `--peers`**: refused, so never run.
 - **Different `--max-memory` on the nodes.** The warning and the `INFO` fields are tested
   on three nodes of which one has another limit; the rule (a node stores what the log
   says, beyond its limit) on a node restarted with half its limit, not on three nodes with
   three limits.
 - **An older copy of a data directory after a change of leader**: not recognised, as said
-  under [Membership is fixed](#membership-is-fixed).
+  under [What does not change](#what-does-not-change).
 - **A lock on a network file system.**
 - **Nodes whose clocks differ.**
 - **Client libraries that do not follow the leader.** go-redis with the loop above is

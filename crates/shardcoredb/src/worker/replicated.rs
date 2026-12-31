@@ -132,8 +132,11 @@
 //! its log or its snapshot, the others are the members they still are,
 //! and the node finishes as it would have.
 //!
-//! Nothing in the server asks for a change of the members yet. The tests
-//! do, through a file: see [`TEST_CHANGES`].
+//! The members are changed with the `MEMBER` commands
+//! ([`dispatch::replicated`](crate::dispatch::replicated)); what a thread
+//! knows of the members of its shard, it says at every tick
+//! ([`NodeStatus::publish_members`]). The tests of the transport also ask
+//! for a change through a file: see [`TEST_CHANGES`].
 //!
 //! # Syncing
 //!
@@ -378,7 +381,7 @@ use crate::cluster::names::Answer;
 use crate::cluster::{
     META_NAME, NodeMeta, NodeStatus, Peer, Settings, ShardFigures, WalSync, removed_message,
 };
-use crate::dispatch::replicated::{Replica, Stop, Waiting};
+use crate::dispatch::replicated::{Replica, Stop, Waiting, describe_members, members_asked};
 use crate::dispatch::{SHARD_LAYOUT, ShardOutcome};
 use crate::info::unix_time_ms;
 use crate::peer::{self, Event, Peers, Why};
@@ -452,8 +455,8 @@ const REMOVED_SAY_TICKS: usize = 500;
 const HINT_TICKS: u32 = 50;
 
 /// The name of a variable of the environment with which the thread of the
-/// first shard takes changes of the members from a file, for tests: the
-/// server has no command for them yet. With the variable set to anything,
+/// first shard takes changes of the members from a file, for tests that
+/// are not about the `MEMBER` commands. With the variable set to anything,
 /// the thread looks at every tick for the file [`TEST_CHANGE_FILE`] in the
 /// data directory, which holds one line,
 ///
@@ -779,6 +782,9 @@ pub(super) struct Replication {
     /// The members of the shard's group that the transport was last set
     /// up for ([`Replica::members_version`]); 0 for none.
     members_seen: u64,
+    /// The last question of a `MEMBER` command to the members that this
+    /// thread has passed on to its group ([`NodeStatus::ask_members`]).
+    asked: u64,
     /// Ticks until the nodes whose address is not there are asked for
     /// again; 0 if there is none.
     resolve_in: u32,
@@ -1054,6 +1060,7 @@ impl Worker {
                 true => 0,
                 false => members_seen,
             },
+            asked: 0,
             resolve_in: 0,
             unfound: Vec::new(),
             version_refused: false,
@@ -1275,7 +1282,16 @@ impl Worker {
         else {
             return Ok(());
         };
-        replica.tick(&replication.status.view);
+        // The thread of the first shard asks its own group when it takes
+        // the command.
+        if id != 0 {
+            members_asked(replica, &replication.status, &mut replication.asked);
+        }
+        // The place is named where the shard is about to propose the
+        // change that has it follow the first one.
+        replica.tick_with(&replication.status.view, &mut |_| {
+            crate::cluster::place("member-follow");
+        });
         // The thread takes nothing from the other nodes while it has
         // more of a snapshot than it has loaded: the member answers
         // for the heartbeats it does not see meanwhile.
@@ -1353,6 +1369,7 @@ impl Worker {
                 known,
             )));
         }
+        say_members(id, replication, replica);
         Ok(())
     }
 
@@ -1442,6 +1459,9 @@ impl Worker {
             .caught_up
             .is_some_and(|commit| applied >= commit)
             && !replica.empty()
+            // A node that joins is ready when it is a member, by the log
+            // or the snapshot it was sent; one that was removed is not.
+            && replica.members().contains(replication.node)
             && (state.serving || (!state.led && state.leader != 0));
         if ready != replication.ready {
             replication.ready = ready;
@@ -1453,6 +1473,10 @@ impl Worker {
         if replica.members_version() != replication.members_seen {
             replication.members_seen = replica.members_version();
             follow_members(id, replication, store, replica)?;
+            // Not only at the next tick: a command that changes the
+            // members is answered when every shard has said that it has
+            // them.
+            say_members(id as u32, replication, replica);
         }
 
         // The handshake of a new connection, and the frames by connection.
@@ -1977,6 +2001,16 @@ fn follow_members(
     replication.transfers.keep(store, &others);
     replication.others = others;
     Ok(())
+}
+
+/// Says what the thread of shard `id` knows of the members of its group,
+/// for `MEMBER`, `INFO` and the thread of the first shard.
+fn say_members(id: u32, replication: &Replication, replica: &Replica) {
+    let peers = replication.peers.as_ref();
+    let connected = |node: u64| peers.is_some_and(|peers| peers.connected(node));
+    (replication.status).publish_members(id, |members| {
+        describe_members(replica, members, replication.asked, connected);
+    });
 }
 
 /// Where a member is reached is what the members of the shard's group say

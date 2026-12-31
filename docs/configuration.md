@@ -270,8 +270,8 @@ shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcore
 
 Every node is started with the same `--peers`, `--cluster-id` and `--threads`, and its own
 `--node-id` and data directory. `--cluster-state new` is given at the first start of a new
-cluster and at no other: without it a node starts only on the data directory it had. The nodes of a cluster are fixed: none can be added,
-removed or replaced while it runs or afterwards. What a node does on top of what a single replicated node
+cluster and at no other: without it a node starts only on the data directory it had. Afterwards nodes are added, promoted and removed one at a time with the `MEMBER`
+commands; see [Changing the members](replication.md#changing-the-members). What a node does on top of what a single replicated node
 does:
 
 - **Every shard is replicated on its own.** Thread `i` of a node keeps shard `i`, and talks
@@ -325,9 +325,11 @@ does:
 - **`HELLO`** reports `role` `master` on the leader node and `replica` elsewhere, with
   `node_id` and `leader_node_id` (0 while none is known). **`INFO replication`** (also part
   of `INFO` without arguments) has `role` (`master` or `slave`), `node_id`,
-  `leader_node_id`, `cluster_nodes`, `cluster_learners`, `members_epoch`, `shards_led`, `shards_served`, `shards_ready`,
+  `leader_node_id`, `cluster_nodes`, `cluster_voters`, `cluster_learners`, `members_epoch`, `members_diverged`, `shards_led`, `shards_served`, `shards_ready`,
   `ready`, one line per shard
   (`shard_0:role=leader,serving=1,leader=1,term=3,commit=120,applied=120,peers_connected=2,ready=1,sending=0,loading=0,members_epoch=0`),
+  one line per member
+  (`member_4:addr=10.0.0.4:7000,role=learner,shards=2/2,connected=1,behind=0`),
   `peer_frames_dropped`, and what the members of the shards have counted, added up over
   the shards, as `raft_*` lines. `sending` is the number of nodes the shard is sending a
   snapshot to, and `loading` is 1 while a snapshot of another node arrives. The per-shard
@@ -365,7 +367,7 @@ does:
   time when the others have run for a while. (A node that had been part of the cluster
   and comes back with an emptied data directory, or a copy of an older one, is another
   matter: it is not started, or stops when the leader shows that it has lost entries; see
-  [Membership is fixed](replication.md#membership-is-fixed).) It then sends that node
+  [What does not change](replication.md#what-does-not-change).) It then sends that node
   the snapshot file of the shard, in pieces of 64 KiB between its other messages and
   only as fast as the node takes them. The file is read through the thread's io_uring:
   the thread asks for a piece and goes on with its other work until the piece is there,
