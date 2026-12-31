@@ -352,7 +352,7 @@ The tables come from the committed files:
 python3 bench/baselines/2026-12-30-docker-desktop-write-cost/tables.py
 ```
 
-## Memory
+### Memory in the throughput runs
 
 RSS of the server after each step, from `/proc`; the full `INFO memory` before and after every
 step is in the baseline directories (`info-memory.txt`).
