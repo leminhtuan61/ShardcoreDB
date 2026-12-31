@@ -14,8 +14,9 @@
 //! reap                    completions of the log file are recorded by the file
 //! begin_replicated        the member is told how far its log is written and
 //!                         synced; a log that failed ends the server here.
-//!                         Then one tick for every tick interval that has passed,
-//!                         for the member and for the connections to other nodes
+//!                         Then one tick if the tick interval has passed, for
+//!                         the member and for the connections to other nodes
+//!                         (a thread that is late gives it in end_replicated)
 //! bytes of other nodes    on_peer: what arrives on a connection to another node
 //!                         goes through its link into the member, frame by frame
 //! requests of clients     dispatch_replicated: writes and reads are handed in
@@ -198,7 +199,17 @@
 //!
 //! The ticks of the member are counted on a monotonic clock, read once per
 //! iteration and only on a replicated server. The loop does not sleep past
-//! the next tick.
+//! the next tick. An iteration gives at most one tick. A thread that finds
+//! more than one interval gone (it was kept off the processor, the process
+//! was stopped, or an iteration took that long) first takes what the
+//! other nodes sent meanwhile and gives its tick after that, at the end
+//! of the iteration: the time it was
+//! away is not counted as time in which nobody was heard, so a leader
+//! whose followers answered all the while stays the leader, a follower
+//! reads the heartbeats that wait for it before it asks to be elected, and
+//! the handshakes under way are not given up. The ticks that were missed
+//! are not made up for; why that costs time and nothing else is said in
+//! [`ticks`](shardcoredb_replication::ticks).
 //!
 //! # Snapshots
 //!
@@ -360,6 +371,7 @@ use shardcoredb_replication::peer::{HandshakeError, InboundError, Mismatch};
 use shardcoredb_replication::shard::{
     ChangeError, Do, LinkError, Links, Output, ShardConfig, SnapshotMeta,
 };
+use shardcoredb_replication::ticks::{Due, Ticker};
 use shardcoredb_replication::wal::SnapshotMark;
 use shardcoredb_storage::{Engine, ShardStore};
 
@@ -387,6 +399,11 @@ use crate::walfile::{RESERVE_BYTES, WalConfig, WalFile};
 /// the leader of the first shard once it has been the same for this many
 /// ticks.
 const SETTLE_TICKS: u32 = 2;
+
+/// A shard whose log took this long to open says so, with what the time
+/// went to: on a disk that is busy the files are read, and their end
+/// synced, far slower than on one that is not.
+const SLOW_START: Duration = Duration::from_secs(1);
 
 /// A shard writes a snapshot when the segment of its log has this many
 /// bytes, unless `--raft-snapshot-bytes` says otherwise.
@@ -801,10 +818,12 @@ pub(super) struct Replication {
     /// Frames for other nodes that were dropped because the output of
     /// their connection was full.
     frames_dropped: u64,
-    /// Length of one tick.
-    tick: Duration,
-    /// When the next tick is due.
-    next_tick: Instant,
+    /// When the ticks are due: at most one per iteration, and none before
+    /// the thread has looked at what arrived while it was away.
+    ticks: Ticker<Instant>,
+    /// The tick of this iteration is still to be given: the thread was
+    /// late, and takes what arrived first.
+    tick_owed: bool,
     /// `false` with `--wal-sync never`: the log is synced only where the
     /// member waits for the sync under every setting.
     sync_entries: bool,
@@ -928,8 +947,10 @@ impl Worker {
         let mut wal_config = WalConfig::new(&settings.data_dir, config.identity(), WAL_USER_DATA);
         // A segment ends at about the length a snapshot is taken at.
         wal_config.reserve_bytes = RESERVE_BYTES.min(config.snapshot_bytes.max(MIN_RESERVE_BYTES));
+        let began = Instant::now();
         let (mut wal, recovered) =
             WalFile::open(wal_config).map_err(|error| failed(error.to_string()))?;
+        let read = began.elapsed();
         let base = restored.base.as_ref();
         let based_on = base.map_or(0, |base| base.mark.index);
         let opened = Replica::open(config, base, &recovered.segments(), &warnings_to_stderr());
@@ -950,6 +971,7 @@ impl Worker {
                 return Err(failed(reason));
             }
         };
+        let replayed = began.elapsed();
         wal.start(&start)
             .map_err(|error| failed(error.to_string()))?;
         // The member holds the entries now.
@@ -972,6 +994,7 @@ impl Worker {
                 wal_dir(settings, shard)
             )));
         }
+        let synced = began.elapsed();
         replica.wal_synced(start.segment, start.end);
         self.dispatcher.replicate(replica);
         self.dispatcher.set_node(Arc::clone(&status));
@@ -1051,8 +1074,8 @@ impl Worker {
             test_changes,
             refused: Vec::new(),
             frames_dropped: 0,
-            tick: settings.tick,
-            next_tick: Instant::now() + settings.tick,
+            ticks: Ticker::new(Instant::now(), settings.tick),
+            tick_owed: false,
             sync_entries: settings.wal_sync != WalSync::Never,
             snapshots: Snapshots {
                 last: restored.file,
@@ -1111,6 +1134,17 @@ impl Worker {
             ),
             None => {}
         }
+        if synced >= SLOW_START {
+            // The shard takes no part in its group before this, and the
+            // node serves nobody: whoever waits for it sees why.
+            eprintln!(
+                "shardcoredb: shard {shard}: its log took {synced:.1?} to open: {read:.1?} to \
+                 read the files, {:.1?} to go through them, {:.1?} until they were synced. The \
+                 shard takes no part in its group, and the node does not serve, before that",
+                replayed - read,
+                synced - replayed,
+            );
+        }
         Ok(self.dispatcher.store().len() as u64)
     }
 
@@ -1155,7 +1189,7 @@ impl Worker {
         // A member that does not serve yet gets there by the ticks of the
         // loop; until then its clients are told to try again.
         if let Some(replication) = self.replication.as_deref_mut() {
-            replication.next_tick = Instant::now() + replication.tick;
+            replication.ticks.restart(Instant::now());
         }
         Ok(())
     }
@@ -1181,16 +1215,17 @@ impl Worker {
 
     /// The beginning of an iteration of a replicated shard, after the
     /// completions were reaped and before any request is looked at: what
-    /// became of the log, then the ticks that are due. In this order a
+    /// became of the log, then the tick if one is due. In this order a
     /// sync that has completed lets this very iteration answer what waited
     /// for it, and a member that has lost its place refuses the requests
-    /// of this iteration instead of taking them.
+    /// of this iteration instead of taking them. The tick of a thread that
+    /// is late is given by [`end_replicated`](Self::end_replicated)
+    /// instead, after what arrived has been taken.
     pub(super) fn begin_replicated(&mut self) -> io::Result<()> {
         self.report_wal()?;
         self.snapshot_ended();
         self.pace_apply();
         let now = Instant::now();
-        let id = self.id as u32;
         let writing = self.dispatcher.store().own_snapshot_writing();
         let travelling = self
             .replication
@@ -1202,8 +1237,8 @@ impl Worker {
             state,
             ..
         } = self;
-        let (Some(replication), (store, Some(replica))) =
-            (replication.as_deref_mut(), dispatcher.store_and_replica())
+        let (Some(replication), true) =
+            (replication.as_deref_mut(), dispatcher.replica().is_some())
         else {
             return Ok(());
         };
@@ -1219,103 +1254,134 @@ impl Worker {
         if replication.measured {
             replication.began_cpu = thread_cpu_time();
         }
-        if now < replication.next_tick {
-            return Ok(());
+        // One tick if one is due, for the member and for the transport,
+        // which count their timeouts in them. A thread that is late gives
+        // it after it has taken what arrived in this iteration, and does
+        // not make up for the ticks it missed; see
+        // `shardcoredb_replication::ticks`.
+        match replication.ticks.due(now) {
+            Due::No => {}
+            Due::Now => self.tick_replicated()?,
+            Due::Late => replication.tick_owed = true,
         }
-        // Every tick that is due, however late the thread is: the member
-        // counts its timeouts in them, and so does the transport.
-        while now >= replication.next_tick {
-            // The thread of the first shard asks its own group when it
-            // takes the command.
-            if id != 0 {
-                members_asked(replica, &replication.status, &mut replication.asked);
-            }
-            // The place is named where the shard is about to propose the
-            // change that has it follow the first one.
-            replica.tick_with(&replication.status.view, &mut |_| {
-                crate::cluster::place("member-follow");
-            });
-            // The thread takes nothing from the other nodes while it has
-            // more of a snapshot than it has loaded: the member answers
-            // for the heartbeats it does not see meanwhile.
-            if replication.transfers.congested() {
-                replica.snapshot_waits();
-            }
-            if let Some(peers) = &mut replication.peers {
-                peers.tick(store, &mut replication.links)?;
-            }
-            replication.next_tick += replication.tick;
-            replication.resolve_in = replication.resolve_in.saturating_sub(1);
-            if replication.resolve_in == 1 {
-                // The members are gone through again.
+        self.publish_figures();
+        Ok(())
+    }
+
+    /// One tick of the shard's member and of its connections to the other
+    /// nodes, and of everything else the thread counts in ticks.
+    fn tick_replicated(&mut self) -> io::Result<()> {
+        let id = self.id as u32;
+        let Self {
+            dispatcher,
+            replication,
+            ..
+        } = self;
+        let (Some(replication), (store, Some(replica))) =
+            (replication.as_deref_mut(), dispatcher.store_and_replica())
+        else {
+            return Ok(());
+        };
+        // The thread of the first shard asks its own group when it takes
+        // the command.
+        if id != 0 {
+            members_asked(replica, &replication.status, &mut replication.asked);
+        }
+        // The place is named where the shard is about to propose the
+        // change that has it follow the first one.
+        replica.tick_with(&replication.status.view, &mut |_| {
+            crate::cluster::place("member-follow");
+        });
+        // The thread takes nothing from the other nodes while it has
+        // more of a snapshot than it has loaded: the member answers
+        // for the heartbeats it does not see meanwhile.
+        if replication.transfers.congested() {
+            replica.snapshot_waits();
+        }
+        if let Some(peers) = &mut replication.peers {
+            peers.tick(store, &mut replication.links)?;
+        }
+        replication.resolve_in = replication.resolve_in.saturating_sub(1);
+        if replication.resolve_in == 1 {
+            // The members are gone through again.
+            replication.members_seen = 0;
+        }
+        replication.hint_in = replication.hint_in.saturating_sub(1);
+        if replication.hint_in == 0 {
+            replication.hint_in = HINT_TICKS;
+            try_other_addresses(id as usize, replication, replica.members());
+        }
+        if let Some(meta) = &mut replication.meta {
+            meta.tick();
+        }
+        if let Some(dir) = &replication.test_changes {
+            take_test_change(dir, replica);
+        }
+        if !replication.members_differ && replica.stats().members_differed > 0 {
+            replication.members_differ = true;
+            eprintln!(
+                "shardcoredb: shard {id}: another node has other members of this shard's \
+                 group than this node ({}), after as many changes: the nodes of a cluster \
+                 have to be given the same --peers at its first start. The node goes on \
+                 with the members it has; a node that it reaches at another address than \
+                 the others do may not be reached at all (counted as \
+                 raft_members_differed in INFO replication)",
+                replica.members()
+            );
+        }
+        // See *Members* in the module documentation.
+        if replica.removed() && !replication.left {
+            let ticks = replication.removed_ticks.get_or_insert(0);
+            *ticks += 1;
+            let waited = *ticks > replication.removed_grace;
+            // Not after a time alone: a member that applied the
+            // removal itself may be the only one that knows it is
+            // committed, and of two nodes the other then needs this
+            // one to get there.
+            if waited && replica.removal_confirmed() {
+                replication.left = true;
+                replication.status.set_removed(id);
+                // The transport lets go of the other nodes.
                 replication.members_seen = 0;
-            }
-            replication.hint_in = replication.hint_in.saturating_sub(1);
-            if replication.hint_in == 0 {
-                replication.hint_in = HINT_TICKS;
-                try_other_addresses(id as usize, replication, replica.members());
-            }
-            if let Some(meta) = &mut replication.meta {
-                meta.tick();
-            }
-            if let Some(dir) = &replication.test_changes {
-                take_test_change(dir, replica);
-            }
-            if !replication.members_differ && replica.stats().members_differed > 0 {
-                replication.members_differ = true;
+                eprintln!("shardcoredb: shard {id}: this node was removed from the shard's group");
+            } else if waited && (*ticks - replication.removed_grace) % REMOVED_SAY_TICKS == 1 {
                 eprintln!(
-                    "shardcoredb: shard {id}: another node has other members of this shard's \
-                     group than this node ({}), after as many changes: the nodes of a cluster \
-                     have to be given the same --peers at its first start. The node goes on \
-                     with the members it has; a node that it reaches at another address than \
-                     the others do may not be reached at all (counted as \
-                     raft_members_differed in INFO replication)",
-                    replica.members()
+                    "shardcoredb: shard {id}: this node was removed from the shard's \
+                     group, and no node that stays has said that it has the removal: \
+                     the node goes on, for the others may need it to make the removal, \
+                     until one of them does"
                 );
             }
-            // See *Members* in the module documentation.
-            if replica.removed() && !replication.left {
-                let ticks = replication.removed_ticks.get_or_insert(0);
-                *ticks += 1;
-                let waited = *ticks > replication.removed_grace;
-                // Not after a time alone: a member that applied the
-                // removal itself may be the only one that knows it is
-                // committed, and of two nodes the other then needs this
-                // one to get there.
-                if waited && replica.removal_confirmed() {
-                    replication.left = true;
-                    replication.status.set_removed(id);
-                    // The transport lets go of the other nodes.
-                    replication.members_seen = 0;
-                    eprintln!(
-                        "shardcoredb: shard {id}: this node was removed from the shard's group"
-                    );
-                } else if waited && (*ticks - replication.removed_grace) % REMOVED_SAY_TICKS == 1 {
-                    eprintln!(
-                        "shardcoredb: shard {id}: this node was removed from the shard's \
-                         group, and no node that stays has said that it has the removal: \
-                         the node goes on, for the others may need it to make the removal, \
-                         until one of them does"
-                    );
-                }
-            }
-            if id == 0 && replication.left && replication.status.removed_everywhere() {
-                // Its own members if it applied the change that removed
-                // it, and else those it was told.
-                let table = replica.removed_by().unwrap_or(replica.members());
-                let ids: Vec<u64> = table.members().iter().map(|member| member.id).collect();
-                let known = (!table.contains(replication.node)).then_some(&ids[..]);
-                if let Some(meta) = &mut replication.meta {
-                    meta.members(table);
-                    meta.finish();
-                }
-                return Err(io::Error::other(removed_message(
-                    replication.node,
-                    replication.cluster,
-                    known,
-                )));
-            }
         }
+        if id == 0 && replication.left && replication.status.removed_everywhere() {
+            // Its own members if it applied the change that removed
+            // it, and else those it was told.
+            let table = replica.removed_by().unwrap_or(replica.members());
+            let ids: Vec<u64> = table.members().iter().map(|member| member.id).collect();
+            let known = (!table.contains(replication.node)).then_some(&ids[..]);
+            if let Some(meta) = &mut replication.meta {
+                meta.members(table);
+                meta.finish();
+            }
+            return Err(io::Error::other(removed_message(
+                replication.node,
+                replication.cluster,
+                known,
+            )));
+        }
+        say_members(id, replication, replica);
+        Ok(())
+    }
+
+    /// Publishes the figures of the shard for `INFO` and for the other
+    /// threads of the node.
+    fn publish_figures(&mut self) {
+        let id = self.id as u32;
+        let (Some(replication), Some(replica)) =
+            (self.replication.as_deref(), self.dispatcher.replica())
+        else {
+            return;
+        };
         let peers = replication.peers.as_ref();
         let connected = |node: &&u64| peers.is_some_and(|peers| peers.connected(**node));
         let figures = ShardFigures {
@@ -1329,8 +1395,6 @@ impl Worker {
             stats: replica.stats(),
         };
         replication.status.publish(id, &figures);
-        say_members(id, replication, replica);
-        Ok(())
     }
 
     /// A completion of a request of a connection to another node, or of
@@ -1527,6 +1591,13 @@ impl Worker {
     pub(super) fn end_replicated(&mut self) -> io::Result<()> {
         let now_ms = self.now_ms;
         self.fed_late = false;
+        // The tick of an iteration that found the thread late: what the
+        // other nodes sent while it was away has been taken by now.
+        let owed = |replication: &mut Replication| std::mem::take(&mut replication.tick_owed);
+        if self.replication.as_deref_mut().is_some_and(owed) {
+            self.tick_replicated()?;
+            self.publish_figures();
+        }
         let Self {
             id,
             dispatcher,
@@ -1795,7 +1866,8 @@ impl Worker {
         let retry = snapshots
             .retry_at
             .filter(|_| pending && snapshots.writing.is_none());
-        let next = retry.map_or(replication.next_tick, |at| at.min(replication.next_tick));
+        let next_tick = replication.ticks.next();
+        let next = retry.map_or(next_tick, |at| at.min(next_tick));
         let wait = next.saturating_duration_since(now);
         if replication.transfers.busy() {
             return Some(wait.min(TRANSFER_POLL));

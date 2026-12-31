@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
@@ -39,6 +40,10 @@ func startEchoNode(t *testing.T, id, threads int) *echoNode {
 				}
 				go func() {
 					defer c.Close()
+					// The handshake of the node that dialled comes first.
+					if _, err := io.ReadFull(c, make([]byte, helloLen)); err != nil {
+						return
+					}
 					lines := bufio.NewScanner(c)
 					for lines.Scan() {
 						node.received <- lines.Text()
@@ -68,19 +73,15 @@ func (e *echoNode) got(line string, within time.Duration) bool {
 
 func startEchoNetwork(t *testing.T, nodes, threads int) (*Network, map[int]*echoNode) {
 	t.Helper()
-	var ids []int
 	echoes := map[int]*echoNode{}
-	targets := map[int]int{}
-	for id := 1; id <= nodes; id++ {
-		ids = append(ids, id)
-		echoes[id] = startEchoNode(t, id, threads)
-		targets[id] = echoes[id].base
-	}
-	network, err := newNetwork(ids, threads, targets)
-	if err != nil {
-		t.Fatal(err)
-	}
+	network := newNetwork(threads)
 	t.Cleanup(network.Close)
+	for id := 1; id <= nodes; id++ {
+		echoes[id] = startEchoNode(t, id, threads)
+		if err := network.Add(id, echoes[id].base, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return network, echoes
 }
 
@@ -92,11 +93,14 @@ type peerConn struct {
 
 func connect(t *testing.T, network *Network, from, to, offset int) *peerConn {
 	t.Helper()
-	c, err := net.DialTimeout("tcp", localAddr(network.Port(from, to)+offset), time.Second)
+	c, err := net.DialTimeout("tcp", localAddr(network.Port(to)+offset), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
+	if _, err := c.Write(newHello(from)); err != nil {
+		t.Fatal(err)
+	}
 	return &peerConn{Conn: c, r: bufio.NewReader(c)}
 }
 

@@ -91,15 +91,20 @@ as a whole, `HELLO` and `INFO replication` say what the node is, and a node star
 another `--threads` or `--cluster-id` stops with both values in its message while the
 others go on, leaves the data directory as it found it and joins when it is started with
 the settings of the others, keys with a deadline go on every node of a cluster that gets no commands and
-are gone on the node that leads next, and a full leader answers `-OOM` while the node that
-leads after it holds every acknowledged write and is as full. `make check-linux` also runs a go-redis client against three nodes whose
+are gone on the node that leads next, a full leader answers `-OOM` while the node that
+leads after it holds every acknowledged write and is as full, and a leader whose process
+is stopped with `SIGSTOP` for more than two election timeouts and goes on is still the
+leader, in the term it had, when nobody else was elected meanwhile (the others are given
+an election timeout that does not run out), as are three nodes that were all stopped for
+that long: a thread that was away takes what arrived before it counts a tick, and counts
+one tick for the time it was away. `make check-linux` also runs a go-redis client against three nodes whose
 leader it kills (`crates/shardcoredb/tests/clients/run.sh --cluster`), and ends with a
 short campaign of the [linearizability test](../linearizability/README.md) against three
 real nodes ([below](#linearizability-campaigns-against-a-cluster)).
 
 The tests of several nodes run next to other work on the same machine, so they take
 nothing for granted that a cluster does not promise. A leader that is held up for longer
-than the election timeout loses its place, and then a command is answered `-TRYAGAIN` or
+than the election timeout loses its place if the others elected meanwhile, and then a command is answered `-TRYAGAIN` or
 `-READONLY`, or the connection of a write that is in the leader's log is closed without a
 reply. The helpers send a refused command again to whoever leads then. A write without a
 reply is settled before the test goes on: a write that gives the same store when it is
@@ -209,6 +214,15 @@ the clients got are checked to be those of a single store. In part of the runs a
 several shards, each replicated by a group of its own, and the policy that brings the
 leaders of all shards onto one node runs with them; the log checks look at every shard,
 and the client history covers the keys of all of them.
+
+A simulated node gives one tick per timer and none for a timer that finds it late, as a
+thread of the server does that was away: after a stall or a jump of its clock it takes
+what arrived first and does not make up for the ticks it missed. Scripted runs stall all
+three nodes for longer than two election timeouts, three times, and find the terms, the
+leader and its service unchanged; and they take the node that leads down, start it again
+and take the node that leads then down for good, at forty different moments of the
+elections and hand-overs, and find that one of the two nodes that are left serves every
+shard within 75 ticks (33 at most in these runs).
 
 The simulated disk also fails: writes and syncs return errors, writes end early, and a node
 may be unable to read its files when it starts. A shard stops at the first error of its
@@ -476,6 +490,21 @@ for tests: built with the `replication` feature and started with
 the file to its wall clock (`crates/shardcoredb/tests/test_clock.rs`).
 
 `make check-linux` runs the short campaign.
+
+The test program stands between the nodes: every node is started with the same `--peers`,
+which name ports of the test program, and with `--peer-listen` for the port it listens
+on itself. The test program reads from the handshake which node has dialled.
+
+The test program also has a nemesis that changes the members of the cluster during a run
+(`membership`: nodes added with `MEMBER ADD` and started with `--cluster-state join`,
+promoted, removed, the leader among them, and replaced under a new number after they
+lost their data), alone and while nodes are killed, stopped and cut off, with the mixes
+`membership`, `membership-kill`, `membership-partition` and `membership-snapshot` of
+`campaign.sh`. Besides the history it checks that the members agree on who they are
+afterwards and that a node that was removed has ended or refuses. These mixes need a
+server with the `MEMBER` commands and `--cluster-state join`, which the server does not
+have yet: so far they have run against the test program's own stand-in for the server
+only, and they are not part of the mix `all` nor of the short campaign.
 
 ### What the campaigns have found
 

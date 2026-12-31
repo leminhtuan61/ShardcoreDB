@@ -22,8 +22,9 @@ import (
 type workload struct {
 	// Which commands the clients issue; one of the workload names.
 	kind string
-	// The client address of every node; node i+1 is at addrs[i].
-	addrs   []string
+	// The nodes of the moment with their client addresses, in the order of
+	// their numbers. The members of a cluster can change during a run.
+	nodes   func() []endpoint
 	keys    []string
 	history *History
 	// How long a client waits for a reply before it gives the operation up
@@ -57,8 +58,8 @@ const (
 
 var workloadNames = []string{workloadRegister, workloadMultiKey, workloadCounter, workloadExpiry}
 
-func newWorkload(kind string, addrs []string, keys int, history *History, opTimeout, think time.Duration) *workload {
-	w := &workload{kind: kind, addrs: addrs, history: history, opTimeout: opTimeout, think: think}
+func newWorkload(kind string, nodes func() []endpoint, keys int, history *History, opTimeout, think time.Duration) *workload {
+	w := &workload{kind: kind, nodes: nodes, history: history, opTimeout: opTimeout, think: think}
 	for i := 0; i < keys; i++ {
 		w.keys = append(w.keys, "key:"+strconv.Itoa(i))
 	}
@@ -225,15 +226,16 @@ func (w *workload) invoke(c *conn, client, node int, op Op) (Op, int) {
 type session struct {
 	w      *workload
 	client int
-	// Index into w.addrs.
-	node int
-	c    *conn
+	at     endpoint
+	c      *conn
 	// Refusals in a row, which lengthen the wait before the next attempt.
 	refused int
 }
 
-func (w *workload) newSession(node int) *session {
-	return &session{w: w, client: w.newClientID(), node: node % len(w.addrs)}
+// newSession is a client that begins at one of the nodes of the moment.
+func (w *workload) newSession(pick int) *session {
+	nodes := w.nodes()
+	return &session{w: w, client: w.newClientID(), at: nodes[pick%len(nodes)]}
 }
 
 func (s *session) drop() {
@@ -243,9 +245,28 @@ func (s *session) drop() {
 	}
 }
 
+// moveOn takes the client to the node after its own among the nodes of the
+// moment, which also takes it away from a node that is no longer one.
 func (s *session) moveOn() {
 	s.drop()
-	s.node = (s.node + 1) % len(s.w.addrs)
+	nodes := s.w.nodes()
+	for _, node := range nodes {
+		if node.id > s.at.id {
+			s.at = node
+			return
+		}
+	}
+	s.at = nodes[0]
+}
+
+// member reports whether the client's node is still one of the nodes.
+func (s *session) member() bool {
+	for _, node := range s.w.nodes() {
+		if node.id == s.at.id {
+			return true
+		}
+	}
+	return false
 }
 
 // attempt issues one operation and follows up on how it ended: it leaves a
@@ -253,8 +274,11 @@ func (s *session) moveOn() {
 // where that is called for. It returns the record, or false if there was no
 // connection to send the operation on.
 func (s *session) attempt(ctx context.Context, op Op) (Op, bool) {
+	if !s.member() {
+		s.moveOn()
+	}
 	if s.c == nil {
-		c, err := dial(s.w.addrs[s.node], s.w.opTimeout)
+		c, err := dial(s.at.addr, s.w.opTimeout)
 		if err != nil {
 			s.w.dialFailures.Add(1)
 			s.moveOn()
@@ -263,7 +287,7 @@ func (s *session) attempt(ctx context.Context, op Op) (Op, bool) {
 		}
 		s.c = c
 	}
-	done, next := s.w.invoke(s.c, s.client, s.node+1, op)
+	done, next := s.w.invoke(s.c, s.client, s.at.id, op)
 	switch next {
 	case nextStay:
 		s.refused = 0
@@ -288,7 +312,7 @@ func (s *session) attempt(ctx context.Context, op Op) (Op, bool) {
 // has lost touch with the rest, and what such a node answers gets checked.
 func (w *workload) runClient(ctx context.Context, seed int64, reader bool) {
 	rng := rand.New(rand.NewSource(seed))
-	s := w.newSession(rng.Intn(len(w.addrs)))
+	s := w.newSession(rng.Intn(1 << 20))
 	defer s.drop()
 	for ctx.Err() == nil {
 		if _, sent := s.attempt(ctx, w.generate(rng, reader)); !sent {
@@ -331,18 +355,20 @@ func (w *workload) finalReads(deadline time.Time) bool {
 // effect.
 func (w *workload) waitServing(deadline time.Time) error {
 	var last string
-	for node := 0; ; node = (node + 1) % len(w.addrs) {
+	for turn := 0; ; turn++ {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("%w: %s", errNoProgress, last)
 		}
-		if leader, waiting := w.ready(); waiting != "" {
+		nodes := w.nodes()
+		node := nodes[turn%len(nodes)]
+		if leader, waiting := w.ready(nodes); waiting != "" {
 			last = waiting
 			time.Sleep(20 * time.Millisecond)
 			continue
-		} else if leader >= 0 {
-			node = leader
+		} else if leader != nil {
+			node = *leader
 		}
-		c, err := dial(w.addrs[node], w.opTimeout)
+		c, err := dial(node.addr, w.opTimeout)
 		if err != nil {
 			last = fmt.Sprintf("no node answered a read of every key (last: %v)", err)
 			time.Sleep(20 * time.Millisecond)
@@ -353,7 +379,7 @@ func (w *workload) waitServing(deadline time.Time) error {
 			reply, err := c.do(w.opTimeout, "GET", key)
 			if err != nil || reply[0] == '-' {
 				served = false
-				last = fmt.Sprintf("no node answered a read of every key (last: node %d: %s %v)", node+1, reply, err)
+				last = fmt.Sprintf("no node answered a read of every key (last: node %d: %s %v)", node.id, reply, err)
 				break
 			}
 		}
@@ -366,29 +392,56 @@ func (w *workload) waitServing(deadline time.Time) error {
 }
 
 // ready asks every node whether it is ready. It returns what is still waited
-// for, or "" and the index of the node that serves clients; the index is -1
-// when the nodes do not say whether they are ready.
-func (w *workload) ready() (leader int, waiting string) {
-	leader = -1
-	for i, addr := range w.addrs {
-		info, err := askInfo(addr, w.opTimeout)
+// for, or "" and the node that serves clients; no node when the nodes do not
+// say whether they are ready.
+func (w *workload) ready(nodes []endpoint) (leader *endpoint, waiting string) {
+	for _, node := range nodes {
+		info, err := askInfo(node.addr, w.opTimeout)
 		if err != nil {
-			return -1, fmt.Sprintf("node %d does not answer INFO: %v", i+1, err)
+			return nil, fmt.Sprintf("node %d does not answer INFO: %v", node.id, err)
 		}
 		if !info.saysReady {
-			return -1, ""
+			return nil, ""
 		}
 		if !info.ready {
-			return -1, fmt.Sprintf("node %d is not ready", i+1)
+			return nil, fmt.Sprintf("node %d is not ready", node.id)
 		}
 		if info.servesAll() {
-			leader = i
+			leader = &node
 		}
 	}
-	if leader < 0 {
-		return -1, "every node is ready and none serves every shard"
+	if leader == nil {
+		return nil, "every node is ready and none serves every shard"
 	}
 	return leader, ""
+}
+
+// probeRemoved goes on asking the nodes that were removed from the cluster
+// until the context ends: a read of one key from each, a few times a second,
+// each as an operation of the history. A node that is no member has to stop
+// or to refuse; one that answers has answered from what it held when it was
+// removed, which the checks of the history find (see checkRemoved). `removed`
+// returns the client addresses of the nodes that were removed so far.
+func (w *workload) probeRemoved(ctx context.Context, seed int64, removed func() []endpoint) {
+	rng := rand.New(rand.NewSource(seed))
+	for ctx.Err() == nil {
+		for _, node := range removed() {
+			w.probe(node, w.keys[rng.Intn(len(w.keys))])
+		}
+		sleep(ctx, 100*time.Millisecond)
+	}
+}
+
+// probe reads one key from one node as a client of its own, and returns
+// the operation, or false if the node takes no connection.
+func (w *workload) probe(node endpoint, key string) (Op, bool) {
+	c, err := dial(node.addr, 200*time.Millisecond)
+	if err != nil {
+		return Op{}, false
+	}
+	defer c.close()
+	op, _ := w.invoke(c, w.newClientID(), node.id, Op{Kind: opGet, Key: key})
+	return op, true
 }
 
 // sleep waits for the duration or until the context ends.

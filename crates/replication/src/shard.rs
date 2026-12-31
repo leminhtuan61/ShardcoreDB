@@ -87,7 +87,9 @@
 //! up:
 //!
 //! * a read, and a write that was not proposed, as [`Refusal::TryAgain`] or
-//!   [`Refusal::ReadOnly`]: nothing happened;
+//!   [`Refusal::ReadOnly`]: nothing happened, and nothing will. A write that
+//!   was handed in since the last [`Shard::finish`] is such a write, and
+//!   that `finish` does not propose it;
 //! * a write that is in the log as [`Refusal::Unknown`]. It may still be
 //!   committed, by this member when the majority is back or by the next
 //!   leader, so it is never reported as a failure; it is then applied like
@@ -870,6 +872,20 @@ pub enum Fatal {
         /// The index of the entry.
         index: u64,
     },
+    /// An entry was proposed with more writes than tickets waited for a
+    /// place in the log. The shard cannot tell any more which client
+    /// waits for which write of the entry, so it answers nobody: a reply
+    /// could be that of another client's write.
+    Unpaired {
+        /// The term and the index the entry was proposed at.
+        term: u64,
+        /// See `term`.
+        index: u64,
+        /// The writes of the entry.
+        ops: usize,
+        /// The tickets that waited for a place.
+        waiting: usize,
+    },
 }
 
 /// Why [`Shard::change_members`] did not take a change. Nothing was added
@@ -913,6 +929,17 @@ impl std::fmt::Display for Fatal {
                 f,
                 "the committed log entry {index} changes the members and does not say what \
                  they are afterwards"
+            ),
+            Self::Unpaired {
+                term,
+                index,
+                ops,
+                waiting,
+            } => write!(
+                f,
+                "the log entry {index} of term {term} was proposed with {ops} writes while \
+                 {waiting} waited for a place in the log: the shard does not know which \
+                 client waits for which of them"
             ),
         }
     }
@@ -2169,9 +2196,24 @@ impl<T> Shard<T> {
         // out as the steps of that entry are run.
         if self.adrift > self.config.node.election_ticks && self.applying.is_none() {
             self.adrift = 0;
-            self.queue.leadership_lost();
+            // This is the one place outside of `finish` where writes are
+            // given up, and so the one where writes that were handed in
+            // since the last iteration may still wait to be proposed.
+            self.give_up_unproposed();
             self.queue.give_up_undecided();
         }
+    }
+
+    /// Gives up the reads and the writes that have no place in the log:
+    /// the tickets, which the queue rejects, and with them the requests of
+    /// those writes, which wait in the entry that the next iteration
+    /// would propose. One without the other, and that entry would hold
+    /// requests of clients that were told that nothing was done.
+    fn give_up_unproposed(&mut self) {
+        self.entry.clear();
+        self.entry_ops = 0;
+        self.full.clear();
+        self.queue.leadership_lost();
     }
 
     /// A frame arrived from another node on a connection whose handshake
@@ -2464,7 +2506,10 @@ impl<T> Shard<T> {
             self.cut_log(out);
             self.step_loaded(out);
         }
-        self.propose(now_ms);
+        if let Err(fatal) = self.propose(now_ms) {
+            self.failed = Some(fatal);
+            return Err(fatal);
+        }
         if self.started {
             loop {
                 let mut any = self.take_readies(out);
@@ -2792,7 +2837,10 @@ impl<T> Shard<T> {
     }
 
     /// Hands the writes and reads of this iteration to the group.
-    fn propose(&mut self, now_ms: u64) {
+    ///
+    /// An error if an entry went into the log with writes that the queue
+    /// does not hold: the shard must not go on.
+    fn propose(&mut self, now_ms: u64) -> Result<(), Fatal> {
         if self.entry_ops > 0 {
             let entry = std::mem::take(&mut self.entry);
             self.entry_room = entry.len();
@@ -2826,7 +2874,14 @@ impl<T> Shard<T> {
                 match self.group.propose(entry) {
                     Ok(index) => {
                         self.last_stamp = stamp;
-                        self.queue.proposed(term, index, ops);
+                        self.queue.proposed(term, index, ops).map_err(|unpaired| {
+                            Fatal::Unpaired {
+                                term,
+                                index,
+                                ops: unpaired.ops,
+                                waiting: unpaired.waiting,
+                            }
+                        })?;
                     }
                     Err(_) => {
                         // This entry and those behind it are not in the
@@ -2847,6 +2902,7 @@ impl<T> Shard<T> {
                 self.queue.leadership_lost();
             }
         }
+        Ok(())
     }
 
     fn take_rejected(&mut self) {

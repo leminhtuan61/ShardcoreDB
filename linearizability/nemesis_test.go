@@ -36,15 +36,25 @@ func TestParseNemeses(t *testing.T) {
 	for name, nodes := range map[string]int{
 		"partition": 1, "delay": 1, "partition-bridge": 2, "partition-leader": 1, "partition-flap": 1,
 		"kill-leader": 1, "kill-majority": 1, "pause-leader": 1, "clock-skew": 1,
-		"restart-empty": 2, "restart-stale": 2,
+		"restart-empty": 2, "restart-stale": 2, "membership": 2,
 	} {
 		if _, err := parseNemeses(name, faultTargets{nodes: make([]Node, nodes)}); err == nil {
 			t.Fatalf("%q was accepted for %d nodes", name, nodes)
 		}
 	}
-	all := "partition,partition-bridge,partition-leader,partition-flap,delay,kill-leader,kill-majority,pause-leader,clock-skew,restart-empty,restart-stale"
-	if nemeses, err := parseNemeses(all, faultTargets{nodes: make([]Node, 3)}); err != nil || len(nemeses) != 11 {
+	all := "partition,partition-bridge,partition-leader,partition-flap,delay,kill-leader,kill-majority,pause-leader,clock-skew,restart-empty,restart-stale,membership"
+	nemeses, err := parseNemeses(all, faultTargets{nodes: make([]Node, 3)})
+	if err != nil || len(nemeses) != 12 {
 		t.Fatalf("nemeses for 3 nodes: %v, %v", nemeses, err)
+	}
+	// A change of members is told which of the other kinds the run has.
+	member := nemeses[11].(*memberNemesis)
+	if member.size != 3 || len(member.companions) != 3 || !member.companions["kill"] || !member.companions["pause"] || !member.companions["partition"] {
+		t.Fatalf("the membership nemesis: %d voters, with %v", member.size, member.companions)
+	}
+	alone, err := parseNemeses("membership,delay", faultTargets{nodes: make([]Node, 3)})
+	if err != nil || len(alone[0].(*memberNemesis).companions) != 0 {
+		t.Fatalf("the membership nemesis without the other kinds: %v, %v", alone, err)
 	}
 }
 

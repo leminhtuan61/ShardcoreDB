@@ -175,6 +175,36 @@ func checkRefused(ops []Op) []string {
 	return problems
 }
 
+// checkRemoved looks for commands that a node carried out after it was
+// removed from the cluster. `removed` has the time at which the removal of
+// each such node was acknowledged: the node is in no shard's table then, and
+// whatever it answers a client with later, it answers without the members.
+// Any reply but an error to a command sent after that time is a problem,
+// whatever the reply says.
+func checkRemoved(ops []Op, removed map[int]int64) []string {
+	var problems []string
+	found := 0
+	for _, op := range ops {
+		since, was := removed[op.Node]
+		if !was || op.Outcome != outcomeOK || op.Call <= since {
+			continue
+		}
+		if found++; found <= maxProblems {
+			key := op.Key
+			if key == "" {
+				key = strings.Join(op.Keys, ",")
+			}
+			problems = append(problems, fmt.Sprintf(
+				"a node that was removed served a client: node %d, whose removal was acknowledged at %s, answered %s of %s by client %d at %s with %q",
+				op.Node, at(since), op.Kind, key, op.Client, at(op.Call), op.Reply))
+		}
+	}
+	if found > maxProblems {
+		problems = append(problems, fmt.Sprintf("and %d more commands that a removed node served", found-maxProblems))
+	}
+	return problems
+}
+
 // at writes a time of the history in seconds since the start of the run.
 func at(ns int64) string {
 	return strconv.FormatFloat(float64(ns)/1e9, 'f', 3, 64) + "s"
