@@ -68,6 +68,8 @@ pub use meta::{Claim, NodeMeta, Opened, Roster, discard_first_start, peers_of, t
 #[cfg(feature = "replication")]
 pub mod names;
 #[cfg(feature = "replication")]
+pub mod reach;
+#[cfg(feature = "replication")]
 mod status;
 #[cfg(feature = "replication")]
 pub use status::{MemberFigures, NodeStatus, ShardFigures, ShardMembers};
@@ -792,11 +794,11 @@ impl fmt::Display for Error {
                 "the data directory {} {}. A node of a cluster starts on such a directory only \
                  at the first start of a new cluster, which it has to be told: start every \
                  node of a new cluster with --cluster-state new. If this node was part of its \
-                 cluster before and has lost its data, it cannot rejoin: the nodes of a \
-                 cluster are fixed, and rejoining a node that lost its data is not supported, \
-                 because the others count on what it had acknowledged and voted for. A node \
-                 that is new to a cluster that exists, under an id that was never used in it, \
-                 is started with --cluster-state join",
+                 cluster before and has lost its data, it cannot rejoin under its id, because \
+                 the others count on what it had acknowledged and voted for. Replace it: \
+                 start a new node under an id the cluster never had with --cluster-state \
+                 join, add and promote it with MEMBER ADD and MEMBER PROMOTE on the node that \
+                 leads, and take the lost one out with MEMBER REMOVE",
                 path.display(),
                 match found {
                     Found::Missing => "does not exist",

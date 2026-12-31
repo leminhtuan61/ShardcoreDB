@@ -269,6 +269,15 @@ struct Cluster {
     /// many milliseconds longer (`SHARDCOREDB_TEST_SLOW_LOOKUP_MS`), if
     /// any.
     slow_lookup: Option<&'static str>,
+    /// The nodes are named by host names, `node-<id>.test`, whose
+    /// addresses are in a file that the nodes look them up in
+    /// (`SHARDCOREDB_TEST_HOSTS`) and that the test changes: the address
+    /// of each node as the file has it now.
+    hosts: Option<Vec<String>>,
+    /// The next node that is started does not find the others: it looks
+    /// their names up in a file of its own, in which they point to where
+    /// nothing listens.
+    lost: bool,
 }
 
 impl Cluster {
@@ -280,7 +289,54 @@ impl Cluster {
             nodes: (0..nodes).map(|_| None).collect(),
             kill_at: None,
             slow_lookup: None,
+            hosts: None,
+            lost: false,
         }
+    }
+
+    /// As [`new`](Self::new), with nodes that are named by host names
+    /// which all point to this host.
+    fn named(name: &str, nodes: usize) -> Self {
+        let mut cluster = Self::new(name, nodes);
+        cluster.hosts = Some(vec!["127.0.0.1".to_owned(); nodes]);
+        cluster.write_hosts();
+        cluster
+    }
+
+    fn hosts_file(&self) -> PathBuf {
+        self.dirs[0].path().join("hosts")
+    }
+
+    /// Writes the file of the names, at once as a whole.
+    fn write_hosts(&self) {
+        let hosts = self.hosts.as_ref().expect("nodes with names");
+        let lines: Vec<String> = (hosts.iter().enumerate())
+            .map(|(at, ip)| format!("node-{}.test {ip}\n", at + 1))
+            .collect();
+        let next = self.hosts_file().with_extension("next");
+        fs::write(&next, lines.concat()).unwrap();
+        fs::rename(&next, self.hosts_file()).unwrap();
+    }
+
+    /// A file of the names for `node` alone, in which every other node
+    /// is where nothing listens.
+    fn hosts_without_the_others(&self, node: u64) -> PathBuf {
+        let hosts = self.hosts.as_ref().expect("nodes with names");
+        let lines: Vec<String> = (hosts.iter().enumerate())
+            .map(|(at, ip)| match at as u64 + 1 == node {
+                true => format!("node-{}.test {ip}\n", at + 1),
+                false => format!("node-{}.test 127.0.0.250\n", at + 1),
+            })
+            .collect();
+        let path = self.dirs[node as usize - 1].path().join("hosts");
+        fs::write(&path, lines.concat()).unwrap();
+        path
+    }
+
+    /// The name of `node` has the address `ip` from now on.
+    fn point(&mut self, node: u64, ip: &str) {
+        self.hosts.as_mut().expect("nodes with names")[node as usize - 1] = ip.to_owned();
+        self.write_hosts();
     }
 
     /// The data directory of `node`.
@@ -290,7 +346,11 @@ impl Cluster {
 
     /// The address of `node` for the other nodes.
     fn address(&self, node: u64) -> String {
-        format!("127.0.0.1:{}", self.ports[node as usize - 1])
+        let port = self.ports[node as usize - 1];
+        match self.hosts {
+            Some(_) => format!("node-{node}.test:{port}"),
+            None => format!("127.0.0.1:{port}"),
+        }
     }
 
     /// `nodes` as `--peers` names them.
@@ -354,6 +414,13 @@ impl Cluster {
         }
         if let Some(millis) = self.slow_lookup {
             envs.push(("SHARDCOREDB_TEST_SLOW_LOOKUP_MS", millis));
+        }
+        let hosts = match std::mem::take(&mut self.lost) {
+            true => self.hosts_without_the_others(node),
+            false => self.hosts_file(),
+        };
+        if self.hosts.is_some() {
+            envs.push(("SHARDCOREDB_TEST_HOSTS", hosts.to_str().unwrap()));
         }
         let Some(server) = Server::start_logging_with(&args, &envs, &self.log(node))? else {
             return Ok(false);
@@ -1136,6 +1203,137 @@ fn both_addresses_of_a_member_that_is_not_reached_are_tried_in_turns() {
         knocks[..6],
         ["members", "peers", "members", "peers", "members", "peers"]
     );
+}
+
+impl Cluster {
+    /// Waits until every thread of every node in `nodes` is connected to
+    /// `others` other nodes, and returns how long that took.
+    #[track_caller]
+    fn connected(&self, nodes: &[u64], others: u64) -> Duration {
+        let begun = Instant::now();
+        for &node in nodes {
+            for shard in 0..THREADS {
+                eventually("the nodes are not all connected", || {
+                    self.shard(node, shard, "peers_connected") == others
+                });
+            }
+        }
+        begun.elapsed()
+    }
+
+    /// Starts `node` again on its data directory, listening for the
+    /// other nodes at the address `ip` and the ports it had.
+    #[track_caller]
+    fn start_at(&mut self, node: u64, ip: &str, peers: &[u64]) {
+        let listen = format!("{ip}:{}", self.ports[node as usize - 1]);
+        let more = ["--peer-listen", listen.as_str()];
+        let peers = self.peers(peers);
+        let started = self.try_start_with(node, &peers, &more, Start::Again);
+        assert_eq!(started, Ok(true), "{}", self.logged(node));
+    }
+}
+
+/// A node that is started again in a container or a pod keeps its name
+/// and has another address. The nodes that went on running look the name
+/// up again while they are not connected to it, and dial the node where
+/// it is now: nobody restarts them and nobody tells them.
+#[test]
+fn a_node_that_moved_behind_its_name_is_found_without_a_restart_of_the_others() {
+    let mut cluster = Cluster::named("members-name-moved", 3);
+    let all = [1, 2, 3];
+    if !all
+        .iter()
+        .all(|node| cluster.start(*node, &all, Start::New))
+    {
+        return;
+    }
+    cluster.write("a", 50);
+    cluster.connected(&all, 2);
+
+    // The node comes back somewhere else. It does not find the others
+    // itself (it would connect to them from where it is, and they would
+    // not have to look): they find it. Nothing listens at the old
+    // address.
+    cluster.kill(3);
+    cluster.point(3, "127.0.0.2");
+    cluster.lost = true;
+    cluster.start_at(3, "127.0.0.2", &all);
+    let took = cluster.connected(&all, 2);
+    println!("node 3 was found at its new address after {took:?}");
+    let port = cluster.ports[2];
+    for node in [1, 2] {
+        for shard in 0..THREADS as u16 {
+            let (new, old) = (port + shard, port + shard);
+            let said = format!(
+                "shard {shard}: node 3 is dialled at 127.0.0.2:{new} from now on, where \
+                 node-3.test:{port} points now; it was dialled at 127.0.0.1:{old}"
+            );
+            let logged = cluster.logged(node);
+            assert!(logged.contains(&said), "node {node}: {logged}");
+        }
+    }
+    // The connections to the new address carry the groups: node 3 and
+    // one of the others are a majority.
+    cluster.kill(2);
+    cluster.write("b", 50);
+    let leader = cluster.leader();
+    cluster.check(leader, "a", 50);
+    cluster.check(leader, "b", 50);
+    assert!(cluster.start(2, &all, Start::Again));
+    cluster.connected(&all, 2);
+
+    // The node with the lowest id dials the others itself when it comes
+    // back, wherever it is then.
+    cluster.kill(1);
+    cluster.point(1, "127.0.0.3");
+    cluster.start_at(1, "127.0.0.3", &all);
+    cluster.connected(&all, 2);
+    cluster.write("c", 50);
+}
+
+/// Every node of a cluster is started again at another address at the
+/// same time, behind the names they had, and the names follow a little
+/// later: each node starts with the old address of every other node,
+/// where nothing is any more, and none of them can reach another. When
+/// the names point to where the nodes are, the cluster finds itself: no
+/// option names an address, and nobody restarts a node a second time.
+#[test]
+fn a_cluster_whose_nodes_all_moved_behind_their_names_finds_itself() {
+    let mut cluster = Cluster::named("members-all-moved", 3);
+    let all = [1, 2, 3];
+    if !all
+        .iter()
+        .all(|node| cluster.start(*node, &all, Start::New))
+    {
+        return;
+    }
+    cluster.write("a", 50);
+    let leader = cluster.leader();
+    for node in all {
+        cluster.caught_up(node, leader);
+    }
+    for node in all {
+        cluster.kill(node);
+    }
+    for node in all {
+        cluster.start_at(node, &format!("127.0.1.{node}"), &all);
+    }
+    // Nobody reaches anybody.
+    thread::sleep(Duration::from_secs(2));
+    for node in all {
+        for shard in 0..THREADS {
+            assert_eq!(cluster.shard(node, shard, "peers_connected"), 0);
+        }
+    }
+    for node in all {
+        cluster.point(node, &format!("127.0.1.{node}"));
+    }
+    let took = cluster.connected(&all, 2);
+    println!("the cluster found itself {took:?} after the names pointed to its nodes");
+    let leader = cluster.leader();
+    cluster.check(leader, "a", 50);
+    cluster.write("b", 50);
+    assert_eq!(cluster.members(leader), counts(3, 0, 0));
 }
 
 /// Two nodes, each reached through a wire that holds everything back for

@@ -888,9 +888,17 @@ pub(crate) fn wrong_arity(out: &mut Vec<u8>, command: &str) {
 }
 
 pub(crate) fn unknown_subcommand(out: &mut Vec<u8>, command: &str, sub: &[u8]) {
+    unknown_subcommand_of(out, sub, &format!("Try {command} HELP."));
+}
+
+/// An unknown subcommand of a command that has no `HELP`: `has` names the
+/// subcommands there are.
+#[cfg_attr(not(feature = "replication"), allow(dead_code))]
+pub(crate) fn unknown_subcommand_of(out: &mut Vec<u8>, sub: &[u8], has: &str) {
     let mut message = String::from("ERR unknown subcommand '");
     push_sanitised(&mut message, sub, &mut { MAX_ECHO });
-    message.push_str(&format!("'. Try {command} HELP."));
+    message.push_str("'. ");
+    message.push_str(has);
     encode::error(out, &message);
 }
 

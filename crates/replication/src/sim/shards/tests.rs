@@ -9,6 +9,13 @@
 //! SIM_SEEDS=1000..3000 cargo test -p shardcoredb-replication --release -- --ignored many_seeds
 //! ```
 //!
+//! `failing_seeds` does not stop at the first run that fails and counts
+//! them, per preset:
+//!
+//! ```sh
+//! SIM_SEEDS=0..200 SIM_PRESET=threads cargo test -p shardcoredb-replication --release -- --ignored failing_seeds --nocapture
+//! ```
+//!
 //! A failure names the preset and the seed; `one_seed` runs that one
 //! again and prints the end of its trace:
 //!
@@ -59,7 +66,11 @@ fn node(fault: Fault) -> ShardNodeConfig {
 /// applies per iteration (in three of four runs a few), whether it holds
 /// apply now and then, how much may wait to be applied before writes are
 /// refused, whether it asks for entries of nothing but the time, and, in
-/// one run of four, that it syncs its log only now and then.
+/// one run of four, that it syncs its log only now and then. And it
+/// decides what the threads of the shards do: how often requests are
+/// handed in after a pass has ended, how often a thread is kept from
+/// running, and which of the two ways the ticks are given in that were
+/// due meanwhile; each of the first two is off in one run of three.
 fn node_of(seed: u64) -> ShardNodeConfig {
     let shards = [1, 3, 1, 2, 1][(seed % 5) as usize];
     ShardNodeConfig {
@@ -79,6 +90,9 @@ fn node_of(seed: u64) -> ShardNodeConfig {
         hold_permille: [0, 150, 400][(seed % 3) as usize],
         time_entries: !seed.is_multiple_of(4),
         lazy_sync: seed % 4 == 2,
+        late_permille: [250, 0, 500][(seed / 5 % 3) as usize],
+        stall_permille: [40, 100, 0][(seed / 3 % 3) as usize],
+        ticks: [Ticks::MadeUp, Ticks::OneLate][(seed / 2 % 2) as usize],
         ..ShardNodeConfig::default()
     }
 }
@@ -243,9 +257,25 @@ fn snapshot_waits(seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
     snapshots(seed, nodes, node)
 }
 
+/// No faults but those of the threads, and many of them: half of the
+/// arrivals are handed in after the pass has ended, and after one arrival
+/// in five the thread is kept from running, on nodes with two or three
+/// shards, whose threads stall each on its own.
+fn threads(seed: u64, nodes: usize, node: ShardNodeConfig) -> Settings {
+    let shards = [2, 3][(seed / 4 % 2) as usize];
+    let node = ShardNodeConfig {
+        shards,
+        checked_shard: (seed % u64::from(shards)) as u32,
+        late_permille: 500,
+        stall_permille: 200,
+        ..node
+    };
+    quiet(seed, nodes, node)
+}
+
 type Preset = (&'static str, fn(u64, usize, ShardNodeConfig) -> Settings);
 
-const PRESETS: [Preset; 10] = [
+const PRESETS: [Preset; 11] = [
     ("quiet", quiet),
     ("lossy", lossy),
     ("partitions", partitions),
@@ -256,6 +286,7 @@ const PRESETS: [Preset; 10] = [
     ("snapshots", snapshots),
     ("snapshot-waits", snapshot_waits),
     faults::DISK_ERRORS,
+    ("threads", threads),
 ];
 
 /// What a run that violated nothing did.
@@ -301,6 +332,15 @@ struct Tally {
     /// Nodes that went down while they wrote a snapshot, sent one,
     /// received one, and stored and loaded one.
     down_at: [u64; 4],
+    /// Arrivals handed in after a pass, times a thread was kept from
+    /// running, those of them that ended with requests waiting that
+    /// were handed in late, and the ticks that were then given at once
+    /// or dropped.
+    late_feeds: u64,
+    stalls: u64,
+    stalls_over_late: u64,
+    ticks_made_up: u64,
+    ticks_dropped: u64,
 }
 
 impl Tally {
@@ -334,6 +374,11 @@ impl Tally {
         for (sum, one) in self.down_at.iter_mut().zip(other.down_at) {
             *sum += one;
         }
+        self.late_feeds += other.late_feeds;
+        self.stalls += other.stalls;
+        self.stalls_over_late += other.stalls_over_late;
+        self.ticks_made_up += other.ticks_made_up;
+        self.ticks_dropped += other.ticks_dropped;
     }
 }
 
@@ -471,6 +516,19 @@ fn conclude(
     }
     let history = history(world.client_log());
     history.check()?;
+    // What a client was told was not done is in no store, read or not.
+    for node in 0..world.nodes() {
+        let Some(up) = world.node(node) else {
+            continue;
+        };
+        for shard in 0..up.shards() {
+            for key in 0..3 {
+                let key = format!("key{key}").into_bytes();
+                let value = up.store_of(shard).get(&key).unwrap_or_default();
+                history.check_held(&format!("node {node}, shard {shard}"), &key, value)?;
+            }
+        }
+    }
 
     let (done, refused, unanswered) = history.outcomes();
     Ok(Tally {
@@ -507,6 +565,11 @@ fn conclude(
         starts_from_snapshot: before.starts_from_snapshot.max(after.starts_from_snapshot),
         snapshots_cut: before.snapshots_cut.max(after.snapshots_cut),
         down_at,
+        late_feeds: before.late_feeds.max(after.late_feeds),
+        stalls: before.stalls.max(after.stalls),
+        stalls_over_late: before.stalls_over_late.max(after.stalls_over_late),
+        ticks_made_up: before.ticks_made_up.max(after.ticks_made_up),
+        ticks_dropped: before.ticks_dropped.max(after.ticks_dropped),
     })
 }
 
@@ -562,6 +625,47 @@ fn a_quiet_group_serves_its_clients() {
     assert_eq!(counted.shards.messages_too_long, 0);
 }
 
+/// Requests that a node hands to a shard after the pass are proposed by
+/// the next one, and answered.
+#[test]
+fn requests_handed_in_after_a_pass_are_served() {
+    let late = ShardNodeConfig {
+        late_permille: 1000,
+        ..node(Fault::None)
+    };
+    let tally = run(1, quiet(1, 3, late)).1.unwrap();
+    assert_eq!(tally.unanswered, 0, "every request has a reply");
+    assert!(tally.done > 200 && tally.committed > 100, "{tally:?}");
+    assert!(tally.late_feeds > 100, "{tally:?}");
+    assert_eq!(tally.stalls, 0, "{tally:?}");
+}
+
+/// Threads that are kept from running, some of them with requests that
+/// were handed in late, under both rules for the ticks they missed.
+#[test]
+fn threads_that_are_kept_from_running_serve_again() {
+    for ticks in [Ticks::MadeUp, Ticks::OneLate] {
+        let stalled = ShardNodeConfig {
+            shards: 2,
+            late_permille: 500,
+            stall_permille: 200,
+            ticks,
+            ..node(Fault::None)
+        };
+        let tally = run(1, quiet(1, 3, stalled)).1.unwrap();
+        assert!(tally.done > 100, "{ticks:?}: {tally:?}");
+        assert!(
+            tally.stalls > 10 && tally.stalls_over_late > 0,
+            "{ticks:?}: {tally:?}"
+        );
+        let (made_up, dropped) = (tally.ticks_made_up, tally.ticks_dropped);
+        match ticks {
+            Ticks::MadeUp => assert!(made_up > 0 && dropped == 0, "{tally:?}"),
+            Ticks::OneLate => assert!(dropped > 0 && made_up == 0, "{tally:?}"),
+        }
+    }
+}
+
 #[test]
 fn every_preset_violates_nothing() {
     let mut all = Tally::default();
@@ -584,6 +688,12 @@ fn every_preset_violates_nothing() {
     assert!(all.time_entries > 0 && all.late_syncs > 0, "{all:?}");
     // Frames were kept back while a snapshot arrived.
     assert!(all.waits_begun > 0, "{all:?}");
+    // Requests were handed in after a pass, threads were kept from
+    // running, some of them with such requests waiting, and the ticks
+    // they missed were given in both ways.
+    assert!(all.late_feeds > 0 && all.stalls > 0, "{all:?}");
+    assert!(all.stalls_over_late > 0, "{all:?}");
+    assert!(all.ticks_made_up > 0 && all.ticks_dropped > 0, "{all:?}");
 }
 
 fn seeds_from_env() -> std::ops::Range<u64> {
@@ -603,6 +713,56 @@ fn many_seeds() {
         let tally = sweep(preset, seeds.clone());
         println!("{}: {tally:?} in {:?}", preset.0, start.elapsed());
     }
+}
+
+/// Runs every preset, or the one `SIM_PRESET` names, on the seeds of
+/// `SIM_SEEDS` and goes on behind a run that fails, also behind one in
+/// which a node gives up with a panic: for each preset it says how many
+/// runs failed, which seed was the first, and why. For finding out how
+/// many seeds it takes to see a fault that is known.
+#[test]
+#[ignore = "counts the runs that fail instead of stopping at the first; see the top of this file"]
+fn failing_seeds() {
+    let seeds = seeds_from_env();
+    let runs = seeds.end.saturating_sub(seeds.start);
+    let only = std::env::var("SIM_PRESET").ok();
+    let mut failed = 0;
+    for preset in PRESETS {
+        if only.as_ref().is_some_and(|name| name != preset.0) {
+            continue;
+        }
+        let mut failures: Vec<(u64, String)> = Vec::new();
+        for seed in seeds.clone() {
+            let run = || run(seed, settings_of(preset, seed)).1.map(|_| ());
+            let why = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+                Ok(Ok(())) => continue,
+                Ok(Err(violation)) => violation.to_string(),
+                Err(panic) => {
+                    let text = panic.downcast_ref::<String>().cloned();
+                    let text = text
+                        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()));
+                    format!("panic: {}", text.unwrap_or_default())
+                }
+            };
+            failures.push((seed, why));
+        }
+        failed += failures.len();
+        match failures.first() {
+            None => println!("{}: none of {} runs failed", preset.0, runs),
+            Some((seed, why)) => {
+                let after = seed - seeds.start + 1;
+                println!(
+                    "{}: {} of {} runs failed, the first after {after} seeds (seed {seed}): {why}",
+                    preset.0,
+                    failures.len(),
+                    runs
+                );
+                let rest: Vec<u64> = failures.iter().map(|(seed, _)| *seed).collect();
+                println!("{}: seeds that failed: {rest:?}", preset.0);
+            }
+        }
+    }
+    assert_eq!(failed, 0, "runs failed; see above");
 }
 
 #[test]
@@ -748,9 +908,10 @@ fn a_read_that_arrives_before_the_first_commit_of_a_term_is_answered() {
     for seed in 0..5 {
         let (replies, counters) = first_requests_of_a_term(seed, true);
         let expected = [
+            // An append is answered with the element it appended.
             Reply {
                 id: 0,
-                result: Ok(Vec::new()),
+                result: Ok(b"1;".to_vec()),
             },
             Reply {
                 id: 1,
@@ -1388,6 +1549,14 @@ fn a_history_that_no_store_could_have_given_fails() {
         }),
         "append 3 of element 3; was refused and took effect",
     );
+    // An append that is answered with the reply to another one.
+    has(
+        failure(|h| {
+            append(h, 3, 41, None);
+            h.complete(3, 45, Outcome::Done(b"1;".to_vec()));
+        }),
+        "append 3 of element 3; was answered with the reply to the append of element 1;",
+    );
     // Replies that cannot be.
     has(
         failure(|h| h.complete(1, 30, Outcome::Refused)),
@@ -1404,6 +1573,38 @@ fn a_history_that_no_store_could_have_given_fails() {
 }
 
 // ---- nodes that leave a rule out ----
+
+/// What a store holds was appended by a request that was not refused,
+/// whether a client read it or not.
+#[test]
+fn a_store_holds_only_what_was_appended_and_not_refused() {
+    let mut history = History::new();
+    append(&mut history, 1, 10, Some(20));
+    // One without an answer may have taken effect.
+    append(&mut history, 2, 30, None);
+    append(&mut history, 3, 40, None);
+    history.complete(3, 45, Outcome::Refused);
+    let other = Action::Append {
+        key: b"other".to_vec(),
+        element: b"4;".to_vec(),
+    };
+    history.invoke(4, 50, other);
+
+    let held = |value: &str| history.check_held("node 0", b"k", value.as_bytes());
+    assert_eq!(held(""), Ok(()));
+    assert_eq!(held("1;"), Ok(()));
+    assert_eq!(held("2;1;"), Ok(()));
+    let fails = |value: &str, part: &str| {
+        let violation = held(value).expect_err("a violation");
+        assert_eq!(violation.kind, Kind::Linearizability);
+        assert!(violation.detail.contains("node 0"), "{violation:?}");
+        assert!(violation.detail.contains(part), "{violation:?}");
+    };
+    fails("1;3;", "append 3 of element 3; was refused and took effect");
+    fails("1;9;", "element 9; was appended by no request");
+    // An append for another key.
+    fails("1;4;", "element 4; was appended by no request");
+}
 
 /// The first seed with which a node with this fault is caught under this
 /// preset, and what it is caught at: a violation, or the message of a
@@ -1527,6 +1728,26 @@ fn a_torn_tail_that_is_written_behind_is_caught() {
 fn a_write_acknowledged_before_it_is_committed_is_caught() {
     let violation = caught(Fault::AckBeforeCommit, CHAOS, 40).1.unwrap();
     assert_eq!(violation.kind, Kind::Linearizability, "{violation}");
+}
+
+#[test]
+fn a_write_that_was_refused_and_is_proposed_is_caught() {
+    let violation = caught(Fault::ProposeRefused, CHAOS, 40).1.unwrap();
+    assert_eq!(violation.kind, Kind::Linearizability, "{violation}");
+    assert!(
+        violation.detail.contains("was refused and took effect"),
+        "{violation}"
+    );
+}
+
+#[test]
+fn a_write_answered_with_the_reply_to_another_is_caught() {
+    let violation = caught(Fault::ReplyOfTheLast, CHAOS, 40).1.unwrap();
+    assert_eq!(violation.kind, Kind::Linearizability, "{violation}");
+    assert!(
+        violation.detail.contains("was answered with the reply to"),
+        "{violation}"
+    );
 }
 
 #[test]

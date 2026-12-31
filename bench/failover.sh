@@ -6,6 +6,7 @@
 #   ./bench/failover.sh                         # docker stop, 3 runs
 #   HOW=kill RUNS=5 ./bench/failover.sh         # SIGKILL instead
 #   HOW=pause ./bench/failover.sh               # the node hangs, its sockets stay open
+#   HOW=remove ./bench/failover.sh              # MEMBER REMOVE of the leader
 #
 # Every run starts the three nodes of docker-compose.cluster.yml on empty data
 # directories, finds the node that leads (INFO replication) and then runs, in
@@ -18,10 +19,13 @@
 #     within PROBE_TIMEOUT seconds makes it try the next node, without a
 #     pause, until one accepts the write.
 # LOAD_BEFORE seconds into the load the leader's container is stopped (HOW:
-# stop = SIGTERM, kill = SIGKILL, pause = frozen with its connections open).
-# The failover time of the run is the longest gap between two accepted writes
-# of the probe: from the last +OK of the old leader to the first +OK of
-# another node, on the clock of the client container.
+# stop = SIGTERM, kill = SIGKILL, pause = frozen with its connections open),
+# or, with HOW=remove, the leader is sent MEMBER REMOVE of itself: it hands
+# leadership to another node and says so, and the command is sent to the
+# other nodes until one answers +OK, as an operator does it.
+# The failover time of the run is a gap between two accepted writes of the
+# probe: from the last +OK before it to the first +OK of another node after
+# the leader was told to go, on the clock of the client container.
 #
 # Writes bench/results/<run-id>/failover.csv (one row per run), summary.md and
 # env.txt, and per run the probe log, the memtier log and the logs of the
@@ -52,7 +56,7 @@ SERVER_ADDR=127.0.0.1
 die() { echo "error: $*" >&2; exit 1; }
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 
-case "$HOW" in stop|kill|pause) ;; *) die "HOW must be stop, kill or pause, got '$HOW'" ;; esac
+case "$HOW" in stop|kill|pause|remove) ;; *) die "HOW must be stop, kill, pause or remove, got '$HOW'" ;; esac
 
 cpuset_count() {
   local n=0 part lo hi
@@ -79,6 +83,31 @@ port_of() {
     shardcoredb-2) echo 7385 ;;
     shardcoredb-3) echo 7386 ;;
   esac
+}
+
+id_of() {
+  case "$1" in
+    shardcoredb) echo 1 ;;
+    shardcoredb-2) echo 2 ;;
+    shardcoredb-3) echo 3 ;;
+  esac
+}
+
+# MEMBER REMOVE of the leader: to the leader, which hands leadership over,
+# then to the other nodes in turn until one has removed it.
+remove_leader() {
+  local id="$1" port="$2" out="$3" other reply
+  shift 3
+  echo "$port $(resp "$port" "MEMBER REMOVE $id" | head -n 1)" > "$out/remove.replies"
+  for _ in $(seq 1 60); do
+    for other in "$@"; do
+      reply="$(resp "$other" "MEMBER REMOVE $id" | head -n 1)"
+      echo "$other $reply" >> "$out/remove.replies"
+      case "$reply" in +OK*) return 0 ;; esac
+    done
+    sleep 0.1
+  done
+  return 1
 }
 
 cleanup() {
@@ -158,7 +187,7 @@ one_run() {
   port="$(port_of "$leader")"
   others=""
   for node in $NODES; do [ "$node" = "$leader" ] || others="$others $(port_of "$node")"; done
-  log "run $run/$RUNS: the leader is $leader (port $port); load, then docker $HOW after ${LOAD_BEFORE}s"
+  log "run $run/$RUNS: the leader is $leader (port $port); load, then $HOW after ${LOAD_BEFORE}s"
 
   docker exec -d --user "$(id -u):$(id -g)" scbench-client bash -c '
     out="/out/$1"; shift
@@ -176,7 +205,12 @@ one_run() {
   sleep "$LOAD_BEFORE"
   resp "$port" "INFO replication" > "$out/info_replication.before" || true
   t_stop="$(docker exec scbench-client bash -c 'echo $EPOCHREALTIME')"
-  docker "$HOW" "scbench-$leader" >/dev/null
+  if [ "$HOW" = remove ]; then
+    # shellcheck disable=SC2086  # one word per port
+    remove_leader "$(id_of "$leader")" "$port" "$out" $others || log "run $run: node $(id_of "$leader") was not removed"
+  else
+    docker "$HOW" "scbench-$leader" >/dev/null
+  fi
   sleep "$WATCH_AFTER"
   docker exec scbench-client pkill -f 'failover:probe' >/dev/null 2>&1 || true
   docker exec scbench-client pkill memtier_benchmark >/dev/null 2>&1 || true
@@ -220,6 +254,7 @@ done
 
 python3 - "$RESULTS_DIR" "$RUNS" <<'EOF'
 import csv, os, sys
+from statistics import median
 
 results, runs = sys.argv[1], int(sys.argv[2])
 rows = []
@@ -227,8 +262,10 @@ for run in range(1, runs + 1):
     d = os.path.join(results, f"run{run}")
     meta = dict(f.split("=", 1) for f in open(os.path.join(d, "meta")).read().split())
     stop = float(meta["stop_sent"])
-    # (time, port, reply); the longest gap between two accepted writes that
-    # ends after the leader was told to go is the failover.
+    # (time, port, reply); the failover is the gap between two accepted
+    # writes that ends with the first one another node accepts after the
+    # leader was told to go. (A leader that is removed hands over within
+    # milliseconds: the longest gap of such a run is somewhere else.)
     probes = []
     for line in open(os.path.join(d, "probe.log"), errors="replace"):
         parts = line.split(None, 2)
@@ -240,10 +277,11 @@ for run in range(1, runs + 1):
     oks = [p for p in probes if p[2] == "OK"]
     gap = None
     for before, after in zip(oks, oks[1:]):
-        if after[0] > stop and (gap is None or after[0] - before[0] > gap[1][0] - gap[0][0]):
+        if after[0] > stop and after[1] != meta["leader_port"]:
             gap = (before, after)
+            break
     row = {"run": run, "how": meta["how"], "leader_port": meta["leader_port"]}
-    if gap is None or gap[1][1] == meta["leader_port"]:
+    if gap is None:
         row.update(new_leader_port="", failover_ms="", stop_to_first_write_ms="", refused="", writes_before="",
                    writes_after="")
     else:
@@ -278,7 +316,7 @@ for r in rows:
 done = [r["failover_ms"] for r in rows if r["failover_ms"] != ""]
 if done:
     lines.append("")
-    lines.append(f"failover ms: min {min(done)}, median {sorted(done)[len(done) // 2]}, max {max(done)} "
+    lines.append(f"failover ms: median {median(done):.1f}, worst {max(done)}, best {min(done)} "
                  f"({len(done)} of {len(rows)} runs found a new leader)")
 text = "\n".join(lines) + "\n"
 open(os.path.join(results, "summary.md"), "w").write(text)

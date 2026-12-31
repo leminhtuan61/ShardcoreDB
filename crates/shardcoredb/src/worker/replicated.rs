@@ -95,12 +95,18 @@
 //!   being read of a snapshot for it is given up, and its connection is
 //!   closed once it has been sent the members
 //!   ([`Output::closes`]), from which it learns that it was removed;
-//! * a member is reached at the address the members have for it. Where
-//!   `--peers` of this start names another one for it, that is tried
-//!   while the member has not been connected for [`HINT_TICKS`], in turns
-//!   with the address of the members ([`try_other_addresses`]). Where
-//!   this node listens is never taken from the members: it is its own
-//!   entry in `--peers`, or `--peer-listen`;
+//! * a member is reached at the address the members have for it. While
+//!   the thread is not connected to it, every [`SEEK_TICKS`] the name of
+//!   that address is looked up again if the answer is old, and the next
+//!   connection is made to where the name points now: a node that was
+//!   started again at another address behind the same name is found
+//!   without a restart of this one. Where `--peers` of this start names
+//!   another address for the member, the two are tried in turns, and
+//!   that one alone while the name of the members does not resolve
+//!   ([`seek_members`], [`reach`](crate::cluster::reach)). A member that
+//!   is connected is left alone. Where this node listens is never taken
+//!   from the members: it is its own entry in `--peers`, or
+//!   `--peer-listen`;
 //! * the thread of the first shard, whose group is where a change of the
 //!   cluster is recorded, tells the node ([`NodeStatus::set_members`]) and
 //!   has `node.meta` written anew with the members of today, on a thread
@@ -378,6 +384,7 @@ use shardcoredb_storage::{Engine, ShardStore};
 use self::transfer::Transfers;
 use super::{RECV_GROUP, Worker};
 use crate::cluster::names::Answer;
+use crate::cluster::reach::{Next, Reach, Source};
 use crate::cluster::{
     META_NAME, NodeMeta, NodeStatus, Peer, Settings, ShardFigures, WalSync, removed_message,
 };
@@ -437,22 +444,13 @@ const RETRY_FAILED: Duration = Duration::from_secs(1);
 /// this often.
 const TRANSFER_POLL: Duration = Duration::from_millis(1);
 
-/// A node that the transport could not find the address of is looked up
-/// again after this many ticks.
-const RESOLVE_TICKS: u32 = 50;
-
-/// A node whose host name is being looked up is asked for again after this
-/// many ticks: at the next one.
-const WAIT_TICKS: u32 = 2;
+/// The members that the thread is not connected to are looked for every
+/// this many ticks; see [`seek_members`].
+const SEEK_TICKS: u32 = 10;
 
 /// A shard whose node was removed, and that waits for a node that stays
 /// to have the removal, says so every this many ticks.
 const REMOVED_SAY_TICKS: usize = 500;
-
-/// A member that the thread has not been connected to for this many ticks
-/// is tried at the other address it has for it; see
-/// [`try_other_addresses`].
-const HINT_TICKS: u32 = 50;
 
 /// The name of a variable of the environment with which the thread of the
 /// first shard takes changes of the members from a file, for tests that
@@ -785,21 +783,16 @@ pub(super) struct Replication {
     /// The last question of a `MEMBER` command to the members that this
     /// thread has passed on to its group ([`NodeStatus::ask_members`]).
     asked: u64,
-    /// Ticks until the nodes whose address is not there are asked for
-    /// again; 0 if there is none.
-    resolve_in: u32,
-    /// The nodes whose address could not be found, which has been said.
-    unfound: Vec<u64>,
+    /// Ticks until the members that are not connected are looked for
+    /// again,
+    seek_in: u32,
+    /// and where each of them is dialled next.
+    reach: Reach,
     /// The version of the peer protocol another node spoke, if one that
     /// is not this node's was refused; said once.
     version_refused: bool,
     /// Another node has other members after as many changes; said once.
     members_differ: bool,
-    /// Ticks until the members that are not connected are tried at their
-    /// other address,
-    hint_in: u32,
-    /// and the nodes of which that was said.
-    hinted: Vec<u64>,
     /// The ticks since the member found that the node was removed from
     /// the shard's group,
     removed_ticks: Option<usize>,
@@ -913,9 +906,11 @@ fn member_failed(shard: usize, stop: Stop) -> io::Error {
     let lost = if stop.lost_entries() {
         " without having voted or answered another node since it found out. That is what a \
          data directory that was emptied or put back from a copy looks like, or one whose \
-         disk lost what was written and not synced. Such a node cannot rejoin its cluster: \
-         the nodes of a cluster are fixed, and the others count on what this one had \
-         acknowledged. Do not start it again on this directory"
+         disk lost what was written and not synced. Such a node cannot rejoin its cluster \
+         under its id, because the others count on what it had acknowledged. Do not start \
+         it again on this directory. Replace it: start a new node under an id the cluster \
+         never had with --cluster-state join, add and promote it with MEMBER ADD and MEMBER \
+         PROMOTE on the node that leads, and take this one out with MEMBER REMOVE"
     } else {
         ""
     };
@@ -1061,12 +1056,10 @@ impl Worker {
                 false => members_seen,
             },
             asked: 0,
-            resolve_in: 0,
-            unfound: Vec::new(),
+            seek_in: SEEK_TICKS,
+            reach: Reach::new(shard),
             version_refused: false,
             members_differ: false,
-            hint_in: HINT_TICKS,
-            hinted: Vec::new(),
             meta,
             removed_ticks: None,
             removed_grace: settings.election_ticks,
@@ -1301,15 +1294,10 @@ impl Worker {
         if let Some(peers) = &mut replication.peers {
             peers.tick(store, &mut replication.links)?;
         }
-        replication.resolve_in = replication.resolve_in.saturating_sub(1);
-        if replication.resolve_in == 1 {
-            // The members are gone through again.
-            replication.members_seen = 0;
-        }
-        replication.hint_in = replication.hint_in.saturating_sub(1);
-        if replication.hint_in == 0 {
-            replication.hint_in = HINT_TICKS;
-            try_other_addresses(id as usize, replication, replica.members());
+        replication.seek_in = replication.seek_in.saturating_sub(1);
+        if replication.seek_in == 0 {
+            replication.seek_in = SEEK_TICKS;
+            seek_members(id as usize, replication, replica.members());
         }
         if let Some(meta) = &mut replication.meta {
             meta.tick();
@@ -1468,8 +1456,7 @@ impl Worker {
             replication.status.set_ready(id as u32, ready);
         }
 
-        // The members of the group have changed, or it is time to look
-        // for a node again whose address was not found.
+        // The members of the group have changed.
         if replica.members_version() != replication.members_seen {
             replication.members_seen = replica.members_version();
             follow_members(id, replication, store, replica)?;
@@ -1954,52 +1941,16 @@ fn follow_members(
         .collect();
     for node in gone {
         peers.remove_remote(&mut replication.links, node);
-        eprintln!("shardcoredb: shard {id}: node {node} is no longer connected to");
+        eprintln!(
+            "shardcoredb: shard {id}: node {node} is no longer a member of the shard's group: \
+             the connection to it is given up"
+        );
     }
-    // Ticks until the members are gone through again, if an address is
-    // missing.
-    let mut again = 0;
-    for other in &wanted {
-        // The thread does not wait for a host name to be looked up: it
-        // asks again at the next tick while the answer is not there, and
-        // connects to the node when it is.
-        let found = match replication.status.names().lookup(&other.host) {
-            Answer::At(ip) => peer::remote(other, ip, id).map_err(|error| error.to_string()),
-            Answer::Wait => {
-                again = WAIT_TICKS;
-                continue;
-            }
-            Answer::Failed(error) => Err(error),
-        };
-        match found {
-            Ok(remote) => {
-                replication.unfound.retain(|node| *node != other.id);
-                if !peers.remotes().contains(&remote) {
-                    peers.add_remote(remote);
-                }
-            }
-            Err(error) => {
-                if !replication.unfound.contains(&other.id) {
-                    replication.unfound.push(other.id);
-                    eprintln!(
-                        "shardcoredb: shard {id}: cannot find node {} at {}: {error}. It is \
-                         looked for again",
-                        other.id,
-                        other.address()
-                    );
-                }
-                if again == 0 {
-                    again = RESOLVE_TICKS;
-                }
-            }
-        }
-    }
-    if again > 0 {
-        replication.resolve_in = again;
-    }
-    replication.unfound.retain(|node| others.contains(node));
     replication.transfers.keep(store, &others);
     replication.others = others;
+    // The members that are new are dialled; a dial that is under way for
+    // a member that has not changed is left as it is.
+    seek_members(id, replication, table);
     Ok(())
 }
 
@@ -2013,53 +1964,108 @@ fn say_members(id: u32, replication: &Replication, replica: &Replica) {
     });
 }
 
+/// Looks for the members that the thread is not connected to: one pass
+/// of [`Reach`] for each, which says where the member is dialled next.
+///
 /// Where a member is reached is what the members of the shard's group say
-/// of it. `--peers` may name another address for it: the node was moved,
-/// and this node was started again with where it is now. That address is
-/// tried while the member is not connected at the one of the group, and
-/// the one of the group again after as long, until one of them answers.
-/// A node that is connected stays where it is.
-fn try_other_addresses(id: usize, replication: &mut Replication, table: &MemberTable) {
+/// of it, a host name as a rule, and where that name points may change:
+/// a node that is started again somewhere else keeps its name. `--peers`
+/// may name another address for it: the node was moved, and this node
+/// was started again with where it is now. So while a member is not
+/// connected, its names are looked up again, never on this thread and
+/// not more often than [`LOOK_AGAIN`](crate::cluster::reach::LOOK_AGAIN),
+/// and the next connection is made to an address they have now, each
+/// address in its turn. A node that is connected stays where it is, and
+/// nothing is looked up for it.
+fn seek_members(id: usize, replication: &mut Replication, table: &MemberTable) {
     if replication.left {
         return;
     }
-    let Some(peers) = &mut replication.peers else {
+    // With every member connected there is nobody to look for, which is
+    // the rule: nothing is built for it.
+    let connected = |peers: &Peers| {
+        let reached = |node: &u64| {
+            peers.remotes().iter().any(|remote| remote.node == *node) && peers.connected(*node)
+        };
+        replication.others.iter().all(reached)
+    };
+    if replication.peers.as_ref().is_some_and(connected) {
+        replication.reach.keep(&[]);
+        return;
+    }
+    let Replication {
+        peers,
+        status,
+        reach,
+        node,
+        ..
+    } = replication;
+    let Some(peers) = peers else {
         return;
     };
-    let roster = replication.status.roster();
-    for member in roster.others(replication.node, table) {
-        if peers.connected(member.id) {
+    let roster = status.roster();
+    let wanted = roster.others(*node, table);
+    let ids: Vec<u64> = wanted.iter().map(|member| member.id).collect();
+    reach.keep(&ids);
+    for member in &wanted {
+        let dialled = (peers.remotes().iter()).find(|remote| remote.node == member.id);
+        let now = dialled.map(|remote| remote.addr);
+        if now.is_some() && peers.connected(member.id) {
+            reach.connected(member.id);
             continue;
         }
-        let other = |hint: &&Peer| hint.id == member.id && **hint != member;
-        let Some(hint) = roster.hints.iter().find(other) else {
-            continue;
-        };
-        // Neither name is waited for: one that is not there yet is there
-        // the next time.
-        let names = replication.status.names();
-        let at = |peer: &Peer| match names.lookup(&peer.host) {
-            Answer::At(ip) => peer::remote(peer, ip, id).ok(),
-            Answer::Wait | Answer::Failed(_) => None,
-        };
-        let (Some(theirs), Some(hinted)) = (at(&member), at(hint)) else {
-            continue;
-        };
-        let now = (peers.remotes().iter()).find(|remote| remote.node == member.id);
-        let next = if now == Some(&theirs) { hinted } else { theirs };
-        if now == Some(&next) {
-            continue;
-        }
-        peers.add_remote(next);
-        if !replication.hinted.contains(&member.id) {
-            replication.hinted.push(member.id);
-            eprintln!(
-                "shardcoredb: shard {id}: node {} is not reached at {}, where the members of \
-                 the cluster have it; trying {} of --peers as well",
+        let other = |hint: &&Peer| hint.id == member.id && *hint != member;
+        let hint = roster.hints.iter().find(other);
+        match reach.pass(status.names(), member, hint, now) {
+            Next::Stay => {}
+            Next::Unfound(error) => eprintln!(
+                "shardcoredb: shard {id}: cannot find node {} at {}: {error}. It is looked \
+                 for again",
                 member.id,
-                member.address(),
-                hint.address()
-            );
+                member.address()
+            ),
+            Next::Dial {
+                addr,
+                source,
+                moved_from,
+                first_turn,
+                unfound,
+            } => {
+                let remote = peer::Remote {
+                    node: member.id,
+                    addr,
+                };
+                peers.add_remote(remote);
+                let named = match source {
+                    Source::Members => member,
+                    Source::Peers => hint.unwrap_or(member),
+                };
+                if let Some(error) = unfound {
+                    eprintln!(
+                        "shardcoredb: shard {id}: cannot find node {} at {}, where the members \
+                         of the cluster have it: {error}. It is dialled at {addr} instead, \
+                         which is {} of --peers, and the name is looked for again",
+                        member.id,
+                        member.address(),
+                        named.address()
+                    );
+                } else if let Some(old) = moved_from {
+                    eprintln!(
+                        "shardcoredb: shard {id}: node {} is dialled at {addr} from now on, \
+                         where {} points now; it was dialled at {old}",
+                        member.id,
+                        named.address()
+                    );
+                } else if first_turn {
+                    eprintln!(
+                        "shardcoredb: shard {id}: node {} is not reached at {}, where the \
+                         members of the cluster have it; trying {} of --peers as well",
+                        member.id,
+                        member.address(),
+                        named.address()
+                    );
+                }
+            }
         }
     }
 }

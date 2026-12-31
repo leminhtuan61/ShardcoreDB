@@ -597,8 +597,9 @@ blanks.
   nodes caught up by a snapshot instead of the logs of the others.
 - One fault at a time, except that a stepped clock stays stepped, and that a command of
   `membership` can be under way while a node is ended, stopped or cut off.
-- Against the real server the `membership` mixes have passed twelve runs of 20 seconds,
-  three per mix, and no campaign. One
+- Against the real server the `membership` mixes have passed two campaigns of ten runs
+  of 60 seconds per mix with a release build, 80 runs in all, on one machine (see
+  `docs/testing.md`). One
   member changes at a time, a cluster of three moves between two and four voters, and at
   most one node is a learner. Whether a removed node voted or was counted after its
   removal is not observed directly, only through the history.

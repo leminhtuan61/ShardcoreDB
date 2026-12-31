@@ -1809,7 +1809,10 @@ each on a core of their own, defaults for the timing (`--raft-tick-ms 100`,
 to it a probe that sends one `SET` at a time and moves to the next node on anything but
 `+OK`. Five seconds in, the leader's container is stopped. **Failover time is the longest
 gap between two accepted writes of the probe**, on the client's clock: from the last
-`+OK` of the old leader to the first `+OK` of the new one.
+`+OK` of the old leader to the first `+OK` of the new one. (`failover.sh` now takes the gap
+that ends with the first write another node accepts, whether it is the longest or not: for
+a leader that is stopped, killed or frozen that is the same gap as in these figures; for
+one that is removed with `MEMBER REMOVE`, which hands over within milliseconds, it is not.)
 
 | How the leader goes | run 1 | run 2 | run 3 | median |
 |---|---:|---:|---:|---:|

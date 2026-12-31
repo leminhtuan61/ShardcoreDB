@@ -282,30 +282,22 @@ impl Cluster {
         ];
         let mut args = args.to_vec();
         args.extend(common::process::first_start_args(&data));
-        let deadline = Instant::now() + SETTLE;
-        loop {
-            match Server::start_logging_with(&args, envs, &self.log(node)) {
-                Ok(Some(server)) => self.nodes[node as usize - 1] = Some(server),
-                Ok(None) => return false,
-                // A node that is told to end itself can get there before
-                // all its threads have started.
-                Err(status) if status.signal() == Some(libc::SIGKILL) => {
-                    assert!(!envs.is_empty(), "node {node} was killed");
-                }
-                // The peer ports of a node that was killed stay taken
-                // until the kernel has let go of what its threads had
-                // under way.
-                Err(status) => {
-                    let said = self.logged(node);
-                    let taken = said.contains("cannot listen") && said.contains("in use");
-                    assert!(taken, "node {node} failed to start: {status}: {said}");
-                    assert!(Instant::now() < deadline, "node {node}: {said}");
-                    thread::sleep(Duration::from_millis(50));
-                    continue;
-                }
+        // The peer ports of a node that has just ended can still be in
+        // use: the start waits for them itself.
+        match Server::start_logging_with(&args, envs, &self.log(node)) {
+            Ok(Some(server)) => self.nodes[node as usize - 1] = Some(server),
+            Ok(None) => return false,
+            // A node that is told to end itself can get there before all
+            // its threads have started.
+            Err(status) if status.signal() == Some(libc::SIGKILL) => {
+                assert!(!envs.is_empty(), "node {node} was killed");
             }
-            return true;
+            Err(status) => {
+                let said = self.logged(node);
+                panic!("node {node} failed to start: {status}: {said}");
+            }
         }
+        true
     }
 
     fn kill(&mut self, node: u64) {
