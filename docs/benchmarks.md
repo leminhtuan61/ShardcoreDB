@@ -11,7 +11,7 @@ make baseline
 Published results, with the raw CSV behind every number, are in
 [`bench/baselines/`](../bench/baselines/).
 
-Eleven sets of results are published. All come from one laptop, not from real Linux hardware:
+Thirteen sets of results are published. All come from one laptop, not from real Linux hardware:
 
 | Results | Section |
 |---|---|
@@ -25,6 +25,8 @@ Eleven sets of results are published. All come from one laptop, not from real Li
 | Three replicated nodes against one replicated node and against replication off, snapshots during the run, and the time until writes are accepted again after the leader is stopped | [Three replicated nodes, 2026-12-30](#three-replicated-nodes-2026-12-30) |
 | The replicated write path: where a leader and a follower spend their time on a write, and one node and three nodes before and after a write is copied and parsed less often | [The replicated write path, 2026-12-30](#the-replicated-write-path-2026-12-30) |
 | `main` after four performance changes against `main` before them and against Valkey: 1, 2 and 4 cores, pipeline 1 and 16, eight tests, memory, churn and a store after mass deletes | [The four performance changes together, 2026-12-30](#the-four-performance-changes-together-2026-12-30) |
+| Two hours of overwrites and expiry against Valkey on 2 cores, one run per server: 5-minute medians, memory over time, drift and dips | [A two-hour run with overwrites and expiry, 2026-12-31](#a-two-hour-run-with-overwrites-and-expiry-2026-12-31) |
+| A plain server before and after the output-buffer check of replicated nodes, with replication compiled in, and before and after the bound on spare batches | [A plain server before and after three changes, 2026-12-31](#a-plain-server-before-and-after-three-changes-2026-12-31) |
 | Memory per key and after deletes, against Valkey and Dragonfly | [Memory](#memory) |
 
 Earlier throughput runs (2026-12-20 to 2026-12-22, on 2 cores, with an older harness and an
@@ -913,7 +915,9 @@ from 15,000 to 146,000 ops/s), and some earlier dips of ShardcoreDB cannot be se
 it. **No figure of this run is published and nothing is concluded from it about drift over
 time.** The raw data and what overlapped are in
 [`2026-12-28-docker-desktop-expiry/`](../bench/baselines/2026-12-28-docker-desktop-expiry/README.md#the-two-hour-run-was-disturbed);
-the run is to be repeated with the VM otherwise idle.
+the run is to be repeated with the VM otherwise idle. It was repeated on 2026-12-31 with no
+other container running: see
+[A two-hour run with overwrites and expiry, 2026-12-31](#a-two-hour-run-with-overwrites-and-expiry-2026-12-31).
 
 ### Restart from a snapshot
 
@@ -2303,6 +2307,218 @@ The tables come from the committed files:
 ```sh
 python3 bench/baselines/2026-12-30-docker-desktop-combined/tables.py
 ```
+
+## A two-hour run with overwrites and expiry, 2026-12-31
+
+The test that was disturbed on 2026-12-28, repeated with nothing else running in the VM:
+4,000,000 keys, then two hours of `SET` with a 5 s TTL, `SET` with a TTL of one hour and
+values of 20 to 430 bytes, and `GET`, 1 : 1 : 2, from 150 connections at pipeline 1, with
+throughput and latency recorded every second and the server's memory sampled every second.
+2 server cores; ShardcoreDB is `main` at `77b89fe`, default build, the binary of the
+[combined figures](#the-four-performance-changes-together-2026-12-30); Valkey 9.2.2 is one
+process with `io-threads 2`. **One run per server, in the same night, three hours apart**:
+there is no run-to-run spread to compare a difference with. Laptop VM figures (Apple M1 Pro,
+Docker Desktop, 8 vCPUs); they say nothing about more than 4 cores or about real Linux
+hardware. Conditions, commands and every table are in
+[`2026-12-31-docker-desktop-longrun/`](../bench/baselines/2026-12-31-docker-desktop-longrun/README.md).
+
+Both runs count as results by the conditions set for them: no container of other work was
+running at the start, at the end or in any once-a-minute sample (those of other work were
+paused), and the Mac logged no sleep, wake, thermal or CPU limit event. The Mac itself was
+not idle, and less so during ShardcoreDB's run: see below.
+
+Every figure is the median of the per-second values of 5 minutes; the range is that of the
+24 five-minute medians of the run.
+
+| | ShardcoreDB | Valkey `io-threads 2` |
+|---|---:|---:|
+| load, local time | 00:18:56 to 02:18:56 | 03:24:24 to 05:24:24 |
+| requests answered | 2,148,832,067 | 1,019,848,586 |
+| throughput, ops/s: median of the run | 305,388 | 143,282 |
+| throughput, 5-minute medians | 284,426 to 321,706 | 134,894 to 147,856 |
+| p50, 5-minute medians, ms | 0.423 to 0.463 | 1.003 to 1.087 |
+| p99, 5-minute medians, ms | 1.063 to 1.507 | 1.319 to 1.559 |
+| p99.9, 5-minute medians, ms | 2.027 to 3.119 | 1.891 to 2.503 |
+| highest per-second p99, ms | 14.65 | 12.99 |
+| RSS, MiB: first and last 5 minutes | 498.6, 489.4 | 943.1, 647.0 |
+| `used_memory`, MiB: first and last 5 minutes | 478.5, 462.6 | 618.4, 619.9 |
+| keys held: first and last 5 minutes | 2,439,439, 2,376,713 | 3,196,335, 3,020,917 |
+| memtier CPU, share of its 6 vCPUs | 70% | 26% |
+| macOS load average (1 min) during the run: median, highest | 9.4, 13.3 | 5.6, 11.5 |
+
+### Drift from the first to the last 30 minutes
+
+| median of | ShardcoreDB: first, last, change | Valkey: first, last, change |
+|---|---:|---:|
+| ops/s | 314,036, 291,380, -7.2% | 137,443, 145,526, +5.9% |
+| p50 ms | 0.439, 0.455, +3.6% | 1.071, 1.015, -5.2% |
+| p99 ms | 1.087, 1.359, +25.0% | 1.479, 1.359, -8.1% |
+| p99.9 ms | 2.095, 2.815, +34.4% | 2.175, 2.039, -6.3% |
+| RSS MiB | 498.5, 490.5, -1.6% | 660.5, 647.3, -2.0% |
+| `used_memory` MiB | 476.1, 464.0, -2.5% | 618.5, 620.0, +0.2% |
+
+What was seen:
+
+- **ShardcoreDB** held 311,800 to 321,700 ops/s for the first 50 minutes, then fell in
+  steps to 284,400 to 295,500 in the last 20 minutes; p99 went from 1.06 to 1.13 ms to 1.28
+  to 1.51 ms over the same time. Its memory did not grow: RSS and `used_memory` fell by 9
+  and 16 MiB, with the number of keys held (2,439,000 to 2,377,000: a key written with the
+  5 s TTL is held for 5 s, so fewer writes per second hold fewer keys), and the dead bytes
+  of its log stayed at 85 to 87 MiB.
+- **Valkey** ran at 134,900 to 137,600 ops/s for the first 25 minutes and at 144,300 to
+  147,900 from minute 26 to the end, with p99 at 1.32 to 1.44 ms there. Its RSS rose to
+  975 MiB in the first 7 minutes, came down to 660 MiB by minute 15 and stayed at 647 MiB;
+  `used_memory` stayed at 618 to 621 MiB throughout.
+- The ratio of the two throughputs is 2.28 in the first 30 minutes, 2.00 in the last 30
+  and 2.13 over the whole runs. With one run per server at different hours this is one
+  observation, not a ranked difference.
+
+**What is not known.** Why ShardcoreDB slowed down after 50 minutes, why Valkey sped up
+after 25, and why Valkey's RSS was higher in its first 15 minutes were not investigated.
+The runs give no way to tell a change inside a server from a change of the machine under
+it: the Mac's load was higher during ShardcoreDB's run (median 9.4 against 5.6), that run
+kept memtier at 70% of its vCPUs (at 70% the harness marks a cell as client-bound: the
+figure may be a lower bound), memtier's own memory grows through a two-hour run (1.2 GB by
+the end of Valkey's, where it was read), and there is one run per server. The run of
+2026-12-28, which was disturbed, held 310,000 to 320,000 ops/s for ShardcoreDB for 117
+minutes on the build of that day; it does not settle the question either. Nothing here
+shows a leak or a growing backlog in either server: memory was flat or falling in both.
+
+### Dips
+
+A dip is a second with less than 90% of the median throughput of its own 5 minutes;
+seconds at most 10 s apart are one dip.
+
+| minutes | ShardcoreDB: seconds below 90%, below 75%, lowest second ops/s | Valkey: seconds below 90%, below 75%, lowest second ops/s |
+|---|---:|---:|
+| 0 to 30 | 148, 7, 186,334 | 134, 6, 83,107 |
+| 30 to 60 | 186, 11, 185,965 | 145, 6, 97,493 |
+| 60 to 90 | 292, 53, 99,670 | 152, 6, 95,587 |
+| 90 to 120 | 372, 74, 99,067 | 144, 5, 105,703 |
+| whole run | 998 of 7,200 s in 260 dips | 575 of 7,200 s in 281 dips |
+
+- Valkey's dips are spread evenly over its run and shallow: 260 of 281 have their lowest
+  second at 75% to 90% of the median, none goes below 50%, and 129 last one second.
+- ShardcoreDB's dips are as frequent as Valkey's in its first hour and become more frequent
+  and deeper in the second: 7 dips go below 50% of the median, the lowest two seconds are
+  99,670 ops/s at 01:20:14 (p99 10.1 ms) and 99,067 at 01:51:33 (p99 14.7 ms). The highest
+  per-second p99.9 of the run is 67 ms.
+- **What the host and the VM were doing.** In every one-minute sample next to a dip no
+  container of other work was running, and the VM swapped at most a few pages (ShardcoreDB:
+  at most 6 pages in per minute, none out; Valkey: at most 186 in and 111 out). The busiest processes of the Mac next to the VM
+  were browser processes (up to 100% of a core), `mediaanalysisd` (20% to 36% of a core in
+  the samples next to 11 of the 80 dips below 75%), `ReportCrash`, `mds` and the Docker
+  backend (up to 48% of a core between 01:36 and 01:49). The samples are one minute apart and the
+  dips one to a few seconds long, so a sample says what ran in that minute, not what caused
+  a dip; no dip is attributed to a cause. `tables.md` lists every dip with its sample.
+
+**What this run does and does not show.** Over two hours of overwrites and expiry neither
+server's memory grew, and neither stalled: no second of either run is below 83,000 ops/s.
+It does not show whether ShardcoreDB's throughput falls with time under this load: the 7%
+it lost may come from the server, from the load generator or from the machine, and a
+second run in the other order, or a run with the load generator on more vCPUs or on another
+host, is what would tell them apart.
+
+## A plain server before and after three changes, 2026-12-31
+
+Three recent changes are aimed at replicated nodes or at memory, but touch code a plain
+server runs: one started without `--peers`. Each was measured as a pair of builds of
+ShardcoreDB, interleaved, 3 runs per build, 30 s per test, each run on a fresh server, 150
+connections; no other server is in these invocations. Laptop VM figures (Apple M1 Pro,
+Docker Desktop, 8 vCPUs); they say nothing about more than 4 cores or about real Linux
+hardware. The commits, the sha256 of every binary, conditions and commands are in
+[`2026-12-31-docker-desktop-plain-cost/`](../bench/baselines/2026-12-31-docker-desktop-plain-cost/README.md);
+[`tables.md`](../bench/baselines/2026-12-31-docker-desktop-plain-cost/tables.md) has
+throughput, latency, RSS and CPU of every build and cell.
+
+A ratio is the ratio of the medians of 3 runs; the two percentages after it are the
+run-to-run spreads of the two builds ((highest - lowest) / median). A build is "ahead" only
+when every run of it is above every run of the other and the ratio differs from 1 by more
+than the larger spread; everything else is "overlap".
+
+### The output-buffer check, and replication compiled in
+
+- **(a)** `1993490`, the merge of #91, over `e86c67d` before it. #91 made replicated nodes
+  check the output-buffer limit after each reply; on a plain server it adds a branch to the
+  estimate of the reply queue and a constant parameter to `drain_inboxes`.
+- **(b)** `1993490` built with the cargo feature `replication` over its default build,
+  both started without `--peers`.
+
+1,000,000 keys, 32-byte values. No cell is client-bound (memtier at 22% to 59% of its
+vCPUs).
+
+| cell | test | (a) after / before | spreads | | (b) feature / default | spreads | |
+|---|---|---:|---:|---|---:|---:|---|
+| 1 core, pipeline 16 | get | 1.000 | 1.0% / 1.0% | overlap | 1.000 | 1.6% / 1.0% | overlap |
+| | set | 0.997 | 1.3% / 1.8% | overlap | 1.011 | 1.1% / 1.3% | overlap |
+| | mixed | 0.992 | 2.6% / 0.9% | overlap | 1.008 | 0.6% / 2.6% | overlap |
+| | mget16 | 0.988 | 1.8% / 1.0% | overlap | 1.012 | 1.3% / 1.8% | overlap |
+| 2 cores, pipeline 16 | get | 0.999 | 1.7% / 2.0% | overlap | 0.992 | 1.0% / 1.7% | overlap |
+| | set | 0.997 | 1.3% / 1.9% | overlap | 0.993 | 1.6% / 1.3% | overlap |
+| | mixed | 0.993 | 1.5% / 1.1% | overlap | 1.008 | 0.7% / 1.5% | overlap |
+| | mget16 | 0.981 | 2.9% / 2.5% | overlap | 1.006 | 0.6% / 2.9% | overlap |
+| 1 core, pipeline 1 | get | 0.979 | 7.9% / 4.5% | overlap | 1.023 | 5.9% / 7.9% | overlap |
+| | set | 1.021 | 7.0% / 6.2% | overlap | 1.000 | 2.2% / 7.0% | overlap |
+| | mixed | 0.998 | 3.2% / 3.3% | overlap | 1.046 | 4.4% / 3.2% | overlap |
+| | mget16 | 1.020 | 4.1% / 3.8% | overlap | 1.007 | 2.9% / 4.1% | overlap |
+
+**Neither change has a cost these runs can see.** All 24 comparisons overlap. At pipeline
+16 the ratios are 0.981 to 1.012 with spreads of 0.6% to 2.9%: a cost of 3% or more in
+those cells would have shown, a smaller one would not. In pair (a) seven of the eight
+pipeline-16 ratios are below 1 (the eighth is 1.000) and none is ranked; three runs per
+build cannot tell a cost of 1% from none. At 1 core and pipeline 1 the spreads are 2% to
+8%, so that cell only excludes a large cost. RSS is the same in all three builds within
+1 MB at 1 core.
+
+### The bound on spare batches
+
+- **(c)** `ea5c8c3`, the merge of #97, over `9e2a975` before it. A thread keeps the emptied
+  batches it hands to other threads for reuse; #97 bounds what it keeps to 4 MiB, besides
+  the 64 batches there were. Batches of up to 64 KiB are kept as before; larger ones are
+  now freed and allocated again more often.
+
+The cells are those where batches are large: 4096-byte values (250,000 keys), 2 and 4
+cores, pipeline 16 and 64, with `get`, `set`, `mget16` and `mset16` (16 values of 4096
+bytes are 64 KiB in one command or one pipelined burst). The laptop was in use during this
+slot (macOS load average up to 12.4, 22.7 and 10.8 in the three invocations), and the
+run-to-run spreads are 3% to 79%.
+
+| cell | test | before, ops/s | after, ops/s | (c) after / before | spreads | |
+|---|---|---:|---:|---:|---:|---|
+| 2 cores, pipeline 16 | get | 387,475 | 384,712 | 0.993 | 11.9% / 2.9% | overlap |
+| | set | 400,455 | 405,939 | 1.014 | 17.1% / 13.7% | overlap |
+| | mget16 | 21,067 | 19,257 | 0.914 | 32.3% / 6.0% | overlap |
+| | mset16 | 24,880 | 25,618 | 1.030 | 13.4% / 8.4% | overlap |
+| 4 cores, pipeline 16 | get | 636,158 † | 506,366 | 0.796 | 12.5% / 8.9% | before ahead |
+| | set | 644,245 † | 571,908 | 0.888 | 18.8% / 16.4% | overlap |
+| | mget16 | 28,838 | 27,295 | 0.946 | 35.2% / 28.6% | overlap |
+| | mset16 | 31,696 | 24,630 | 0.777 | 78.9% / 28.9% | overlap |
+| 4 cores, pipeline 64 | get | 577,790 | 608,257 | 1.053 | 6.3% / 11.0% | overlap |
+| | set | 614,867 | 676,031 | 1.099 | 22.9% / 5.4% | overlap |
+| | mget16 | 28,685 | 32,335 | 1.127 | 12.8% / 14.2% | overlap |
+| | mset16 | 15,950 | 15,162 | 0.951 | 71.9% / 8.9% | overlap |
+
+† memtier used 70% or more of its vCPUs in at least one run: client-bound.
+
+**Pair (c) settles nothing.** Eleven of twelve cells overlap, with spreads so wide that a
+cost or a gain of 10% would not show. One cell is ranked against the change: `get` at 4
+cores and pipeline 16, 0.80, every run of the build before above every run of the build
+after. It is not taken as a regression on this evidence: it is the invocation with the
+busiest host (the load average of the Mac was above 8 in 11 of its 16 one-minute samples),
+the server got less CPU in the runs of the build after (3.02 cores against 3.34) as did
+memtier (68% against 85%), which is what a busy host does as well as what a slower server
+does, and the same test at pipeline 64, with larger batches, reads 1.05 the other way.
+Whether the bound costs throughput with large batches on 4 cores is open; it needs a
+repeat on a quiet machine with more runs.
+
+### What these results do not show
+
+- Nothing about a replicated node: every server here ran without `--peers`.
+- Nothing about a cost below the spreads: about 3% at pipeline 16 and 8% at pipeline 1
+  for pairs (a) and (b); pair (c) excludes very little.
+- 2 cores at pipeline 1 and 4 cores were not measured for pairs (a) and (b); 1 core was not
+  measured for pair (c).
+- Nothing beyond 4 cores, and nothing about real Linux hardware.
 
 ## Memory
 

@@ -1,0 +1,60 @@
+$1229
+# Server
+redis_version:7.4.0
+shardcoredb_version:0.0.0
+redis_mode:standalone
+os:linux aarch64
+arch_bits:64
+process_id:1
+tcp_port:7383
+uptime_in_seconds:7276
+uptime_in_days:0
+shards:2
+io_uring_task_run:deferred
+
+# Clients
+connected_clients:1
+clients_paused_for_output:0
+
+# Memory
+used_memory:417703824
+used_memory_human:398.35M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:305917673
+log_dead_bytes:77274173
+log_dead_closed_bytes:76987744
+log_dead_tail_bytes:44624
+log_dead_open_bytes:241805
+log_segments:370
+
+# Persistence
+loading:0
+rdb_bgsave_in_progress:0
+rdb_last_save_time:1798651111
+rdb_last_bgsave_status:ok
+rdb_last_bgsave_time_sec:-1
+rdb_current_bgsave_time_sec:-1
+aof_enabled:0
+snapshot_enabled:0
+snapshot_generation:0
+snapshot_last_keys:0
+snapshot_copied_keys:0
+snapshot_backpressure_waits:0
+
+# Stats
+client_output_buffer_limit_disconnections:0
+log_cleaner_segments:283205
+log_cleaner_copied_items:1007123166
+log_cleaner_copied_bytes:152657164221
+log_cleaner_expired_keys:11293178
+hotkeys_copied:0
+hotkeys_copies:0
+hotkeys_copy_bytes:0
+hotkeys_copy_hits:0
+hotkeys_held_writes:0
+
+# Keyspace
+db0:keys=2000439,expires=2000439,avg_ttl=0
+
