@@ -737,6 +737,7 @@ impl Worker {
             // keys turns out to be.
             max_memory => Engine::with_memory_limit(max_memory / threads),
         };
+        engine.set_eviction(config.max_memory_policy);
         let mut loaded = Loaded::default();
         if let (Some(dir), Some(manifest)) = (&setup.snapshot_dir, &setup.manifest) {
             let now_ms = unix_time_ms();
@@ -747,8 +748,14 @@ impl Worker {
                     expiry: deadline_ms.map_or(SetExpiry::Never, SetExpiry::At),
                 };
                 // The reader has checked the lengths: what is left to go
-                // wrong is that there is no memory for the key.
-                if let Err(error) = engine.set(key, value, options, now_ms) {
+                // wrong is that there is no memory for the key. A server
+                // that evicts keeps what fits of a snapshot that does not.
+                let stored = if engine.evicts() {
+                    engine.set_evicting(key, value, options, now_ms)
+                } else {
+                    engine.set(key, value, options, now_ms)
+                };
+                if let Err(error) = stored {
                     refused.get_or_insert(error);
                 }
             };
@@ -768,6 +775,14 @@ impl Worker {
                     dir.path(),
                     format!("cannot load shard {}: {error}", setup.id),
                 )));
+            }
+            let evicted = engine.eviction_stats().evicted_keys;
+            if evicted > 0 {
+                eprintln!(
+                    "shardcoredb: thread {}: the snapshot does not fit into the memory limit: \
+                     {evicted} of the {} keys of the shard were evicted while it was loaded",
+                    setup.id, loaded.keys,
+                );
             }
         }
         #[cfg_attr(not(feature = "replication"), allow(unused_mut))]
@@ -1705,7 +1720,8 @@ mod tests {
 
     /// There is one `Worker` per thread. Replication adds a pointer to it,
     /// one to its dispatcher and one to its shard, whether or not the
-    /// server is replicated; everything else is behind them.
+    /// server is replicated; everything else is behind them. The rest
+    /// includes what the engine keeps for eviction, whatever the policy.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn replication_adds_three_pointers_to_a_worker() {
@@ -1716,7 +1732,7 @@ mod tests {
         );
         let pointers = if cfg!(feature = "replication") { 3 } else { 0 };
         assert!(
-            size_of::<Worker>() <= 2368 + pointers * size_of::<usize>(),
+            size_of::<Worker>() <= 2424 + pointers * size_of::<usize>(),
             "{}",
             size_of::<Worker>()
         );

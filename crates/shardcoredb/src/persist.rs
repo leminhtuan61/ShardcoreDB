@@ -98,8 +98,8 @@ use std::time::{Duration, Instant};
 
 use io_uring::{IoUring, squeue};
 use shardcoredb_storage::{
-    ApplyError, CleanerStats, Engine, KeyExpiry, LogStats, SetExpiry, SetOptions, SetOutcome,
-    ShardStore, SnapshotProgress, StoreError, Sweep,
+    ApplyError, CleanerStats, Demand, Engine, EvictionStats, KeyExpiry, LogStats, Room, SetExpiry,
+    SetOptions, SetOutcome, ShardStore, SnapshotProgress, StoreError, Sweep,
 };
 
 use crate::dispatch::{FinishedSave, SHARD_LAYOUT, ServerStore, ShardOutcome};
@@ -737,6 +737,34 @@ impl Shard {
         }
     }
 
+    /// `write`, which has just found no room on a shard that evicts: lets
+    /// the engine evict until there is some, and writes. Fails like `write`,
+    /// and with [`StoreError::OutOfMemory`] once nothing more can be evicted
+    /// for it; [`Engine::evict_step`] says why that comes and what it costs
+    /// at most.
+    #[cold]
+    fn with_eviction<T>(
+        &mut self,
+        now_ms: u64,
+        mut write: impl FnMut(&mut Engine) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut demand = Demand::default();
+        loop {
+            // A step can copy keys for a snapshot in progress.
+            self.relieve();
+            match self.engine.evict_step(&mut demand, now_ms) {
+                Room::Working => continue,
+                Room::Full => return Err(StoreError::OutOfMemory),
+                Room::Made => {}
+            }
+            self.relieve();
+            match write(&mut self.engine) {
+                Err(StoreError::OutOfMemory) => {}
+                result => return result,
+            }
+        }
+    }
+
     /// The result of a write of a replicated log, which was not refused
     /// for the memory limit, as the result of a write: if there was no
     /// memory to be had at all, the shard remembers that it lacks a write.
@@ -1087,6 +1115,10 @@ impl ShardStore for Shard {
                     });
                     return self.applied(applied);
                 }
+                Err(StoreError::OutOfMemory) if self.engine.evicts() => {
+                    return self
+                        .with_eviction(now_ms, |engine| engine.set(key, value, options, now_ms));
+                }
                 Err(StoreError::OutOfMemory) if self.make_room(now_ms) => {}
                 result => return result,
             }
@@ -1117,6 +1149,10 @@ impl ShardStore for Shard {
                         engine.apply_set_expiry(key, expiry, now_ms, relieve)
                     });
                     return self.applied(applied);
+                }
+                Err(StoreError::OutOfMemory) if self.engine.evicts() => {
+                    return self
+                        .with_eviction(now_ms, |engine| engine.set_expiry(key, expiry, now_ms));
                 }
                 Err(StoreError::OutOfMemory) if self.make_room(now_ms) => {}
                 result => return result,
@@ -1187,8 +1223,34 @@ impl ServerStore for Shard {
         self.engine.peek_expiry(key, now_ms)
     }
 
+    fn eviction_stats(&self) -> EvictionStats {
+        self.engine.eviction_stats()
+    }
+
+    fn hold(&mut self, key: &[u8]) {
+        self.engine.hold(key);
+    }
+
+    fn unhold(&mut self, key: &[u8]) {
+        self.engine.unhold(key);
+    }
+
+    fn begin_batch(
+        &mut self,
+        pairs: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<(), StoreError> {
+        self.engine.begin_batch(pairs)
+    }
+
+    fn end_batch(&mut self) {
+        self.engine.end_batch();
+    }
+
     fn apply_writes(&mut self) {
         self.applies = true;
+        // The other copies of the shard would not evict the same keys. The
+        // server refuses the option; this holds whatever it was given.
+        self.engine.disable_eviction();
     }
 
     fn exhausted(&self) -> bool {
@@ -1228,5 +1290,67 @@ impl ServerStore for Shard {
             shard_file_name(generation, self.id),
             None,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shardcoredb_storage::EvictionPolicy;
+
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    /// A shard of its own, without a directory. `None` where io_uring is
+    /// not available.
+    fn shard(engine: Engine) -> Option<Shard> {
+        let ring = match IoUring::new(8) {
+            Ok(ring) => ring,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("SHARDCOREDB_REQUIRE_IO_URING").is_none(),
+                    "io_uring is not available: {error}"
+                );
+                return None;
+            }
+        };
+        Some(Shard::new(engine, ring, 0, 1, None))
+    }
+
+    /// The store of a replicated shard holds every write of its log,
+    /// whatever its limit and whatever policy it was given: no write, no
+    /// step of the cleaner and no step of the sweep evicts.
+    #[test]
+    fn a_store_that_applies_writes_evicts_nothing() {
+        for policy in EvictionPolicy::ALL {
+            let mut engine = Engine::with_memory_limit(8 * MIB);
+            engine.set_eviction(policy);
+            let Some(mut shard) = shard(engine) else {
+                return;
+            };
+            shard.apply_writes();
+            let value = [7; 1_000];
+            let options = SetOptions::new().expire_at(1 << 40);
+            // Three times the limit, every key with a deadline.
+            let count = 24_000u32;
+            for i in 0..count {
+                let key = i.to_le_bytes();
+                assert_eq!(shard.set(&key, &value, options, 1), Ok(SetOutcome::Stored));
+                if i % 16 == 0 {
+                    // Written anew, with nothing to make room with.
+                    assert_eq!(shard.set_expiry(&key, SetExpiry::Never, 1), Ok(true));
+                    shard.clean(64 * 1024, 1);
+                    shard.sweep(1_024, 1);
+                }
+            }
+            assert!(shard.engine.over_limit());
+            assert_eq!(shard.len(), count as usize);
+            for i in 0..count {
+                assert_eq!(shard.peek(&i.to_le_bytes(), 1), Some(&value[..]));
+            }
+            assert_eq!(shard.eviction_stats(), EvictionStats::default());
+            assert_eq!(shard.engine.evictable_bytes(), 0);
+            assert!(!shard.exhausted());
+        }
     }
 }

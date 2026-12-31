@@ -46,7 +46,8 @@ mod linux {
     use super::common::process::{IO_TIMEOUT, Server};
 
     /// The usage text of the options the server had before the replication
-    /// options and `--hot-keys`.
+    /// options and `--hot-keys`, with what `--max-memory-policy` has changed
+    /// about `--max-memory`.
     const EARLIER_USAGE: &str = "\
 Usage: shardcoredb [OPTIONS]
 
@@ -77,9 +78,9 @@ Options:
                                  delivered. 0 disables the limit [default: 67108864]
       --max-memory <BYTES>       Most memory the stored items may take up, divided
                                  evenly between the threads; at least 4194304 per
-                                 thread. Writes that would exceed it are answered
-                                 with an OOM error; nothing is evicted. 0 means no
-                                 limit [default: 0]
+                                 thread. What happens to a write that would exceed
+                                 it is up to --max-memory-policy. 0 means no limit
+                                 [default: 0]
       --exact-queue-size         Fail to start, instead of running with smaller io_uring
                                  queues, if the kernel cannot allocate the preferred
                                  size; use it when measuring performance
