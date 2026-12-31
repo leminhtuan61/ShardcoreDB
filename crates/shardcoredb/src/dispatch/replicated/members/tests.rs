@@ -65,7 +65,7 @@ fn a_command_is_read_or_says_what_is_wrong_with_it() {
     );
     refused(
         &["MEMBER", "DEMOTE", "3"],
-        "-ERR unknown subcommand 'DEMOTE'. Try MEMBER HELP.",
+        "-ERR unknown subcommand 'DEMOTE'. MEMBER has LIST, ADD, PROMOTE and REMOVE.",
     );
     for (argv, name) in [
         (&["MEMBER", "LIST", "all"][..], "list"),

@@ -276,7 +276,7 @@ process id in it).
 | `--cluster-state join` on a directory that holds anything | `--cluster-state join is for a node that a cluster is to add, and starts on an empty data directory: /data/n4 holds node.meta ...` (1) |
 | A node that was removed from its cluster | `node 3 is no longer a member of cluster 7: it was removed (members: 1, 2, 4). The server stops; its data directory is of no further use` (1) |
 | `node.meta` edited or damaged | `/data/n3/node.meta is damaged: its checksum is ..., its contents have ... (the server does not start on a data directory it cannot identify)` (1) |
-| An empty or missing directory, without `--cluster-state new` | `the data directory /data/n3 is empty. A node of a cluster starts on such a directory only at the first start of a new cluster, which it has to be told: start every node of a new cluster with --cluster-state new. If this node was part of its cluster before and has lost its data, it cannot rejoin: the nodes of a cluster are fixed, and rejoining a node that lost its data is not supported, because the others count on what it had acknowledged and voted for. A node that is new to a cluster that exists, under an id that was never used in it, is started with --cluster-state join` (1); `does not exist` for a missing one. Such a node is replaced under a new id: see [Replacing a node](#replacing-a-node) |
+| An empty or missing directory, without `--cluster-state new` | `the data directory /data/n3 is empty. A node of a cluster starts on such a directory only at the first start of a new cluster, which it has to be told: start every node of a new cluster with --cluster-state new. If this node was part of its cluster before and has lost its data, it cannot rejoin under its id, because the others count on what it had acknowledged and voted for. Replace it: start a new node under an id the cluster never had with --cluster-state join, add and promote it with MEMBER ADD and MEMBER PROMOTE on the node that leads, and take the lost one out with MEMBER REMOVE` (1); `does not exist` for a missing one. Such a node is replaced under a new id: see [Replacing a node](#replacing-a-node) |
 | Files but no `node.meta`, with or without `--cluster-state new` | The same message with `has no node.meta: it is not the directory of a node`, or, for a directory with `shard-N` directories and `--cluster-state new`, the next one (1) |
 | `--cluster-state new` on the directory of a node | `--cluster-state new is for the first start of a new cluster, and the data directory /data/n3 is a node's already: it holds node.meta. Start the node without --cluster-state new; to start a new cluster, give it a directory of its own` (1) |
 | A server already runs on the directory | `the data directory is in use by another server (process 4711): it holds the lock on /data/n3/LOCK. Two servers must never run on one data directory` (1) |
@@ -1115,10 +1115,14 @@ waits.
   - Where `--peers` of this start names another address for a member than the members
     have, the two are tried in turns of 50 ticks each, beginning with the one the node
     was last connected at; going through the members for another reason does not change
-    whose turn it is. An address whose name does not resolve takes no turn: the other
-    one is tried alone, so a member whose old name is gone is reached at the address of
-    `--peers` (`node 2 is not reached at ..., where the members of the cluster have it;
-    trying ... of --peers as well`).
+    whose turn it is. The log says when the second address is first
+    tried (`node 2 is not reached at ..., where the members of the cluster have it;
+    trying ... of --peers as well`). An address whose name does not resolve takes no
+    turn: the other one is tried alone, so a member whose old name is gone is reached at
+    the address of `--peers`, and the log says that as what it is (`cannot find node 2
+    at db2.example:7000, where the members of the cluster have it: ... It is dialled at
+    10.0.2.9:7000 instead, which is db2-new.example:7000 of --peers, and the name is
+    looked for again`).
   - Not covered: a node that listens somewhere else than its name says and `--peers`
     does not name. And a node listens on the address of `--bind` or `--peer-listen`, not
     on what its own name points to.
@@ -1167,7 +1171,7 @@ waits.
     answers another node or writes anything, and whenever it is started again:
 
     ```text
-    shardcoredb: event loop failed: shard 0 cannot go on: member 2 (term 3) counts on this member to hold the log up to entry 85, and its log ends at entry 44: this member has lost entries that it had acknowledged. The server stops without having voted or answered another node since it found out. That is what a data directory that was emptied or put back from a copy looks like, or one whose disk lost what was written and not synced. Such a node cannot rejoin its cluster: the nodes of a cluster are fixed, and the others count on what this one had acknowledged. Do not start it again on this directory
+    shardcoredb: event loop failed: shard 0 cannot go on: member 2 (term 3) counts on this member to hold the log up to entry 85, and its log ends at entry 44: this member has lost entries that it had acknowledged. The server stops without having voted or answered another node since it found out. That is what a data directory that was emptied or put back from a copy looks like, or one whose disk lost what was written and not synced. Such a node cannot rejoin its cluster under its id, because the others count on what it had acknowledged. Do not start it again on this directory. Replace it: start a new node under an id the cluster never had with --cluster-state join, add and promote it with MEMBER ADD and MEMBER PROMOTE on the node that leads, and take this one out with MEMBER REMOVE
     ```
 
     The other nodes go on without it. With `--wal-sync never` a node whose machine lost

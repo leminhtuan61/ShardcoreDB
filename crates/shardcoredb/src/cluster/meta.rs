@@ -1008,11 +1008,7 @@ mod tests {
             };
             assert_eq!(*found, expected);
             let message = error.to_string();
-            for part in [
-                text,
-                "--cluster-state new",
-                "rejoining a node that lost its data is not supported",
-            ] {
+            for part in [text, "--cluster-state new", "it cannot rejoin under its id"] {
                 assert!(message.contains(part), "'{part}' is not in: {message}");
             }
         }

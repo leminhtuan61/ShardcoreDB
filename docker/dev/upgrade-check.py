@@ -32,9 +32,8 @@ What is checked, each on directories of its own:
    and no file of the directory is changed but `LOCK`, in which every
    server that takes a directory writes its process id.
 
-The exit status is 0 if every step holds. NEW must have been built with the
-test entry for changes of the members (`SHARDCOREDB_TEST_MEMBER_CHANGES`),
-which is how step 1 and 2 change them.
+The exit status is 0 if every step holds. Steps 1 and 2 change the members
+with the `MEMBER` commands of NEW.
 """
 
 import hashlib
@@ -164,7 +163,7 @@ class Cluster:
         args += ["--raft-snapshot-bytes", "16384"]
         if state:
             args += ["--cluster-state", state]
-        environment = dict(os.environ, SHARDCOREDB_TEST_MEMBER_CHANGES="1")
+        environment = dict(os.environ)
         environment.update(env or {})
         this.runs += 1
         with open(this.log, "a") as log:
@@ -312,25 +311,37 @@ class Cluster:
             )
 
     def change(self, change, epoch, nodes):
+        """Sends `MEMBER` with the words of `change` to whoever leads, until
+        it is answered `+OK`: a node that does not lead, or not every shard
+        yet, a change that is under way, a learner that is not caught up and
+        a leader that hands over first all say to try again, and a
+        connection that is closed says that the outcome is to be asked for
+        with the same command."""
         deadline = time.time() + SETTLE
+        last = None
         while True:
             if time.time() > deadline:
-                raise Failed("'%s' is not taken" % change)
+                raise Failed("MEMBER %s is not taken: %s" % (change, last))
             leader = self.leader()
-            data = self.nodes[leader].data
-            path = os.path.join(data, "member-change")
-            refused = os.path.join(data, "member-change.refused")
-            with open(path + ".new", "w") as new:
-                new.write(change)
-            os.rename(path + ".new", path)
-            taken = time.time() + 5
-            while os.path.exists(path) and time.time() < taken:
-                time.sleep(0.02)
-            if os.path.exists(refused):
-                raise Failed("'%s' is refused: %s" % (change, open(refused).read()))
-            if not os.path.exists(path):
+            try:
+                client = Client(self.nodes[leader].addr)
+                client.sock.settimeout(SETTLE)
+                reply = client.call("MEMBER", *change.split())
+                client.close()
+            except OSError as error:
+                last = error
+                time.sleep(0.1)
+                continue
+            if reply == "OK":
                 break
-            os.remove(path)
+            last = reply
+            again = ("TRYAGAIN", "READONLY")
+            if isinstance(reply, Exception) and (
+                str(reply).startswith(again) or "is not caught up" in str(reply)
+            ):
+                time.sleep(0.1)
+                continue
+            raise Failed("MEMBER %s is refused: %s" % (change, reply))
         for node in nodes:
             for shard in range(THREADS):
                 self.eventually(
@@ -422,13 +433,13 @@ def upgraded(cluster, new, was):
 
 def members_change(cluster, new):
     cluster.start(new, 4, (1, 2, 3, 4), "join")
-    cluster.change("add 4 127.0.0.1:%d" % cluster.nodes[4].port, 1, (1, 2, 3, 4))
+    cluster.change("ADD 4 127.0.0.1:%d" % cluster.nodes[4].port, 1, (1, 2, 3, 4))
     cluster.caught_up(4)
     sent = sum(int(cluster.info(node)["raft_snapshots_sent"]) for node in (1, 2, 3))
     require(sent >= 1, "node 4 was not sent a snapshot")
-    cluster.change("promote 4", 2, (1, 2, 3, 4))
+    cluster.change("PROMOTE 4", 2, (1, 2, 3, 4))
     cluster.write("b", 500)
-    cluster.change("remove 1", 3, (2, 3, 4))
+    cluster.change("REMOVE 1", 3, (2, 3, 4))
     status = cluster.nodes[1].process.wait(timeout=SETTLE)
     cluster.nodes[1].process = None
     require(status != 0, "the removed node ended with 0")

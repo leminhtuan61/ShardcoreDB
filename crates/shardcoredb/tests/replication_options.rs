@@ -472,7 +472,7 @@ Options:
         #[test]
         fn a_new_data_directory_is_taken_only_for_a_new_cluster() {
             let dir = TempDir::new();
-            let lost = "rejoining a node that lost its data is not supported";
+            let lost = "it cannot rejoin under its id";
             for more in [&[][..], &["--cluster-state", "existing"]] {
                 refused_at_start(
                     &node(&dir, more),

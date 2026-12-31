@@ -1557,7 +1557,7 @@ fn a_node_whose_data_directory_was_emptied_is_not_started() {
         for part in [
             found,
             "--cluster-state new",
-            "rejoining a node that lost its data is not supported",
+            "it cannot rejoin under its id",
         ] {
             assert!(said.contains(part), "'{part}' is not in: {said}");
         }
