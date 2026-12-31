@@ -318,27 +318,13 @@ impl Cluster {
         if let Some(place) = self.kill_at {
             envs.push(("SHARDCOREDB_KILL_AT", place));
         }
-        let deadline = Instant::now() + SETTLE;
-        loop {
-            match Server::start_logging_with(&args, &envs, &self.log(node)) {
-                Ok(Some(server)) => {
-                    self.nodes[node as usize - 1] = Some(server);
-                    return Ok(true);
-                }
-                Ok(None) => return Ok(false),
-                Err(status) => {
-                    // The peer ports of a node that was killed stay taken
-                    // until the kernel has let go of what its threads had
-                    // under way.
-                    let said = self.logged(node);
-                    let taken = said.contains("cannot listen") && said.contains("in use");
-                    if !taken || Instant::now() > deadline {
-                        return Err(status);
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-        }
+        // The peer ports of a node that has just ended can still be in
+        // use: the start waits for them itself.
+        let Some(server) = Server::start_logging_with(&args, &envs, &self.log(node))? else {
+            return Ok(false);
+        };
+        self.nodes[node as usize - 1] = Some(server);
+        Ok(true)
     }
 
     #[track_caller]

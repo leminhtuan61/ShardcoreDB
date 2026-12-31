@@ -91,6 +91,13 @@ Options:
     /// everything and started.
     const LISTENING: &str = " listening on ";
 
+    /// How long a test holds a port that a start is to wait for, and how
+    /// often it tries until a start has found the port held.
+    #[cfg(feature = "replication")]
+    const MOMENT: Duration = Duration::from_millis(500);
+    #[cfg(feature = "replication")]
+    const MOMENTS: usize = 10;
+
     const PEERS: &str = "1=127.0.0.1:7000,2=127.0.0.1:7010,3=127.0.0.1:7020";
 
     /// A directory of its own for one test, removed when dropped.
@@ -190,22 +197,9 @@ Options:
         args.extend(more);
         // The node before this one has ended, and the kernel may not have
         // let go of its peer ports yet: what its threads had under way on
-        // them is given up a moment after the process is gone. A start
-        // that finds them taken is tried again.
-        let deadline = Instant::now() + IO_TIMEOUT;
-        loop {
-            let exit = run(&args);
-            let taken = exit.code == Some(1)
-                && ["127.0.0.1:7000:", "127.0.0.1:7001:"].iter().any(|port| {
-                    exit.stderr
-                        .contains(&format!("cannot listen for the other nodes on {port}"))
-                })
-                && exit.stderr.contains("Address already in use");
-            if !taken || Instant::now() > deadline {
-                return exit;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+        // them is given up a moment after the process is gone. The start
+        // waits for them itself.
+        run(&args)
     }
 
     /// The command line was refused when it was read.
@@ -382,10 +376,12 @@ Options:
     #[cfg(feature = "replication")]
     mod replication {
         use std::fs;
+        use std::thread;
+        use std::time::{Duration, Instant};
 
         use shardcoredb::cluster::{META_TMP_NAME, NodeMeta, Opened, Options};
 
-        use super::{Exit, LISTENING, PEERS, TempDir, node, refused_as_usage};
+        use super::{Exit, LISTENING, MOMENT, MOMENTS, PEERS, TempDir, node, refused_as_usage};
 
         /// What a node is told at the first start of a new cluster.
         const NEW: [&str; 2] = ["--cluster-state", "new"];
@@ -441,6 +437,91 @@ Options:
                 &super::run(&["--cluster-state", "new"]),
                 &["--cluster-state is an option of a replicated server and needs --peers"],
             );
+        }
+
+        /// What a start says that had to wait for its ports: how long,
+        /// and at which try it had them.
+        fn waited(stderr: &str, what: &str) -> (u64, u32) {
+            let line = stderr
+                .lines()
+                .find(|line| line.contains(what) && line.contains("still in use"))
+                .unwrap_or_else(|| panic!("no line about {what} in: {stderr}"));
+            let number = |before: &str, after: &str| -> u64 {
+                let from = line.find(before).expect(line) + before.len();
+                let rest = &line[from..];
+                rest[..rest.find(after).unwrap_or(rest.len())]
+                    .trim()
+                    .parse()
+                    .expect(line)
+            };
+            (number("waited ", " ms"), number("at try ", " ") as u32)
+        }
+
+        /// The ports for the other nodes can still be in use when a node
+        /// is started right after another one has ended on them, for the
+        /// kernel lets go of them a moment after the process. The start
+        /// waits for that and says so. Ports that stay in use are another
+        /// server's: the start ends as it always has, two seconds later.
+        #[test]
+        fn ports_for_the_other_nodes_that_are_in_use_are_waited_for() {
+            use std::net::TcpListener;
+
+            let peers = "1=127.0.0.1:7500,2=127.0.0.1:7510,3=127.0.0.1:7520";
+            let new = |dir: &TempDir| node(dir, &["--cluster-state", "new", "--peers", peers]);
+
+            // In use for a moment, as after a server that has just ended;
+            // tried again if the server came to its ports after it.
+            let what = "the ports for the other nodes, from 127.0.0.1:7500 on, were";
+            let mut seen = false;
+            for _ in 0..MOMENTS {
+                let dir = TempDir::new();
+                // The server of the last turn has ended, and its port
+                // may be in use for a moment more.
+                let began = Instant::now();
+                let held = loop {
+                    match TcpListener::bind("127.0.0.1:7501") {
+                        Ok(held) => break held,
+                        Err(error) if began.elapsed() > Duration::from_secs(2) => {
+                            panic!("127.0.0.1:7501 stays in use: {error}")
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(20)),
+                    }
+                };
+                let free = thread::spawn(move || {
+                    thread::sleep(MOMENT);
+                    drop(held);
+                });
+                let exit = new(&dir);
+                free.join().unwrap();
+                assert_eq!(exit.code, Some(0), "{}", exit.stderr);
+                assert!(exit.stdout.contains(LISTENING), "{}", exit.stdout);
+                if exit.stderr.contains(what) {
+                    let (millis, tries) = waited(&exit.stderr, what);
+                    assert!((50..2000).contains(&millis), "{}", exit.stderr);
+                    assert!((2..=40).contains(&tries), "{}", exit.stderr);
+                    seen = true;
+                    break;
+                }
+            }
+            assert!(seen, "no start had to wait for its ports");
+
+            // In use by somebody who stays.
+            let dir = TempDir::new();
+            let held = TcpListener::bind("127.0.0.1:7501").unwrap();
+            let began = Instant::now();
+            let exit = new(&dir);
+            let took = began.elapsed();
+            refused_at_start(
+                &exit,
+                &[
+                    "thread 1 cannot listen for the other nodes on 127.0.0.1:7501",
+                    "Address already in use",
+                ],
+            );
+            assert!(took >= Duration::from_secs(2), "refused after {took:?}");
+            assert!(!exit.stderr.contains("still in use"), "{}", exit.stderr);
+            assert!(!dir.data().exists(), "a refused start writes nothing");
+            drop(held);
         }
 
         #[test]
