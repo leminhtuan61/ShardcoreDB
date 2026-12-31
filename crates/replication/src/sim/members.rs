@@ -42,8 +42,11 @@
 //! and starts it, promotes the learner, removes a voter, the learner or
 //! the node that leads, and loses a disk, after which the node is removed
 //! under its id and the machine comes back under a new one, or under the
-//! old one, to be refused. It sends a command twice, sends it to a node
-//! that does not lead, and asks for changes that must be refused. It never
+//! old one, to be refused. A node that was removed and still runs,
+//! because one of its shards was never told, it stops once every member
+//! that stays has the removal in every shard ([`Operator::retire`]): from
+//! then on no group needs the node. It sends a command twice, sends it to
+//! a node that does not lead, and asks for changes that must be refused. It never
 //! asks for a change after which the nodes that still have their disks
 //! are no majority of the voters: that cluster would be lost, and no
 //! protocol brings it back.
@@ -607,6 +610,9 @@ pub struct Operated {
     pub busy: u64,
     /// Commands that were refused as they had to be.
     pub refused: u64,
+    /// Nodes that were removed, still ran when every member that stays
+    /// had the removal in every shard, and were stopped.
+    pub retired: u64,
 }
 
 impl Operated {
@@ -627,6 +633,7 @@ impl Operated {
         self.not_leader += other.not_leader;
         self.busy += other.busy;
         self.refused += other.refused;
+        self.retired += other.retired;
     }
 }
 
@@ -770,11 +777,62 @@ impl Operator {
         self.ask(world, false)
     }
 
+    /// Stops the nodes that were removed and still run, if no group needs
+    /// them any more: every member that stays is up and has the removal
+    /// in every one of its shards. A removed node ends by itself when all
+    /// of its shards know; one of them may never be told, since the
+    /// others have stopped talking to the node, and nothing but the
+    /// operator ends the node then. Not before: a group that has not made
+    /// the removal counts the node, and may need its vote to make it.
+    ///
+    /// A node that came back under the id it had lost is not looked at:
+    /// it has to end by itself.
+    ///
+    /// The machine is not started again ([`World::dismiss`]): with the
+    /// members it last knew, and others like it, it could elect a leader
+    /// of a group that is no more.
+    pub fn retire(&mut self, world: &mut World<ShardNode>) {
+        let mut stop = Vec::new();
+        for node in (0..world.nodes()).filter(|node| !self.back.contains(node)) {
+            let Some(id) = world.node(node).map(ShardNode::member_id) else {
+                continue;
+            };
+            if self.removal_applied(world, id) {
+                stop.push(node);
+            }
+        }
+        for node in stop {
+            world.dismiss(node);
+            self.done.retired += 1;
+        }
+    }
+
+    /// Whether `id` was removed and every member that stays is up and has
+    /// applied the removal in every one of its shards. Before that, a
+    /// member that has the removal in its log and has not applied it
+    /// still takes the node under `id` for a member.
+    pub fn removal_applied(&self, world: &World<ShardNode>, id: u64) -> bool {
+        let known = &self.known;
+        let done_with = |member: &Member| {
+            let node = (member.id - 1) as NodeId;
+            world.node(node).is_some_and(|up| {
+                (0..up.shards()).all(|shard| {
+                    let table = up.members_of(shard);
+                    table.epoch() >= known.epoch() && !table.contains(id)
+                })
+            })
+        };
+        let stays = |member: &&Member| member.id != id;
+        known.standing(id) == Standing::Removed
+            && known.members().iter().filter(stays).all(done_with)
+    }
+
     /// Goes on asking for the change that is not reported as done, until
     /// it is or `span` has passed.
     pub fn finish(&mut self, world: &mut World<ShardNode>, span: Micros) -> Result<(), Violation> {
         let end = world.now() + span;
         while self.pending.is_some() {
+            self.retire(world);
             self.ask(world, false)?;
             if self.pending.is_none() {
                 break;
@@ -961,6 +1019,11 @@ impl Operator {
             .collect();
         self.done.returns_refused += ended.len() as u64;
         self.back.retain(|node| !ended.contains(node));
+        // The operator has been told no, and does not start them again.
+        for &node in &ended {
+            world.dismiss(node);
+        }
+        self.retire(world);
 
         if self.pending.is_some() {
             return self.ask(world, self.duties.mistakes);
@@ -1000,7 +1063,11 @@ impl Operator {
         if self.duties.wipes && self.spare < world.nodes() {
             choices.push((1, 4));
         }
-        if self.duties.returns && !self.gone.is_empty() {
+        // A machine comes back under the id it lost once every member
+        // has applied the removal of that id.
+        let applied = |machine: &NodeId| self.removal_applied(world, *machine as u64 + 1);
+        let ready: Vec<NodeId> = self.gone.iter().copied().filter(applied).collect();
+        if self.duties.returns && !ready.is_empty() {
             choices.push((2, 5));
         }
         if self.duties.mistakes {
@@ -1068,7 +1135,8 @@ impl Operator {
                 // group began with, it would go by the members of then:
                 // nothing tells it otherwise once those are gone, and two
                 // such nodes would elect a leader of their own.)
-                let node = self.gone.swap_remove(self.rng.index(self.gone.len()));
+                let node = ready[self.rng.index(ready.len())];
+                self.gone.retain(|machine| *machine != node);
                 self.machines.retain(|machine| *machine != node);
                 self.done.returned += 1;
                 self.back.push(node);
