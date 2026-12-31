@@ -308,6 +308,13 @@ export SHARDCOREDB_THREADS="${SHARDCOREDB_THREADS:-$SERVER_NCPU}"
 # checkout, for a before/after comparison in one invocation.
 SHARDCOREDB_BASE_REF="${SHARDCOREDB_BASE_REF:-main}"
 SHARDCOREDB_BASE_COMMIT=""
+# shardcoredb-features: the checkout built with these cargo features (comma
+# separated), next to the default build of the `shardcoredb` target.
+export SHARDCOREDB_FEATURES="${SHARDCOREDB_FEATURES:-}"
+case " $TARGETS " in
+  *" shardcoredb-features "*)
+    [ -n "$SHARDCOREDB_FEATURES" ] || die "the target shardcoredb-features needs SHARDCOREDB_FEATURES, the cargo features to build with (e.g. replication)" ;;
+esac
 export KEVY_THREADS="${KEVY_THREADS:-$SERVER_NCPU}"
 export VALKEY_MAXCLIENTS="${VALKEY_MAXCLIENTS:-10000}"
 VALKEY_CLUSTER_CPUS="$(cpuset_list "$SERVER_CPUS")"   # one node per CPU
@@ -414,7 +421,7 @@ port_of() {
     valkey) echo 7380 ;;
     dragonfly) echo 7381 ;;
     redis-1t) echo 7382 ;;
-    shardcoredb|shardcoredb-base) echo 7383 ;;
+    shardcoredb|shardcoredb-base|shardcoredb-features) echo 7383 ;;
     kevy) echo 7384 ;;
     shardcoredb-2) echo 7385 ;;   # nodes 2 and 3 of a ShardcoreDB cluster
     shardcoredb-3) echo 7386 ;;
@@ -450,7 +457,7 @@ threads_of() {
     valkey-io[0-9]*) echo "${1#valkey-io}" ;;
     valkey-cluster) echo "$SERVER_NCPU" ;;
     dragonfly) echo "$DRAGONFLY_THREADS" ;;
-    shardcoredb|shardcoredb-base) echo "$SHARDCOREDB_THREADS" ;;
+    shardcoredb|shardcoredb-base|shardcoredb-features) echo "$SHARDCOREDB_THREADS" ;;
     kevy) echo "$KEVY_THREADS" ;;
   esac
 }
@@ -1309,6 +1316,9 @@ write_env() {
     if [ -n "$SHARDCOREDB_BASE_COMMIT" ]; then
       echo "shardcoredb-base: ref=$SHARDCOREDB_BASE_REF commit=$SHARDCOREDB_BASE_COMMIT"
     fi
+    case " $TARGETS " in
+      *" shardcoredb-features "*) echo "shardcoredb-features: features=$SHARDCOREDB_FEATURES" ;;
+    esac
     echo "images:"
     # Pulled images are identified by their repo digest, locally built ones
     # (no digest) by their image id. The client image is on this host, every
@@ -1476,7 +1486,7 @@ scompose build $SERVICES >&2 || die "failed to build target images"
 SHARDCOREDB_BINARIES=""
 for service in $SERVICES; do
   case "$service" in
-    shardcoredb|shardcoredb-base)
+    shardcoredb|shardcoredb-base|shardcoredb-features)
       sum="$(sdocker run --rm --entrypoint sha256sum "scbench-$service:local" /usr/local/bin/shardcoredb </dev/null 2>/dev/null)" \
         || die "cannot read the server binary of $service"
       SHARDCOREDB_BINARIES="$SHARDCOREDB_BINARIES $service=${sum%% *}" ;;

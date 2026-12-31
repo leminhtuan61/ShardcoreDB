@@ -10,6 +10,36 @@ Runs recorded before the project was renamed to ShardcoreDB name the server `ove
 their recorded files (target names, image names, directory names); the READMEs call it
 `shardcoredb`.
 
+## 2026-12-31-docker-desktop-longrun
+
+Two hours of overwrites and expiry on 2 server cores, one run per server: ShardcoreDB
+(`main` at `77b89fe`, the binary of the combined figures) and Valkey 9.2.2, each in an
+invocation of its own with no other container running: the source of
+[`docs/benchmarks.md`](../../docs/benchmarks.md#a-two-hour-run-with-overwrites-and-expiry-2026-12-31).
+Per-second throughput and latency, the sampler's memory readings and one sample a minute
+of the host and the VM are committed; `tables.py` prints the 5-minute medians, the drift
+and every dip. It replaces the disturbed run in `2026-12-28-docker-desktop-expiry/`.
+
+## 2026-12-31-docker-desktop-output-limit
+
+A plain server (no `--peers`) before and after the hard output limit is looked at after
+every reply (`84fa363` against the change), builds of ShardcoreDB only, 3 runs per build,
+interleaved, pipeline 16: `get`, `set`, `mixed` and `mget16` at 1 and 2 cores, `mget16`
+and `mset16` at 4 cores: the source of
+[`docs/benchmarks.md`](../../docs/benchmarks.md#the-hard-output-limit-looked-at-after-every-reply-2026-12-31).
+Its README names both binaries by their sha256.
+
+## 2026-12-31-docker-desktop-plain-cost
+
+A plain server (no `--peers`) before and after three changes, builds of ShardcoreDB only,
+3 runs per build, interleaved: the output-buffer check of replicated nodes (`e86c67d`
+against `1993490`), the `replication` feature compiled in (`1993490`, default build
+against the build with the feature), both at 1 and 2 cores and pipeline 16 and at 1 core
+and pipeline 1; and the bound on a thread's spare batches (`9e2a975` against `ea5c8c3`)
+with 4096-byte values at 2 and 4 cores, pipeline 16 and 64: the source of
+[`docs/benchmarks.md`](../../docs/benchmarks.md#a-plain-server-before-and-after-three-changes-2026-12-31).
+Its README names every binary by its sha256.
+
 ## 2026-12-30-docker-desktop-combined
 
 `main` at `77b89fe` after four performance changes (multi-key commands as one message per

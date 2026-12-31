@@ -472,6 +472,12 @@ impl ReplyQueue {
         self.held = 0;
     }
 
+    /// `true` once the replies have been given up
+    /// ([`abandon`](Self::abandon)).
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned
+    }
+
     /// Length of the last slot if replies are still being appended to it.
     fn tail_len(&self) -> usize {
         match self.slots.back() {

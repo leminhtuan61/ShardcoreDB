@@ -72,6 +72,23 @@ services:
     container_name: scbench-shardcoredb-base
     command: *shardcoredb-command
 
+  # ShardcoreDB built from this checkout with the cargo features
+  # SHARDCOREDB_FEATURES (run.sh refuses the target without them), to measure
+  # what compiling a feature in costs. Same flags and port as `shardcoredb`:
+  # a server built with `replication` and started without --peers is a plain
+  # server.
+  shardcoredb-features:
+    <<: *server
+    build:
+      context: ..
+      dockerfile: bench/shardcoredb.Dockerfile
+      args:
+        FEATURES: "${SHARDCOREDB_FEATURES:-}"
+        TARGET_SUBDIR: features
+    image: scbench-shardcoredb-features:local
+    container_name: scbench-shardcoredb-features
+    command: *shardcoredb-command
+
   redis:
     <<: *server
     image: redis:8.12.2

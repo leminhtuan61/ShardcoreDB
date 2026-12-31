@@ -1,0 +1,39 @@
+start: 2026-12-31 08:10:11
+macOS load average: { 6.90 9.05 10.74 }
+macOS swap: total = 13312.00M  used = 12270.62M  free = 1041.38M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  membership-commands shardcoredb-dev Up 7 minutes (Paused)
+  leader-stall shardcoredb-dev Up 24 minutes (Paused)
+  lin-membership shardcoredb-dev Up 8 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  membership-commands 63.09MiB / 7.667GiB
+  leader-stall 1.069GiB / 7.667GiB
+  lin-membership 548.8MiB / 7.667GiB
+docker VM: memavailable_mb=6977 loadavg=4.44/6.69/6.73 pswpin=6019155 pswpout=9751111 
+end: 2026-12-31 08:26:19
+macOS load average: { 7.67 8.39 9.32 }
+macOS swap: total = 12288.00M  used = 11492.94M  free = 795.06M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  membership-commands shardcoredb-dev Up 23 minutes (Paused)
+  lin-membership shardcoredb-dev Up 8 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  membership-commands 62.81MiB / 7.667GiB
+  lin-membership 547.5MiB / 7.667GiB
+docker VM: memavailable_mb=7042 loadavg=5.03/6.07/6.15 pswpin=6019198 pswpout=9751111 
+pmset -g log from 2026-12-31 08:10:11 to 2026-12-31 08:26:19: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (16 samples):
+  macOS load average (1 min): lowest 3.76, mean 8.65, highest 12.42
+  containers of other work seen running: suspicious_shaw,
+  containers of other work seen paused: leader-stall,lin-membership,membership-commands,
+server binaries in the images after the invocation (sha256):
+  scbench-shardcoredb-base:local c65fdfba46a68b7d219301933f681e1eee1d252301bd337fdbc5dcae4edeaae2
+  scbench-shardcoredb-features:local 5f2bac0f907046a1e47d021216a686cf9ef5386a4c710cc498f6d79089907e3a
+  scbench-shardcoredb:local d287d32fb93527c01ff11e01efa9af9d7820d72cf8847352c1b07d70d7776217
+run.sh exit status: 0

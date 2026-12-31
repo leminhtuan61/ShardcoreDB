@@ -166,12 +166,19 @@
 //! their number has a limit of its own, so a paused connection has a bounded
 //! number of operations in the batches and rings between threads as well.
 //!
+//! The hard limit is not left for the end of an iteration, which can bring
+//! any number of replies: a connection that is not paused has as many
+//! results outstanding as its client has sent requests for, and its input
+//! can come in many receive buffers at once. It is looked at after every
+//! request, after every result of another thread, and when the input of a
+//! receive buffer has been parsed, so a connection is given up holding the
+//! limit and one reply more at most.
+//!
 //! On a replicated shard every command on a key is a result the connection
 //! waits for, and one turn of the log can bring the results of all the
 //! commands a connection has sent. So a new connection is charged the soft
 //! limit for each of them until it has seen how long they are
-//! ([`ReplyQueue::with_quick_estimate`]), the hard limit is looked at after
-//! every result and not once per iteration, and requests that a paused
+//! ([`ReplyQueue::with_quick_estimate`]), and requests that a paused
 //! connection hands in when it goes on, which is at the end of an
 //! iteration, keep the thread from sleeping before the shard has seen them.
 //!
@@ -531,6 +538,11 @@ impl Conn {
             state,
             Dispatcher::dispatch,
         );
+        // Here and not when the iteration is over: one iteration can bring
+        // the input of this connection in many receive buffers, and each
+        // of them would add the reply to its first request. (A replicated
+        // shard answers no command on a key here.)
+        self.give_up_over(limits, state);
     }
 
     /// [`feed`](Self::feed), with the function of the dispatcher that
@@ -913,15 +925,11 @@ impl Worker {
                 self.shard().completions = batch;
             }
 
+            self.drain_inboxes();
             #[cfg(feature = "replication")]
             if self.replication.is_some() {
-                self.drain_inboxes::<true>();
                 self.end_replicated()?;
-            } else {
-                self.drain_inboxes::<false>();
             }
-            #[cfg(not(feature = "replication"))]
-            self.drain_inboxes::<false>();
             self.sweep(now_ms);
             self.clean(now_ms);
             self.snapshot();
@@ -1330,12 +1338,12 @@ impl Worker {
     /// results in them to this thread's connections and executes their
     /// operations on this thread's shard.
     ///
-    /// With `BURSTS`, the hard limit is looked at after every result. A
-    /// thread of a replicated shard sends the results of everything a
-    /// commit has released at once, which can be all a connection has
-    /// asked for; a thread that executes what it is sent as it comes
-    /// sends back no more than it was sent since its last iteration.
-    fn drain_inboxes<const BURSTS: bool>(&mut self) {
+    /// The hard limit is looked at after every result, not when the
+    /// iteration is over: the batches taken in one iteration can hold the
+    /// results of everything a connection has asked other threads for,
+    /// which without a soft limit is as much as its client has sent, and
+    /// on a replicated shard all that a commit has released.
+    fn drain_inboxes(&mut self) {
         let Self {
             inboxes,
             dispatcher,
@@ -1362,11 +1370,11 @@ impl Worker {
                         return;
                     };
                     conn.replies.complete(ticket.slot, body);
-                    if BURSTS {
-                        conn.give_up_over(limits, state);
-                        if conn.dead {
-                            conn.replies.abandon();
-                        }
+                    conn.give_up_over(limits, state);
+                    // Once, not for every result that is still to come:
+                    // giving up the replies looks at every slot.
+                    if conn.dead && !conn.replies.is_abandoned() {
+                        conn.replies.abandon();
                     }
                     if !conn.dirty {
                         conn.dirty = true;

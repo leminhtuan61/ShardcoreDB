@@ -3,6 +3,7 @@ name = "shardcoredb-resp"
 description = "Zero-copy, incremental RESP2 request parser and reply encoder for ShardcoreDB"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dev-dependencies]

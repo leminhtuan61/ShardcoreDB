@@ -1,0 +1,37 @@
+start: 2026-12-31 08:42:42
+macOS load average: { 4.83 5.65 7.14 }
+macOS swap: total = 12288.00M  used = 11505.62M  free = 782.38M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  membership-commands shardcoredb-dev Up 40 minutes (Paused)
+  lin-membership shardcoredb-dev Up 9 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  membership-commands 62.82MiB / 7.667GiB
+  lin-membership 547.5MiB / 7.667GiB
+docker VM: memavailable_mb=7043 loadavg=2.35/3.11/4.09 pswpin=6019217 pswpout=9751111 
+end: 2026-12-31 08:58:25
+macOS load average: { 8.14 8.27 7.93 }
+macOS swap: total = 11264.00M  used = 10373.94M  free = 890.06M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  membership-commands shardcoredb-dev Up 56 minutes (Paused)
+  lin-membership shardcoredb-dev Up 9 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  membership-commands 59.7MiB / 7.667GiB
+  lin-membership 504.2MiB / 7.667GiB
+docker VM: memavailable_mb=7043 loadavg=4.61/5.46/5.05 pswpin=6019235 pswpout=9751111 
+pmset -g log from 2026-12-31 08:42:42 to 2026-12-31 08:58:25: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (16 samples):
+  macOS load average (1 min): lowest 3.93, mean 7.76, highest 10.81
+  containers of other work seen running: 
+  containers of other work seen paused: lin-membership,membership-commands,
+server binaries in the images after the invocation (sha256):
+  scbench-shardcoredb-base:local c65fdfba46a68b7d219301933f681e1eee1d252301bd337fdbc5dcae4edeaae2
+  scbench-shardcoredb-features:local 5f2bac0f907046a1e47d021216a686cf9ef5386a4c710cc498f6d79089907e3a
+  scbench-shardcoredb:local d287d32fb93527c01ff11e01efa9af9d7820d72cf8847352c1b07d70d7776217
+run.sh exit status: 0

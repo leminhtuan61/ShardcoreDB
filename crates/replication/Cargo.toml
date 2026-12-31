@@ -3,6 +3,7 @@ name = "shardcoredb-replication"
 description = "Replication of a shard for ShardcoreDB: log entries, the write-ahead log with its recovery, and a member of the group of nodes that agrees on the log"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]

@@ -17,6 +17,7 @@ measured. It has only run on one machine, with every node a process on the same 
 - [When things fail](#when-things-fail)
 - [Snapshots and catching up](#snapshots-and-catching-up)
 - [Changing the members](#changing-the-members)
+- [Upgrading](#upgrading)
 - [Limits and what has not been verified](#limits-and-what-has-not-been-verified)
 
 Every command and every reply on this page was run on a cluster of three nodes in the
@@ -34,8 +35,9 @@ has it in its log and the node has executed it. One node serves clients at a tim
 snapshots on its own to cut its log short, and a node that was down catches up from the
 logs of the others, or from a snapshot when the logs no longer reach back far enough.
 
-A cluster of three goes on through the loss of one node. The nodes of a cluster are fixed
-when it is first started.
+A cluster of three goes on through the loss of one node. Its nodes are those it is first
+started with, until they are changed: a node is added, given its vote or removed with
+the `MEMBER` commands, one node at a time ([Changing the members](#changing-the-members)).
 
 ## Build
 
@@ -47,6 +49,10 @@ cargo build --release -p shardcoredb --features replication
 
 The feature brings in the replication crate, whose build needs a C++ compiler and `make`
 ([Building and testing](testing.md)). Replication needs the Linux build, like the server.
+A server built with the feature and started without `--peers` is the server of the
+default build: no cost was seen against it, within about 3% with pipelining and about
+8% without, at 1 and 2 cores on one laptop
+([Benchmarks](benchmarks.md#the-output-buffer-check-and-replication-compiled-in)).
 A binary built without the feature reads the options and refuses `--peers`:
 
 ```text
@@ -93,10 +99,10 @@ What each option is for:
 |---|---|
 | `--peers ID=HOST:PORT,...` | Every node of the cluster, this one included; **the same list on every node**. `PORT` is the first port of a node's *peer port range*: thread `i` listens for the other nodes on `PORT + i`, so a node takes `--threads` ports from `PORT` on. The ranges of nodes on one host must not overlap, and must not contain the client port |
 | `--node-id N` | Which of the entries of `--peers` this node is |
-| `--cluster-id ID` | A number of your choice, the same on every node. Nodes of different clusters refuse each other |
+| `--cluster-id ID` | A number of your choice, the same on every node, **and another for every cluster**: see [below](#a-cluster-id-of-its-own-for-every-cluster). Nodes of different clusters refuse each other |
 | `--threads N` | **The same on every node.** The number of threads is the number of shards, and thread `i` replicates with thread `i` of the others. Without `--threads` a node takes one thread per core, which differs between machines that differ: always give it |
 | `--data-dir DIR` | Where the node keeps `node.meta` and, per shard, the log and the snapshot. A directory of its own for every node, used by one server at a time; created at the first start of a new cluster if it is missing |
-| `--cluster-state new\|existing\|join` | `new` at the first start of a new cluster, on every node: the data directory is empty or missing and becomes this node's. `existing` (the default) at every other start: the directory must be the one the node had. `join` at the first start of a node that a running cluster is to add: see [Membership is fixed](#changing-the-members) |
+| `--cluster-state new\|existing\|join` | `new` at the first start of a new cluster, on every node: the data directory is empty or missing and becomes this node's. `existing` (the default) at every other start: the directory must be the one the node had. `join` at the first start of a node that a running cluster is to add: see [Changing the members](#changing-the-members) |
 | `--bind ADDR` | The peer ports listen on this address too. The default, `127.0.0.1`, only works for nodes on one machine; for nodes on several machines give each the address its entry in `--peers` names |
 | `--peer-listen ADDR:PORT` | Where the node listens for the others, if not at its entry in `--peers`; see [below](#a-node-that-is-not-reached-where-it-listens) |
 | `--wal-sync always\|never` | When the log reaches the disk; see below. `always` is the default. `interval:MS` is read and refused |
@@ -108,6 +114,25 @@ What each option is for:
 answer a read from its copy of a key without asking the shard's group whether the copy is
 current. `--snapshot-dir` is refused too; a replicated node keeps its snapshots in the
 data directory.
+
+### A cluster id of its own for every cluster
+
+The cluster id is all that tells the nodes of two clusters apart. The examples on this
+page use 7; do not copy it for a second cluster. Any number that no other cluster of
+yours has will do, for instance a random one, made once and given to every node:
+
+```sh
+CLUSTER_ID=$(od -An -N7 -tu8 /dev/urandom | tr -d ' ')
+```
+
+Two clusters with the same id take each other's nodes for their own as soon as one
+reaches the other, and the node ids of both begin at 1. This was seen on one machine: a
+new cluster with the id of an older one added a node at an address where a node of the
+older cluster still ran. That node answered as a member of its own cluster and told the
+leader of the new cluster that it had been removed; the leader stopped (`node 3 is no longer a member of cluster 7: it was
+removed`). Nothing in the protocol can tell this from a real removal. So stop the nodes
+of a cluster that is given up before its ports are used again, and never use its id
+again.
 
 ### A node that is not reached where it listens
 
@@ -251,7 +276,7 @@ process id in it).
 | `--cluster-state join` on a directory that holds anything | `--cluster-state join is for a node that a cluster is to add, and starts on an empty data directory: /data/n4 holds node.meta ...` (1) |
 | A node that was removed from its cluster | `node 3 is no longer a member of cluster 7: it was removed (members: 1, 2, 4). The server stops; its data directory is of no further use` (1) |
 | `node.meta` edited or damaged | `/data/n3/node.meta is damaged: its checksum is ..., its contents have ... (the server does not start on a data directory it cannot identify)` (1) |
-| An empty or missing directory, without `--cluster-state new` | `the data directory /data/n3 is empty. A node of a cluster starts on such a directory only at the first start of a new cluster, which it has to be told: start every node of a new cluster with --cluster-state new. If this node was part of its cluster before and has lost its data, it cannot rejoin: the nodes of a cluster are fixed, and rejoining a node that lost its data is not supported, because the others count on what it had acknowledged and voted for` (1); `does not exist` for a missing one |
+| An empty or missing directory, without `--cluster-state new` | `the data directory /data/n3 is empty. A node of a cluster starts on such a directory only at the first start of a new cluster, which it has to be told: start every node of a new cluster with --cluster-state new. If this node was part of its cluster before and has lost its data, it cannot rejoin: the nodes of a cluster are fixed, and rejoining a node that lost its data is not supported, because the others count on what it had acknowledged and voted for. A node that is new to a cluster that exists, under an id that was never used in it, is started with --cluster-state join` (1); `does not exist` for a missing one. Such a node is replaced under a new id: see [Replacing a node](#replacing-a-node) |
 | Files but no `node.meta`, with or without `--cluster-state new` | The same message with `has no node.meta: it is not the directory of a node`, or, for a directory with `shard-N` directories and `--cluster-state new`, the next one (1) |
 | `--cluster-state new` on the directory of a node | `--cluster-state new is for the first start of a new cluster, and the data directory /data/n3 is a node's already: it holds node.meta. Start the node without --cluster-state new; to start a new cluster, give it a directory of its own` (1) |
 | A server already runs on the directory | `the data directory is in use by another server (process 4711): it holds the lock on /data/n3/LOCK. Two servers must never run on one data directory` (1) |
@@ -263,12 +288,27 @@ process id in it).
 | `--wal-sync interval:100` | `invalid configuration: --wal-sync: 'interval' is not available yet. Use 'always' ... or 'never' ...` (1) |
 | Peer port ranges that overlap | `--peers: '1=127.0.0.1:7000' and '2=127.0.0.1:7001' are on the same host and, with 2 threads, their port ranges 7000 to 7001 and 7001 to 7002 overlap` (1) |
 | The client port inside a peer port range | `--port 7020 is one of the ports 7020 to 7021 that '3=127.0.0.1:7020' of --peers takes with 2 threads` (1) |
-| A peer port that is taken | `thread 1 cannot listen for the other nodes on 127.0.0.1:7001: Address already in use (os error 98)` (1) |
-| A host name in `--peers` that does not resolve, at the first start (`new` or `join`) | `cannot find the other nodes of --peers: node 2 at db2.example:7000: ...` (1). A later start is not refused for a name: see [Members](#members) |
+| A peer port that is taken | `thread 1 cannot listen for the other nodes on 127.0.0.1:7001: Address already in use (os error 98)` (1), after two seconds: see below |
+| The client port is taken | `cannot listen: Address already in use (os error 98)` (1), after two seconds |
+| A host name in `--peers` that does not resolve, at the first start (`new` or `join`) | `cannot find the other nodes of --peers: node 2 at db2.example:7000: ...` (1). A later start is not refused for a name: see [What carries a change](#what-carries-a-change) |
 | A log damaged where it had been synced | `cannot open shard 0 from its log: /data/n3/shard-0/wal-....log at offset 200: the checksum of a record does not match. The server does not start with a shard it cannot restore completely, and it does not repair one: an operator has to look at the files of the shard before this node can start` (1) |
 
 A node whose `--peers` names it alone has no other node that counts on it and starts on an
 empty directory without `--cluster-state new`.
+
+**A start waits up to two seconds for a port that is in use.** A node that is started
+right after its process has ended, as a supervisor does after a kill, can find its ports
+still in use for some milliseconds: the kernel lets go of the listening sockets of a
+process a moment after the process is gone. So a start that finds the client port or a
+peer port in use asks again every 50 ms, and says so when it had to:
+
+```text
+shardcoredb: the ports for the other nodes, from 127.0.0.1:7000 on, were still in use, as happens for a moment after a server that listened there has ended: the start waited 52 ms and listened at try 2
+```
+
+The line for the client port begins `the port for clients, 127.0.0.1:6381, was`. A port
+that is still in use after two seconds is another process's, and the start ends with the
+message of the table and status 1, having written nothing.
 
 An even number of nodes is allowed, with a warning: a cluster of two stays available
 through the loss of no node, no more than a cluster of one would.
@@ -338,14 +378,19 @@ role:slave
 node_id:1
 leader_node_id:2
 cluster_nodes:3
+cluster_voters:3
 cluster_learners:0
 members_epoch:0
+members_diverged:0
 shards_led:0
 shards_served:0
 shards_ready:2
 ready:1
 shard_0:role=follower,serving=0,leader=2,term=1,commit=6,applied=6,peers_connected=2,ready=1,sending=0,loading=0,members_epoch=0
 shard_1:role=follower,serving=0,leader=2,term=1,commit=3,applied=3,peers_connected=2,ready=1,sending=0,loading=0,members_epoch=0
+member_1:addr=127.0.0.1:7000,role=voter,shards=2/2,connected=1
+member_2:addr=127.0.0.1:7010,role=voter,shards=2/2,connected=1
+member_3:addr=127.0.0.1:7020,role=voter,shards=2/2,connected=1
 peer_frames_dropped:0
 raft_frames_refused:0
 ...
@@ -363,8 +408,8 @@ max_memory_mismatches:0
 | `members_diverged` | Shards of this node whose members are more than one change away from those of the first shard: 0 unless something is wrong |
 | `member_N` | Per member: its address, `voter` or `learner`, in how many shards of this node it is that, whether every thread is connected to it and, on the node that leads every shard, how far it is behind; see [Watching a change](#watching-a-change) |
 | `shards_led`, `shards_served` | Shards this node leads, and shards it answers commands for. The leader node serves clients fully when `shards_served` equals the number of shards: each shard elects on its own and the nodes then bring the leaders to the node that leads shard 0, so for a moment after an election a node can be `master` and still answer `-TRYAGAIN` or `-READONLY` for the keys of some shards |
-| `shards_ready`, `ready` | Shards that are ready, and `1` when every shard is. A node answers `PING` as soon as it listens, before its shards know a leader. A shard is ready once it knows a leader, has executed its log up to what was committed when it first knew one after the start, and is not in the middle of being sent a snapshot; on the node that leads, once it also serves. Wait for `ready:1` after starting a node rather than sending a command until it is taken. It does not say that a follower has everything the leader has: compare `applied` with the leader's `commit` for that, to within a tick: both are figures of the node's last tick, so a write that the leader has just acknowledged may not be counted in its `commit` yet |
-| `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), to how many other nodes the thread is connected (2 when all three nodes are up), whether it is ready, to how many nodes it is sending a snapshot (`sending`), whether it is loading one (`loading`), and the number of changes of the members the shard has got to (`members_epoch`; the shards follow the first one). The figures are those of the last tick, except `ready` |
+| `shards_ready`, `ready` | Shards that are ready, and `1` when every shard is. A node answers `PING` as soon as it listens, before its shards know a leader. A shard is ready once it knows a leader, has executed its log up to what was committed when it first knew one after the start, and is not in the middle of being sent a snapshot; on the node that leads, once it also serves. Wait for `ready:1` after starting a node rather than sending a command until it is taken. It does not say that a follower has everything the leader has: compare `applied` with the leader's `commit` for that, to within a tick: a thread publishes both at the beginning of a turn of its loop, so a write that the leader has just acknowledged may not be counted in its `commit` until the next turn, a tick later at most |
+| `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), to how many other nodes the thread is connected (2 when all three nodes are up), whether it is ready, to how many nodes it is sending a snapshot (`sending`), whether it is loading one (`loading`), and the number of changes of the members the shard has got to (`members_epoch`; the shards follow the first one). A thread publishes the figures of its shard at the beginning of every turn of its loop, which on a thread without work is once per tick |
 | `peer_frames_dropped` | Messages for other nodes dropped because a connection's output was full; the protocol sends again what matters |
 | `raft_*` | Counters of the shards' members, added up; among them `raft_compactions` (logs cut), `raft_snapshots_sent`, `raft_loads_done` (snapshots of another node loaded), `raft_time_entries` (see [Expiry](#expiry-and-time)), `raft_writes_shed` (writes answered `-TRYAGAIN` under backlog) |
 
@@ -815,35 +860,30 @@ MEMBER REMOVE id            the node, voter or learner, is a member no more
 (`role:master` in `INFO replication`); any other node answers `-READONLY Node N leads
 the cluster; nothing was done, send the command there`.
 
-### Replacing a node
+### Adding a node
 
-Node 3 of a cluster of the nodes 1, 2 and 3 is replaced by a new node 4:
+The cluster of [Starting three nodes](#starting-three-nodes), whose nodes 1, 2 and 3
+listen for each other from the ports 7000, 7010 and 7020 on, gets a fourth node. Here
+node 1 leads, with client port 6381; send the commands to the node that leads yours.
 
 ```sh
 # 1. Start the new node: an id the cluster never had, an empty data directory,
 #    --cluster-state join, and --peers naming itself and nodes of the cluster.
 shardcoredb --port 6384 --threads 2 --node-id 4 --cluster-id 7 --data-dir /data/n4 \
-  --peers 1=10.0.0.1:7000,2=10.0.0.2:7000,4=10.0.0.4:7000 --cluster-state join &
+  --peers 1=127.0.0.1:7000,2=127.0.0.1:7010,4=127.0.0.1:7030 --cluster-state join &
 
 # 2. On the leader: add it, at the address the other nodes reach it at.
-redis-cli -p 6381 MEMBER ADD 4 10.0.0.4:7000        # +OK
+redis-cli -p 6381 MEMBER ADD 4 127.0.0.1:7030       # OK
 
 # 3. Wait until it has caught up, then give it its vote.
 redis-cli -p 6381 MEMBER LIST
 #   epoch=1 highest_id=4 leader=1
-#   id=1 addr=10.0.0.1:7000 role=voter shards=2/2 connected=1 behind=0
-#   id=2 addr=10.0.0.2:7000 role=voter shards=2/2 connected=1 behind=0
-#   id=3 addr=10.0.0.3:7000 role=voter shards=2/2 connected=0
-#   id=4 addr=10.0.0.4:7000 role=learner shards=2/2 connected=1 behind=0
-redis-cli -p 6381 MEMBER PROMOTE 4                  # +OK
-
-# 4. Remove the old node. If it still runs, it stops by itself.
-redis-cli -p 6381 MEMBER REMOVE 3                   # +OK
+#   id=1 addr=127.0.0.1:7000 role=voter shards=2/2 connected=1 behind=0
+#   id=2 addr=127.0.0.1:7010 role=voter shards=2/2 connected=1 behind=0
+#   id=3 addr=127.0.0.1:7020 role=voter shards=2/2 connected=1 behind=0
+#   id=4 addr=127.0.0.1:7030 role=learner shards=2/2 connected=1 behind=0
+redis-cli -p 6381 MEMBER PROMOTE 4                  # OK
 ```
-
-The order matters: with the new node added and promoted first, the cluster has four
-voters of which three answer while the old one is removed. Removing first leaves two
-voters, and the cluster stops if one of them fails before the new node votes.
 
 The new node answers `PING` and `INFO` from the moment it listens. Until it is added it
 holds nothing and says `ready:0`; commands on keys are answered as on any node that does
@@ -851,7 +891,55 @@ not lead. `ready:1` means that it is a member, knows its leader and has executed
 up to it.
 
 `--threads` of the new node is that of the cluster, and the address of `MEMBER ADD` is
-the first port of its range of peer ports, as in `--peers`.
+the first port of its range of peer ports, as in `--peers`. The node can also be started
+after it was added. A learner that is not promoted stays a learner: it is sent
+everything, and is not counted for a majority.
+
+### Removing a node
+
+```sh
+redis-cli -p 6381 MEMBER REMOVE 3                   # OK
+```
+
+A node that still runs when it is removed says so and stops by itself, with exit
+status 1; its data directory is of no further use, and its id is not used again:
+
+```text
+shardcoredb: event loop failed: node 3 is no longer a member of cluster 7: it was removed (members: 1, 2, 4). The server stops; its data directory is of no further use
+```
+
+The node that leads does not remove itself. It hands leadership to another voter and
+says to which; the command is then sent there:
+
+```sh
+redis-cli -p 6381 MEMBER REMOVE 1
+# (error) TRYAGAIN node 1 is handing leadership to node 4; send the command there
+redis-cli -p 6384 MEMBER REMOVE 1                   # OK
+```
+
+### Replacing a node
+
+A node is replaced by adding the new one, promoting it, and removing the old one, in
+that order, with the commands above. With the new node added and promoted first, the
+cluster has four voters of which three answer while the old one is removed. Removing
+first leaves two voters, and the cluster stops if one of them fails before the new node
+votes.
+
+**A node that lost its data directory** is replaced in the same way. It cannot come
+back under its id: a start on the emptied directory is refused
+([A start that is refused](#a-start-that-is-refused)), because the others count on what
+the node had acknowledged and voted for. Start a new node under the next id with
+`--cluster-state join`, at an address of its own (that of the lost node stays its
+address until it is removed), add and promote it, and remove the id that is lost. While the old id is a member that does not answer,
+`MEMBER LIST` on the leader has it with `connected=0`:
+
+```text
+id=2 addr=127.0.0.1:7010 role=voter shards=2/2 connected=0 behind=0
+```
+
+Do this while a majority of the voters still answers: with two of three nodes lost, no
+node leads, and no `MEMBER` command is taken
+([What does not change](#what-does-not-change)).
 
 ### What the commands answer
 
@@ -995,11 +1083,45 @@ waits.
   those of `--peers` that are tried for a member that is not reached, is looked up on a
   thread of its
   own (`scdb-names`), not on the thread of a shard, which would keep its clients and the
-  heartbeats of its group waiting for the name server: the shard asks at every tick
-  whether the answer is there and connects to the node when it is. An answer is kept;
-  one that is older than 30 seconds is looked up again the next time a shard asks for
-  it, and a name that is not found is said once in the log (`cannot find node 4 at
-  db4.example:7000`) and looked up again every 50 ticks.
+  heartbeats of its group waiting for the name server: the shard asks again a little
+  later whether the answer is there and connects to the node when it is. A name that is
+  not found is said once in the log (`cannot find node 4 at db4.example:7000: ... It is
+  looked for again`).
+- **A node whose address changes behind its name is found again without a restart of the
+  others.** A container or a pod that is started again keeps its host name and gets
+  another address. What an operator can rely on:
+  - A node that is connected is left alone: nothing is looked up for it, whatever its
+    name points to meanwhile.
+  - While a thread is not connected to a member, it looks for it every 10 ticks (one
+    second with the default tick): the member's name is looked up again when the answer
+    is 5 seconds old, on the thread of the names, once for all shards of the node, and
+    the next connection is made to the address the name has then. The log says so, per
+    shard: `shard 0: node 3 is dialled at 10.0.3.17:7000 from now on, where
+    db3.example:7000 points now; it was dialled at 10.0.3.9:7000`.
+  - So from the moment the name points to the node's new address and the node listens
+    there, the others connect to it within about 7 seconds with the default tick: 5 for
+    the age of the answer, 1 for the look, and the wait before the next dial, which
+    starts short again at a new address. A connection attempt to the old address that
+    gets no answer at all is given up after 20 ticks, which can add 2 seconds. What the
+    resolver of the operating system or a name server in front of it keeps of the old
+    answer comes on top; the server itself asks anew each time. In the tests with real
+    nodes (tick 20 ms) it took 3.3 to 3.8 seconds.
+  - The node that came back helps where it can: it looks the names of the others up at
+    its start and, if it has the higher id, connects to them itself after 50 ticks
+    without a connection. That alone is not enough when the others moved as well.
+  - A whole cluster that is started again at new addresses behind the same names finds
+    itself, also when every node starts before the names of the others point to where
+    they are now: each keeps looking, and connects when the names do.
+  - Where `--peers` of this start names another address for a member than the members
+    have, the two are tried in turns of 50 ticks each, beginning with the one the node
+    was last connected at; going through the members for another reason does not change
+    whose turn it is. An address whose name does not resolve takes no turn: the other
+    one is tried alone, so a member whose old name is gone is reached at the address of
+    `--peers` (`node 2 is not reached at ..., where the members of the cluster have it;
+    trying ... of --peers as well`).
+  - Not covered: a node that listens somewhere else than its name says and `--peers`
+    does not name. And a node listens on the address of `--bind` or `--peer-listen`, not
+    on what its own name points to.
 - **A node that was removed stops, once every one of its shards has removed it and a
   node that stays has the removal.** The change begins in the first shard and the others
   follow; until a shard has, the node is a member of its group, with a vote the group may
@@ -1057,6 +1179,35 @@ waits.
     or between its start and the leader's first message, in which it may already have
     voted. A copy of a data directory is not a backup of a node; a backup of the data is
     what a client reads from the cluster.
+## Upgrading
+
+A server reads the data directory of the version before it and brings it forward at its
+first start. The version before does not read a directory that a newer server has
+written (`/data/n1/node.meta has format version 2, this server reads version 1`), so
+there is no way back, and nodes of two versions of the protocol between nodes refuse
+each other:
+
+```text
+shardcoredb: shard 0: refused a connection with a node: the peer speaks protocol version 1, this server speaks version 2. Nodes that speak different versions of the peer protocol do not replicate with each other: run the same version of the server on every node
+```
+
+So a cluster is upgraded as a whole: stop every node, then start every node with the new
+server, with the command it was always started with (no `--cluster-state`). Each node
+has every write it had, writes `node.meta` anew in the version of the new server, and
+reads its snapshots of the older format until the shards write new ones. A start that
+is interrupted where `node.meta` is written anew leaves the old file, and the next start
+goes on.
+
+Nodes that are replaced one after the other also arrive: the first new node is refused
+by the two old ones, which go on; once the second is new, the two new ones are the
+majority and go on, with every write, and the last old one is refused, says `ready:0`
+and knows no leader until it is replaced too. Clients see the change of leader that
+this brings.
+
+This is checked with the server before the members of a cluster could change (`node.meta`
+of version 1, snapshots of format version 2, protocol version 1) against this one, by
+[`docker/dev/upgrade-check.py`](testing.md#upgrade-check-against-the-version-before).
+
 ## Limits and what has not been verified
 
 Limits:
@@ -1089,21 +1240,23 @@ Not verified:
   node loses with `never`, are by construction (write, sync, then report) and by a
   simulation with simulated disks, not by cutting power.
 - **Real disks.** Data directories were on the container's file system and on tmpfs. No
-  figure says what a sync costs on a real disk, and none of the measurements is of a
-  cluster.
+  figure says what a sync costs on a real disk: the
+  [measurements of a cluster](benchmarks.md) had their data directories on tmpfs.
 - **x86-64, and nodes on more than one host.** Everything ran on one arm64 machine over
   loopback, in one container. `--bind` with an address other than `127.0.0.1` for the peer
   ports, host names in `--peers`, real network delay and loss between nodes are untested.
-- **A cut network, for this page.** The runs here paused processes. The
+- **A cut network, for this page.** The runs here paused and ended processes. The
   [linearizability test](../linearizability/README.md) cuts the connections between three
-  real nodes; its last recorded runs (seven, of 30 to 60 seconds, with `partition`, `kill`
-  and `pause`, no violation) were made before the time and memory rules, the ordered
-  commands without a key and the snapshots were added, and it has not been run with a
-  small `--raft-snapshot-bytes`.
+  real nodes, among its other faults. Its last campaign, 330 runs of 60 seconds with
+  none failed ([Testing](testing.md#what-the-campaigns-have-found)), was made before the
+  members of a cluster could change; `make check-linux` runs four runs of 15 seconds of
+  it at every change.
 - **Changes of the members**: tested on three to seven real nodes on one machine, with
   the nodes ended at the places between the steps of a change; not on more than one
-  machine, not with more than one change asked for at the same moment by several
-  clients over a long time, and not under the linearizability test.
+  machine, and not with more than one change asked for at the same moment by several
+  clients over a long time. The linearizability test can change the members during a run
+  (its `membership` mixes): against the server those have passed twelve runs of 20
+  seconds, three per mix, and no campaign.
 - **Hot keys with `--peers`**: refused, so never run.
 - **Different `--max-memory` on the nodes.** The warning and the `INFO` fields are tested
   on three nodes of which one has another limit; the rule (a node stores what the log
@@ -1112,7 +1265,9 @@ Not verified:
 - **An older copy of a data directory after a change of leader**: not recognised, as said
   under [What does not change](#what-does-not-change).
 - **A lock on a network file system.**
-- **Nodes whose clocks differ.**
+- **Clocks that run at different speeds.** Clocks that are stepped by seconds, forwards
+  and back, are a fault of the linearizability test (`clock-skew`); a clock that runs
+  fast or slow is not.
 - **Client libraries that do not follow the leader.** go-redis with the loop above is
   checked; redis-py, Jedis, Lettuce and the cluster clients are not, and none of them
   follows `-READONLY Node N` by itself.
@@ -1120,4 +1275,6 @@ Not verified:
   between hosts: two nodes sent a snapshot at once, a snapshot arriving while the node
   writes one of its own, and either end killed in the middle are tested on one machine
   over loopback (see [Testing](testing.md)).
-- **Long runs.** The longest cluster run is minutes.
+- **Long runs.** No cluster has run for more than minutes. The campaigns are many runs
+  of a minute, each on a new cluster; nothing says what hours or days of writes, log
+  cuts and snapshots do to one.
