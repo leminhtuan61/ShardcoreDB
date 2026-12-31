@@ -16,6 +16,12 @@
 //!   asked for.
 //! * A name that could not be found is answered with the error, and looked
 //!   up again when it is asked for the next time.
+//! * Whoever cannot reach a node asks with [`Names::lookup_fresh`] and
+//!   says how old an answer may be: an older one, found or not, is given
+//!   once more and looked up again behind it. However many threads ask
+//!   and however often, a name is looked up once per that time at most.
+//!   This is how a node whose address changed behind its name is found
+//!   again ([`reach`](super::reach)).
 //!
 //! The thread is started when there is a name to look up and ends when
 //! there is none left; a node whose members are all written as IP
@@ -37,10 +43,31 @@ pub const REFRESH: Duration = Duration::from_secs(30);
 /// that is slow.
 pub const TEST_SLOW_LOOKUP: &str = "SHARDCOREDB_TEST_SLOW_LOOKUP_MS";
 
+/// The name of a variable of the environment with the path of a file of
+/// lines `<name> <address>`, for tests of names that point somewhere else
+/// after a while: a name in the file has the address the file gives it at
+/// the moment of the lookup, and the resolver of the operating system is
+/// not asked for it.
+pub const TEST_HOSTS: &str = "SHARDCOREDB_TEST_HOSTS";
+
+/// The address `host` has in the file of [`TEST_HOSTS`], if there is one
+/// and it names the host.
+fn test_host(host: &str) -> Option<IpAddr> {
+    let path = std::env::var_os(TEST_HOSTS)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        (words.next() == Some(host)).then(|| words.next()?.parse().ok())?
+    })
+}
+
 /// The address of `host` from the resolver of the operating system, which
 /// may block: the first one it gives.
 pub fn resolve(host: &str) -> io::Result<IpAddr> {
     if let Ok(ip) = host.parse() {
+        return Ok(ip);
+    }
+    if let Some(ip) = test_host(host) {
         return Ok(ip);
     }
     let slow = std::env::var(TEST_SLOW_LOOKUP)
@@ -164,15 +191,32 @@ impl Names {
     /// The address of `host`, without waiting for anything: the answer is
     /// [`Answer::Wait`] while the name is looked up for the first time.
     pub fn lookup(&self, host: &str) -> Answer {
+        self.ask(host, None)
+    }
+
+    /// The address of `host` as [`lookup`](Self::lookup) gives it, for
+    /// someone who cannot reach the host: an answer that is older than
+    /// `age`, an address or a failure, is given once more and looked up
+    /// again behind it. Asked every second by every thread, a name is
+    /// looked up once per `age`.
+    pub fn lookup_fresh(&self, host: &str, age: Duration) -> Answer {
+        self.ask(host, Some(age))
+    }
+
+    fn ask(&self, host: &str, age: Option<Duration>) -> Answer {
         if let Ok(ip) = host.parse() {
             return Answer::At(ip);
         }
         let mut state = self.shared.state();
         let entry = state.hosts.entry(host.to_owned()).or_default();
+        let old =
+            |since: &Instant, otherwise: Duration| since.elapsed() >= age.unwrap_or(otherwise);
         let (answer, again) = match &entry.found {
             None => (Answer::Wait, true),
-            Some((Ok(ip), since)) => (Answer::At(*ip), since.elapsed() >= self.shared.refresh),
-            Some((Err(error), _)) => (Answer::Failed(error.clone()), true),
+            Some((Ok(ip), since)) => (Answer::At(*ip), old(since, self.shared.refresh)),
+            Some((Err(error), since)) => {
+                (Answer::Failed(error.clone()), old(since, Duration::ZERO))
+            }
         };
         if again && !entry.asked {
             entry.asked = true;
@@ -310,6 +354,54 @@ mod tests {
         assert_eq!(names.lookup("moves.example"), Answer::At(first));
         let until = Instant::now() + Duration::from_secs(10);
         while names.lookup("moves.example") == Answer::At(first) {
+            assert!(Instant::now() < until, "never looked up again");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_reached_is_looked_up_once_per_age() {
+        let count = Arc::new(AtomicU32::new(0));
+        let calls = Arc::clone(&count);
+        let resolve = move |host: &str| {
+            let nth = calls.fetch_add(1, Ordering::SeqCst) as u8;
+            match host {
+                "gone.example" => Err(io::Error::new(io::ErrorKind::NotFound, "no such host")),
+                _ => Ok(IpAddr::V4(Ipv4Addr::new(10, 0, 0, nth))),
+            }
+        };
+        let names = Names::with_resolver(Box::new(resolve), REFRESH);
+        let first = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0));
+        assert_eq!(names.lookup_now("moves.example").unwrap(), first);
+        // Younger than the age: what there is, and no lookup, however
+        // often it is asked for; nor by the rule of `lookup`.
+        let age = Duration::from_millis(300);
+        for _ in 0..1000 {
+            assert_eq!(names.lookup_fresh("moves.example", age), Answer::At(first));
+            assert_eq!(names.lookup("moves.example"), Answer::At(first));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        // Older: looked up again behind the answer, once.
+        thread::sleep(age);
+        let second = Answer::At(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        let until = Instant::now() + Duration::from_secs(10);
+        while names.lookup_fresh("moves.example", age) != second {
+            assert!(Instant::now() < until, "never looked up again");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        // A failure is kept for the age as well.
+        assert!(names.lookup_now("gone.example").is_err());
+        let failed = Answer::Failed("no such host".to_owned());
+        for _ in 0..1000 {
+            assert_eq!(names.lookup_fresh("gone.example", age), failed);
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        thread::sleep(age);
+        let until = Instant::now() + Duration::from_secs(10);
+        while count.load(Ordering::SeqCst) == 3 {
+            assert_eq!(names.lookup_fresh("gone.example", age), failed);
             assert!(Instant::now() < until, "never looked up again");
             thread::sleep(Duration::from_millis(5));
         }

@@ -68,6 +68,8 @@ pub use meta::{Claim, NodeMeta, Opened, Roster, discard_first_start, peers_of, t
 #[cfg(feature = "replication")]
 pub mod names;
 #[cfg(feature = "replication")]
+pub mod reach;
+#[cfg(feature = "replication")]
 mod status;
 #[cfg(feature = "replication")]
 pub use status::{MemberFigures, NodeStatus, ShardFigures, ShardMembers};

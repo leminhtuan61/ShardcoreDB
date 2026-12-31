@@ -995,11 +995,45 @@ waits.
   those of `--peers` that are tried for a member that is not reached, is looked up on a
   thread of its
   own (`scdb-names`), not on the thread of a shard, which would keep its clients and the
-  heartbeats of its group waiting for the name server: the shard asks at every tick
-  whether the answer is there and connects to the node when it is. An answer is kept;
-  one that is older than 30 seconds is looked up again the next time a shard asks for
-  it, and a name that is not found is said once in the log (`cannot find node 4 at
-  db4.example:7000`) and looked up again every 50 ticks.
+  heartbeats of its group waiting for the name server: the shard asks again a little
+  later whether the answer is there and connects to the node when it is. A name that is
+  not found is said once in the log (`cannot find node 4 at db4.example:7000: ... It is
+  looked for again`).
+- **A node whose address changes behind its name is found again without a restart of the
+  others.** A container or a pod that is started again keeps its host name and gets
+  another address. What an operator can rely on:
+  - A node that is connected is left alone: nothing is looked up for it, whatever its
+    name points to meanwhile.
+  - While a thread is not connected to a member, it looks for it every 10 ticks (one
+    second with the default tick): the member's name is looked up again when the answer
+    is 5 seconds old, on the thread of the names, once for all shards of the node, and
+    the next connection is made to the address the name has then. The log says so, per
+    shard: `shard 0: node 3 is dialled at 10.0.3.17:7000 from now on, where
+    db3.example:7000 points now; it was dialled at 10.0.3.9:7000`.
+  - So from the moment the name points to the node's new address and the node listens
+    there, the others connect to it within about 7 seconds with the default tick: 5 for
+    the age of the answer, 1 for the look, and the wait before the next dial, which
+    starts short again at a new address. A connection attempt to the old address that
+    gets no answer at all is given up after 20 ticks, which can add 2 seconds. What the
+    resolver of the operating system or a name server in front of it keeps of the old
+    answer comes on top; the server itself asks anew each time. In the tests with real
+    nodes (tick 20 ms) it took 3.3 to 3.8 seconds.
+  - The node that came back helps where it can: it looks the names of the others up at
+    its start and, if it has the higher id, connects to them itself after 50 ticks
+    without a connection. That alone is not enough when the others moved as well.
+  - A whole cluster that is started again at new addresses behind the same names finds
+    itself, also when every node starts before the names of the others point to where
+    they are now: each keeps looking, and connects when the names do.
+  - Where `--peers` of this start names another address for a member than the members
+    have, the two are tried in turns of 50 ticks each, beginning with the one the node
+    was last connected at; going through the members for another reason does not change
+    whose turn it is. An address whose name does not resolve takes no turn: the other
+    one is tried alone, so a member whose old name is gone is reached at the address of
+    `--peers` (`node 2 is not reached at ..., where the members of the cluster have it;
+    trying ... of --peers as well`).
+  - Not covered: a node that listens somewhere else than its name says and `--peers`
+    does not name. And a node listens on the address of `--bind` or `--peer-listen`, not
+    on what its own name points to.
 - **A node that was removed stops, once every one of its shards has removed it and a
   node that stays has the removal.** The change begins in the first shard and the others
   follow; until a shard has, the node is a member of its group, with a vote the group may
