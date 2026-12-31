@@ -5,7 +5,9 @@
 //!
 //! ```text
 //! offset  size  field
-//!      0     1  flags      bit 0: HAS_DEADLINE, bit 1: WIDE, bit 7: USED
+//!      0     1  flags      bit 0: HAS_DEADLINE, bit 1: WIDE,
+//!                            bits 3 to 6: the tag, see below,
+//!                            bit 7: USED
 //!      1     1  klen       key length            (0 when WIDE)
 //!      2     2  vlen       value length, LE      (0 when WIDE)
 //!      4     4  version    number of the snapshot during which the item
@@ -22,7 +24,7 @@
 //!   for the field at all.
 //! * `WIDE` items carry 32-bit lengths. They only exist for keys or values that
 //!   do not fit the compact fields, where 8 more bytes are noise.
-//!
+//! * The [`Tag`] says what the value is. It is zero for a string.
 //! * `USED` is the mark of use of the clock that chooses what to evict. It is
 //!   only ever set on a shard that evicts, says nothing about the contents of
 //!   the item, and is not part of a snapshot. Writing an item clears it.
@@ -38,12 +40,43 @@ const FLAG_DEADLINE: u8 = 1 << 0;
 const FLAG_WIDE: u8 = 1 << 1;
 const FLAG_USED: u8 = 1 << 7;
 
+const TAG_MASK: u8 = 0x78;
+
 const BASE_HEADER: usize = 8;
 const DEADLINE_LEN: usize = 8;
 const WIDE_LEN: usize = 8;
 
 const COMPACT_MAX_KEY: usize = u8::MAX as usize;
 const COMPACT_MAX_VALUE: usize = u16::MAX as usize;
+
+/// What the value of an item is. Bits 4 to 6 of the flags are the type of
+/// the key, bit 3 says that the value is the number of a split collection
+/// instead of the elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tag(u8);
+
+impl Tag {
+    /// A string. Writing an item sets this one.
+    pub(crate) const STRING: Self = Self(0);
+    /// A packed hash.
+    pub(crate) const HASH: Self = Self(1 << 4);
+    /// A split hash.
+    pub(crate) const SPLIT_HASH: Self = Self(1 << 4 | 1 << 3);
+    /// A chunk of a split collection. Not in the index: the key is not that
+    /// of a user but says whose chunk it is.
+    pub(crate) const CHUNK: Self = Self(7 << 4);
+
+    #[inline]
+    pub(crate) const fn is_hash(self) -> bool {
+        self.0 | 1 << 3 == Self::SPLIT_HASH.0
+    }
+
+    /// The value is the number of a split collection.
+    #[inline]
+    pub(crate) const fn is_split(self) -> bool {
+        self.0 & 1 << 3 != 0
+    }
+}
 
 const fn is_wide(klen: usize, vlen: usize) -> bool {
     klen > COMPACT_MAX_KEY || vlen > COMPACT_MAX_VALUE
@@ -62,7 +95,7 @@ pub(crate) const fn item_size(klen: usize, vlen: usize, has_deadline: bool) -> u
 }
 
 /// The longest header: base, deadline and wide lengths.
-const MAX_HEADER: usize = BASE_HEADER + DEADLINE_LEN + WIDE_LEN;
+pub(crate) const MAX_HEADER: usize = BASE_HEADER + DEADLINE_LEN + WIDE_LEN;
 
 /// The header of an item with these parts, and its length.
 fn header(klen: usize, vlen: usize, deadline_ms: Option<u64>) -> ([u8; MAX_HEADER], usize) {
@@ -139,6 +172,13 @@ pub(crate) fn set_used(buf: &mut [u8], used: bool) {
     }
 }
 
+/// Sets the tag of the item at the start of `buf`. Writing an item makes it
+/// a string.
+#[inline]
+pub(crate) fn set_tag(buf: &mut [u8], tag: Tag) {
+    buf[0] = buf[0] & !TAG_MASK | tag.0;
+}
+
 /// A parsed view of an item.
 #[derive(Clone, Copy)]
 pub(crate) struct Item<'a> {
@@ -188,6 +228,18 @@ impl<'a> Item<'a> {
     pub(crate) fn value(&self) -> &'a [u8] {
         let start = self.body + self.klen;
         &self.buf[start..start + self.vlen]
+    }
+
+    /// Where the value starts, from the start of the item.
+    #[inline]
+    pub(crate) fn value_offset(&self) -> usize {
+        self.body + self.klen
+    }
+
+    /// See [`Tag`].
+    #[inline]
+    pub(crate) fn tag(&self) -> Tag {
+        Tag(self.buf[0] & TAG_MASK)
     }
 
     /// The absolute expiry deadline in milliseconds, if the item has one.
@@ -247,6 +299,7 @@ mod tests {
         assert_eq!(item.value(), value);
         assert_eq!(item.deadline_ms(), deadline_ms);
         assert_eq!(item.size(), size);
+        assert_eq!(item.tag(), Tag::STRING);
         set_version(&mut buf, 0);
         // Neither does the mark of use, and writing the item clears it.
         assert!(!item_used(&buf));
@@ -260,6 +313,23 @@ mod tests {
         }
         write(&mut buf, key, value, deadline_ms);
         assert!(!item_used(&buf));
+        // Neither does the tag.
+        for tag in [Tag::HASH, Tag::SPLIT_HASH, Tag::CHUNK] {
+            set_tag(&mut buf, tag);
+            let item = Item::parse(&buf);
+            assert_eq!(item.tag(), tag);
+            assert_eq!(tag.is_hash(), tag != Tag::CHUNK);
+            assert_eq!(tag.is_split(), tag == Tag::SPLIT_HASH);
+            assert_eq!((item.key(), item.value()), (key, value));
+            assert_eq!((item.deadline_ms(), item.size()), (deadline_ms, size));
+            // The mark of use is apart from it.
+            set_used(&mut buf, true);
+            assert_eq!(Item::parse(&buf).tag(), tag);
+            set_tag(&mut buf, tag);
+            assert!(item_used(&buf));
+            set_used(&mut buf, false);
+        }
+        set_tag(&mut buf, Tag::STRING);
         assert!(
             buf[size..].iter().all(|&b| b == 0xAA),
             "wrote past the item"

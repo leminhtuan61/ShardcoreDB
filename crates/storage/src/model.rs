@@ -1,10 +1,12 @@
 //! [`HashMapStore`]: the reference implementation of [`ShardStore`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::ControlFlow;
 
 use crate::{
-    KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
-    check_lengths, is_expired,
+    CollectionError, CollectionStore, Element, HashSize, KeyExpiry, KeyType, SetCondition,
+    SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep, WrongType, check_lengths,
+    is_expired,
 };
 
 /// A [`ShardStore`] backed by a standard `HashMap`.
@@ -19,9 +21,26 @@ pub struct HashMapStore {
     map: HashMap<Box<[u8]>, Entry>,
 }
 
+type Fields = BTreeMap<Box<[u8]>, Box<[u8]>>;
+
+#[derive(Debug)]
+enum Value {
+    String(Box<[u8]>),
+    Hash(Fields),
+}
+
+impl Value {
+    fn string(&self) -> Option<&[u8]> {
+        match self {
+            Self::String(value) => Some(value),
+            Self::Hash(_) => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
-    value: Box<[u8]>,
+    value: Value,
     /// Absolute deadline in milliseconds; `None` means the key never expires.
     deadline_ms: Option<u64>,
 }
@@ -44,7 +63,10 @@ impl HashMapStore {
     /// [`Engine::peek`](crate::Engine::peek).
     pub fn peek(&self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
         let entry = self.map.get(key)?;
-        (!entry.is_expired(now_ms)).then_some(&*entry.value)
+        if entry.is_expired(now_ms) {
+            return None;
+        }
+        entry.value.string()
     }
 
     /// Reports whether `key` exists at `now_ms` and, if so, when it
@@ -60,6 +82,16 @@ impl HashMapStore {
         }
     }
 
+    /// The hash `key` holds, `None` if the key is missing or expired.
+    fn hash(&mut self, key: &[u8], now_ms: u64) -> Result<Option<&mut Fields>, WrongType> {
+        self.purge_if_expired(key, now_ms);
+        match self.map.get_mut(key).map(|entry| &mut entry.value) {
+            None => Ok(None),
+            Some(Value::Hash(fields)) => Ok(Some(fields)),
+            Some(Value::String(_)) => Err(WrongType),
+        }
+    }
+
     /// Lazy expiry: drops `key` if it is expired at `now_ms`.
     fn purge_if_expired(&mut self, key: &[u8], now_ms: u64) {
         if self.map.get(key).is_some_and(|e| e.is_expired(now_ms)) {
@@ -71,25 +103,46 @@ impl HashMapStore {
 #[cfg(test)]
 impl HashMapStore {
     /// Every key the model holds, expired or not, with its value and
-    /// deadline.
+    /// deadline. The keys must hold strings.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&[u8], &[u8], Option<u64>)> {
+        self.map.iter().map(|(key, entry)| {
+            let value = entry.value.string().expect("the key holds a hash");
+            (&**key, value, entry.deadline_ms)
+        })
+    }
+
+    /// Every key the model holds that is live at `now_ms`, with what it
+    /// holds and its deadline.
+    pub(crate) fn contents(&self, now_ms: u64) -> crate::collection::tests::Contents {
         self.map
             .iter()
-            .map(|(key, entry)| (&**key, &*entry.value, entry.deadline_ms))
+            .filter(|(_, entry)| !entry.is_expired(now_ms))
+            .map(|(key, entry)| {
+                let value = match &entry.value {
+                    Value::String(value) => Ok(value.to_vec()),
+                    Value::Hash(fields) => Err(fields
+                        .iter()
+                        .map(|(field, value)| (field.to_vec(), value.to_vec()))
+                        .collect()),
+                };
+                (key.to_vec(), (value, entry.deadline_ms))
+            })
+            .collect()
     }
 
     /// What `key` holds at `now_ms`, without removing it if it has expired:
     /// the value and the deadline.
     pub(crate) fn peek_entry(&self, key: &[u8], now_ms: u64) -> Option<(&[u8], Option<u64>)> {
         let entry = self.map.get(key)?;
-        (!entry.is_expired(now_ms)).then_some((&*entry.value, entry.deadline_ms))
+        let value = entry.value.string()?;
+        (!entry.is_expired(now_ms)).then_some((value, entry.deadline_ms))
     }
 }
 
 impl ShardStore for HashMapStore {
     fn get(&mut self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
         self.purge_if_expired(key, now_ms);
-        self.map.get(key).map(|e| &*e.value)
+        self.map.get(key)?.value.string()
     }
 
     fn set(
@@ -113,7 +166,7 @@ impl ShardStore for HashMapStore {
         }
 
         let entry = Entry {
-            value: value.into(),
+            value: Value::String(value.into()),
             deadline_ms: match options.expiry {
                 SetExpiry::Never => None,
                 SetExpiry::At(deadline_ms) => Some(deadline_ms),
@@ -181,6 +234,112 @@ impl ShardStore for HashMapStore {
 
     fn len(&self) -> usize {
         self.map.len()
+    }
+}
+
+impl CollectionStore for HashMapStore {
+    fn key_type(&mut self, key: &[u8], now_ms: u64) -> Option<KeyType> {
+        self.purge_if_expired(key, now_ms);
+        Some(match self.map.get(key)?.value {
+            Value::String(_) => KeyType::String,
+            Value::Hash(_) => KeyType::Hash,
+        })
+    }
+
+    fn get_string(&mut self, key: &[u8], now_ms: u64) -> Result<Option<&[u8]>, WrongType> {
+        self.purge_if_expired(key, now_ms);
+        match self.map.get(key).map(|entry| &entry.value) {
+            None => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value)),
+            Some(Value::Hash(_)) => Err(WrongType),
+        }
+    }
+
+    fn hash_set(
+        &mut self,
+        key: &[u8],
+        pairs: &[(&[u8], &[u8])],
+        only_new: bool,
+        now_ms: u64,
+    ) -> Result<usize, CollectionError> {
+        check_lengths(key, &[])?;
+        for (field, value) in pairs {
+            check_lengths(&[], field)?;
+            check_lengths(&[], value)?;
+        }
+        if self.hash(key, now_ms)?.is_none() && !pairs.is_empty() {
+            let entry = Entry {
+                value: Value::Hash(Fields::new()),
+                deadline_ms: None,
+            };
+            self.map.insert(key.into(), entry);
+        }
+        let Some(fields) = self.hash(key, now_ms)? else {
+            return Ok(0);
+        };
+        let before = fields.len();
+        for &(field, value) in pairs {
+            if !(only_new && fields.contains_key(field)) {
+                fields.insert(field.into(), value.into());
+            }
+        }
+        Ok(fields.len() - before)
+    }
+
+    fn hash_del(&mut self, key: &[u8], fields: &[&[u8]], now_ms: u64) -> Result<usize, WrongType> {
+        let Some(hash) = self.hash(key, now_ms)? else {
+            return Ok(0);
+        };
+        let removed = fields
+            .iter()
+            .filter(|field| hash.remove(**field).is_some())
+            .count();
+        if hash.is_empty() {
+            self.map.remove(key);
+        }
+        Ok(removed)
+    }
+
+    fn hash_get(
+        &mut self,
+        key: &[u8],
+        fields: &[&[u8]],
+        now_ms: u64,
+        visit: &mut dyn FnMut(Option<Element<'_>>) -> ControlFlow<()>,
+    ) -> Result<(), WrongType> {
+        let hash = self.hash(key, now_ms)?;
+        for field in fields {
+            let value = hash.as_ref().and_then(|hash| hash.get(*field));
+            if visit(value.map(|value| Element::new(value))).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn hash_size(&mut self, key: &[u8], now_ms: u64) -> Result<HashSize, WrongType> {
+        let Some(hash) = self.hash(key, now_ms)? else {
+            return Ok(HashSize::default());
+        };
+        Ok(HashSize {
+            fields: hash.len(),
+            field_bytes: hash.keys().map(|field| field.len()).sum(),
+            value_bytes: hash.values().map(|value| value.len()).sum(),
+        })
+    }
+
+    fn hash_each(
+        &mut self,
+        key: &[u8],
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>, Element<'_>) -> ControlFlow<()>,
+    ) -> Result<(), WrongType> {
+        for (field, value) in self.hash(key, now_ms)?.into_iter().flatten() {
+            if visit(Element::new(field), Element::new(value)).is_break() {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
