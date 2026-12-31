@@ -25,7 +25,7 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | `--ring-capacity N` | Capacity, in batches, of the ring between each pair of threads (default 64) |
 | `--spin-us MICROS` | How long a thread waiting for results from other threads polls before it sleeps (default 0). The poll ends early when the thread has I/O to handle |
 | `--output-buffer-limit BYTES` | Replies a connection may have waiting to be read by its client before the server stops taking requests from it; it resumes at half of this (default 1048576; 0 disables). With `--multi-key atomic`, the keys and values of its commands on keys of several threads count as well until these are answered |
-| `--output-buffer-hard-limit BYTES` | Replies waiting to be read above which a connection is closed (default 67108864; 0 disables; must not be below `--output-buffer-limit`). A single reply larger than this cannot be delivered |
+| `--output-buffer-hard-limit BYTES` | Replies waiting to be read above which a connection is closed (default 67108864; 0 disables; must not be below `--output-buffer-limit`). A single reply larger than this cannot be delivered; the commands that list a [hash](commands.md#hashes) answer with an error instead |
 | `--max-memory BYTES` | Most memory the stored items may take up, divided evenly between the threads (default 0: no limit). See [Memory limit](#memory-limit) |
 | `--max-memory-policy POLICY` | What to do with a write that finds its shard full: `noeviction` answers it with `-OOM`, `allkeys-clock` and `volatile-clock` evict other keys for it (default `noeviction`). See [Eviction](#eviction) |
 | `--hot-keys on\|off` | Copy the keys that are read far more than others to every thread, which then answers reads of them itself (default `on`; `off` with `--peers`). See [Hot keys](#hot-keys) |
@@ -112,7 +112,7 @@ fields ([INFO fields](commands.md#info-fields)).
 | Policy | Meaning |
 |---|---|
 | `noeviction` | The write is answered with `-OOM` (the default) |
-| `allkeys-clock` | Keys that have not been used lately are evicted for it, whichever they are |
+| `allkeys-clock` | Keys that have not been used lately are evicted for it, whichever they are; hashes are not |
 | `volatile-clock` | The same, but only keys with a time to live are evicted; if there are none, the write is answered with `-OOM` |
 
 The option corresponds to `maxmemory-policy` of Redis, and the prefixes mean what they mean
@@ -132,6 +132,8 @@ shardcoredb --threads 4 --max-memory 1073741824 --max-memory-policy allkeys-cloc
   that is given less does not start.
 - **What counts as a use.** Reading the value (`GET`, `MGET`, the counters) and any write
   that finds the key. `EXISTS` and `TTL` do not count, as in Redis.
+- **Hashes stay.** Only keys that hold a string are evicted. A [hash](commands.md#hashes)
+  stays until it is deleted or expires, and writes to it make room by evicting strings.
 - **When a write is still refused.** If nothing more may be evicted, or if the value would not
   fit even then; in the second case nothing is evicted for it. The largest value is 3 MiB
   smaller than the share of a shard, less what may not be evicted. An

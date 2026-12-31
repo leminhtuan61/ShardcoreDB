@@ -1231,6 +1231,9 @@ Limits:
 - **Linux only, feature `replication`, off by default.**
 - **One node is added, promoted or removed at a time**, by hand
   ([above](#changing-the-members)).
+- **Strings only.** The commands on [hashes](commands.md#hashes) and `TYPE` are answered
+  with an error on every node, before anything reaches a log. A node refuses a snapshot file
+  that holds a hash, with an error that says so.
 - **Hot keys are off** with `--peers`.
 - **A request longer than 4,128,768 bytes (about 3.9 MiB) is refused**, since a log entry
   has to fit into a message to another node:
