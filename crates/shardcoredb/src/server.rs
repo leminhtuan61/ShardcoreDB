@@ -377,8 +377,15 @@ impl Server {
             snapshot_dir = Some(Arc::new(dir));
         }
 
-        let listeners = bind(config.addr, threads).map_err(StartError::Bind)?;
+        let mut wait = ListenWait::default();
+        let in_use = |error: &io::Error| error.kind() == io::ErrorKind::AddrInUse;
+        let listeners = wait
+            .retry(|| bind(config.addr, threads), in_use)
+            .map_err(StartError::Bind)?;
         let addr = listeners[0].local_addr().map_err(StartError::Bind)?;
+        if let Some(waited) = wait.waited() {
+            eprintln!("shardcoredb: the port for clients, {addr}, was {waited}");
+        }
 
         // The ports for the other nodes, and their addresses; then, with
         // nothing left that this process can find wrong, the directory is
@@ -759,7 +766,6 @@ const LISTEN_EVERY: Duration = Duration::from_millis(50);
 /// for up to [`LISTEN_WAIT`], counted from the first refusal over all the
 /// sockets of one wait, and then fails as it would have at once: a port
 /// that another server really holds is still refused.
-#[cfg_attr(not(feature = "replication"), allow(dead_code))]
 #[derive(Debug, Default)]
 struct ListenWait {
     /// When an address was first found in use.
@@ -770,7 +776,6 @@ struct ListenWait {
     slept: Duration,
 }
 
-#[cfg_attr(not(feature = "replication"), allow(dead_code))]
 impl ListenWait {
     /// What `open` returns, asked again while it fails with an error that
     /// `in_use` takes for an address in use and the time is not up.

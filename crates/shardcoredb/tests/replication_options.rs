@@ -93,9 +93,7 @@ Options:
 
     /// How long a test holds a port that a start is to wait for, and how
     /// often it tries until a start has found the port held.
-    #[cfg(feature = "replication")]
     const MOMENT: Duration = Duration::from_millis(500);
-    #[cfg(feature = "replication")]
     const MOMENTS: usize = 10;
 
     const PEERS: &str = "1=127.0.0.1:7000,2=127.0.0.1:7010,3=127.0.0.1:7020";
@@ -247,6 +245,81 @@ Options:
             "{}",
             exit.stdout
         );
+    }
+
+    /// The port for clients can still be in use when a server is started
+    /// right after another one has ended on it, for the kernel lets go of
+    /// it a moment after the process. The start waits for that and says
+    /// how long and at which try it listened. A port that stays in use is
+    /// another process's: the start ends as it always has, two seconds
+    /// later.
+    #[test]
+    fn a_port_for_clients_that_is_in_use_is_waited_for() {
+        use std::net::TcpListener;
+
+        let waited = |stderr: &str| -> Option<(u64, u32)> {
+            let line = stderr
+                .lines()
+                .find(|line| line.contains("the port for clients, 127.0.0.1:"))?;
+            let number = |before: &str, after: &str| -> u64 {
+                let from = line.find(before).expect(line) + before.len();
+                let rest = &line[from..];
+                rest[..rest.find(after).unwrap_or(rest.len())]
+                    .trim()
+                    .parse()
+                    .expect(line)
+            };
+            Some((number("waited ", " ms"), number("at try ", " ") as u32))
+        };
+
+        // In use for a moment, as after a server that has just ended. On a
+        // busy machine the server can take longer to get to its port than
+        // the port is held: such a start has nothing to wait for, and the
+        // moment is tried again.
+        let mut seen = false;
+        for _ in 0..MOMENTS {
+            let held = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = held.local_addr().unwrap().port().to_string();
+            let free = thread::spawn(move || {
+                thread::sleep(MOMENT);
+                drop(held);
+            });
+            let exit = run(&["--port", &port, "--threads", "2"]);
+            free.join().unwrap();
+            assert_eq!(exit.code, Some(0), "{}", exit.stderr);
+            assert!(
+                exit.stdout
+                    .contains(&format!("{LISTENING}127.0.0.1:{port}")),
+                "{}",
+                exit.stdout
+            );
+            if let Some((millis, tries)) = waited(&exit.stderr) {
+                assert!(exit.stderr.contains("still in use"), "{}", exit.stderr);
+                assert!((50..2000).contains(&millis), "{}", exit.stderr);
+                assert!((2..=40).contains(&tries), "{}", exit.stderr);
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "no start had to wait for its port");
+
+        // In use by a process that stays.
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port().to_string();
+        let began = Instant::now();
+        let exit = run(&["--port", &port, "--threads", "2"]);
+        let took = began.elapsed();
+        assert_eq!(exit.code, Some(1), "{}", exit.stderr);
+        assert!(exit.stdout.is_empty(), "{}", exit.stdout);
+        assert!(
+            exit.stderr
+                .contains("cannot listen: Address already in use"),
+            "{}",
+            exit.stderr
+        );
+        assert!(took >= Duration::from_secs(2), "refused after {took:?}");
+        assert_eq!(waited(&exit.stderr), None, "{}", exit.stderr);
+        drop(held);
     }
 
     #[test]
