@@ -215,7 +215,9 @@ impl World {
                 self.proposed[id] = true;
                 self.place[id] = self.last();
             }
-            self.queue.proposed(self.term, self.last(), chunk.len());
+            self.queue
+                .proposed(self.term, self.last(), chunk.len())
+                .unwrap();
         }
         if let Some(batch) = self.queue.seal_reads() {
             self.requests.push(Request {
@@ -480,7 +482,7 @@ fn a_read_waits_for_the_write_before_it() {
     let mut queue = CommitQueue::new(4);
     queue.push_write("set");
     queue.push_read("get");
-    queue.proposed(2, 5, 1);
+    queue.proposed(2, 5, 1).unwrap();
     let batch = queue.seal_reads().unwrap();
     assert_eq!(queue.seal_reads(), None);
 
@@ -514,12 +516,12 @@ fn a_write_is_not_applied_before_the_read_queued_before_it() {
     queue.push_write("a");
     queue.push_read("r1");
     queue.push_write("b");
-    queue.proposed(1, 1, 1);
-    queue.proposed(1, 2, 1);
+    queue.proposed(1, 1, 1).unwrap();
+    queue.proposed(1, 2, 1).unwrap();
     let first = queue.seal_reads().unwrap();
     queue.push_read("r2");
     queue.push_write("c");
-    queue.proposed(1, 3, 1);
+    queue.proposed(1, 3, 1).unwrap();
     let second = queue.seal_reads().unwrap();
     assert!(second > first);
     assert_eq!(queue.undecided(), 3);
@@ -558,12 +560,30 @@ fn a_batch_that_is_not_sealed_cannot_be_confirmed() {
 }
 
 #[test]
+fn an_entry_with_more_operations_than_writes_that_wait_is_an_error() {
+    let mut queue = CommitQueue::new(0);
+    queue.push_write("w1");
+    queue.push_write("w2");
+    queue.leadership_lost();
+    assert_eq!(rejected(&mut queue).len(), 2);
+    queue.push_write("w3");
+    // The caller still had the requests of the first two in its entry.
+    let unpaired = Unpaired { ops: 3, waiting: 1 };
+    assert_eq!(queue.proposed(1, 1, 3), Err(unpaired));
+    // Nothing was changed.
+    assert_eq!(queue.undecided(), 0);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue.proposed(1, 1, 1), Ok(()));
+    assert_eq!(queue.undecided(), 1);
+}
+
+#[test]
 fn losing_leadership_fails_reads_and_writes_that_were_not_proposed() {
     let mut queue = CommitQueue::new(0);
     queue.push_write("w1");
     queue.push_read("r1");
     queue.push_write("w2");
-    queue.proposed(1, 1, 2);
+    queue.proposed(1, 1, 2).unwrap();
     let batch = queue.seal_reads().unwrap();
     queue.push_write("w3");
     queue.push_read("r2");
@@ -596,9 +616,9 @@ fn a_write_replaced_by_another_leader_is_refused() {
     for ticket in ["w1", "w2", "w3", "w4"] {
         queue.push_write(ticket);
     }
-    queue.proposed(1, 1, 1);
-    queue.proposed(1, 2, 2);
-    queue.proposed(1, 3, 1);
+    queue.proposed(1, 1, 1).unwrap();
+    queue.proposed(1, 2, 2).unwrap();
+    queue.proposed(1, 3, 1).unwrap();
     queue.leadership_lost();
     assert_eq!(rejected(&mut queue), []);
 
@@ -622,15 +642,15 @@ fn operations_of_a_new_term_wait_behind_those_of_the_old() {
     let mut queue = CommitQueue::new(0);
     queue.push_write("old1");
     queue.push_write("old2");
-    queue.proposed(1, 1, 1);
-    queue.proposed(1, 2, 1);
+    queue.proposed(1, 1, 1).unwrap();
+    queue.proposed(1, 2, 1).unwrap();
     queue.leadership_lost();
 
     // Leader again in term 3. The leader of term 2 kept index 1 only and
     // wrote its own entry at index 2, so term 3 opens at index 3.
     queue.push_read("get");
     queue.push_write("new");
-    queue.proposed(3, 4, 1);
+    queue.proposed(3, 4, 1).unwrap();
     let batch = queue.seal_reads().unwrap();
     queue.read_confirmed(batch, 3);
     assert_eq!(queue.next_read(), None);
@@ -651,7 +671,7 @@ fn a_snapshot_leaves_the_writes_it_covers_unknown() {
     let mut queue = CommitQueue::new(0);
     for (index, ticket) in (1..).zip(["w1", "w2", "w3", "w4"]) {
         queue.push_write(ticket);
-        queue.proposed(1, index, 1);
+        queue.proposed(1, index, 1).unwrap();
     }
     queue.leadership_lost();
 
@@ -677,8 +697,8 @@ fn a_queue_that_is_abandoned_gives_every_operation_back() {
     for ticket in ["w1", "w2", "w3"] {
         queue.push_write(ticket);
     }
-    queue.proposed(1, 1, 2);
-    queue.proposed(1, 2, 1);
+    queue.proposed(1, 1, 2).unwrap();
+    queue.proposed(1, 2, 1).unwrap();
     queue.push_read("r1");
     queue.seal_reads().unwrap();
     queue.push_write("w4");

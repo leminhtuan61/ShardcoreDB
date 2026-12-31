@@ -61,7 +61,7 @@
 //! queue.push_write("SET a 1");
 //! queue.push_read("GET a");
 //! queue.push_write("SET a 2");
-//! queue.proposed(1, 1, 2);
+//! queue.proposed(1, 1, 2).unwrap();
 //! let batch = queue.seal_reads().unwrap();
 //!
 //! // The entry is committed before the read is confirmed.
@@ -195,6 +195,16 @@ pub enum Rejection {
     Unknown,
 }
 
+/// An entry was reported as proposed with more operations than writes
+/// waited for a place in the log; see [`CommitQueue::proposed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unpaired {
+    /// The operations of the entry.
+    pub ops: usize,
+    /// The writes that waited for a place.
+    pub waiting: usize,
+}
+
 /// An error reply that tells the sender to try again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientError {
@@ -280,6 +290,13 @@ impl<T> CommitQueue<T> {
     /// Queues a write. Its request goes into the next log entry the caller
     /// proposes; [`proposed`](Self::proposed) must follow before the caller
     /// lets anything else happen to the log.
+    ///
+    /// The caller keeps the request and the queue keeps the ticket, and
+    /// the two are paired by their order alone. Whatever takes a write
+    /// that has no place in the log out of the queue
+    /// ([`leadership_lost`](Self::leadership_lost),
+    /// [`abandon`](Self::abandon)) must therefore take its request out of
+    /// the entry the caller is building as well.
     pub fn push_write(&mut self, ticket: T) {
         self.items.push_back(Item::Write(ticket));
         self.unproposed += 1;
@@ -288,14 +305,25 @@ impl<T> CommitQueue<T> {
     /// Says that the next `ops` writes that have no place in the log yet
     /// were appended to it as the entry of `term` and `index`, in the order
     /// they were queued.
-    pub fn proposed(&mut self, term: u64, index: u64, ops: usize) {
-        debug_assert!(ops <= self.unproposed, "more operations than queued");
-        let ops = ops.min(self.unproposed);
+    ///
+    /// An error if fewer writes than that wait for a place: the entry
+    /// holds requests whose tickets are not in the queue any more, and the
+    /// queue cannot tell which of its tickets belongs to which request of
+    /// the entry. Nothing is changed then, and the queue must not be used
+    /// to answer anybody.
+    pub fn proposed(&mut self, term: u64, index: u64, ops: usize) -> Result<(), Unpaired> {
+        if ops > self.unproposed {
+            return Err(Unpaired {
+                ops,
+                waiting: self.unproposed,
+            });
+        }
         if ops == 0 {
-            return;
+            return Ok(());
         }
         self.unproposed -= ops;
         self.proposals.push_back(Proposal { term, index, ops });
+        Ok(())
     }
 
     /// Queues a read. It joins the batch that the next

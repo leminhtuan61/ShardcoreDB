@@ -275,8 +275,9 @@ pub struct Waiting {
 /// Why a replicated shard cannot go on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
-    /// A committed entry of the log does not read, or the log has lost
-    /// entries that this node had acknowledged.
+    /// A committed entry of the log does not read, the log has lost
+    /// entries that this node had acknowledged, or the shard does not know
+    /// any more which client waits for which write.
     Log(Fatal),
     /// A write of the log could not be stored: there is no memory to be
     /// had, even beyond the limit.
