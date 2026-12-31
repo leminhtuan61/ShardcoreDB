@@ -1128,8 +1128,8 @@ per restart, the server's log and `INFO`.
 ## Replicated nodes
 
 Two compose overrides run the `shardcoredb` target with the cargo feature `replication`,
-with its data directory on a tmpfs (a sync costs no device time there, so `always` against
-`never` says nothing about the price of durability):
+with its data directory on a tmpfs by default (a sync costs no device time there, so
+`always` against `never` says nothing about the price of durability):
 
 ```sh
 # One replicated node.
@@ -1148,6 +1148,7 @@ RUNS=3 HOW=stop ./bench/failover.sh
 | `SHARDCOREDB_NODES` | `1` | `3` with `docker-compose.cluster.yml`: start nodes 2 and 3 as well |
 | `SHARDCOREDB_NODE2_CPUS`, `SHARDCOREDB_NODE3_CPUS` | `SERVER_CPUS` | cpusets of nodes 2 and 3; node 1 runs on `SERVER_CPUS`. By default the three nodes share the cores a single server has alone |
 | `SHARDCOREDB_DATA_TMPFS` | `3g` | size of each node's data directory (cluster override only) |
+| `SHARDCOREDB_DATA_DIR` | `/data` | `--data-dir` of every node. `/data` is the tmpfs; any other path is in the writable layer of the container, on the file system of the docker host (in Docker Desktop a virtual disk of the VM), where a sync costs what that disk and the hypervisor make of it |
 
 With three nodes `run.sh` waits until one node leads and serves every shard with both
 other nodes connected (`INFO replication`), and runs every step against that node: the
@@ -1163,9 +1164,47 @@ a moment answers `-TRYAGAIN` meanwhile; the number of error replies of a step is
 
 [`failover.sh`](failover.sh) starts the same three nodes, runs the `set` load against the
 leader and, next to it, a probe that sends one `SET` at a time and moves to the next node
-on anything but `+OK`. `LOAD_BEFORE` seconds in it stops the leader's container (`HOW`:
-`stop`, `kill` or `pause`); the failover time of a run is the longest gap between two
-accepted writes of the probe. It writes `failover.csv` and `summary.md`.
+on anything but `+OK`. `LOAD_BEFORE` seconds in it takes the leader away (`HOW`: `stop`,
+`kill` or `pause` of its container, or `remove`: `MEMBER REMOVE` of the leader, sent to it
+and then to the other nodes until one answers `+OK`); the failover time of a run is the gap
+between two accepted writes of the probe that ends with the first one another node
+accepts (for `stop`, `kill` and `pause` that is the longest gap of the run, which older
+figures give). It writes `failover.csv` and `summary.md`, with the median and the worst run.
+
+[`node-start.sh`](node-start.sh) measures how long a node of three takes from the start of
+its process until `INFO replication` says `ready:1`: stopped with a log that is nearly
+full (no snapshot to read, the whole log to execute again), with the page cache of the
+docker host dropped and not, and so far behind that it is sent a snapshot for every shard.
+Its three nodes keep their data in docker volumes, so there is no tmpfs variant. It writes
+`start.csv` and `summary.md`.
+
+### The measurements of a release
+
+[`verify.sh`](verify.sh) runs these on the commit that is checked out, one command each,
+into `bench/results/verify-<commit>/` (`RUN_ID` names another directory):
+
+```sh
+./bench/verify.sh throughput   # plain server, one replicated node, three nodes
+./bench/verify.sh failover     # the leader killed, frozen and removed, 20 times each
+./bench/verify.sh start        # node-start.sh
+./bench/verify.sh tables       # tables.md of what is there
+./bench/verify.sh all          # the three, then the tables
+```
+
+`throughput` is `get`, `set` and `mixed` at pipeline 1 and 16, with 1 and 2 threads per
+node, `--wal-sync always`, the data directories on tmpfs and in the writable layer of the
+containers, three repeats, each a `run.sh` invocation with fresh servers; the three
+configurations take turns and the order changes with the repeat. An invocation that fails
+is run again up to `ATTEMPTS` times, and one that is there is skipped, so an interrupted
+set goes on where it stopped. With one thread per node the nodes run on cores 0, 1 and 2
+and the load generator on 4-7; with two threads the nodes have 0-1, 2-3 and 4-5 and the
+load generator is left with 6-7 (`CPUS_1T`, `CPUS_2T` for a machine with more cores).
+
+[`verify_tables.py`](verify_tables.py) prints every figure as the median of the repeats
+with the least and the greatest, the ratios against the plain server and the single node
+with the word `ahead` or `behind` only where no repeat of the one reaches a repeat of the
+other, and marks a cell **client-bound** when the load generator used 70% or more of its
+cores in a repeat.
 
 ## Storage microbenchmarks
 
