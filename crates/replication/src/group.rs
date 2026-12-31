@@ -453,6 +453,28 @@ impl std::fmt::Display for ConfError {
 
 impl std::error::Error for ConfError {}
 
+/// What a leader knows of a member of its group; see [`Group::follower`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Follower {
+    /// The index up to which the member is known to hold the leader's log.
+    pub matched: u64,
+    /// The leader sends the member entries as they come. `false` while it
+    /// looks for where the member's log ends, which is also the state of
+    /// a member that does not answer, and while the member is sent a
+    /// snapshot.
+    pub replicating: bool,
+    /// The member has answered this leader within the last
+    /// [`GroupConfig::contact_ticks`] ticks, the time
+    /// [`Group::in_contact`] counts with.
+    pub answers: bool,
+    /// The member has answered this leader since the leader last asked the
+    /// members ([`Group::ask_members`]): it was there after that moment, where
+    /// `answers` can be about a moment an election timeout ago. Of a
+    /// leader that has not asked in its term it says who has answered in
+    /// that term.
+    pub fresh: bool,
+}
+
 /// A committed change of the members that took effect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfApplied {
@@ -704,6 +726,9 @@ pub struct Group {
     heard: Vec<(u64, Option<u64>)>,
     /// The term `heard` is about.
     heard_term: u64,
+    /// The members that have answered this member, as the leader of the
+    /// term `heard` is about, since it last asked them ([`Group::ask_members`]).
+    fresh: Vec<u64>,
     /// The members whose answer to a heartbeat had this member, as the
     /// leader, send them entries whose answer it then waited for, each
     /// with the tick at which that last happened; see
@@ -778,6 +803,7 @@ impl Group {
             now: 0,
             heard,
             heard_term: 0,
+            fresh: Vec::new(),
             resent: Vec::new(),
             reads_waiting: Vec::new(),
             reads_asked: Vec::new(),
@@ -866,9 +892,13 @@ impl Group {
             if term != self.heard_term {
                 self.heard_term = term;
                 self.heard.iter_mut().for_each(|(_, at)| *at = None);
+                self.fresh.clear();
             }
             if let Some((_, at)) = self.heard.iter_mut().find(|(id, _)| *id == from) {
                 *at = Some(self.now);
+            }
+            if !self.fresh.contains(&from) {
+                self.fresh.push(from);
             }
         }
         self.draw_timeout();
@@ -1488,6 +1518,52 @@ impl Group {
             return Some(raft.raft_log.last_index());
         }
         raft.prs().get(id).map(|progress| progress.matched)
+    }
+
+    /// As the leader: what it knows of member `id` of the group, itself
+    /// included. `None` on a member that does not lead, and for a node
+    /// that is not a member.
+    pub fn follower(&self, id: u64) -> Option<Follower> {
+        let raft = &self.raw.raft;
+        if raft.state != StateRole::Leader {
+            return None;
+        }
+        if id == raft.id {
+            return Some(Follower {
+                matched: raft.raft_log.last_index(),
+                replicating: true,
+                answers: true,
+                fresh: true,
+            });
+        }
+        let progress = raft.prs().get(id)?;
+        let current = self.heard_term == raft.term;
+        let heard = self.heard.iter().find(|(member, _)| *member == id);
+        let recent = |at: u64| self.now - at <= self.contact_ticks;
+        Some(Follower {
+            matched: progress.matched,
+            replicating: progress.state == ProgressState::Replicate,
+            answers: current && heard.is_some_and(|(_, at)| at.is_some_and(recent)),
+            fresh: current && self.fresh.contains(&id),
+        })
+    }
+
+    /// As the leader, asks every member to answer now, with a heartbeat
+    /// that does not wait for the next one that is due, and forgets who
+    /// had answered before: [`Follower::fresh`] is from then on about
+    /// answers that came after this call. Nothing on a member that does
+    /// not lead.
+    pub fn ask_members(&mut self) {
+        if self.raw.raft.state != StateRole::Leader {
+            return;
+        }
+        self.fresh.clear();
+        self.raw.ping();
+    }
+
+    /// The number of ticks this member has counted since it was opened.
+    pub fn ticks(&self) -> u64 {
+        self.now
     }
 
     /// `true` if the leader has an earlier change of the members in its

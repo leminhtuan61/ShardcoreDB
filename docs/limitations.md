@@ -120,8 +120,10 @@ account, with what was run, is in
 [Replication](replication.md#limits-and-what-has-not-been-verified).
 
 - **Off by default.** The server has to be built with the cargo feature `replication`.
-- **Membership is fixed.** No node can be added, removed or replaced. A node must come
-  back with the data directory it had: one with an emptied directory is not started, and
+- **The members change one node at a time, by hand.** A node is added as a learner,
+  promoted and removed with the `MEMBER` commands, sent to the leader; nothing promotes a
+  learner or removes a dead node by itself, and an id is never used again. A node must
+  come back with the data directory it had: one with an emptied directory is not started, and
   one whose log ends before what the leader counts on stops with an error. A data
   directory must never be put back from a copy: after a change of leader an older copy is
   not recognised. A lost majority cannot be recovered.

@@ -29,7 +29,18 @@ type lengthChooser interface {
 
 // faultTargets is what the nemeses act on.
 type faultTargets struct {
+	// The nodes the run begins with.
 	nodes []Node
+	// The members of the moment, where the members of the cluster can
+	// change during the run; nil where they cannot.
+	set func() []Node
+	// The cluster, for the nemesis that changes its members, and the
+	// history, in which a removal is recorded.
+	cluster *cluster
+	history *History
+	// The kinds of faults among `kill`, `pause` and `partition` that the
+	// run has besides a change of members.
+	companions map[string]bool
 	// The links between the nodes; nil for a single server.
 	network *Network
 	rng     *rand.Rand
@@ -49,10 +60,19 @@ type faultTargets struct {
 // without its data, or stayed up on data older than what it had acknowledged.
 var errSafeguard = errors.New("a node that lost data went on")
 
-// infos asks every node what it is; a node that does not answer has none.
-func (t faultTargets) infos() []*nodeInfo {
-	infos := make([]*nodeInfo, len(t.nodes))
-	for i, node := range t.nodes {
+// live returns the nodes a fault can hit: the members of the moment.
+func (t faultTargets) live() []Node {
+	if t.set != nil {
+		return t.set()
+	}
+	return t.nodes
+}
+
+// infos asks every one of the nodes what it is; a node that does not answer
+// has none.
+func (t faultTargets) infos(nodes []Node) []*nodeInfo {
+	infos := make([]*nodeInfo, len(nodes))
+	for i, node := range nodes {
 		if info, err := askInfo(node.Addr(), 300*time.Millisecond); err == nil {
 			infos[i] = &info
 		}
@@ -64,8 +84,9 @@ func (t faultTargets) infos() []*nodeInfo {
 // serves clients on every shard.
 func (t faultTargets) othersServe(but Node) error {
 	for deadline := time.Now().Add(t.recovery); ; time.Sleep(50 * time.Millisecond) {
-		for i, info := range t.infos() {
-			if info != nil && t.nodes[i].ID() != but.ID() && info.servesAll() {
+		nodes := t.live()
+		for i, info := range t.infos(nodes) {
+			if info != nil && nodes[i].ID() != but.ID() && info.servesAll() {
 				return nil
 			}
 		}
@@ -76,27 +97,34 @@ func (t faultTargets) othersServe(but Node) error {
 }
 
 func (t faultTargets) pickNode() Node {
-	return t.nodes[t.rng.Intn(len(t.nodes))]
+	nodes := t.live()
+	return nodes[t.rng.Intn(len(nodes))]
 }
 
 // pickLeader returns the node that the cluster names as the one that serves
 // clients, and a description of it. If the nodes name none, which is so
 // during an election, it is a node picked at random.
 func (t faultTargets) pickLeader() (Node, string) {
-	addrs := make([]string, len(t.nodes))
-	for i, node := range t.nodes {
-		addrs[i] = node.Addr()
+	nodes := t.live()
+	endpoints := make([]endpoint, len(nodes))
+	for i, node := range nodes {
+		endpoints[i] = endpoint{node.ID(), node.Addr()}
 	}
-	if leader := findLeader(addrs, 300*time.Millisecond); leader != 0 {
-		return t.nodes[leader-1], fmt.Sprintf("node %d (the leader)", leader)
+	if leader := findLeader(endpoints, 300*time.Millisecond); leader != 0 {
+		for _, node := range nodes {
+			if node.ID() == leader {
+				return node, fmt.Sprintf("node %d (the leader)", leader)
+			}
+		}
 	}
 	node := t.pickNode()
 	return node, fmt.Sprintf("node %d (no leader was named)", node.ID())
 }
 
 func (t faultTargets) ids() []int {
-	ids := make([]int, len(t.nodes))
-	for i, node := range t.nodes {
+	nodes := t.live()
+	ids := make([]int, len(nodes))
+	for i, node := range nodes {
 		ids[i] = node.ID()
 	}
 	return ids
@@ -148,12 +176,13 @@ type killMajorityNemesis struct {
 func (*killMajorityNemesis) Name() string { return "kill-majority" }
 
 func (n *killMajorityNemesis) Inject() (string, error) {
-	order := n.rng.Perm(len(n.nodes))
+	nodes := n.live()
+	order := n.rng.Perm(len(nodes))
 	n.victims = nil
 	var ids []int
-	for _, i := range order[:len(n.nodes)/2+1] {
-		n.victims = append(n.victims, n.nodes[i])
-		ids = append(ids, n.nodes[i].ID())
+	for _, i := range order[:len(nodes)/2+1] {
+		n.victims = append(n.victims, nodes[i])
+		ids = append(ids, nodes[i].ID())
 	}
 	for _, victim := range n.victims {
 		if err := victim.Kill(); err != nil {
@@ -304,7 +333,12 @@ func (n *partitionNemesis) Inject() (string, error) {
 
 // cut cuts the links of a partition of the given shape and describes it.
 func (n *partitionNemesis) cut(shape string) string {
-	links, detail := partitionLinks(shape, n.ids(), n.rng)
+	ids := n.ids()
+	if shape == shapeBridge && len(ids) < 3 {
+		// The members have become too few for a node in the middle.
+		shape = shapeSplit
+	}
+	links, detail := partitionLinks(shape, ids, n.rng)
 	return fmt.Sprintf("%s: %s (%s)", shape, detail, n.cutLinks(links))
 }
 
@@ -336,7 +370,7 @@ func (*leaderPartitionNemesis) Name() string { return "partition-leader" }
 func (n *leaderPartitionNemesis) Inject() (string, error) {
 	leader, detail := n.pickLeader()
 	var links [][2]int
-	for _, other := range n.nodes {
+	for _, other := range n.live() {
 		if other.ID() != leader.ID() {
 			links = append(links, [2]int{leader.ID(), other.ID()}, [2]int{other.ID(), leader.ID()})
 		}
@@ -432,11 +466,12 @@ func (n *delayNemesis) Inject() (string, error) {
 		parts = append(parts, fmt.Sprintf("%d>%d %v+%v", from.ID(), to.ID(), delay, jitter))
 	}
 	var what string
+	nodes := n.live()
 	switch victim := n.pickNode(); n.rng.Intn(3) {
 	case 0:
 		what = "every link"
-		for _, from := range n.nodes {
-			for _, to := range n.nodes {
+		for _, from := range nodes {
+			for _, to := range nodes {
 				if from != to {
 					slow(from, to, ms(1, 200), ms(0, 100))
 				}
@@ -444,7 +479,7 @@ func (n *delayNemesis) Inject() (string, error) {
 		}
 	case 1:
 		what = fmt.Sprintf("the links of node %d", victim.ID())
-		for _, other := range n.nodes {
+		for _, other := range nodes {
 			if other != victim {
 				slow(victim, other, ms(100, 600), ms(0, 300))
 				slow(other, victim, ms(100, 600), ms(0, 300))
@@ -453,7 +488,7 @@ func (n *delayNemesis) Inject() (string, error) {
 	default:
 		what = fmt.Sprintf("node %d is heard late", victim.ID())
 		timeout := int(n.electionTimeout / time.Millisecond)
-		for _, other := range n.nodes {
+		for _, other := range nodes {
 			if other != victim {
 				slow(victim, other, ms(timeout, 2*timeout), ms(0, 200))
 			}
@@ -608,19 +643,15 @@ func beyond(copied []int64, now []shardInfo) bool {
 }
 
 func (n *staleRestartNemesis) info(node Node) *nodeInfo {
-	for i, other := range n.nodes {
-		if other.ID() == node.ID() {
-			return n.infos()[i]
-		}
-	}
-	return nil
+	return n.infos([]Node{node})[0]
 }
 
 func (n *staleRestartNemesis) Inject() (string, error) {
 	n.terms, n.copied = nil, nil
-	leader, terms := leaderTerms(n.nodes, n.infos())
+	nodes := n.live()
+	leader, terms := leaderTerms(nodes, n.infos(nodes))
 	var others []Node
-	for _, node := range n.nodes {
+	for _, node := range nodes {
 		if node.ID() != leader {
 			others = append(others, node)
 		}
@@ -670,7 +701,8 @@ func (n *staleRestartNemesis) Inject() (string, error) {
 // unchanged reports whether the leader of the moment of the copy still leads
 // every shard in the same terms.
 func (n *staleRestartNemesis) unchanged() bool {
-	leader, terms := leaderTerms(n.nodes, n.infos())
+	nodes := n.live()
+	leader, terms := leaderTerms(nodes, n.infos(nodes))
 	return leader == n.leader && fmt.Sprint(terms) == fmt.Sprint(n.terms)
 }
 
@@ -764,11 +796,16 @@ var nemesisFactories = map[string]struct {
 	"clock-skew":    {2, false, func(t faultTargets) Nemesis { return &clockSkewNemesis{t} }},
 	"restart-empty": {3, false, func(t faultTargets) Nemesis { return &emptyRestartNemesis{faultTargets: t} }},
 	"restart-stale": {3, false, func(t faultTargets) Nemesis { return &staleRestartNemesis{faultTargets: t} }},
+	"membership": {3, false, func(t faultTargets) Nemesis {
+		return &memberNemesis{faultTargets: t, size: len(t.nodes), wiped: map[int]bool{}}
+	}},
 }
 
 // shapesFor returns the shapes of a partition that the cluster is large
 // enough for.
 func shapesFor(t faultTargets) []string {
+	// The shapes are drawn for the members of the moment; a bridge among
+	// two nodes cuts nothing.
 	if len(t.nodes) >= 3 {
 		return partitionShapes
 	}
@@ -794,6 +831,15 @@ func nemesisNames() string {
 // targets. "none" or an empty list gives a run without faults.
 func parseNemeses(list string, targets faultTargets) ([]Nemesis, error) {
 	var nemeses []Nemesis
+	// What a change of members can be combined with while it is under way.
+	targets.companions = map[string]bool{}
+	for _, name := range strings.Split(list, ",") {
+		for _, kind := range []string{"kill", "pause", "partition"} {
+			if strings.HasPrefix(strings.TrimSpace(name), kind) {
+				targets.companions[kind] = true
+			}
+		}
+	}
 	for _, name := range strings.Split(list, ",") {
 		name = strings.TrimSpace(name)
 		if name == "" || name == "none" {

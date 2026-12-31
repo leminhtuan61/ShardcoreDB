@@ -68,12 +68,23 @@ type processNode struct {
 	ready time.Duration
 	// The data directory of a node of a cluster.
 	data string
+	// What the server is told at its first start, on its empty data
+	// directory: `new` for a node the cluster begins with, `join` for one
+	// that is added to a cluster that runs.
+	first string
+	// The address at which the other nodes reach this one, which is a port
+	// of the Network, and the one it listens on for them; "" for a single
+	// server.
+	peerAddr, listen string
 
 	mu  sync.Mutex
 	cmd *exec.Cmd
 	// Whether the server has been started and has answered before.
 	started bool
 	exited  chan struct{}
+	// The node is being removed from the cluster, or has been: a server
+	// that ends by itself from now on does what it should.
+	leaving bool
 }
 
 // newProcessNode prepares a server that is started with the given arguments
@@ -84,7 +95,7 @@ func newProcessNode(id int, bin string, args []string, addr, logPath string, rea
 	if err != nil {
 		return nil, err
 	}
-	node := &processNode{id: id, bin: bin, args: args, addr: addr, log: log, ready: ready}
+	node := &processNode{id: id, bin: bin, args: args, addr: addr, log: log, ready: ready, first: "new"}
 	if node.clock, err = filepath.Abs(logPath + ".clock-offset"); err != nil {
 		return nil, err
 	}
@@ -152,7 +163,7 @@ func (n *processNode) launch(state string) (*exec.Cmd, chan struct{}, error) {
 // startOnce starts the server and returns once it has answered PING and is
 // still running a moment later.
 func (n *processNode) startOnce(deadline time.Time) error {
-	state := "new"
+	state := n.first
 	if n.started {
 		state = "existing"
 	}
@@ -189,6 +200,11 @@ func (n *processNode) startOnce(deadline time.Time) error {
 }
 
 func (n *processNode) Run(wait time.Duration) (bool, string, error) {
+	return n.runAs("existing", wait)
+}
+
+// runAs is Run with what the server is told about the state of the cluster.
+func (n *processNode) runAs(state string, wait time.Duration) (bool, string, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.cmd != nil {
@@ -201,7 +217,7 @@ func (n *processNode) Run(wait time.Duration) (bool, string, error) {
 		if err != nil {
 			return false, "", err
 		}
-		cmd, exited, err := n.launch("existing")
+		cmd, exited, err := n.launch(state)
 		if err != nil {
 			return false, "", err
 		}
@@ -235,9 +251,13 @@ func (n *processNode) Kill() error {
 	}
 	select {
 	case <-n.exited:
-		// Nothing of this test ended it: the server gave up or crashed.
+		// Nothing of this test ended it: the server gave up or crashed,
+		// unless it was removed from the cluster, which ends it.
 		state := n.cmd.ProcessState
 		n.cmd = nil
+		if n.leaving {
+			return nil
+		}
 		return fmt.Errorf("%w: node %d (%v); see %s", errNodeGone, n.id, state, n.log.Name())
 	default:
 	}
@@ -270,7 +290,7 @@ func (n *processNode) Resume() error { return n.signal(syscall.SIGCONT) }
 func (n *processNode) gone() error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.cmd == nil {
+	if n.cmd == nil || n.leaving {
 		return nil
 	}
 	select {
@@ -279,6 +299,46 @@ func (n *processNode) gone() error {
 	default:
 		return nil
 	}
+}
+
+// leave says that the node is being removed from the cluster.
+func (n *processNode) leave() {
+	n.mu.Lock()
+	n.leaving = true
+	n.mu.Unlock()
+}
+
+// running reports whether the server's process is there, and stopped
+// whether it was there and has ended without the test ending it.
+func (n *processNode) running() (running, stopped bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.cmd == nil {
+		return false, false
+	}
+	select {
+	case <-n.exited:
+		return false, true
+	default:
+		return true, false
+	}
+}
+
+// lastLine is the last line the server wrote to its log.
+func (n *processNode) lastLine() string {
+	written, err := os.ReadFile(n.log.Name())
+	if err != nil {
+		return ""
+	}
+	if len(written) > 64*1024 {
+		written = written[len(written)-64*1024:]
+	}
+	text := strings.TrimSpace(string(written))
+	line := text[strings.LastIndexByte(text, '\n')+1:]
+	if len(line) > 320 {
+		line = line[:320] + "..."
+	}
+	return line
 }
 
 // Close ends the server and closes its log.

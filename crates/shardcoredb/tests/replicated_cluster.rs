@@ -1740,6 +1740,100 @@ fn a_write_on_a_leader_that_lost_the_other_nodes_is_not_left_waiting() {
     write(&cluster, "b", 0..20);
 }
 
+/// How long the tests of nodes that stand still stop them: more than two
+/// election timeouts of [`STILL_ELECTION_TICKS`], after which a leader
+/// that had counted the time as time without an answer would have given
+/// up its place.
+const STILL: Duration = Duration::from_secs(5);
+/// The election timeout of those tests, in ticks: two seconds, so that a
+/// machine that is merely busy does not cost a leader its place.
+const STILL_ELECTION_TICKS: &str = "100";
+
+/// Stops `nodes` for [`STILL`], lets them go on, and checks that the
+/// cluster is as it was: `leader` serves every shard at once, no shard on
+/// any node is in another term, and no node has given up leading.
+#[track_caller]
+fn stand_still_and_go_on(cluster: &Cluster, nodes: &[u64], leader: u64) {
+    let stepped_down = |cluster: &Cluster| -> usize {
+        (1..=3)
+            .map(|node| cluster.logged(node).matches("stepped down").count())
+            .sum()
+    };
+    let before = (cluster.terms(), stepped_down(cluster));
+    for node in nodes {
+        cluster.stand_still(*node);
+    }
+    thread::sleep(STILL);
+    for node in nodes {
+        cluster.signal(*node, libc::SIGCONT);
+    }
+    // Long enough for every thread to have gone through its loop, and far
+    // too short for an election.
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        cluster.serving(),
+        Some(leader),
+        "the leader does not serve: {}",
+        cluster.last_words(leader)
+    );
+    // And it stays so for longer than an election timeout.
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        cluster.serving(),
+        Some(leader),
+        "{}",
+        cluster.last_words(leader)
+    );
+    let after = (cluster.terms(), stepped_down(cluster));
+    assert_eq!(after, before, "an election happened, or a leader gave up");
+}
+
+/// A leader whose process was stopped for longer than two election
+/// timeouts, while the other nodes went on and none of them asked to be
+/// elected, is the leader when it goes on: what the others answered
+/// before it was stopped lies in its sockets, and the time it was away is
+/// not time in which they were silent. The other two are given an election
+/// timeout far longer than the test, so that it is certain that nobody
+/// took the leader's place.
+#[test]
+fn a_leader_that_stood_still_stays_the_leader_if_nobody_else_was_elected() {
+    let mut cluster = Cluster::new("leader-still", 3);
+    if !cluster.start_with(1, &["--raft-election-ticks", STILL_ELECTION_TICKS]) {
+        return;
+    }
+    for node in 2..=3 {
+        assert!(cluster.start_with(node, &["--raft-election-ticks", "6000"]));
+    }
+    assert_eq!(cluster.leader(), 1, "the node that asks first leads");
+    write(&cluster, "a", 0..20);
+    for _ in 0..2 {
+        stand_still_and_go_on(&cluster, &[1], 1);
+    }
+    check(&cluster, "a", 20);
+    write(&cluster, "b", 0..20);
+}
+
+/// Three nodes that stood still together (a machine that was suspended,
+/// a container that was paused) go on with the leader they had: the
+/// leader does not give up its place for the answers it could not have
+/// got, and the others read its heartbeats before they ask for votes.
+#[test]
+fn nodes_that_stood_still_together_go_on_with_their_leader() {
+    let mut cluster = Cluster::new("all-still", 3);
+    for node in 1..=3 {
+        if !cluster.start_with(node, &["--raft-election-ticks", STILL_ELECTION_TICKS]) {
+            return;
+        }
+    }
+    write(&cluster, "a", 0..20);
+    for _ in 0..2 {
+        let leader = cluster.leader();
+        stand_still_and_go_on(&cluster, &[1, 2, 3], leader);
+    }
+    check(&cluster, "a", 20);
+    write(&cluster, "b", 0..20);
+}
+
 #[test]
 fn a_node_with_another_memory_limit_joins_with_a_warning() {
     let mut cluster = Cluster::new("memory-differs", 3);

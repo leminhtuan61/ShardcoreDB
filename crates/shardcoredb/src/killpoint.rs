@@ -39,7 +39,13 @@
 //! * `meta-write` and `meta-rename`: `node.meta` is about to be written
 //!   under its temporary name with the members of today, and to be put in
 //!   place; also at the start of a server on a directory whose `node.meta`
-//!   is of an earlier version.
+//!   is of an earlier version;
+//! * `member-propose`: the thread of the first shard is about to propose
+//!   a change of the members that a `MEMBER` command asked for;
+//! * `member-applied`: the first shard has applied that change, and the
+//!   command still waits for the other shards;
+//! * `member-follow`: a shard that is not the first is about to propose
+//!   the change that brings its members to those of the first.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};

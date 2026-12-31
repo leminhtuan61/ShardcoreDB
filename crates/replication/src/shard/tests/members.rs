@@ -456,10 +456,7 @@ fn a_change_of_another_shard_than_shard_0_is_not_taken() {
         "{error:?}"
     );
     let shard = net.host(leader).shard(0);
-    let used = MemberError::IdUsed {
-        id: 2,
-        lowest_free: 4,
-    };
+    let used = MemberError::IdUsed { id: 2, highest: 3 };
     assert_eq!(
         shard.change_members(&add(2)),
         Err(ChangeError::Members(used))
@@ -472,6 +469,41 @@ fn a_change_of_another_shard_than_shard_0_is_not_taken() {
     assert_eq!(error, Err(ChangeError::Group(ConfError::Pending)));
     net.settle();
     assert_eq!(net.host(leader).shard(0).members().epoch(), 1);
+}
+
+#[test]
+fn a_shard_says_that_it_is_about_to_follow_shard_0_before_it_proposes_the_change() {
+    let mut net = Net::new(3);
+    net.write_all(1);
+    let leader = net.leader();
+    net.host(leader).shard(0).change_members(&add(4)).unwrap();
+    // Each of the other shards says so once, with the change, at the tick
+    // that proposes it; shard 0 follows nobody, and neither does a node
+    // that does not lead.
+    let mut said = Vec::new();
+    for _ in 0..100 {
+        net.now_ms += 100;
+        let ids: Vec<u64> = net.hosts.keys().copied().collect();
+        for id in ids {
+            let node = &mut net.host(id).node;
+            let before: Vec<u64> = (0..3)
+                .map(|shard| node.shard(shard).stats().changes_followed)
+                .collect();
+            let mut now = Vec::new();
+            node.tick_with(&mut |shard, change| now.push((shard, change.clone())));
+            for (shard, change) in &now {
+                assert_eq!((id, change), (leader, &add(4)));
+                let followed = node.shard(*shard).stats().changes_followed;
+                assert_eq!(followed, before[*shard as usize] + 1);
+            }
+            said.extend(now.into_iter().map(|(shard, _)| shard));
+        }
+        net.settle();
+    }
+    said.sort_unstable();
+    assert_eq!(said, [1, 2]);
+    let with = began().change(&add(4)).unwrap();
+    net.await_members(&[1, 2, 3], &with);
 }
 
 #[test]
@@ -583,6 +615,85 @@ fn a_leader_that_is_removed_stops_leading_and_another_node_takes_every_shard() {
     net.ticks(120);
     assert_eq!(terms(&mut net), before);
     assert_eq!(net.leader(), next);
+}
+
+#[test]
+fn a_leader_says_what_it_knows_of_the_members_and_hands_its_shard_to_a_voter() {
+    let mut net = Net::new(2);
+    net.write_all(1);
+    let leader = net.leader();
+    let rest: Vec<u64> = (1..=3).filter(|id| *id != leader).collect();
+    net.ensure(&add(4));
+    net.add_host(4, joiner);
+    let one = began().change(&add(4)).unwrap();
+    net.await_members(&[1, 2, 3, 4], &one);
+    net.write_all(2);
+    net.ticks(5);
+
+    // Every member holds the log and answers; only the leader knows.
+    for shard in 0..2 {
+        let group = net.host(leader).shard(shard).group();
+        let own = group.follower(leader).expect("the leader itself");
+        for id in 1..=4 {
+            let follower = group.follower(id).expect("a member");
+            assert!(follower.answers && follower.replicating, "node {id}");
+            assert_eq!(follower.matched, own.matched, "node {id}");
+        }
+        assert_eq!(group.follower(9), None);
+        let other = net.host(rest[0]).shard(shard).group();
+        assert_eq!(other.follower(leader), None);
+    }
+    // A node that is down stops answering after an election timeout, and
+    // not before.
+    net.kill(rest[1]);
+    let timeout = net.host(leader).shard(0).config().node.election_ticks;
+    net.ticks(timeout / 2);
+    let answers = |net: &mut Net, id: u64| {
+        let group = net.host(leader).shard(0).group();
+        group.follower(id).expect("a member").answers
+    };
+    assert!(answers(&mut net, rest[1]));
+    // Asked, it is the one that does not answer: what the leader knows
+    // from then on is newer than its question.
+    let fresh = |net: &mut Net, id: u64| {
+        let group = net.host(leader).shard(0).group();
+        group.follower(id).expect("a member").fresh
+    };
+    assert!(fresh(&mut net, leader));
+    net.host(leader).shard(0).ask_members();
+    net.settle();
+    for id in 1..=4 {
+        assert_eq!(fresh(&mut net, id), id != rest[1], "node {id}");
+    }
+    net.host(leader).shard(0).ask_members();
+    assert!(
+        !fresh(&mut net, rest[0]),
+        "an answer from before the question"
+    );
+    net.settle();
+    assert!(fresh(&mut net, rest[0]));
+    net.host(rest[0]).shard(0).ask_members();
+    assert_eq!(net.host(rest[0]).shard(0).group().follower(leader), None);
+    net.ticks(timeout);
+    assert!(!answers(&mut net, rest[1]));
+    assert!(answers(&mut net, rest[0]) && answers(&mut net, 4));
+
+    // Not handed to itself, to a learner, to a node that is no member,
+    // nor by a member that does not lead.
+    for to in [leader, 4, 9] {
+        assert!(!net.host(leader).shard(0).hand_over(to), "to node {to}");
+    }
+    assert!(!net.host(rest[0]).shard(0).hand_over(leader));
+    assert_eq!(net.serving(0), Some(leader));
+
+    // Handed to a voter, the first shard is led there, and the other
+    // follows it.
+    assert!(net.host(leader).shard(0).hand_over(rest[0]));
+    net.until("the voter leads the first shard", |net| {
+        net.serving(0) == Some(rest[0])
+    });
+    assert_eq!(net.leader(), rest[0]);
+    net.write_all(3);
 }
 
 #[test]

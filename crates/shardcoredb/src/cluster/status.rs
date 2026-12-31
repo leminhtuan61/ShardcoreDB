@@ -14,13 +14,21 @@
 //! many there are, whether it is alone) follows the members that the
 //! group of the first shard has applied, which the thread of that shard
 //! reports ([`NodeStatus::set_members`]).
+//!
+//! Every thread also says what the members of its own shard's group are
+//! and, where it leads, how far each of them has got
+//! ([`NodeStatus::publish_members`]). `MEMBER LIST` and `INFO` are put
+//! together from that on whichever thread is asked, and the thread of the
+//! first shard goes by it when it is asked to change the members, and when
+//! it waits for a change to have reached every shard of the node.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
-use shardcoredb_replication::members::{MemberTable, Standing};
+use shardcoredb_replication::group::Follower;
+use shardcoredb_replication::members::{Member, MemberRole, MemberTable, Standing};
 use shardcoredb_replication::node::NodeView;
 use shardcoredb_replication::shard::Stats;
 
@@ -86,6 +94,58 @@ pub struct ShardFigures {
     pub stats: Stats,
 }
 
+/// What the thread of a shard knows of one member of its group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberFigures {
+    /// The id of the member.
+    pub id: u64,
+    /// The thread has a connection to it whose handshake was accepted; for
+    /// this node itself, `true`.
+    pub connected: bool,
+    /// On the node that leads the shard: what the leader knows of the
+    /// member.
+    pub follower: Option<Follower>,
+}
+
+/// What the thread of a shard says of the members of its group; see
+/// [`NodeStatus::publish_members`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShardMembers {
+    /// The members as the shard has applied them.
+    pub table: MemberTable,
+    /// The [`members_version`] of the shard's member that `table` is of; 0
+    /// before the thread has said anything.
+    ///
+    /// [`members_version`]: shardcoredb_replication::shard::Shard::members_version
+    pub version: u64,
+    /// The shard is led here, and its members are more than one change
+    /// from those of the first shard.
+    pub diverged: bool,
+    /// The last question to the members ([`NodeStatus::ask_members`])
+    /// that the thread has passed on to its group: what `figures` say of
+    /// fresh answers is about answers after it.
+    pub asked: u64,
+    /// On the node that leads the shard: the index of the last entry of
+    /// its log.
+    pub last: Option<u64>,
+    /// One for every member of `table`, in its order, as of the last tick.
+    pub figures: Vec<MemberFigures>,
+}
+
+impl ShardMembers {
+    /// What the thread knows of member `id`.
+    pub fn of(&self, id: u64) -> Option<&MemberFigures> {
+        self.figures.iter().find(|figures| figures.id == id)
+    }
+
+    /// As the leader: how many entries member `id` is behind the end of
+    /// the log.
+    pub fn behind(&self, id: u64) -> Option<u64> {
+        let follower = self.of(id)?.follower?;
+        Some(self.last?.saturating_sub(follower.matched))
+    }
+}
+
 #[derive(Debug, Default)]
 struct Slot {
     commit: AtomicU64,
@@ -100,6 +160,10 @@ struct Slot {
     /// See [`NodeStatus::set_ready`].
     ready: AtomicBool,
     counters: [AtomicU64; COUNTERS],
+    /// See [`NodeStatus::publish_members`]. Locked for a moment, by the
+    /// thread of the shard at its ticks and by whoever answers `MEMBER`
+    /// or `INFO`; no command on a key comes here.
+    members: Mutex<ShardMembers>,
 }
 
 /// The state all threads of a replicated node share; see the
@@ -116,6 +180,8 @@ pub struct NodeStatus {
     nodes: AtomicUsize,
     voters: AtomicUsize,
     members_epoch: AtomicU64,
+    /// See [`NodeStatus::ask_members`].
+    members_asked: AtomicU64,
     /// What the start knew of the members.
     roster: Roster,
     /// The addresses of the host names of the other nodes.
@@ -145,6 +211,13 @@ struct PeerMemory {
     limit: u64,
 }
 
+fn role_name(member: &Member) -> &'static str {
+    match member.role {
+        MemberRole::Voter => "voter",
+        MemberRole::Learner => "learner",
+    }
+}
+
 fn limit(max_memory: u64) -> String {
     match max_memory {
         0 => "--max-memory 0 (no limit)".to_owned(),
@@ -163,6 +236,7 @@ impl NodeStatus {
             nodes: AtomicUsize::new(nodes),
             voters: AtomicUsize::new(nodes),
             members_epoch: AtomicU64::new(0),
+            members_asked: AtomicU64::new(0),
             roster: Roster::default(),
             names: Names::new(),
             matched: AtomicBool::new(false),
@@ -223,6 +297,104 @@ impl NodeStatus {
         self.members_epoch.store(members.epoch(), Ordering::Relaxed);
         let mut memory = self.memory.lock().unwrap_or_else(|held| held.into_inner());
         memory.retain(|peer| members.standing(peer.node) != Standing::Removed);
+    }
+
+    /// Lets the thread of `shard` say what the members of its group are:
+    /// `say` is given what the thread said last, to bring up to date.
+    ///
+    /// The number of changes the shard has been through is said with it,
+    /// and not only at the thread's next tick: a client that has been
+    /// told that a change is made finds it in `INFO` as well.
+    pub fn publish_members(&self, shard: u32, say: impl FnOnce(&mut ShardMembers)) {
+        let mut members = self.shard_members(shard);
+        say(&mut members);
+        let slot = &self.slots[shard as usize];
+        slot.members_epoch
+            .store(members.table.epoch(), Ordering::Relaxed);
+    }
+
+    /// What the thread of `shard` last said of the members of its group.
+    pub fn shard_members(&self, shard: u32) -> MutexGuard<'_, ShardMembers> {
+        let members = &self.slots[shard as usize].members;
+        members.lock().unwrap_or_else(|held| held.into_inner())
+    }
+
+    /// Number of shards.
+    pub fn shards(&self) -> u32 {
+        self.slots.len() as u32
+    }
+
+    /// Asks every shard of the node to have its members answer now: a
+    /// `MEMBER` command decides by who is there, and wants answers that
+    /// are newer than itself. Returns the number of the question; the
+    /// thread of a shard passes it on to its group at its next tick and
+    /// says so ([`ShardMembers::asked`]).
+    pub fn ask_members(&self) -> u64 {
+        self.members_asked.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The number of the last question of [`ask_members`](Self::ask_members);
+    /// 0 if there was none.
+    pub fn members_asked(&self) -> u64 {
+        self.members_asked.load(Ordering::Relaxed)
+    }
+
+    /// Number of shards other than `but` whose thread has said that its
+    /// group has exactly the members `table`.
+    pub fn shards_with(&self, table: &MemberTable, but: u32) -> usize {
+        let has = |shard: &u32| *shard != but && self.shard_members(*shard).table == *table;
+        (0..self.shards()).filter(has).count()
+    }
+
+    /// The lines of `MEMBER LIST`: the members of the cluster as the first
+    /// shard of this node has applied them, and for each of them what the
+    /// shards of this node know of it.
+    ///
+    /// ```text
+    /// epoch=5 highest_id=4 leader=2
+    /// id=4 addr=127.0.0.1:7030 role=learner shards=2/2 connected=1 behind=0
+    /// ```
+    ///
+    /// `shards` is in how many groups of this node the member has this
+    /// role, `connected` whether every thread of this node has a
+    /// connection to it, and `behind`, which only a node that leads every
+    /// shard says, the most entries that it is behind the end of the
+    /// leader's log in any shard.
+    pub fn member_lines(&self) -> Vec<String> {
+        let shards: Vec<ShardMembers> = (0..self.shards())
+            .map(|shard| self.shard_members(shard).clone())
+            .collect();
+        let Some(first) = shards.first() else {
+            return Vec::new();
+        };
+        let table = &first.table;
+        let mut lines = vec![format!(
+            "epoch={} highest_id={} leader={}",
+            table.epoch(),
+            table.highest_id(),
+            self.leader()
+        )];
+        let leads = shards.iter().all(|shard| shard.last.is_some());
+        for member in table.members() {
+            let same = |shard: &&ShardMembers| shard.table.get(member.id) == Some(member);
+            let connected =
+                |shard: &ShardMembers| shard.of(member.id).is_some_and(|figures| figures.connected);
+            let mut line = format!(
+                "id={} addr={} role={} shards={}/{} connected={}",
+                member.id,
+                member.address,
+                role_name(member),
+                shards.iter().filter(same).count(),
+                shards.len(),
+                u8::from(shards.iter().all(connected)),
+            );
+            let behind = shards.iter().map(|shard| shard.behind(member.id)).max();
+            if let (true, Some(Some(behind))) = (leads, behind) {
+                let _ = write!(line, " behind={behind}");
+            }
+            lines.push(line);
+        }
+        lines
     }
 
     /// The number of changes the members of the cluster have been through,
@@ -413,8 +585,10 @@ impl NodeStatus {
              node_id:{}\r\n\
              leader_node_id:{}\r\n\
              cluster_nodes:{}\r\n\
+             cluster_voters:{}\r\n\
              cluster_learners:{}\r\n\
              members_epoch:{}\r\n\
+             members_diverged:{}\r\n\
              shards_led:{}\r\n\
              shards_served:{}\r\n\
              shards_ready:{}\r\n\
@@ -423,9 +597,13 @@ impl NodeStatus {
             self.node,
             report.leader,
             self.voters.load(Ordering::Relaxed),
+            self.voters.load(Ordering::Relaxed),
             (self.nodes.load(Ordering::Relaxed))
                 .saturating_sub(self.voters.load(Ordering::Relaxed)),
             self.members_epoch(),
+            (0..self.shards())
+                .filter(|shard| self.shard_members(*shard).diverged)
+                .count(),
             report.shards_led,
             report.shards_served,
             self.shards_ready(),
@@ -455,6 +633,12 @@ impl NodeStatus {
             for (sum, counter) in sums.iter_mut().zip(&slot.counters) {
                 *sum += counter.load(Ordering::Relaxed);
             }
+        }
+        // A line per member, with what `MEMBER LIST` says of it.
+        for line in self.member_lines().iter().skip(1) {
+            let (id, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let id = id.strip_prefix("id=").unwrap_or(id);
+            let _ = write!(out, "member_{id}:{}\r\n", rest.replace(' ', ","));
         }
         let _ = write!(out, "peer_frames_dropped:{dropped}\r\n");
         for ((name, _), sum) in counted(&Stats::default()).into_iter().zip(sums) {
@@ -568,15 +752,17 @@ mod tests {
         status.info_section(&mut text);
         let lines: Vec<&str> = text.split("\r\n").collect();
         assert_eq!(
-            &lines[..13],
+            &lines[..15],
             [
                 "# Replication",
                 "role:master",
                 "node_id:2",
                 "leader_node_id:2",
                 "cluster_nodes:3",
+                "cluster_voters:3",
                 "cluster_learners:0",
                 "members_epoch:0",
+                "members_diverged:0",
                 "shards_led:1",
                 "shards_served:1",
                 "shards_ready:1",
@@ -593,7 +779,7 @@ mod tests {
         assert!(lines.contains(&"raft_holds:6"));
         assert!(lines.contains(&"raft_writes_shed:8"));
         assert!(lines.contains(&"raft_frames_refused:0"));
-        assert_eq!(lines.len(), 13 + 1 + COUNTERS + 2 + 1);
+        assert_eq!(lines.len(), 15 + 1 + COUNTERS + 2 + 1);
         assert_eq!(
             &lines[lines.len() - 3..],
             ["max_memory:0", "max_memory_mismatches:0", ""]
@@ -626,7 +812,12 @@ mod tests {
         let table = table.change(&add).unwrap();
         status.set_members(&table);
         status.memory_of(4, 6);
-        for line in ["cluster_nodes:3", "cluster_learners:1", "members_epoch:1"] {
+        for line in [
+            "cluster_nodes:3",
+            "cluster_voters:3",
+            "cluster_learners:1",
+            "members_epoch:1",
+        ] {
             assert!(has(&status, line), "{line}: {:?}", lines(&status));
         }
         assert!(has(&status, "node_4_max_memory:6"));
@@ -657,6 +848,92 @@ mod tests {
         let joining = NodeStatus::new(5, 0, 2);
         assert!(!joining.alone());
         assert!(has(&joining, "cluster_nodes:0"));
+    }
+
+    #[test]
+    fn the_members_are_listed_with_what_the_shards_of_the_node_know_of_them() {
+        use shardcoredb_replication::group::Follower;
+        use shardcoredb_replication::members::{MemberChange, MemberTable};
+
+        let status = NodeStatus::new(1, 3, 2);
+        // Before a thread has said anything there are no members.
+        assert_eq!(status.member_lines(), ["epoch=0 highest_id=0 leader=0"]);
+
+        let began = MemberTable::from_ids(&[1, 2, 3], &[]);
+        let add = MemberChange::Add {
+            id: 4,
+            address: "10.0.0.4:7000".to_owned(),
+        };
+        let added = began.change(&add).unwrap();
+        let figures = |table: &MemberTable, last: Option<u64>, down: u64| {
+            let of = |member: &shardcoredb_replication::members::Member| MemberFigures {
+                id: member.id,
+                connected: member.id != down,
+                follower: last.map(|last| Follower {
+                    matched: if member.id == 4 { last - 7 } else { last },
+                    replicating: true,
+                    answers: true,
+                    fresh: false,
+                }),
+            };
+            table.members().iter().map(of).collect::<Vec<_>>()
+        };
+        // The first shard has the change, the other does not; the node
+        // leads neither, and one thread has no connection to node 3.
+        status.publish_members(0, |members| {
+            members.figures = figures(&added, None, 0);
+            members.table = added.clone();
+        });
+        status.publish_members(1, |members| {
+            members.figures = figures(&began, None, 3);
+            members.table = began.clone();
+        });
+        assert_eq!(
+            status.member_lines(),
+            [
+                "epoch=1 highest_id=4 leader=0",
+                "id=1 addr= role=voter shards=2/2 connected=1",
+                "id=2 addr= role=voter shards=2/2 connected=1",
+                "id=3 addr= role=voter shards=2/2 connected=0",
+                "id=4 addr=10.0.0.4:7000 role=learner shards=1/2 connected=0",
+            ]
+        );
+        assert_eq!(status.shards_with(&added, 0), 0);
+
+        // It leads the first shard only: still nothing on how far behind.
+        status.publish_members(0, |members| {
+            members.last = Some(100);
+            members.figures = figures(&added, Some(100), 0);
+        });
+        assert!(!status.member_lines()[4].contains("behind"));
+
+        // It leads both, and the other shard has followed: the most that
+        // the member is behind in any shard.
+        status.publish_members(1, |members| {
+            members.last = Some(40);
+            members.figures = figures(&added, Some(40), 0);
+            members.table = added.clone();
+        });
+        assert_eq!(status.shards_with(&added, 0), 1);
+        let lines = status.member_lines();
+        assert_eq!(
+            lines[3],
+            "id=3 addr= role=voter shards=2/2 connected=1 behind=0"
+        );
+        assert_eq!(
+            lines[4],
+            "id=4 addr=10.0.0.4:7000 role=learner shards=2/2 connected=1 behind=7"
+        );
+        let mut info = String::new();
+        status.info_section(&mut info);
+        let line =
+            "\r\nmember_4:addr=10.0.0.4:7000,role=learner,shards=2/2,connected=1,behind=7\r\n";
+        assert!(info.contains(line), "{info}");
+        assert!(info.contains("\r\nmembers_diverged:0\r\n"), "{info}");
+        status.publish_members(1, |members| members.diverged = true);
+        let mut info = String::new();
+        status.info_section(&mut info);
+        assert!(info.contains("\r\nmembers_diverged:1\r\n"), "{info}");
     }
 
     #[test]

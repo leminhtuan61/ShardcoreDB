@@ -118,6 +118,7 @@
 //! to see whether the checks notice.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
 
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -134,6 +135,7 @@ use crate::shard::{
     ChangeError, Do, Fatal, Link, Load, NodeShards, OpenError, Refusal, Shard, ShardConfig,
     SnapshotMeta, Start, Stats,
 };
+use crate::ticks::{Due, Ticker};
 use crate::wal::SnapshotMark;
 
 use super::history::{Action, History, Outcome};
@@ -494,9 +496,11 @@ pub enum Fault {
 /// meanwhile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ticks {
-    /// All of them at once, before it takes what has arrived.
+    /// All of them at once, before it takes what has arrived: what a
+    /// server did earlier, and what another owner of a shard may do.
     MadeUp,
     /// One, after it has taken what has arrived; the others are dropped.
+    /// The rule of a server ([`Ticker`]).
     OneLate,
 }
 
@@ -600,7 +604,7 @@ impl Default for ShardNodeConfig {
     /// waits to be, apply never held, no entries for the time alone,
     /// everything synced, a removed node that ends at its next tick,
     /// requests that are followed by the end of the pass, threads that
-    /// always run, the ticks of a stalled node made up for, and no fault.
+    /// always run, one tick per timer as a server gives them, and no fault.
     fn default() -> Self {
         Self {
             tick_ms: 100,
@@ -625,7 +629,7 @@ impl Default for ShardNodeConfig {
             leave_ticks: 0,
             late_permille: 0,
             stall_permille: 0,
-            ticks: Ticks::MadeUp,
+            ticks: Ticks::OneLate,
             fault: Fault::None,
         }
     }
@@ -1045,8 +1049,9 @@ pub struct ShardNode {
     local: Vec<Local>,
     tokens: Tokens,
     last_tick_ms: u64,
-    /// With [`Ticks::OneLate`]: when the next tick is due.
-    next_tick_ms: u64,
+    /// With [`Ticks::OneLate`]: which of the node's timers are ticks, by
+    /// the rule of a server.
+    ticker: Ticker<Duration>,
     /// A thread takes what arrived while it was away: the pass ends with
     /// one [`Shard::finish`], and none is run before.
     passing: bool,
@@ -2410,7 +2415,10 @@ impl Node for ShardNode {
             local,
             tokens,
             last_tick_ms: boot.now.monotonic_ms,
-            next_tick_ms: boot.now.monotonic_ms + config.tick_ms,
+            ticker: Ticker::new(
+                Duration::from_millis(boot.now.monotonic_ms),
+                Duration::from_millis(config.tick_ms),
+            ),
             passing: false,
             disk_failed: false,
             counters,
@@ -2580,19 +2588,17 @@ impl ShardNode {
                         due
                     }
                     Ticks::OneLate => {
-                        // A timer that finds the node more than an
-                        // interval late is no tick: what arrived
-                        // meanwhile is delivered behind this timer, and
-                        // the next timer is the tick a server gives once
-                        // it has taken that.
-                        let tick_ms = self.config.tick_ms;
-                        if now.monotonic_ms >= self.next_tick_ms + tick_ms {
-                            self.next_tick_ms = now.monotonic_ms + tick_ms;
+                        // One tick per timer. A timer that finds the
+                        // node late by its own clock (it was stalled, or
+                        // the clock jumped) is none: what arrived
+                        // meanwhile is delivered after this timer, and
+                        // the next timer is the tick that a server gives
+                        // once it has taken it. A clock that runs slower
+                        // than the timers come takes no tick away.
+                        let at = Duration::from_millis(now.monotonic_ms);
+                        if self.ticker.due(at) == Due::Late {
                             self.counters.ticks_dropped += due - 1;
                             return;
-                        }
-                        if now.monotonic_ms >= self.next_tick_ms {
-                            self.next_tick_ms += tick_ms;
                         }
                         1
                     }

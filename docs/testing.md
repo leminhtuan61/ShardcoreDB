@@ -91,15 +91,20 @@ as a whole, `HELLO` and `INFO replication` say what the node is, and a node star
 another `--threads` or `--cluster-id` stops with both values in its message while the
 others go on, leaves the data directory as it found it and joins when it is started with
 the settings of the others, keys with a deadline go on every node of a cluster that gets no commands and
-are gone on the node that leads next, and a full leader answers `-OOM` while the node that
-leads after it holds every acknowledged write and is as full. `make check-linux` also runs a go-redis client against three nodes whose
+are gone on the node that leads next, a full leader answers `-OOM` while the node that
+leads after it holds every acknowledged write and is as full, and a leader whose process
+is stopped with `SIGSTOP` for more than two election timeouts and goes on is still the
+leader, in the term it had, when nobody else was elected meanwhile (the others are given
+an election timeout that does not run out), as are three nodes that were all stopped for
+that long: a thread that was away takes what arrived before it counts a tick, and counts
+one tick for the time it was away. `make check-linux` also runs a go-redis client against three nodes whose
 leader it kills (`crates/shardcoredb/tests/clients/run.sh --cluster`), and ends with a
 short campaign of the [linearizability test](../linearizability/README.md) against three
 real nodes ([below](#linearizability-campaigns-against-a-cluster)).
 
 The tests of several nodes run next to other work on the same machine, so they take
 nothing for granted that a cluster does not promise. A leader that is held up for longer
-than the election timeout loses its place, and then a command is answered `-TRYAGAIN` or
+than the election timeout loses its place if the others elected meanwhile, and then a command is answered `-TRYAGAIN` or
 `-READONLY`, or the connection of a write that is in the leader's log is closed without a
 reply. The helpers send a refused command again to whoever leads then. A write without a
 reply is settled before the test goes on: a write that gives the same store when it is
@@ -209,6 +214,17 @@ the clients got are checked to be those of a single store. In part of the runs a
 several shards, each replicated by a group of its own, and the policy that brings the
 leaders of all shards onto one node runs with them; the log checks look at every shard,
 and the client history covers the keys of all of them.
+
+A simulated node gives one tick per timer and none for a timer that finds it late, as a
+thread of the server does that was away: after a stall or a jump of its clock it takes
+what arrived first and does not make up for the ticks it missed. In half of the seeds of
+the long runs a node gives every tick it missed at once instead, before it takes what
+arrived: the driver has to be correct under either owner. Scripted runs stall all
+three nodes for longer than two election timeouts, three times, and find the terms, the
+leader and its service unchanged; and they take the node that leads down, start it again
+and take the node that leads then down for good, at forty different moments of the
+elections and hand-overs, and find that one of the two nodes that are left serves every
+shard within 75 ticks (33 at most in these runs).
 
 The simulated disk also fails: writes and syncs return errors, writes end early, and a node
 may be unable to read its files when it starts. A shard stops at the first error of its
@@ -504,6 +520,21 @@ the file to its wall clock (`crates/shardcoredb/tests/test_clock.rs`).
 
 `make check-linux` runs the short campaign.
 
+The test program stands between the nodes: every node is started with the same `--peers`,
+which name ports of the test program, and with `--peer-listen` for the port it listens
+on itself. The test program reads from the handshake which node has dialled.
+
+The test program also has a nemesis that changes the members of the cluster during a run
+(`membership`: nodes added with `MEMBER ADD` and started with `--cluster-state join`,
+promoted, removed, the leader among them, and replaced under a new number after they
+lost their data), alone and while nodes are killed, stopped and cut off, with the mixes
+`membership`, `membership-kill`, `membership-partition` and `membership-snapshot` of
+`campaign.sh`. Besides the history it checks that the members agree on who they are
+afterwards and that a node that was removed has ended or refuses. These mixes need a
+server with the `MEMBER` commands and `--cluster-state join`, which the server does not
+have yet: so far they have run against the test program's own stand-in for the server
+only, and they are not part of the mix `all` nor of the short campaign.
+
 ### What the campaigns have found
 
 Two campaigns ran three nodes on one arm64 machine in the development container, with a
@@ -640,7 +671,7 @@ Each layer of the server has its own kind of test. Status labels are defined in
 | Memory limit | Engine: a log with a limit refuses writes when it is full of live data and takes them again after deletes; large items count; a refused write succeeds once the cleaner has released a segment. Server: bursts of overwrites from several connections against a small limit must all succeed (the cleaner runs on demand); a server full of live data refuses writes with `-OOM`, keeps serving reads and takes writes again after deletes; a limit that is too small is a startup error | Implemented |
 | Multi-core | A deterministic simulation of several dispatchers with a seeded scheduler, and tests against the real server: random pipelines mixing local, cross-shard and multi-key commands from concurrent connections, compared reply by reply with a model, over many seeds and thread counts (including 16 threads, more than the cores of the CI machine, pinned and not); pipelines, multi-key commands, `DBSIZE`, `INFO` and a snapshot with a restart over 16 shards; clients disconnecting with results pending; signals; the SPSC ring under Miri with several schedules | Implemented |
 | Replication: the per-shard driver | Unit tests of the per-shard driver on hand-driven nodes. A deterministic simulation of a group of replicas that runs that driver: the consensus protocol, write-ahead log, recovery, peer handshake and frames and request queue as they are, on simulated clocks, disks (lost unsynced data, torn writes, renames lost without a directory sync) and network (delay, loss, duplication, partitions), under crashes, power losses, stalls, clock jumps and disks that fail, write short and cannot be read, with one or several shards per node and their leaders kept on one node. Election safety, log matching, commit safety, leader completeness and state machine safety are checked for every shard after every step, convergence and the linearizability of the client history at the end. Log compaction and catching a member up with a snapshot run in most seeds, with the state of every store compared across replicas at every index, also after it was loaded from a snapshot. Bits flipped in a log file before its last sync mark: the member refuses to start and the others violate nothing; from the last sync mark on is the stated limit ([above](#flipped-bits-in-a-log-file)). Bounded apply, apply held by the owner, entries of the time alone, logs synced late, requests handed in after a pass and threads of single shards kept from running, with the ticks they missed given at once or dropped, run in part of the seeds, with every vote looked for on the disk when it is said; replicas with one rule left out show that the checks fire | Implemented |
-| Replication: the server | Against the real binary, with the `replication` feature: a single replicated node across restarts, kills and damaged logs (`replicated_node`), its snapshots and log cuts with kills at every file operation (`replicated_snapshots`), the time and memory rules (`replicated_rules`, `memory_limit`), three nodes on one host through the loss of the leader, refusals, mismatched nodes, expiry and the memory limit (`replicated_cluster`), snapshots sent between nodes with kills on either side (`replicated_transfer`), nodes that listen elsewhere than where they are reached (`replicated_peer_listen`), nodes that are added, promoted and removed, through restarts, a kill while the members are recorded, a name server that is slow or does not know a member, a first peer that is set up differently, and a removed leader that is cut off from the node that stays or stopped between its shards (`replicated_membership`); the existing server suites and the client checks against a single replicated node; go-redis following the leader of three nodes; the [linearizability test](../linearizability/README.md) with `-nodes 3`, outside `make check`. Not covered: power loss, real disks, more than one host ([Replication](replication.md#limits-and-what-has-not-been-verified)) | Implemented |
+| Replication: the server | Against the real binary, with the `replication` feature: a single replicated node across restarts, kills and damaged logs (`replicated_node`), its snapshots and log cuts with kills at every file operation (`replicated_snapshots`), the time and memory rules (`replicated_rules`, `memory_limit`), three nodes on one host through the loss of the leader, refusals, mismatched nodes, expiry and the memory limit (`replicated_cluster`), snapshots sent between nodes with kills on either side (`replicated_transfer`), nodes that listen elsewhere than where they are reached (`replicated_peer_listen`), nodes that are added, promoted and removed, through restarts, a kill while the members are recorded, a name server that is slow or does not know a member, a first peer that is set up differently, and a removed leader that is cut off from the node that stays or stopped between its shards (`replicated_membership`), the `MEMBER` commands on three to seven nodes: a cluster moved to other nodes, the refusals, a removal right after another voter has ended, ids and ports that are not taken, what `MEMBER LIST` and `INFO` say on every thread right after a `+OK`, commands on keys and on the members in one write, a node added under a host name that does not exist, a node that was down during two changes, and the nodes ended before a change is proposed, when the first shard has applied it, before another shard follows, while the members are recorded and while a learner takes a snapshot in (`replicated_member_commands`); the existing server suites and the client checks against a single replicated node; go-redis following the leader of three nodes; the [linearizability test](../linearizability/README.md) with `-nodes 3`, outside `make check`. Not covered: power loss, real disks, more than one host ([Replication](replication.md#limits-and-what-has-not-been-verified)) | Implemented |
 | Cluster of nodes | Black box: three server processes whose links go through the linearizability test program, under slow links, partitions (also in one direction, of the leader node, and coming and going), kills of the leader node and of a majority, a leader node stopped for longer than an election, stepped clocks, and nodes caught up by a snapshot; clients on single keys, on several shards at once, on counters and on keys with a time to live; every key's history checked for linearizability, counters for lost and doubled increments, refused commands for effects; a node started without its data or on an older copy of it must not go on. The one finding so far is fixed ([above](#what-the-campaigns-have-found)) | Implemented |
 | Hot keys | Unit tests of the sketch (a key read far more than others is found; uniform reads over 250,000 keys promote nothing) and of the rounds that hold a write's reply. Dispatcher tests with hand-overs in a chosen order: a read from a copy needs no round trip; a write is answered only once every copy has it, while a thread that has not seen it may still return the old value; a pipelined read behind a write or a read of the same connection goes to the owner; `DEL`, `PEXPIRE` and a deadline closer than the margin reach the copies; `MSET` and `DEL` over several shards and `MSET` on the owner's shard alone are answered after the copies have the result; a key with a hash tag is copied and written through the shard of its tag; a key read no more loses its copies; copies are not counted by `DBSIZE`. A randomized dispatcher test: one write at a time from random threads, reads from every thread, batches handed over in random order, over 200 seeds; no read dispatched after a write was answered returns an older value, and no reader sees a value go back. The multi-core simulation runs every interleaving a second time with copies made after three reads. Against the server: the same property with readers in pipelines on 4 threads while 2,000 writes come from every thread; `DEL`, `PEXPIRE`, `SET ... PX`, `PERSIST` and `INCR` of hot keys seen on every thread; a snapshot after writes to hot keys restores each key once with its last value; `--hot-keys off` | Implemented |
 | Semantics | Differential test: the same seeded random command stream on a pinned Redis and on ShardcoreDB with 4 threads, every reply compared; run in CI with a fresh seed each time | Implemented |

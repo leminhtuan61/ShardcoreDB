@@ -987,6 +987,137 @@ fn the_shards_of_a_node_are_led_together() {
     assert!(actions > 0, "the leaders came together by themselves");
 }
 
+/// The terms of every shard on every node.
+fn terms(world: &World<ShardNode>, shards: u32) -> Vec<u64> {
+    let of = |node: NodeId| world.node(node).unwrap();
+    (0..world.nodes())
+        .flat_map(|node| (0..shards).map(move |shard| of(node).group_of(shard).term()))
+        .collect()
+}
+
+/// A machine that stands still for longer than two election timeouts (the
+/// processes were stopped, or kept off the processor) has heard nothing
+/// from nobody, and nobody was missing: every node goes on where it was,
+/// with the leader it had and without an election. A node that took the
+/// time it was away for silence would give up its place if it led, and
+/// ask for votes if it did not.
+#[test]
+fn nodes_that_stood_still_together_go_on_with_their_leader() {
+    for seed in 0..6 {
+        let config = ShardNodeConfig {
+            shards: 2,
+            ..ShardNodeConfig::default()
+        };
+        let mut world: World<ShardNode> = World::new(seed, quiet(seed, 3, config));
+        world.run_for(8 * SECOND).unwrap();
+        let led = |world: &World<ShardNode>| -> Vec<u32> {
+            (0..3)
+                .map(|node| world.node(node).unwrap().shards_led())
+                .collect()
+        };
+        let (leaders, before) = (led(&world), terms(&world, 2));
+        assert!(leaders.contains(&2), "seed {seed}: {leaders:?}");
+
+        for round in 0..3 {
+            for node in 0..3 {
+                world.stall(node, 3 * SECOND);
+            }
+            world.run_for(5 * SECOND).unwrap();
+            let context = format!("seed {seed}, round {round}");
+            assert_eq!(terms(&world, 2), before, "{context}: an election happened");
+            assert_eq!(led(&world), leaders, "{context}");
+            let leader = leaders.iter().position(|&led| led == 2).unwrap();
+            let report = world.node(leader).unwrap().report();
+            assert_eq!(
+                (report.shards_led, report.shards_served),
+                (2, 2),
+                "{context}"
+            );
+        }
+        let tally =
+            finish(&mut world).unwrap_or_else(|violation| panic!("seed {seed}: {violation}"));
+        assert!(tally.done > 100, "seed {seed}: {tally:?}");
+    }
+}
+
+/// The node that serves every shard, if there is one.
+fn serving(world: &World<ShardNode>, shards: u32) -> Option<NodeId> {
+    (0..world.nodes()).find(|&node| {
+        world
+            .node(node)
+            .is_some_and(|node| node.report().shards_served == shards)
+    })
+}
+
+/// Runs until a node serves every shard, and returns how many ticks of
+/// the nodes that took; `None` if none does within `limit` ticks.
+fn ticks_until_served(world: &mut World<ShardNode>, shards: u32, limit: u64) -> Option<u64> {
+    let tick = ShardNodeConfig::default().tick_ms * 1_000;
+    for ticks in 0..=limit {
+        if serving(world, shards).is_some() {
+            return Some(ticks);
+        }
+        world.run_for(tick).unwrap();
+    }
+    None
+}
+
+/// From the moment two of three nodes run and hear each other, one of
+/// them serves every shard within this many ticks: the election timeout
+/// of the first shard, twice if the first vote is split, then the time
+/// the other shards give that leader before they vote by themselves, and
+/// the hand-overs that bring them to it. The runs below take 33 ticks at
+/// most.
+const GATHERED_TICKS: u64 = 75;
+
+/// The node that leads goes down and comes back, and then the node that
+/// took its place goes down for good: the shards have leaders on both of
+/// the nodes that are left, or none, and one of the two was away a
+/// moment ago and may be behind. Whenever the second node goes down, the
+/// two that run bring every shard to one of them within a bound.
+#[test]
+fn two_nodes_of_three_gather_the_shards_after_the_leaders_went_down() {
+    let shards = 2;
+    let mut longest = 0;
+    for seed in 0..40 {
+        let config = ShardNodeConfig {
+            shards,
+            ..ShardNodeConfig::default()
+        };
+        let mut world: World<ShardNode> = World::new(seed, quiet(seed, 3, config));
+        world.run_for(8 * SECOND).unwrap();
+        let first = serving(&world, shards).unwrap_or_else(|| panic!("seed {seed}: no leader"));
+        world.crash(first, Crash::Process);
+        // Long enough for the others to elect, or not: the second node
+        // goes down while the shards are led, in the middle of the
+        // elections, or while they are handed over.
+        let away = (seed % 8) * SECOND / 2;
+        world.run_for(away).unwrap();
+        world.restart(first).unwrap();
+        let back = (seed / 8) * SECOND / 2;
+        world.run_for(back).unwrap();
+        // The node that leads the first shard now, or else the one next
+        // to the node that came back.
+        let second = (0..3)
+            .filter(|&node| node != first)
+            .max_by_key(|&node| world.node(node).unwrap().shards_led())
+            .unwrap();
+        world.crash(second, Crash::Process);
+
+        let context = format!("seed {seed}: node {first} away for {away}, back for {back}");
+        let ticks = ticks_until_served(&mut world, shards, GATHERED_TICKS)
+            .unwrap_or_else(|| panic!("{context}: nobody serves after {GATHERED_TICKS} ticks"));
+        longest = longest.max(ticks);
+        // And it stays so.
+        world.run_for(5 * SECOND).unwrap();
+        assert!(serving(&world, shards).is_some(), "{context}");
+        world.restart(second).unwrap();
+        let tally = finish(&mut world).unwrap_or_else(|violation| panic!("{context}: {violation}"));
+        assert!(tally.done > 0, "{context}: {tally:?}");
+    }
+    println!("gathered within {longest} ticks at most");
+}
+
 #[test]
 fn a_member_that_does_not_lead_refuses_and_names_no_effect() {
     let mut world: World<ShardNode> = World::new(3, Config::new(3, node(Fault::None)));

@@ -116,9 +116,12 @@ pub enum MemberError {
     IdUsed {
         /// The id.
         id: u64,
-        /// The lowest id that can be added.
-        lowest_free: u64,
+        /// The highest id the table has held.
+        highest: u64,
     },
+    /// The id to add is the highest there is: after it no node could be
+    /// added, since an id is above every id before it.
+    IdTooHigh(u64),
     /// The address to add is that of a member.
     AddressUsed {
         /// That member.
@@ -141,10 +144,21 @@ impl std::fmt::Display for MemberError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoId => write!(f, "0 is not the id of a node"),
-            Self::IdUsed { id, lowest_free } => write!(
+            Self::IdUsed { id, highest } => {
+                write!(
+                    f,
+                    "node id {id} is not above the highest id this cluster has had ({highest}); \
+                     ids are never reused. "
+                )?;
+                match lowest_free(*highest) {
+                    Some(free) => write!(f, "The lowest free id is {free}"),
+                    None => write!(f, "No id is free"),
+                }
+            }
+            Self::IdTooHigh(id) => write!(
                 f,
-                "node id {id} has been used in this cluster; ids are never reused. The lowest \
-                 free id is {lowest_free}"
+                "node id {id} is the highest id there is, and would leave none for a node \
+                 after it"
             ),
             Self::AddressUsed { by } => write!(f, "the address is that of node {by}"),
             Self::AddressTooLong(len) => write!(
@@ -160,6 +174,13 @@ impl std::fmt::Display for MemberError {
 }
 
 impl std::error::Error for MemberError {}
+
+/// The lowest id that can be added to a table whose highest id is
+/// `highest`: the one above it, unless that is the last id there is, which
+/// no table takes.
+pub fn lowest_free(highest: u64) -> Option<u64> {
+    highest.checked_add(1).filter(|free| *free != u64::MAX)
+}
 
 /// What a node is to a table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,8 +350,11 @@ impl MemberTable {
                 if *id <= self.highest_id {
                     return Err(MemberError::IdUsed {
                         id: *id,
-                        lowest_free: self.highest_id + 1,
+                        highest: self.highest_id,
                     });
+                }
+                if *id == u64::MAX {
+                    return Err(MemberError::IdTooHigh(*id));
                 }
                 if address.len() > MAX_ADDRESS_LEN {
                     return Err(MemberError::AddressTooLong(address.len()));

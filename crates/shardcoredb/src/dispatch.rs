@@ -373,6 +373,10 @@ struct Saving {
 const CROSS_SHARD: &str = "CROSSSLOT Keys in request don't hash to the same shard; give them \
      the same hash tag, as in {user1}:a and {user1}:b";
 
+/// The reply to `MEMBER` on a server that is not a node of a cluster.
+const NO_MEMBERS: &str = "ERR MEMBER is about the members of a cluster, and this server is not a \
+     node of one: it runs without replication";
+
 /// The commands that are about the server as a whole, not about a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServerCommand {
@@ -382,6 +386,9 @@ enum ServerCommand {
     Bgsave,
     Save,
     Lastsave,
+    /// The members of the cluster; see the child module
+    /// `replicated::members`.
+    Member,
 }
 
 impl ServerCommand {
@@ -399,6 +406,8 @@ impl ServerCommand {
             Self::Save
         } else if is("LASTSAVE") {
             Self::Lastsave
+        } else if is("MEMBER") {
+            Self::Member
         } else {
             return None;
         })
@@ -459,6 +468,12 @@ enum OpKind {
     /// Remove this thread's copy of a hot key; the bytes are the key.
     /// Acknowledged like [`HotSet`](Self::HotSet).
     HotDrop,
+    /// A `MEMBER` command that changes the members of the cluster, as the
+    /// request bytes received from the client, for the thread of the first
+    /// shard. The result is its encoded reply, when the change is made.
+    // Only a replicated shard sends one.
+    #[cfg_attr(not(feature = "replication"), allow(dead_code))]
+    Member,
 }
 
 /// A command whose keys are split by shard.
@@ -1379,6 +1394,7 @@ impl<S: ServerStore> Dispatcher<S> {
             },
             ServerCommand::Save if args == 1 => self.save(conn, queue, true),
             ServerCommand::Save => command::wrong_arity(queue.local(), "save"),
+            ServerCommand::Member => encode::error(queue.local(), NO_MEMBERS),
         }
     }
 
@@ -1625,7 +1641,7 @@ impl<S: ServerStore> Dispatcher<S> {
                     // its keys are read one after another anyway.
                     OpKind::Keys(_) | OpKind::Stats | OpKind::Snapshot => None,
                     // Copies of hot keys of another shard: nothing to load.
-                    OpKind::HotSet | OpKind::HotDrop => None,
+                    OpKind::HotSet | OpKind::HotDrop | OpKind::Member => None,
                 };
                 if let Some(key) = key {
                     keys[n] = key;
@@ -1716,6 +1732,11 @@ impl<S: ServerStore> Dispatcher<S> {
                     }
                     self.outgoing[from].push_ack(op.ticket.slot);
                     continue;
+                }
+                OpKind::Member => {
+                    debug_assert!(false, "only a replicated shard is sent one");
+                    encode::error(&mut self.outgoing[from].data, NO_MEMBERS);
+                    Outcome::Bytes(start..self.outgoing[from].data.len())
                 }
             };
             self.outgoing[from].replies.push(Reply {

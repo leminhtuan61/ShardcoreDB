@@ -2,8 +2,8 @@
 
 # Static checks and the test program's own tests: the checker, the network
 # between the nodes of a cluster, and cluster runs against a stand-in for a
-# replicated server. Needs Go only, runs on any host, and takes about two
-# and a half minutes.
+# replicated server whose members can change. Needs Go only, runs on any
+# host, and takes about four minutes.
 test:
 	test -z "$$(gofmt -l .)"
 	go vet ./...
