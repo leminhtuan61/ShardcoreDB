@@ -311,6 +311,10 @@ SHARDCOREDB_BASE_COMMIT=""
 # shardcoredb-features: the checkout built with these cargo features (comma
 # separated), next to the default build of the `shardcoredb` target.
 export SHARDCOREDB_FEATURES="${SHARDCOREDB_FEATURES:-}"
+case " $TARGETS " in
+  *" shardcoredb-features "*)
+    [ -n "$SHARDCOREDB_FEATURES" ] || die "the target shardcoredb-features needs SHARDCOREDB_FEATURES, the cargo features to build with (e.g. replication)" ;;
+esac
 export KEVY_THREADS="${KEVY_THREADS:-$SERVER_NCPU}"
 export VALKEY_MAXCLIENTS="${VALKEY_MAXCLIENTS:-10000}"
 VALKEY_CLUSTER_CPUS="$(cpuset_list "$SERVER_CPUS")"   # one node per CPU
@@ -465,10 +469,6 @@ conns_of() {
 }
 
 for target in $TARGETS; do port_of "$target" >/dev/null; done
-case " $TARGETS " in
-  *" shardcoredb-features "*)
-    [ -n "$SHARDCOREDB_FEATURES" ] || die "the target shardcoredb-features needs SHARDCOREDB_FEATURES, the cargo features to build with (e.g. replication)" ;;
-esac
 
 cleanup() {
   sdocker rm -f scbench-perf scbench-sampler >/dev/null 2>&1 || true

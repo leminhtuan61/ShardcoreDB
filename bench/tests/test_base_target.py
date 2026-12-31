@@ -172,12 +172,11 @@ class FeaturesTargetTest(unittest.TestCase):
         self.assertIn("    shardcoredb|shardcoredb-base|shardcoredb-features)\n      sum=", run)
 
     def test_run_sh_refuses_the_target_without_features(self):
-        with tempfile.TemporaryDirectory() as out:
-            env = {"PATH": os.environ["PATH"], "TARGETS": "shardcoredb-features", "TESTS": "get"}
-            result = subprocess.run(
-                [str(BENCH / "run.sh")], env={**env, "RESULTS_DIR": out},
-                capture_output=True, text=True, check=False,
-            )  # fmt: skip
+        # Before anything is written: no results directory is left behind.
+        run_id = "test-features-refused"
+        env = {"PATH": os.environ["PATH"], "TARGETS": "shardcoredb-features", "TESTS": "get", "RUN_ID": run_id}
+        result = subprocess.run([str(BENCH / "run.sh")], env=env, capture_output=True, text=True, check=False)
+        self.assertFalse((BENCH / "results" / run_id).exists())
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("needs SHARDCOREDB_FEATURES", result.stderr)
 
