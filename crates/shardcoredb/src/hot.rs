@@ -181,7 +181,7 @@ impl Hasher for Identity {
     }
 }
 
-type ByHash<V> = HashMap<u64, V, BuildHasherDefault<Identity>>;
+pub(crate) type ByHash<V> = HashMap<u64, V, BuildHasherDefault<Identity>>;
 
 /// A key this shard has copied out.
 #[derive(Debug)]
@@ -212,6 +212,10 @@ pub enum Held {
         ticket: crate::dispatch::Ticket,
         body: HeldBody,
     },
+    /// Not a reply: the reservation of an ordered command (its age, which
+    /// names it, and attempt) that writes keys of the round. It is
+    /// accepted when no thread has a copy of them any more.
+    Reserved { age: u64, attempt: u32 },
 }
 
 /// A held reply, or the part of one shard of a multi-key reply.
@@ -223,6 +227,18 @@ pub enum HeldBody {
     Count { found: u32, keys: u32 },
     /// The part of an `MSET`: empty `error` if its `keys` pairs were stored.
     Status { error: Vec<u8>, keys: u32 },
+    /// Elements of an `MGET`, with the positions of their keys.
+    Elements(Vec<u8>),
+    /// The error reply of a command that was not carried out, standing for
+    /// `keys` results.
+    Failed { error: Vec<u8>, keys: u32 },
+    /// The figures of a shard.
+    Stats(Box<crate::info::ShardStats>),
+    /// Not a reply: bytes that are no longer counted for the connection;
+    /// see [`crate::replies::Body::Uncharge`].
+    Uncharge(usize),
+    /// See [`crate::replies::Body::Decided`].
+    Decided,
 }
 
 #[derive(Debug, Default)]

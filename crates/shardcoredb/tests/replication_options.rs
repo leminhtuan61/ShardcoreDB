@@ -248,6 +248,15 @@ Options:
         );
     }
 
+    #[test]
+    fn multi_key_is_atomic_or_split() {
+        refused_as_usage(
+            &run(&["--multi-key", "both"]),
+            &["invalid value 'both' for --multi-key"],
+        );
+        refused_as_usage(&run(&["--multi-key"]), &["--multi-key needs a value"]);
+    }
+
     /// The port for clients can still be in use when a server is started
     /// right after another one has ended on it, for the kernel lets go of
     /// it a moment after the process. The start waits for that and says
@@ -412,6 +421,13 @@ Options:
             &[
                 "--hot-keys on cannot be used with --peers",
                 "hot keys are not available with replication",
+            ],
+        );
+        refused_as_usage(
+            &node(&dir, &["--multi-key", "atomic"]),
+            &[
+                "--multi-key atomic cannot be used with --peers",
+                "not atomic with replication",
             ],
         );
         assert!(!dir.data().exists(), "nothing was written");

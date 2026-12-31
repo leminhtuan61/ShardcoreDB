@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::dispatch::Batch;
+use crate::dispatch::{Batch, MultiKey};
 use crate::info::ServerState;
 use crate::persist::SnapshotDir;
 use crate::replies::OutputLimits;
@@ -103,11 +103,21 @@ pub struct Config {
     /// Copy the keys that are read far more than others to every thread
     /// (see [`crate::hot`]).
     pub hot_keys: bool,
+    /// What the server does with a command on keys of several shards
+    /// (`--multi-key`). `None`: [`MultiKey::DEFAULT`] if it stands alone,
+    /// [`MultiKey::Split`] if it replicates, which cannot order commands
+    /// across shards and refuses [`MultiKey::Atomic`].
+    pub multi_key: Option<MultiKey>,
     /// How the server replicates its shards (`--peers` and the options
     /// that go with it). `None`: it stands alone. A replicated server has
     /// no snapshot directory and no hot keys.
     pub replication: Option<crate::cluster::Settings>,
 }
+
+/// Why a replicated server is not started with `--multi-key atomic`.
+pub const NO_ATOMIC_MULTI_KEY: &str = "commands on keys of several shards are not atomic with \
+     replication: every shard carries out its part through its own log. Leave --multi-key out or \
+     give it as split";
 
 /// The smallest share of [`Config::max_memory`] a shard can work with.
 pub const MIN_MEMORY_PER_THREAD: usize = shardcoredb_storage::Engine::MIN_MEMORY_LIMIT;
@@ -129,6 +139,7 @@ impl Default for Config {
             max_memory: 0,
             max_memory_policy: shardcoredb_storage::EvictionPolicy::NoEviction,
             hot_keys: true,
+            multi_key: None,
             replication: None,
         }
     }
@@ -343,6 +354,9 @@ impl Server {
             if config.hot_keys {
                 return Err(StartError::InvalidConfig(crate::cluster::NO_HOT_KEYS));
             }
+            if config.multi_key == Some(MultiKey::Atomic) {
+                return Err(StartError::InvalidConfig(NO_ATOMIC_MULTI_KEY));
+            }
             if let Some(warning) = replication.warning() {
                 eprintln!("shardcoredb: {warning}");
             }
@@ -506,7 +520,12 @@ impl Server {
                 .map(|manifest| (manifest.generation, manifest.shards())),
         )
         .with_max_memory(config.max_memory as u64)
-        .with_max_memory_policy(config.max_memory_policy);
+        .with_max_memory_policy(config.max_memory_policy)
+        .with_multi_key(config.multi_key.unwrap_or(if config.replication.is_some() {
+            MultiKey::Split
+        } else {
+            MultiKey::DEFAULT
+        }));
         if config.replication.is_some() {
             // Every shard keeps its own snapshots, in the data directory.
             state = state.with_shard_snapshots(threads);

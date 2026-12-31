@@ -14,7 +14,8 @@
 //! data directory of its own, which is removed with the [`Server`]. A test
 //! then runs against a server that keeps every shard in a log and answers
 //! commands on keys through it. Tests that start the server with an option
-//! a replicated server refuses (`--snapshot-dir`, `--hot-keys on`), or with
+//! a replicated server refuses (`--snapshot-dir`, `--hot-keys on`,
+//! `--multi-key atomic`), or with
 //! `--max-memory`, whose tests count what a server that stands alone
 //! stores, get that server, as without the variable, and a test whose subject does not exist on a replicated node
 //! asks [`replicated`] and returns. [`Server::start_node`] starts a
@@ -40,6 +41,16 @@ pub const IO_TIMEOUT: Duration = Duration::from_secs(20);
 pub fn replicated() -> bool {
     cfg!(feature = "replication")
         && std::env::var("SHARDCOREDB_TEST_REPLICATED").is_ok_and(|value| value == "1")
+}
+
+/// `true` if the server of this run splits commands on keys of several
+/// shards instead of ordering them: a replicated node always does, and a
+/// server that stands alone does if `SHARDCOREDB_TEST_MULTI_KEY=split` is in
+/// the environment, with which [`Server::start`] starts it with
+/// `--multi-key split`. A test that itself gives `--multi-key` gets what it
+/// asks for.
+pub fn splits_multi_key() -> bool {
+    replicated() || std::env::var("SHARDCOREDB_TEST_MULTI_KEY").is_ok_and(|value| value == "split")
 }
 
 /// A directory of its own for one server or test, removed when dropped.
@@ -178,8 +189,17 @@ impl Server {
             args.iter()
                 .any(|arg| ["--snapshot-dir", "--max-memory", "--peers"].contains(arg))
                 || args.windows(2).any(|pair| pair == ["--hot-keys", "on"])
+                || args
+                    .windows(2)
+                    .any(|pair| pair == ["--multi-key", "atomic"])
         };
         if !replicated() || alone(extra_args) {
+            // See `splits_multi_key`.
+            if splits_multi_key() && !extra_args.contains(&"--multi-key") {
+                let mut args = extra_args.to_vec();
+                args.extend_from_slice(&["--multi-key", "split"]);
+                return Self::try_spawn(&args, log, None, &[]);
+            }
             return Self::try_spawn(extra_args, log, None, &[]);
         }
         let data_dir = TempDir::new("node");

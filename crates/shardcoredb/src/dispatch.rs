@@ -48,16 +48,21 @@
 //! connection sends for one key take effect in the order it sent them, and
 //! each connection gets its replies in request order (see [`ReplyQueue`]).
 //!
-//! There is no ordering between shards, so **a multi-key command is not
-//! atomic across shards**: each shard handles its keys when the operation
-//! reaches it, each at its own time. Other connections can observe an
-//! `MGET`, `MSET`, `DEL` or `EXISTS` half done (some keys deleted and others
-//! not yet, or values read at different moments), and a key that expires
-//! while the command is under way may count for one shard's part and not for
-//! another's. **Within one shard a command is atomic**: the keys of that
-//! shard travel in one operation, which its thread executes from start to
-//! end without anything in between. Keys that share a hash tag are on one
-//! shard, so a command on such keys alone is atomic as a whole.
+//! **Within one shard a command is atomic**: the keys of that shard travel
+//! in one operation, which its thread executes from start to end without
+//! anything in between. Keys that share a hash tag are on one shard, so a
+//! command on such keys alone is atomic as a whole.
+//!
+//! There is no ordering between shards as such. A multi-key command on
+//! keys of several shards (`MGET`, `MSET`, `DEL`, `EXISTS`, `MSETNX`) is
+//! made **atomic across shards** by reserving its keys on every shard
+//! before it is carried out on any; see the child module `ordered`. Other
+//! connections see all of it or nothing of it, and a single-key command
+//! waits for a key that is held for one. A server started with
+//! `--multi-key split` ([`MultiKey::Split`]) does none of this, and
+//! neither does a replicated shard: there each shard handles its keys
+//! when the operation reaches it, a command across shards can be observed
+//! half done, and `MSETNX` on keys of several shards is refused.
 //!
 //! # Snapshots
 //!
@@ -84,6 +89,18 @@
 //! contains the effects of exactly those dispatched before the `BGSAVE`**,
 //! whatever shard their keys are on. Writes received by other threads at
 //! about that time may or may not be included, shard by shard.
+//!
+//! Ordered commands change this. `BGSAVE` is handled when the commands its
+//! connection sent before it have been answered
+//! ([`ReplyQueue::wait_for_replies`]), and a shard that holds keys for a
+//! write it has accepted starts its snapshot when those writes have run or
+//! been let go ([`Dispatcher::look`]), because such a write may have been
+//! answered already. So a snapshot contains every multi-shard write that
+//! had been answered when the `BGSAVE` arrived or that its connection sent
+//! before it; an ordered command of another connection that was not decided
+//! then can be in for one shard and out for another; and a shard that
+//! waited can contain commands it received during the wait. `DBSIZE` and
+//! `INFO` follow the same two rules.
 //!
 //! # Replicated shards
 //!
@@ -117,8 +134,12 @@ use crate::info::{ServerState, ShardStats, StatsReply};
 use crate::replies::{Body, Elements, ReplyQueue};
 use crate::snapshot::ShardFile;
 
+mod ordered;
 #[cfg(feature = "replication")]
 pub mod replicated;
+
+pub use ordered::OrderedStats;
+use ordered::{Look, Ordered, Plain, Step, What};
 
 /// Seed of the hash that assigns keys to shards.
 ///
@@ -427,7 +448,8 @@ struct Saving {
     waiters: Vec<Ticket>,
 }
 
-/// The reply to an `MSETNX` whose keys are on more than one shard.
+/// The reply to an `MSETNX` whose keys are on more than one shard, of a
+/// server that does not order commands across shards ([`MultiKey::Split`]).
 const CROSS_SHARD: &str = "CROSSSLOT Keys in request don't hash to the same shard; give them \
      the same hash tag, as in {user1}:a and {user1}:b";
 
@@ -535,6 +557,53 @@ enum OpKind {
     // Only a replicated shard sends one.
     #[cfg_attr(not(feature = "replication"), allow(dead_code))]
     Member,
+    /// A message of a command that is ordered across shards (see the
+    /// child module `ordered`); the bytes are its fields. Its results
+    /// travel as messages of this kind too, not as replies.
+    Ordered(Step),
+}
+
+/// What the server does with a command on keys of several shards
+/// (`--multi-key`). Fixed when the server starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiKey {
+    /// `MGET`, `MSET`, `DEL`, `EXISTS` and `MSETNX` on keys of several
+    /// shards are ordered across them, so that other clients see each
+    /// whole or not at all; see the child module `ordered`.
+    Atomic,
+    /// They are split by shard and each shard does its part at its own
+    /// time; `MSETNX` on keys of several shards is refused. The only
+    /// behaviour of a replicated server.
+    Split,
+}
+
+impl MultiKey {
+    /// What a server without replication does unless it is told otherwise.
+    /// This is the one place that says so.
+    pub const DEFAULT: Self = Self::Atomic;
+
+    /// The value of the option `--multi-key`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "atomic" => Some(Self::Atomic),
+            "split" => Some(Self::Split),
+            _ => None,
+        }
+    }
+
+    /// As [`parse`](Self::parse) reads it and `INFO` shows it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Atomic => "atomic",
+            Self::Split => "split",
+        }
+    }
+}
+
+impl Default for MultiKey {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 /// A command whose keys are split by shard.
@@ -785,8 +854,18 @@ pub struct Dispatcher<S> {
     hot: Option<HotKeys>,
     /// Scratch space for a reply that is held back.
     held_reply: Vec<u8>,
-    /// Replies released by completed hot-key rounds.
+    /// Replies released by completed hot-key rounds, and those of ordered
+    /// commands, until they are delivered ([`receive`](Self::receive)).
     released: Vec<Held>,
+    /// Commands on keys of several shards are ordered across them
+    /// ([`MultiKey::Atomic`]).
+    atomic: bool,
+    /// Not 0 while this thread coordinates an ordered command or its
+    /// shard has a reservation: the one thing every other command tests.
+    /// Always 0 if `atomic` is not set.
+    busy: usize,
+    /// The commands ordered across shards; see the child module `ordered`.
+    ordered: Box<Ordered>,
     /// The shard's member of its replication group and what waits for it,
     /// if the shard is replicated.
     #[cfg(feature = "replication")]
@@ -805,10 +884,21 @@ impl<S: ServerStore> Dispatcher<S> {
         Self::with_state(id, shards, store, state)
     }
 
+    /// Changes what this thread does with commands on keys of several
+    /// shards, which [`with_state`](Self::with_state) took from the state
+    /// of the server. Every thread of a server is given the same, before
+    /// any of them has dispatched a command.
+    pub fn set_multi_key(&mut self, multi_key: MultiKey) {
+        debug_assert!(self.ordered_idle(), "commands are under way");
+        self.atomic = multi_key == MultiKey::Atomic;
+    }
+
     /// Like [`new`](Self::new), for a thread of a server whose threads share
-    /// `state`.
+    /// `state`, which also says what the server does with commands on keys
+    /// of several shards ([`ServerState::multi_key`]).
     pub fn with_state(id: usize, shards: usize, store: S, state: Arc<ServerState>) -> Self {
         assert!(id < shards, "thread {id} out of {shards}");
+        let atomic = state.multi_key() == MultiKey::Atomic;
         Self {
             id,
             shards,
@@ -825,6 +915,9 @@ impl<S: ServerStore> Dispatcher<S> {
             hot: (shards > 1).then(|| HotKeys::new(HotConfig::default(), shards)),
             held_reply: Vec::new(),
             released: Vec::new(),
+            atomic,
+            busy: 0,
+            ordered: Box::default(),
             #[cfg(feature = "replication")]
             replicated: None,
         }
@@ -943,6 +1036,9 @@ impl<S: ServerStore> Dispatcher<S> {
                 None => (Command::Ping, Routing::Anywhere),
             },
         };
+        if self.busy != 0 && self.dispatch_busy(conn, queue, command, routing, request, raw) {
+            return;
+        }
         match routing {
             // Includes arity errors and unknown commands.
             Routing::Anywhere => self.engine.execute(request, queue.local()),
@@ -970,7 +1066,11 @@ impl<S: ServerStore> Dispatcher<S> {
                 let mut keys = request.args().skip(1).step_by(2);
                 let shard = shard_of(keys.next().unwrap_or_default(), self.shards);
                 if !keys.all(|key| shard_of(key, self.shards) == shard) {
-                    encode::error(queue.local(), CROSS_SHARD);
+                    if self.atomic {
+                        self.start_ordered(conn, queue, request, What::Msetnx);
+                    } else {
+                        encode::error(queue.local(), CROSS_SHARD);
+                    }
                 } else if shard == self.id {
                     self.execute_here(conn, queue, request, command, None);
                 } else {
@@ -1188,6 +1288,7 @@ impl<S: ServerStore> Dispatcher<S> {
         let mut released = std::mem::take(&mut self.released);
         for held in released.drain(..) {
             match held {
+                Held::Reserved { age, attempt } => self.copies_taken_back(age, attempt),
                 Held::Local { ticket, body } => match body {
                     HeldBody::Bytes(bytes) => {
                         deliver(ticket, Body::Bytes(&bytes));
@@ -1203,7 +1304,24 @@ impl<S: ServerStore> Dispatcher<S> {
                             },
                         );
                     }
+                    HeldBody::Elements(elements) => deliver(ticket, Body::Elements(&elements)),
+                    HeldBody::Failed { error, keys } => {
+                        deliver(
+                            ticket,
+                            Body::Failed {
+                                error: &error,
+                                keys,
+                            },
+                        );
+                    }
+                    HeldBody::Stats(stats) => deliver(ticket, Body::Stats(*stats)),
+                    HeldBody::Uncharge(bytes) => deliver(ticket, Body::Uncharge(bytes)),
+                    HeldBody::Decided => deliver(ticket, Body::Decided),
                 },
+                Held::Remote {
+                    body: HeldBody::Uncharge(_) | HeldBody::Decided,
+                    ..
+                } => debug_assert!(false, "only a connection of this thread is charged"),
                 Held::Remote { to, ticket, body } => {
                     let back = &mut self.outgoing[to];
                     let start = back.data.len();
@@ -1221,12 +1339,42 @@ impl<S: ServerStore> Dispatcher<S> {
                                 keys,
                             }
                         }
+                        HeldBody::Elements(elements) => {
+                            back.data.extend_from_slice(&elements);
+                            Outcome::Elements(start..back.data.len())
+                        }
+                        HeldBody::Failed { error, keys } => {
+                            back.data.extend_from_slice(&error);
+                            Outcome::Failed {
+                                error: start..back.data.len(),
+                                keys,
+                            }
+                        }
+                        HeldBody::Stats(stats) => Outcome::Stats(stats),
+                        HeldBody::Uncharge(_) | HeldBody::Decided => continue,
                     };
                     back.replies.push(Reply { ticket, outcome });
                 }
             }
         }
-        self.released = released;
+        // What was released meanwhile is delivered by the caller's next
+        // round; the emptied list is kept for its memory otherwise.
+        if self.released.is_empty() {
+            self.released = released;
+        }
+    }
+
+    /// Delivers what completed hot-key rounds and ordered commands have
+    /// released, and handles the messages this thread sent itself, until
+    /// neither is left.
+    fn release_all(&mut self, deliver: &mut impl FnMut(Ticket, Body<'_>)) {
+        loop {
+            self.run_local(deliver);
+            if self.released.is_empty() {
+                return;
+            }
+            self.release(deliver);
+        }
     }
 
     /// Starts loading, for the keys among `keys` that belong to this
@@ -1261,12 +1409,15 @@ impl<S: ServerStore> Dispatcher<S> {
     /// shard that owns some of the keys gets one operation with all of them.
     /// The reply is put together from one part per shard.
     ///
-    /// The command is **not atomic across shards**: each shard handles its
-    /// keys at its own time, in between whatever else it is doing. Other
-    /// connections can see some keys of a `DEL` gone and others still there,
-    /// and an `MGET` or `EXISTS` can combine states of different moments.
-    /// It is atomic within each shard, and when all keys belong to this
-    /// thread's shard the command is executed in one go.
+    /// When all keys belong to one shard the command is one operation,
+    /// executed in one go. With keys on several shards it is handed to
+    /// [`start_ordered`](Self::start_ordered), which makes it atomic across
+    /// them. A server that splits such commands ([`MultiKey::Split`]), as a
+    /// replicated one always does, splits it as described here, and it is
+    /// then **not atomic across shards**: each shard handles its keys at its own
+    /// time, other connections can see some keys of a `DEL` gone and others
+    /// still there, and an `MGET` or `EXISTS` can combine states of
+    /// different moments.
     fn each_key(
         &mut self,
         conn: u32,
@@ -1282,6 +1433,12 @@ impl<S: ServerStore> Dispatcher<S> {
             let shard = shard_of(key, self.shards);
             all_local &= shard == self.id;
             self.owners.push(shard as u32);
+        }
+        // Keys of more than one shard: the command is ordered, so that it
+        // is seen whole, unless the server splits such commands. On keys
+        // of one shard it is one operation.
+        if self.atomic && self.owners.iter().any(|&owner| owner != self.owners[0]) {
+            return self.start_ordered(conn, queue, request, What::of(multi));
         }
         let writes_copies = matches!(multi, Multi::Del | Multi::Mset)
             && self.hot.as_ref().is_some_and(HotKeys::has_replicated);
@@ -1478,6 +1635,23 @@ impl<S: ServerStore> Dispatcher<S> {
         request: Request<'_, '_>,
     ) {
         let args = request.len();
+        // These look at all shards and name no key that would keep them in
+        // order with the other commands of the connection: they wait for
+        // the replies to those before them. Without ordered commands that
+        // is not needed, since everything sent before them has then been
+        // carried out when they reach a shard.
+        if self.atomic
+            && queue.outstanding() > 0
+            && matches!(
+                command,
+                ServerCommand::Dbsize
+                    | ServerCommand::Info
+                    | ServerCommand::Bgsave
+                    | ServerCommand::Save
+            )
+        {
+            return queue.wait_for_replies(true);
+        }
         match command {
             ServerCommand::Debug => self.debug(queue.local(), request),
             ServerCommand::Dbsize if args == 1 => self.gather(conn, queue, StatsReply::Dbsize),
@@ -1519,11 +1693,21 @@ impl<S: ServerStore> Dispatcher<S> {
         }
         let slot = queue.stats(self.shards, reply);
         for shard in 0..self.shards {
-            if shard == self.id {
+            let ticket = Ticket { conn, slot };
+            if shard != self.id {
+                self.send(shard, OpKind::Stats, ticket, &[]);
+            } else if self.busy == 0 {
                 queue.complete(slot, Body::Stats(own));
             } else {
-                self.send(shard, OpKind::Stats, Ticket { conn, slot }, &[]);
+                let from = self.id;
+                self.look(Look::Stats { from, ticket });
+                self.release_all(&mut |ticket, body| queue.complete(ticket.slot, body));
             }
+        }
+        if self.atomic {
+            // A shard may have to wait for a write another client has the
+            // reply to, and must not count what this connection sends next.
+            queue.wait_for_replies(false);
         }
     }
 
@@ -1570,7 +1754,7 @@ impl<S: ServerStore> Dispatcher<S> {
             self.outgoing[shard].push_op(OpKind::Snapshot, ticket, &generation.to_le_bytes());
         }
         self.coordinator = self.id;
-        self.engine.store_mut().begin_snapshot(generation, now_ms);
+        self.look(Look::Snapshot(generation));
     }
 
     /// Reports that the snapshot file of this thread's shard has been
@@ -1716,7 +1900,7 @@ impl<S: ServerStore> Dispatcher<S> {
         }
         self.awaiting = self.awaiting.saturating_sub(results);
         if !self.released.is_empty() {
-            self.release(&mut deliver);
+            self.release_all(&mut deliver);
         }
         for outcome in batch.saved.drain(..) {
             self.record(from, outcome);
@@ -1732,14 +1916,23 @@ impl<S: ServerStore> Dispatcher<S> {
             }
         }
         for chunk in batch.ops.chunks(PREFETCH_BATCH) {
-            self.receive_ops(from, chunk, &batch.data);
+            self.receive_ops(from, chunk, &batch.data, &mut deliver);
         }
         batch.clear();
+        // The replies of ordered commands decided by this batch, and of
+        // the commands that waited for the keys they let go.
+        self.release_all(&mut deliver);
     }
 
     /// Executes operations received from thread `from`, after starting to
     /// load what they will read (see [`prefetch`](Self::prefetch)).
-    fn receive_ops(&mut self, from: usize, ops: &[Op], data: &[u8]) {
+    fn receive_ops(
+        &mut self,
+        from: usize,
+        ops: &[Op],
+        data: &[u8],
+        deliver: &mut impl FnMut(Ticket, Body<'_>),
+    ) {
         if ops.len() > 1 {
             let mut keys: [&[u8]; PREFETCH_BATCH] = [&[]; PREFETCH_BATCH];
             let mut n = 0;
@@ -1755,6 +1948,7 @@ impl<S: ServerStore> Dispatcher<S> {
                     OpKind::Keys(_) | OpKind::Stats | OpKind::Snapshot => None,
                     // Copies of hot keys of another shard: nothing to load.
                     OpKind::HotSet | OpKind::HotDrop | OpKind::Member => None,
+                    OpKind::Ordered(_) => None,
                 };
                 if let Some(key) = key {
                     keys[n] = key;
@@ -1767,8 +1961,25 @@ impl<S: ServerStore> Dispatcher<S> {
         let mut parser = std::mem::take(&mut self.parser);
         for op in ops {
             let bytes = &data[op.bytes.clone()];
+            if self.busy != 0 {
+                let plain = match op.kind {
+                    OpKind::Command => Some(Plain::Command),
+                    OpKind::Keys(multi) => Some(Plain::Keys(multi)),
+                    _ => None,
+                };
+                if let Some(plain) = plain
+                    && self.receive_busy(from, op.ticket, plain, bytes)
+                {
+                    continue;
+                }
+            }
             let start = self.outgoing[from].data.len();
             let outcome = match op.kind {
+                OpKind::Ordered(step) => {
+                    self.ordered_step(from, step, op.ticket, bytes, deliver);
+                    self.run_local(deliver);
+                    continue;
+                }
                 OpKind::Command => {
                     match parser.parse(bytes) {
                         Ok(Parsed::Request(request)) => {
@@ -1784,52 +1995,20 @@ impl<S: ServerStore> Dispatcher<S> {
                     Outcome::Bytes(start..self.outgoing[from].data.len())
                 }
                 OpKind::Keys(multi) => {
-                    let copied = match multi {
-                        Multi::Del | Multi::Mset
-                            if self.hot.as_ref().is_some_and(HotKeys::has_replicated) =>
-                        {
-                            self.copied_among(KeyList::keys(multi, bytes))
-                        }
-                        _ => Vec::new(),
-                    };
-                    if copied.is_empty() {
-                        Self::execute_keys(
-                            &mut self.engine,
-                            multi,
-                            bytes,
-                            &mut self.outgoing[from].data,
-                        )
-                    } else {
-                        // The part of this shard waits for the copies.
-                        let mut out = std::mem::take(&mut self.held_reply);
-                        out.clear();
-                        let body =
-                            match Self::execute_keys(&mut self.engine, multi, bytes, &mut out) {
-                                Outcome::Count { found, keys } => HeldBody::Count { found, keys },
-                                Outcome::Status { error, keys } => HeldBody::Status {
-                                    error: out[error].to_vec(),
-                                    keys,
-                                },
-                                _ => unreachable!("only DEL and MSET write"),
-                            };
-                        self.held_reply = out;
-                        let held = Held::Remote {
-                            to: from,
-                            ticket: op.ticket,
-                            body,
-                        };
-                        self.update_copies(&copied, held);
-                        continue;
-                    }
+                    self.execute_keys_for(from, op.ticket, multi, bytes);
+                    continue;
                 }
-                OpKind::Stats => Outcome::Stats(Box::new(self.stats())),
+                OpKind::Stats => {
+                    let ticket = op.ticket;
+                    self.look(Look::Stats { from, ticket });
+                    continue;
+                }
                 OpKind::Snapshot => {
                     let generation = <[u8; 8]>::try_from(bytes).map(u64::from_le_bytes);
                     debug_assert!(generation.is_ok(), "malformed snapshot request");
                     if let Ok(generation) = generation {
                         self.coordinator = from;
-                        let now_ms = self.engine.now_ms();
-                        self.engine.store_mut().begin_snapshot(generation, now_ms);
+                        self.look(Look::Snapshot(generation));
                     }
                     continue;
                 }
@@ -1858,6 +2037,47 @@ impl<S: ServerStore> Dispatcher<S> {
             });
         }
         self.parser = parser;
+    }
+
+    /// Executes the keys of a multi-key command that thread `from` sent,
+    /// all of this shard, and appends the result to the batch bound for
+    /// `from`, unless they include a copied key that is written: then the
+    /// result is held until the copies have it.
+    fn execute_keys_for(&mut self, from: usize, ticket: Ticket, multi: Multi, bytes: &[u8]) {
+        let copied = match multi {
+            Multi::Del | Multi::Mset if self.hot.as_ref().is_some_and(HotKeys::has_replicated) => {
+                self.copied_among(KeyList::keys(multi, bytes))
+            }
+            _ => Vec::new(),
+        };
+        if copied.is_empty() {
+            let outcome = Self::execute_keys(
+                &mut self.engine,
+                multi,
+                bytes,
+                &mut self.outgoing[from].data,
+            );
+            self.outgoing[from].replies.push(Reply { ticket, outcome });
+            return;
+        }
+        // The part of this shard waits for the copies.
+        let mut out = std::mem::take(&mut self.held_reply);
+        out.clear();
+        let body = match Self::execute_keys(&mut self.engine, multi, bytes, &mut out) {
+            Outcome::Count { found, keys } => HeldBody::Count { found, keys },
+            Outcome::Status { error, keys } => HeldBody::Status {
+                error: out[error].to_vec(),
+                keys,
+            },
+            _ => unreachable!("only DEL and MSET write"),
+        };
+        self.held_reply = out;
+        let held = Held::Remote {
+            to: from,
+            ticket,
+            body,
+        };
+        self.update_copies(&copied, held);
     }
 
     /// Executes a command thread `from` sent and appends the reply to the
@@ -1954,6 +2174,30 @@ mod tests {
         assert!(batch.is_empty());
     }
 
+    /// Hands batches around until none is left; every result is for
+    /// `queue`, the one connection of the test.
+    fn hand_around(d: &mut [Dispatcher<HashMapStore>], queue: &mut ReplyQueue) {
+        loop {
+            let mut moved = false;
+            for from in 0..d.len() {
+                for to in 0..d.len() {
+                    if from == to || d[from].outgoing_mut(to).is_empty() {
+                        continue;
+                    }
+                    let mut batch = std::mem::take(d[from].outgoing_mut(to));
+                    d[to].receive(from, &mut batch, |ticket, body| {
+                        assert_eq!(ticket.conn, 7);
+                        queue.complete(ticket.slot, body);
+                    });
+                    moved = true;
+                }
+            }
+            if !moved {
+                return;
+            }
+        }
+    }
+
     fn ready(queue: &mut ReplyQueue) -> String {
         String::from_utf8(std::mem::take(queue.ready_mut())).unwrap()
     }
@@ -1973,7 +2217,7 @@ mod tests {
         } else {
             0
         };
-        assert_eq!(own, 552 + pointer);
+        assert_eq!(own, 576 + pointer);
     }
 
     #[test]
@@ -1982,8 +2226,7 @@ mod tests {
         let mut d0 = Dispatcher::new(0, 2, HashMapStore::new());
         let mut queue = ReplyQueue::new();
         let [far, further] = [keys[1][0].as_bytes(), keys[1][1].as_bytes()];
-        let near = keys[0][0].as_bytes();
-        dispatch(&mut d0, &mut queue, &[b"DEL", far, near, further]);
+        dispatch(&mut d0, &mut queue, &[b"DEL", far, further]);
         dispatch(&mut d0, &mut queue, &[b"GET", far]);
         dispatch(&mut d0, &mut queue, &[b"PING"]);
         assert_eq!(d0.awaiting(), 2);
@@ -2089,7 +2332,7 @@ mod tests {
     }
 
     #[test]
-    fn mget_and_del_are_split_per_key_and_gathered() {
+    fn mget_and_del_across_shards_are_gathered_whole() {
         let keys = keys_by_shard(3);
         let mut d: Vec<_> = (0..3)
             .map(|id| Dispatcher::new(id, 3, HashMapStore::new()))
@@ -2098,32 +2341,24 @@ mod tests {
         let [a, b, c] = [&keys[0][0], &keys[1][0], &keys[2][0]].map(|key| key.as_bytes());
         let missing = keys[2][1].as_bytes();
 
-        let (d0, rest) = d.split_first_mut().unwrap();
-        let (d1, rest) = rest.split_first_mut().unwrap();
-        let d2 = &mut rest[0];
-
         for (key, value) in [(a, &b"1"[..]), (b, b"2"), (c, b"3")] {
-            dispatch(d0, &mut queue, &[b"SET", key, value]);
+            dispatch(&mut d[0], &mut queue, &[b"SET", key, value]);
         }
-        dispatch(d0, &mut queue, &[b"MGET", c, a, missing, b, c]);
-        dispatch(d0, &mut queue, &[b"DEL", b, missing, a, c, b]);
-        dispatch(d0, &mut queue, &[b"MGET", a, b, c]);
+        dispatch(&mut d[0], &mut queue, &[b"MGET", c, a, missing, b, c]);
+        dispatch(&mut d[0], &mut queue, &[b"DEL", b, missing, a, c, b]);
+        dispatch(&mut d[0], &mut queue, &[b"MGET", a, b, c]);
 
-        // The two other shards answer in the "wrong" order.
-        hand_over(d0, d2, &mut queue);
-        hand_over(d2, d0, &mut queue);
-        assert_eq!(ready(&mut queue), "+OK\r\n");
-        hand_over(d0, d1, &mut queue);
-        hand_over(d1, d0, &mut queue);
+        hand_around(&mut d, &mut queue);
         assert_eq!(
             ready(&mut queue),
-            "+OK\r\n+OK\r\n\
+            "+OK\r\n+OK\r\n+OK\r\n\
              *5\r\n$1\r\n3\r\n$1\r\n1\r\n$-1\r\n$1\r\n2\r\n$1\r\n3\r\n\
              :3\r\n\
              *3\r\n$-1\r\n$-1\r\n$-1\r\n"
         );
         assert!(queue.is_settled());
-        assert_eq!(d0.awaiting(), 0);
+        assert_eq!(d[0].awaiting(), 0);
+        assert!(d.iter().all(Dispatcher::ordered_idle));
     }
 
     #[test]
@@ -2155,11 +2390,141 @@ mod tests {
     }
 
     #[test]
-    fn a_multi_key_command_sends_one_operation_per_shard() {
+    fn a_multi_key_command_across_shards_reserves_its_keys_on_each() {
         let keys = keys_by_shard(3);
         let mut d: Vec<_> = (0..3)
             .map(|id| Dispatcher::new(id, 3, HashMapStore::new()))
             .collect();
+        let mut queue = ReplyQueue::new();
+        let [a0, a1, b0, b1, c0, c1] = [
+            &keys[0][0],
+            &keys[0][1],
+            &keys[1][0],
+            &keys[1][1],
+            &keys[2][0],
+            &keys[2][1],
+        ]
+        .map(|key| key.as_bytes());
+
+        dispatch(
+            &mut d[0],
+            &mut queue,
+            &[b"MSET", b0, b"1", a0, b"2", c0, b"3", b1, b"4", a1, b"5"],
+        );
+        dispatch(
+            &mut d[0],
+            &mut queue,
+            &[b"MGET", b1, c1, a0, b0, c0, a1, b0],
+        );
+        dispatch(&mut d[0], &mut queue, &[b"EXISTS", b0, b1, c0, c1, a0]);
+        dispatch(&mut d[0], &mut queue, &[b"DEL", b0, b1, c1, a1]);
+        // Nothing is stored before every shard holds its keys.
+        assert_eq!(d[0].store().len(), 0);
+        // One message per other shard a command has keys on.
+        let reserve = [OpKind::Ordered(Step::Reserve); 4];
+        assert_eq!(kinds(&mut d[0], 1), reserve);
+        assert_eq!(kinds(&mut d[0], 2), reserve);
+        assert_eq!(d[0].awaiting(), 8);
+
+        hand_around(&mut d, &mut queue);
+        assert_eq!(
+            ready(&mut queue),
+            "+OK\r\n\
+             *7\r\n$1\r\n4\r\n$-1\r\n$1\r\n2\r\n$1\r\n1\r\n$1\r\n3\r\n$1\r\n5\r\n$1\r\n1\r\n\
+             :4\r\n:3\r\n"
+        );
+        assert_eq!(
+            (d[0].store().len(), d[1].store().len(), d[2].store().len()),
+            (1, 0, 1)
+        );
+        assert!(queue.is_settled());
+        assert_eq!(d[0].awaiting(), 0);
+        assert!(d.iter().all(Dispatcher::ordered_idle));
+    }
+
+    #[test]
+    fn keys_with_one_hash_tag_need_no_other_shard() {
+        let mut d0 = Dispatcher::new(0, 4, HashMapStore::new());
+        let mut queue = ReplyQueue::new();
+        // A tag of this shard.
+        let tag = (0..)
+            .map(|i| format!("{{t{i}}}"))
+            .find(|tag| shard_of(tag.as_bytes(), 4) == 0)
+            .unwrap();
+        let key = |name: &str| format!("{tag}{name}").into_bytes();
+        let [a, b, c] = [key("a"), key(":b"), key("c")];
+        dispatch(
+            &mut d0,
+            &mut queue,
+            &[b"MSET", &a, b"1", &b, b"2", &c, b"3"],
+        );
+        dispatch(&mut d0, &mut queue, &[b"MSETNX", &a, b"x", &c, b"y"]);
+        dispatch(&mut d0, &mut queue, &[b"MGET", &c, &b, &a]);
+        dispatch(&mut d0, &mut queue, &[b"DEL", &a, &b]);
+        dispatch(&mut d0, &mut queue, &[b"EXISTS", &a, &b, &c]);
+        assert_eq!(d0.awaiting(), 0);
+        assert!((1..4).all(|to| d0.outgoing_mut(to).is_empty()));
+        assert_eq!(
+            ready(&mut queue),
+            "+OK\r\n:0\r\n*3\r\n$1\r\n3\r\n$1\r\n2\r\n$1\r\n1\r\n:2\r\n:1\r\n"
+        );
+    }
+
+    #[test]
+    fn msetnx_stores_all_its_pairs_or_none() {
+        let keys = keys_by_shard(2);
+        let mut d0 = Dispatcher::new(0, 2, HashMapStore::new());
+        let mut d1 = Dispatcher::new(1, 2, HashMapStore::new());
+        let mut queue = ReplyQueue::new();
+        let [a0, a1, b0, b1] =
+            [&keys[0][0], &keys[0][1], &keys[1][0], &keys[1][1]].map(|key| key.as_bytes());
+
+        // Keys of two shards: answered when both hold their key, stored
+        // after that.
+        dispatch(&mut d0, &mut queue, &[b"MSETNX", a0, b"1", b0, b"2"]);
+        assert_eq!(kinds(&mut d0, 1), [OpKind::Ordered(Step::Reserve)]);
+        hand_over(&mut d0, &mut d1, &mut queue);
+        assert_eq!(kinds(&mut d1, 0), [OpKind::Ordered(Step::Accepted)]);
+        hand_over(&mut d1, &mut d0, &mut queue);
+        assert_eq!(ready(&mut queue), ":1\r\n");
+        assert_eq!(kinds(&mut d0, 1), [OpKind::Ordered(Step::Run)]);
+        hand_over(&mut d0, &mut d1, &mut queue);
+        assert_eq!((d0.store().len(), d1.store().len()), (1, 1));
+
+        // One of the keys exists on the other shard: nothing is stored on
+        // this one.
+        dispatch(&mut d0, &mut queue, &[b"MSETNX", a1, b"3", b0, b"4"]);
+        hand_over(&mut d0, &mut d1, &mut queue);
+        hand_over(&mut d1, &mut d0, &mut queue);
+        assert_eq!(ready(&mut queue), ":0\r\n");
+        assert_eq!(kinds(&mut d0, 1), [OpKind::Ordered(Step::Withdraw)]);
+        hand_over(&mut d0, &mut d1, &mut queue);
+        assert_eq!((d0.store().len(), d1.store().len()), (1, 1));
+        assert!(d0.ordered_idle() && d1.ordered_idle());
+
+        // All keys on the other shard: executed there as a whole.
+        dispatch(&mut d0, &mut queue, &[b"MSETNX", b1, b"1"]);
+        dispatch(&mut d0, &mut queue, &[b"MSETNX", b1, b"3", b0, b"4"]);
+        dispatch(&mut d0, &mut queue, &[b"MSETNX", a0, b"5"]);
+        assert_eq!(kinds(&mut d0, 1), [OpKind::Command, OpKind::Command]);
+        hand_over(&mut d0, &mut d1, &mut queue);
+        hand_over(&mut d1, &mut d0, &mut queue);
+        assert_eq!(ready(&mut queue), ":1\r\n:0\r\n:0\r\n");
+        assert_eq!((d0.store().len(), d1.store().len()), (1, 2));
+    }
+
+    /// A dispatcher of a server that splits commands on keys of several
+    /// shards ([`MultiKey::Split`]).
+    fn split(id: usize, shards: usize) -> Dispatcher<HashMapStore> {
+        let mut dispatcher = Dispatcher::new(id, shards, HashMapStore::new());
+        dispatcher.set_multi_key(MultiKey::Split);
+        dispatcher
+    }
+
+    #[test]
+    fn a_multi_key_command_sends_one_operation_per_shard() {
+        let keys = keys_by_shard(3);
+        let mut d: Vec<_> = (0..3).map(|id| split(id, 3)).collect();
         let mut queue = ReplyQueue::new();
         let (d0, rest) = d.split_first_mut().unwrap();
         let (d1, rest) = rest.split_first_mut().unwrap();
@@ -2210,38 +2575,10 @@ mod tests {
     }
 
     #[test]
-    fn keys_with_one_hash_tag_need_no_other_shard() {
-        let mut d0 = Dispatcher::new(0, 4, HashMapStore::new());
-        let mut queue = ReplyQueue::new();
-        // A tag of this shard.
-        let tag = (0..)
-            .map(|i| format!("{{t{i}}}"))
-            .find(|tag| shard_of(tag.as_bytes(), 4) == 0)
-            .unwrap();
-        let key = |name: &str| format!("{tag}{name}").into_bytes();
-        let [a, b, c] = [key("a"), key(":b"), key("c")];
-        dispatch(
-            &mut d0,
-            &mut queue,
-            &[b"MSET", &a, b"1", &b, b"2", &c, b"3"],
-        );
-        dispatch(&mut d0, &mut queue, &[b"MSETNX", &a, b"x", &c, b"y"]);
-        dispatch(&mut d0, &mut queue, &[b"MGET", &c, &b, &a]);
-        dispatch(&mut d0, &mut queue, &[b"DEL", &a, &b]);
-        dispatch(&mut d0, &mut queue, &[b"EXISTS", &a, &b, &c]);
-        assert_eq!(d0.awaiting(), 0);
-        assert!((1..4).all(|to| d0.outgoing_mut(to).is_empty()));
-        assert_eq!(
-            ready(&mut queue),
-            "+OK\r\n:0\r\n*3\r\n$1\r\n3\r\n$1\r\n2\r\n$1\r\n1\r\n:2\r\n:1\r\n"
-        );
-    }
-
-    #[test]
     fn msetnx_runs_on_the_one_shard_of_its_keys() {
         let keys = keys_by_shard(2);
-        let mut d0 = Dispatcher::new(0, 2, HashMapStore::new());
-        let mut d1 = Dispatcher::new(1, 2, HashMapStore::new());
+        let mut d0 = split(0, 2);
+        let mut d1 = split(1, 2);
         let mut queue = ReplyQueue::new();
         let [a0, b0, b1] = [&keys[0][0], &keys[1][0], &keys[1][1]].map(|key| key.as_bytes());
 
@@ -2262,9 +2599,7 @@ mod tests {
     #[test]
     fn exists_is_split_per_key_and_counts_duplicates() {
         let keys = keys_by_shard(3);
-        let mut d: Vec<_> = (0..3)
-            .map(|id| Dispatcher::new(id, 3, HashMapStore::new()))
-            .collect();
+        let mut d: Vec<_> = (0..3).map(|id| split(id, 3)).collect();
         let mut queue = ReplyQueue::new();
         let [a, b, c] = [&keys[0][0], &keys[1][0], &keys[2][0]].map(|key| key.as_bytes());
         let missing = keys[1][1].as_bytes();
@@ -2287,6 +2622,180 @@ mod tests {
         assert_eq!(ready(&mut queue), "+OK\r\n+OK\r\n+OK\r\n:6\r\n:1\r\n:0\r\n");
         assert!(queue.is_settled());
         assert_eq!(d0.awaiting(), 0);
+    }
+
+    #[test]
+    fn mget_and_del_are_split_per_key_and_gathered() {
+        let keys = keys_by_shard(3);
+        let mut d: Vec<_> = (0..3).map(|id| split(id, 3)).collect();
+        let mut queue = ReplyQueue::new();
+        let [a, b, c] = [&keys[0][0], &keys[1][0], &keys[2][0]].map(|key| key.as_bytes());
+        let missing = keys[2][1].as_bytes();
+
+        let (d0, rest) = d.split_first_mut().unwrap();
+        let (d1, rest) = rest.split_first_mut().unwrap();
+        let d2 = &mut rest[0];
+
+        for (key, value) in [(a, &b"1"[..]), (b, b"2"), (c, b"3")] {
+            dispatch(d0, &mut queue, &[b"SET", key, value]);
+        }
+        dispatch(d0, &mut queue, &[b"MGET", c, a, missing, b, c]);
+        dispatch(d0, &mut queue, &[b"DEL", b, missing, a, c, b]);
+        dispatch(d0, &mut queue, &[b"MGET", a, b, c]);
+
+        // The two other shards answer in the "wrong" order.
+        hand_over(d0, d2, &mut queue);
+        hand_over(d2, d0, &mut queue);
+        assert_eq!(ready(&mut queue), "+OK\r\n");
+        hand_over(d0, d1, &mut queue);
+        hand_over(d1, d0, &mut queue);
+        assert_eq!(
+            ready(&mut queue),
+            "+OK\r\n+OK\r\n\
+             *5\r\n$1\r\n3\r\n$1\r\n1\r\n$-1\r\n$1\r\n2\r\n$1\r\n3\r\n\
+             :3\r\n\
+             *3\r\n$-1\r\n$-1\r\n$-1\r\n"
+        );
+        assert!(queue.is_settled());
+        assert_eq!(d0.awaiting(), 0);
+    }
+
+    #[test]
+    fn exists_across_shards_counts_duplicates_and_is_followed_in_order() {
+        let keys = keys_by_shard(3);
+        let mut d: Vec<_> = (0..3)
+            .map(|id| Dispatcher::new(id, 3, HashMapStore::new()))
+            .collect();
+        let mut queue = ReplyQueue::new();
+        let [a, b, c] = [&keys[0][0], &keys[1][0], &keys[2][0]].map(|key| key.as_bytes());
+        let missing = keys[1][1].as_bytes();
+
+        for key in [a, b, c] {
+            dispatch(&mut d[0], &mut queue, &[b"SET", key, b"v"]);
+        }
+        dispatch(
+            &mut d[0],
+            &mut queue,
+            &[b"EXISTS", a, b, missing, c, b, a, a],
+        );
+        // These two name keys of the command before them, which is not
+        // decided yet, so they are reserved on their shard and take effect
+        // after it.
+        dispatch(&mut d[0], &mut queue, &[b"exists", b]);
+        dispatch(&mut d[0], &mut queue, &[b"EXISTS", missing, missing]);
+        // One message per other shard a command has keys on.
+        assert_eq!(d[0].awaiting(), 2 + 2 + 1 + 1);
+        assert_eq!(d[0].ordered_stats().followers, 2);
+        hand_around(&mut d, &mut queue);
+        assert_eq!(ready(&mut queue), "+OK\r\n+OK\r\n+OK\r\n:6\r\n:1\r\n:0\r\n");
+        assert!(queue.is_settled());
+        assert_eq!(d[0].awaiting(), 0);
+        assert!(d.iter().all(Dispatcher::ordered_idle));
+    }
+
+    /// Every shard judges the deadlines of a command by the clock of its
+    /// coordinator, whatever its own clock says.
+    #[test]
+    fn deadlines_of_a_command_across_shards_are_judged_by_one_time() {
+        let keys = keys_by_shard(3);
+        let mut d: Vec<_> = (0..3)
+            .map(|id| Dispatcher::new(id, 3, HashMapStore::new()))
+            .collect();
+        let mut queue = ReplyQueue::new();
+        let [a, b, c] = [&keys[0][0], &keys[1][0], &keys[2][0]].map(|key| key.as_bytes());
+        dispatch(&mut d[0], &mut queue, &[b"SET", a, b"1", b"PXAT", b"2000"]);
+        dispatch(&mut d[0], &mut queue, &[b"SET", b, b"2", b"PXAT", b"2001"]);
+        hand_around(&mut d, &mut queue);
+        assert_eq!(ready(&mut queue), "+OK\r\n+OK\r\n");
+
+        let mut mget_at = |d: &mut [Dispatcher<HashMapStore>], own: u64, other: u64| {
+            d[0].set_now_ms(own);
+            d[1].set_now_ms(other);
+            dispatch(&mut d[0], &mut queue, &[b"MGET", a, b]);
+            hand_around(d, &mut queue);
+            ready(&mut queue)
+        };
+        let both = "*2\r\n$1\r\n1\r\n$1\r\n2\r\n";
+        assert_eq!(mget_at(&mut d, 2000, 2500), both);
+        assert_eq!(mget_at(&mut d, 2001, 2500), "*2\r\n$-1\r\n$1\r\n2\r\n");
+        assert_eq!(mget_at(&mut d, 2002, 1500), "*2\r\n$-1\r\n$-1\r\n");
+
+        // The other shard goes on from the time it was told, and a command
+        // whose coordinator is behind does not find the key again.
+        assert_eq!(d[1].engine.now_ms(), 2002);
+        d[2].set_now_ms(1500);
+        dispatch(&mut d[2], &mut queue, &[b"MGET", b, c]);
+        hand_around(&mut d, &mut queue);
+        assert_eq!(ready(&mut queue), "*2\r\n$-1\r\n$-1\r\n");
+        assert!(d.iter().all(Dispatcher::ordered_idle));
+    }
+
+    /// A shard that has accepted a write does not count its keys before
+    /// that write has run: the client may have the reply already.
+    #[test]
+    fn dbsize_counts_a_command_that_has_been_answered() {
+        let keys = keys_by_shard(3);
+        let mut d: Vec<_> = (0..3)
+            .map(|id| Dispatcher::new(id, 3, HashMapStore::new()))
+            .collect();
+        let mut queue = ReplyQueue::new();
+        let mut other = ReplyQueue::new();
+        let [a, b] = [&keys[0][0], &keys[1][0]].map(|key| key.as_bytes());
+        {
+            let [d0, d1, d2] = &mut d[..] else {
+                unreachable!()
+            };
+            dispatch(d0, &mut queue, &[b"MSET", a, b"1", b, b"2"]);
+            hand_over(d0, d1, &mut queue);
+            hand_over(d1, d0, &mut queue);
+            assert_eq!(ready(&mut queue), "+OK\r\n");
+
+            // Another client has seen that reply. Its question reaches the
+            // second shard before the message that lets the write run.
+            dispatch(d2, &mut other, &[b"DBSIZE"]);
+            hand_over(d2, d1, &mut other);
+            assert_eq!(d1.ordered_stats().counts_postponed, 1);
+            assert!(d1.outgoing_mut(2).is_empty());
+            hand_over(d0, d1, &mut queue);
+        }
+        hand_around(&mut d, &mut other);
+        assert_eq!(ready(&mut other), ":2\r\n");
+        assert!(d.iter().all(Dispatcher::ordered_idle));
+    }
+
+    /// `DBSIZE` names no key that would keep it in order with the commands
+    /// of its connection, so it waits for the replies to those before it,
+    /// and those after it wait for its own.
+    #[test]
+    fn dbsize_keeps_its_place_in_a_pipeline() {
+        let keys = keys_by_shard(2);
+        let mut d: Vec<_> = (0..2)
+            .map(|id| Dispatcher::new(id, 2, HashMapStore::new()))
+            .collect();
+        let mut queue = ReplyQueue::new();
+        let [a, b] = [&keys[0][0], &keys[1][0]].map(|key| key.as_bytes());
+        dispatch(&mut d[0], &mut queue, &[b"MSET", a, b"1", b, b"2"]);
+        assert!(!queue.waits_for_replies());
+        dispatch(&mut d[0], &mut queue, &[b"DBSIZE"]);
+        assert!(queue.waits_for_replies());
+        assert!(queue.take_again() && !queue.take_again());
+        hand_around(&mut d, &mut queue);
+        assert_eq!(ready(&mut queue), "+OK\r\n");
+        assert!(!queue.waits_for_replies());
+
+        dispatch(&mut d[0], &mut queue, &[b"DBSIZE"]);
+        assert!(queue.waits_for_replies() && !queue.take_again());
+        hand_around(&mut d, &mut queue);
+        assert_eq!(ready(&mut queue), ":2\r\n");
+        assert!(!queue.waits_for_replies());
+
+        // A server that splits commands sends everything on at once.
+        let mut d = [split(0, 2), split(1, 2)];
+        dispatch(&mut d[0], &mut queue, &[b"MSET", a, b"1", b, b"2"]);
+        dispatch(&mut d[0], &mut queue, &[b"DBSIZE"]);
+        assert!(!queue.waits_for_replies() && !queue.take_again());
+        hand_around(&mut d, &mut queue);
+        assert_eq!(ready(&mut queue), "+OK\r\n:2\r\n");
     }
 
     #[test]
@@ -2416,8 +2925,8 @@ mod tests {
     #[test]
     fn dbsize_adds_up_the_shards_in_the_order_of_the_pipeline() {
         let keys = keys_by_shard(2);
-        let mut d0 = Dispatcher::new(0, 2, HashMapStore::new());
-        let mut d1 = Dispatcher::new(1, 2, HashMapStore::new());
+        let mut d0 = split(0, 2);
+        let mut d1 = split(1, 2);
         let mut queue = ReplyQueue::new();
 
         dispatch(&mut d0, &mut queue, &[b"DBSIZE"]);
@@ -2451,8 +2960,8 @@ mod tests {
     #[test]
     fn info_reports_the_keys_of_all_shards() {
         let keys = keys_by_shard(2);
-        let mut d0 = Dispatcher::new(0, 2, HashMapStore::new());
-        let mut d1 = Dispatcher::new(1, 2, HashMapStore::new());
+        let mut d0 = split(0, 2);
+        let mut d1 = split(1, 2);
         let mut queue = ReplyQueue::new();
         dispatch(&mut d0, &mut queue, &[b"SET", keys[0][0].as_bytes(), b"v"]);
         dispatch(
@@ -2519,7 +3028,9 @@ mod tests {
     #[test]
     fn a_snapshot_is_started_in_order_and_ends_when_every_shard_has_reported() {
         let keys = keys_by_shard(2);
-        let state = Arc::new(ServerState::new(0, true, None));
+        // Not a server that orders commands: there a `BGSAVE` waits for the
+        // replies before it, and this looks at what is sent without a wait.
+        let state = Arc::new(ServerState::new(0, true, None).with_multi_key(MultiKey::Split));
         let mut d0 = Dispatcher::with_state(0, 2, HashMapStore::new(), state.clone());
         let mut d1 = Dispatcher::with_state(1, 2, HashMapStore::new(), state.clone());
         let mut queue = ReplyQueue::new();
@@ -2753,6 +3264,9 @@ mod tests {
     #[test]
     fn multi_key_writes_of_a_hot_key_reach_the_copies() {
         let (mut d, mut q) = hot_cluster(3);
+        for dispatcher in &mut d {
+            dispatcher.set_multi_key(MultiKey::Split);
+        }
         let keys = keys_by_shard(3);
         let (hot, hot2) = (keys[2][0].as_bytes(), keys[2][1].as_bytes());
         let other = keys[0][0].as_bytes();
@@ -2768,6 +3282,51 @@ mod tests {
         run(&mut d, &mut q, 1, &[b"GET", hot]);
         assert_eq!(ready(&mut q[1]), "$2\r\nv2\r\n");
         assert_eq!(d[1].hot_stats().hits, 1);
+
+        // MSET of keys of the owner's shard only, from the owner.
+        run(&mut d, &mut q, 2, &[b"MSET", hot, b"v3", hot2, b"y"]);
+        assert_eq!(ready(&mut q[2]), "", "held for the copies");
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[2]), "+OK\r\n");
+        run(&mut d, &mut q, 0, &[b"GET", hot]);
+        assert_eq!(ready(&mut q[0]), "$2\r\nv3\r\n");
+        assert_eq!(d[0].hot_stats().hits, 1);
+
+        // DEL over two shards removes the copies before it is answered.
+        run(&mut d, &mut q, 1, &[b"DEL", hot, other]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[1]), ":2\r\n");
+        for id in [0, 1] {
+            assert_eq!(d[id].hot_stats().copies, 0, "thread {id}");
+        }
+        run(&mut d, &mut q, 0, &[b"GET", hot]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[0]), "$-1\r\n");
+    }
+
+    #[test]
+    fn multi_key_writes_across_shards_take_the_copies_of_a_hot_key_back() {
+        let (mut d, mut q) = hot_cluster(3);
+        let keys = keys_by_shard(3);
+        let (hot, hot2) = (keys[2][0].as_bytes(), keys[2][1].as_bytes());
+        let other = keys[0][0].as_bytes();
+        run(&mut d, &mut q, 2, &[b"SET", hot, b"v1"]);
+        make_hot(&mut d, &mut q, 2, hot);
+
+        // MSET over two shards, from a thread that owns neither of them
+        // for the hot key: the owner's part waits for the copies.
+        run(&mut d, &mut q, 0, &[b"MSET", hot, b"v2", other, b"x"]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[0]), "+OK\r\n");
+        // The owner took the copies back before it accepted its part: no
+        // thread answers from a copy once the command can be decided.
+        for id in [0, 1] {
+            assert_eq!(d[id].hot_stats().copies, 0, "thread {id}");
+        }
+        run(&mut d, &mut q, 1, &[b"GET", hot]);
+        settle(&mut d, &mut q);
+        assert_eq!(ready(&mut q[1]), "$2\r\nv2\r\n");
+        make_hot(&mut d, &mut q, 2, hot);
 
         // MSET of keys of the owner's shard only, from the owner.
         run(&mut d, &mut q, 2, &[b"MSET", hot, b"v3", hot2, b"y"]);
@@ -3255,6 +3814,9 @@ mod tests {
         let expected: Vec<String> = remote.chunks(PREFETCH_BATCH).flat_map(hints).collect();
         assert_eq!(d1.store().take_hints(), expected);
         assert!(d0.store().take_hints().is_empty());
+        // The `MGET` lets go of its key on the other shard.
+        hand_over(&mut d0, &mut d1, &mut queue);
+        assert!(d1.store().take_hints().is_empty());
 
         dispatch(&mut d0, &mut queue, &[b"GET", remote[0].as_bytes()]);
         hand_over(&mut d0, &mut d1, &mut queue);
