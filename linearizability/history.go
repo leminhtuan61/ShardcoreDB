@@ -91,6 +91,9 @@ type Fault struct {
 	Detail string `json:"detail,omitempty"`
 	At     int64  `json:"at_ns"`
 	Error  string `json:"error,omitempty"`
+	// The number of a node whose removal from the cluster was acknowledged
+	// at this time: from here on the node must not serve.
+	Removed int `json:"removed,omitempty"`
 }
 
 // RunInfo describes the run a history comes from.
@@ -163,6 +166,27 @@ func (h *History) AddFault(nemesis, action, detail string, err error) {
 	h.mu.Lock()
 	h.faults = append(h.faults, fault)
 	h.mu.Unlock()
+}
+
+// AddRemoval records that the removal of a node from the cluster was
+// acknowledged, and returns the time it is recorded with.
+func (h *History) AddRemoval(node int) int64 {
+	fault := Fault{Nemesis: "membership", Action: "step", Detail: fmt.Sprintf("the removal of node %d is acknowledged", node), At: h.Now(), Removed: node}
+	h.mu.Lock()
+	h.faults = append(h.faults, fault)
+	h.mu.Unlock()
+	return fault.At
+}
+
+// removals returns the nodes whose removal the faults record, and when.
+func removals(faults []Fault) map[int]int64 {
+	removed := map[int]int64{}
+	for _, fault := range faults {
+		if fault.Removed != 0 {
+			removed[fault.Removed] = fault.At
+		}
+	}
+	return removed
 }
 
 // Ops returns the operations recorded so far, ordered by invocation.

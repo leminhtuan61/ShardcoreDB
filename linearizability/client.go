@@ -240,25 +240,29 @@ func askInfo(addr string, timeout time.Duration) (nodeInfo, error) {
 // that most of those that answered name, itself included; 0 if none is named.
 // It is the cluster's own opinion at one moment and may be out of date by the
 // time it is used.
-func findLeader(addrs []string, timeout time.Duration) int {
+func findLeader(nodes []endpoint, timeout time.Duration) int {
 	votes := map[int]int{}
-	for i, addr := range addrs {
-		info, err := askInfo(addr, timeout)
+	known := map[int]bool{}
+	for _, node := range nodes {
+		known[node.id] = true
+	}
+	for _, node := range nodes {
+		info, err := askInfo(node.addr, timeout)
 		if err != nil {
 			continue
 		}
 		if info.leads {
 			// A node's word about itself weighs more than what the others
 			// have heard.
-			votes[i+1] += 2
-		} else if info.leader >= 1 && info.leader <= len(addrs) {
+			votes[node.id] += 2
+		} else if known[info.leader] {
 			votes[info.leader]++
 		}
 	}
 	leader, most := 0, 0
-	for id := 1; id <= len(addrs); id++ {
-		if votes[id] > most {
-			leader, most = id, votes[id]
+	for _, node := range nodes {
+		if votes[node.id] > most {
+			leader, most = node.id, votes[node.id]
 		}
 	}
 	return leader
@@ -275,17 +279,18 @@ var snapshotCounters = []string{"compactions", "snapshots_sent", "loads_done", "
 // what a node gained between two answers is added; what it counted between
 // its last answer and a kill is missed.
 type counterWatch struct {
-	addrs []string
+	// The members of the moment.
+	nodes func() []endpoint
 	stop  chan struct{}
 	done  chan struct{}
-	last  []map[string]int64
+	last  map[int]map[string]int64
 	total map[string]int64
 }
 
-func watchCounters(addrs []string) *counterWatch {
+func watchCounters(nodes func() []endpoint) *counterWatch {
 	w := &counterWatch{
-		addrs: addrs, stop: make(chan struct{}), done: make(chan struct{}),
-		last: make([]map[string]int64, len(addrs)), total: map[string]int64{},
+		nodes: nodes, stop: make(chan struct{}), done: make(chan struct{}),
+		last: map[int]map[string]int64{}, total: map[string]int64{},
 	}
 	go func() {
 		defer close(w.done)
@@ -302,8 +307,9 @@ func watchCounters(addrs []string) *counterWatch {
 }
 
 func (w *counterWatch) sample() {
-	for i, addr := range w.addrs {
-		info, err := askInfo(addr, 300*time.Millisecond)
+	for _, node := range w.nodes() {
+		i := node.id
+		info, err := askInfo(node.addr, 300*time.Millisecond)
 		if err != nil || info.counters == nil {
 			continue
 		}

@@ -138,7 +138,7 @@ func TestClusterNodes(t *testing.T) {
 	if err := servers.Start(); err != nil {
 		t.Fatal(err)
 	}
-	load := newWorkload(workloadRegister, servers.Addrs(), 1, newHistory(), o.opTimeout, 0)
+	load := newWorkload(workloadRegister, servers.Endpoints, 1, newHistory(), o.opTimeout, 0)
 	if err := load.waitServing(time.Now().Add(o.recovery)); err != nil {
 		t.Fatal(err)
 	}
@@ -150,11 +150,15 @@ func TestClusterNodes(t *testing.T) {
 		if node.ID() != id || !answers(node) {
 			t.Fatalf("node %d: number %d, answers PING: %v", id, node.ID(), answers(node))
 		}
-		// Its peers: itself directly, the others through the network.
-		var peers string
+		// Its peers: every node at its port of the network, the same list
+		// on every node, and its own port to listen on.
+		var peers, listen string
 		for j, arg := range node.args {
-			if arg == "--peers" {
+			switch arg {
+			case "--peers":
 				peers = node.args[j+1]
+			case "--peer-listen":
+				listen = node.args[j+1]
 			}
 		}
 		entries := strings.Split(peers, ",")
@@ -163,13 +167,12 @@ func TestClusterNodes(t *testing.T) {
 		}
 		for j, entry := range entries {
 			peer := j + 1
-			want := servers.network.targets[id]
-			if peer != id {
-				want = servers.network.Port(id, peer)
-			}
-			if entry != strconv.Itoa(peer)+"="+localAddr(want) {
+			if want := servers.network.Port(peer); entry != strconv.Itoa(peer)+"="+localAddr(want) {
 				t.Fatalf("node %d: peer entry %q, want port %d", id, entry, want)
 			}
+		}
+		if listen != localAddr(servers.network.targets[id]) || listen == localAddr(servers.network.Port(id)) {
+			t.Fatalf("node %d: listens on %q", id, listen)
 		}
 		dir := filepath.Join(o.out, "node-"+strconv.Itoa(id))
 		log, err := os.ReadFile(filepath.Join(dir, "server.log"))
@@ -235,7 +238,7 @@ func startScripted(t *testing.T, name string, nodeOptions ...string) *scripted {
 		t.Fatal(err)
 	}
 	history := newHistory()
-	load := newWorkload(workloadRegister, servers.Addrs(), 1, history, o.opTimeout, 0)
+	load := newWorkload(workloadRegister, servers.Endpoints, 1, history, o.opTimeout, 0)
 	if err := load.waitServing(time.Now().Add(o.recovery)); err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +249,7 @@ func startScripted(t *testing.T, name string, nodeOptions ...string) *scripted {
 // how it ended.
 func (s *scripted) at(node int, kind, arg string) Op {
 	s.t.Helper()
-	c, err := dial(s.servers.Addrs()[node-1], time.Second)
+	c, err := dial(s.servers.node(node).addr, time.Second)
 	if err != nil {
 		s.t.Fatal(err)
 	}

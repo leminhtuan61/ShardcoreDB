@@ -227,6 +227,9 @@ type checkOptions struct {
 	// answered. It covers the clocks of the nodes being apart and a server
 	// that reads its clock a little before it runs a command.
 	clockBound time.Duration
+	// The nodes that were removed from the cluster, each with the time at
+	// which its removal was acknowledged; see checkRemoved.
+	removed map[int]int64
 }
 
 // perKey splits a command on several keys into one operation per key, with
@@ -462,6 +465,7 @@ func checkHistory(ops []Op, options checkOptions) Verdict {
 		}
 	}
 	verdict.Problems = append(checkCounters(ops), checkRefused(ops)...)
+	verdict.Problems = append(verdict.Problems, checkRemoved(ops, options.removed)...)
 	if len(verdict.IllegalKeys) > 0 || len(verdict.Problems) > 0 {
 		verdict.Result = porcupine.Illegal
 	}
