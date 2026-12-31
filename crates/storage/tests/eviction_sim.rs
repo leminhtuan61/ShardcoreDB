@@ -28,9 +28,11 @@
 //! ```
 //!
 //! and the tests that are not ignored hold the chosen policy to what the
-//! table showed, on smaller traces.
+//! table showed, on smaller traces, and the engine to its model.
 
 use std::collections::VecDeque;
+
+use shardcoredb_storage::{Engine, EvictionPolicy, SetOptions, ShardStore};
 
 // ---- Traces ----
 
@@ -1051,6 +1053,41 @@ fn replay(trace: &Trace, name: &str, pacing: Pacing, capacity: usize, segments: 
     }
 }
 
+/// Items of [`replay_engine`] in one segment of the engine's log.
+const ENGINE_ITEMS: usize = (1 << 20) / 1_016;
+
+/// [`replay`] against the engine itself, with a limit of `segments` MiB and
+/// items of 1,015 or 1,016 bytes: each write of a key that is there changes
+/// the length, so that it is not made in place.
+fn replay_engine(trace: &Trace, segments: usize) -> f64 {
+    let mut engine = Engine::with_memory_limit(segments << 20);
+    engine.set_eviction(EvictionPolicy::AllKeysClock);
+    let value = [7u8; 1_000];
+    let mut longer = vec![false; trace.universe];
+    let warm = trace.requests.len() / 10;
+    let (mut hits, mut counted) = (0u64, 0u64);
+    for (i, request) in trace.requests.iter().enumerate() {
+        let key = u64::from(request.key).to_le_bytes();
+        let hit = !request.write && engine.get(&key, 0).is_some();
+        if !hit {
+            let longer = &mut longer[request.key as usize];
+            *longer = !*longer;
+            let value = &value[usize::from(!*longer)..];
+            engine
+                .set_evicting(&key, value, SetOptions::new(), 0)
+                .expect("a cache takes every write");
+        }
+        if i >= warm && request.counted && !request.write {
+            counted += 1;
+            hits += u64::from(hit);
+        }
+        if (i + 1) % BATCH == 0 {
+            engine.clean(64 * 1024, 0);
+        }
+    }
+    hits as f64 / counted as f64
+}
+
 fn hit_ratio(trace: &Trace, name: &str, capacity: usize) -> f64 {
     replay(trace, name, PACED, capacity, 64).hit_ratio
 }
@@ -1232,5 +1269,36 @@ fn the_walk_on_demand_is_rare_and_no_write_is_refused() {
             c.forced,
             c.evicted
         );
+    }
+}
+
+/// The model of the chosen policy is one of the engine: both have the same
+/// hit ratio on the same requests.
+#[test]
+fn the_engine_does_what_the_model_does() {
+    for segments in [8, 16] {
+        let capacity = segments * ENGINE_ITEMS;
+        let keys = 10 * capacity;
+        let len = 40 * capacity;
+        for trace in [
+            zipf_trace(keys, 1.0, len, 71),
+            scan_trace(keys, 1.0, len, len / 10, keys / 4, 72),
+            shift_trace(keys, 1.0, len, len / 20, keys / 50, 73),
+            write_trace(keys, 1.0, len, 0.5, 74),
+        ] {
+            let engine = replay_engine(&trace, segments);
+            let model = replay(&trace, CHOSEN, PACED, capacity, segments).hit_ratio;
+            println!(
+                "{:<45} {segments:>3} segments: engine {:.2}%, model {:.2}%",
+                trace.name,
+                engine * 100.0,
+                model * 100.0
+            );
+            assert!(
+                (engine - model).abs() < 0.015,
+                "{}, {segments} segments: {engine:.4}, the model {model:.4}",
+                trace.name
+            );
+        }
     }
 }

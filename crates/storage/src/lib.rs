@@ -119,6 +119,12 @@
 //! segment in which every item has expired is dropped first, without
 //! copying. See [`Engine::clean`] for the policy and its bounds.
 //!
+//! **Eviction.** With a policy ([`Engine::set_eviction`]) a full engine
+//! makes room by removing keys that are used little: the cleaner then walks
+//! the log like the hand of a clock and copies only the items that have been
+//! used since it last came by. See [`Engine::evict_step`] for what a write
+//! that finds no room does.
+//!
 //! **Index.** A directory, indexed by the top bits of the key's hash, points
 //! to segments; each segment is a small Swiss table of at most 4096 slots.
 //! A slot is one control byte (7-bit hash tag) plus one 8-byte word holding a
@@ -280,10 +286,6 @@
 //!
 //! ## Not implemented yet
 //!
-//! * There is no eviction. A write that finds no memory (the limit given
-//!   to [`Engine::with_memory_limit`], or else what an item reference can
-//!   address, 512 GiB) fails with [`StoreError::OutOfMemory`], or with
-//!   [`Engine::apply_set`] is stored beyond the limit.
 //! * The cleaner's step is fixed by its caller; nothing slows writers down
 //!   when they produce garbage faster than the steps collect it.
 //! * An item that shrinks or grows is appended, even by a single byte.
@@ -307,6 +309,8 @@ mod cleaner_tests;
 #[cfg(test)]
 pub(crate) mod conformance;
 #[cfg(test)]
+mod evict_tests;
+#[cfg(test)]
 mod full_tests;
 #[cfg(test)]
 mod memory_tests;
@@ -315,6 +319,7 @@ mod proptests;
 #[cfg(test)]
 mod snapshot_tests;
 
+pub use engine::evict::{Demand, EvictionPolicy, EvictionStats, Room};
 pub use engine::{CleanStep, CleanerStats, Engine, MemoryUsage, SnapshotProgress};
 pub use log::LogStats;
 pub use model::HashMapStore;
@@ -352,8 +357,9 @@ pub trait ShardStore {
     ///
     /// [`StoreError::KeyTooLong`] or [`StoreError::ValueTooLong`] if a length
     /// limit is exceeded, and [`StoreError::OutOfMemory`] if the store has
-    /// no room for the value. Nothing is modified in either case. The
-    /// limits are checked before the condition.
+    /// no room for the value. Nothing is modified in either case (an engine
+    /// that evicts may have evicted other keys). The limits are checked
+    /// before the condition.
     fn set(
         &mut self,
         key: &[u8],

@@ -96,8 +96,12 @@
 //! The log belongs to one shard and one thread, so nothing here is locked or
 //! atomic.
 
+mod evict;
+
 use crate::StoreError;
-use crate::item;
+use crate::item::{self, Item};
+
+pub(crate) use evict::Evicts;
 
 /// Default segment size: 1 MiB.
 ///
@@ -193,6 +197,12 @@ struct Segment {
     mem: Vec<u8>,
     /// Bytes of the entries the index points at.
     live: u32,
+    /// Of those, the bytes of entries with a deadline. Only counted if
+    /// nothing else may be evicted ([`Evicts::Volatile`]).
+    volatile: u32,
+    /// It was opened to take the entries the cleaner moves. Decides which
+    /// of its two queues eviction finds the segment in.
+    survivor: bool,
     state: State,
     /// The value of [`Log::opened`] when the segment was opened: its age is
     /// the difference to the current one.
@@ -293,6 +303,9 @@ pub(crate) struct Log {
     large_bytes: usize,
     large_count: usize,
 
+    /// What is kept for eviction; nothing in it changes without it.
+    turn: evict::Turn,
+
     /// What tests have set up and what they count.
     #[cfg(test)]
     probe: Probe,
@@ -343,6 +356,7 @@ impl Log {
             large_vacant: Vec::new(),
             large_bytes: 0,
             large_count: 0,
+            turn: evict::Turn::default(),
             #[cfg(test)]
             probe: Probe::default(),
         }
@@ -382,6 +396,7 @@ impl Log {
         let result = self.append_to(target, key, value, deadline_ms);
         self.starved = result.is_err();
         if self.starved {
+            self.turn.wanted = item::item_size(key.len(), value.len(), deadline_ms.is_some());
             self.refused();
         }
         result
@@ -484,6 +499,7 @@ impl Log {
         segment.live += size as u32;
         segment.max_deadline = segment.max_deadline.max(deadline_ms.unwrap_or(u64::MAX));
         self.live += size;
+        self.volatile_born(Some(id), size, deadline_ms.is_some());
         Ok(ItemRef((u64::from(id) << self.shift) | at as u64))
     }
 
@@ -519,6 +535,7 @@ impl Log {
         survivor.live += size as u32;
         survivor.max_deadline = survivor.max_deadline.max(deadline_ms.unwrap_or(u64::MAX));
         self.live += size;
+        self.volatile_born(Some(id), size, deadline_ms.is_some());
         Ok(ItemRef((u64::from(id) << self.shift) | at as u64))
     }
 
@@ -579,7 +596,12 @@ impl Log {
     /// `true` if the log may take `bytes` more and still leave `reserve`
     /// segments' worth unused.
     fn has_room(&self, bytes: usize, reserve: usize) -> bool {
-        let used = self.held * self.segment_size + self.large_bytes;
+        let mut used = self.held * self.segment_size + self.large_bytes;
+        if reserve > 0 {
+            // What is promised to others is not for the head or a large
+            // item; the cleaner, which gives back what it takes, may use it.
+            used += self.turn.aside;
+        }
         // `max_segments` is at most what a reference can address, so the
         // product cannot overflow.
         used + bytes + reserve * self.segment_size <= self.max_segments * self.segment_size
@@ -608,6 +630,8 @@ impl Log {
         let segment = Segment {
             mem,
             live: 0,
+            volatile: 0,
+            survivor: target == Target::Survivor,
             state: State::Open,
             opened: self.opened,
             max_deadline: 0,
@@ -637,6 +661,8 @@ impl Log {
         self.closed_used += segment.mem.len();
         self.live_closed += live;
         self.futile = false;
+        // A segment that is released at once enters and leaves.
+        self.turn_enter(id);
         if live == 0 {
             self.release(id);
         }
@@ -645,6 +671,9 @@ impl Log {
     /// Gives the memory of a segment without live entries back: to the
     /// spare if there is none, to the allocator otherwise.
     fn release(&mut self, id: u32) {
+        if self.segments[id as usize].state == State::Closed {
+            self.turn_leave(id);
+        }
         let segment = &mut self.segments[id as usize];
         debug_assert_eq!(segment.live, 0);
         match segment.state {
@@ -691,6 +720,7 @@ impl Log {
         let block = block.into_boxed_slice();
         self.large_bytes += size;
         self.large_count += 1;
+        self.volatile_born(None, size, deadline_ms.is_some());
         let index = match self.large_vacant.pop() {
             Some(index) => {
                 self.large[index as usize] = Some(block);
@@ -708,6 +738,12 @@ impl Log {
     /// Declares the entry at `item`, of `size` bytes, dead: the index no
     /// longer points at it.
     pub(crate) fn free(&mut self, item: ItemRef, size: usize) {
+        if self.turn.evicts != Evicts::Nothing {
+            self.turn.barren = false;
+            let has_deadline = Item::parse(self.bytes(item)).deadline_ms().is_some();
+            let id = (!item.is_large()).then_some((item.0 >> self.shift) as u32);
+            self.volatile_died(id, size, has_deadline);
+        }
         if item.is_large() {
             let index = (item.0 & !ItemRef::LARGE) as usize;
             let block = self.large[index].take().expect("large item freed twice");
@@ -778,6 +814,14 @@ impl Log {
         value: &[u8],
         deadline_ms: Option<u64>,
     ) {
+        if self.turn.evicts == Evicts::Volatile {
+            let old = Item::parse(self.bytes(item));
+            let (size, had_deadline) = (old.size(), old.deadline_ms().is_some());
+            let id = (!item.is_large()).then_some((item.0 >> self.shift) as u32);
+            self.volatile_died(id, size, had_deadline);
+            self.volatile_born(id, size, deadline_ms.is_some());
+            self.turn.barren = false;
+        }
         item::write(self.bytes_mut(item), key, value, deadline_ms);
         self.note_deadline(item, deadline_ms);
     }
@@ -831,14 +875,21 @@ impl Log {
     fn over_threshold(&self) -> bool {
         let dead = self.dead_closed();
         dead > (self.held * self.segment_size / DEAD_FRACTION).max(self.segment_size)
-            || ((self.out_of_segments() || self.starved) && dead >= self.max_item)
+            // A full log that may evict makes room by that instead of
+            // cleaning segments for the last of their garbage.
+            || (self.turn.evicts == Evicts::Nothing
+                && (self.out_of_segments() || self.starved)
+                && dead >= self.max_item)
     }
 
     /// `true` if the cleaner has something to do right now: a segment it is
     /// in the middle of, enough garbage to pick one, or a search of the
     /// segment table to finish.
     pub(crate) fn pending(&self) -> bool {
-        self.victim != NONE || self.scan_next != 0 || (!self.futile && self.over_threshold())
+        self.victim != NONE
+            || self.scan_next != 0
+            || (!self.futile && self.over_threshold())
+            || self.eviction_pending()
     }
 
     /// `true` if a closed segment holds nothing but entries that have
@@ -927,6 +978,7 @@ impl Log {
     }
 
     fn begin_cleaning(&mut self, id: u32) {
+        self.turn_leave(id);
         self.segments[id as usize].state = State::Cleaning;
         self.victim = id;
         self.victim_at = 0;
@@ -983,6 +1035,7 @@ impl Log {
             self.segments[self.victim as usize].state = State::Closed;
             let id = self.victim;
             self.victim = NONE;
+            self.turn_enter(id);
             if self.segments[id as usize].live == 0 {
                 self.release(id);
             }
@@ -1054,6 +1107,7 @@ impl Log {
         (self.held + usize::from(self.spare.is_some())) * (self.segment_size + ALLOC_OVERHEAD)
             + self.segments.capacity() * size_of::<Segment>()
             + self.vacant.capacity() * size_of::<u32>()
+            + self.turn_bytes()
     }
 
     /// Bytes held by large items, including their table.
@@ -1099,7 +1153,6 @@ impl Log {
     /// holds: every reference points at the start of a well-formed entry,
     /// no two share one, and every counter equals a recount.
     pub(crate) fn check(&self, refs: &[ItemRef]) {
-        use crate::item::Item;
         use std::collections::HashMap;
 
         // Walk every segment: the entries, dead or alive, follow each other
@@ -1220,13 +1273,14 @@ impl Log {
             (dead_closed, dead_tail, dead_open)
         );
         assert_eq!(stats.dead_bytes, dead_closed + dead_tail + dead_open);
+        self.check_turn(refs);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::item::{Item, item_size};
+    use crate::item::item_size;
 
     const SEGMENT: usize = 4096;
 

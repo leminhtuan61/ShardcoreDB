@@ -1,5 +1,7 @@
 //! [`Engine`]: the log-and-segments implementation of [`ShardStore`].
 
+pub(crate) mod evict;
+
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::index::{Cursor, Index, IndexConfig, Pos};
@@ -55,6 +57,9 @@ pub struct Engine {
     epoch: u16,
     /// What the cleaner has done since the engine was created.
     cleaned: CleanerStats,
+    /// What eviction keeps, switched off unless
+    /// [`set_eviction`](Engine::set_eviction) says otherwise.
+    eviction: evict::Eviction,
 }
 
 /// A snapshot in progress; see [`Engine::snapshot_begin`].
@@ -82,6 +87,9 @@ pub struct CleanStep {
     pub relocated_bytes: usize,
     /// Expired keys the cleaner came across and removed instead of copying.
     pub expired: usize,
+    /// Keys evicted; 0 without a policy that evicts
+    /// ([`Engine::set_eviction`]).
+    pub evicted: usize,
     /// Segments emptied and released.
     pub segments_freed: usize,
     /// The cleaner has more to do right away: call again soon.
@@ -222,6 +230,7 @@ impl Engine {
             snapshot: None,
             epoch: 0,
             cleaned: CleanerStats::default(),
+            eviction: evict::Eviction::default(),
         }
     }
 
@@ -235,7 +244,10 @@ impl Engine {
         MemoryUsage {
             log: self.log.segment_bytes(),
             large: self.log.large_bytes(),
-            index: self.index.memory_bytes() + size_of::<Self>() + self.scratch.capacity(),
+            index: self.index.memory_bytes()
+                + size_of::<Self>()
+                + self.scratch.capacity()
+                + self.eviction.memory_bytes(),
             snapshot: self.snapshot.as_ref().map_or(0, |snapshot| {
                 size_of::<Snapshot>() + snapshot.buffer.capacity() + 2 * ALLOC_OVERHEAD
             }),
@@ -303,7 +315,16 @@ impl Engine {
     /// expired key is a change like any other: the snapshot copies the key
     /// first if it still needs it, which adds at most one record per entry
     /// the step looks at.
+    ///
+    /// # Eviction
+    ///
+    /// On an engine that evicts ([`set_eviction`](Self::set_eviction)) the
+    /// step also evicts keys while the log could not open another segment,
+    /// instead of cleaning segments below the threshold.
     pub fn clean(&mut self, budget: usize, now_ms: u64) -> CleanStep {
+        if self.eviction.on {
+            return self.clean_evicting(budget, now_ms);
+        }
         let mut step = CleanStep::default();
         let mut left = budget.max(1);
         'step: while left > 0 {
@@ -641,6 +662,7 @@ impl Engine {
             self.preserve(pos.segment(), old_ref);
             self.log.write_in_place(old_ref, key, value, deadline_ms);
             self.mark(old_ref);
+            self.note_use(old_ref);
         } else {
             // The new entry is written before the old one is released, so
             // that a failure leaves the old one in place, and a segment that
@@ -650,6 +672,7 @@ impl Engine {
             let new_ref = self.log.append(Target::Head, key, value, deadline_ms)?;
             self.preserve(pos.segment(), old_ref);
             self.mark(new_ref);
+            self.note_use(new_ref);
             self.index.set_item(pos, new_ref);
             self.log.free(old_ref, old_size);
         }
@@ -678,6 +701,7 @@ impl Engine {
 impl ShardStore for Engine {
     fn get(&mut self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
         let (_, item_ref) = self.lookup(key, hash_key(key), now_ms)?;
+        self.note_use(item_ref);
         Some(Item::parse(self.log.bytes(item_ref)).value())
     }
 
@@ -690,6 +714,9 @@ impl ShardStore for Engine {
     ) -> Result<SetOutcome, StoreError> {
         check_lengths(key, value)?;
         let hash = hash_key(key);
+        if self.eviction.on {
+            self.before_set(hash, key.len(), value.len(), now_ms);
+        }
         let existing = self.lookup(key, hash, now_ms);
 
         let allowed = match options.condition {
@@ -698,6 +725,9 @@ impl ShardStore for Engine {
             SetCondition::IfPresent => existing.is_some(),
         };
         if !allowed {
+            if let Some((_, item_ref)) = existing {
+                self.note_use(item_ref);
+            }
             return Ok(SetOutcome::ConditionNotMet);
         }
 
@@ -739,7 +769,11 @@ impl ShardStore for Engine {
         expiry: SetExpiry,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        let Some((pos, item_ref)) = self.lookup(key, hash_key(key), now_ms) else {
+        let hash = hash_key(key);
+        if self.eviction.on {
+            self.before_set_expiry(hash, key, now_ms);
+        }
+        let Some((pos, item_ref)) = self.lookup(key, hash, now_ms) else {
             return Ok(false);
         };
         let item = Item::parse(self.log.bytes(item_ref));
@@ -755,6 +789,7 @@ impl ShardStore for Engine {
                 self.preserve(pos.segment(), item_ref);
                 self.log.set_deadline(item_ref, deadline_ms);
                 self.mark(item_ref);
+                self.note_use(item_ref);
             }
             _ => {
                 // The deadline field appears or goes away, which changes the
