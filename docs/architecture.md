@@ -958,6 +958,10 @@ flowchart LR
   thread's own io_uring; what further iterations want written while that write is in the
   kernel goes out together when it completes, which is all the group commit there is. A
   write is therefore answered at the earliest in the iteration after the one that took it.
+  A thread that is late gives at most one tick per iteration and none before it has looked
+  at what arrived, so the time a thread was kept from running is not taken for silence of
+  the other nodes: a leader does not give up its place, and a follower does not ask for
+  votes, because of a pause of its own.
 - **Commands wait in reply slots.** A command on a key is not executed when it arrives:
   its reply slot stays open, exactly as for a command another thread executes, until the
   member says it may run. A write is logged as the request the client sent (the part of a

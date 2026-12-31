@@ -682,6 +682,20 @@ that leader, never a value of its own.
 **No majority** (two of three nodes down). The node that is left answers `-TRYAGAIN`
 until a second node is back. Nothing can make it serve alone.
 
+**A node stands still and goes on.** A process that is stopped for a while (the machine is
+busy or suspended, its container is paused, the disk holds a thread up) has not been there
+to hear the others, and does not count that time as time in which they were silent. A
+thread that finds more than one tick overdue first takes what arrived, then counts one
+tick, and does not make up for the others. So a leader that stood still for seconds is the
+leader when it goes on, if the others have not elected another meanwhile: they do after an
+election timeout without its heartbeats, and it then learns of the new leader from the
+first message it reads. Nodes that stood still together go on with the leader they had. A
+node that did not lead reads the leader's heartbeats before it would ask for votes.
+Nothing depends on a node noticing how long it was away: a read is answered only after a
+majority has confirmed the leader for it, and a write only when a majority has it, however
+much time a node believes has passed. The price is that the timeouts of a node whose
+threads are late run long by the time the threads were late.
+
 **A node is started again.** It loads the newest snapshot of each shard, opens the log
 behind it, and connects to the others; it executes nothing of its log until it has heard
 from a leader or become one, and answers `-TRYAGAIN` until then. What it missed it gets
@@ -691,6 +705,17 @@ from the leader's log, or as a snapshot ([below](#snapshots-and-catching-up)).
 shardcoredb: shard 1: loaded 2 keys from the snapshot at log entry 3
 shardcoredb: shard 0: loaded 5 keys from the snapshot at log entry 4
 shardcoredb: node 3 of cluster 7, one of 3 nodes, with its snapshots and logs in /data/n3: it serves clients once it leads, and answers -READONLY or -TRYAGAIN until then
+```
+
+Each thread opens the log of its shard by itself, and a shard takes no part in its group
+before its log is open: until then the node counts for that shard as a node that is down,
+while its other shards may already vote. A start reads the file the log goes on in as a
+whole, with the space that is reserved in it (64 MiB), which takes a fraction of a second
+on a machine with nothing else to do and seconds on one whose processors, memory or disk
+are busy. A shard whose log took a second or more to open says where the time went:
+
+```text
+shardcoredb: shard 0: its log took 3.2s to open: 2.9s to read the files, 55.4ms to go through them, 217.8ms until they were synced. The shard takes no part in its group, and the node does not serve, before that
 ```
 
 **Every node is stopped and started again.** The cluster serves once two nodes are up and

@@ -32,6 +32,8 @@
 //!   thread that owns the shard drives it: operations, ticks, frames and
 //!   disk completions in; log bytes, frames, steps for the store and
 //!   refusals out.
+//! * [`ticks`]: in which passes of its loop that thread gives a tick, so
+//!   that a thread that was away does not take the time for silence.
 //!
 //! ```
 //! use shardcoredb_replication::entry::{Entry, EntryWriter, OpKind};
@@ -76,4 +78,5 @@ pub mod node;
 pub mod peer;
 pub mod shard;
 pub mod sim;
+pub mod ticks;
 pub mod wal;
