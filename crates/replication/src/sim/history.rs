@@ -22,6 +22,9 @@
 //!   one order, that of `L`), and `L` holds no element twice;
 //! * every element of `L` was appended by a request, and not by one that
 //!   was refused;
+//! * an append that was acknowledged with an element was acknowledged
+//!   with its own: the reply is that of the request it answers, and not
+//!   of another client's;
 //! * a value read holds every element whose append was acknowledged
 //!   before the read arrived, and no element whose append arrived after
 //!   the read was answered;
@@ -34,6 +37,10 @@
 //! told to be lost by a read that arrived after the acknowledgement. A
 //! test that ends with a read of every key leaves none of them
 //! unexamined.
+//!
+//! A refusal says that nothing was done, and that holds for every store
+//! there is, read or not: [`History::check_held`] looks at a value that a
+//! store holds, whoever it belongs to.
 
 use std::collections::BTreeMap;
 
@@ -70,7 +77,9 @@ impl Action {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// It was carried out. For a read, with the value of the key (empty
-    /// for a key that has none); for an append, with nothing.
+    /// for a key that has none). For an append, with the element that the
+    /// store appended when it executed the request the reply is for, or
+    /// with nothing if the node does not say.
     Done(Vec<u8>),
     /// It was refused, and the reply says that it did not take effect.
     Refused,
@@ -177,6 +186,34 @@ impl History {
             .count()
     }
 
+    /// Checks a value that a store holds for `key`, whether or not a
+    /// client has read it: every element of it was appended by a request
+    /// for that key, and not by one that was refused. `place` says whose
+    /// store it is, for the report.
+    pub fn check_held(&self, place: &str, key: &[u8], value: &[u8]) -> Result<(), Violation> {
+        let fail = |detail: String| {
+            let key = String::from_utf8_lossy(key);
+            let detail = format!("key {key:?}, {place}: {detail}");
+            Err(Violation::new(Kind::Linearizability, detail))
+        };
+        for element in value.split_inclusive(|&byte| byte == b';') {
+            let shown = String::from_utf8_lossy(element);
+            let appends = |call: &&Call| {
+                matches!(&call.action, Action::Append { key: of, element: appended }
+                    if of == key && appended == element)
+            };
+            let Some((id, call)) = self.calls.iter().find(|(_, call)| appends(call)) else {
+                return fail(format!("element {shown} was appended by no request"));
+            };
+            if matches!(call.done, Some((_, Outcome::Refused))) {
+                return fail(format!(
+                    "append {id} of element {shown} was refused and took effect"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Checks that the history is linearizable; see the [module](self).
     pub fn check(&self) -> Result<(), Violation> {
         let fail = |detail: String| Err(Violation::new(Kind::Linearizability, detail));
@@ -207,6 +244,17 @@ impl History {
                         && element.iter().filter(|&&byte| byte == b';').count() == 1;
                     if !whole {
                         return Err(format!("request {id} appends {element:?}, not an element"));
+                    }
+                    if let Some((_, Outcome::Done(told))) = done
+                        && !told.is_empty()
+                        && told != element
+                    {
+                        return Err(format!(
+                            "append {id} of element {} was answered with the reply to the \
+                             append of element {}",
+                            String::from_utf8_lossy(element),
+                            String::from_utf8_lossy(told)
+                        ));
                     }
                     let append = Append {
                         id,

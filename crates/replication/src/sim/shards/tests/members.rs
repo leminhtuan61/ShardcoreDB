@@ -235,6 +235,9 @@ impl Cluster {
         self.operator.heal(&mut self.world, PATIENCE)?;
         let mut left = 30 * SECOND;
         loop {
+            // A removed node that was never told is stopped, once the
+            // members that stay have the removal.
+            self.operator.retire(&mut self.world);
             let rest = self.at_rest();
             if rest.is_ok() {
                 break;
@@ -293,15 +296,20 @@ impl Cluster {
 
 /// The settings of the nodes of a run with changing members: as
 /// [`node_of`] draws them, with one to four shards, and a removed node
-/// that ends at once, after a few ticks, or after a few seconds.
+/// that ends at once, after a few ticks, or after a few seconds. The
+/// threads of the shards are kept from running a quarter as often as
+/// there: a change of the members that a script asks for has to get
+/// through in the time the script gives it.
 fn member_node(seed: u64) -> ShardNodeConfig {
     let shards = [2, 1, 3, 4][(seed % 4) as usize];
+    let node = node_of(seed);
     ShardNodeConfig {
         shards,
+        stall_permille: node.stall_permille / 4,
         checked_shard: (seed / 4 % u64::from(shards)) as u32,
         leave_ticks: [0, 3, 0, 30][(seed / 2 % 4) as usize],
         wait_permille: [0, 400][(seed / 3 % 2) as usize],
-        ..node_of(seed)
+        ..node
     }
 }
 
