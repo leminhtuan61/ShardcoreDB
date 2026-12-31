@@ -17,7 +17,7 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 
 | Option | Meaning |
 |---|---|
-| `--bind ADDR`, `--port PORT` | Address and port to listen on (default `127.0.0.1`, `6379`; port `0` picks a free port) |
+| `--bind ADDR`, `--port PORT` | Address and port to listen on (default `127.0.0.1`, `6379`; port `0` picks a free port). A port that is in use is asked for again every 50 ms for up to two seconds, since the port of a server that has just ended stays in use for a moment; a start that had to wait says so on standard error, with the time and the number of tries, and one that still finds the port in use ends with `cannot listen: Address already in use` and status 1 |
 | `--threads N` | Number of threads, each owning one shard: 1 to 256 (default: one per available core). See [Number of threads](#number-of-threads) |
 | `--no-pin` | Do not pin threads to cores |
 | `--snapshot-dir DIR` | Directory for [snapshots](snapshots.md): `BGSAVE` and `SAVE` write there, and the server loads from there when it starts (default: none, no snapshots) |

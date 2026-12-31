@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -377,8 +377,15 @@ impl Server {
             snapshot_dir = Some(Arc::new(dir));
         }
 
-        let listeners = bind(config.addr, threads).map_err(StartError::Bind)?;
+        let mut wait = ListenWait::default();
+        let in_use = |error: &io::Error| error.kind() == io::ErrorKind::AddrInUse;
+        let listeners = wait
+            .retry(|| bind(config.addr, threads), in_use)
+            .map_err(StartError::Bind)?;
         let addr = listeners[0].local_addr().map_err(StartError::Bind)?;
+        if let Some(waited) = wait.waited() {
+            eprintln!("shardcoredb: the port for clients, {addr}, was {waited}");
+        }
 
         // The ports for the other nodes, and their addresses; then, with
         // nothing left that this process can find wrong, the directory is
@@ -409,10 +416,24 @@ impl Server {
             if let (false, Some(listens)) = (others.is_empty(), roster.listen) {
                 let unreachable =
                     |error: &dyn std::fmt::Display| StartError::Peers(error.to_string());
+                // One wait for all of them: a server that has just ended
+                // there leaves its ports together.
+                let mut wait = ListenWait::default();
+                let in_use = |error: &crate::peer::ListenError| {
+                    error.error.kind() == io::ErrorKind::AddrInUse
+                };
                 for thread in 0..threads {
-                    let listener = crate::peer::listen(listens.ip(), listens.port(), thread)
+                    let listen = || crate::peer::listen(listens.ip(), listens.port(), thread);
+                    let listener = wait
+                        .retry(listen, in_use)
                         .map_err(|error| unreachable(&error))?;
                     peer_listeners.push(listener);
+                }
+                if let Some(waited) = wait.waited() {
+                    eprintln!(
+                        "shardcoredb: the ports for the other nodes, from {listens} on, were \
+                         {waited}"
+                    );
                 }
                 // Looked up here, where the resolver may take its time:
                 // the threads find the answers and do not wait for it. A
@@ -728,6 +749,90 @@ impl Drop for Server {
     }
 }
 
+/// How long a start goes on asking for an address that is in use before
+/// it gives up; see [`ListenWait`].
+const LISTEN_WAIT: Duration = Duration::from_secs(2);
+
+/// The time between two tries of [`ListenWait`].
+const LISTEN_EVERY: Duration = Duration::from_millis(50);
+
+/// The patience of a start with an address that is in use.
+///
+/// A server that is started right after another one has ended on the same
+/// ports can find them in use although that process is gone: the kernel
+/// takes the ring of a thread apart after the process, and the listening
+/// socket that the ring still accepts on stays until then. That is a
+/// matter of milliseconds, so a start asks again every [`LISTEN_EVERY`]
+/// for up to [`LISTEN_WAIT`], counted from the first refusal over all the
+/// sockets of one wait, and then fails as it would have at once: a port
+/// that another server really holds is still refused.
+#[derive(Debug, Default)]
+struct ListenWait {
+    /// When an address was first found in use.
+    began: Option<Instant>,
+    /// How often an address was found in use.
+    refused: u32,
+    /// How long the start has slept for it.
+    slept: Duration,
+}
+
+impl ListenWait {
+    /// What `open` returns, asked again while it fails with an error that
+    /// `in_use` takes for an address in use and the time is not up.
+    fn retry<T, E>(
+        &mut self,
+        mut open: impl FnMut() -> Result<T, E>,
+        in_use: impl Fn(&E) -> bool,
+    ) -> Result<T, E> {
+        loop {
+            match open() {
+                Err(error) if in_use(&error) => {
+                    let began = *self.began.get_or_insert_with(Instant::now);
+                    if began.elapsed() >= LISTEN_WAIT {
+                        return Err(error);
+                    }
+                    self.refused += 1;
+                    thread::sleep(LISTEN_EVERY);
+                    self.slept = began.elapsed();
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// What there is to say if the start had to wait, for the line it
+    /// prints then: an operator who sees a start take longer finds the
+    /// reason, and how long it was.
+    fn waited(&self) -> Option<Waited> {
+        (self.refused > 0).then_some(Waited {
+            tries: self.refused + 1,
+            slept: self.slept,
+        })
+    }
+}
+
+/// How a start came by an address that was in use at first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Waited {
+    /// How often the address was asked for, the time it was given
+    /// included.
+    tries: u32,
+    /// The time between the first refusal and the last try.
+    slept: Duration,
+}
+
+impl std::fmt::Display for Waited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "still in use, as happens for a moment after a server that listened there has \
+             ended: the start waited {} ms and listened at try {}",
+            self.slept.as_millis(),
+            self.tries
+        )
+    }
+}
+
 /// Binds `threads` listening sockets to `addr`, all to the same port.
 fn bind(addr: SocketAddr, threads: usize) -> io::Result<Vec<TcpListener>> {
     if addr.port() != 0 {
@@ -758,4 +863,82 @@ fn listener(addr: SocketAddr) -> io::Result<TcpListener> {
     socket.bind(&addr.into())?;
     socket.listen(LISTEN_BACKLOG)?;
     Ok(socket.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn in_use(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::AddrInUse
+    }
+
+    /// A listener on a port of its own, and its address.
+    fn held() -> (TcpListener, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        (listener, addr)
+    }
+
+    #[test]
+    fn an_address_that_is_let_go_a_moment_later_is_had_and_the_wait_is_told() {
+        let (listener, addr) = held();
+        let free = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            drop(listener);
+        });
+        let mut wait = ListenWait::default();
+        let began = Instant::now();
+        let second = wait.retry(|| TcpListener::bind(addr), in_use);
+        free.join().unwrap();
+        assert!(second.is_ok(), "{second:?}");
+        assert!(began.elapsed() < LISTEN_WAIT);
+        let waited = wait.waited().expect("the address was in use");
+        assert!(waited.tries >= 2, "{waited:?}");
+        assert!(waited.slept >= Duration::from_millis(250), "{waited:?}");
+        let said = waited.to_string();
+        let numbers = format!(
+            "waited {} ms and listened at try {}",
+            waited.slept.as_millis(),
+            waited.tries
+        );
+        assert!(said.ends_with(&numbers), "{said}");
+    }
+
+    #[test]
+    fn an_address_that_stays_in_use_is_refused_when_the_time_is_up() {
+        let (_listener, addr) = held();
+        let mut wait = ListenWait::default();
+        let began = Instant::now();
+        let refused = wait.retry(|| TcpListener::bind(addr), in_use);
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert!(began.elapsed() >= LISTEN_WAIT);
+        // The time is one for all the sockets of a start: the next one
+        // that is in use is refused at once.
+        let began = Instant::now();
+        let refused = wait.retry(|| TcpListener::bind(addr), in_use);
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert!(began.elapsed() < LISTEN_EVERY);
+    }
+
+    #[test]
+    fn nothing_but_an_address_in_use_is_waited_for() {
+        let mut wait = ListenWait::default();
+        let mut asked = 0;
+        let denied = wait.retry(
+            || {
+                asked += 1;
+                Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+            in_use,
+        );
+        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(asked, 1);
+        assert_eq!(wait.waited(), None);
+        // Nor is anything said of a start that had its address at once.
+        let (_listener, addr) = held();
+        assert_ne!(addr.port(), 0);
+        assert!(wait.retry(|| Ok::<_, io::Error>(()), in_use).is_ok());
+        assert_eq!(wait.waited(), None);
+    }
 }
