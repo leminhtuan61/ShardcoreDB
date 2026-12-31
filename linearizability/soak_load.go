@@ -91,9 +91,11 @@ func (s *soakSession) do(ctx context.Context, args ...string) (reply string, out
 		}
 		s.c = c
 	}
-	call = time.Now()
+	// On the wall clock, by which the servers let keys run out: a machine
+	// that slept has a clock that went on while the test program did not.
+	call = time.Now().Round(0)
 	reply, err := s.c.do(s.timeout, args...)
-	ret = time.Now()
+	ret = time.Now().Round(0)
 	switch {
 	case err != nil:
 		s.move()
@@ -293,7 +295,7 @@ func (w *soakWriter) size() int {
 // send runs a command and counts it.
 func (w *soakWriter) send(ctx context.Context, args ...string) (string, int, time.Time, time.Time) {
 	reply, outcome, call, ret := w.sess.do(ctx, args...)
-	w.s.load.count(outcome, ret.Sub(call), strings.HasPrefix(reply, "-OOM"))
+	w.s.load.count(outcome, max(ret.Sub(call), 0), strings.HasPrefix(reply, "-OOM"))
 	if outcome == soakOpen && connectionClosed(reply) {
 		w.s.load.closed.Add(1)
 	}
@@ -617,6 +619,7 @@ func (s *soak) windows(ctx context.Context) {
 		}
 		kind := windowWorkloads[n%len(windowWorkloads)]
 		history := newHistory()
+		steps := s.steps.Load()
 		load := newWorkload(kind, s.nodes, 3, history, s.o.opTimeout, 25*time.Millisecond)
 		for i := range load.keys {
 			load.keys[i] = fmt.Sprintf("lin:%d:%d", n, i)
@@ -650,6 +653,9 @@ func (s *soak) windows(ctx context.Context) {
 		verdict := checkHistory(ops, checkOptions{timeout: s.so.windowCheck, clockBound: s.so.bound})
 		s.windowsRun.Add(1)
 		switch {
+		case s.steps.Load() != steps:
+			// The times of the history are not those of the servers' clocks.
+			s.windowsOpen.Add(1)
 		case verdict.Result == porcupine.Illegal:
 			path := filepath.Join(s.o.out, fmt.Sprintf("window-%d.jsonl", n))
 			info := RunInfo{Seed: s.o.seed, Workload: kind, Clients: 3, Readers: 1, Keys: len(load.keys), Nodes: s.o.nodes, Server: s.o.bin, ClockBoundMs: s.so.bound.Milliseconds()}

@@ -140,6 +140,10 @@ type soak struct {
 	// The time since which no fault is under way, in nanoseconds; 0 while
 	// one is.
 	quiet atomic.Int64
+	// How often the wall clock was seen to jump.
+	steps atomic.Int64
+	// When the test program last went on after a stall, in nanoseconds.
+	resumed atomic.Int64
 	// A fault, a stall or a check touched the interval of the load that is
 	// being measured.
 	dirty atomic.Bool
@@ -246,8 +250,40 @@ func (s *soak) stalled(away time.Duration) {
 	s.stalls.sum += away
 	s.stalls.count++
 	s.stalls.mu.Unlock()
+	stoodStill.Add(int64(away))
+	s.resumed.Store(time.Now().UnixNano())
 	s.dirty.Store(true)
 	s.event("stall: the test program stood still for %v; no limit counts that time", away.Round(time.Millisecond))
+}
+
+// The smallest jump of the wall clock that is noted.
+const clockStep = 250 * time.Millisecond
+
+// stepOf is how far the wall clock went ahead of, or fell behind, the time
+// that passed between two readings of both clocks.
+func stepOf(before, after time.Time) time.Duration {
+	return after.Round(0).Sub(before.Round(0)) - after.Sub(before)
+}
+
+// watchClock notes every jump of the wall clock until the context ends. The
+// clock of a machine that slept jumps ahead when it wakes, while neither the
+// test program nor the servers were running, and keys run out with it.
+func (s *soak) watchClock(ctx context.Context) {
+	last := time.Now()
+	for ctx.Err() == nil {
+		sleep(ctx, stallStep)
+		now := time.Now()
+		if step := stepOf(last, now); step >= clockStep || step <= -clockStep {
+			s.stepped(step)
+		}
+		last = now
+	}
+}
+
+func (s *soak) stepped(step time.Duration) {
+	s.steps.Add(1)
+	s.dirty.Store(true)
+	s.event("clock: the wall clock jumped by %v, as after a sleep of the machine; keys run out by it", step.Round(time.Millisecond))
 }
 
 // event writes a line about the run to events.log and to the output.
@@ -291,11 +327,16 @@ func (s *soak) failed() []string {
 }
 
 // settled reports whether a write without a reply, sent at `since`, has
-// been decided: it is old enough, and no fault has been under way for a
-// while.
+// been decided: it is old enough, and neither a fault nor a stall, which
+// stops the servers as well, has been under way for a while.
 func (s *soak) settled(since time.Time) bool {
-	quiet := s.quiet.Load()
-	return quiet != 0 && time.Since(since) >= s.so.grace && time.Since(time.Unix(0, quiet)) >= s.so.grace/2
+	quiet, awake, now := s.quiet.Load(), lastAwake.Load(), time.Now()
+	if quiet == 0 || (awake != 0 && s.c != nil && now.Sub(time.Unix(0, awake)) > time.Second) {
+		// A fault is under way, or a stall has just ended and is not
+		// noted yet.
+		return false
+	}
+	return now.Sub(since) >= s.so.grace && now.Sub(time.Unix(0, quiet)) >= s.so.grace/2 && now.Sub(time.Unix(0, s.resumed.Load())) >= s.so.grace
 }
 
 // target is the number of keys every writer is to have in use now: it rises
@@ -389,6 +430,7 @@ func (s *soak) start(ctx context.Context, clients *sync.WaitGroup) {
 		run(w.run)
 	}
 	run(s.probe)
+	go s.watchClock(ctx)
 	if s.so.window > 0 {
 		run(s.windows)
 	}
@@ -847,7 +889,7 @@ func (s *soak) run(ctx context.Context) int {
 	}
 	finish()
 	if s.c != nil && !s.violated.Load() {
-		if err := checkMembers(s.c, time.Now().Add(s.o.recovery)); err != nil {
+		if err := checkMembers(s.c, runNow().Add(s.o.recovery)); err != nil {
 			s.finding("%v", err)
 		}
 		if err := s.c.Gone(); err != nil {

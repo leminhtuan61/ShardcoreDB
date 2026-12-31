@@ -588,6 +588,9 @@ func (s *soak) report(interrupted bool) int {
 	var lines []string
 	add := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
 	l := &s.load
+	if steps := s.steps.Load(); steps > 0 {
+		add("the wall clock jumped %d times; the windows of the linearizability test it touched are without a verdict", steps)
+	}
 	add("ran for %v (%v without the %d stalls of the test program, %v in all)", time.Since(s.started.t).Round(time.Second), s.elapsed().Round(time.Second), s.stalls.count, s.stalls.total().Round(time.Millisecond))
 	add("%d commands answered (%d of them -OOM), %d refused by a node that does not serve, %d without a reply (%d of them had their connection closed by the server, as a write that is done in part has); %d writes of keys left open and read back later",
 		l.answered.Load(), l.ooms.Load(), l.refusals.Load(), l.unanswered.Load(), l.closed.Load(), l.opened.Load())

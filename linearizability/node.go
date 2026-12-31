@@ -127,7 +127,7 @@ func (n *processNode) Start() error {
 	// and a server that finds one of them taken exits, possibly after it
 	// has answered a first PING. So a server that exits at once is started
 	// again a few times before that counts as a failure.
-	deadline := time.Now().Add(n.ready)
+	deadline := runNow().Add(n.ready)
 	for attempt := 1; ; attempt++ {
 		err := n.startOnce(deadline)
 		if err == nil || errors.Is(err, errNoProgress) || attempt == 5 {
@@ -190,7 +190,7 @@ func (n *processNode) startOnce(deadline time.Time) error {
 			n.started = true
 			return nil
 		}
-		if time.Now().After(deadline) {
+		if overdue(deadline) {
 			_ = cmd.Process.Kill()
 			<-exited
 			return fmt.Errorf("%w: node %d gave no reply to PING within %v of its start", errNoProgress, n.id, n.ready)

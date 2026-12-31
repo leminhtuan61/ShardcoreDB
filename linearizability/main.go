@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -535,6 +536,32 @@ const stallThreshold = 2 * time.Second
 // How often the watch wakes up.
 const stallStep = 50 * time.Millisecond
 
+var (
+	// How long the test program has stood still in the long run, in
+	// nanoseconds. A run of the linearizability test leaves it at 0: a run
+	// that misses a time limit after a stall is void there.
+	stoodStill atomic.Int64
+	// When the watch last woke up, in nanoseconds; 0 without a watch.
+	lastAwake atomic.Int64
+)
+
+// runNow is the time on a clock that stood still while the test program
+// did. Time limits on the servers are set and looked at on this clock.
+func runNow() time.Time {
+	return time.Now().Add(-time.Duration(stoodStill.Load()))
+}
+
+// overdue reports whether a time limit set on that clock has passed. A stall
+// is noted a moment after it ends, so a limit that seems to have passed is
+// looked at once more.
+func overdue(deadline time.Time) bool {
+	if !runNow().After(deadline) {
+		return false
+	}
+	time.Sleep(3 * stallStep)
+	return runNow().After(deadline)
+}
+
 // watchStalls starts the watch; every stall becomes a line of the history.
 func watchStalls(history *History) *stallWatch {
 	return watchStallsWith(func(away time.Duration) {
@@ -559,6 +586,7 @@ func watchStallsWith(note func(away time.Duration)) *stallWatch {
 				note(away)
 			}
 			last = time.Now()
+			lastAwake.Store(last.UnixNano())
 		}
 	}()
 	return w

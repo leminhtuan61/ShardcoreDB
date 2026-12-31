@@ -230,7 +230,7 @@ func (f *soakFake) execute(node *soakFakeNode, core int, args []string) string {
 				if err != nil {
 					return "-ERR value is not an integer or out of range\r\n"
 				}
-				value.until = time.Now().Add(time.Duration(ms) * time.Millisecond)
+				value.until = time.Now().Round(0).Add(time.Duration(ms) * time.Millisecond)
 				i++
 			default:
 				return "-ERR syntax error\r\n"
@@ -593,5 +593,47 @@ func TestSoakStallsDoNotCount(t *testing.T) {
 	s.stalled(time.Second)
 	if s.expired(begin, 200*time.Millisecond) {
 		t.Fatalf("a limit of 200 ms passed after %v of running", s.since(begin))
+	}
+	// The same for the limits of starts and changes of the members.
+	deadline := runNow().Add(-time.Millisecond)
+	if !overdue(deadline) {
+		t.Fatal("a limit in the past has not passed")
+	}
+	s.stalled(5 * time.Second)
+	if overdue(deadline) {
+		t.Fatal("a limit passed by the time of a stall")
+	}
+	// The servers stood still too: what was sent before is not decided.
+	if s.settled(time.Now().Add(-time.Hour)) {
+		t.Fatal("a write without a reply counts as decided right after a stall")
+	}
+}
+
+// A key runs out by the wall clock. After a sleep of the machine that clock
+// has moved on and the monotonic one has not: a value that is gone then is
+// no failure, and one that is still there is.
+func TestSoakClockStep(t *testing.T) {
+	sent := time.Now().Round(0)
+	value := soakValue{present: true, seq: 1, size: 20, ttl: 14 * time.Second, sent: sent, acked: sent}
+	after := sent.Add(time.Hour)
+	k := &soakKey{name: "w1:e5", kind: soakVolatile, cur: value}
+	if err := k.observe("$"+soakText(k.name, 1, 20), after, after, 500*time.Millisecond, false); err == nil {
+		t.Error("a value that outlived its time by the wall clock passed")
+	}
+	if err := k.observe(replyNil, after, after, 500*time.Millisecond, false); err != nil {
+		t.Error(err)
+	}
+	now := time.Now()
+	if step := stepOf(now, now.Add(time.Second)); step != 0 {
+		t.Errorf("a clock that did not jump: %v", step)
+	}
+	// The times the writers note carry no monotonic reading, or the
+	// comparisons above would ignore the jump.
+	f := newSoakFake(t)
+	s := &soakSession{nodes: f.endpoints, timeout: time.Second}
+	defer s.drop()
+	_, _, call, ret := s.do(context.Background(), "GET", "x")
+	if call != call.Round(0) || ret != ret.Round(0) {
+		t.Error("the times of a command have a monotonic reading")
 	}
 }

@@ -430,7 +430,10 @@ the test program is stopped with the servers. It notices, as a run of the linear
 test does, by a clock that it looks at every 50 ms: two seconds or more away is a stall.
 Every stall is a line of `events.log`; no time limit counts the time of a stall, the length
 of the run is counted without it, and the interval of the load it fell into is left out of
-the verdicts.
+the verdicts. A machine that sleeps stops its programs without their noticing, and its wall
+clock jumps when it wakes. Keys run out by that clock, on the servers and in what the
+writers expect; the jump is a line of `events.log`, and the window of the linearizability
+test it fell into gets no verdict.
 
 **The files** of a run are in `results/soak-<date>-<time>/` (`SOAK_OUT`):
 

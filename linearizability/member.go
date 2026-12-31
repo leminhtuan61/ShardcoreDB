@@ -288,7 +288,7 @@ func (n *memberNemesis) add() (string, error) {
 func (n *memberNemesis) promote(id int) (string, error) {
 	what := fmt.Sprintf("node %d promoted", id)
 	var last string
-	for deadline := time.Now().Add(n.recovery); ; time.Sleep(50 * time.Millisecond) {
+	for deadline := runNow().Add(n.recovery); ; time.Sleep(50 * time.Millisecond) {
 		if leader := n.cluster.node(n.leader()); leader != nil {
 			table, err := askMembers(leader.addr, memberTimeout)
 			switch line := table.line(id); {
@@ -311,7 +311,7 @@ func (n *memberNemesis) promote(id int) (string, error) {
 		} else {
 			last = "no node leads"
 		}
-		if time.Now().After(deadline) {
+		if overdue(deadline) {
 			return what, fmt.Errorf("%w: node %d was not a learner in every shard and connected to the leader within %v of the last fault (last: %s)", errNoProgress, id, n.recovery, last)
 		}
 	}
@@ -401,7 +401,7 @@ func (n *memberNemesis) refusal() (string, error) {
 	// The leader has to have noticed.
 	time.Sleep(n.electionTimeout + time.Second)
 	var reply string
-	for deadline := time.Now().Add(n.recovery); ; time.Sleep(50 * time.Millisecond) {
+	for deadline := runNow().Add(n.recovery); ; time.Sleep(50 * time.Millisecond) {
 		target := n.cluster.node(n.leader())
 		if target != nil {
 			var err error
@@ -413,7 +413,7 @@ func (n *memberNemesis) refusal() (string, error) {
 				return what, errors.New("the server does not know the command: " + reply)
 			}
 		}
-		if time.Now().After(deadline) {
+		if overdue(deadline) {
 			return what, fmt.Errorf("%w: the removal was neither done nor refused within %v (last: %s)", errNoProgress, n.recovery, reply)
 		}
 	}
@@ -634,7 +634,7 @@ func (n *memberNemesis) change(first int, disturb func() error, args ...string) 
 		return fmt.Sprintf("%s, %d attempts, %d without a reply; %s", command, attempts, silent, strings.Join(replies, "; "))
 	}
 
-	deadline := time.Now().Add(n.recovery)
+	deadline := runNow().Add(n.recovery)
 	for attempt := 1; ; attempt++ {
 		if disturbed != nil {
 			select {
@@ -645,9 +645,9 @@ func (n *memberNemesis) change(first int, disturb func() error, args ...string) 
 				}
 			default:
 			}
-			deadline = time.Now().Add(n.recovery)
+			deadline = runNow().Add(n.recovery)
 		}
-		if time.Now().After(deadline) {
+		if overdue(deadline) {
 			return settle(summary(attempt-1), fmt.Errorf("%w: %s was not answered +OK within %v", errNoProgress, command, n.recovery))
 		}
 		nodes := n.cluster.Endpoints()
@@ -727,7 +727,7 @@ func checkMembers(c *cluster, deadline time.Time) error {
 		if problem == "" {
 			return nil
 		}
-		if time.Now().After(deadline) {
+		if overdue(deadline) {
 			return fmt.Errorf("%w: the members do not agree on who they are: %s", errMembership, problem)
 		}
 	}
