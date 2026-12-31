@@ -500,7 +500,7 @@ output says if that accepts it: that a key with a time to live may go away at an
 
 ## Tests
 
-`make -C linearizability test` takes about four minutes and needs neither the server nor
+`make -C linearizability test` takes about five minutes and needs neither the server nor
 Linux.
 
 - **The checker** (`model_test.go`, `checks_test.go`) is fed histories written by hand,

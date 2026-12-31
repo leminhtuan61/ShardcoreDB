@@ -164,7 +164,8 @@ account, with what was run, is in
   - **x86-64.**
   - **Nodes on several hosts**: real network delay and loss, and peer ports on another
     address than loopback.
-  - **A run of many hours.** The longest run of one cluster is minutes.
+  - **A run of many hours.** The longest run of one cluster is 30 minutes, under load and
+    faults ([Testing](testing.md#a-long-run-of-one-cluster)).
   - Also: clocks that run at different speeds; three nodes with three different
     `--max-memory`; client libraries other than go-redis with a loop that follows the
     leader; snapshots of more than about half a gigabyte sent between nodes; a campaign

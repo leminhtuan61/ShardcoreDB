@@ -680,6 +680,75 @@ linearizability/run.sh -nodes 3 -node-threads 2 -workload multikey -keys 6 \
     -nemesis partition-leader -duration 30s -recovery 20s
 ```
 
+## A long run of one cluster
+
+The campaigns are many clusters that live for a minute. The long run of the
+[linearizability test](../linearizability/README.md#the-long-run) keeps one cluster of three
+real nodes (release build) alive for a given time, under a load that asks for a quarter of
+what its clients get out of the cluster, and checks it as it goes:
+
+```sh
+linearizability/soak.sh 6h                           # Linux, like the server
+make -C linearizability soak-linux SOAK_ARGS=30m     # in the development container
+```
+
+- **Load:** eight writers with keys of their own: values of 12 bytes to 16 KiB, counters,
+  keys with a time to live, `SET` with `NX` and `XX`, `MSET`, `MGET`, `DEL`, on a set of
+  keys that grows to 16000 and shrinks to a quarter of that again and again, under a
+  `--max-memory` that the keys reach near the top.
+- **Faults**, on average every two minutes: a node killed and started again, stopped and
+  continued, the same for the leader, a node kept away until the others have cut their
+  logs so that it needs a snapshot, and a node replaced under a new number with
+  `MEMBER ADD`, `PROMOTE` and `REMOVE`.
+- **Checked with every reply:** a read gives what the last acknowledged write of its key
+  left, and a counter is where its increments put it. No history of the run is kept: a
+  writer knows what its keys hold, and a key whose write got no reply is left alone until
+  it is read back. Short windows of the linearizability test run beside the writers.
+- **Checked about every five minutes, with the load standing still:** every key is read;
+  `DBSIZE` fits; all nodes have executed the same log entries and hold as many keys in
+  every shard; another node is made the leader and every key is read from it too. At the
+  end every node is read as the leader.
+- **Sampled every 30 seconds:** resident memory, open files, threads, log files and
+  snapshot files of every node, and throughput and latency of the load. Each series is
+  judged by its trend after a warm-up (the last third against the first, and the slope),
+  not by its maximum.
+- **The logs of the servers** must hold no line but those a healthy node writes.
+- **A machine that stands still** (a container that is paused) is recognised and noted;
+  no time limit counts that time.
+
+The checks themselves are tested against a stand-in that is told to do wrong: a run fails
+when an acknowledged `SET`, `INCRBY` or `DEL` is dropped, when one node leaves writes out
+(by the number of its keys, or by its values once it leads), and when memory grows with
+every sample.
+
+**What has been run.** One run of 30 minutes on 2026-12-31, on `main` at 63641ef plus
+the long run itself, three nodes of two threads in the Linux development container (Docker
+Desktop on an Apple M1 Pro, 8 vCPUs, the data directories on the bind-mounted macOS disk),
+`--max-memory` 14 MiB and `--raft-snapshot-bytes` 2 MiB:
+
+- 1,164,464 commands were answered at about 650 a second, a quarter of what the eight
+  writers got when nothing held them back; 3,105 of them with `-OOM`. 357 had no reply.
+- 14 faults: 3 kills and 4 stops of a node that did not lead, 2 kills and 2 stops of the
+  leader, a node kept away twice, which came back by a snapshot both times, and one node
+  replaced. After a kill or a stop of the leader no write was answered for 1.4 to 3.1
+  seconds; outside of the faults never for more than 0.2.
+- No acknowledged write was lost and no counter was off; the nodes were equal at all six
+  checks; every key was read from every node as the leader at the end; 120 windows were
+  linearizable; no line in the logs was unexpected.
+- Between the first and the last third after the warm-up of 5 minutes, open files stayed
+  at 36, log files at 4 MiB and snapshot files at 5 MiB per node. Throughput was 650 and
+  645 commands a second. The 99th percentile of the latency rose from 27 to 57 ms, close
+  to what the verdict allows (twice the first third and 5 ms).
+- **Resident memory rose, within what the verdict allows:** the highest of the nodes from
+  58 to 67 MiB. In two runs of the same length before, on `main` at 7bc82f0, it went from
+  68 to 70 and from 63 to 69. A process rises fast after its start and ever slower after
+  that, and few lived for more than 15 minutes before a fault ended them; 30 minutes do
+  not tell whether it levels off. The memory of the storage engine did not rise.
+
+**Not run yet: hours.** Thirty minutes show that the run and its checks work, and nothing
+about what hours of writes, log cuts and snapshots do to a cluster. The nodes were on one
+machine, with other jobs beside them.
+
 ## What is tested
 
 Each layer of the server has its own kind of test. Status labels are defined in
@@ -697,6 +766,7 @@ Each layer of the server has its own kind of test. Status labels are defined in
 | Replication: the per-shard driver | Unit tests of the per-shard driver on hand-driven nodes. A deterministic simulation of a group of replicas that runs that driver: the consensus protocol, write-ahead log, recovery, peer handshake and frames and request queue as they are, on simulated clocks, disks (lost unsynced data, torn writes, renames lost without a directory sync) and network (delay, loss, duplication, partitions), under crashes, power losses, stalls, clock jumps and disks that fail, write short and cannot be read, with one or several shards per node and their leaders kept on one node. Election safety, log matching, commit safety, leader completeness and state machine safety are checked for every shard after every step, convergence and the linearizability of the client history at the end. Log compaction and catching a member up with a snapshot run in most seeds, with the state of every store compared across replicas at every index, also after it was loaded from a snapshot. Bits flipped in a log file before its last sync mark: the member refuses to start and the others violate nothing; from the last sync mark on is the stated limit ([above](#flipped-bits-in-a-log-file)). Bounded apply, apply held by the owner, entries of the time alone, logs synced late, requests handed in after a pass and threads of single shards kept from running, with the ticks they missed given at once or dropped, run in part of the seeds, with every vote looked for on the disk when it is said; replicas with one rule left out show that the checks fire | Implemented |
 | Replication: the server | Against the real binary, with the `replication` feature: a single replicated node across restarts, kills and damaged logs (`replicated_node`), its snapshots and log cuts with kills at every file operation (`replicated_snapshots`), the time and memory rules (`replicated_rules`, `memory_limit`), three nodes on one host through the loss of the leader, refusals, mismatched nodes, expiry and the memory limit (`replicated_cluster`), snapshots sent between nodes with kills on either side (`replicated_transfer`), nodes that listen elsewhere than where they are reached (`replicated_peer_listen`), nodes that are added, promoted and removed, through restarts, a kill while the members are recorded, a name server that is slow or does not know a member, a node that comes back at another address behind its host name and is found by the nodes that went on running, a whole cluster that comes back at other addresses before its names follow (the names are in a file that the test changes, `SHARDCOREDB_TEST_HOSTS`; the rules of looking a name up again, of the turns of two addresses and of a name that does not resolve have unit tests with a resolver of their own in `cluster/names.rs` and `cluster/reach.rs`), a first peer that is set up differently, and a removed leader that is cut off from the node that stays or stopped between its shards (`replicated_membership`), the `MEMBER` commands on three to seven nodes: a cluster moved to other nodes, the refusals, a removal right after another voter has ended, ids and ports that are not taken, what `MEMBER LIST` and `INFO` say on every thread right after a `+OK`, commands on keys and on the members in one write, a node added under a host name that does not exist, a node that was down during two changes, and the nodes ended before a change is proposed, when the first shard has applied it, before another shard follows, while the members are recorded and while a learner takes a snapshot in (`replicated_member_commands`); the existing server suites and the client checks against a single replicated node; go-redis following the leader of three nodes; the [linearizability test](../linearizability/README.md) against three nodes, of which `make check-linux` runs a short campaign. Not covered: power loss, real disks, more than one host ([Replication](replication.md#limits-and-what-has-not-been-verified)) | Implemented |
 | Cluster of nodes | Black box: three server processes whose links go through the linearizability test program, under slow links, partitions (also in one direction, of the leader node, and coming and going), kills of the leader node and of a majority, a leader node stopped for longer than an election, stepped clocks, and nodes caught up by a snapshot; clients on single keys, on several shards at once, on counters and on keys with a time to live; every key's history checked for linearizability, counters for lost and doubled increments, refused commands for effects; a node started without its data or on an older copy of it must not go on. The one finding so far is fixed ([above](#what-the-campaigns-have-found)) | Implemented |
+| Long run of a cluster | One cluster of three real nodes under a moderate load for a given time, with nodes killed, stopped, kept away until they need a snapshot and replaced with the `MEMBER` commands ([above](#a-long-run-of-one-cluster)): every reply against what its key must hold, all keys read back and the nodes compared with the load standing still, every node read as the leader at the end, memory, open files, threads and files judged by their trend, throughput and latency over time, the servers' logs line by line; the checks fail against a stand-in that drops a write, lets a node differ or grows | Implemented; run for 30 minutes so far |
 | Hot keys | Unit tests of the sketch (a key read far more than others is found; uniform reads over 250,000 keys promote nothing) and of the rounds that hold a write's reply. Dispatcher tests with hand-overs in a chosen order: a read from a copy needs no round trip; a write is answered only once every copy has it, while a thread that has not seen it may still return the old value; a pipelined read behind a write or a read of the same connection goes to the owner; `DEL`, `PEXPIRE` and a deadline closer than the margin reach the copies; `MSET` and `DEL` over several shards and `MSET` on the owner's shard alone are answered after the copies have the result; a key with a hash tag is copied and written through the shard of its tag; a key read no more loses its copies; copies are not counted by `DBSIZE`. A randomized dispatcher test: one write at a time from random threads, reads from every thread, batches handed over in random order, over 200 seeds; no read dispatched after a write was answered returns an older value, and no reader sees a value go back. The multi-core simulation runs every interleaving a second time with copies made after three reads. Against the server: the same property with readers in pipelines on 4 threads while 2,000 writes come from every thread; `DEL`, `PEXPIRE`, `SET ... PX`, `PERSIST` and `INCR` of hot keys seen on every thread; a snapshot after writes to hot keys restores each key once with its last value; `--hot-keys off` | Implemented |
 | Semantics | Differential test: the same seeded random command stream on a pinned Redis and on ShardcoreDB with 4 threads, every reply compared; run in CI with a fresh seed each time | Implemented |
 | Snapshot | Engine: random writes, deletes, expiry changes, sweeps, cleaner steps and snapshot steps interleaved over many seeds, the loaded snapshot compared with the model as it was when the snapshot began; a bound on the engine's extra memory during a snapshot. Server: connections writing during `BGSAVE` on several thread counts, restart (also with a different thread count), comparison with a model per connection; the server killed in the middle of a snapshot; heavy writes during a snapshot. Files: truncation at every length and a flipped bit at every position are detected; wrong version and missing files are startup errors | Implemented |
