@@ -993,6 +993,24 @@ flowchart LR
   the disk during a snapshot; it stops executing its log instead. A node that is too far
   behind for the leader's log is sent the snapshot file in pieces over the peer
   connection.
+- **One process per data directory, and no write of a dead one.** A node holds a `flock`
+  on the file `LOCK` of its data directory, taken with an ordinary call outside the
+  ring, and the kernel releases it when the last thread of the process has gone. The
+  files of a shard are written through the ring of its thread, and the kernel takes a
+  ring apart only after its process is gone, so the question is whether a write that a
+  killed server had submitted can reach a file after the next server has opened it. It
+  cannot, because the writes are **buffered**: a buffered write or sync that the ring
+  could not finish at once is carried out by a thread of the process (io-wq), and a
+  process that ends waits for those threads, finishing what runs and cancelling what
+  has not begun, before it closes its descriptors and before it can be waited for. The
+  lock is held until then. What outlives the process in the ring are requests that wait
+  for an event, such as the accept on a listening socket, which is why a port can still
+  be in use for a moment after its server has ended.
+  This was read in the source of Linux 6.4 and tried there: a server killed under
+  writes, its directory compared with itself a second later, 900 times, with and
+  without replication, never differed. **A write with `O_DIRECT` is another matter**: it
+  is under way below the file system when the process ends and can complete afterwards.
+  Whoever brings in direct I/O for these files has to answer the question again.
 - **Peer transport.** Thread `i` listens on the node's peer port plus `i`; of two nodes
   the one with the lower id connects. A connection starts with a handshake (cluster id,
   number of threads, shard layout, snapshot format) and then carries length-prefixed,

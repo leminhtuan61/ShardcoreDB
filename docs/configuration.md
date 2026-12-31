@@ -49,6 +49,13 @@ default, one thread per core the process may use.
   eventfd); the receive buffers, 16 MiB by default, which take memory only as they are
   used; one spare log segment of 1 MiB, counted in `used_memory` from the start; and about
   84 MiB of address space.
+- **What a thread keeps of the batches it has emptied.** The threads pass each other
+  operations and results in batches, and a thread keeps batches that were emptied to
+  hand them over again, so that steady traffic allocates nothing. It keeps at most 64 of
+  them, none that has grown beyond 1 MiB, and no more than 4 MiB in all; what is beyond
+  that is freed. A batch keeps the size of the most it has carried, which on a
+  replicated shard is everything one turn of the log released for the connections of
+  one thread. This memory is not counted in `used_memory`.
 - **What a pair of threads costs.** Every thread has a ring to every other thread, of
   `--ring-capacity` slots of 96 bytes: about 6 KiB per ordered pair with the default
   capacity, so `N × (N − 1) × 6 KiB` in total. That is 1.5 MiB with 16 threads, 6 MiB
@@ -332,8 +339,9 @@ does:
   (`member_4:addr=10.0.0.4:7000,role=learner,shards=2/2,connected=1,behind=0`),
   `peer_frames_dropped`, and what the members of the shards have counted, added up over
   the shards, as `raft_*` lines. `sending` is the number of nodes the shard is sending a
-  snapshot to, and `loading` is 1 while a snapshot of another node arrives. The per-shard
-  figures are those of the last tick, except `ready`.
+  snapshot to, and `loading` is 1 while a snapshot of another node arrives. A thread
+  publishes the figures of its shard at the beginning of every turn of its loop, which on
+  a thread without work is once per tick.
 - **`ready:1` says that the node has caught up with its own past.** A node answers `PING`
   as soon as its threads run, which on a node of a cluster is before it has heard from
   the others; until then a command on a key is answered `-TRYAGAIN`. A shard is ready
@@ -344,9 +352,9 @@ does:
   command on a key is served or answered with the node that serves it (`-READONLY`).
   `ready` goes back to 0 while a shard has no leader or is being sent a snapshot. It does
   not say that the node has everything the leader has: compare `commit` and `applied` of
-  the shard's line on both nodes for that, to within a tick: a node publishes these figures
-  at its ticks, so a write that the leader has just acknowledged may not be counted in its
-  `commit` yet. Clients and scripts that start nodes wait for
+  the shard's line on both nodes for that, to within a tick: a thread publishes these figures
+  at the beginning of a turn of its loop, so a write that the leader has just acknowledged
+  may not be counted in its `commit` until the thread's next turn, a tick later at most. Clients and scripts that start nodes wait for
   `ready:1` instead of sending a command until it is taken.
 - **A node that is set up differently is refused.** Nodes compare their cluster id, their
   number of threads, the rule that assigns keys to shards and the snapshot format when they
@@ -421,7 +429,7 @@ without it.
 | `--node-id N` | This node's id, 1 or higher; one of the ids of `--peers`. Required with `--peers` |
 | `--cluster-id ID` | A number that all nodes of one cluster share, and that tells it apart from another cluster. Required with `--peers` |
 | `--data-dir DIR` | Directory for the logs and snapshots of the node. Required with `--peers`. One server at a time runs on it: a server holds an exclusive lock on the file `LOCK` in it for as long as it runs. `--snapshot-dir` is refused together with `--peers` |
-| `--cluster-state new\|existing\|join` | `new`: this is the first start of a new cluster, the data directory is empty or missing (it is created) and becomes this node's; refused on a directory that is a node's already. `existing` (the default): the node starts only on the data directory it had; an empty or missing one is refused, because a node that lost its data cannot rejoin. A node that is alone in `--peers` starts on an empty directory with either. `join`: the first start of a node that a running cluster is to add, on an empty or missing data directory, with `--peers` naming it and nodes of the cluster; it holds nothing until it is added (see [Replication](replication.md#membership-is-fixed)) |
+| `--cluster-state new\|existing\|join` | `new`: this is the first start of a new cluster, the data directory is empty or missing (it is created) and becomes this node's; refused on a directory that is a node's already. `existing` (the default): the node starts only on the data directory it had; an empty or missing one is refused, because a node that lost its data cannot rejoin. A node that is alone in `--peers` starts on an empty directory with either. `join`: the first start of a node that a running cluster is to add, on an empty or missing data directory, with `--peers` naming it and nodes of the cluster; it holds nothing until it is added (see [Replication](replication.md#changing-the-members)) |
 | `--wal-sync always\|interval:MS\|never` | When the log is synced to the disk: before a write is answered, at most every `MS` milliseconds, or never (default `always`). `interval:MS` is not available yet. Not recorded in `node.meta`: give every node the same. What `never` risks in a cluster is under [Replication](replication.md#--wal-sync) |
 | `--raft-tick-ms MS` | Length of one tick, the unit of the two options below (default 100) |
 | `--raft-election-ticks N` | Ticks without a leader after which a node asks to be elected (default 10); greater than `--raft-heartbeat-ticks` |
