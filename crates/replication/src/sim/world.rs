@@ -664,6 +664,17 @@ impl<N: Node> World<N> {
         self.restart(node)
     }
 
+    /// The machine is taken out for good: the node goes down, if it is
+    /// up, as when its process is stopped, and is
+    /// [absent](Self::is_absent) from then on, so that nothing but
+    /// [`enlist`](Self::enlist) starts it again. Its disk keeps what it
+    /// holds.
+    pub fn dismiss(&mut self, node: NodeId) {
+        self.crash(node, Crash::Process);
+        trace!(self, "n{node} dismiss");
+        self.slots[node].absent = true;
+    }
+
     /// The node loses its disk: it goes down, as with the power, and what
     /// its disk held is gone. The node is [absent](Self::is_absent) from
     /// then on; a test decides whether the machine comes back, as another

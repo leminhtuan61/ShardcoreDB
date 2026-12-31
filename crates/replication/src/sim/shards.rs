@@ -69,17 +69,43 @@
 //!   one at a time, and says when every shard of the node has made it. A
 //!   node that every one of its shards finds removed ends
 //!   ([`ShardNodeConfig::leave_ticks`]); until then the groups that have
-//!   not made the removal count it, for [`LEAVE_WAIT_TICKS`] at most. With a connection per packet nobody
+//!   not made the removal count it, and it stays for as long as that
+//!   takes, as a server does. A shard of it may never learn of the
+//!   removal, because the others have stopped talking to the node; it is
+//!   then the operator who stops it, once every member that stays has
+//!   the removal ([`Operator::retire`](super::members::Operator::retire)).
+//!   With a connection per packet nobody
 //!   is told the members behind a handshake, so a node that drops the
 //!   packet of a removed node answers with its members. A member that
 //!   asks for no votes and hears nothing calls the others now and then
 //!   ([`KNOCK_TICKS`]), which gets it that answer, or the members behind
 //!   the handshake of a lasting connection.
+//! * **Threads.** A server gives each shard a thread of its own, which
+//!   takes what has arrived, hands it to the shard and ends the pass with
+//!   one [`Shard::finish`]. Two things follow from that, and the node does
+//!   both when its settings say so:
+//!   * requests can be handed in after the pass has ended
+//!     ([`ShardNodeConfig::late_permille`]), as a server does for a
+//!     connection that was paused and has room again. They wait in the
+//!     shard, with whatever happens to it meanwhile, until the next
+//!     `finish`;
+//!   * a thread can be kept from running
+//!     ([`ShardNodeConfig::stall_permille`]), for less than a tick or for
+//!     several election timeouts, while the threads of the other shards
+//!     go on. What arrives for its shard meanwhile waits. When it runs
+//!     again it takes all of it in one pass, with one `finish` at the
+//!     end, and gives the ticks that were due in one of the two ways a
+//!     server has done it ([`Ticks`]).
+//!
+//!   The simulation stalls whole nodes as well; the node counts its ticks
+//!   by the same rule then.
 //! * **Clients.** A request is an append to a key or a read of a key
 //!   ([`Request`]), and several may arrive together, as a pipeline does.
 //!   Each goes to the shard of its key ([`shard_of`]) as a write or a
 //!   read, with a ticket that says which request it is. The steps a shard
-//!   hands out are run against a [`KvStore`] per shard and answered.
+//!   hands out are run against a [`KvStore`] per shard and answered. The
+//!   reply to an append holds the element that the store appended for
+//!   it, so that a reply that is another request's shows.
 //!
 //! The checks of a [`World`](super::World) look at one log per node. A
 //! node with several shards shows them the log of one shard
@@ -378,10 +404,12 @@ pub const LATE_MS: u64 = 3_000;
 /// not vote calls the other nodes.
 pub const KNOCK_TICKS: u64 = 10;
 
-/// For how many ticks a node whose shard 0 has found that the node was
-/// removed waits for its other shards to find out, before it ends without
-/// them: ten times the shortest election timeout of the default settings.
-pub const LEAVE_WAIT_TICKS: u64 = 100;
+/// Most ticks made up for at once after a stall.
+const MAX_TICKS: u64 = 100;
+
+/// The longest a thread is kept from running, in election timeouts of
+/// the first shard.
+pub const MAX_STALL_ELECTIONS: u64 = 4;
 
 /// The longest a node holds apply, in ticks.
 pub const MAX_HOLD_TICKS: u64 = 8;
@@ -455,6 +483,25 @@ pub enum Fault {
     /// the node was removed from the group, although another of its
     /// shards has not made the removal.
     RefuseRemovedSnapshot,
+    /// A write that was answered with the request to try again, because
+    /// it was not proposed, is handed to the shard once more when the
+    /// node next leads, and the client hears nothing of it.
+    ProposeRefused,
+    /// A write is answered with the reply to the write that the shard
+    /// executed before it.
+    ReplyOfTheLast,
+}
+
+/// How a thread that was kept from running gives the ticks that were due
+/// meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ticks {
+    /// All of them at once, before it takes what has arrived: what a
+    /// server did earlier, and what another owner of a shard may do.
+    MadeUp,
+    /// One, after it has taken what has arrived; the others are dropped.
+    /// The rule of a server ([`Ticker`]).
+    OneLate,
 }
 
 /// How the frames of a shard travel between two nodes.
@@ -532,6 +579,17 @@ pub struct ShardNodeConfig {
     /// For how many ticks a node goes on after its shards have found that
     /// the node was removed from the cluster, before it ends.
     pub leave_ticks: u64,
+    /// The chance in a thousand that the requests of one arrival are
+    /// handed to their shard after its pass has ended: no
+    /// [`Shard::finish`] follows, and they wait for the next one.
+    pub late_permille: u32,
+    /// The chance in a thousand that the thread of a shard is kept from
+    /// running once it has been handed the requests of an arrival, for 1
+    /// ms to [`MAX_STALL_ELECTIONS`] election timeouts.
+    pub stall_permille: u32,
+    /// How the ticks are given that were due while a thread, or the
+    /// node, was kept from running.
+    pub ticks: Ticks,
     /// The rule to break.
     pub fault: Fault,
 }
@@ -544,8 +602,9 @@ impl Default for ShardNodeConfig {
     /// 1 GiB (never, in a simulation), snapshots sent 256 bytes at a time,
     /// the bounds of [`ShardConfig::new`] on what is applied and on what
     /// waits to be, apply never held, no entries for the time alone,
-    /// everything synced, a removed node that ends at its next tick, and no
-    /// fault.
+    /// everything synced, a removed node that ends at its next tick,
+    /// requests that are followed by the end of the pass, threads that
+    /// always run, one tick per timer as a server gives them, and no fault.
     fn default() -> Self {
         Self {
             tick_ms: 100,
@@ -568,6 +627,9 @@ impl Default for ShardNodeConfig {
             time_entries: false,
             lazy_sync: false,
             leave_ticks: 0,
+            late_permille: 0,
+            stall_permille: 0,
+            ticks: Ticks::OneLate,
             fault: Fault::None,
         }
     }
@@ -813,6 +875,18 @@ pub struct Counters {
     pub removed_answered: u64,
     /// Times a member that does not vote sent its members to the others.
     pub knocks: u64,
+    /// Arrivals whose requests were handed to a shard after its pass.
+    pub late_feeds: u64,
+    /// Times the thread of a shard was kept from running.
+    pub stalls: u64,
+    /// Of those, the times the shard held requests all the while that
+    /// were handed in late and had not seen a [`Shard::finish`].
+    pub stalls_over_late: u64,
+    /// Ticks that were given at once behind the first when a thread, or
+    /// the node, ran again.
+    pub ticks_made_up: u64,
+    /// Ticks that were dropped then.
+    pub ticks_dropped: u64,
     /// What the shards counted.
     pub shards: Stats,
 }
@@ -830,6 +904,11 @@ impl Counters {
         self.late_syncs += other.late_syncs;
         self.removed_answered += other.removed_answered;
         self.knocks += other.knocks;
+        self.late_feeds += other.late_feeds;
+        self.stalls += other.stalls;
+        self.stalls_over_late += other.stalls_over_late;
+        self.ticks_made_up += other.ticks_made_up;
+        self.ticks_dropped += other.ticks_dropped;
         self.shards.add(other.shards);
     }
 }
@@ -877,6 +956,17 @@ fn before_creating(removed: &mut BTreeSet<String>, out: &mut Output<Packet>, nam
         out.sync_dir(NOTHING);
         removed.clear();
     }
+}
+
+/// A thread that is kept from running.
+#[derive(Debug)]
+struct Away {
+    /// When it runs again, on the node's monotonic clock.
+    until_ms: u64,
+    /// Ticks of the node that it has missed.
+    missed: u64,
+    /// What arrived for its shard meanwhile, in order.
+    inputs: Vec<Input<Packet>>,
 }
 
 #[derive(Debug)]
@@ -933,6 +1023,20 @@ struct Local {
     unsynced: bool,
     /// By node; the entry of this node is not used.
     peers: Vec<Peer>,
+    /// The thread of the shard is kept from running.
+    away: Option<Away>,
+    /// Requests were handed in after the last pass and have not seen a
+    /// [`Shard::finish`].
+    fed_late: bool,
+    /// With [`Fault::ProposeRefused`]: the writes that were handed in, by
+    /// the request of their client; those that were refused and wait to
+    /// be handed in once more; and the requests whose client is told
+    /// nothing more.
+    handed: BTreeMap<u64, Vec<u8>>,
+    again: Vec<(u64, Vec<u8>)>,
+    unheard: BTreeSet<u64>,
+    /// With [`Fault::ReplyOfTheLast`]: what the last write appended.
+    told: Vec<u8>,
 }
 
 /// The shards of a node as a node of the simulation; see the
@@ -944,9 +1048,13 @@ pub struct ShardNode {
     shards: NodeShards<Ticket>,
     local: Vec<Local>,
     tokens: Tokens,
-    /// Which of the node's timers are ticks, by the rule of a server:
-    /// the ticks that a stalled node missed are not made up for.
+    last_tick_ms: u64,
+    /// With [`Ticks::OneLate`]: which of the node's timers are ticks, by
+    /// the rule of a server.
     ticker: Ticker<Duration>,
+    /// A thread takes what arrived while it was away: the pass ends with
+    /// one [`Shard::finish`], and none is run before.
+    passing: bool,
     /// A disk operation failed: the node ends with its next tick.
     disk_failed: bool,
     counters: Counters,
@@ -958,9 +1066,6 @@ pub struct ShardNode {
     emptied: bool,
     /// Ticks the node still goes on once it knows that it was removed.
     leave_left: u64,
-    /// Ticks for which shard 0 has known that the node was removed while
-    /// another shard has not.
-    leave_waited: u64,
 }
 
 /// What became of a change of the members that an operator asked a node
@@ -1026,6 +1131,11 @@ impl ShardNode {
     /// The store of the shard that the checks look at.
     pub fn store(&self) -> &KvStore {
         self.store_of(self.config.checked_shard)
+    }
+
+    /// The number of shards of the node.
+    pub fn shards(&self) -> u32 {
+        self.config.shards
     }
 
     /// The index of the last entry whose effect the store of a shard
@@ -1337,6 +1447,12 @@ impl ShardNode {
             end: start.end,
             unsynced: false,
             peers: vec![Peer::default(); boot.nodes],
+            away: None,
+            fed_late: false,
+            handed: BTreeMap::new(),
+            again: Vec::new(),
+            unheard: BTreeSet::new(),
+            told: Vec::new(),
         };
         if let Some((meta, store, bytes)) = loaded {
             let index = meta.mark.index;
@@ -1445,7 +1561,8 @@ impl ShardNode {
         for shard in 0..self.config.shards {
             // A node that keeps back what arrives does not read it, and
             // cannot tell that nothing came.
-            if self.local[shard as usize].waiting > 0 {
+            let local = &self.local[shard as usize];
+            if local.waiting > 0 || local.away.is_some() {
                 continue;
             }
             for peer in 0..self.local[shard as usize].peers.len() {
@@ -1565,6 +1682,11 @@ impl ShardNode {
     /// Ends an iteration of a shard and does what it asks for. `submitted`
     /// are the writes that were handed to the shard in this iteration.
     fn finish(&mut self, shard: u32, now: Now, submitted: &[u64], out: &mut Output<Packet>) {
+        if self.passing {
+            // The pass of a thread that was away ends with one.
+            return;
+        }
+        self.local[shard as usize].fed_late = false;
         let fault = self.config.fault;
         let checked = shard == self.config.checked_shard;
         let mut todo = crate::shard::Output::new();
@@ -1762,14 +1884,27 @@ impl ShardNode {
                     } => {
                         assert_eq!(kind, OpKind::Command);
                         let op = Op::decode(&entries[entry].data[bytes]).expect("an operation");
+                        // What the reply is made of: the request that was
+                        // executed, whoever the ticket belongs to.
+                        let appended = match &op {
+                            Op::Append { value, .. } => value.clone(),
+                            _ => Vec::new(),
+                        };
                         local.store.execute(op);
                         local.entry_time = Some(now_ms);
                         local.busy = true;
                         local.time_left = TIME_ENTRIES;
+                        let appended = if fault == Fault::ReplyOfTheLast {
+                            let last = std::mem::replace(&mut local.told, appended.clone());
+                            if last.is_empty() { appended } else { last }
+                        } else {
+                            appended
+                        };
                         if let Some(Ticket { id, .. }) = ticket
                             && fault != Fault::AckBeforeCommit
+                            && !local.unheard.contains(&id)
                         {
-                            let result = Ok(Vec::new());
+                            let result = Ok(appended);
                             out.reply(Reply { id, result }.encode());
                         }
                     }
@@ -1878,6 +2013,14 @@ impl ShardNode {
                     }
                     Refusal::TooLarge | Refusal::Unknown => None,
                 };
+                if local.unheard.contains(&id) {
+                    continue;
+                }
+                if refusal == Refusal::TryAgain
+                    && let Some(request) = local.handed.remove(&id)
+                {
+                    local.again.push((id, request));
+                }
                 if let Some(result) = result
                     && !acknowledged
                 {
@@ -2012,7 +2155,8 @@ impl ShardNode {
             let asks = driver.group().votes() && !driver.empty();
             // One that keeps back what arrives does not know that nothing
             // has come.
-            if !driver.started() || asks || driver.removed() || local.waiting > 0 {
+            let reads = local.waiting == 0 && local.away.is_none();
+            if !driver.started() || asks || driver.removed() || !reads {
                 local.quiet = 0;
                 continue;
             }
@@ -2070,15 +2214,37 @@ impl ShardNode {
                 continue;
             }
             let number = number as u32;
+            if let Some(away) = &mut self.local[number as usize].away {
+                // The thread does not read what its clients send.
+                let mut payload = Vec::new();
+                for request in &part {
+                    request.encode(&mut payload);
+                }
+                away.inputs.push(Input::Propose(payload));
+                continue;
+            }
             let shard = self.shards.shard_mut(number);
             let leads = shard.started() && shard.group().role() == Role::Leader;
             let mut submitted = Vec::new();
+            let again = self.config.fault == Fault::ProposeRefused;
+            if again && leads {
+                let local = &mut self.local[number as usize];
+                for (id, request) in local.again.drain(..) {
+                    local.unheard.insert(id);
+                    let key = Vec::new();
+                    shard.write(Ticket { id, key }, &request);
+                }
+            }
             for Request { id, action } in part {
                 match action {
                     Action::Append { key, element } => {
                         let value = element;
                         let request = Op::Append { key, value }.encode();
                         let key = Vec::new();
+                        if again {
+                            let handed = &mut self.local[number as usize].handed;
+                            handed.insert(id, request.clone());
+                        }
                         shard.write(Ticket { id, key }, &request);
                         submitted.push(id);
                     }
@@ -2097,8 +2263,63 @@ impl ShardNode {
                     Action::Read { key } => shard.read(Ticket { id, key }),
                 }
             }
-            self.finish(number, now, &submitted, out);
+            if self.passing {
+                continue;
+            }
+            if self.rng.chance(self.config.late_permille) {
+                self.local[number as usize].fed_late = true;
+                self.counters.late_feeds += 1;
+            } else {
+                self.finish(number, now, &submitted, out);
+            }
+            if self.rng.chance(self.config.stall_permille) {
+                let longest =
+                    MAX_STALL_ELECTIONS * self.config.election_ticks as u64 * self.config.tick_ms;
+                self.local[number as usize].away = Some(Away {
+                    until_ms: now.monotonic_ms + self.rng.between(1, longest),
+                    missed: 0,
+                    inputs: Vec::new(),
+                });
+                self.counters.stalls += 1;
+            }
         }
+    }
+
+    /// The shard whose thread is kept from running and which `input` is
+    /// for, if there is one: the input waits until the thread runs again.
+    fn kept_from(&self, input: &Input<Packet>) -> Option<u32> {
+        let shard = match input {
+            Input::Receive { message, .. } => message.shard,
+            Input::Storage { token, .. } => match self.tokens.pending.get(token)? {
+                Done::Written { shard, .. }
+                | Done::Synced { shard, .. }
+                | Done::Kept { shard, .. }
+                | Done::Stored { shard, .. }
+                | Done::Loaded { shard, .. } => *shard,
+            },
+            // Requests are divided among the shards first, and a tick is
+            // the node's.
+            Input::Propose(_) | Input::Tick => return None,
+        };
+        let away = |local: &Local| local.away.is_some();
+        self.local
+            .get(shard as usize)
+            .is_some_and(away)
+            .then_some(shard)
+    }
+
+    /// The thread of `shard` runs again: it takes what arrived while it
+    /// was away, in one pass. The [`Shard::finish`] that ends the pass is
+    /// the caller's.
+    fn take_missed(&mut self, shard: u32, now: Now, out: &mut Output<Packet>) {
+        let Some(away) = self.local[shard as usize].away.take() else {
+            return;
+        };
+        self.passing = true;
+        for input in away.inputs {
+            self.take(now, input, out);
+        }
+        self.passing = false;
     }
 }
 
@@ -2193,17 +2414,18 @@ impl Node for ShardNode {
             shards: NodeShards::new(shards),
             local,
             tokens,
+            last_tick_ms: boot.now.monotonic_ms,
             ticker: Ticker::new(
                 Duration::from_millis(boot.now.monotonic_ms),
                 Duration::from_millis(config.tick_ms),
             ),
+            passing: false,
             disk_failed: false,
             counters,
             rng: Rng::new(boot.seed ^ 0x6170_706c_7968_6f6c),
             votes: Vec::new(),
             emptied: boot.emptied,
             leave_left: config.leave_ticks,
-            leave_waited: 0,
         };
         if config.transport == Transport::Stream {
             for shard in 0..config.shards {
@@ -2236,6 +2458,20 @@ impl Node for ShardNode {
     }
 
     fn step(&mut self, now: Now, input: Input<Packet>, out: &mut Output<Packet>) {
+        if let Some(shard) = self.kept_from(&input)
+            && let Some(away) = &mut self.local[shard as usize].away
+        {
+            away.inputs.push(input);
+            return;
+        }
+        self.take(now, input, out);
+    }
+}
+
+impl ShardNode {
+    /// Does what follows from an input that the node, and the thread of
+    /// the shard it is for, is there to take.
+    fn take(&mut self, now: Now, input: Input<Packet>, out: &mut Output<Packet>) {
         match input {
             Input::Storage {
                 token,
@@ -2341,31 +2577,43 @@ impl Node for ShardNode {
             Input::Propose(payload) => self.requests(now, &payload, out),
             Input::Tick if self.disk_failed => out.exit(),
             Input::Tick => {
-                // One tick per timer. A timer that finds the node late
-                // by its own clock (it was stalled, or the clock jumped)
-                // is none: what arrived meanwhile is delivered after
-                // this timer, and the next timer is the tick that a
-                // server gives once it has taken it. A clock that runs
-                // slower than the timers come takes no tick away.
-                if self.ticker.due(Duration::from_millis(now.monotonic_ms)) == Due::Late {
-                    return;
-                }
-                let ticks = 1;
+                // After a stall more than one tick is due.
+                let passed = now.monotonic_ms.saturating_sub(self.last_tick_ms);
+                let due = (passed / self.config.tick_ms).clamp(1, MAX_TICKS);
+                self.last_tick_ms = now.monotonic_ms;
+                let rule = self.config.ticks;
+                let ticks = match rule {
+                    Ticks::MadeUp => {
+                        self.counters.ticks_made_up += due - 1;
+                        due
+                    }
+                    Ticks::OneLate => {
+                        // One tick per timer. A timer that finds the
+                        // node late by its own clock (it was stalled, or
+                        // the clock jumped) is none: what arrived
+                        // meanwhile is delivered after this timer, and
+                        // the next timer is the tick that a server gives
+                        // once it has taken it. A clock that runs slower
+                        // than the timers come takes no tick away.
+                        let at = Duration::from_millis(now.monotonic_ms);
+                        if self.ticker.due(at) == Due::Late {
+                            self.counters.ticks_dropped += due - 1;
+                            return;
+                        }
+                        1
+                    }
+                };
                 // A node that was removed from the cluster ends, once
                 // every one of its shards knows: a group that has not
                 // made the removal still counts the node, and may need
-                // its vote to make it. It does not wait for them for
-                // ever: a shard that was behind when the node went down
-                // may know only members that are gone since, and is then
-                // told by nobody.
+                // its vote to make it. No number of ticks ends that
+                // wait: a shard that never learns of the removal keeps
+                // the node up until the operator stops it.
                 let left = |shard| self.shards.shard(shard).removed();
                 if left(0) {
                     let early = self.config.fault == Fault::LeaveBeforeFollowed;
                     let all = early || (1..self.config.shards).all(left);
-                    if !all {
-                        self.leave_waited += ticks;
-                    }
-                    if all || self.leave_waited >= LEAVE_WAIT_TICKS {
+                    if all {
                         if self.leave_left == 0 {
                             out.exit_because(format!(
                                 "node {} is no longer a member of the cluster: it was removed",
@@ -2376,13 +2624,56 @@ impl Node for ShardNode {
                         self.leave_left = self.leave_left.saturating_sub(ticks);
                     }
                 }
-                for _ in 0..ticks {
-                    self.shards.tick();
+                // The threads that run at this tick, and the ticks each
+                // gives its shard: one that was away gives those it
+                // missed as the rule says.
+                let mut given = vec![ticks; self.config.shards as usize];
+                let mut back = Vec::new();
+                for shard in 0..self.config.shards {
+                    let Some(away) = &mut self.local[shard as usize].away else {
+                        continue;
+                    };
+                    if now.monotonic_ms < away.until_ms {
+                        away.missed += ticks;
+                        given[shard as usize] = 0;
+                        continue;
+                    }
+                    let missed = away.missed;
+                    back.push(shard);
+                    if self.local[shard as usize].fed_late {
+                        self.counters.stalls_over_late += 1;
+                    }
+                    match rule {
+                        Ticks::MadeUp => {
+                            given[shard as usize] = (missed + ticks).min(MAX_TICKS);
+                            self.counters.ticks_made_up += missed;
+                        }
+                        Ticks::OneLate => {
+                            self.counters.ticks_dropped += missed;
+                            self.take_missed(shard, now, out);
+                        }
+                    }
+                }
+                let most = given.iter().copied().max().unwrap_or(0);
+                for round in 0..most {
+                    for shard in 0..self.config.shards {
+                        if given[shard as usize] > round {
+                            self.shards.tick_shard(shard);
+                        }
+                    }
                 }
                 self.age_connections(ticks);
                 self.knock(ticks, out);
                 let nodes = self.local[0].peers.len() as u64;
                 for shard in 0..self.config.shards {
+                    if given[shard as usize] == 0 {
+                        // Its thread does not run.
+                        continue;
+                    }
+                    if rule == Ticks::MadeUp && back.contains(&shard) {
+                        // Behind the ticks, and before the pass ends.
+                        self.take_missed(shard, now, out);
+                    }
                     // What a snapshot's frames of the last tick were sent
                     // on has taken them by now.
                     let driver = self.shards.shard_mut(shard);
