@@ -1353,6 +1353,171 @@ All Future:
 - A cleaner budget that follows the rate at which garbage is produced.
 - Tiering cold values to SSD.
 
+## Data types
+
+*Status: In progress. This section is the design for hashes, lists, sets and sorted sets;
+hashes are being built first, the other three are Planned.*
+
+A key holds a string or a collection. A collection is stored in the same log as the strings,
+in one of two forms, and both forms use one encoding of their elements.
+
+### The type of a key
+
+The `flags` byte of an item has six bits that strings never set. Three of them hold the type
+(0 string, 1 hash, 2 list, 3 set, 4 sorted set; 7 marks a chunk, see below), one says that
+the value is not the collection itself but the number of a split collection. A string item
+is byte for byte what it was: no field is added, and a string command tests bits of a byte
+it has already read. `GET` and the counters answer `WRONGTYPE` on a collection; `SET`, `DEL`,
+`EXISTS`, the expiry commands, `TTL` and `PERSIST` act on the item whatever its type, as in
+Redis, and `MGET` gives nil. The deadline of a collection is that of its item, so lazy
+expiry, the sweep and the cleaner treat it like any key.
+
+### Elements
+
+Every collection is a sequence of *elements*, each a tag byte and its payload:
+
+```text
+0x00..0xDF   a byte string of that many bytes (0 to 223)
+0xE0..0xE7   an integer of 1 to 8 bytes, little-endian two's complement, the shortest
+             that holds it
+0xF0, 0xF1   a byte string whose length follows in 2 or 4 bytes
+```
+
+A string that is the decimal form of a 64-bit integer exactly as `INCR` would print it is
+stored as the integer, and is given back as that string. A hash is pairs of elements (field,
+value), a set single elements, a list its elements in order, a sorted set pairs (member,
+score). A field and a value of up to 223 bytes cost one byte each on top of their own:
+2 bytes per field. Redis' listpack takes 2 bytes per element up to 63 bytes (a header and a
+back length) and 3 to 4 above, so 4 or more per field, and an integer costs it one byte more
+than here from 13 bits on, the same below.
+
+### Small collections: one packed item
+
+A collection of up to 64 entries (fields of a hash, members of a set) and 1024 bytes of
+elements is the value of its item:
+the elements one after the other, nothing else. A read scans it. A change writes the item
+anew, like a `SET` of a value of that size: in place when the size stays (a counter that
+keeps its width, a value of the same length), otherwise appended, which leaves the old
+version as garbage for the cleaner. That is why the form has a limit: the cost of a change
+and the garbage it leaves grow with the whole collection, not with the field. At 1024 bytes
+a change costs what a `SET` of a 1 KiB string costs, which the log and the cleaner are built
+for; the item also stays far below the 4096 bytes over which an item leaves the log for a
+heap block. Above the limit the cost would go on growing; the split form stops it there.
+
+### Large collections: chunks in the log
+
+A collection over the limit is *split*: its elements are in several items of the log, the
+*chunks*, each packed like a small collection. Three structures were compared for a hash of
+many fields (field of 8 bytes, value of 16, bytes per field with everything counted):
+
+| | Chunks in the log (chosen) | An item per field, an index per collection | A table of its own on the heap |
+|---|---|---|---|
+| Bytes per field | 26.7: the two elements, and 28 bytes per chunk of about 39 fields | 47: item header 8, collection number 4, index slot 11 | 60 to 100: one or two heap blocks per field and a slot |
+| A change | One chunk written anew, 512 to 1024 bytes on average; in place if the size stays | One item of about 36 bytes | Allocate and free |
+| The cleaner | One comparison per chunk it meets: cheaper per byte than strings. About twenty times the garbage of the second column per change | As for strings: a lookup per item of about 36 bytes | Nothing; the memory is the allocator's, outside the limit of the log and its bound on garbage |
+| A snapshot | Walks the chunks; a change copies one chunk first (up to about 1 KiB instead of 60 bytes) | Walks the collection's index; a change copies one field | Needs versions of its own, or copies the collection at its first change |
+| Deleting a million fields | The item goes at once; about 26,000 chunks are released in steps | A million items released in steps, each read first | A million blocks freed in steps |
+| A read | The chunk follows from the hash; half of it is scanned (about 20 fields, one after the other in memory) | One probe and one item | One probe and one or two blocks |
+
+The first is chosen for the memory: a large hash costs per field what a small one does,
+where the others, and Redis' hash table, pay 20 to 70 bytes more. Its price is the write:
+a change to a field of a large hash costs about what a `SET` of a 1 KiB string costs, and
+a pipeline of such writes reaches the limit described under
+[Log and cleaner](#log-and-cleaner) (garbage faster than the cleaner's step) sooner than
+a pipeline of small `SET`s does. A field also shares its chunk with others: a small field
+next to a value of many kilobytes pays for copying that value when it changes (values over
+a size could get an item of their own later; the layout in memory can change without a new
+snapshot format).
+
+**A chunk** is an item whose type is 7 and whose key is 8 bytes: the number of its
+collection and its number within it. Chunks are not in the index of keys, so `DBSIZE` and
+the sweep do not see them. Each split collection has, outside the log, a small record
+(type, number of elements, their bytes) and a *chunk table*: one reference per chunk number,
+8 bytes. The item of the key holds only the number of the collection, so it does not change
+when elements do.
+
+**Liveness and the cleaner.** A chunk is live if and only if its collection's chunk table
+points at it. The cleaner reads the two numbers from the entry, compares, copies a live
+chunk to the survivor segment and sets the one reference. No key is hashed and no index
+probed.
+
+**Which chunk.** For hashes and sets the chunk is chosen by linear hashing (Litwin, *Linear
+Hashing: A New Tool for File and Table Addressing*, VLDB '80): with `n` chunks and
+`2^l <= n < 2^(l+1)`, an element with hash `h` is in chunk `h mod 2^(l+1)` if that is below
+`n`, else in `h mod 2^l`. The chunk table is the directory; there is nothing to double.
+When the elements exceed 1024 bytes or 64 per chunk on average (an element counts for at
+most 1024 bytes, so that large values spread over chunks instead of forcing splits no one
+gains from), chunk `n - 2^l` is divided between itself and a new chunk `n`: one chunk read,
+two written, whatever the size of the collection. Below 384 bytes and 24 elements per chunk
+the last chunk is merged back the same way. The small form is the case `n = 1` with the one
+chunk kept in the item of the key; the conversion in either direction is one such step. A
+command does at most two of these steps per element it adds or removes.
+
+**Nothing takes long.**
+
+| Event | Work |
+|---|---|
+| Growing, shrinking | One chunk divided or two merged per step, a bounded number of steps per element changed |
+| Small to split and back | One step of the above |
+| `DEL`, `SET` over it, expiry of a split collection | The item of the key is removed and the collection is marked as dying, at once. Its chunks are released by the cleaner's regular call, a bounded number per iteration; until then they count as live bytes. The cleaner drops a dying chunk it meets instead of copying it |
+| Snapshot | Bounded steps over the chunk tables; see below |
+
+**Memory.** Chunks are items of the log, so they are under `--max-memory` like strings and
+counted in `used_memory`, `log_live_bytes` and the rest without a change. The records and
+chunk tables outside the log (about 1% of the chunks' bytes) are counted in `used_memory`
+and, like the index, not in the limit. A change that finds the shard full fails with `-OOM`
+before it has changed anything; a division that finds no room is left for the next change.
+For eviction later: the size of a key is known without a walk (the item, or the bytes
+kept in the collection's record); two flag bits of the item of the key remain for a clock;
+and what the removal of a split collection frees arrives as its chunks are released, so the
+bytes of dying collections are kept as a figure of their own.
+
+**Sorted sets and lists** use the same chunks, chosen differently. A sorted set keeps
+member to score in hashed chunks like a hash, and the order in a counted B+ tree: its
+leaves are chunks of (score, member) in order, its inner nodes, outside the log, hold per
+child the first score and the number of elements below. Rank and range by rank descend by
+the counts, range by score by the scores; `ZADD` rewrites one chunk of each kind. A skip
+list is not used because it is a node of several pointers per element, 30 bytes and more,
+and its nodes would point at each other inside a log whose cleaner moves entries; a leaf is
+referenced from one place, its slot in the chunk table. A list is chunks in sequence with
+their counts in the same tree without scores; the chunk at either end is filled in place,
+so a push or a pop leaves no garbage until a chunk is full.
+
+### Snapshots of collections
+
+A snapshot is still a stream of records, and a string record is unchanged, so a file of
+the present format is a file of the new one and loads as before. A collection adds two
+kinds of record, told apart by bits of the record's flags that were required to be zero:
+
+- a *key record* of a collection: type, key, deadline, and the elements if the collection is
+  small;
+- a *part*: type, key and the elements of one chunk, to be added to that key.
+
+The file keeps format number 1: the reading of string records and of everything around the
+records does not change. A server from before this work refuses a file that holds a
+collection ("a record has unknown flags"), and reads every file without one.
+
+The walk goes through the index of keys as before and then through the chunk tables, a
+bounded number of chunks per step. The rule for changes is the one for keys: a chunk that
+the walk has not reached and that was not written since the snapshot began is serialised
+before it is changed, divided, merged or released, and every chunk written meanwhile carries
+the snapshot's number and is left out. The key record of a collection is always written
+before its first part. A loader adds the elements of each part to the collection its key
+record created; if the key record's deadline has passed, the parts are skipped with it.
+Parts carry the key, so a snapshot loads with another number of threads as before.
+
+A server with `--peers` stores no collections (the commands are refused there) and refuses
+a file that holds one.
+
+### Replies of large collections
+
+`HGETALL`, `HKEYS` and `HVALS` build their reply in one piece, on the thread of the shard:
+a hash of a million fields is a reply of tens of megabytes and a stall of that thread in
+proportion, as in Redis. The size is known before (the number and bytes of the elements are
+kept), so the buffer is reserved once, and a reply that would exceed
+`--output-buffer-hard-limit` is answered with an error instead of being built and then
+costing the client its connection. A cursor over the chunk table is what `HSCAN` will use.
+
 ## TTL and expiry
 
 *Status: Implemented.*
