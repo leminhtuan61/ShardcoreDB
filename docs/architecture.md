@@ -62,7 +62,8 @@ flowchart LR
 ```
 
 - **Shared-nothing.** Each shard is touched by exactly one thread, so the data path needs no
-  locks or atomics.
+  mutexes or atomics. Commands on keys of several shards hold their keys with messages
+  ([Atomic across shards](#atomic-across-shards)).
 - **Thread-per-core.** No async runtime: one hand-written event loop per core over the
   `io-uring` crate.
 - **Message passing.** Cross-shard work moves as batched messages over lock-free SPSC rings
@@ -308,42 +309,41 @@ flowchart LR
 
 ## Multi-key commands
 
-*Status: Implemented.*
+*Status: Implemented. Atomicity across shards is implemented and tested, and not measured
+yet (see [Atomic across shards](#atomic-across-shards)).*
 
 ```mermaid
 flowchart LR
   Req["MGET k1 k2 k3 k4 k5"] --> Split{"group by shard<br/>(one pass)"}
-  Split -->|"k1, k3"| SA["Shard 0 (local):<br/>executed at once"]
-  Split -->|"one op: k2, k5"| SB["Shard 2 (ring)"]
-  Split -->|"one op: k4"| SC["Shard 5 (ring)"]
-  SA --> G["Gather into the slot<br/>by original index"]
+  Split -->|"k1, k3"| SA["Shard 0 (local)"]
+  Split -->|"one message: k2, k5"| SB["Shard 2 (ring)"]
+  Split -->|"one message: k4"| SC["Shard 5 (ring)"]
+  SA --> G["Gather by<br/>original index"]
   SB -->|"one result"| G
   SC -->|"one result"| G
   G --> Out["Array reply in<br/>original key order"]
 ```
 
 `MGET`, `MSET`, multi-key `DEL` and multi-key `EXISTS` are split by shard in one pass over
-the keys. The keys of the receiving thread's own shard are executed at once. Every other
-shard that owns some of the keys gets **one operation** in the batch bound for its thread,
-carrying all of its keys (and for `MSET` their values; for `MGET` the position of each key
-in the command), and sends back **one result**: the elements of an `MGET`, each tagged
-with its position; the number of keys a `DEL` removed or an `EXISTS` found; or whether an
-`MSET` stored its pairs. A command with all its keys on the receiving thread's shard, as
-with keys that share a hash tag, is executed in one go without any message.
+the keys. Every shard that owns some of the keys gets **one message** in the batch bound
+for its thread, carrying all of its keys (and for `MSET` their values; for `MGET` the
+position of each key in the command), and sends back **one result**: the elements of an
+`MGET`, each tagged with its position; the number of keys of a `DEL` or `EXISTS` that
+exist; or, for an `MSET`, that it can store its pairs.
 
-`MSETNX` must not store anything if one of its keys exists, which across shards would need
-two rounds and still not be atomic. It is executed as a whole by the shard that owns its
-keys, and a command whose keys are on more than one shard is refused with a `CROSSSLOT`
-error, as Redis Cluster does; keys that share a hash tag are always accepted.
+A command with all its keys on one shard, as with keys that share a hash tag, is one
+operation: executed in one go by the receiving thread if the shard is its own, without
+any message, and else sent to the owning thread as one operation with one result. It is
+atomic because one thread executes it from first key to last with nothing in between.
 
-**Atomicity.** A multi-key command is **atomic within each shard**: the owning thread
-executes the keys of one operation from first to last, with nothing in between, so another
-client sees all of a shard's part of an `MSET` or `DEL` or none of it. It is **not atomic
-across shards**: each shard executes its operation when it reaches it, so another client
-can see one shard's part done and another's not yet. Keys with one hash tag are on one
-shard, so a command on them alone is atomic as a whole. Under memory pressure a shard that
-cannot store a pair of an `MSET` stops there and the command replies with the error, while
-other shards may have stored theirs.
+A command with keys on several shards is seen whole as well, on a server without
+replication: its parts are ordered across the shards as described under
+[Atomic across shards](#atomic-across-shards), at the price of a third message per shard.
+`MSETNX`, which must not store anything if one of its keys exists, is carried out the
+same way. On a server started with `--peers` nothing of this applies: there each shard
+executes its part when it reaches it, a command across shards is **not atomic**, and an
+`MSETNX` on keys of more than one shard is refused with a `CROSSSLOT` error, as Redis
+Cluster does (see [Replication](#replication)).
 
 **Prior art.** Two designs informed this one:
 
@@ -354,13 +354,13 @@ other shards may have stored theirs.
   in one step, instead of one lock at a time. The paper sets it against H-Store-style
   partitioned execution, where a transaction confined to one partition needs no locks at
   all because that partition's single thread runs transactions one after another. Taken
-  here: one shard's part of a command is requested in one step, as one operation, and its
-  single thread executes it whole, which makes it atomic with no lock state at all.
-  Not taken: atomicity across shards. In the paper's distributed setting that rests on lock
-  counters on every key and on all partitions agreeing in advance on one order of the
-  transactions (Calvin's deterministic sequencing); here it would mean a round of messages
-  before every multi-key command and keys held while other threads answer, which is the
-  cost this design avoids.
+  here: one shard's part of a command is requested in one step, as one message, and its
+  single thread executes it whole, which makes a command on keys of one shard atomic with
+  no lock state at all; and, for a command on keys of several shards, a little state per
+  key in place of a lock manager and the wait for one's turn. Not taken: all partitions
+  agreeing in advance on one order of the transactions (Calvin's deterministic
+  sequencing), on which the paper's distributed setting rests; see
+  [Atomic across shards](#atomic-across-shards) for what takes its place.
 - Seastar, the framework of ScyllaDB ([shared-nothing design](https://seastar.io/shared-nothing/),
   [`smp::submit_to`](https://docs.seastar.io/master/tutorial.html)): each core owns its
   data, and work for another core is sent as a message through a queue between each pair
@@ -369,6 +369,276 @@ other shards may have stored theirs.
   gathers one answer per core.
 
 Measured effect: see [benchmarks](benchmarks.md).
+
+### Atomic across shards
+
+*Status: Implemented and tested, not measured yet. On by default (`--multi-key atomic`);
+`--multi-key split` turns it off, and a server started with `--peers` always splits. The
+code is [`crates/shardcoredb/src/dispatch/ordered.rs`](../crates/shardcoredb/src/dispatch/ordered.rs).*
+
+On a server without replication, `MSET`, `MGET`, `DEL` and `EXISTS` with keys on several
+shards, and `MSETNX` (accepted across shards instead of `CROSSSLOT`), become atomic: every
+other command sees such a command done completely or not at all, and the order in which
+commands appear to take effect agrees with the order in which their replies were received
+(strict serializability, for these commands and every single-key command). The shards do
+not vote on an outcome as in two-phase commit; they **agree on an order**, after the VLL
+paper cited above: a command asks for all its keys at once, on every shard, and runs when
+it is first in line on all of them.
+
+This is **locking with an order by age**: a shard holds a command's keys for it, and of
+two commands that want the same key the older one goes first. From VLL it takes the
+request for all keys at once and a little state per key in place of a lock manager (VLL
+keeps two counters next to every record; here there is an entry only for a key that is
+reserved, and it says who holds the key and who waits). It does not take what
+VLL relies on between partitions, an order of all commands agreed before any of them
+asks for a key (Calvin's sequencing layer): here each shard orders what reaches it, and
+where two shards would disagree the younger command gives way.
+
+A command whose keys are all on one shard is not concerned: it is one operation, executed
+by that shard's thread, as before.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Cl as Client
+  participant T as Thread 0 (receives the command, owns a)
+  participant X as Thread 1 (owns b)
+  participant Y as Thread 2 (owns c)
+  Cl->>T: MSET a 1 b 2 c 3
+  Note over T: age = (clock, thread);<br/>reserve a here
+  T->>X: reserve (age, b=2)
+  T->>Y: reserve (age, c=3)
+  Note over X: first in line for b:<br/>b is held, memory set aside
+  X-->>T: accepted
+  Y-->>T: accepted
+  Note over T: all accepted: the command is decided
+  T-->>Cl: +OK
+  T->>X: run
+  T->>Y: run
+  Note over X,Y: store, let go of the keys
+```
+
+**Three steps.** The thread that receives the command is its *coordinator*.
+
+1. *Reserve.* The coordinator gives the command an **age**, a number that is unique and
+   never changes, and sends each shard involved one message with the keys it owns (and
+   the values of an `MSET`). Its own shard gets the same reservation without a message.
+   Nothing is written.
+2. *Accepted.* A shard accepts a reservation when its turn has come there: no reservation
+   that conflicts with it holds its keys or is older and waiting. From that moment the
+   shard **holds** the keys for the command. With the acceptance it sends back what the
+   reply needs from it: the values of an `MGET`, how many keys of a `DEL` or `EXISTS`
+   exist, whether a key of an `MSETNX` exists. When every shard has accepted, the command
+   is decided, and the coordinator answers the client.
+3. *Run.* The coordinator tells every shard to run its part (store the pairs, remove the
+   keys) and let go of the keys; a command that only reads, or an `MSETNX` that found a
+   key, tells them to let go.
+
+Two reservations *conflict* if they share a key and at least one of them writes it.
+Reads of the same key hold it together.
+
+**State per shard.** The reservations placed there, each waiting or holding its keys, with
+the keys and values it was sent. The single-shard commands that wait for a held key. A
+table of the keys that either of them names: who holds the key (one writer or any number
+of readers), which reservations wait for it, by age, and which single-shard commands, in
+arrival order. The bytes set aside for accepted writes. Everything is found through the
+keys of the message at hand, so what a message costs does not grow with the number of
+commands under way on other keys.
+
+**The order.** Ages are compared, and the older command goes first:
+
+- A reservation that arrives is placed in age order. It waits while a conflicting
+  reservation is older and waiting, or holds the keys.
+- If a conflicting **younger** reservation already holds the keys, the shard asks that
+  command's coordinator to *give way*. A coordinator that has not yet heard "accepted"
+  from all its shards withdraws the command from every shard and reserves again **with
+  the same age**; it is then placed behind the older command. A coordinator whose command
+  is already decided ignores the request: its "run" is on the way, and the older command
+  waits for it.
+
+**Why this is atomic and in one order.** A shard holds a command's keys from "accepted"
+until "run", and the coordinator sends "run" only after every shard has accepted. So
+there is a moment, when the last acceptance arrives, at which every key of the command is
+held for it on every shard: its *decision point*. Between two conflicting commands the
+one that runs first on a shard was decided first, because the second can only be accepted
+there after the first has run; so they run in the same order on every shard, which is the
+order of their decision points. Every command behaves as if it had happened whole at its
+decision point, and that point lies between the arrival of the request and the reply.
+What a shard reads at "accepted" (the values of an `MGET`) is what it would read at the
+decision point, because nothing can change a held key in between. This is two-phase
+locking with the ages deciding who waits; the ages are not needed for correctness, only
+for progress, so they need not follow real time.
+
+**Single-key commands** (and commands on keys of one shard) take no reservation, and meet
+one on the owning thread:
+
+| The key is | A read (`GET`, `TTL`, `EXISTS`) | A write |
+|---|---|---|
+| not reserved, or reserved by commands that still wait | passes | passes |
+| held for reading (`MGET`, `EXISTS`) | passes | waits |
+| held for writing (`MSET`, `MSETNX`, `DEL`) | waits | waits |
+
+A command may pass a reservation that waits because that command cannot be decided, let
+alone answered, before this shard accepts it. It must wait for one that holds the key,
+because the command may be decided already and its reply seen: a `GET` would return a
+value older than a reply another client has in hand. A write must wait for a read hold as
+well, or an `MGET` would combine one shard's state from before two writes with another
+shard's state from between them. Commands that wait are run in arrival order as soon as
+their keys are let go, and a reservation that arrives after such a command waits for it,
+so a command waits for the reservations that were on the shard before it and for no
+others. A thread whose shard has no reservation, and which coordinates no command, pays
+one test of a counter per command.
+
+**One connection.** The commands of a connection take effect in the order it sent them.
+Its multi-shard commands are decided in that order: a command accepted everywhere waits
+for the earlier ones of its connection. A single-shard command that follows a multi-shard
+command not yet decided, and names one of its keys, is itself sent as a reservation on
+its one shard and decided after it (two round trips for that command); one that names
+other keys is executed as always. Replies leave in request order as before.
+
+**No deadlock, no starvation.** Take the oldest command in the server that is not decided.
+On a shard it can be kept waiting by three things only.
+
+- *Another reservation that waits*: none, since none is older.
+- *A reservation that holds one of its keys.* If that command is decided, its "run" is on
+  the way. If not, it is younger and was asked to give way when the oldest arrived; it is
+  withdrawn, and when it comes back it is placed behind.
+- *A single-shard command that waits for one of its keys and arrived before it.* Such a
+  command has no age of its own, and what it waits for need not conflict with the oldest
+  command itself, so it **inherits** the age of the oldest reservation that waits for it,
+  and passes it on to the commands it waits for in turn. From then on it is treated like a
+  reservation of that age: younger commands that hold its keys are asked to give way, and
+  no younger one gets its keys before it. Single-shard commands that arrive later do not
+  keep the oldest command waiting.
+
+Whatever the oldest command waits for is therefore either under way or waits for nothing
+younger, so the oldest command waits for messages only and is decided. A command keeps its
+age through every retry and every thread gives out growing ages, so only finitely many
+commands are ever older than a given one, and each command becomes the oldest in the end.
+A command gives way at most once per shard to each older command.
+
+**The age** is `(clock, thread)`: a counter per thread, raised past every age the thread
+sees in a reservation, with the thread's number below it. No thread shares it with
+another, so there is still no atomic in the data path. Because the decision point
+argument does not depend on the ages following real time, a shared atomic counter would
+do as well (it would be one `fetch_add` per multi-shard command, on a cache line shared by
+all threads, to be fairer between threads by a few microseconds); the code takes ages
+from one small type so that it could be exchanged.
+
+**Memory limit.** A shard accepts a write only if its free memory covers the pairs it was
+sent, on top of what it has set aside for writes accepted earlier, and sets that much
+aside until the part has run; other writes on the shard are refused meanwhile if they
+would use it. If a shard cannot, it refuses with `-OOM`, the coordinator withdraws the
+command everywhere, and nothing is stored. A part that runs therefore cannot fail, which
+is why the client can be answered at the decision point. What is free has to be known
+without trying, so it is the lower bound a replicated shard uses as well (see
+[Replication: memory](replication.md#memory)): a command across shards is refused up to
+two segments (2 MiB) and 1/256 of the live bytes before a shard is full, where a command
+on one shard is still stored.
+
+**Copies of hot keys.** An `MGET` or `EXISTS` across shards reads on the shards that own
+the keys, never from a thread's copies. A shard that is about to accept a write to a key
+it has copied out first takes the copies back and waits for every thread to confirm, so
+no thread can answer from a copy once the command can be decided. Single-key reads of
+copies are otherwise unchanged, including the window described under
+[Hot keys](#hot-keys) and in [Limitations](limitations.md) in which two threads disagree
+while a *single-key* write to a copied key is in progress; this design does not close
+it.
+
+**What a read hold costs.** A shard holds the keys of an `MGET` or `EXISTS` from
+"accepted" until the coordinator's "let go" arrives, which is one trip to the coordinating
+thread and back; it cannot be shorter, because until the last shard has accepted, a write
+let through on the first could show the command two states that never existed together.
+A single-key write to one of those keys that arrives in between waits that long: two
+handovers between threads, each of which waits for the receiving thread's next loop
+iteration (microseconds when both threads are busy, and a wake-up through the eventfd
+when one sleeps). Reads of the key are not delayed. A workload of `MGET` with `SET` on
+the same keys is part of the measurements for this change.
+
+Commands across shards that conflict with each other run one after another, each with such
+a trip of its own: many clients that `MSET` the same few keys get one command per trip out
+of the server together, however many cores it has. Counted on 4 threads with 64 clients
+that all write the same 8 keys: 9 messages per command (reserve, accepted and run for each
+of the three other shards), hardly a retry (5 in 25,600 commands), and 6 times that a thread
+goes to sleep and is woken again, since there is nothing else to do between the turns. The
+time goes into those wake-ups, not into the queue, whose length does not matter. With
+`--spin-us 50` and pipelined commands the same load ran 2.4 times as fast. Commands on
+different keys do not wait for each other.
+
+**Deadlines.** Time does not stop for a held key. A reservation therefore carries the
+time its coordinator read when it sent it, and every shard judges the deadlines of the
+command's keys by that one time (and raises its own clock to it, so that the commands it
+executes afterwards do not see an earlier time). An `MGET` of two keys that expire a
+millisecond apart sees both or neither or, if its time lies between the deadlines, the
+later one, never only the earlier one. A key that has expired by that time is removed when
+the shard accepts, so a later command with an earlier time does not find it again. One
+window is left: a key whose deadline lies between that time and the moment its shard
+accepts, and that the shard has already removed (its sweep, or a command that touched the
+key), reads as missing although it had not expired at the command's time. The window is as
+long as the reservation takes to be accepted: one handover between threads, longer when
+the command waits behind another. The sweep and every command treat a held key like any
+other: an expired key is removed while it is held, and the command's part then acts on
+what is there (a `DEL` that counted the key at its time finds nothing to remove; an `MSET`
+stores its pair).
+
+**Lost clients, stopping.** A reservation belongs to the coordinating thread, not to the
+connection: once a command has been parsed it is carried through to "run" or withdrawn
+whether or not its client is still there, and results for a connection that was closed or
+given up are dropped as before. Nothing is persistent, so a server that stops leaves
+nothing behind.
+
+**Bounds.** Everything that waits stands for a result a connection is waiting for, and a
+connection is paused (its requests are neither parsed nor read) while it waits for 1024
+results or its pending output is at `--output-buffer-limit` (1 MiB by default). A
+multi-shard command counts one result per key (an `MGET` one more, its decision), and its
+keys and values count in the pending output until it is answered (the values an `MGET` has
+received so far count as output from the moment they arrive, for
+`--output-buffer-hard-limit` too, although the reply is only certain when the last shard
+has accepted); a single-key command that waits for a key counts one result, and at least
+64 bytes, as it does while it travels between threads today, not its length. So with C
+connections a shard has at most 1024 × C reservations and waiting commands (512 × C
+reservations, each of two keys or more), and the keys and values of reservations it keeps
+are at most C × (the limit plus one command, since the limit is checked between commands);
+the coordinating threads keep the same bytes once more until the commands are decided. The
+bytes of a waiting single-shard command are bounded by its number only: at most 1024 per
+connection, each as long as a request may be, for as long as the key is held. At the limit
+nothing is refused or dropped: the connection is paused until replies have come back. The
+keys and values of commands that wait do not count towards `--output-buffer-hard-limit`.
+
+**Snapshots.** A shard's part of a snapshot is still an exact image of that shard at one
+instant, and the instants of the shards still differ. Two things follow for multi-shard
+commands. A snapshot that starts while a command is under way can hold some of its pairs
+and not others (half of an `MSET`). And a command is answered when it is decided, before
+"run" has reached every shard: a shard that is asked to start a snapshot while it holds
+keys for a write it has accepted starts it when those writes have run or been let go, so
+that a snapshot asked for after a reply contains that write. Only the writes accepted
+when the request arrives are waited for, so later commands cannot put the snapshot off.
+
+**Commands without a key.** `DBSIZE`, `INFO`, `SAVE` and `BGSAVE` look at every shard and
+name no key that would keep them in order. With ordered commands under way, two things
+keep them where they belong:
+
+- *In the pipeline.* Such a command is handled when the replies to all commands its
+  connection sent before it are there, and after a `DBSIZE` or `INFO` the connection's
+  next command is taken when that has been answered. A connection that sends one of them
+  alone does not wait.
+- *After what has been answered.* The figures of a shard wait, like its snapshot, for the
+  writes the shard has accepted, so `DBSIZE` never misses a key of an `MSET` whose reply
+  any client has seen. It is still not one instant across shards: of a command that has not
+  been answered it can count the keys of some shards and not those of others.
+
+Of the commands that other connections of the same thread sent before a `BGSAVE` and that
+have not been answered, the snapshot may contain any part; and on a shard that had to wait
+it can contain commands received after the `BGSAVE`.
+
+**Cost in messages**, per other shard that owns keys of the command:
+
+| Command | `split` | `atomic` |
+|---|---|---|
+| Keys of one shard | 0 or 2 | the same |
+| `MGET`, `EXISTS`, `MSET`, `DEL`, `MSETNX` across shards | 2 (operation, result) | 3 (reserve, accepted, run); the reply leaves after the first two, one round trip as with `split` |
+| giving way | | 1 request, then a withdrawal and a new reservation per shard |
+| A single-shard command that follows an undecided multi-shard command of its connection and names one of its keys | 0 or 2 | 4 if the shard is another thread's (reserve, accepted, run, result) |
 
 ## Hot keys
 

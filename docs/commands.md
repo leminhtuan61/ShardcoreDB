@@ -12,18 +12,18 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 |---|---|
 | `PING [message]` | |
 | `GET key` | |
-| `MGET key [key ...]` | Keys on several shards are read by their owning threads and gathered into one reply. On a node started with `--peers`, see [On a replicated node](#on-a-replicated-node). |
-| `MSET key value [key value ...]` | Split by shard like `MGET`; atomic within each shard, not across shards. Under memory pressure some pairs can be stored and the reply is the error. |
-| `MSETNX key value [key value ...]` | All keys must be on one shard: give them one [hash tag](#hash-tags). Otherwise the reply is a `CROSSSLOT` error. |
+| `MGET key [key ...]` | Keys on several shards are read by their owning threads and gathered into one reply, which shows one moment: no other command is seen half done ([how](architecture.md#atomic-across-shards)). With [`--multi-key split`](configuration.md#commands-on-keys-of-several-threads) the values can be of different moments. On a node started with `--peers`, see [On a replicated node](#on-a-replicated-node). |
+| `MSET key value [key value ...]` | Split by shard like `MGET` and atomic: other clients see all of its pairs or none. If a shard has no memory for its pairs the reply is the `-OOM` error and no pair is stored; only with all keys on one shard can the pairs before the one that did not fit be stored. With `--multi-key split`, and on a node started with `--peers`, it is atomic within each shard only, and each shard stores the pairs it has room for. |
+| `MSETNX key value [key value ...]` | Atomic on keys of several shards as well. With `--multi-key split`, and on a node started with `--peers`, all keys must be on one shard: give them one [hash tag](#hash-tags); otherwise the reply is a `CROSSSLOT` error. |
 | `SET key value [NX \| XX] [EX seconds \| PX milliseconds \| EXAT unix-seconds \| PXAT unix-milliseconds \| KEEPTTL]` | `GET` and the `IFEQ` family are not supported and are answered with a syntax error. |
 | `SETEX key seconds value`, `PSETEX key milliseconds value` | |
-| `DEL key [key ...]` | Keys on several shards are deleted by their owning threads; the reply is the total. |
-| `EXISTS key [key ...]` | Split by shard like `MGET`; a key mentioned twice is counted twice. |
+| `DEL key [key ...]` | Keys on several shards are deleted by their owning threads, for other clients all at once (one shard after another with `--multi-key split`); the reply is the total. |
+| `EXISTS key [key ...]` | Split by shard like `MGET` and counted at one moment (each shard at its own with `--multi-key split`); a key mentioned twice is counted twice. |
 | `EXPIRE key seconds`, `PEXPIRE key milliseconds`, `EXPIREAT key unix-seconds`, `PEXPIREAT key unix-milliseconds`, each with `[NX \| XX \| GT \| LT]` | |
 | `TTL key`, `PTTL key` | |
 | `PERSIST key` | |
 | `INCR key`, `INCRBY key increment`, `DECR key`, `DECRBY key decrement` | 64-bit signed integers. The key keeps its time limit. |
-| `DBSIZE` | Keys on all shards, added up. Can include expired keys that have not been removed yet. On a node started with `--peers` it is a read of every shard, answered by the node that leads; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
+| `DBSIZE` | Keys on all shards, added up; each shard counts at its own moment, after every command that has been answered. Can include expired keys that have not been removed yet. On a node started with `--peers` it is a read of every shard, answered by the node that leads; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
 | `INFO [section ...]` | Sections `Server`, `Clients`, `Memory`, `Persistence`, `Stats` and `Keyspace`, added up over all shards; see [INFO fields](#info-fields). `redis_version` is reported for clients that choose their commands by it. A node started with `--peers` has a `Replication` section as well; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
 | `BGSAVE`, `SAVE`, `LASTSAVE` | See [Snapshots](snapshots.md). They need `--snapshot-dir`; without it `BGSAVE` and `SAVE` are answered with an error. On a node started with `--peers` they ask every shard of that node for its own snapshot, and `LASTSAVE` is the oldest of the shards' last ones; see [A single replicated node](configuration.md#a-single-replicated-node). |
 | `MEMBER LIST`, `MEMBER ADD id host:port`, `MEMBER PROMOTE id`, `MEMBER REMOVE id` | The members of a cluster of nodes; see [Changing the members](replication.md#changing-the-members). On a server without `--peers`, or built without the feature `replication`: `-ERR MEMBER is about the members of a cluster, and this server is not a node of one: it runs without replication`. |

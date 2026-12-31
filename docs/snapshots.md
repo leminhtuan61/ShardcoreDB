@@ -51,8 +51,15 @@ Each shard is saved exactly as it was when its thread started
 the snapshot. Shards do not start at one common instant: commands sent on the connection
 that issued `BGSAVE` are in the snapshot if and only if they came before it; commands from
 other connections at about the same time may or may not be, and a multi-key command from
-another connection can be in for one shard and out for another. Keys that had already
-expired when the snapshot started are not written.
+another connection can be in for one shard and out for another. Without `--peers`, a
+multi-key write on keys of several shards whose reply was sent before the `BGSAVE` arrived
+is in the snapshot whole: a shard that has accepted its part of such a command starts its
+snapshot after that part has run, and a `BGSAVE` in a pipeline is handled when the
+commands before it have been answered. Two things follow from that wait. Such a command of
+another connection that had not been answered when the `BGSAVE` arrived can be in for one
+shard and out for another. And a shard that waited can have in its part commands that
+reached it during the wait, sent after the `BGSAVE`, even by the same connection. Keys that
+had already expired when the snapshot started are not written.
 
 ## Files
 

@@ -113,7 +113,9 @@ What each option is for:
 `--hot-keys` is off on a replicated node and `--hot-keys on` is refused: a thread would
 answer a read from its copy of a key without asking the shard's group whether the copy is
 current. `--snapshot-dir` is refused too; a replicated node keeps its snapshots in the
-data directory.
+data directory. `--multi-key` is `split` on a replicated node and `--multi-key atomic` is
+refused: every shard carries out its part of a command through its own log
+([below](#multi-key-commands)).
 
 ### A cluster id of its own for every cluster
 
@@ -284,6 +286,7 @@ process id in it).
 | `--node-id 4` with three nodes | `--node-id 4 is not one of the nodes of --peers (...)` (2) |
 | `--hot-keys on` | `--hot-keys on cannot be used with --peers: hot keys are not available with replication: ...` (2) |
 | `--snapshot-dir` | `--snapshot-dir cannot be used with --peers: a replicated server keeps its snapshots in --data-dir` (2) |
+| `--multi-key atomic` | `--multi-key atomic cannot be used with --peers: commands on keys of several shards are not atomic with replication: ...` (2) |
 | `--wal-sync never` without `--peers` | `--wal-sync is an option of a replicated server and needs --peers` (2) |
 | `--wal-sync interval:100` | `invalid configuration: --wal-sync: 'interval' is not available yet. Use 'always' ... or 'never' ...` (1) |
 | Peer port ranges that overlap | `--peers: '1=127.0.0.1:7000' and '2=127.0.0.1:7001' are on the same host and, with 2 threads, their port ranges 7000 to 7001 and 7001 to 7002 overlap` (1) |
