@@ -623,7 +623,29 @@ fn lost_disk(seed: u64) -> Run {
         cluster.remove(victim)?;
         if seed.is_multiple_of(2) {
             // The wrong way: the id it had. The members answer that it
-            // was removed.
+            // was removed, once they have applied the removal: a member
+            // that has it in its log and has not applied it takes the
+            // machine for the member it knew.
+            let id = victim as u64 + 1;
+            let applied = |cluster: &Cluster| cluster.operator.removal_applied(&cluster.world, id);
+            let end = cluster.world.now() + PATIENCE;
+            while !applied(cluster) {
+                if cluster.world.now() >= end {
+                    return Err(not_converged(format!(
+                        "the removal of id {id} was not applied by every member"
+                    )));
+                }
+                // The faults go on, keep members down and links cut, and
+                // the operator who waits looks after the cluster: it
+                // mends the links and starts the members that are down.
+                cluster.world.heal();
+                let known = cluster.operator.known();
+                let members: Vec<u64> = known.members().iter().map(|m| m.id).collect();
+                for member in members {
+                    cluster.world.restart((member - 1) as NodeId)?;
+                }
+                cluster.world.run_for(SECOND / 10)?;
+            }
             cluster.world.enlist(victim, seed.is_multiple_of(4))?;
             let world = &mut cluster.world;
             let end = world.now() + PATIENCE;
@@ -635,6 +657,8 @@ fn lost_disk(seed: u64) -> Run {
                 }
                 world.run_for(SECOND / 10)?;
             }
+            // It was told no, and is not started again.
+            world.dismiss(victim);
             cluster.hits += 1;
         }
         let new = cluster.add_on(Some(victim))?;

@@ -60,7 +60,7 @@ use crate::shard::ChangeError;
 use super::check::{Kind, Violation};
 use super::shards::{Asked, ShardNode, address};
 use super::world::World;
-use super::{Crash, Micros, NodeId, Rng};
+use super::{Micros, NodeId, Rng};
 
 fn fail<T>(detail: String) -> Result<T, Violation> {
     Err(Violation::new(Kind::Members, detail))
@@ -787,11 +787,33 @@ impl Operator {
     ///
     /// A node that came back under the id it had lost is not looked at:
     /// it has to end by itself.
+    ///
+    /// The machine is not started again ([`World::dismiss`]): with the
+    /// members it last knew, and others like it, it could elect a leader
+    /// of a group that is no more.
     pub fn retire(&mut self, world: &mut World<ShardNode>) {
+        let mut stop = Vec::new();
+        for node in (0..world.nodes()).filter(|node| !self.back.contains(node)) {
+            let Some(id) = world.node(node).map(ShardNode::member_id) else {
+                continue;
+            };
+            if self.removal_applied(world, id) {
+                stop.push(node);
+            }
+        }
+        for node in stop {
+            world.dismiss(node);
+            self.done.retired += 1;
+        }
+    }
+
+    /// Whether `id` was removed and every member that stays is up and has
+    /// applied the removal in every one of its shards. Before that, a
+    /// member that has the removal in its log and has not applied it
+    /// still takes the node under `id` for a member.
+    pub fn removal_applied(&self, world: &World<ShardNode>, id: u64) -> bool {
         let known = &self.known;
-        let removed = |id: u64| known.standing(id) == Standing::Removed;
-        // Whether the node of a member that stays is done with `id`.
-        let done_with = |world: &World<ShardNode>, member: &Member, id: u64| {
+        let done_with = |member: &Member| {
             let node = (member.id - 1) as NodeId;
             world.node(node).is_some_and(|up| {
                 (0..up.shards()).all(|shard| {
@@ -800,26 +822,9 @@ impl Operator {
                 })
             })
         };
-        let mut stop = Vec::new();
-        for node in (0..world.nodes()).filter(|node| !self.back.contains(node)) {
-            let Some(id) = world.node(node).map(ShardNode::member_id) else {
-                continue;
-            };
-            let stays = |member: &&Member| member.id != id;
-            if removed(id)
-                && known
-                    .members()
-                    .iter()
-                    .filter(stays)
-                    .all(|m| done_with(world, m, id))
-            {
-                stop.push(node);
-            }
-        }
-        for node in stop {
-            world.crash(node, Crash::Process);
-            self.done.retired += 1;
-        }
+        let stays = |member: &&Member| member.id != id;
+        known.standing(id) == Standing::Removed
+            && known.members().iter().filter(stays).all(done_with)
     }
 
     /// Goes on asking for the change that is not reported as done, until
@@ -1014,6 +1019,10 @@ impl Operator {
             .collect();
         self.done.returns_refused += ended.len() as u64;
         self.back.retain(|node| !ended.contains(node));
+        // The operator has been told no, and does not start them again.
+        for &node in &ended {
+            world.dismiss(node);
+        }
         self.retire(world);
 
         if self.pending.is_some() {
@@ -1054,7 +1063,11 @@ impl Operator {
         if self.duties.wipes && self.spare < world.nodes() {
             choices.push((1, 4));
         }
-        if self.duties.returns && !self.gone.is_empty() {
+        // A machine comes back under the id it lost once every member
+        // has applied the removal of that id.
+        let applied = |machine: &NodeId| self.removal_applied(world, *machine as u64 + 1);
+        let ready: Vec<NodeId> = self.gone.iter().copied().filter(applied).collect();
+        if self.duties.returns && !ready.is_empty() {
             choices.push((2, 5));
         }
         if self.duties.mistakes {
@@ -1122,7 +1135,8 @@ impl Operator {
                 // group began with, it would go by the members of then:
                 // nothing tells it otherwise once those are gone, and two
                 // such nodes would elect a leader of their own.)
-                let node = self.gone.swap_remove(self.rng.index(self.gone.len()));
+                let node = ready[self.rng.index(ready.len())];
+                self.gone.retain(|machine| *machine != node);
                 self.machines.retain(|machine| *machine != node);
                 self.done.returned += 1;
                 self.back.push(node);

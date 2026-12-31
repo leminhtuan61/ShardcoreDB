@@ -327,7 +327,17 @@ ends. It sends commands twice and to nodes that do not lead, and asks for change
 members do not allow. A removed node ends by itself once all its shards know. Until then it
 stays up, as a server does, however long that takes: the others may have stopped talking to
 it before it heard of the last removal. The operator stops such a node once every member
-that stays has the removal in every shard.
+that stays has the removal in every shard, and the machine is not started again: with the
+members it last knew, and others like it, it could elect a leader of a group that is no
+more. A machine that came back under the id it lost and was refused is not started again
+either.
+
+The machine that lost its disk comes back under the id it had only when every member has
+applied the removal of that id in every shard. Before that the simulation does not start
+it: a member that has the removal in its log and has not applied it, the leader of another
+shard for one, still takes the machine for the member it knew, sends it the log and counts
+what it acknowledges. That happens right after the removal is reported as done, and it is
+not covered by these runs.
 
 Besides the checks of every other run, in every shard, these hold after every step:
 
