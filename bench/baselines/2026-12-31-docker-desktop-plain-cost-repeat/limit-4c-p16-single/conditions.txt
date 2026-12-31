@@ -1,0 +1,37 @@
+waited 75s for the macOS load average and the containers of other work before the start
+start: 2026-12-31 23:47:18
+macOS load average: { 7.48 11.13 10.75 }
+macOS swap: total = 15360.00M  used = 14637.88M  free = 722.12M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  leader-stall shardcoredb-dev Up 8 minutes (Paused)
+  scdb-spare-dev shardcoredb-dev Up 2 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  leader-stall 464.3MiB / 7.667GiB
+  scdb-spare-dev 598.4MiB / 7.667GiB
+docker VM: loadavg=2.62/6.24/6.17 memavailable_mb=6842 pswpin=6026996 pswpout=9775991 
+end: 2027-01-01 00:01:59
+macOS load average: { 11.58 11.42 10.97 }
+macOS swap: total = 15360.00M  used = 14406.31M  free = 953.69M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  leader-stall shardcoredb-dev Up 23 minutes (Paused)
+  scdb-spare-dev shardcoredb-dev Up 3 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  leader-stall 464.3MiB / 7.667GiB
+  scdb-spare-dev 598.4MiB / 7.667GiB
+docker VM: loadavg=5.53/6.05/5.99 memavailable_mb=6883 pswpin=6027004 pswpout=9775991 
+pmset -g log from 2026-12-31 23:47:23 to 2027-01-01 00:01:59: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (16 samples):
+  macOS load average (1 min): lowest 5.89, mean 10.48, highest 14.36, above 8 in 13 of 16 samples
+  containers of other work seen running: 
+  containers of other work seen paused: leader-stall,scdb-spare-dev,
+server binaries in the images after the invocation (sha256):
+  scbench-shardcoredb-base:local c217455bf05462d64db07ae3771576f0b8dde9afc31dd46bb93effdad56294f4
+  scbench-shardcoredb:local 514264f138516ba34ca03aa7e627a8cdda0d6d9b803c20b3d70f5f15d6e8dc24
+run.sh exit status: 0

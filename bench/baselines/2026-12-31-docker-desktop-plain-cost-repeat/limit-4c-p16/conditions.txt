@@ -1,0 +1,37 @@
+waited 0s for the macOS load average and the containers of other work before the start
+start: 2026-12-31 22:51:09
+macOS load average: { 7.77 8.90 9.87 }
+macOS swap: total = 14336.00M  used = 13566.94M  free = 769.06M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  scdb-spare-dev shardcoredb-dev Up 2 hours (Paused)
+  leader-stall shardcoredb-dev Up 11 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  scdb-spare-dev 953.1MiB / 7.667GiB
+  leader-stall 1.523GiB / 7.667GiB
+docker VM: loadavg=4.93/6.27/6.41 memavailable_mb=6964 pswpin=6026620 pswpout=9773700 
+end: 2026-12-31 23:05:48
+macOS load average: { 7.75 8.44 8.91 }
+macOS swap: total = 14336.00M  used = 13602.38M  free = 733.62M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  scdb-spare-dev shardcoredb-dev Up 2 hours (Paused)
+  leader-stall shardcoredb-dev Up 12 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  scdb-spare-dev 953.1MiB / 7.667GiB
+  leader-stall 1.523GiB / 7.667GiB
+docker VM: loadavg=6.10/6.35/6.24 memavailable_mb=6967 pswpin=6026627 pswpout=9773700 
+pmset -g log from 2026-12-31 22:51:13 to 2026-12-31 23:05:48: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (16 samples; three samples of an earlier attempt that measured nothing are left out):
+  macOS load average (1 min): lowest 5.58, mean 8.22, highest 10.13, above 8 in 10 of 16 samples
+  containers of other work seen running: nifty_dirac,
+  containers of other work seen paused: leader-stall,scdb-spare-dev,
+server binaries in the images after the invocation (sha256):
+  scbench-shardcoredb-base:local c217455bf05462d64db07ae3771576f0b8dde9afc31dd46bb93effdad56294f4
+  scbench-shardcoredb:local 514264f138516ba34ca03aa7e627a8cdda0d6d9b803c20b3d70f5f15d6e8dc24
+run.sh exit status: 0

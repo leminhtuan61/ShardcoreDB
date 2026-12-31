@@ -1,0 +1,25 @@
+2027-01-01 00:03:13	mac_load=6.62	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:82.0;mdworker_shared:5.0;com.docker.backend:4.3;	vm: 
+2027-01-01 00:04:10	mac_load=7.01	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:484.9;WindowServer:44.1;application:32.5;	vm: 0.94 4.04 5.25 memavailable_mb=6733
+2027-01-01 00:05:08	mac_load=8.04	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:489.0;application:29.3;application:7.7;	vm: 3.17 4.09 5.18 memavailable_mb=6724
+2027-01-01 00:06:05	mac_load=10.89	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:362.7;application:10.1;application:9.9;	vm: 3.80 4.10 5.13 memavailable_mb=6715
+2027-01-01 00:07:03	mac_load=10.09	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:251.0;application:203.7;application:47.1;	vm: 4.05 4.10 5.06 memavailable_mb=6727
+2027-01-01 00:08:00	mac_load=8.28	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:392.5;application:33.8;application:22.7;	vm: 4.40 4.16 5.02 memavailable_mb=6734
+2027-01-01 00:08:57	mac_load=9.19	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:426.5;application:38.2;WindowServer:19.4;	vm: 4.33 4.20 4.98 memavailable_mb=6699
+2027-01-01 00:09:55	mac_load=17.53	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:260.5;application:35.7;WindowServer:32.5;	vm: 4.19 4.16 4.92 memavailable_mb=6741
+2027-01-01 00:10:52	mac_load=18.60	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:311.3;application:35.5;WindowServer:35.3;	vm: 4.07 4.14 4.87 memavailable_mb=6681
+2027-01-01 00:11:50	mac_load=29.85	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:483.3;mds_stores:48.1;application:38.4;	vm: 3.93 4.10 4.81 memavailable_mb=6694
+2027-01-01 00:12:47	mac_load=17.33	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:346.5;application:42.5;mds_stores:25.4;	vm: 4.43 4.23 4.81 memavailable_mb=6695
+2027-01-01 00:13:44	mac_load=11.53	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:474.0;application:43.4;ReportCrash:9.9;	vm: 4.38 4.28 4.80 memavailable_mb=6736
+2027-01-01 00:14:42	mac_load=10.39	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:490.5;application:39.7;WindowServer:4.9;	vm: 4.18 4.25 4.76 memavailable_mb=6728
+2027-01-01 00:15:39	mac_load=8.81	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:508.6;application:40.0;application:19.0;	vm: 3.76 4.15 4.69 memavailable_mb=6729
+2027-01-01 00:16:37	mac_load=8.58	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:440.4;application:41.5;application:36.1;	vm: 4.72 4.36 4.73 memavailable_mb=6735
+2027-01-01 00:17:34	mac_load=7.43	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:369.4;application:40.2;application:4.7;	vm: 4.65 4.43 4.74 memavailable_mb=6684
+2027-01-01 00:18:31	mac_load=8.44	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:469.8;application:36.6;application:18.9;	vm: 4.39 4.38 4.70 memavailable_mb=6742
+2027-01-01 00:19:29	mac_load=8.51	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:460.5;application:41.2;application:39.6;	vm: 3.88 4.24 4.63 memavailable_mb=6728
+2027-01-01 00:20:26	mac_load=7.94	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:459.9;application:37.9;application:20.7;	vm: 3.82 4.18 4.59 memavailable_mb=6744
+2027-01-01 00:21:23	mac_load=9.62	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:170.0;application:43.7;application:41.5;	vm: 4.41 4.31 4.61 memavailable_mb=6770
+2027-01-01 00:22:21	mac_load=8.59	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:358.7;application:39.1;mds:14.9;	vm: 3.92 4.19 4.55 memavailable_mb=6678
+2027-01-01 00:23:18	mac_load=8.49	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:494.8;application:43.0;application:4.6;	vm: 4.45 4.30 4.57 memavailable_mb=6744
+2027-01-01 00:24:15	mac_load=7.44	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:329.7;mds_stores:58.2;application:37.7;	vm: 4.63 4.37 4.58 memavailable_mb=6726
+2027-01-01 00:25:13	mac_load=7.60	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:295.6;application:247.7;application:6.6;	vm: 3.72 4.11 4.47 memavailable_mb=6742
+2027-01-01 00:26:10	mac_load=7.58	running=	paused=leader-stall,scdb-spare-dev,	top=com.apple.Virtualization.VirtualMachine:518.3;application:43.1;application:4.3;	vm: 3.92 4.10 4.44 memavailable_mb=6724
