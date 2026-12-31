@@ -9,13 +9,15 @@ would have given.
 
 The test program is written in Go. It tests one server, or a cluster of servers that reach
 each other through the test program ([below](#clusters)), under one of four
-[workloads](#workloads) and any mix of [faults](#faults).
+[workloads](#workloads) and any mix of [faults](#faults). It also keeps one cluster under
+load and faults for hours and checks it as it goes ([the long run](#the-long-run)).
 
 ```sh
 make -C linearizability test             # the test program's own tests; needs Go only, any host
 make -C linearizability run              # the default run (Linux, like the server)
 make -C linearizability run-linux        # the default run in the development container
 make -C linearizability campaign-linux   # many runs against a cluster, in the container
+make -C linearizability soak-linux       # one cluster for hours, in the container
 ```
 
 More options go through `RUN_ARGS`, or straight to `run.sh`; options after `--` are passed
@@ -327,6 +329,122 @@ exists.
 
 `make check-linux` at the top of the repository ends with the short campaign.
 
+## The long run
+
+One cluster kept alive for hours, under a moderate load and with a fault now and then, and
+checked the whole time. The campaigns are many clusters that live a minute; this is one
+that goes through hours of writes, log cuts, snapshots, restarts and changes of its members.
+
+```sh
+linearizability/soak.sh 6h                      # three nodes, release build, six hours
+linearizability/soak.sh 30m -soak-load 0.5      # options of the test program
+linearizability/soak.sh 2h -- --threads 4       # options of the server after --
+make -C linearizability soak-linux SOAK_ARGS=30m   # in the development container
+```
+
+It keeps no history of the whole run, so what it checks does not grow with the hours.
+
+**The load.** Eight writers, each with keys of its own that no other client touches, and
+one connection on which it sends one command at a time. A writer therefore knows what
+each of its keys holds, and keeps of it only the number of the last write and the length of
+the value; the value itself follows from the key, the number and the length. The commands
+are `SET` (plain, `NX`, `XX` and with `PX`), `GET`, `DEL`, `INCR`, `DECR`, `INCRBY`,
+`DECRBY`, `MSET`, `MGET` and `DEL` of several keys. Of eight keys six are plain values, one
+is a counter and one has a time to live of 1 to 20 seconds. One value in twelve is large
+(1 to 16 KiB), the others 12 to 250 bytes. The number of keys in use rises from a quarter
+of `-soak-keys` (16000) to all of them and falls back, once every `-soak-period`. The
+nodes run with `--max-memory` (14 MiB unless `SOAK_MAX_MEMORY` says otherwise), which the
+keys reach near the top: a write that is refused with `-OOM` must leave the key as it was.
+
+At the start the writers run with nothing in their way for 15 seconds; the run then asks
+for a quarter of the commands per second that this gave (`-soak-load`), or for `-soak-rate`
+commands per second. That is a quarter of what eight connections get out of the cluster,
+not of what the machine can do.
+
+**What a write without a reply does.** It may have been executed, or not, or be executed a
+moment later. Its key is left alone and may hold what it held or what the write would have
+left. When no fault has been under way for a while and the write is 12 seconds old, the
+key is read, must hold one of the two, and is used again.
+
+**The faults**, one at a time, on average every `-soak-fault-every` (2 minutes), in a
+shuffled order in which every kind comes up:
+
+| Fault | What happens |
+|---|---|
+| `kill`, `kill-leader` | A node that does not lead, or the leader, is killed and started again 1 to 8 seconds later |
+| `pause`, `pause-leader` | The same with `SIGSTOP` and `SIGCONT`, for 3 to 10 seconds |
+| `snapshot` | A node that does not lead is killed and kept away until the leader has written two more snapshots in every shard and cut its logs behind them, so that the node cannot be caught up from the log; the node says how many snapshots of another node it took in (`raft_loads_done`). `--raft-snapshot-bytes` is 2 MiB (`SOAK_SNAPSHOT_BYTES`) so that this takes a minute, not an hour. A run in which no node came back by a snapshot fails |
+| `replace` | A node under a new number is added as a learner and started with `--cluster-state join`, promoted once the leader has it caught up, and an old voter, one time in three the leader, is removed and has to end by itself (`MEMBER ADD`, `PROMOTE`, `REMOVE`, sent as the [`membership` nemesis](#changing-the-members) sends them) |
+
+After every fault the cluster has to serve again within `-recovery` (30 seconds). A probe
+writes one key every 50 ms; the longest time in which none of its writes was answered is
+recorded for every fault (`faults.tsv`), and for the time outside of the faults.
+
+**What is checked, and when.**
+
+- *With every reply:* a read gives what the last acknowledged write of the key left, a
+  counter is where its increments put it, `NX` and `XX` write when they should and only
+  then, a `DEL` removes as many keys as were there, a value with a time to live is there
+  until 500 ms before its end and gone 500 ms after. The first reply that does not fit ends
+  the run, with the servers as they are.
+- *In windows of 15 seconds, one after the other:* a few clients of the linearizability
+  test on three keys of the window's own, under the four [workloads](#workloads) in turn.
+  The history of a window is checked and dropped. This catches what one writer per key
+  cannot: a read that goes back, two clients that both got what only one can have.
+- *About every `-soak-check-every` (5 minutes), with the load standing still:* every key
+  any writer ever used is read; `DBSIZE` must lie between the fewest and the most keys that
+  the acknowledged writes leave (keys that have just run out and writes without a reply
+  make the two differ); and every node must have executed the same log entries in every
+  shard (`INFO replication`) and hold the same number of keys in every shard
+  (`DEBUG KEYS`). That number includes keys that have run out and are not removed yet,
+  which every node does in its own time, so the nodes are asked until they agree, for 35
+  seconds at most. A node that does not lead answers no reads, so its values are read when
+  it leads: the leader is stopped until another node leads, every key is read from that
+  node, and the leader is continued.
+- *At the end:* the same, after every write without a reply is decided, and the leader is
+  stopped and continued until every node has led and has been read in full; then the
+  members must agree on who they are.
+- *Every 30 seconds* a line per node goes to `samples.tsv`: resident memory, open files
+  and threads (from `/proc`), the bytes and the number of its log files and snapshot files,
+  and `used_memory`; and a line to `load.tsv`: commands answered, refused and without a
+  reply, commands per second, and the median, 99th percentile and highest latency of the
+  interval. At the end each figure is judged by its trend, not by its maximum: the time
+  after the warm-up (a sixth of the run, 5 to 30 minutes) is cut in three, and a figure has
+  grown if the median of the last third lies above that of the first by more than a part of
+  it and a fixed allowance (25% and 24 MiB for resident memory, 25% and 16 open files, one
+  thread, 50% and 64 MiB for the log files) and the line through all samples (the median of
+  the slopes between any two) rises by more than that too. Of several nodes the highest
+  counts. Throughput must not fall by a fifth from the first third to the last, and the
+  99th percentile of the latency not rise to more than twice the first third and 5 ms;
+  intervals that a fault, a check or a stall touched are left out.
+- *Every line of every server's log* must be one of those a healthy node writes under
+  these faults (`soakExpected` in `soak_sample.go`). A line that is cut, by a kill in the
+  middle of it or by the line a server writes to its standard output, is put together again
+  and counted.
+
+A failure is printed when it is found (`FAIL (time): ...`), and again in the summary. The
+exit status is 0 if nothing was found, 1 if something was, 2 if the run itself went wrong.
+
+**A machine that stands still.** When the machine or the container is stopped as a whole,
+the test program is stopped with the servers. It notices, as a run of the linearizability
+test does, by a clock that it looks at every 50 ms: two seconds or more away is a stall.
+Every stall is a line of `events.log`; no time limit counts the time of a stall, the length
+of the run is counted without it, and the interval of the load it fell into is left out of
+the verdicts. A machine that sleeps stops its programs without their noticing, and its wall
+clock jumps when it wakes. Keys run out by that clock, on the servers and in what the
+writers expect; the jump is a line of `events.log`, and the window of the linearizability
+test it fell into gets no verdict.
+
+**The files** of a run are in `results/soak-<date>-<time>/` (`SOAK_OUT`):
+
+| File | What it holds |
+|---|---|
+| `events.log` | Every fault, check, stall and failure with its time; also printed as the run goes |
+| `summary.txt` | The verdicts at the end |
+| `samples.tsv`, `load.tsv`, `faults.tsv` | The samples of the nodes, the load per interval, and every fault with the time until the cluster served again and the longest time without an answered write |
+| `window-<n>.jsonl` | The history of a window that is not linearizable; `-check` reads it |
+| `node-<id>/` | The log and the data directory of every node |
+
 ## How outcomes are recorded and checked
 
 Every operation ends in one of three ways:
@@ -382,7 +500,7 @@ output says if that accepts it: that a key with a time to live may go away at an
 
 ## Tests
 
-`make -C linearizability test` takes about four minutes and needs neither the server nor
+`make -C linearizability test` takes about five minutes and needs neither the server nor
 Linux.
 
 - **The checker** (`model_test.go`, `checks_test.go`) is fed histories written by hand,
@@ -433,6 +551,19 @@ Linux.
     against the safe stand-in pass.
   - The stand-in's log is its whole state, so it has no snapshots and no learner that is
     far behind: `membership-snapshot` says something against the real server only.
+
+- **The long run** (`soak_test.go`) runs for a few seconds against a stand-in of three
+  nodes inside the test, and must pass when the stand-in does everything right. It must
+  fail when the stand-in is told to do wrong: to answer a `SET`, an `INCRBY` or a `DEL` and
+  not execute it (one in forty); to leave a write out on one node, which the next pause of
+  the load finds as a shard with another number of keys, or, where only writes that replace
+  a value are left out and the numbers stay equal, as a value that is not the acknowledged
+  one when that node leads; and when the resident memory of
+  the nodes grows with every sample, while the same run with memory that stays level at a
+  higher figure passes. The verdict on a series is tried on a level, noise, a rise that
+  ends in the warm-up, a pattern that repeats, a node that starts low now and then (all
+  bounded) and on a leak, a leak under a pattern and steps upward (all grown). The lines of
+  a log are tried on what a node writes, on cut lines, on unknown messages and on a panic.
 
 ## The history file
 
@@ -492,3 +623,12 @@ blanks.
 - The keys of a command on several keys are checked one by one; that they change together
   is not promised and not checked.
 - A pass says that no violation was observed in this run, not that there is none.
+- The long run reads the values of a node only while it leads, which a node does when the
+  check that follows makes it the leader: one node besides the leader in a check during
+  the run, every node at the end. Between those the nodes that do not lead are compared by
+  how far they have executed their logs and by the number of keys in every shard. A key
+  with a time to live that is missing on one node and runs out before the node is read is
+  not seen.
+- The long run has no faults of the network and no stepped clocks; those are the
+  campaigns'. Its nodes are on one machine. The allowances of its verdicts on trends are a
+  judgment: growth below them passes.

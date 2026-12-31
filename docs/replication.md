@@ -1285,6 +1285,8 @@ Not verified:
   between hosts: two nodes sent a snapshot at once, a snapshot arriving while the node
   writes one of its own, and either end killed in the middle are tested on one machine
   over loopback (see [Testing](testing.md)).
-- **Long runs.** No cluster has run for more than minutes. The campaigns are many runs
-  of a minute, each on a new cluster; nothing says what hours or days of writes, log
-  cuts and snapshots do to one.
+- **Runs of hours.** The longest run of one cluster is 30 minutes: three nodes under a
+  moderate load, with nodes killed, stopped, caught up by a snapshot and replaced, every
+  reply checked and the nodes compared as it went
+  ([Testing](testing.md#a-long-run-of-one-cluster)). The same run takes any length; hours
+  or days have not been run, and nothing says what they do to a cluster.

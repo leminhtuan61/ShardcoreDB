@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -71,6 +72,7 @@ type options struct {
 	recovery     time.Duration
 	checkTimeout time.Duration
 	seed         int64
+	soak         bool
 }
 
 func main() {
@@ -98,6 +100,21 @@ func main() {
 	flag.DurationVar(&o.recovery, "recovery", 5*time.Second, "how long the servers may take to answer after a start or after a fault is healed")
 	flag.DurationVar(&o.checkTimeout, "check-timeout", 2*time.Minute, "how long the checker may search")
 	flag.Int64Var(&o.seed, "seed", 0, "seed of the random choices; 0 picks one")
+	var so soakOptions
+	flag.BoolVar(&o.soak, "soak", false, "the long run: keep one cluster under a moderate load with faults for -duration and check it the whole time; see soak.go")
+	flag.IntVar(&so.writers, "soak-writers", 8, "long run: number of writers, each with keys of its own")
+	flag.Float64Var(&so.share, "soak-load", 0.25, "long run: the part of what the cluster can do, measured at the start, that the writers ask for")
+	flag.Float64Var(&so.rate, "soak-rate", 0, "long run: commands per second of all writers together, instead of -soak-load")
+	flag.IntVar(&so.keys, "soak-keys", 16000, "long run: the most keys in use at a time")
+	flag.DurationVar(&so.period, "soak-period", 0, "long run: the time in which the number of keys rises from a quarter of -soak-keys to all of them and falls back; 0 means a twelfth of the run, 1 to 5 minutes")
+	flag.IntVar(&so.largeEvery, "soak-large-every", 12, "long run: one value in this many is large; 0 for none")
+	flag.IntVar(&so.largeBytes, "soak-large-bytes", 16384, "long run: the length of the longest value")
+	flag.DurationVar(&so.faultEvery, "soak-fault-every", 2*time.Minute, "long run: mean time between two faults; 0 for none")
+	flag.DurationVar(&so.verifyEvery, "soak-check-every", 5*time.Minute, "long run: time between two pauses of the load in which every key is read and the nodes are compared")
+	flag.DurationVar(&so.sampleEvery, "soak-sample-every", 30*time.Second, "long run: time between two samples of the nodes and the load")
+	flag.DurationVar(&so.warmup, "soak-warmup", 0, "long run: the start of the run that the verdicts on trends leave out; 0 means a sixth of the run, 5 to 30 minutes")
+	flag.DurationVar(&so.window, "soak-window", 15*time.Second, "long run: length of one window of the linearizability test beside the load; 0 for none")
+	flag.DurationVar(&so.snapshotWait, "soak-snapshot-wait", 4*time.Minute, "long run: the longest a node is kept away while the leader cuts its logs")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "usage: %s -bin path/to/server [options] [-- server options]\n       %s -check history.jsonl\n\n", os.Args[0], os.Args[0])
 		flag.PrintDefaults()
@@ -107,6 +124,10 @@ func main() {
 
 	if o.check != "" {
 		os.Exit(checkFile(o))
+	}
+	if o.soak {
+		so.bound = o.clockBound
+		os.Exit(runSoak(o, so))
 	}
 	os.Exit(run(o))
 }
@@ -512,8 +533,44 @@ type stallWatch struct {
 // tens of milliseconds, not by seconds.
 const stallThreshold = 2 * time.Second
 
+// How often the watch wakes up.
+const stallStep = 50 * time.Millisecond
+
+var (
+	// How long the test program has stood still in the long run, in
+	// nanoseconds. A run of the linearizability test leaves it at 0: a run
+	// that misses a time limit after a stall is void there.
+	stoodStill atomic.Int64
+	// When the watch last woke up, in nanoseconds; 0 without a watch.
+	lastAwake atomic.Int64
+)
+
+// runNow is the time on a clock that stood still while the test program
+// did. Time limits on the servers are set and looked at on this clock.
+func runNow() time.Time {
+	return time.Now().Add(-time.Duration(stoodStill.Load()))
+}
+
+// overdue reports whether a time limit set on that clock has passed. A stall
+// is noted a moment after it ends, so a limit that seems to have passed is
+// looked at once more.
+func overdue(deadline time.Time) bool {
+	if !runNow().After(deadline) {
+		return false
+	}
+	time.Sleep(3 * stallStep)
+	return runNow().After(deadline)
+}
+
 // watchStalls starts the watch; every stall becomes a line of the history.
 func watchStalls(history *History) *stallWatch {
+	return watchStallsWith(func(away time.Duration) {
+		history.AddFault("stall", "step", fmt.Sprintf("the test program stood still for %v", away.Round(time.Millisecond)), nil)
+	})
+}
+
+// watchStallsWith starts the watch; `note` is called for every stall.
+func watchStallsWith(note func(away time.Duration)) *stallWatch {
 	w := &stallWatch{stop: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer close(w.done)
@@ -522,13 +579,14 @@ func watchStalls(history *History) *stallWatch {
 			select {
 			case <-w.stop:
 				return
-			case <-time.After(50 * time.Millisecond):
+			case <-time.After(stallStep):
 			}
 			if away := time.Since(last); away >= stallThreshold {
 				w.total += away
-				history.AddFault("stall", "step", fmt.Sprintf("the test program stood still for %v", away.Round(time.Millisecond)), nil)
+				note(away)
 			}
 			last = time.Now()
+			lastAwake.Store(last.UnixNano())
 		}
 	}()
 	return w
