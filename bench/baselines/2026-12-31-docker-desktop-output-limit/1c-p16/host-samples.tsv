@@ -1,0 +1,14 @@
+2026-12-31 09:56:42	mac_load=6.53	running=	paused=leader-stall,membership-commands,lin-membership,	vm: 
+2026-12-31 09:57:43	mac_load=5.92	running=	paused=leader-stall,membership-commands,lin-membership,	vm: 2.24 8.90 14.97 memavailable_mb=6706
+2026-12-31 09:58:43	mac_load=5.26	running=	paused=leader-stall,membership-commands,lin-membership,	vm: 2.65 7.82 14.22 memavailable_mb=6661
+2026-12-31 09:59:43	mac_load=5.40	running=	paused=membership-commands,lin-membership,	vm: 2.66 6.88 13.49 memavailable_mb=6923
+2026-12-31 10:00:44	mac_load=6.42	running=	paused=membership-commands,lin-membership,	vm: 2.64 6.12 12.82 memavailable_mb=6921
+2026-12-31 10:01:44	mac_load=5.09	running=	paused=membership-commands,lin-membership,	vm: 2.51 5.46 12.17 memavailable_mb=6926
+2026-12-31 10:02:44	mac_load=4.66	running=	paused=membership-commands,lin-membership,	vm: 2.72 4.97 11.58 memavailable_mb=6935
+2026-12-31 10:03:44	mac_load=4.05	running=	paused=membership-commands,lin-membership,	vm: 2.18 4.42 10.97 memavailable_mb=6919
+2026-12-31 10:04:45	mac_load=4.49	running=	paused=membership-commands,lin-membership,	vm: 2.21 4.04 10.43 memavailable_mb=6936
+2026-12-31 10:05:45	mac_load=4.83	running=	paused=membership-commands,lin-membership,	vm: 1.97 3.60 9.85 memavailable_mb=6923
+2026-12-31 10:06:45	mac_load=4.82	running=	paused=membership-commands,lin-membership,	vm: 2.05 3.33 9.36 memavailable_mb=6945
+2026-12-31 10:07:45	mac_load=4.72	running=	paused=membership-commands,lin-membership,	vm: 2.51 3.19 8.93 memavailable_mb=6932
+2026-12-31 10:08:46	mac_load=4.30	running=	paused=membership-commands,lin-membership,	vm: 2.57 3.08 8.53 memavailable_mb=6948
+2026-12-31 10:09:46	mac_load=5.09	running=	paused=membership-commands,lin-membership,	vm: 2.82 3.05 8.17 memavailable_mb=6937

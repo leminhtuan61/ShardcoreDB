@@ -155,9 +155,11 @@ pending output can exceed the limit by the replies to one request and by the err
 estimate. On a replicated node every command on a key is such a result, because it waits for
 the log; a new connection there is charged the limit for each until replies have come back,
 and half as much with every short one. A connection that nevertheless holds more than `--output-buffer-hard-limit`
-(64 MiB by default) of replies is closed and one line is logged; a replicated node, where one
-turn of the log can bring all the replies of a connection at once, looks at that after each
-of them. `INFO` reports
+(64 MiB by default) of replies is closed and one line is logged. The server looks at that
+after every reply and after every result of another thread, not once per iteration of the
+loop, which can bring all the replies of a connection at once (results of other threads for
+a connection that is not paused, or one turn of the log on a replicated node): a connection
+is closed holding the limit and one reply more at most. `INFO` reports
 `connected_clients`, `clients_paused_for_output` and
 `client_output_buffer_limit_disconnections`.
 
