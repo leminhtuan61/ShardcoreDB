@@ -52,14 +52,16 @@ default, one thread per core the process may use.
 - **What a thread keeps of the batches it has emptied.** The threads pass each other
   operations and results in batches, and a thread keeps batches that were emptied to
   hand them over again, so that steady traffic allocates nothing. It keeps at most 64 of
-  them, none that has grown beyond 1 MiB, and no more than 4 MiB in all; what is beyond
-  that is freed. A batch keeps the size of the most it has carried, which on a
+  them, none that has grown beyond 1 MiB, and no more than 16 MiB in all, which is 64 MiB
+  at most for a server of 4 threads; what is beyond that is freed. Batches it was handed
+  beyond those it handed over go back to the thread they came from, and count until that
+  thread has taken them. A batch keeps the size of the most it has carried, which on a
   replicated shard is everything one turn of the log released for the connections of
   one thread. This memory is not counted in `used_memory`.
 - **What a pair of threads costs.** Every thread has a ring to every other thread, of
-  `--ring-capacity` slots of 96 bytes: about 6 KiB per ordered pair with the default
-  capacity, so `N × (N − 1) × 6 KiB` in total. That is 1.5 MiB with 16 threads, 6 MiB
-  with 32, 24 MiB with 64 and over 300 MiB with 256, and it is most of what an idle server
+  `--ring-capacity` slots of 120 bytes: about 7.5 KiB per ordered pair with the default
+  capacity, so `N × (N − 1) × 7.5 KiB` in total. That is 1.8 MiB with 16 threads, 7.3 MiB
+  with 32, 30 MiB with 64 and over 450 MiB with 256, and it is most of what an idle server
   with many threads holds. A smaller `--ring-capacity` reduces it.
 - **Limits.** The limit on open files is the first one reached: the server holds
   `3 × N + 3` descriptors before the first client connects (771 with 256 threads), and

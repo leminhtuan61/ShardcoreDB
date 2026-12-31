@@ -220,26 +220,30 @@ fn clients_that_never_read_are_paused_and_later_get_every_reply_in_order() {
 }
 
 /// Replies that cross threads travel in batches, and a thread keeps
-/// emptied batches for reuse. What it keeps is bounded in bytes, not only
-/// in number: clients that read large replies leave the batches behind
-/// that carried them, each with room for the most it has carried at once.
+/// emptied batches for reuse. What it holds of them is bounded in bytes,
+/// not only in number, and those it is handed beyond the ones it hands
+/// over go back to their thread: clients that read large replies do not
+/// leave the batches behind that carried them, each with room for the
+/// most it has carried at once.
 #[test]
 fn a_thread_keeps_a_bounded_amount_of_the_batches_that_carried_replies() {
     const CLIENTS: usize = 16;
     // About 42 MiB of replies per client.
     const ROUNDS: usize = 300;
-    // What a thread may keep in emptied batches.
-    const KEPT_PER_THREAD: u64 = 4 * MIB;
-    // Everything else that is left when the clients are gone: the receive
-    // buffers that were used (1 MiB per thread), the open batch for each
-    // other thread, and memory of the allocator that is free but not
-    // returned to the system. Measured with the batches kept: 14 to 19 MiB
-    // in all, on a replicated node and on one that is not. A replicated
-    // node hands a connection the replies that one turn of the log
-    // releases in one batch per thread, up to half a megabyte each here;
-    // with the number of batches as the only bound (64 per thread) it
-    // grew by 30 to 52 MiB.
-    const REST: u64 = 8 * MIB;
+    // What may be left when the clients are gone. A thread may hold 16 MiB
+    // of emptied batches, but it does not come to that here: the thread
+    // of a connection is handed the batches with its replies and hands
+    // them back, so the same few go round. With them there are the
+    // receive buffers that were used (1 MiB per thread), the open batch
+    // for each other thread, and memory of the allocator that is free but
+    // not returned to the system. Measured: 14 to 19 MiB in all, on a
+    // replicated node and on one that is not. A replicated node hands a
+    // connection the replies that one turn of the log releases in one
+    // batch per thread, up to half a megabyte each here; when a thread
+    // kept every batch it was handed, it grew by 30 to 52 MiB with their
+    // number as the only bound (64 per thread) and by 30 to 41 MiB with
+    // the bound of 16 MiB as well.
+    const LEFT: u64 = 24 * MIB;
 
     let Some(server) = Server::start(&[&["--threads", "4"], &SMALL_RING[..]].concat()) else {
         return;
@@ -262,7 +266,7 @@ fn a_thread_keeps_a_bounded_amount_of_the_batches_that_carried_replies() {
     wait_for(&mut control, "clients", "connected_clients", 1);
     let grown = server.resident_memory().saturating_sub(memory_before);
     eprintln!("batches kept: resident memory grew by {grown} bytes");
-    let bound = 4 * KEPT_PER_THREAD + REST;
+    let bound = LEFT;
     assert!(
         grown <= bound,
         "the server's memory grew by {grown} bytes, {bound} are allowed"

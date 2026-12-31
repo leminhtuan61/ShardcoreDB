@@ -613,6 +613,11 @@ pub struct Batch {
     /// Snapshot files the sending thread has finished, for the thread that
     /// coordinates the snapshot.
     saved: Vec<ShardOutcome>,
+    /// Emptied batches for the receiving thread to use again, put in by the
+    /// thread that hands the batch over (see "Work from other threads" in
+    /// [`worker`](crate::worker)). They are no content: a batch that holds
+    /// nothing else is empty, and [`clear`](Self::clear) leaves them.
+    returned: Vec<Batch>,
 }
 
 impl Batch {
@@ -635,6 +640,18 @@ impl Batch {
             + self.ops.capacity() * size_of::<Op>()
             + self.replies.capacity() * size_of::<Reply>()
             + self.saved.capacity() * size_of::<ShardOutcome>()
+            + self.returned.capacity() * size_of::<Batch>()
+            + self
+                .returned
+                .iter()
+                .map(Batch::allocated_bytes)
+                .sum::<usize>()
+    }
+
+    /// The emptied batches that travel with this one, for the thread that
+    /// receives it.
+    pub fn returned_mut(&mut self) -> &mut Vec<Batch> {
+        &mut self.returned
     }
 
     /// Empties the batch, keeping its memory for reuse.
@@ -2515,6 +2532,25 @@ mod tests {
         batch.clear();
         assert!(batch.is_empty());
         assert_eq!(batch.allocated_bytes(), allocated);
+    }
+
+    #[test]
+    fn emptied_batches_that_travel_with_a_batch_are_not_its_content() {
+        let mut spare = Batch::new();
+        let ticket = Ticket { conn: 0, slot: 0 };
+        spare.push_op(OpKind::Keys(Multi::Del), ticket, b"some key");
+        spare.clear();
+        let allocated = spare.allocated_bytes();
+
+        let mut batch = Batch::new();
+        batch.returned_mut().push(spare);
+        assert!(batch.is_empty());
+        assert_eq!(batch.len(), 0);
+        // Their memory is the batch's for as long as it has them.
+        assert!(batch.allocated_bytes() >= allocated + size_of::<Batch>());
+        batch.clear();
+        assert_eq!(batch.returned_mut().len(), 1);
+        assert_eq!(batch.returned_mut()[0].allocated_bytes(), allocated);
     }
 
     /// Detection that copies a key after a few reads, for tests.
