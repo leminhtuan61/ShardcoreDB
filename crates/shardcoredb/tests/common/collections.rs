@@ -1,0 +1,77 @@
+//! The commands on collections for a store that wraps an engine.
+
+/// Implements `CollectionStore` for `$store` by what its field `$engine`
+/// does.
+macro_rules! collections_of_field {
+    ($store:ty, $engine:tt) => {
+        const _: () = {
+            use shardcoredb_storage as storage;
+            use std::ops::ControlFlow;
+
+            impl storage::CollectionStore for $store {
+                fn key_type(&mut self, key: &[u8], now_ms: u64) -> Option<storage::KeyType> {
+                    self.$engine.key_type(key, now_ms)
+                }
+
+                fn get_string(
+                    &mut self,
+                    key: &[u8],
+                    now_ms: u64,
+                ) -> Result<Option<&[u8]>, storage::WrongType> {
+                    self.$engine.get_string(key, now_ms)
+                }
+
+                fn hash_set(
+                    &mut self,
+                    key: &[u8],
+                    pairs: &[(&[u8], &[u8])],
+                    only_new: bool,
+                    now_ms: u64,
+                ) -> Result<usize, storage::CollectionError> {
+                    self.$engine.hash_set(key, pairs, only_new, now_ms)
+                }
+
+                fn hash_del(
+                    &mut self,
+                    key: &[u8],
+                    fields: &[&[u8]],
+                    now_ms: u64,
+                ) -> Result<usize, storage::WrongType> {
+                    self.$engine.hash_del(key, fields, now_ms)
+                }
+
+                fn hash_get(
+                    &mut self,
+                    key: &[u8],
+                    fields: &[&[u8]],
+                    now_ms: u64,
+                    visit: &mut dyn FnMut(Option<storage::Element<'_>>) -> ControlFlow<()>,
+                ) -> Result<(), storage::WrongType> {
+                    self.$engine.hash_get(key, fields, now_ms, visit)
+                }
+
+                fn hash_size(
+                    &mut self,
+                    key: &[u8],
+                    now_ms: u64,
+                ) -> Result<storage::HashSize, storage::WrongType> {
+                    self.$engine.hash_size(key, now_ms)
+                }
+
+                fn hash_each(
+                    &mut self,
+                    key: &[u8],
+                    now_ms: u64,
+                    visit: &mut dyn FnMut(
+                        storage::Element<'_>,
+                        storage::Element<'_>,
+                    ) -> ControlFlow<()>,
+                ) -> Result<(), storage::WrongType> {
+                    self.$engine.hash_each(key, now_ms, visit)
+                }
+            }
+        };
+    };
+}
+
+pub(crate) use collections_of_field;

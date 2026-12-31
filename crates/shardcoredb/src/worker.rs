@@ -223,7 +223,8 @@ use std::time::{Duration, Instant};
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use shardcoredb_resp::{Parser, Request, encode};
 use shardcoredb_spsc::{Consumer, Producer};
-use shardcoredb_storage::{Engine, SetCondition, SetExpiry, SetOptions, ShardStore};
+use shardcoredb_storage::snapshot::Entry;
+use shardcoredb_storage::{Engine, ShardStore};
 
 use crate::bufring::BufRing;
 use crate::command::Command;
@@ -911,21 +912,14 @@ impl Worker {
         if let (Some(dir), Some(manifest)) = (&setup.snapshot_dir, &setup.manifest) {
             let now_ms = unix_time_ms();
             let mut refused = None;
-            let insert = |key: &[u8], value: &[u8], deadline_ms: Option<u64>| {
-                let options = SetOptions {
-                    condition: SetCondition::Always,
-                    expiry: deadline_ms.map_or(SetExpiry::Never, SetExpiry::At),
-                };
+            let insert = |entry: Entry<'_>| {
                 // The reader has checked the lengths: what is left to go
                 // wrong is that there is no memory for the key. A server
                 // that evicts keeps what fits of a snapshot that does not.
-                let stored = if engine.evicts() {
-                    engine.set_evicting(key, value, options, now_ms)
-                } else {
-                    engine.set(key, value, options, now_ms)
-                };
-                if let Err(error) = stored {
-                    refused.get_or_insert(error);
+                if refused.is_none()
+                    && let Err(error) = engine.load(entry, now_ms)
+                {
+                    refused = Some(error);
                 }
             };
             loaded = snapshot::load_shard(
@@ -939,6 +933,7 @@ impl Worker {
             )
             .map_err(StartError::Snapshot)?;
             // A snapshot that is served in part is worse than none.
+            let refused = refused.or_else(|| engine.load_end(now_ms).err());
             if let Some(error) = refused {
                 return Err(StartError::Snapshot(SnapshotError::new(
                     dir.path(),
@@ -968,6 +963,7 @@ impl Worker {
         }
         let shard = Shard::new(engine, ring, setup.id, threads, snapshot_dir);
         let limits = OutputLimits::new(config.output_buffer_limit, config.output_buffer_hard_limit);
+        let reply_limit = config.output_buffer_hard_limit;
         let mut worker = Self {
             id: setup.id,
             listener: setup.listener,
@@ -1008,6 +1004,7 @@ impl Worker {
         if !config.hot_keys {
             worker.dispatcher.set_hot_keys(None);
         }
+        worker.dispatcher.set_reply_limit(reply_limit);
         #[cfg(feature = "replication")]
         if let (Some(settings), Some(view), Some(restored)) =
             (&config.replication, setup.view, restored)
@@ -1328,6 +1325,8 @@ impl Worker {
     fn snapshot(&mut self) {
         self.shard().tick();
         if let Some(outcome) = self.shard().take_outcome() {
+            let parts = self.shard().take_parts();
+            self.state.add_snapshot_parts(parts);
             self.dispatcher.shard_saved(outcome);
         }
         // Only on the thread that received the `BGSAVE` or `SAVE`.
@@ -1976,9 +1975,10 @@ mod tests {
     /// else is behind them. Of the rest, 256 bytes are what the engine keeps
     /// for eviction, whatever the policy, 56 bytes what `Spare` counts to
     /// hand batches back, 56 bytes what the dispatcher has for commands
-    /// across shards and for the hot keys whose copies they take back, and
+    /// across shards and for the hot keys whose copies they take back,
     /// 40 bytes the list of connections whose writes wait while the disk is
-    /// slow to take a snapshot, and the size of the largest block of one.
+    /// slow to take a snapshot, and the size of the largest block of one,
+    /// and 248 bytes what it takes to hold collections.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn replication_adds_three_pointers_to_a_worker() {
@@ -1993,7 +1993,7 @@ mod tests {
             0
         };
         assert!(
-            size_of::<Worker>() <= 2552 + replication,
+            size_of::<Worker>() <= 2800 + replication,
             "{}",
             size_of::<Worker>()
         );

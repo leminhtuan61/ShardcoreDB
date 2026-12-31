@@ -53,6 +53,7 @@
 
 pub mod bufring;
 pub mod cluster;
+mod collections;
 pub mod command;
 pub mod dispatch;
 pub mod eviction;

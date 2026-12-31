@@ -775,7 +775,9 @@ fn server_command_names() -> Vec<&'static str> {
     // variant of the enum.
     let variants = section(SERVER_COMMANDS, "enum Command {", "}")
         .lines()
-        .filter(|line| line.trim().ends_with(','))
+        // `Collection(...)` stands for the commands on collections, which are
+        // refused on a replicated server and have no class.
+        .filter(|line| line.trim().ends_with(',') && !line.contains('('))
         .count();
     assert!(variants > 0, "no variants found in `enum Command`");
     assert_eq!(
