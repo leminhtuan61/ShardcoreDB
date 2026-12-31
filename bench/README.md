@@ -1125,6 +1125,26 @@ the load and the last restart. It writes `restart.csv`, `summary.md` (median [mi
 per server and cache state, the snapshot's size and how long `SAVE` took), `env.txt` and,
 per restart, the server's log and `INFO`.
 
+## The server as a cache
+
+`cache.sh` measures a data set larger than `--max-memory`: reads drawn from a Zipf
+distribution, every miss followed by a `SET` of the key. memtier does not write what it
+missed, so the load comes from a program of this repository,
+`crates/shardcoredb/examples/cache_load.rs`. The script compares `noeviction` with a data
+set that fits against a policy that evicts with one that does not. Every key is written once
+before the warm-up, so the server that evicts is full from the start:
+
+```sh
+docker/dev/run.sh bench/cache.sh                      # RUNS=3, 256 MiB, two server threads
+TTL=3600 POLICIES="allkeys-clock volatile-clock" bench/cache.sh   # on Linux; knobs are environment variables
+```
+
+It prints the hit ratio, the throughput, p50, p99 and p99.9 of the reads and of the writes,
+and the `INFO` fields about memory and eviction. The loop is closed and the script runs none
+of the checks of `run.sh`, so the state of the machine has to be seen to separately.
+`volatile-clock` needs keys with a time to live (`TTL`); without it the writes are refused
+once the server is full. No results are committed yet.
+
 ## Replicated nodes
 
 Two compose overrides run the `shardcoredb` target with the cargo feature `replication`,
