@@ -149,9 +149,24 @@ account, with what was run, is in
   per thread with the default, from the first start. A node whose disk is full stops.
   A data directory is locked with `flock`, which a network file system may not honour.
 - **No authentication or encryption between nodes.**
-- **Not verified:** power loss; real disks; x86-64; nodes on more than one host; clocks
-  that differ between nodes; `--max-memory` that differs between nodes; client libraries
-  other than go-redis with a loop that follows the leader; snapshots of more than about
-  half a gigabyte sent between nodes; runs longer than minutes. The linearizability test
-  with cut connections has not been run since the time and memory rules and the
-  snapshots were added.
+- **What the tests cover.** Every test ran on one arm64 machine, in one container, with
+  the nodes as processes that reach each other over loopback: the server's own tests of
+  one, three and up to seven nodes, with nodes killed at the steps of a snapshot, of a
+  snapshot sent to another node and of a change of the members; a test of
+  linearizability against three nodes under slow and cut connections, killed and stopped
+  nodes, stepped clocks, nodes behind the logs of the others and nodes that lost their
+  data (330 runs of a minute in its last campaign, none failed, and four short runs in
+  `make check-linux`); and a simulation of the per-shard driver on simulated clocks,
+  disks and networks, power losses among its faults ([Testing](testing.md)).
+- **Not verified:**
+  - **A real disk, and power loss.** A crash in the tests of the server is a killed
+    process, which keeps what the kernel holds; power is cut only on the simulated disks.
+  - **x86-64.**
+  - **Nodes on several hosts**: real network delay and loss, and peer ports on another
+    address than loopback.
+  - **A run of many hours.** The longest run of one cluster is minutes.
+  - Also: clocks that run at different speeds; three nodes with three different
+    `--max-memory`; client libraries other than go-redis with a loop that follows the
+    leader; snapshots of more than about half a gigabyte sent between nodes; a campaign
+    of the linearizability test that changes the members (twelve runs of 20 seconds
+    have passed).
