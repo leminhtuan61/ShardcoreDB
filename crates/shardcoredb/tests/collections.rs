@@ -1,0 +1,702 @@
+//! Collections against the real server: hashes read and written over every
+//! thread, in snapshots taken while they change and loaded by another
+//! number of threads, under a memory limit, and next to the limits on
+//! replies.
+//!
+//! Like `server.rs`, these start the real server binary; see
+//! `common::process` for when they are skipped. A replicated server refuses
+//! these commands: the last test is about that, and the others do not run
+//! against one.
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::process::{IO_TIMEOUT, Server, TempDir, info, replicated};
+use common::script::{Rng, request};
+
+const WRONG_TYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reply {
+    Simple(String),
+    Error(String),
+    Integer(i64),
+    Bulk(Vec<u8>),
+    Null,
+    Array(Vec<Reply>),
+}
+
+impl Reply {
+    fn bytes(self) -> Vec<u8> {
+        match self {
+            Self::Bulk(bytes) => bytes,
+            other => panic!("not a bulk string: {other:?}"),
+        }
+    }
+
+    /// The reply to `HGETALL` as a map. No field may come twice.
+    fn pairs(self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let Self::Array(elements) = self else {
+            panic!("not an array: {self:?}");
+        };
+        let count = elements.len();
+        let mut elements = elements.into_iter().map(Self::bytes);
+        let mut pairs = BTreeMap::new();
+        while let Some(field) = elements.next() {
+            pairs.insert(field, elements.next().expect("a value for each field"));
+        }
+        assert_eq!(2 * pairs.len(), count, "a field was listed twice");
+        pairs
+    }
+}
+
+struct Client {
+    stream: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+impl Client {
+    fn new(server: &Server) -> Self {
+        let stream = server.connect();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        Self { stream, reader }
+    }
+
+    fn send(&mut self, args: &[&[u8]]) {
+        self.stream.write_all(&request(args)).unwrap();
+    }
+
+    fn reply(&mut self) -> Reply {
+        let mut line = String::new();
+        self.reader.read_line(&mut line).expect("read a reply");
+        let line = line.strip_suffix("\r\n").expect("a whole line");
+        let (kind, rest) = line.split_at(1);
+        match kind {
+            "+" => Reply::Simple(rest.to_owned()),
+            "-" => Reply::Error(rest.to_owned()),
+            ":" => Reply::Integer(rest.parse().unwrap()),
+            "$" if rest == "-1" => Reply::Null,
+            "$" => {
+                let mut bytes = vec![0; rest.parse::<usize>().unwrap() + 2];
+                self.reader.read_exact(&mut bytes).expect("read a value");
+                bytes.truncate(bytes.len() - 2);
+                Reply::Bulk(bytes)
+            }
+            "*" => Reply::Array((0..rest.parse().unwrap()).map(|_| self.reply()).collect()),
+            _ => panic!("unexpected reply {line:?}"),
+        }
+    }
+
+    fn call(&mut self, args: &[&[u8]]) -> Reply {
+        self.send(args);
+        self.reply()
+    }
+
+    /// A command given as words.
+    fn say(&mut self, command: &str) -> Reply {
+        let args: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+        self.call(&args)
+    }
+
+    fn info(&mut self, section: &str, name: &str) -> String {
+        info(&mut self.stream, section, name)
+    }
+
+    fn wait_for_save(&mut self) {
+        let deadline = Instant::now() + 3 * IO_TIMEOUT;
+        while self.info("persistence", "rdb_bgsave_in_progress") != "0" {
+            assert!(Instant::now() < deadline, "the snapshot does not end");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(self.info("persistence", "rdb_last_bgsave_status"), "ok");
+    }
+}
+
+fn error(text: &str) -> Reply {
+    Reply::Error(text.to_owned())
+}
+
+/// Random commands on hashes over several connections and threads against a
+/// model, a pipeline at a time.
+#[test]
+fn hashes_are_shared_by_all_threads() {
+    if replicated() {
+        return;
+    }
+    const KEYS: usize = 24;
+    let Some(server) = Server::start(&["--threads", "4"]) else {
+        return;
+    };
+    let mut clients: Vec<Client> = (0..8).map(|_| Client::new(&server)).collect();
+    let mut rng = Rng::new(0x5eed);
+    let mut model: Vec<BTreeMap<Vec<u8>, Vec<u8>>> = vec![BTreeMap::new(); KEYS];
+    let value = |rng: &mut Rng| match rng.below(4) {
+        0 => rng.below(1_000_000).to_string().into_bytes(),
+        1..=2 => vec![b'v'; rng.below(60)],
+        _ => vec![b'w'; rng.below(3_000)],
+    };
+    for round in 0..600 {
+        let client = &mut clients[round % 8];
+        let mut requests = Vec::new();
+        let mut expected = Vec::new();
+        for _ in 0..rng.between(1, 30) {
+            let at = rng.below(KEYS);
+            let key = format!("hash:{at}");
+            let hash = &mut model[at];
+            let field = format!("field:{}", rng.below(400)).into_bytes();
+            let mut args: Vec<Vec<u8>> = Vec::new();
+            match rng.below(10) {
+                0..=3 => {
+                    args.extend([b"HSET".to_vec(), key.into_bytes()]);
+                    let mut added = 0;
+                    for _ in 0..rng.between(1, 12) {
+                        let field = format!("field:{}", rng.below(400)).into_bytes();
+                        let value = value(&mut rng);
+                        added += i64::from(hash.insert(field.clone(), value.clone()).is_none());
+                        args.extend([field, value]);
+                    }
+                    expected.push(Reply::Integer(added));
+                }
+                4 => {
+                    args.extend([b"HDEL".to_vec(), key.into_bytes()]);
+                    let mut removed = 0;
+                    for _ in 0..rng.between(1, 40) {
+                        let field = format!("field:{}", rng.below(400)).into_bytes();
+                        removed += i64::from(hash.remove(&field).is_some());
+                        args.push(field);
+                    }
+                    expected.push(Reply::Integer(removed));
+                }
+                5 if rng.below(8) == 0 => {
+                    args.extend([b"DEL".to_vec(), key.into_bytes()]);
+                    expected.push(Reply::Integer(i64::from(!hash.is_empty())));
+                    hash.clear();
+                }
+                5..=6 => {
+                    args.extend([b"HLEN".to_vec(), key.into_bytes()]);
+                    expected.push(Reply::Integer(hash.len() as i64));
+                }
+                _ => {
+                    expected.push(
+                        hash.get(&field)
+                            .map_or(Reply::Null, |v| Reply::Bulk(v.clone())),
+                    );
+                    args.extend([b"HGET".to_vec(), key.into_bytes(), field]);
+                }
+            }
+            let args: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+            requests.extend(request(&args));
+        }
+        client.stream.write_all(&requests).unwrap();
+        for (at, expected) in expected.into_iter().enumerate() {
+            assert_eq!(client.reply(), expected, "round {round}, command {at}");
+        }
+    }
+    let client = &mut clients[0];
+    for (at, hash) in model.iter().enumerate() {
+        let read = client.say(&format!("HGETALL hash:{at}")).pairs();
+        assert_eq!(read, *hash, "hash:{at}");
+    }
+    let live = model.iter().filter(|hash| !hash.is_empty()).count();
+    assert_eq!(client.say("DBSIZE"), Reply::Integer(live as i64));
+}
+
+/// A key that every thread has a copy of (see `hotkeys.rs`) and that then
+/// becomes a hash: no connection reads the string any more.
+#[test]
+fn a_much_read_string_becomes_a_hash() {
+    if replicated() {
+        return;
+    }
+    let Some(server) = Server::start(&["--threads", "4", "--hot-keys", "on"]) else {
+        return;
+    };
+    let mut clients: Vec<Client> = (0..16).map(|_| Client::new(&server)).collect();
+    for round in 0..20 {
+        let value = format!("string-{round}").into_bytes();
+        assert_eq!(
+            clients[round % 16].call(&[b"SET", b"key", &value]),
+            Reply::Simple("OK".to_owned())
+        );
+        for _ in 0..100 {
+            for client in &mut clients {
+                client
+                    .stream
+                    .write_all(&request(&[b"GET", b"key"]).repeat(8))
+                    .unwrap();
+            }
+            for client in &mut clients {
+                for _ in 0..8 {
+                    assert_eq!(client.reply(), Reply::Bulk(value.clone()));
+                }
+            }
+        }
+        let writer = &mut clients[(round + 5) % 16];
+        assert_eq!(writer.say("HSET key f v"), error(WRONG_TYPE));
+        assert_eq!(writer.say("DEL key"), Reply::Integer(1));
+        assert_eq!(writer.say("HSET key f v"), Reply::Integer(1));
+        for _ in 0..20 {
+            for client in &mut clients {
+                assert_eq!(client.say("GET key"), error(WRONG_TYPE));
+                assert_eq!(client.say("MGET key"), Reply::Array(vec![Reply::Null]));
+                assert_eq!(client.say("HGET key f"), Reply::Bulk(b"v".to_vec()));
+            }
+        }
+    }
+}
+
+/// How many fields the hash number `at` of the snapshot test comes to have:
+/// from one that stays in the packed form to one of many chunks.
+fn fields_of(at: usize) -> u64 {
+    [3, 40, 90, 700, 5_000][at % 5]
+}
+
+/// Write number `n` of the snapshot test to a hash: every one sets the
+/// fields `first` and `last` to `n`, and one of the others in turn.
+fn numbered_write(key: &[u8], fields: u64, n: u64) -> Vec<u8> {
+    let number = n.to_string().into_bytes();
+    let field = format!("f{}", n % fields).into_bytes();
+    request(&[
+        b"HSET", key, b"first", &number, &field, &number, b"last", &number,
+    ])
+}
+
+/// Checks that `hash` is what the writes `0..=n` leave, for some `n`, and
+/// returns that.
+fn check_numbered(hash: &BTreeMap<Vec<u8>, Vec<u8>>, fields: u64, context: &str) -> u64 {
+    let number = |field: &str| -> u64 {
+        let value = hash
+            .get(field.as_bytes())
+            .unwrap_or_else(|| panic!("{context}: no {field}"));
+        std::str::from_utf8(value).unwrap().parse().unwrap()
+    };
+    let n = number("last");
+    assert_eq!(number("first"), n, "{context}: one HSET was seen in part");
+    assert_eq!(hash.len() as u64, 2 + fields.min(n + 1), "{context}");
+    for at in 0..fields.min(n + 1) {
+        // The last write up to `n` to this field.
+        assert_eq!(
+            number(&format!("f{at}")),
+            n - (n - at) % fields,
+            "{context}: f{at} at {n}"
+        );
+    }
+    n
+}
+
+/// Snapshots taken while every hash is written to hold each hash as it was
+/// at one moment, not before the snapshot was asked for; and a server with
+/// any number of threads loads them.
+fn snapshot_of_hashes(threads: usize, restart_threads: usize) {
+    const KEYS: usize = 30;
+    let dir = TempDir::new("hashes");
+    let path = dir.path().to_str().unwrap().to_owned();
+    let start = |threads: usize| {
+        Server::start(&["--threads", &threads.to_string(), "--snapshot-dir", &path])
+    };
+    let Some(server) = start(threads) else {
+        return;
+    };
+    let key = |at: usize| format!("numbered:{at}").into_bytes();
+    let mut client = Client::new(&server);
+    // Strings next to them, some of which expire, and hashes with a
+    // deadline.
+    for at in 0..500 {
+        client.say(&format!("SET string:{at} {at}"));
+        client.say(&format!("HSET limited:{at} f {at} g {at}"));
+        assert_eq!(
+            client.say(&format!("EXPIRE limited:{at} 5000")),
+            Reply::Integer(1)
+        );
+        client.say(&format!("HSET gone:{at} f {at}"));
+    }
+    let far = b"999".repeat(200);
+    for n in 0..3_000u32 {
+        // It runs out as well, and its parts are in the file all the same.
+        client.send(&[b"HSET", b"gone:large", &n.to_le_bytes(), &far]);
+    }
+    for _ in 0..3_000 {
+        assert_eq!(client.reply(), Reply::Integer(1));
+    }
+
+    let stop = AtomicBool::new(false);
+    let acknowledged: Vec<u64> = thread::scope(|scope| {
+        let writers: Vec<_> = (0..KEYS)
+            .map(|at| {
+                let mut writer = Client::new(&server);
+                let (stop, key) = (&stop, key(at));
+                scope.spawn(move || {
+                    let fields = fields_of(at);
+                    let mut n = 0;
+                    while !stop.load(Ordering::Relaxed) || n < fields {
+                        let batch: Vec<u8> = (n..n + 20)
+                            .flat_map(|n| numbered_write(&key, fields, n))
+                            .collect();
+                        writer.stream.write_all(&batch).unwrap();
+                        for _ in 0..20 {
+                            let Reply::Integer(_) = writer.reply() else {
+                                panic!("a write failed");
+                            };
+                        }
+                        n += 20;
+                    }
+                    n - 1
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(300));
+        for _ in 0..3 {
+            assert!(matches!(client.say("BGSAVE"), Reply::Simple(_)));
+            client.wait_for_save();
+        }
+        // What the last snapshot must hold at the least.
+        let mut least = Vec::new();
+        for at in 0..KEYS {
+            let hash = client.call(&[b"HGETALL", &key(at)]).pairs();
+            least.push(check_numbered(&hash, fields_of(at), "while writing"));
+        }
+        // These are in the last file and have run out when it is loaded.
+        for name in (0..500)
+            .map(|at| at.to_string())
+            .chain(["large".to_owned()])
+        {
+            let limited = client.say(&format!("PEXPIRE gone:{name} 3000"));
+            assert_eq!(limited, Reply::Integer(1));
+        }
+        assert!(matches!(client.say("BGSAVE"), Reply::Simple(_)));
+        client.wait_for_save();
+        stop.store(true, Ordering::Relaxed);
+        let last: Vec<u64> = writers
+            .into_iter()
+            .map(|writer| writer.join().unwrap())
+            .collect();
+        for (at, &last) in last.iter().enumerate() {
+            let hash = client.call(&[b"HGETALL", &key(at)]).pairs();
+            assert_eq!(check_numbered(&hash, fields_of(at), "at the end"), last);
+        }
+        least
+    });
+    drop(client);
+    assert!(server.stop(libc::SIGKILL).code().is_none());
+
+    thread::sleep(Duration::from_millis(3_100));
+    let server = start(restart_threads).expect("io_uring was there before");
+    let mut client = Client::new(&server);
+    for (at, &least) in acknowledged.iter().enumerate() {
+        let hash = client.call(&[b"HGETALL", &key(at)]).pairs();
+        let n = check_numbered(&hash, fields_of(at), "loaded");
+        assert!(n >= least, "a write from before the snapshot is missing");
+        let size = Reply::Integer(hash.len() as i64);
+        assert_eq!(client.call(&[b"HLEN", &key(at)]), size);
+    }
+    for at in 0..500 {
+        let value = Reply::Bulk(at.to_string().into_bytes());
+        assert_eq!(client.say(&format!("GET string:{at}")), value);
+        assert_eq!(client.say(&format!("HGET limited:{at} g")), value);
+        let Reply::Integer(ttl) = client.say(&format!("TTL limited:{at}")) else {
+            panic!("no time to live");
+        };
+        assert!((4_000..=5_000).contains(&ttl), "{ttl}");
+        assert_eq!(
+            client.say(&format!("TYPE gone:{at}")),
+            Reply::Simple("none".to_owned())
+        );
+    }
+    assert_eq!(client.say("HLEN gone:large"), Reply::Integer(0));
+    assert_eq!(client.say("DBSIZE"), Reply::Integer((KEYS + 1_000) as i64));
+
+    // A snapshot counts keys, however many records a hash takes, and is
+    // loaded like the first.
+    assert_eq!(client.say("SAVE"), Reply::Simple("OK".to_owned()));
+    assert_eq!(
+        client.info("persistence", "snapshot_last_keys"),
+        (KEYS + 1_000).to_string()
+    );
+    drop(client);
+    assert!(server.stop(libc::SIGTERM).success());
+    let server = start(threads).unwrap();
+    let mut client = Client::new(&server);
+    for (at, &least) in acknowledged.iter().enumerate() {
+        let hash = client.call(&[b"HGETALL", &key(at)]).pairs();
+        assert!(check_numbered(&hash, fields_of(at), "loaded again") >= least);
+    }
+}
+
+#[test]
+fn snapshots_of_hashes_are_loaded_by_as_many_threads() {
+    if !replicated() {
+        snapshot_of_hashes(2, 2);
+    }
+}
+
+#[test]
+fn snapshots_of_hashes_are_loaded_by_fewer_and_by_more_threads() {
+    if !replicated() {
+        snapshot_of_hashes(4, 1);
+        snapshot_of_hashes(1, 3);
+    }
+}
+
+/// Under a memory limit: a hash is refused more when nothing is left, one
+/// command stores all of its fields or none, and what a removed hash took
+/// is there for the next one, many times over.
+#[test]
+fn hashes_under_a_memory_limit() {
+    if replicated() {
+        return;
+    }
+    const LIMIT: usize = 8 << 20;
+    let limit = LIMIT.to_string();
+    let Some(server) = Server::start(&["--threads", "1", "--max-memory", &limit]) else {
+        return;
+    };
+    let mut client = Client::new(&server);
+    let value = vec![b'v'; 200];
+    let mut stored: i64 = 0;
+    for round in 0..6 {
+        // Until it is full.
+        let full = loop {
+            let names: Vec<String> = (stored..stored + 50)
+                .map(|n| format!("field:{n}"))
+                .collect();
+            let mut args: Vec<&[u8]> = vec![b"HSET", b"large"];
+            for name in &names {
+                args.extend([name.as_bytes(), &value]);
+            }
+            match client.call(&args) {
+                Reply::Integer(50) => stored += 50,
+                Reply::Error(error) => {
+                    assert!(error.starts_with("OOM "), "{error}");
+                    break stored;
+                }
+                other => panic!("unexpected reply {other:?}"),
+            }
+        };
+        assert!(
+            full as usize * 200 > LIMIT / 2,
+            "round {round}: full with {full} fields"
+        );
+        // None of the fields of the refused command is there.
+        assert_eq!(client.say("HLEN large"), Reply::Integer(full));
+        assert_eq!(client.say(&format!("HGET large field:{full}")), Reply::Null);
+        // Removing always works, and makes room.
+        match round % 3 {
+            0 => assert_eq!(client.say("DEL large"), Reply::Integer(1)),
+            1 => assert_eq!(
+                client.say("SET large small"),
+                Reply::Simple("OK".to_owned())
+            ),
+            _ => {
+                for n in 0..full {
+                    client.send(&[b"HDEL", b"large", format!("field:{n}").as_bytes()]);
+                }
+                for _ in 0..full {
+                    assert_eq!(client.reply(), Reply::Integer(1));
+                }
+            }
+        }
+        client.say("DEL large");
+        assert_eq!(client.say("DBSIZE"), Reply::Integer(0));
+        stored = 0;
+    }
+}
+
+/// A full server that evicts any key: hashes, packed and split, stay whole
+/// and can be changed while four times the limit in strings goes through.
+/// When they have taken all there is, a write is refused, and a removed hash
+/// makes room again. What is there is there after a restart too.
+#[test]
+fn hashes_stay_when_strings_are_evicted() {
+    const THREADS: &str = "2";
+    const LIMIT: usize = 24 << 20;
+    const STRINGS: usize = 4 * LIMIT / 1_000;
+    if replicated() {
+        return;
+    }
+    let dir = TempDir::new("collections-evict");
+    let path = dir.path().to_str().unwrap().to_owned();
+    for policy in ["allkeys-clock", "volatile-clock"] {
+        let limit = LIMIT.to_string();
+        let mut args = vec!["--threads", THREADS, "--max-memory", &limit];
+        args.extend(["--max-memory-policy", policy, "--snapshot-dir", &path]);
+        let Some(server) = Server::start(&args) else {
+            return;
+        };
+        let mut client = Client::new(&server);
+        // Keys `h0` to `h199`, of 3 to 3,000 fields, some with a time to live.
+        let size = |hash: usize| [3, 40, 300, 3_000][if hash < 4 { 3 } else { hash % 3 }];
+        let mut expected: Vec<BTreeMap<Vec<u8>, Vec<u8>>> = Vec::new();
+        for hash in 0..200 {
+            let key = format!("h{hash}");
+            client.call(&[b"DEL", key.as_bytes()]);
+            let fields: BTreeMap<_, _> = (0..size(hash))
+                .map(|n| (format!("field:{n}").into_bytes(), vec![b'v'; 1 + n % 60]))
+                .collect();
+            let mut args: Vec<&[u8]> = vec![b"HSET", key.as_bytes()];
+            for (field, value) in &fields {
+                args.extend([&field[..], &value[..]]);
+            }
+            assert_eq!(client.call(&args), Reply::Integer(fields.len() as i64));
+            if hash % 2 == 0 {
+                let reply = client.say(&format!("EXPIRE {key} 100000"));
+                assert_eq!(reply, Reply::Integer(1));
+            }
+            expected.push(fields);
+        }
+        // Strings, and changes of the hashes in between.
+        let value = vec![b's'; 1_000];
+        for from in (0..STRINGS).step_by(20) {
+            for n in from..from + 20 {
+                let key = format!("string:{policy}:{n}");
+                client.send(&[b"SET", key.as_bytes(), &value, b"EX", b"100000"]);
+            }
+            let hash = from / 20 % expected.len();
+            let (key, field) = (format!("h{hash}"), format!("new:{}", from % 7));
+            let changed = vec![b'n'; from / 20 % 90];
+            client.send(&[b"HSET", key.as_bytes(), field.as_bytes(), &changed]);
+            for _ in 0..20 {
+                assert_eq!(client.reply(), Reply::Simple("OK".to_owned()), "{policy}");
+            }
+            let old = expected[hash].insert(field.into_bytes(), changed);
+            assert_eq!(client.reply(), Reply::Integer(i64::from(old.is_none())));
+        }
+        let evicted: usize = client.info("stats", "evicted_keys").parse().unwrap();
+        assert!(evicted > STRINGS / 2, "{evicted} of {STRINGS} strings");
+        for (hash, fields) in expected.iter().enumerate() {
+            let found = client.say(&format!("HGETALL h{hash}")).pairs();
+            assert_eq!(&found, fields, "{policy}, h{hash}");
+        }
+
+        // A snapshot of the full server loads into one with the same limit.
+        client.say("BGSAVE");
+        client.wait_for_save();
+        assert!(server.stop(libc::SIGTERM).success());
+        let server = Server::start(&args).unwrap();
+        let mut client = Client::new(&server);
+        for (hash, fields) in expected.iter().enumerate() {
+            let found = client.say(&format!("HGETALL h{hash}")).pairs();
+            assert_eq!(&found, fields, "{policy}, h{hash} after a restart");
+        }
+
+        // One more hash, until nothing but hashes is left on its shard.
+        let oom = error("OOM the shard is out of memory");
+        let mut stored = 0;
+        loop {
+            let field = format!("field:{stored}");
+            let reply = client.call(&[b"HSET", b"{full}hash", field.as_bytes(), &value]);
+            if reply == oom {
+                break;
+            }
+            assert_eq!(reply, Reply::Integer(1));
+            stored += 1;
+            assert!(stored < LIMIT / 1_000, "never refused");
+        }
+        assert!(
+            stored > LIMIT / 2 / 2 / 1_000,
+            "refused after {stored} fields"
+        );
+        let large = vec![b'l'; 4_000_000];
+        assert_eq!(client.call(&[b"SET", b"{full}string", &large]), oom);
+        let fields = Reply::Integer(stored as i64);
+        assert_eq!(client.say("HLEN {full}hash"), fields);
+        assert_eq!(client.say("DEL {full}hash"), Reply::Integer(1));
+        let ok = Reply::Simple("OK".to_owned());
+        assert_eq!(client.call(&[b"SET", b"{full}string", &large]), ok);
+        for (hash, fields) in expected.iter().enumerate() {
+            let found = client.say(&format!("HLEN h{hash}"));
+            assert_eq!(found, Reply::Integer(fields.len() as i64), "{policy}");
+        }
+    }
+}
+
+/// A list of a hash that is longer than what a client may leave unread is
+/// an error, and the connection goes on; the single fields can be read.
+#[test]
+fn a_reply_that_could_not_be_delivered_is_an_error() {
+    if replicated() {
+        return;
+    }
+    let Some(server) = Server::start(&[
+        "--threads",
+        "2",
+        "--output-buffer-limit",
+        "10000",
+        "--output-buffer-hard-limit",
+        "100000",
+    ]) else {
+        return;
+    };
+    // One of them is on the thread that does not own the key.
+    let mut clients: Vec<Client> = (0..8).map(|_| Client::new(&server)).collect();
+    let value = vec![b'v'; 1_000];
+    for n in 0..150 {
+        let field = format!("f{n}");
+        let reply = clients[n % 8].call(&[b"HSET", b"h", field.as_bytes(), &value]);
+        assert_eq!(reply, Reply::Integer(1));
+    }
+    for client in &mut clients {
+        for command in ["HGETALL h", "HVALS h"] {
+            let Reply::Error(text) = client.say(command) else {
+                panic!("a reply that is too long was sent");
+            };
+            assert!(text.contains("100000 bytes"), "{text}");
+        }
+        let Reply::Array(names) = client.say("HKEYS h") else {
+            panic!("not a list");
+        };
+        assert_eq!(names.len(), 150);
+        assert_eq!(client.say("HGET h f149"), Reply::Bulk(value.clone()));
+    }
+}
+
+/// A replicated server refuses the commands and stays what it was.
+#[cfg(feature = "replication")]
+#[test]
+fn a_replicated_server_refuses_collections() {
+    let dir = TempDir::new("refuses-collections");
+    let Some(server) = Server::start_node(dir.path(), &["--threads", "2"]) else {
+        return;
+    };
+    let mut client = Client::new(&server);
+    let deadline = Instant::now() + IO_TIMEOUT;
+    while client.say("SET key value") != Reply::Simple("OK".to_owned())
+        || client.say("SET other value") != Reply::Simple("OK".to_owned())
+    {
+        assert!(Instant::now() < deadline, "the node does not serve");
+        thread::sleep(Duration::from_millis(10));
+    }
+    for command in [
+        "TYPE key",
+        "HSET key f v",
+        "HSET new f v",
+        "HSETNX new f v",
+        "HGET key f",
+        "HMGET key f",
+        "HGETALL key",
+        "HDEL key f",
+        "HEXISTS key f",
+        "HLEN key",
+        "HKEYS key",
+        "HVALS key",
+        "HSTRLEN key f",
+        "HINCRBY new f 1",
+    ] {
+        let name = command.split(' ').next().unwrap().to_lowercase();
+        assert_eq!(
+            client.say(command),
+            error(&format!(
+                "ERR '{name}' is not supported on a server started with --peers"
+            ))
+        );
+    }
+    assert_eq!(client.say("GET key"), Reply::Bulk(b"value".to_vec()));
+    assert_eq!(client.say("EXISTS new"), Reply::Integer(0));
+    assert_eq!(client.say("DBSIZE"), Reply::Integer(2));
+}
