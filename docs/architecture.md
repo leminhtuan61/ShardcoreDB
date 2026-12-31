@@ -764,6 +764,129 @@ garbage.
   exists there so that pages can be written to disk; this log is never written to disk, so
   every entry is mutable wherever it is, as long as its size stays the same.
 
+### Eviction
+
+*Status: In progress. This section is the design; what is built and measured replaces it.*
+
+With `--max-memory` and `--max-memory-policy` other than `noeviction`, a shard that is
+full makes room by removing keys that are used little, instead of answering `-OOM`.
+`noeviction` is the default, and with it no code of this section runs: the engine takes
+the paths it takes today.
+
+**Where it lives.** In the cleaner. The cleaner already walks a log segment entry by
+entry, asks the index whether the entry is live, and copies the live ones to the survivor
+segment. An *evicting* walk does the same, but copies only the entries that have been used
+since the walk last saw them, and removes the others from the index as it removes an
+expired key today. Nothing new is kept per key, and there is no list to maintain on a
+read or a write.
+
+**How use is recorded.** In the flags byte of the item header, which has six unused bits
+(the slot word and the control byte of the index have none: 40 + 24 bits and a 7-bit tag
+with two reserved values). A read (`GET`, `MGET`, the read half of `INCR`) of an item
+whose mark is not set sets it; a read of an item that has it writes nothing. So a read
+writes to the item at most once between two visits of the cleaner, and to the cache line
+it has just loaded to parse the header. With `noeviction` reads do not look at the mark
+at all: one branch on a field of the engine. A write that replaces an item counts as a
+use; a key that is new starts without the mark. The mark is not part of a snapshot
+record, and the version field next to it is untouched. Cost: 0 bytes per key.
+
+**Which items go: candidates.** All three work on the order of the log.
+
+- *CLOCK (second chance) over the log.* The victim is the oldest closed segment. A marked
+  entry loses its mark and is copied to the survivor segment, which is the newest segment
+  when it closes, so the entry has a full turn of the log to be used again; an unmarked
+  one is evicted. One bit per item. Cost per rotation: the bytes that survive are copied.
+- *S3-FIFO* (Yang, Zhang, Qiu, Yue and Rashmi, SOSP 2023): a small queue for new keys
+  (10%), a main queue, and a ghost queue of keys evicted from the small one. It maps onto
+  the two kinds of segment the log already has: segments filled at the head hold new
+  keys (the small queue) and survivor segments hold keys that outlived a walk (the main
+  queue). A key that is not used while it is in a head segment goes without ever being
+  copied, so a scan of cold keys or a stream of keys asked for once passes through 10% of
+  the memory and does not push out the main queue. The ghost queue would cost memory per
+  evicted key; the simulator says what it is worth.
+- *Segcache* (Yang, Yue and Rashmi, NSDI 2021): no per-item decision on a hit; eviction
+  merges several consecutive segments into one and keeps the items with the highest
+  frequency counter. It needs a counter of several bits per item to rank them, and TTL
+  buckets, which this log does not have (deadlines are free-form 64-bit times).
+
+  The proposal is the second without the ghost queue, called here *CLOCK with a
+  probation class*: the least new state (one bit per item, one flag per segment), and it
+  reuses the survivor segment as it is. The trace simulator (step 2) replays Zipf traces
+  of several skews, a scan in between and a moving hot set against all three and against
+  exact LRU, FIFO and random; its figures decide and are reported here.
+
+**Names.** `--max-memory-policy noeviction | allkeys-clock | volatile-clock`. Redis users
+know the two prefixes: `allkeys-` may evict any key, `volatile-` only keys with a time
+limit. What follows the prefix names what is built: it is CLOCK, not LRU (no recency
+order is kept) and not LFU (no frequency is counted), so `allkeys-lru` and the other
+Redis names are refused with a message that names the nearest policy. `INFO` reports
+`maxmemory_policy` and `evicted_keys`.
+
+**When, and how much at once.** Three places, all bounded:
+
+| | |
+|---|---|
+| Ahead, on the event loop | The cleaner step of each iteration (64 KiB of log) runs an evicting walk while the head could not open another segment, so that a free segment is normally waiting when the head is full. |
+| Ahead, on a write | While the head could not open another segment, a write that appends an item first walks 8 times the item's size (at least 256 bytes) of the victim: for a 64-byte item that is 8 entries looked up and at most 512 bytes copied. This paces the writers to the walk without a pause. |
+| On demand | A write that still finds no room (more than 7/8 of what was walked was in use, or a burst outran the steps) finishes the victim in hand, then takes victims *without* second chance: at most two segments walked and one copied for an item the log stores, and one more per MiB for a larger item. |
+
+  It answers `-OOM` only if nothing may be evicted: under `volatile-clock` no closed
+  segment holds a key with a time limit, or the item is larger than the shard's share.
+  Garbage comes first: while dead bytes are over the cleaner's normal threshold (a fifth
+  of the log) the cleaner compacts by cost-benefit as today and nothing is evicted, since
+  that room costs no key. Below the threshold a full shard evicts instead of scraping
+  segments that are 99% live.
+
+**`volatile-clock`.** Each log segment counts the live bytes of items with a deadline
+(4 bytes per segment, kept in the same place as the live bytes). The victim is the oldest
+segment in which at least 4096 bytes are dead or may be evicted, so a walk always frees
+more than a copy can lose. With few keys with a time limit the walk copies most of what
+it sees; that cost is stated in the limitations. A key without a deadline is never
+removed.
+
+**Items over 4096 bytes** are not in a segment. The table of large items has a hand of
+its own that turns at the same rate as the log: after each victim segment it visits
+large items worth the same share of the large bytes. A marked one loses its mark (nothing
+is copied), an unmarked one is freed, which gives its exact size back at once.
+
+**Hot-key copies.** Reads answered from a copy on another thread never reach the owner,
+so the mark of the hottest keys would stay clear. The owner therefore *protects* a key
+for as long as any thread may hold a copy: the engine keeps a short list of protected key
+hashes (at most 16 per shard) that an evicting walk always copies. A protected key is
+never evicted, so there is no copy to take back; at most 16 keys of 4 KiB per shard are
+exempt.
+
+**Snapshots.** Evicting a key is removing it, which already serializes the key first if
+the snapshot in progress has not saved it (as for an expired key the cleaner drops). The
+snapshot holds the keys that were live when it began, evicted since or not. The mark is
+not in the file, so the format does not change. A snapshot loaded into less memory than
+it needs evicts while it loads, under a policy; with `noeviction` loading behaves as
+today.
+
+**Per shard.** Each shard has `--max-memory / threads` and evicts when its own share is
+full, whatever room the others have. Keys are spread by hash, so their number per shard
+is even, but their bytes need not be (large values, or hash tags that put many keys on
+one shard): one shard can evict while the server as a whole is under its limit, and the
+hit ratio is that of N caches of 1/N of the memory. Redis Cluster has the same property
+per node.
+
+**Cross-shard commands (hook).** A multi-key command that reserves room on several shards
+needs two things from eviction: the keys it holds must stay, and the bytes it has set
+aside must count as used. The first is the protected list above (`protect` / `unprotect`
+by key). The second is one number added to what the log counts as held before it decides
+that a segment can be opened. Neither is called by this work except for hot keys.
+
+**Replication.** With `--peers` the option is refused at startup and the store of a
+replicated shard is never given a policy; the eviction paths are entered only through a
+policy, so writes from the log are stored beyond the limit as today and no node removes
+what the others keep. `free_bytes` and the needs of writes keep their meaning: what is
+free without removing a live key.
+
+**What it costs.** Per key: nothing. Per read with a policy: one test of a byte already
+loaded and, the first time after a walk, one byte written. Per read without one: one
+predictable branch. Per segment: 4 bytes and a flag. Per write on a full shard: the
+paced walk above.
+
 ### Bytes per key
 
 Memory per key follows from the layout:
