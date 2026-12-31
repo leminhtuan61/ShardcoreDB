@@ -1,0 +1,989 @@
+== run1/shardcoredb/get/info_memory.after
+$246
+# Memory
+used_memory:1042968184
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb/get/info_memory.before
+$246
+# Memory
+used_memory:1042968184
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb/info_memory.txt
+$246
+# Memory
+used_memory:1042968184
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb/load/info_memory.after
+$246
+# Memory
+used_memory:1042968184
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb/load/info_memory.before
+$238
+# Memory
+used_memory:1304
+used_memory_human:1.27K
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb/mget16/info_memory.after
+$246
+# Memory
+used_memory:1042968184
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb/mget16/info_memory.before
+$246
+# Memory
+used_memory:1042968184
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb/mset16/info_memory.after
+$245
+# Memory
+used_memory:2086036496
+used_memory_human:1.94G
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:23
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:2
+
+== run1/shardcoredb/mset16/info_memory.before
+$247
+# Memory
+used_memory:1045065768
+used_memory_human:996.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:23
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:2
+
+== run1/shardcoredb/set/info_memory.after
+$246
+# Memory
+used_memory:1042968184
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb/set/info_memory.before
+$246
+# Memory
+used_memory:1042968184
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb-base/get/info_memory.after
+$246
+# Memory
+used_memory:1042970776
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb-base/get/info_memory.before
+$246
+# Memory
+used_memory:1042970776
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb-base/info_memory.txt
+$246
+# Memory
+used_memory:1042970776
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb-base/load/info_memory.after
+$246
+# Memory
+used_memory:1042970776
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb-base/load/info_memory.before
+$238
+# Memory
+used_memory:1304
+used_memory_human:1.27K
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb-base/mget16/info_memory.after
+$246
+# Memory
+used_memory:1042970776
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb-base/mget16/info_memory.before
+$246
+# Memory
+used_memory:1042970776
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb-base/mset16/info_memory.after
+$245
+# Memory
+used_memory:2086031600
+used_memory_human:1.94G
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:23
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:2
+
+== run1/shardcoredb-base/mset16/info_memory.before
+$247
+# Memory
+used_memory:1045068360
+used_memory_human:996.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:23
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:2
+
+== run1/shardcoredb-base/set/info_memory.after
+$246
+# Memory
+used_memory:1042970776
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run1/shardcoredb-base/set/info_memory.before
+$246
+# Memory
+used_memory:1042970776
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb/get/info_memory.after
+$246
+# Memory
+used_memory:1042970416
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb/get/info_memory.before
+$246
+# Memory
+used_memory:1042970416
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb/info_memory.txt
+$246
+# Memory
+used_memory:1042970416
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb/load/info_memory.after
+$246
+# Memory
+used_memory:1042970416
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb/load/info_memory.before
+$238
+# Memory
+used_memory:1304
+used_memory_human:1.27K
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb/mget16/info_memory.after
+$246
+# Memory
+used_memory:1042970416
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb/mget16/info_memory.before
+$246
+# Memory
+used_memory:1042970416
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb/mset16/info_memory.after
+$245
+# Memory
+used_memory:2086048592
+used_memory_human:1.94G
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:23
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:2
+
+== run2/shardcoredb/mset16/info_memory.before
+$247
+# Memory
+used_memory:1045068000
+used_memory_human:996.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:23
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:2
+
+== run2/shardcoredb/set/info_memory.after
+$246
+# Memory
+used_memory:1042970416
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb/set/info_memory.before
+$246
+# Memory
+used_memory:1042970416
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb-base/get/info_memory.after
+$246
+# Memory
+used_memory:1042970704
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb-base/get/info_memory.before
+$246
+# Memory
+used_memory:1042970704
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb-base/info_memory.txt
+$246
+# Memory
+used_memory:1042970704
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb-base/load/info_memory.after
+$246
+# Memory
+used_memory:1042970704
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb-base/load/info_memory.before
+$238
+# Memory
+used_memory:1304
+used_memory_human:1.27K
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb-base/mget16/info_memory.after
+$246
+# Memory
+used_memory:1042970704
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb-base/mget16/info_memory.before
+$246
+# Memory
+used_memory:1042970704
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb-base/mset16/info_memory.after
+$245
+# Memory
+used_memory:2086036136
+used_memory_human:1.94G
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:23
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:2
+
+== run2/shardcoredb-base/mset16/info_memory.before
+$247
+# Memory
+used_memory:1045068288
+used_memory_human:996.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:23
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:2
+
+== run2/shardcoredb-base/set/info_memory.after
+$246
+# Memory
+used_memory:1042970704
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run2/shardcoredb-base/set/info_memory.before
+$246
+# Memory
+used_memory:1042970704
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb/get/info_memory.after
+$246
+# Memory
+used_memory:1042967968
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb/get/info_memory.before
+$246
+# Memory
+used_memory:1042967968
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb/info_memory.txt
+$246
+# Memory
+used_memory:1042967968
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb/load/info_memory.after
+$246
+# Memory
+used_memory:1042967968
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb/load/info_memory.before
+$238
+# Memory
+used_memory:1304
+used_memory_human:1.27K
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb/mget16/info_memory.after
+$246
+# Memory
+used_memory:1042967968
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb/mget16/info_memory.before
+$246
+# Memory
+used_memory:1042967968
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb/mset16/info_memory.after
+$245
+# Memory
+used_memory:2086048160
+used_memory_human:1.94G
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:23
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:2
+
+== run3/shardcoredb/mset16/info_memory.before
+$247
+# Memory
+used_memory:1045065552
+used_memory_human:996.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:23
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:2
+
+== run3/shardcoredb/set/info_memory.after
+$246
+# Memory
+used_memory:1042967968
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb/set/info_memory.before
+$246
+# Memory
+used_memory:1042967968
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb-base/get/info_memory.after
+$246
+# Memory
+used_memory:1042968400
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb-base/get/info_memory.before
+$246
+# Memory
+used_memory:1042968400
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb-base/info_memory.txt
+$246
+# Memory
+used_memory:1042968400
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb-base/load/info_memory.after
+$246
+# Memory
+used_memory:1042968400
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb-base/load/info_memory.before
+$238
+# Memory
+used_memory:1304
+used_memory_human:1.27K
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb-base/mget16/info_memory.after
+$246
+# Memory
+used_memory:1042968400
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb-base/mget16/info_memory.before
+$246
+# Memory
+used_memory:1042968400
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb-base/mset16/info_memory.after
+$245
+# Memory
+used_memory:2086033544
+used_memory_human:1.94G
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:23
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:2
+
+== run3/shardcoredb-base/mset16/info_memory.before
+$247
+# Memory
+used_memory:1045065984
+used_memory_human:996.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:23
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:2
+
+== run3/shardcoredb-base/set/info_memory.after
+$246
+# Memory
+used_memory:1042968400
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0
+
+== run3/shardcoredb-base/set/info_memory.before
+$246
+# Memory
+used_memory:1042968400
+used_memory_human:994.65M
+maxmemory:0
+maxmemory_human:0B
+maxmemory_policy:noeviction
+log_live_bytes:0
+log_dead_bytes:0
+log_dead_closed_bytes:0
+log_dead_tail_bytes:0
+log_dead_open_bytes:0
+log_segments:0

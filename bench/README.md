@@ -175,6 +175,7 @@ every flag is in [`docker-compose.yml`](docker-compose.yml). Defaults for an 8-C
 |---|---|---|---|---|
 | `shardcoredb` | built from this checkout ([`shardcoredb.Dockerfile`](shardcoredb.Dockerfile), release profile) | `0-1` (2 cores) | `--threads 2` (= cores), `--exact-queue-size` | the server in this repository |
 | `shardcoredb-base` (not in the default `TARGETS`) | built from the commit `SHARDCOREDB_BASE_REF` (default `main`) with the same Dockerfile ([`base_source.sh`](base_source.sh) extracts its committed crates into `bench/results/base-src/<commit>`, and the build gets a cargo target cache of that commit's own) | `0-1` (2 cores) | as `shardcoredb` | a change measured before and after in one invocation: `TARGETS="shardcoredb shardcoredb-base valkey-io2"` runs both builds, interleaved, with the same flags and port; `env.txt` names the commit |
+| `shardcoredb-features` (not in the default `TARGETS`) | built from this checkout with the cargo features `SHARDCOREDB_FEATURES` (required), in a cargo target directory of its own | `0-1` (2 cores) | as `shardcoredb` | what compiling a feature in costs a server that does not use it: `SHARDCOREDB_FEATURES=replication TARGETS="shardcoredb shardcoredb-features"` runs the default build and the one with replication compiled in, both started without `--peers`; `env.txt` names the features and both binaries |
 | `redis-1t` | `redis:8.12.2` | `0` (1 core) | `io-threads 1` (Redis default) | stock single-threaded Redis; the single-core reference |
 | `redis` | `redis:8.12.2` | `0-1` (2 cores) | `io-threads 3` (cores + 1) | Redis tuned for the same core budget as the others |
 | `valkey` | `valkey/valkey:9.2.2` | `0-1` (2 cores) | `io-threads 2` (= cores) | Valkey with its I/O threads enabled |
@@ -229,6 +230,7 @@ for a run.
 | `REDIS_IO_THREADS` / `VALKEY_IO_THREADS` / `DRAGONFLY_THREADS` | cores + 1 / cores / cores | see "Tuning the incumbents" |
 | `SHARDCOREDB_THREADS` / `KEVY_THREADS` | cores / cores | one shard thread per core |
 | `SHARDCOREDB_BASE_REF` | `main` | the git commit the `shardcoredb-base` target is built from |
+| `SHARDCOREDB_FEATURES` | none | the cargo features the `shardcoredb-features` target is built with, comma separated |
 
 To add a target: add a service to `docker-compose.yml` (with a `build:` section if there is
 no published image), one line each to `port_of` and `threads_of` in `run.sh`, one to `cpus_of`

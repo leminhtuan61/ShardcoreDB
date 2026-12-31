@@ -161,89 +161,169 @@ in [docs/commands.md](docs/commands.md#usage-patterns).
 
 ## Performance
 
+On 2 server cores without pipelining, in a Linux VM on one laptop,
+ShardcoreDB serves about 2.3 times the `GET` and `SET` requests of
+Valkey 9.2.2 (2.27 and 2.30, lower bounds for ShardcoreDB, as the load
+generator was the limit), and 1,000,000 keys with 32-byte values take
+about 30% less memory there (24% when they were loaded at pipeline
+16).
+Across 1, 2 and 4 cores and pipeline depths 1 and 16 the `get` and
+`set` ratios run from 1.09 to 2.30, the memory saving shrinks from 34%
+on 1 core to 19 to 22% on 4, and in some cells ShardcoreDB is behind:
+see [Where ShardcoreDB loses](#where-shardcoredb-loses-2026-12-30).
+
 Throughput, latency, memory, the store's own cost and the cost of a
 snapshot have been measured on the current, log-structured storage
 engine. All of it comes from one laptop, most of it from its Linux VM,
 not from real Linux hardware.
 
-### Local results, 2026-12-23
+### Local results, 2026-12-30
 
 ShardcoreDB against Valkey 9.2.2 on 1, 2 and 4 server cores, inside
 the Docker Desktop Linux VM on an Apple M1 Pro laptop (8 vCPUs).
 **These are laptop VM figures. The load generator (memtier) runs in
 the same VM, on the vCPUs the server does not have, and the figures
 say nothing about more than 4 cores or about real Linux hardware.**
+ShardcoreDB is `main` at `77b89fe`, default build (the `replication`
+feature off); `main` has moved since, and the later `main` has not
+been measured against Valkey.
 
-Valkey runs as one process at the `io-threads` value that was fastest
-for the core count in a screening run (1, 2 and 3 on 1, 2 and 4
-cores); a Valkey cluster was not part of this comparison. ShardcoreDB
+Valkey runs as one process with `io-threads` 1, 2 and 3 on 1, 2 and 4
+cores, the values that were fastest in a screening run on 2026-12-23;
+a Valkey cluster was not part of this comparison. ShardcoreDB
 runs one thread per core. 1,000,000 keys are loaded first (16-byte
 keys, 32-byte values, every key with a TTL), then 150 connections
-send `get`, `set`, `mixed` (1:10) or `overwrite-random` (values of 20
-to 430 bytes, another size on every write of a key). Every number is
-the median of 5 runs of 60 s, with the targets interleaved (the
+send `get`, `set` or `mixed` (1:10). Every number is
+the median of 3 runs of 30 s, with the servers interleaved (the
 lowest and highest run of every figure are in the docs); † marks a row in which memtier used
 70% or more of its vCPUs (**client-bound**: a lower bound for that
-server, not a measure of it).
+server, not a measure of it). A server is called ahead only where
+every one of its runs is above every run of the other and the ratio
+differs from 1 by more than the spread of the runs; everything else is
+overlap.
 
 Pipeline 1, ops/s:
 
 | cores | test | `shardcoredb` | `valkey` | `shardcoredb` / `valkey` |
 |---:|---|---:|---:|---:|
-| 1 | get | 177,686 | 133,446 | 1.33 |
-| 1 | set | 177,619 | 123,996 | 1.43 |
-| 1 | mixed | 179,509 | 130,767 | 1.37 |
-| 1 | overwrite-random | 150,747 | 116,710 | 1.29 |
-| 2 | get | 336,846 † | 152,941 | 2.20 |
-| 2 | set | 331,150 † | 150,162 | 2.21 |
-| 2 | mixed | 313,972 † | 146,977 | 2.14 |
-| 2 | overwrite-random | 287,995 | 138,336 | 2.08 |
-| 4 | get | 314,761 † | 276,617 † | 1.14 |
-| 4 | set | 333,219 † | 268,165 † | 1.24 |
-| 4 | mixed | 334,238 † | 262,500 † | 1.27 |
-| 4 | overwrite-random | 323,940 † | 248,413 † | 1.30 |
+| 1 | get | 197,943 | 131,576 | 1.50 |
+| 1 | set | 198,348 | 123,865 | 1.60 |
+| 1 | mixed | 193,496 | 131,264 | 1.47 |
+| 2 | get | 335,531 † | 147,536 | 2.27 |
+| 2 | set | 337,143 † | 146,834 | 2.30 |
+| 2 | mixed | 342,519 † | 151,607 | 2.26 |
+| 4 | get | 354,596 † | 265,950 † | 1.33 |
+| 4 | set | 350,686 † | 264,869 † | 1.32 |
+| 4 | mixed | 354,162 † | 267,837 † | 1.32 |
 
-Pipeline 16, ops/s (1 core was not measured at this depth):
+Pipeline 16, ops/s:
 
 | cores | test | `shardcoredb` | `valkey` | `shardcoredb` / `valkey` |
 |---:|---|---:|---:|---:|
-| 2 | get | 1,912,449 | 1,744,068 | 1.10 |
-| 2 | set | 1,798,274 | 1,287,933 | 1.40 |
-| 4 | get | 2,375,458 † | 2,347,888 † | 1.01 (overlap) |
-| 4 | set | 2,178,304 † | 1,223,767 | 1.78 |
+| 1 | get | 1,917,317 | 1,217,570 | 1.57 |
+| 1 | set | 1,757,189 | 762,400 | 2.30 |
+| 2 | get | 2,560,880 | 1,654,863 | 1.55 |
+| 2 | set | 2,374,153 | 1,370,437 | 1.73 |
+| 4 | get | 3,044,292 † | 2,794,360 † | 1.09 |
+| 4 | set | 2,746,110 † | 1,393,804 | 1.97 |
+
+`overwrite-random` (`SET` with values of 20 to 430 bytes, another size
+on every write of a key) was not measured again. Its figures are those
+of 2026-12-23, on `main` at `6a1ebfd`, medians of 5 runs of 60 s at
+pipeline 1:
+
+| cores | test | `shardcoredb` | `valkey` | `shardcoredb` / `valkey` |
+|---:|---|---:|---:|---:|
+| 1 | overwrite-random | 150,747 | 116,710 | 1.29 |
+| 2 | overwrite-random | 287,995 | 138,336 | 2.08 |
+| 4 | overwrite-random | 323,940 † | 248,413 † | 1.30 |
 
 Read these numbers with their limits:
 
 - **1 core is the clean comparison**: both servers keep their core
-  busy, memtier stays under 30%, and ShardcoreDB is 1.29 to 1.43 times
-  faster in all four tests, with no overlap between the runs.
-- **At 2 cores ShardcoreDB is ahead in every cell without overlap**:
-  2.08 to 2.21 times at pipeline 1, where three of its four rows are
-  client-bound (so the ratio may be larger), and 1.10 (`get`) and 1.40
+  busy, memtier stays at 32% or less, and ShardcoreDB is ahead in every
+  cell: 1.47 to 1.60 times at pipeline 1, 1.57 (`get`) and 2.30
+  (`set`) at pipeline 16.
+- **At 2 cores ShardcoreDB is ahead in every cell**:
+  2.26 to 2.30 times at pipeline 1, where its three rows are
+  client-bound (so the ratio may be larger), and 1.55 (`get`) and 1.73
   (`set`) at pipeline 16, where no row is.
 - **At 4 cores the load generator is the limit.** With 4 vCPUs left
   for memtier every row at pipeline 1 is client-bound for both
-  servers, so those rows rank nothing. At pipeline 16 `get` cannot be
-  ranked (the runs overlap); in `set` Valkey was the limit and
-  ShardcoreDB was 1.78 times faster.
-- **Latency at the same load does not separate them.** At 50% and
+  servers, so every 4-core figure without pipelining is a lower bound,
+  and the ratios of 1.32 to 1.33 are ratios of two lower bounds. At
+  pipeline 16 ShardcoreDB is ahead in `get` by 1.09, with both servers
+  client-bound, and in `set` by 1.97, where only ShardcoreDB is.
+- **On 4 cores without pipelining Valkey has the lower p99**: 1.26,
+  1.18 and 1.12 ms against 1.55, 1.63 and 1.60 ms for ShardcoreDB in
+  `get`, `set` and `mixed`, at each server's own peak and without
+  overlap between the runs. At 1 and 2 cores ShardcoreDB's median p99
+  is the lower one in these tests.
+- **Latency at the same load does not separate them** (2026-12-23, not
+  measured again). At 50% and
   80% of Valkey's peak (`get`, pipeline 1, 2 and 4 cores) both servers
   held the rate and their p99 and p99.9 overlap across runs in every
   cell; ShardcoreDB used about half of Valkey's CPU at 2 cores for the
   same rate.
-- **Memory**: after the load ShardcoreDB used 80 to 94 MB of RSS and
-  Valkey 130 to 131 MB; after `overwrite-random`, 193 to 213 MB against
-  218 to 287 MB.
+- **Memory, and how the saving depends on the number of threads**:
+  after the load ShardcoreDB used 80 to 98 MB of RSS and
+  Valkey 130 to 131 MB. Per key that is about 82 bytes on 1 core, 87
+  to 94 on 2 and 96 to 101 on 4, against 124 to 125 for Valkey: 34%,
+  24 to 30% and 19 to 22% less. ShardcoreDB's own accounting
+  (`used_memory`) hardly moves, 72.6 to 74.6 MB, so the growth is
+  memory its threads hold outside the store; what it is has not been
+  measured. After `overwrite-random` (2026-12-23), 193 to 213 MB
+  against 218 to 287 MB.
 - **It is not a like-for-like product comparison.** ShardcoreDB
   implements strings, expiry and counters only.
 
-Latency, CPU, the `io-threads` screening, the full method and the
+Latency, CPU, memory, the same tests against the build before four
+performance changes, the full method and the
 commands to repeat every invocation are in
-[docs/benchmarks.md](docs/benchmarks.md#local-results-2026-12-23); the
+[docs/benchmarks.md](docs/benchmarks.md#the-four-performance-changes-together-2026-12-30); the
 raw data is in
+[`bench/baselines/2026-12-30-docker-desktop-combined/`](bench/baselines/2026-12-30-docker-desktop-combined/).
+The `io-threads` screening, the fixed-rate latency and
+`overwrite-random` are under
+[Local results, 2026-12-23](docs/benchmarks.md#local-results-2026-12-23), with the raw data in
 [`bench/baselines/2026-12-23-docker-desktop-1c/`](bench/baselines/2026-12-23-docker-desktop-1c/),
 [`-2c/`](bench/baselines/2026-12-23-docker-desktop-2c/) and
 [`-4c/`](bench/baselines/2026-12-23-docker-desktop-4c/).
+
+Compiled in but not enabled (a server built with the `replication`
+feature and started without `--peers`), replication showed no cost on
+2026-12-31: every comparison with the default build overlaps, within
+about 3% at pipeline 16, on the same laptop
+([docs/benchmarks.md](docs/benchmarks.md#a-plain-server-before-and-after-three-changes-2026-12-31)).
+
+### Where ShardcoreDB loses, 2026-12-30
+
+From the same runs; the base build is `main` at `83d3e5b`, before the
+four performance changes that `77b89fe` contains.
+
+- **`MGET` of 16 keys is behind Valkey in three of six cells**: 0.93
+  times Valkey's throughput on 1 core at pipeline 16, 0.79 on 2 cores
+  at pipeline 16 and 0.85 on 4 cores at pipeline 1 (every server
+  client-bound in the last).
+- **Reads and writes of one hot key (`mixed-hot`, one `SET` to 10
+  `GET`) at pipeline 16 are slower than before the four changes**:
+  0.85 times the base build on 2 cores, 0.93 on 1 core and 0.94 on 4.
+  `get` with Zipf 1.5 on 1 core at pipeline 16 is at 0.96. Against
+  Valkey these cells are still ahead.
+- **On 4 cores without pipelining the p99 of `get`, `set` and `mixed`
+  is higher than Valkey's** (1.55 to 1.63 ms against 1.12 to 1.26 ms).
+- **On 4 cores the p99 of `get` on one hot key is higher than
+  before**: 4.4 against 1.8 ms at pipeline 1 and 12.4 against 3.2 ms
+  at pipeline 16, with Valkey at 1.1 and 1.9 ms. memtier was at 97% and
+  99% of its vCPUs in these cells, so part of that tail is requests
+  waiting in the load generator; how much was not separated.
+
+The causes were not looked into. Older results in which ShardcoreDB is
+behind or misses its own target are in the sections below: a lookup at
+2 to 3 times its target and more requests lost over a snapshot than
+Valkey, a lower median p99 for Valkey in `set` and `mixed` at 50% of
+its peak rate, and more memory than both other servers at 100,000
+keys.
 
 ### Storage and snapshots, 2026-12-24 and 2026-12-28
 
@@ -280,36 +360,52 @@ the raw data is in
 | highest per-second p99 during the snapshot, ms | | 2.7 | 15 |
 | memory during the snapshot, against the 30 s before | increase under 5% | +0.2%, met | +36% (copy-on-write) |
 
-### Other workloads, 2026-12-28
+### Other workloads, 2026-12-28 to 2026-12-31
 
 The same laptop VM, the same Valkey 9.2.2 at its best `io-threads`,
 2 server cores unless stated, 150 connections, 16-byte keys; medians of
-3 runs per server, interleaved (5 for the 1-core pipeline 16 cells). **Laptop VM figures with the load generator in
-the same VM: nothing about more cores or real hardware.** The Mac was
-busy with other applications throughout (load average 3 to 10). `MSET`
-is not implemented in ShardcoreDB and was not measured.
+3 runs per server, interleaved. **Laptop VM figures with the load generator in
+the same VM: nothing about more cores or real hardware.** The rows
+dated 12-30 are from the runs of the
+[local results](#local-results-2026-12-30) (`main` at `77b89fe`), the
+row dated 12-31 is one run per server on the same build, and the rows
+dated 12-28 were not measured again. The Mac was
+busy with other applications throughout (load average 3 to 10 on
+2026-12-28, and not idle on the other two days). † marks a
+client-bound figure, a lower bound for that server.
 
-| workload | `shardcoredb` | `valkey` | ratio or note |
-|---|---:|---:|---|
-| `get`, one hot key, pipeline 1, ops/s | 282,864 | 151,959 | 1.86; 12% below ShardcoreDB's uniform `get` |
-| `get`, Zipf 1.5, pipeline 16, ops/s | 3,199,300 | 1,720,382 | 1.86; the hot shard's thread at 97 to 98%, the other at 66 to 74% |
-| `get`, uniform, pipeline 16, 4 cores, ops/s | 2,495,298 | 2,718,716 | **0.92: ShardcoreDB loses** (both client-bound) |
-| `set`, 1 KB / 4 KB values, ops/s | 282,088 / 199,817 | 108,154 / 100,376 | 2.61 / 1.99; 1.81 to 2.61 in every `get`, `set` and `mixed` cell |
-| bytes per key at 1 KB / 3.5 KB / 4 KB values | 1,083 / 3,709 / 4,281 | 1,376 / 4,262 / 5,232 | |
-| `MGET` of 16 keys, 2 / 4 cores, commands/s | 119,244 / 157,829 | 137,736 / 222,125 | **0.87 / 0.71: ShardcoreDB loses** (4 cores client-bound); also `MGET` of 4 keys (0.97) and `EXISTS` of 16 keys (0.88) at 4 cores |
-| 1,002 / 5,004 / 10,002 connections, `get` | | | 2.23 / 2.08 to 2.26 / 1.46 to 1.50; at 10,002 ShardcoreDB's p99 and p99.9 are not lower (the runs overlap) |
-| connection churn (`get`, a new connection every 4 requests), ops/s | 219,805 | 113,756 | 1.93 |
-| 5,000,000 keys expiring at one instant: removed within, s | 1.94 | 3.12 | worst second −40% against −58%; p99 2.1 against 26.8 ms |
-| restart from 10,000,000 keys, s | 5.9 | 10.0 | snapshot 650 MB against a 390 MB RDB |
-| `get` / `set`, 1 core, pipeline 16, ops/s | 1,270,912 / 1,230,374 | 1,242,124 / 786,044 | 1.02 (runs overlap) / 1.57 |
-| fixed-rate `set` and `mixed` at 50% and 80% of Valkey's peak, 2 and 4 cores, p99 | | | runs overlap in every cell except 2-core `set` at 80% (ShardcoreDB lower); **Valkey's median p99 is lower in every 50% cell** |
-| two hours of overwrites and expiry, one run per server | | | **not a result**: other work ran in the same VM during both runs; no figure published, to be repeated |
+| workload | date | `shardcoredb` | `valkey` | ratio or note |
+|---|---|---:|---:|---|
+| `get`, one hot key, pipeline 1, ops/s | 12-30 | 399,730 † | 154,467 | 2.59 |
+| `get`, Zipf 1.5, pipeline 16, ops/s | 12-30 | 3,718,223 † | 1,701,834 | 2.18 |
+| `get`, uniform, pipeline 16, 4 cores, ops/s | 12-30 | 3,044,292 † | 2,794,360 † | 1.09: ShardcoreDB ahead |
+| `set`, 1 KB / 4 KB values, ops/s | 12-28 | 282,088 / 199,817 | 108,154 / 100,376 | 2.61 / 1.99; 1.81 to 2.61 in every `get`, `set` and `mixed` cell |
+| bytes per key at 1 KB / 3.5 KB / 4 KB values | 12-28 | 1,083 / 3,709 / 4,281 | 1,376 / 4,262 / 5,232 | |
+| `MGET` of 16 keys, 2 / 4 cores, pipeline 1, commands/s | 12-30 | 145,471 / 194,451 † | 135,707 / 229,140 † | 1.07 / **0.85: ShardcoreDB loses at 4 cores**; at pipeline 16 it also **loses at 1 core (0.93) and 2 cores (0.79)** and is ahead at 4 cores (1.30) |
+| `MSET` of 16 keys, pipeline 1, commands/s | 12-30 | 127,029 | 128,037 | 0.99, overlap; ahead in the other five cells of 1, 2 and 4 cores and both pipeline depths, by 1.14 to 2.59 |
+| 1,002 / 5,004 / 10,002 connections, `get` | 12-28 | | | 2.23 / 2.08 to 2.26 / 1.46 to 1.50; at 10,002 ShardcoreDB's p99 and p99.9 are not lower (the runs overlap) |
+| connection churn (`get`, a new connection every 4 requests), ops/s | 12-28 | 219,805 | 113,756 | 1.93 |
+| 5,000,000 keys expiring at one instant: removed within, s | 12-28 | 1.94 | 3.12 | worst second −40% against −58%; p99 2.1 against 26.8 ms |
+| restart from 10,000,000 keys, s | 12-28 | 5.9 | 10.0 | snapshot 650 MB against a 390 MB RDB |
+| fixed-rate `set` and `mixed` at 50% and 80% of Valkey's peak, 2 and 4 cores, p99 | 12-28 | | | runs overlap in every cell except 2-core `set` at 80% (ShardcoreDB lower); **Valkey's median p99 is lower in every 50% cell** |
+| two hours of overwrites and expiry, pipeline 1, ops/s (median of the run) | 12-31 | 305,388 | 143,282 | 2.13; one run per server, three hours apart, so one observation and not a ranked difference. Memory stayed flat in both servers. ShardcoreDB's throughput fell 7.2% from its first to its last 30 minutes and Valkey's rose 5.9%; the cause is not established |
+
+`MGET` of 4 keys and `EXISTS` of 16 keys at 4 cores were last measured
+on 2026-12-29, with
+[one operation per shard](docs/benchmarks.md#multi-key-commands-one-operation-per-shard-2026-12-28):
+1.00 (overlap) and **0.90, where ShardcoreDB loses**.
 
 The full tables, ranges, CPU per thread and the commands are in
-[docs/benchmarks.md](docs/benchmarks.md#other-workloads-2026-12-28);
-the raw data is in `bench/baselines/2026-12-28-docker-desktop-*/`.
+[docs/benchmarks.md](docs/benchmarks.md#other-workloads-2026-12-28),
+[docs/benchmarks.md](docs/benchmarks.md#the-four-performance-changes-together-2026-12-30)
+and, for the two-hour run,
+[docs/benchmarks.md](docs/benchmarks.md#a-two-hour-run-with-overwrites-and-expiry-2026-12-31);
+the raw data is in `bench/baselines/2026-12-28-docker-desktop-*/`,
+[`bench/baselines/2026-12-30-docker-desktop-combined/`](bench/baselines/2026-12-30-docker-desktop-combined/)
+and
+[`bench/baselines/2026-12-31-docker-desktop-longrun/`](bench/baselines/2026-12-31-docker-desktop-longrun/).
 
-### Memory, 2026-12-21
+### Memory, 2026-12-21 and 2026-12-30
 
 Measured on the current, log-structured storage engine (commit
 `09ef185c`; `main` has the same crates), next to Valkey 9.2.2 and
@@ -323,6 +419,18 @@ repeats. The full tables, the method and the limits are in
 [docs/benchmarks.md](docs/benchmarks.md#memory); the raw data is in
 [`bench/baselines/2026-12-21-memory-docker-desktop-2c/`](bench/baselines/2026-12-21-memory-docker-desktop-2c/).
 
+The figures marked ‡ were measured again on 2026-12-30 with the same
+suite, for ShardcoreDB (`main` at `77b89fe`) and Valkey only, as
+medians of three repeats, and replace those of 2026-12-21: by RSS
+nothing moved for ShardcoreDB beyond the spread of the repeats. They are in
+[docs/benchmarks.md](docs/benchmarks.md#memory-at-1000000-keys-and-after-churn)
+and
+[`bench/baselines/2026-12-30-docker-desktop-combined/`](bench/baselines/2026-12-30-docker-desktop-combined/).
+**These figures are for 2 server cores.** In the throughput runs
+ShardcoreDB's memory per key grew with the number of threads, from
+about 82 bytes on 1 core to 96 to 101 on 4, while Valkey's stayed at
+124 to 125: see [Local results](#local-results-2026-12-30).
+
 Memory per key at 1,000,000 keys: bytes of RSS per key (RSS after the
 load minus RSS when empty, divided by the number of keys), and memory
 efficiency (key and value bytes / memory):
@@ -330,10 +438,10 @@ efficiency (key and value bytes / memory):
 | value size | `shardcoredb` B/key | `valkey` B/key | `dragonfly` B/key | `shardcoredb` efficiency | `valkey` efficiency | `dragonfly` efficiency |
 |---|---:|---:|---:|---:|---:|---:|
 | 8 B | 62.8 | 92.1 | 99.9 | 38.2% | 26.1% | 24.0% |
-| 32 B | 87.4 | 123.7 | 132.0 | 54.9% | 38.8% | 36.4% |
+| 32 B | 86.9 ‡ | 124.3 ‡ | 132.0 | 55.2% ‡ | 38.6% ‡ | 36.4% |
 | 128 B | 183.2 | 252.2 | 228.5 | 78.6% | 57.1% | 63.0% |
 | 1024 B | 1,082.3 | 1,376.4 | 1,125.9 | 96.1% | 75.6% | 92.4% |
-| mixed, 20–430 B | 168.4 | 210.1 | 217.2 | 76.3% | 61.2% | 59.2% |
+| mixed, 20–430 B | 167.9 ‡ | 209.8 ‡ | 217.2 | 76.5% ‡ | 61.2% ‡ | 59.2% |
 
 Memory after deleting a random 90% of the 1,000,000 keys and then
 loading 900,000 new keys with 100-byte values, in MiB of RSS. The two
@@ -342,13 +450,13 @@ on that is off by default:
 
 | | 32 B: loaded | after delete | after reload | mixed: loaded | after delete | after reload |
 |---|---:|---:|---:|---:|---:|---:|
-| `shardcoredb` | 83.1 | 32.3 | 143.7 | 160.4 | 44.1 | 153.4 |
+| `shardcoredb` ‡ | 82.9 | 32.4 | 143.2 | 160.1 | 43.6 | 153.7 |
 | `valkey` | 118.0 | 85.8 | 256.3 | 200.3 | 174.2 | 316.7 |
 | `valkey` with `activedefrag` (opt-in) | 118.1 | 85.5 | 256.2 | 200.6 | 94.8 | 252.0 |
 | `dragonfly` | 125.8 | 125.9 | 208.8 | 207.1 | 207.2 | 290.0 |
 | `dragonfly` with `MEMORY DEFRAGMENT` (opt-in) | 125.9 | 126.5 | 209.2 | 207.1 | 108.0 | 190.4 |
 
-After the delete ShardcoreDB gave back 61.2% and 72.5% of its memory.
+After the delete ShardcoreDB gave back 60.9% and 72.8% of its memory.
 
 Read these numbers with their limits:
 
@@ -543,3 +651,21 @@ commitments, and none of them is started. Replication is started: it
 runs behind the `replication` feature, without membership change.
 [docs/roadmap.md](docs/roadmap.md) has the status of every
 component and the design direction for each of these.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or
+  <http://opensource.org/licenses/MIT>)
+
+at your option.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
