@@ -1394,8 +1394,16 @@ impl Group {
     /// were dropped on their way. As the leader, this member goes back to
     /// the last entry that `id` has acknowledged, and sends what follows
     /// it once more with the next entry, or when `id` answers a heartbeat.
+    ///
+    /// Nothing changes if nothing is under way: the protocol would go back
+    /// all the same, and would not find out that `id` holds everything
+    /// before there is another entry to send. Until then `id` would not
+    /// count as one that has caught up.
     pub fn unreachable(&mut self, id: u64) {
-        self.raw.report_unreachable(id);
+        let sent = |progress: &Progress| progress.next_idx > progress.matched + 1;
+        if self.raw.raft.prs().get(id).is_some_and(sent) {
+            self.raw.report_unreachable(id);
+        }
         self.pace();
         self.draw_timeout();
     }

@@ -204,6 +204,48 @@ fn entries_that_were_dropped_or_lost_with_their_connection_are_given_back() {
     assert_all_arrive(&mut cluster, 2);
 }
 
+/// A follower that holds everything goes on counting as one that does when
+/// its connection is replaced, also if nothing is written afterwards.
+#[test]
+fn a_follower_that_has_everything_is_not_probed_after_a_new_connection() {
+    let (mut cluster, leader, follower, _) = led(112);
+    assert!(
+        cluster
+            .group(leader)
+            .follower(follower)
+            .unwrap()
+            .replicating
+    );
+    cluster.group(leader).unreachable(follower);
+    assert!(
+        cluster
+            .group(leader)
+            .follower(follower)
+            .unwrap()
+            .replicating
+    );
+
+    // With entries on their way it is, until it has answered.
+    propose_held(&mut cluster, leader, 1);
+    lose(&mut cluster, follower);
+    cluster.group(leader).unreachable(follower);
+    assert!(
+        !cluster
+            .group(leader)
+            .follower(follower)
+            .unwrap()
+            .replicating
+    );
+    assert_all_arrive(&mut cluster, 2);
+    assert!(
+        cluster
+            .group(leader)
+            .follower(follower)
+            .unwrap()
+            .replicating
+    );
+}
+
 #[test]
 fn a_change_of_the_leader_gives_everything_back() {
     let (mut cluster, leader, follower, other) = led(108);
