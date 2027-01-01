@@ -237,6 +237,19 @@ pub struct Parser {
     spans: Vec<Range<usize>>,
 }
 
+/// How far [`Parser::missing`] has got with a request that is not complete yet.
+///
+/// It belongs to the bytes of one request, not to a parser: start with the default value for
+/// every new request, and keep it with the buffer that the request is being received into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Progress {
+    /// Everything before this offset has been checked and is not looked at again. In an array
+    /// it is where the next argument starts, or 0 if the header is not complete.
+    pos: usize,
+    /// Arguments of the array that start at `pos` or behind it.
+    left: usize,
+}
+
 /// What a parsing routine found, before it is turned into a [`Parsed`].
 enum Step {
     /// A complete request occupying this many bytes; its arguments are in `Parser::spans`.
@@ -270,7 +283,8 @@ impl Parser {
     /// `&buf[request.consumed()..]` to parse the rest of a pipeline. After
     /// [`Parsed::Incomplete`], call again with a buffer that starts at the same byte and has
     /// more data appended; nothing is remembered from the failed attempt, so the buffer may
-    /// have been moved or reallocated in between.
+    /// have been moved or reallocated in between. To not start from the first byte every time
+    /// a part of a long request arrives, ask [`missing`](Self::missing) first.
     ///
     /// Malformed input is reported as soon as the offending byte is in the buffer, without
     /// waiting for the rest of the request, with one exception: quoting errors in an inline
@@ -292,71 +306,59 @@ impl Parser {
         })
     }
 
+    /// Whether the request at the start of `buf` is complete: `None` if it is, and [`parse`]
+    /// then returns it, or a lower bound on the number of bytes still missing, as in
+    /// [`Parsed::Incomplete`].
+    ///
+    /// Goes on where the last call with the same `progress` stopped. `buf` must start at the
+    /// same byte and hold the same data, with more appended; it may have been moved. However
+    /// many pieces a request arrives in, looking at each of them this way takes time in
+    /// proportion to the length of the request, and parsing it at the end once more.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`parse`] returns for `buf`.
+    ///
+    /// [`parse`]: Self::parse
+    pub fn missing(
+        &self,
+        buf: &[u8],
+        progress: &mut Progress,
+    ) -> Result<Option<usize>, ParseError> {
+        let step = match buf.first() {
+            None => Step::More(1),
+            Some(b'*') => walk_array(&self.limits, buf, progress, |_| {})?,
+            Some(_) => match find_newline(&self.limits, buf, progress.pos)? {
+                Some(newline) => Step::Done(newline + 1),
+                None => {
+                    progress.pos = buf.len();
+                    Step::More(1)
+                }
+            },
+        };
+        Ok(match step {
+            Step::Done(_) => None,
+            Step::More(at_least) => Some(at_least),
+        })
+    }
+
     /// Parses `*<count>\r\n` followed by `count` bulk strings. `buf[0]` is `*`.
     fn parse_array(&mut self, buf: &[u8]) -> Result<Step, ParseError> {
-        let header = parse_length(
-            buf,
-            1,
-            self.limits.max_args,
-            ParseError::InvalidArrayLength,
-            ParseError::TooManyArgs,
-        )?;
-        let Some((count, mut pos)) = header else {
-            return Ok(Step::More(1));
-        };
-        // The table grows only as arguments are found, never from `count` alone.
-        for _ in 0..count {
-            match buf.get(pos) {
-                None => return Ok(Step::More(1)),
-                Some(b'$') => {}
-                Some(&found) => return Err(ParseError::ExpectedBulk { found }),
-            }
-            let header = parse_length(
-                buf,
-                pos + 1,
-                self.limits.max_bulk_len,
-                ParseError::InvalidBulkLength,
-                ParseError::BulkTooLong,
-            )?;
-            let Some((len, start)) = header else {
-                return Ok(Step::More(1));
-            };
-            let end = start.checked_add(len).ok_or(ParseError::BulkTooLong)?;
-            let next = end.checked_add(2).ok_or(ParseError::BulkTooLong)?;
-            match buf.get(end..next) {
-                Some(b"\r\n") => {}
-                Some(_) => return Err(ParseError::MissingCrlf),
-                None => {
-                    // The terminator is not complete yet, but a wrong first byte is
-                    // already an error.
-                    if buf.get(end).is_some_and(|&byte| byte != b'\r') {
-                        return Err(ParseError::MissingCrlf);
-                    }
-                    return Ok(Step::More(next - buf.len()));
-                }
-            }
-            self.spans.push(start..end);
-            pos = next;
-        }
-        Ok(Step::Done(pos))
+        let spans = &mut self.spans;
+        // The table grows only as arguments are found, never from the count alone.
+        walk_array(&self.limits, buf, &mut Progress::default(), |span| {
+            spans.push(span);
+        })
     }
 
     /// Parses one line of whitespace-separated arguments, ended by `\n` or `\r\n`.
     fn parse_inline(&mut self, buf: &[u8]) -> Result<Step, ParseError> {
-        let max = self.limits.max_inline_len;
-        // A line of `max` bytes may be followed by `\r\n`, so the `\n` of an acceptable line
-        // is always within the first `max + 2` bytes.
-        let window = &buf[..buf.len().min(max.saturating_add(2))];
-        let Some(newline) = window.iter().position(|&byte| byte == b'\n') else {
-            return if window.len() > max.saturating_add(1) {
-                Err(ParseError::InlineTooLong)
-            } else {
-                Ok(Step::More(1))
-            };
+        let Some(newline) = find_newline(&self.limits, buf, 0)? else {
+            return Ok(Step::More(1));
         };
         let line = &buf[..newline];
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.len() > max {
+        if line.len() > self.limits.max_inline_len {
             return Err(ParseError::InlineTooLong);
         }
 
@@ -399,6 +401,86 @@ impl Parser {
             self.spans.push(span);
         }
         Ok(Step::Done(newline + 1))
+    }
+}
+
+/// Goes through an array of bulk strings, `*<count>\r\n` followed by `count` of them, from
+/// where `progress` says, and passes the range of each to `found`. `buf[0]` is `*`. If the
+/// array is not complete, `progress` says where to go on.
+#[inline(always)]
+fn walk_array(
+    limits: &Limits,
+    buf: &[u8],
+    progress: &mut Progress,
+    mut found: impl FnMut(Range<usize>),
+) -> Result<Step, ParseError> {
+    let Progress { mut pos, mut left } = *progress;
+    if pos == 0 {
+        let header = parse_length(
+            buf,
+            1,
+            limits.max_args,
+            ParseError::InvalidArrayLength,
+            ParseError::TooManyArgs,
+        )?;
+        let Some((count, start)) = header else {
+            return Ok(Step::More(1));
+        };
+        (pos, left) = (start, count);
+    }
+    let missing = loop {
+        if left == 0 {
+            return Ok(Step::Done(pos));
+        }
+        match buf.get(pos) {
+            None => break 1,
+            Some(b'$') => {}
+            Some(&found) => return Err(ParseError::ExpectedBulk { found }),
+        }
+        let header = parse_length(
+            buf,
+            pos + 1,
+            limits.max_bulk_len,
+            ParseError::InvalidBulkLength,
+            ParseError::BulkTooLong,
+        )?;
+        let Some((len, start)) = header else {
+            break 1;
+        };
+        let end = start.checked_add(len).ok_or(ParseError::BulkTooLong)?;
+        let next = end.checked_add(2).ok_or(ParseError::BulkTooLong)?;
+        match buf.get(end..next) {
+            Some(b"\r\n") => {}
+            Some(_) => return Err(ParseError::MissingCrlf),
+            None => {
+                // The terminator is not complete yet, but a wrong first byte is already an
+                // error.
+                if buf.get(end).is_some_and(|&byte| byte != b'\r') {
+                    return Err(ParseError::MissingCrlf);
+                }
+                break next - buf.len();
+            }
+        }
+        found(start..end);
+        pos = next;
+        left -= 1;
+    };
+    *progress = Progress { pos, left };
+    Ok(Step::More(missing))
+}
+
+/// Finds the end of the inline command at the start of `buf`, of which the first `from` bytes
+/// are known to hold no `\n`. `None` if there is none yet.
+fn find_newline(limits: &Limits, buf: &[u8], from: usize) -> Result<Option<usize>, ParseError> {
+    let max = limits.max_inline_len;
+    // A line of `max` bytes may be followed by `\r\n`, so the `\n` of an acceptable line is
+    // always within the first `max + 2` bytes.
+    let window = &buf[..buf.len().min(max.saturating_add(2))];
+    let rest = window.get(from..).unwrap_or_default();
+    match rest.iter().position(|&byte| byte == b'\n') {
+        Some(newline) => Ok(Some(from + newline)),
+        None if window.len() > max.saturating_add(1) => Err(ParseError::InlineTooLong),
+        None => Ok(None),
     }
 }
 
@@ -498,6 +580,50 @@ mod tests {
             }
         }
         Ok((commands, pos, None))
+    }
+
+    /// What a connection does with input that arrives in pieces: it asks for what is missing
+    /// of a request that was not complete, with the progress made before, and parses when
+    /// nothing is. Every answer is compared with that of a parser that starts from the first
+    /// byte. Returns the requests and how the input ended.
+    fn parse_pieces<'a>(
+        limits: Limits,
+        pieces: impl IntoIterator<Item = &'a [u8]>,
+    ) -> (Vec<Command>, Result<Option<usize>, ParseError>) {
+        let mut parser = Parser::with_limits(limits);
+        let mut commands = Vec::new();
+        let (mut buf, mut progress) = (Vec::new(), Progress::default());
+        let mut end = Ok(None);
+        for piece in pieces {
+            buf.extend_from_slice(piece);
+            let mut pos = 0;
+            end = Ok(None);
+            while pos < buf.len() {
+                let rest = &buf[pos..];
+                end = parser.missing(rest, &mut progress);
+                let whole = match parser.parse(rest) {
+                    Ok(Parsed::Incomplete { at_least }) => Ok(Some(at_least)),
+                    Ok(Parsed::Request(request)) => {
+                        pos += request.consumed();
+                        commands.push(request.args().map(<[u8]>::to_vec).collect());
+                        Ok(None)
+                    }
+                    // What is wrong with a complete line is found when it is parsed.
+                    Err(error) if end == Ok(None) && rest[0] != b'*' => {
+                        return (commands, Err(error));
+                    }
+                    Err(error) => Err(error),
+                };
+                assert_eq!(end, whole, "{:?}", rest.escape_ascii().to_string());
+                match end {
+                    Ok(None) => progress = Progress::default(),
+                    Ok(Some(_)) => break,
+                    Err(_) => return (commands, end),
+                }
+            }
+            buf.drain(..pos);
+        }
+        (commands, end)
     }
 
     /// Parses `input`, which must consist of complete, valid requests only.
@@ -781,6 +907,71 @@ mod tests {
                 assert!(buf.is_empty());
                 assert_eq!(commands, expected, "cut {cut} of {stream:?}");
             }
+        }
+    }
+
+    /// Streams that end in an error, and some that are only too long for small limits.
+    const INVALID_STREAMS: &[&[u8]] = &[
+        b"PING\r\n*2\r\n$4\r\nPING\r\n$x\r\n",
+        b"*3\r\n$1\r\na\r\n$1\r\nb\r\n:1\r\n",
+        b"*2\r\n$1\r\na\r\n$3\r\nabcd\r\n",
+        b"*2\r\n$1\r\na\r\n$3\r\nabc\rx",
+        b"*1\r\r\n",
+        b"*01\r\n",
+        b"*2\r\n$1\r\na\r\n$-1\r\n",
+        b"*4\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n",
+        b"*2\r\n$1\r\na\r\n$9\r\n012345678\r\n",
+        b"GET 0123456789abcdef\r\n",
+        b"0123456789abcdef\r\r\n",
+        b"a b c d\r\n",
+        b"GET \"key\r\n",
+        b"GET it's\n",
+    ];
+
+    /// Going on where the last piece ended gives the same requests, hints and errors as
+    /// starting from the first byte: cut in two at every byte, in three at every pair of
+    /// them, and byte by byte.
+    #[test]
+    fn going_on_gives_what_starting_again_does() {
+        for limits in [Limits::DEFAULT, SMALL] {
+            for stream in VALID_STREAMS.iter().chain(INVALID_STREAMS) {
+                let whole = parse_pieces(limits, [*stream]);
+                assert_eq!(parse_pieces(limits, stream.chunks(1)), whole, "{stream:?}");
+                for first in 0..=stream.len() {
+                    for second in first..=stream.len() {
+                        let pieces = [&stream[..first], &stream[first..second], &stream[second..]];
+                        assert_eq!(
+                            parse_pieces(limits, pieces),
+                            whole,
+                            "cut at {first} and {second}: {stream:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// What has been looked at is not looked at again, so the work for a request does not
+    /// depend on the number of pieces it arrives in: here it is destroyed behind the back of
+    /// the parser, except for the first byte, which says what kind of request it is.
+    #[test]
+    fn what_has_been_checked_is_not_looked_at_again() {
+        let mut array = Vec::new();
+        crate::encode::command(&mut array, (0..1_000).map(|i| vec![b'v'; i % 7 + 4]));
+        let mut inline = b"PING ".to_vec();
+        inline.resize(60_000, b'x');
+        inline.extend_from_slice(b"\r\n");
+        for (request, step, unchecked) in [(&array, 100, 20), (&inline, 1_000, 0)] {
+            let parser = Parser::new();
+            let (mut buf, mut progress) = (request.clone(), Progress::default());
+            for end in (step..request.len()).step_by(step) {
+                let missing = parser.missing(&buf[..end], &mut progress).unwrap();
+                assert!(missing.is_some_and(|missing| missing <= request.len() - end));
+                // All but the argument that is not complete.
+                assert!(progress.pos + unchecked >= end, "{progress:?} at {end}");
+                buf[1..progress.pos].fill(b'\n');
+            }
+            assert_eq!(parser.missing(&buf, &mut progress), Ok(None));
         }
     }
 
