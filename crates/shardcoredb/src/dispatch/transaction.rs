@@ -214,7 +214,8 @@ pub(super) struct After {
 }
 
 /// What the commands of a share store in the hashes, as pairs of field and
-/// value, or in the sets, as members.
+/// value, in the sets, as members, or in the lists, as elements with the end
+/// they are added at, or in the sorted sets, as members with their scores.
 struct Stored<'a, T>(HashMap<&'a [u8], (Vec<T>, usize)>);
 
 impl<'a, T> Stored<'a, T> {
@@ -229,6 +230,11 @@ impl<'a, T> Stored<'a, T> {
         all.extend(elements);
         *commands += 1;
         true
+    }
+
+    /// How many of the commands were counted for `key`.
+    fn commands(&self, key: &[u8]) -> usize {
+        self.0.get(key).map_or(0, |stored| stored.1)
     }
 }
 
@@ -501,6 +507,8 @@ impl<S: ServerStore> Dispatcher<S> {
         let enough = match command {
             Command::Mset | Command::Msetnx => args >= 3,
             Command::Collection(CollectionCommand::Hset) => args >= 4,
+            Command::Collection(CollectionCommand::Lpop | CollectionCommand::Rpop) => args >= 2,
+            Command::Collection(CollectionCommand::Zrank) => args >= 3,
             Command::Ping => true,
             command => command.arity_ok(args),
         };
@@ -981,8 +989,8 @@ impl<S: ServerStore> Dispatcher<S> {
     }
 
     /// What a share takes from the free memory at most. Nothing is taken
-    /// off for what it deletes or writes over, but each hash and
-    /// each set is counted once, however many of the commands write to it.
+    /// off for what it deletes or writes over, but each collection is
+    /// counted once, however many of the commands write to it.
     pub(super) fn share_need(&self, share: &[u8]) -> usize {
         let mut parser = Parser::new();
         // The longest value an entry so far stores under a key: one that
@@ -990,6 +998,8 @@ impl<S: ServerStore> Dispatcher<S> {
         let mut values: ByHash<usize> = HashMap::default();
         let mut hashes = Stored(HashMap::new());
         let mut sets = Stored(HashMap::new());
+        let mut lists = Stored(HashMap::new());
+        let mut sorted = Stored(HashMap::new());
         // The keys that are changed in another way.
         let mut changed: ByHash<()> = HashMap::default();
         let mut need = 0usize;
@@ -1023,6 +1033,8 @@ impl<S: ServerStore> Dispatcher<S> {
                     if let Command::Collection(command) = command {
                         if !hashes.add(key, command.stored(request))
                             && !sets.add(key, command.added(request))
+                            && !lists.add(key, command.pushed(request))
+                            && !sorted.add(key, command.scored(request))
                         {
                             changed.insert(key_hash(key), ());
                         }
@@ -1044,23 +1056,41 @@ impl<S: ServerStore> Dispatcher<S> {
         }
         let (store, now_ms) = (self.engine.store(), self.engine.now_ms());
         // Whether all there is for a key is one command.
-        let alone = |key: &[u8], commands: usize, other_kind: bool| {
+        let alone = |key: &[u8]| {
             let hash = key_hash(key);
-            commands == 1
-                && !other_kind
-                && !changed.contains_key(&hash)
-                && !values.contains_key(&hash)
+            let commands = hashes.commands(key)
+                + sets.commands(key)
+                + lists.commands(key)
+                + sorted.commands(key);
+            commands == 1 && !changed.contains_key(&hash) && !values.contains_key(&hash)
         };
-        for (key, (members, commands)) in &sets.0 {
-            let more = if alone(key, *commands, hashes.0.contains_key(key)) {
+        for (key, (members, _)) in &sets.0 {
+            let more = if alone(key) {
                 store.set_add_need(key, members, now_ms)
             } else {
                 store.set_changes_need(key, members, now_ms)
             };
             need = need.saturating_add(more);
         }
-        for (key, (pairs, commands)) in &hashes.0 {
-            let more = if alone(key, *commands, sets.0.contains_key(key)) {
+        for (key, (members, _)) in &sorted.0 {
+            let more = if alone(key) {
+                store.sorted_add_need(key, members, now_ms)
+            } else {
+                store.sorted_changes_need(key, members, now_ms)
+            };
+            need = need.saturating_add(more);
+        }
+        for (key, (pushed, _)) in &lists.0 {
+            let elements: Vec<&[u8]> = pushed.iter().map(|(_, element)| *element).collect();
+            let more = if alone(key) {
+                store.list_push_need(key, pushed[0].0, &elements, now_ms)
+            } else {
+                store.list_changes_need(key, &elements, now_ms)
+            };
+            need = need.saturating_add(more);
+        }
+        for (key, (pairs, _)) in &hashes.0 {
+            let more = if alone(key) {
                 store.hash_set_need(key, pairs, now_ms)
             } else {
                 store.hash_changes_need(key, pairs, now_ms)
@@ -1593,6 +1623,32 @@ mod tests {
         }
         assert_eq!(share(&["SREM s m", "SISMEMBER s m"]), 0);
 
+        // And a list.
+        let one = share(&["RPUSH l e"]);
+        assert!(one > 0);
+        assert_eq!(share(&["RPUSH l e", "LRANGE l 0 -1", "LLEN l"]), one);
+        assert_eq!(share(&["RPUSH l e", "LPUSH m e"]), 2 * one);
+        for more in ["RPUSH l e", "LPUSH l e", "DEL l", "LPOP l", "SADD l m"] {
+            assert!(share(&["RPUSH l e", more]) >= 2 * one, "{more}");
+        }
+        assert_eq!(share(&["LPOP l", "RPOP l 3", "LINDEX l 0"]), 0);
+        // And a sorted set.
+        let one = share(&["ZADD z 1 m"]);
+        assert!(one > 0);
+        assert_eq!(share(&["ZINCRBY z 1 m"]), one);
+        assert_eq!(share(&["ZADD z 1 m", "ZRANGE z 0 -1", "ZCARD z"]), one);
+        assert_eq!(share(&["ZADD z 1 m", "ZADD y 1 m"]), 2 * one);
+        for more in [
+            "ZADD z 1 m",
+            "ZINCRBY z 1 m",
+            "DEL z",
+            "ZREM z n",
+            "SADD z m",
+        ] {
+            assert!(share(&["ZADD z 1 m", more]) >= 2 * one, "{more}");
+        }
+        assert_eq!(share(&["ZREM z m", "ZSCORE z m", "ZADD z 1"]), 0);
+
         let counts: Vec<String> = (0..2_000).map(|n| format!("HINCRBY h f{n} 1")).collect();
         let counts: Vec<&str> = counts.iter().map(String::as_str).collect();
         let many = share(&counts);
@@ -1601,6 +1657,14 @@ mod tests {
         let members: Vec<&str> = members.iter().map(String::as_str).collect();
         let many = share(&members);
         assert!((2_000 * 6..2_000 * 200).contains(&many), "{many}");
+        let elements: Vec<String> = (0..2_000).map(|n| format!("LPUSH l e{n}")).collect();
+        let elements: Vec<&str> = elements.iter().map(String::as_str).collect();
+        let many = share(&elements);
+        assert!((2_000 * 6..2_000 * 200).contains(&many), "{many}");
+        let members: Vec<String> = (0..2_000).map(|n| format!("ZINCRBY z 1 m{n}")).collect();
+        let members: Vec<&str> = members.iter().map(String::as_str).collect();
+        let many = share(&members);
+        assert!((2_000 * 15..2_000 * 300).contains(&many), "{many}");
     }
 
     #[test]
@@ -1668,6 +1732,90 @@ mod tests {
             assert_eq!(
                 send(&mut d, &mut queue, &commands),
                 format!("+OK\r\n{}{expected}", QUEUED.repeat(13))
+            );
+        }
+    }
+
+    #[test]
+    fn lists_take_part_in_a_transaction() {
+        let keys = keys_by_shard(2);
+        for (a, b) in [(0, 0), (1, 1), (0, 1)] {
+            let (a, b) = (&keys[a][0], &keys[b][1]);
+            let mut d = threads(2);
+            let mut queue = ReplyQueue::new();
+            let commands = [
+                "MULTI",
+                &format!("RPUSH {a} 1 2"),
+                &format!("LPUSH {a} 0"),
+                &format!("LRANGE {a} 0 -1"),
+                &format!("LPOP {a}"),
+                &format!("LPOP {a} 1 2"),
+                &format!("LINDEX {a} -1"),
+                &format!("SET {b} s"),
+                &format!("LLEN {b}"),
+                &format!("DEL {b}"),
+                &format!("LPUSH {b} x"),
+                &format!("TYPE {b}"),
+                &format!("SCARD {b}"),
+                &format!("RPOP {a} 5"),
+                &format!("EXISTS {a} {b}"),
+                "EXEC",
+            ];
+            let wrong = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+            let expected = format!(
+                "*14\r\n:2\r\n:3\r\n*3\r\n$1\r\n0\r\n$1\r\n1\r\n$1\r\n2\r\n\
+                 $1\r\n0\r\n-ERR wrong number of arguments for 'lpop' command\r\n\
+                 $1\r\n2\r\n+OK\r\n{wrong}:1\r\n:1\r\n+list\r\n{wrong}\
+                 *2\r\n$1\r\n2\r\n$1\r\n1\r\n:1\r\n"
+            );
+            assert_eq!(
+                send(&mut d, &mut queue, &commands),
+                format!("+OK\r\n{}{expected}", QUEUED.repeat(14))
+            );
+        }
+    }
+
+    #[test]
+    fn sorted_sets_take_part_in_a_transaction() {
+        let keys = keys_by_shard(2);
+        for (a, b) in [(0, 0), (1, 1), (0, 1)] {
+            let (a, b) = (&keys[a][0], &keys[b][1]);
+            let mut d = threads(2);
+            let mut queue = ReplyQueue::new();
+            let commands = [
+                "MULTI",
+                &format!("ZADD {a} 2 x 1 y"),
+                &format!("ZINCRBY {a} 2.5 y"),
+                &format!("ZRANGE {a} 0 -1"),
+                &format!("ZRANK {a} y"),
+                &format!("ZRANK {a} y WITHSCORE 1"),
+                &format!("ZADD {a} 1"),
+                &format!("SET {b} s"),
+                &format!("ZCARD {b}"),
+                &format!("DEL {b}"),
+                &format!("ZADD {b} 1 x"),
+                &format!("TYPE {b}"),
+                &format!("ZREM {a} x y"),
+                &format!("EXISTS {a} {b}"),
+                "EXEC",
+            ];
+            let arity = "-ERR wrong number of arguments for";
+            let replies = send(&mut d, &mut queue, &commands);
+            let refused = format!("{arity} 'zadd' command\r\n");
+            assert!(replies.contains(&refused), "{replies}");
+            assert!(replies.ends_with(&format!("-{SPOILED}\r\n")), "{replies}");
+
+            let commands: Vec<&str> = (commands.into_iter())
+                .filter(|command| !command.ends_with(" 1") || command.contains("WITH"))
+                .collect();
+            let wrong = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+            let expected = format!(
+                "*12\r\n:2\r\n$3\r\n3.5\r\n*2\r\n$1\r\nx\r\n$1\r\ny\r\n:1\r\n\
+                 {arity} 'zrank' command\r\n+OK\r\n{wrong}:1\r\n:1\r\n+zset\r\n:2\r\n:1\r\n"
+            );
+            assert_eq!(
+                send(&mut d, &mut queue, &commands),
+                format!("+OK\r\n{}{expected}", QUEUED.repeat(12))
             );
         }
     }

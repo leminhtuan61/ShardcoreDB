@@ -17,7 +17,7 @@
 //! `SET` with every option, `SETEX`, `PSETEX`, `MSET`, `MSETNX`, `DEL`,
 //! `EXISTS`, the `INCR`
 //! and `EXPIRE` families, `TTL`, `PTTL`, `PERSIST`, `DBSIZE`, the commands
-//! on hashes and sets and `TYPE`, valid and
+//! on hashes, sets, lists and sorted sets and `TYPE`, valid and
 //! invalid, over a few dozen keys, so that commands collide on the same keys all the
 //! time. Every fourth key has the hash tag `{t}`, so those keys are on one
 //! shard of ShardcoreDB. `MSETNX` is sent with those keys, with one key, or
@@ -52,15 +52,23 @@
 //! Every type of command is sent to every key, so commands meet keys of
 //! another type all the time. One key in four is mostly left to the
 //! commands of one of the types of collections: what is in those keys lives
-//! long enough to gain hundreds of fields or members and to lose them again.
+//! long enough to gain hundreds of elements and to lose them again.
 //!
 //! Neither server promises an order of fields or members. The replies to
 //! `HGETALL`, `HKEYS`, `HVALS` and `SMEMBERS` are compared as sorted lists,
 //! of pairs in the case of `HGETALL`; all other replies are compared as they
-//! are.
+//! are, those of the commands on lists and sorted sets too.
 //!
-//! An `HDEL` or `SREM` that removes the last element removes the key, and
-//! with it the deadline. The harness does not follow the elements, so after
+//! Redis does not always find the shortest digits for a score that needs about
+//! 17 of them. So scores with an odd fraction or size are given only to
+//! members that are never incremented: what is written for them is known to be
+//! the same. A score of `-0` is `0` in ShardcoreDB, while in Redis it
+//! depends on the size of the sorted set and on the command whether the sign
+//! is shown; both count as the same here. Not sent is what ShardcoreDB refuses on purpose, `BYLEX` and
+//! hexadecimal scores.
+//!
+//! An `HDEL`, `SREM`, `ZREM`, `LPOP` or `RPOP` that removes the last element removes
+//! the key, and with it the deadline. The harness does not follow the elements, so after
 //! one it accepts two kinds of replies to `TTL` and `PTTL`: within the
 //! bounds of the deadline on both servers, or the same reply without a time
 //! to live on both.
@@ -369,9 +377,11 @@ enum Kind {
     /// `PERSIST`.
     Persist,
     /// `INCR`, `DECR`, `INCRBY`, `DECRBY`, and `HSET`, `HSETNX`,
-    /// `HINCRBY` and `SADD`: change the key or create it, and keep its deadline.
+    /// `HINCRBY`, `SADD`, `LPUSH`, `RPUSH`, `ZADD` and `ZINCRBY`: change the key or create it, and
+    /// keep its deadline.
     Incr,
-    /// `HDEL` and `SREM`: like `Incr`, but it may also remove the key.
+    /// `HDEL`, `SREM`, `ZREM`, `LPOP` and `RPOP`: like `Incr`, but it may also remove
+    /// the key.
     Remove,
     /// `HKEYS`, `HVALS` and `SMEMBERS`, or `HGETALL` if `pairs`: a read whose reply is a
     /// list in no particular order.
@@ -458,9 +468,11 @@ struct Time {
 enum Type {
     Hash,
     Set,
+    List,
+    SortedSet,
 }
 
-const TYPES: usize = 2;
+const TYPES: usize = 4;
 
 impl Generator {
     fn new(seed: u64, keys: usize, start_ms: i64, collections: bool) -> Self {
@@ -892,6 +904,247 @@ impl Generator {
         }
     }
 
+    /// The index of an element of a list: one that may be there, one that may
+    /// not, or one that is odd, which is no number with `odd`.
+    fn index(&mut self, odd: bool) -> Vec<u8> {
+        match self.rng.below(100) {
+            0..50 => self.rng.between(-12, 12).to_string().into_bytes(),
+            50..90 => self.rng.between(-700, 700).to_string().into_bytes(),
+            90..96 if odd => self
+                .rng
+                .pick(&["", "x", "1.0", "+1", "01", "-0", "9223372036854775808"])
+                .as_bytes()
+                .to_vec(),
+            _ => self
+                .rng
+                .pick(&["9223372036854775807", "-9223372036854775808", "0", "-1"])
+                .as_bytes()
+                .to_vec(),
+        }
+    }
+
+    /// A command on a list.
+    fn list_command(&mut self) -> Command {
+        let front = self.rng.one_in(2);
+        match self.rng.below(100) {
+            0..32 => {
+                let mut elements = self.fields(4);
+                if elements.len() <= 4 {
+                    elements
+                        .iter_mut()
+                        .for_each(|element| *element = self.value());
+                }
+                let name = if front { "LPUSH" } else { "RPUSH" };
+                self.on_elements(Type::List, name, elements, Kind::Incr)
+            }
+            32..58 => {
+                let name = if front { "LPOP" } else { "RPOP" };
+                let mut count = Vec::new();
+                match self.rng.below(20) {
+                    0..11 => {}
+                    11..16 => count.push(self.rng.between(0, 6).to_string().into_bytes()),
+                    16..18 => count.push(self.rng.between(0, 400).to_string().into_bytes()),
+                    _ => count.push(self.index(true)),
+                }
+                self.on_elements(Type::List, name, count, Kind::Remove)
+            }
+            58..76 => {
+                let range = vec![self.index(true), self.index(true)];
+                self.on_elements(Type::List, "LRANGE", range, Kind::Plain)
+            }
+            76..88 => {
+                let index = self.index(false);
+                self.on_elements(Type::List, "LINDEX", vec![index], Kind::Plain)
+            }
+            // Whether this is an error depends on the key, as with `INCR`.
+            88..90 => {
+                let index = self.index(true);
+                self.on_elements(Type::List, "LINDEX", vec![index], Kind::Incr)
+            }
+            90..97 => self.on_key(Type::List, "LLEN", Kind::Plain),
+            97..98 => self.on_key(Type::List, "TYPE", Kind::Plain),
+            _ => self.malformed_on(
+                Type::List,
+                &[
+                    ("LPUSH", &[0, 1]),
+                    ("RPUSH", &[0, 1]),
+                    ("LPOP", &[0, 3]),
+                    ("RPOP", &[0, 3]),
+                    ("LRANGE", &[0, 1, 2, 4]),
+                    ("LLEN", &[0, 2]),
+                    ("LINDEX", &[0, 1, 3]),
+                ],
+            ),
+        }
+    }
+
+    /// A score, or an increment. It may be malformed with `odd`.
+    fn score(&mut self, odd: bool) -> Vec<u8> {
+        match self.rng.below(100) {
+            0..60 => self.rng.between(-20, 20).to_string().into_bytes(),
+            60..85 => {
+                let quarters = self.rng.between(-400, 400) as f64;
+                (quarters / 4.0).to_string().into_bytes()
+            }
+            85..95 if odd => self
+                .rng
+                .pick(&[
+                    "",
+                    "x",
+                    "1 ",
+                    " 1",
+                    "+1",
+                    "01",
+                    "-0",
+                    "1.",
+                    ".5",
+                    "1e3",
+                    "1E+2",
+                    "-2.50e1",
+                    "nan",
+                    "1e999",
+                    "1e-400",
+                    "--1",
+                    "1_0",
+                    "inf",
+                    "-inf",
+                    "+Infinity",
+                ])
+                .as_bytes()
+                .to_vec(),
+            _ => self
+                .rng
+                .between(-1_000_000, 1_000_000)
+                .to_string()
+                .into_bytes(),
+        }
+    }
+
+    fn zadd(&mut self) -> Command {
+        let members = self.fields(4);
+        let many = members.len() > 4;
+        let mut args = Vec::new();
+        while !many && self.rng.one_in(3) {
+            let option = self.rng.pick(&["NX", "XX", "GT", "LT", "CH", "INCR"]);
+            args.push(self.name(option));
+        }
+        for member in members {
+            let odd = !many && self.rng.one_in(5);
+            args.push(self.score(odd));
+            args.push(member);
+        }
+        if self.rng.one_in(30) {
+            // See the head of this file.
+            let (score, member) = *self.rng.pick(&[
+                &("0.1", "odd1"),
+                &("1e-7", "odd2"),
+                &("3.0000000000000004", "odd3"),
+                &("1e17", "odd4"),
+                &("-1e20", "odd5"),
+                &("4611686018427387904", "odd5"),
+                &("1.7976931348623157e308", "odd6"),
+                &("5e-324", "odd6"),
+                &("-0.00012345", "odd7"),
+                &("123456789.125", "odd8"),
+            ]);
+            args = vec![score.into(), member.into()];
+        }
+        self.on_elements(Type::SortedSet, "ZADD", args, Kind::Incr)
+    }
+
+    /// An end of a range of scores.
+    fn end(&mut self) -> Vec<u8> {
+        let mut end = match self.rng.below(20) {
+            0 => self.score(true),
+            1..4 => b"-inf".to_vec(),
+            4..7 => b"+inf".to_vec(),
+            _ => self.score(false),
+        };
+        if self.rng.one_in(3) {
+            end.insert(0, b'(');
+        }
+        end
+    }
+
+    fn zrange(&mut self) -> Command {
+        let by_score = self.rng.one_in(2);
+        let mut args = match by_score {
+            true => vec![self.end(), self.end()],
+            false => vec![self.index(true), self.index(true)],
+        };
+        let mut options = Vec::new();
+        if by_score {
+            options.push(vec![self.name("BYSCORE")]);
+        }
+        if self.rng.one_in(2) {
+            options.push(vec![self.name("WITHSCORES")]);
+        }
+        if self.rng.one_in(3) {
+            options.push(vec![self.name("REV")]);
+        }
+        if self.rng.one_in(if by_score { 2 } else { 20 }) {
+            let mut limit = vec![self.name("LIMIT")];
+            for _ in 0..if self.rng.one_in(20) { 1 } else { 2 } {
+                limit.push(match self.rng.one_in(20) {
+                    true => self.index(true),
+                    false => self.rng.between(-2, 30).to_string().into_bytes(),
+                });
+            }
+            options.push(limit);
+        }
+        if self.rng.one_in(50) {
+            options.push(vec![b"FOO".to_vec()]);
+        }
+        while !options.is_empty() {
+            let next = self.rng.below(options.len() as u64) as usize;
+            args.extend(options.swap_remove(next));
+        }
+        self.on_elements(Type::SortedSet, "ZRANGE", args, Kind::Plain)
+    }
+
+    /// A command on a sorted set.
+    fn sorted_set_command(&mut self) -> Command {
+        let of = Type::SortedSet;
+        match self.rng.below(100) {
+            0..32 => self.zadd(),
+            32..48 => {
+                let members = self.fields(6);
+                self.on_elements(of, "ZREM", members, Kind::Remove)
+            }
+            48..57 => {
+                let odd = self.rng.one_in(5);
+                let args = vec![self.score(odd), self.field()];
+                self.on_elements(of, "ZINCRBY", args, Kind::Incr)
+            }
+            57..66 => {
+                let member = self.field();
+                self.on_elements(of, "ZSCORE", vec![member], Kind::Plain)
+            }
+            66..76 => {
+                let mut args = vec![self.field()];
+                if self.rng.one_in(3) {
+                    args.push(self.name("WITHSCORE"));
+                }
+                self.on_elements(of, "ZRANK", args, Kind::Plain)
+            }
+            76..80 => self.on_key(of, "ZCARD", Kind::Plain),
+            80..97 => self.zrange(),
+            97..98 => self.on_key(of, "TYPE", Kind::Plain),
+            _ => self.malformed_on(
+                of,
+                &[
+                    ("ZADD", &[0, 1, 2, 4]),
+                    ("ZREM", &[0, 1]),
+                    ("ZINCRBY", &[0, 1, 2, 4]),
+                    ("ZSCORE", &[0, 1, 3]),
+                    ("ZRANK", &[0, 1, 4]),
+                    ("ZCARD", &[0, 2]),
+                    ("ZRANGE", &[0, 1, 2]),
+                ],
+            ),
+        }
+    }
+
     /// One of `commands`, each with the numbers of arguments it does not
     /// take.
     fn malformed_on(&mut self, of: Type, commands: &[(&str, &[usize])]) -> Command {
@@ -912,8 +1165,10 @@ impl Generator {
     fn next(&mut self) -> Command {
         if self.collections {
             match self.rng.below(100) {
-                0..30 => return self.hash_command(),
-                30..50 => return self.set_command(),
+                0..22 => return self.hash_command(),
+                22..34 => return self.set_command(),
+                34..48 => return self.list_command(),
+                48..66 => return self.sorted_set_command(),
                 _ => {}
             }
         }
@@ -1269,7 +1524,7 @@ impl Default for ByName {
 
 /// The commands the stream is made of, in the order the summary lists
 /// them.
-const COMMAND_NAMES: [&str; 41] = [
+const COMMAND_NAMES: [&str; 55] = [
     "GET",
     "MGET",
     "EXISTS",
@@ -1311,6 +1566,20 @@ const COMMAND_NAMES: [&str; 41] = [
     "SISMEMBER",
     "SCARD",
     "SMEMBERS",
+    "LPUSH",
+    "RPUSH",
+    "LPOP",
+    "RPOP",
+    "LRANGE",
+    "LLEN",
+    "LINDEX",
+    "ZADD",
+    "ZREM",
+    "ZINCRBY",
+    "ZSCORE",
+    "ZRANK",
+    "ZCARD",
+    "ZRANGE",
 ];
 
 /// Where `command` is counted in [`Stats::by_name`].
@@ -1424,6 +1693,25 @@ fn replies_agree(kind: &Kind, redis: &[u8], shardcoredb: &[u8]) -> bool {
     }
 }
 
+/// A reply of a command on sorted sets with `0` for the score `-0`.
+fn without_negative_zero(reply: &[u8]) -> Vec<u8> {
+    const NEGATIVE: &[u8] = b"\r\n$2\r\n-0\r\n";
+    // So that one at the start of the reply is found like the others.
+    let mut rest = &[b"\r\n", reply].concat()[..];
+    let mut out = Vec::with_capacity(rest.len());
+    while let Some(at) = rest
+        .windows(NEGATIVE.len())
+        .position(|part| part == NEGATIVE)
+    {
+        out.extend_from_slice(&rest[..at]);
+        out.extend_from_slice(b"\r\n$1\r\n0");
+        // The end of the line can be the start of the next one.
+        rest = &rest[at + NEGATIVE.len() - 2..];
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
 fn parse_integer(reply: &[u8]) -> Option<i64> {
     let text = std::str::from_utf8(reply).ok()?;
     text.strip_prefix(':')?.strip_suffix("\r\n")?.parse().ok()
@@ -1504,7 +1792,9 @@ fn judge(
             when_lo.saturating_sub(SLACK_MS) <= hi && when_hi.saturating_add(SLACK_MS) >= lo;
     }
 
-    let same = replies_agree(&command.kind, redis, shardcoredb);
+    let same = replies_agree(&command.kind, redis, shardcoredb)
+        || command.args[0][0].eq_ignore_ascii_case(&b'Z')
+            && without_negative_zero(redis) == without_negative_zero(shardcoredb);
     if command.kind == Kind::Fails && !(is_error(redis) && is_error(shardcoredb)) {
         return Err("the command is malformed, yet a server accepted it".to_owned());
     }
@@ -1524,7 +1814,7 @@ fn judge(
         && same
         && ReplyClass::of(redis) == ReplyClass::Negative
     {
-        // The key went with its last field; if it is there, a later command
+        // The key went with its last element; if it is there, a later command
         // has created it, without a deadline.
         keys[command.keys[0]].set_deadline(None);
         stats.exact += 1;
@@ -1658,7 +1948,10 @@ fn judge(
             let state = &mut keys[command.keys[0]];
             if expiring && !failed {
                 taint(state);
-            } else if ReplyClass::of(redis) == ReplyClass::Positive {
+            } else if matches!(
+                ReplyClass::of(redis),
+                ReplyClass::Positive | ReplyClass::Bulk | ReplyClass::Array
+            ) {
                 state.maybe_removed = true;
             }
         }
@@ -1895,6 +2188,14 @@ fn lossy(bytes: &[u8]) -> String {
         let _ = write!(text, "...({} bytes)", bytes.len());
     }
     text
+}
+
+/// What is around the first difference of two replies that are too long to be
+/// shown in full.
+fn where_they_part(one: &[u8], other: &[u8]) -> Option<(String, String)> {
+    let at = one.iter().zip(other).position(|(a, b)| a != b)?;
+    let from = at.saturating_sub(80);
+    (from > 0).then(|| (lossy(&one[from..]), lossy(&other[from..])))
 }
 
 // ---------------------------------------------------------------------------
@@ -2152,6 +2453,11 @@ impl Harness {
                 println!("        Redis:      {}", lossy(&redis[earlier]));
                 println!("        ShardcoreDB: {}", lossy(&shardcoredb[earlier]));
             }
+            if let Some((one, other)) = where_they_part(&redis[index], &shardcoredb[index]) {
+                println!("  where these two part:");
+                println!("        Redis:      {one}");
+                println!("        ShardcoreDB: {other}");
+            }
             return Ok(false);
         }
         self.follow_watches(batch, transactions, conn, (redis, shardcoredb));
@@ -2385,6 +2691,15 @@ fn run(options: &Options) -> io::Result<bool> {
             last.push(generator.simple("HGETALL", vec![key], Kind::Unordered { pairs: true }));
             last.push(generator.simple("SCARD", vec![key], Kind::Plain));
             last.push(generator.simple("SMEMBERS", vec![key], Kind::Unordered { pairs: false }));
+            last.push(generator.simple("LLEN", vec![key], Kind::Plain));
+            let mut list = generator.simple("LRANGE", vec![key], Kind::Plain);
+            list.args.extend([b"0".to_vec(), b"-1".to_vec()]);
+            last.push(list);
+            last.push(generator.simple("ZCARD", vec![key], Kind::Plain));
+            let mut set = generator.simple("ZRANGE", vec![key], Kind::Plain);
+            let all = [&b"0"[..], b"-1", b"WITHSCORES"];
+            set.args.extend(all.map(<[u8]>::to_vec));
+            last.push(set);
         }
         last.push(generator.simple("PTTL", vec![key], Kind::Ttl { unit_ms: 1 }));
         last.push(generator.simple("TTL", vec![key], Kind::Ttl { unit_ms: 1000 }));

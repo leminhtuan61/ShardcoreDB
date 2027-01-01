@@ -2,13 +2,15 @@
 //!
 //! A packed collection and a chunk of a split one are the same thing: a
 //! sequence of *elements*, each a tag byte and its payload, one after the
-//! other. A hash is pairs of them, a field and its value; a set is its
-//! members. What belongs together is an *entry* ([`Kind`] says how many
-//! elements that is).
+//! other. A hash is pairs of them, a field and its value, and a sorted set
+//! too, a member and its score; a set is its members, and a list what it
+//! says. What belongs together is an *entry* ([`Kind`] says how many elements
+//! that is).
 //!
 //! ```text
 //! 0x00..0xDF   a byte string of that many bytes (0 to 223)
 //! 0xE0..0xE7   an integer of 1 to 8 bytes, little-endian two's complement
+//! 0xE8         a score: a 64-bit floating-point number, LE
 //! 0xF0         a byte string whose length follows in 2 bytes, LE
 //! 0xF1         a byte string whose length follows in 4 bytes, LE
 //! 0xFF         no element: the rest of the value is unused
@@ -20,9 +22,13 @@
 //! only if their encodings are: a field is looked up by comparing encoded
 //! bytes, without decoding any.
 //!
+//! A score that is an integer of up to 53 bits is stored as the integer. A
+//! number with tag 0xE8 is never anything but the score of a member.
+//!
 //! The unused rest exists so that a collection can be made smaller without
 //! memory for a new item: the item keeps its size and what is left of the
-//! value is marked as unused.
+//! value is marked as unused. In a chunk of a list it is also room for more,
+//! and there can be such a part in front too ([`in_chunk`]).
 
 use super::Kind;
 
@@ -30,6 +36,7 @@ use super::Kind;
 const MAX_INLINE: usize = 0xDF;
 const TAG_INT: u8 = 0xE0;
 const TAG_INT_LAST: u8 = 0xE7;
+const TAG_FLOAT: u8 = 0xE8;
 const TAG_LEN16: u8 = 0xF0;
 const TAG_LEN32: u8 = 0xF1;
 /// The byte that ends the elements of a value before its end.
@@ -39,7 +46,7 @@ pub(super) const TAG_UNUSED: u8 = 0xFF;
 const MAX_DIGITS: usize = 20;
 
 /// One element of a collection: a field or a value of a hash, a member of a
-/// set.
+/// set, an element of a list.
 ///
 /// Every element is a byte string to the outside. One that is the decimal
 /// form of an integer is stored as the integer, and handed out as one, so
@@ -148,13 +155,7 @@ fn parse_int(bytes: &[u8]) -> Option<i64> {
 pub(super) fn encode<'a>(out: &mut Vec<u8>, bytes: &'a [u8]) -> Element<'a> {
     let element = Element::new(bytes);
     match element {
-        Element::Int(int) => {
-            // The significant bits and the sign bit.
-            let bits = 65 - (if int < 0 { !int } else { int }).leading_zeros() as usize;
-            let len = bits.div_ceil(8);
-            out.push(TAG_INT + (len as u8 - 1));
-            out.extend_from_slice(&int.to_le_bytes()[..len]);
-        }
+        Element::Int(int) => encode_int(out, int),
         Element::Bytes(bytes) => {
             let len = bytes.len();
             if len <= MAX_INLINE {
@@ -173,6 +174,64 @@ pub(super) fn encode<'a>(out: &mut Vec<u8>, bytes: &'a [u8]) -> Element<'a> {
     element
 }
 
+fn encode_int(out: &mut Vec<u8>, int: i64) {
+    // The significant bits and the sign bit.
+    let bits = 65 - (if int < 0 { !int } else { int }).leading_zeros() as usize;
+    let len = bits.div_ceil(8);
+    out.push(TAG_INT + (len as u8 - 1));
+    out.extend_from_slice(&int.to_le_bytes()[..len]);
+}
+
+/// The largest integer up to which every one is a floating-point number too.
+const MAX_EXACT: f64 = (1u64 << 53) as f64;
+
+/// Appends the encoding of a score, which is a number.
+pub(super) fn encode_score(out: &mut Vec<u8>, score: f64) {
+    debug_assert!(!score.is_nan());
+    // A negative zero is not the integer: it is written with its sign.
+    if score.abs() <= MAX_EXACT
+        && score.fract() == 0.0
+        && !(score == 0.0 && score.is_sign_negative())
+    {
+        encode_int(out, score as i64);
+    } else {
+        out.push(TAG_FLOAT);
+        out.extend_from_slice(&score.to_le_bytes());
+    }
+}
+
+/// The score in its encoding.
+#[inline]
+pub(super) fn score_of(encoded: &[u8]) -> f64 {
+    if encoded[0] == TAG_FLOAT {
+        let mut raw = [0; 8];
+        raw.copy_from_slice(&encoded[1..9]);
+        f64::from_le_bytes(raw)
+    } else {
+        match decode(encoded) {
+            Element::Int(int) => int as f64,
+            Element::Bytes(_) => unreachable!("a string is no score"),
+        }
+    }
+}
+
+/// Whether the second element of an entry of a sorted set is a score encoded in
+/// the one way [`encode_score`] does it.
+pub(super) fn is_canonical_score(encoded: &[u8]) -> bool {
+    let score = score_of(encoded);
+    let mut again = Vec::with_capacity(9);
+    !score.is_nan() && {
+        encode_score(&mut again, score);
+        again == encoded
+    }
+}
+
+/// How two encoded strings compare, byte by byte.
+pub(super) fn compare(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let (mut of_a, mut of_b) = (ElementBuffer::default(), ElementBuffer::default());
+    decode(a).bytes(&mut of_a).cmp(decode(b).bytes(&mut of_b))
+}
+
 /// The lengths of the head and the payload of the element at `at`, or
 /// `None` if there is no element there: the value ends, or the rest is
 /// unused.
@@ -184,6 +243,7 @@ fn extent(elements: &[u8], at: usize) -> Option<(usize, usize)> {
     }
     match tag {
         TAG_INT..=TAG_INT_LAST => Some((1, (tag - TAG_INT) as usize + 1)),
+        TAG_FLOAT => Some((1, 8)),
         TAG_LEN16 => {
             let raw = elements.get(at + 1..at + 3)?;
             Some((3, u16::from_le_bytes([raw[0], raw[1]]) as usize))
@@ -246,8 +306,9 @@ pub(super) fn is_canonical(encoded: &[u8]) -> bool {
 
 /// Where an entry of a collection is in a sequence of elements: the field of
 /// a hash starts at `start`, its value at `value`, and the entry ends at
-/// `end`. A member of a set is a field without a value: `value` is `end`,
-/// which it never is in a hash, as an empty value is encoded too.
+/// `end`. In a sorted set the member is the field and its score the value. A member of a set or an element of a list is a field without a
+/// value: `value` is `end`, which it never is in a hash, as an empty value is
+/// encoded too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Entry {
     pub(super) start: usize,
@@ -261,8 +322,8 @@ impl Entry {
     fn at(elements: &[u8], at: usize, kind: Kind) -> Option<Self> {
         let value = skip(elements, at)?;
         let end = match kind {
-            Kind::Hash => skip(elements, value).expect("a field without a value"),
-            Kind::Set => value,
+            Kind::Hash | Kind::SortedSet => skip(elements, value).expect("a field without a value"),
+            Kind::Set | Kind::List => value,
         };
         Some(Self {
             start: at,
@@ -271,24 +332,30 @@ impl Entry {
         })
     }
 
-    /// The encoded field, or member.
+    /// The encoded field, member, or element of a list.
     #[inline]
     pub(super) fn field<'a>(&self, elements: &'a [u8]) -> &'a [u8] {
         &elements[self.start..self.value]
     }
 
-    /// The encoded value. Empty in a set.
+    /// The encoded value, or score. Empty in a set or a list.
     #[inline]
     pub(super) fn value<'a>(&self, elements: &'a [u8]) -> &'a [u8] {
         &elements[self.value..self.end]
     }
 
-    /// The length of the value as the client sees it; 0 in a set.
+    /// The length of the value as the client sees it; 0 if there is none.
+    /// That of a score says nothing.
     pub(super) fn value_len(&self, elements: &[u8]) -> usize {
-        match self.value(elements) {
-            [] => 0,
-            value => decode(value).text_len(),
-        }
+        value_len(self.value(elements))
+    }
+}
+
+/// [`Entry::value_len`] of an encoded value.
+pub(super) fn value_len(value: &[u8]) -> usize {
+    match value {
+        [] | [TAG_FLOAT, ..] => 0,
+        value => decode(value).text_len(),
     }
 }
 
@@ -318,14 +385,36 @@ pub(crate) fn used(elements: &[u8]) -> &[u8] {
     &elements[..end]
 }
 
+/// The elements in the value of a chunk. A chunk of a list can have an
+/// unused part before them as well, every byte of which is
+/// [`TAG_UNUSED`]: it has at least one element, so that this is no end.
+pub(super) fn in_chunk(value: &[u8], kind: Kind) -> &[u8] {
+    let start = match kind {
+        Kind::Hash | Kind::Set | Kind::SortedSet => 0,
+        Kind::List => unused_before(value),
+    };
+    used(&value[start..])
+}
+
+/// The length of the unused part before the elements of a chunk of a list.
+pub(super) fn unused_before(value: &[u8]) -> usize {
+    value.iter().take_while(|&&tag| tag == TAG_UNUSED).count()
+}
+
 /// Checks a sequence of elements that comes from outside: whole entries of
 /// a collection of this kind up to the end, none unused.
 pub(crate) fn is_well_formed(elements: &[u8], kind: Kind) -> bool {
     let mut at = 0;
     while at < elements.len() {
-        for _ in 0..kind.elements() {
+        for which in 0..kind.elements() {
+            let is_score = kind == Kind::SortedSet && which == 1;
+            let fits = match elements.get(at) {
+                Some(TAG_INT..=TAG_INT_LAST) => true,
+                Some(&TAG_FLOAT) => is_score,
+                _ => !is_score,
+            };
             match skip(elements, at) {
-                Some(end) if end <= elements.len() => at = end,
+                Some(end) if fits && end <= elements.len() => at = end,
                 _ => return false,
             }
         }
@@ -382,6 +471,66 @@ mod tests {
         }
         for int in [i64::MIN, i64::MAX, 0, -1, 9, 10, 99, 100] {
             round_trip(int.to_string().as_bytes());
+        }
+    }
+
+    #[test]
+    fn scores_round_trip() {
+        let two53 = (1u64 << 53) as f64;
+        for (score, len) in [
+            (0.0, 2),
+            (-0.0, 9),
+            (1.0, 2),
+            (-128.0, 2),
+            (128.0, 3),
+            (1.5, 9),
+            (two53, 8),
+            (-two53, 8),
+            (two53 + 2.0, 9),
+            (1e300, 9),
+            (f64::MIN_POSITIVE, 9),
+            (f64::INFINITY, 9),
+            (f64::NEG_INFINITY, 9),
+        ] {
+            let mut encoded = vec![];
+            encode_score(&mut encoded, score);
+            assert_eq!(encoded.len(), len, "{score}");
+            assert_eq!(score_of(&encoded).to_bits(), score.to_bits());
+            assert!(is_canonical_score(&encoded));
+            // It is a score behind a member, and nowhere else.
+            let entry = [b"\x01m", &encoded[..]].concat();
+            assert!(is_well_formed(&entry, Kind::SortedSet));
+            assert_eq!(is_well_formed(&entry, Kind::Hash), len < 9);
+            let member = [&encoded[..], &encoded[..]].concat();
+            assert_eq!(is_well_formed(&member, Kind::SortedSet), len < 9);
+        }
+        assert!(!is_well_formed(b"\x01m\x011", Kind::SortedSet));
+        // The same numbers in another way, and no number.
+        for other in [&[TAG_FLOAT][..], &[TAG_INT + 1]] {
+            let bytes = if other[0] == TAG_FLOAT {
+                1f64.to_le_bytes().to_vec()
+            } else {
+                vec![1, 0]
+            };
+            assert!(!is_canonical_score(&[other, &bytes].concat()));
+        }
+        assert!(!is_canonical_score(
+            &[&[TAG_FLOAT][..], &f64::NAN.to_le_bytes()].concat()
+        ));
+    }
+
+    #[test]
+    fn strings_compare_as_the_client_sees_them() {
+        let encoded = |text: &str| {
+            let mut out = vec![];
+            encode(&mut out, text.as_bytes());
+            out
+        };
+        let sorted = ["", "-5", "10", "100", "1x", "9", "a", "ab", "b"];
+        for (i, a) in sorted.iter().enumerate() {
+            for (j, b) in sorted.iter().enumerate() {
+                assert_eq!(compare(&encoded(a), &encoded(b)), i.cmp(&j), "{a} {b}");
+            }
         }
     }
 
@@ -451,6 +600,7 @@ mod tests {
             assert!(!is_well_formed(&elements[..cut], Kind::Hash), "{cut}");
         }
         for tag in 0xE8..=0xEF {
+            // (A score is no field.)
             assert!(!is_well_formed(&[tag, 0], Kind::Hash));
         }
         assert!(!is_well_formed(

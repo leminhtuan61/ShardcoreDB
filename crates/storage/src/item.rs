@@ -62,10 +62,18 @@ impl Tag {
     pub(crate) const HASH: Self = Self(1 << 4);
     /// A split hash.
     pub(crate) const SPLIT_HASH: Self = Self(1 << 4 | 1 << 3);
+    /// A packed list.
+    pub(crate) const LIST: Self = Self(2 << 4);
+    /// A split list.
+    pub(crate) const SPLIT_LIST: Self = Self(2 << 4 | 1 << 3);
     /// A packed set.
     pub(crate) const SET: Self = Self(3 << 4);
     /// A split set.
     pub(crate) const SPLIT_SET: Self = Self(3 << 4 | 1 << 3);
+    /// A packed sorted set.
+    pub(crate) const SORTED_SET: Self = Self(4 << 4);
+    /// A split sorted set.
+    pub(crate) const SPLIT_SORTED_SET: Self = Self(4 << 4 | 1 << 3);
     /// A chunk of a split collection. Not in the index: the key is not that
     /// of a user but says whose chunk it is.
     pub(crate) const CHUNK: Self = Self(7 << 4);

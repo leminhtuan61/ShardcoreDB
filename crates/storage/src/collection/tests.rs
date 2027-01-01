@@ -1,8 +1,8 @@
 //! Tests of collections in the engine.
 //!
 //! The model tests run random operations on an [`Engine`] and on the
-//! [`HashMapStore`] model, whose hashes and sets are those of the standard
-//! library: strings, hashes and sets share the keys, collections grow over
+//! [`HashMapStore`] model, whose collections are those of the standard
+//! library: strings, hashes, sets, lists and sorted sets share the keys, collections grow over
 //! the limits of both forms and shrink back, and steps of the cleaner and of the sweep and
 //! snapshots at random moments come in between. Whatever the engine answers
 //! must be what the model answers, a snapshot must load as what the model
@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use super::element;
+use super::hash::chunk_item;
+use super::order::FIRST_LEAF;
+use super::sorted::{Place, places};
 use super::table::{Limits, Shape, chunk_of};
 use super::*;
 use crate::engine::{Config, Engine};
@@ -27,11 +30,13 @@ use crate::{
 /// The keys of a store, with what each holds and its deadline.
 pub(crate) type Contents = BTreeMap<Vec<u8>, (Held, Option<u64>)>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Held {
     String(Vec<u8>),
     Hash(BTreeMap<Vec<u8>, Vec<u8>>),
     Set(BTreeSet<Vec<u8>>),
+    List(Vec<Vec<u8>>),
+    SortedSet(Vec<(Vec<u8>, f64)>),
 }
 
 pub(super) const TINY: Config = Config {
@@ -83,7 +88,9 @@ impl Engine {
                     count == 1 || (count <= limits.packed_entries && used <= limits.packed_bytes),
                     "a packed collection of {count} entries and {used} bytes"
                 );
-                check_distinct(item.value(), kind);
+                if kind != Kind::List {
+                    check_distinct(item.value(), kind);
+                }
                 continue;
             }
             let id = split_id(&item);
@@ -92,6 +99,10 @@ impl Engine {
             assert!(!collection.is_dying());
             assert_eq!(collection.kind, kind);
             assert_eq!(collection.key_hash, crate::engine::hash_key(item.key()));
+            if kind == Kind::List {
+                self.check_list(id);
+                continue;
+            }
             assert!(collection.len() >= 2);
             let mut totals = super::table::Totals::default();
             let mut stored = 0;
@@ -111,6 +122,9 @@ impl Engine {
                 }
                 check_distinct(elements, kind);
             }
+            if kind == Kind::SortedSet {
+                stored += self.check_leaves(id);
+            }
             assert_eq!(totals, collection.totals);
             assert_eq!(stored, collection.stored);
         }
@@ -121,8 +135,62 @@ impl Engine {
         }
     }
 
+    /// Checks that the leaves of a sorted set have its entries in order, and
+    /// returns their size.
+    fn check_leaves(&self, id: u32) -> usize {
+        let set = self.collections.get(id);
+        let order = set.order();
+        let leaves = order.check();
+        assert_eq!(leaves.len(), order.leaves());
+        let (mut stored, mut last) = (0, None::<Place<'_>>);
+        for leaf in &leaves {
+            let number = FIRST_LEAF + leaf.number as usize;
+            let chunk = set.chunk(number).expect("a leaf is missing");
+            let chunk = Item::parse(self.log.bytes(chunk));
+            assert_eq!(chunk.tag(), Tag::CHUNK);
+            assert_eq!(parse_chunk_key(chunk.key()), (id, number));
+            stored += chunk.size();
+            let elements = chunk.value();
+            assert_eq!(places(elements).count(), leaf.count as usize);
+            assert_eq!(Place::first(elements).score, leaf.score);
+            for place in places(elements) {
+                assert!(last.is_none_or(|last| last.compare(&place).is_lt()));
+                last = Some(place);
+                let chunk = self.collections.chunk_for(id, place.member);
+                let (_, item) = chunk_item(&self.log, &self.collections, id, chunk);
+                let entry = element::find(item.value(), place.member, Kind::SortedSet);
+                let score = entry.expect("a member is missing").value(item.value());
+                assert_eq!(element::score_of(score).to_bits(), place.score.to_bits());
+            }
+        }
+        assert_eq!(order.len(), set.totals.entries);
+        stored
+    }
+
+    fn check_list(&self, id: u32) {
+        let list = self.collections.get(id);
+        let mut totals = super::table::Totals::default();
+        let mut stored = 0;
+        for at in 0..list.len() {
+            let number = list.number(at);
+            let chunk = list.chunk(number).expect("a chunk is missing");
+            let chunk = Item::parse(self.log.bytes(chunk));
+            assert_eq!(chunk.tag(), Tag::CHUNK);
+            assert_eq!(parse_chunk_key(chunk.key()), (id, number));
+            stored += chunk.size();
+            let elements = element::in_chunk(chunk.value(), Kind::List);
+            let chunk = super::hash::totals_of(&self.collections, elements, Kind::List);
+            assert!(chunk.entries > 0, "an empty chunk");
+            assert_eq!(chunk.entries, list.sequence().count(at));
+            totals += chunk;
+        }
+        assert_eq!(totals, list.totals);
+        assert_eq!(totals.entries, list.sequence().elements());
+        assert_eq!(stored, list.stored);
+    }
+
     /// The number of chunks of the hash `key` holds; 1 if it is packed.
-    fn chunks(&mut self, key: &[u8]) -> usize {
+    pub(super) fn chunks(&mut self, key: &[u8]) -> usize {
         match self.split_hash_id(key, 0) {
             Some(id) => self.collections.get(id).len(),
             None => 1,
@@ -135,7 +203,13 @@ fn check_distinct(elements: &[u8], kind: Kind) {
     for entry in element::entries(elements, kind) {
         assert!(seen.insert(entry.field(elements)), "a field is there twice");
         let parts = [entry.field(elements), entry.value(elements)];
-        for part in &parts[..kind.elements()] {
+        let strings = if kind == Kind::SortedSet {
+            assert!(element::is_canonical_score(parts[1]));
+            1
+        } else {
+            kind.elements()
+        };
+        for part in &parts[..strings] {
             // Encoded as it would be now.
             let mut buffer = ElementBuffer::default();
             let element = element::decode(part);
@@ -146,7 +220,7 @@ fn check_distinct(elements: &[u8], kind: Kind) {
     }
 }
 
-fn text(element: Element<'_>) -> Vec<u8> {
+pub(super) fn text(element: Element<'_>) -> Vec<u8> {
     element.bytes(&mut ElementBuffer::default()).to_vec()
 }
 
@@ -179,6 +253,63 @@ pub(super) fn members(
     Ok(members)
 }
 
+/// All elements of a list; an error if the key holds something else.
+pub(super) fn elements(
+    store: &mut impl ListStore,
+    key: &[u8],
+    now: u64,
+) -> Result<Vec<Vec<u8>>, WrongType> {
+    range(store, key, 0, usize::MAX, now)
+}
+
+pub(super) fn range(
+    store: &mut impl ListStore,
+    key: &[u8],
+    from: usize,
+    count: usize,
+    now: u64,
+) -> Result<Vec<Vec<u8>>, WrongType> {
+    let mut elements = Vec::new();
+    store.list_range(key, from, count, now, &mut |element| {
+        elements.push(text(element));
+        ControlFlow::Continue(())
+    })?;
+    Ok(elements)
+}
+
+/// Members of a sorted set with their scores, in order or from the last on; an
+/// error if the key holds something else.
+pub(super) fn sorted(
+    store: &mut impl SortedSetStore,
+    key: &[u8],
+    from_and_count: (usize, usize),
+    reversed: bool,
+    now: u64,
+) -> Result<Vec<(Vec<u8>, f64)>, WrongType> {
+    let mut members = Vec::new();
+    store.sorted_range(key, from_and_count, reversed, now, &mut |member, score| {
+        members.push((text(member), score));
+        ControlFlow::Continue(())
+    })?;
+    Ok(members)
+}
+
+/// Takes elements off a list and returns them.
+pub(super) fn pop(
+    store: &mut impl ListStore,
+    key: &[u8],
+    end: End,
+    count: usize,
+    now: u64,
+) -> Result<Vec<Vec<u8>>, WrongType> {
+    let mut elements = Vec::new();
+    let taken = store.list_pop(key, end, count, now, &mut |element| {
+        elements.push(text(element));
+    })?;
+    assert_eq!(taken, elements.len());
+    Ok(elements)
+}
+
 pub(super) fn get(
     store: &mut impl CollectionStore,
     key: &[u8],
@@ -198,7 +329,7 @@ fn hset(store: &mut impl CollectionStore, key: &[u8], field: &[u8], value: &[u8]
 }
 
 /// Checks that `store` holds exactly `expected` at `now`.
-fn assert_holds(store: &mut Engine, expected: &Contents, now: u64, context: &str) {
+pub(super) fn assert_holds(store: &mut Engine, expected: &Contents, now: u64, context: &str) {
     for (key, (value, deadline_ms)) in expected {
         match value {
             Held::String(value) => assert_eq!(
@@ -212,6 +343,18 @@ fn assert_holds(store: &mut Engine, expected: &Contents, now: u64, context: &str
             Held::Set(expected) => {
                 assert_eq!(members(store, key, now).as_ref(), Ok(expected), "{context}");
             }
+            Held::List(expected) => {
+                assert_eq!(
+                    elements(store, key, now).as_ref(),
+                    Ok(expected),
+                    "{context}"
+                );
+            }
+            Held::SortedSet(expected) => assert_eq!(
+                sorted(store, key, (0, usize::MAX), false, now).as_ref(),
+                Ok(expected),
+                "{context}"
+            ),
         }
         let expiry = deadline_ms.map_or(KeyExpiry::Never, KeyExpiry::At);
         assert_eq!(store.expiry(key, now), expiry, "{context}");
@@ -365,6 +508,10 @@ struct Seen {
     /// other way.
     split_sets: usize,
     sets_packed_again: usize,
+    split_lists: usize,
+    lists_packed_again: usize,
+    split_sorted_sets: usize,
+    sorted_sets_packed_again: usize,
     refused: usize,
     max_chunks: usize,
 }
@@ -421,9 +568,11 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
         let number = rng.below(KEYS);
         let key = format!("key{number}").into_bytes();
         let key = &key[..];
-        // Every other key is mostly a set, and now and then either is
-        // taken for the other.
-        let on_set = number.is_multiple_of(2) != rng.one_in(40);
+        // Each key is mostly of one type, and now and then taken for
+        // another.
+        let kind = (number + u64::from(rng.one_in(40))) % 4;
+        let (on_set, on_list, on_sorted) = (kind == 1, kind == 2, kind == 3);
+        let end = [End::Front, End::Back][rng.below(2) as usize];
         if rng.one_in(40) {
             watching.toggle(&mut engine, &mut model, key, now);
         }
@@ -442,6 +591,14 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
             39 => vec![9; rng.below(9_000) as usize],
             _ => vec![b'v'; rng.below(24) as usize],
         };
+        let score = |rng: &mut Rng| match rng.below(30) {
+            0 => f64::INFINITY,
+            1 => f64::NEG_INFINITY,
+            2 => -0.0,
+            3..8 => rng.below(4_000) as f64 / 64.0 - 10.0,
+            8..12 => (rng.next() as i64 >> rng.below(64)) as f64,
+            _ => rng.below(40) as f64 - 10.0,
+        };
         let count = match rng.below(12) {
             0..8 => 1,
             8..11 => 1 + rng.below(6),
@@ -453,6 +610,139 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
             other => other,
         };
         match choice {
+            0 if on_sorted => {
+                let mut pairs: Vec<(Vec<u8>, f64)> = (0..count)
+                    .map(|_| match rng.one_in(60) {
+                        true => (value(&mut rng), score(&mut rng)),
+                        false => (field(&mut rng), score(&mut rng)),
+                    })
+                    .collect();
+                if rng.one_in(4) {
+                    pairs.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+                }
+                let pairs: Vec<(&[u8], f64)> = pairs
+                    .iter()
+                    .map(|(name, score)| (&name[..], *score))
+                    .collect();
+                let rule = match rng.below(12) {
+                    0 => SortedAddRule {
+                        only_new: true,
+                        ..SortedAddRule::default()
+                    },
+                    1 => SortedAddRule {
+                        only_old: true,
+                        ..SortedAddRule::default()
+                    },
+                    2 => SortedAddRule {
+                        only_greater: true,
+                        ..SortedAddRule::default()
+                    },
+                    3 => SortedAddRule {
+                        only_less: true,
+                        only_old: true,
+                        ..SortedAddRule::default()
+                    },
+                    _ => SortedAddRule::default(),
+                };
+                let known = rng.one_in(2);
+                let scores: Vec<(&[u8], Option<f64>)> = (pairs.iter())
+                    .map(|&(member, score)| (member, known.then_some(score)))
+                    .collect();
+                let need = engine.sorted_add_need(key, &scores, now);
+                let free = engine.free_bytes();
+                let answer = write(&mut engine, now, |engine| {
+                    engine.sorted_add(key, &pairs, rule, now)
+                });
+                if answer == Err(StoreError::OutOfMemory.into()) {
+                    assert_ne!(config.max_segments, usize::MAX);
+                    assert!(need > free, "{context}: {need} of {free} bytes");
+                    seen.refused += 1;
+                    watching.wrote(key, false);
+                } else {
+                    let expected = model.sorted_add(key, &pairs, rule, now);
+                    assert_eq!(answer, expected, "{context}");
+                    if answer.is_ok_and(|done| done.added + done.changed > 0) {
+                        watching.wrote(key, true);
+                    }
+                }
+            }
+            1 if on_sorted => {
+                let mut names: Vec<Vec<u8>> = (0..count).map(|_| field(&mut rng)).collect();
+                // Members that are long go this way, as those of sets.
+                if let Ok(all) = sorted(&mut model, key, (0, usize::MAX), false, now) {
+                    let all = all.into_iter().map(|(member, _)| member);
+                    names.extend(all.filter(|member| member.len() > 300));
+                }
+                let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+                let answer = engine.sorted_remove(key, &names, now);
+                assert_eq!(answer, model.sorted_remove(key, &names, now), "{context}");
+                if answer.is_ok_and(|removed| removed > 0) {
+                    watching.wrote(key, true);
+                }
+            }
+            12 if on_sorted => {
+                for _ in 0..count.min(20) {
+                    let name = field(&mut rng);
+                    let rank = engine.sorted_rank(key, &name, now);
+                    assert_eq!(rank, model.sorted_rank(key, &name, now), "{context}");
+                    assert_eq!(
+                        engine.sorted_score(key, &name, now),
+                        rank.map(|rank| rank.map(|(_, score)| score)),
+                        "{context}"
+                    );
+                    let (score, after) = (score(&mut rng), rng.one_in(2));
+                    let bound = ScoreBound { score, after };
+                    assert_eq!(
+                        engine.sorted_before(key, bound, now),
+                        model.sorted_before(key, bound, now),
+                        "{context}, {bound:?}"
+                    );
+                }
+                let size = engine.sorted_size(key, now);
+                assert_eq!(size, model.sorted_size(key, now), "{context}");
+                let members = size.map_or(0, |size| size.members);
+                let part = (rng.below(members as u64 + 2) as usize, count as usize);
+                let reversed = rng.one_in(2);
+                assert_eq!(
+                    sorted(&mut engine, key, part, reversed, now),
+                    sorted(&mut model, key, part, reversed, now),
+                    "{context}"
+                );
+            }
+            0 if on_list => {
+                let values: Vec<Vec<u8>> = (0..count).map(|_| value(&mut rng)).collect();
+                let values: Vec<&[u8]> = values.iter().map(|value| &value[..]).collect();
+                let answer = write(&mut engine, now, |engine| {
+                    engine.list_push(key, end, &values, now)
+                });
+                if answer == Err(StoreError::OutOfMemory.into()) {
+                    assert_ne!(config.max_segments, usize::MAX);
+                    seen.refused += 1;
+                    watching.wrote(key, false);
+                } else {
+                    assert_eq!(answer, model.list_push(key, end, &values, now), "{context}");
+                    if answer.is_ok() && !values.is_empty() {
+                        watching.wrote(key, true);
+                    }
+                }
+            }
+            1 if on_list => {
+                let popped = pop(&mut engine, key, end, count as usize, now);
+                let expected = pop(&mut model, key, end, count as usize, now);
+                assert_eq!(popped, expected, "{context}");
+                if popped.is_ok_and(|popped| !popped.is_empty()) {
+                    watching.wrote(key, true);
+                }
+            }
+            12 if on_list => {
+                let size = engine.list_size(key, now);
+                assert_eq!(size, model.list_size(key, now), "{context}");
+                let elements = size.map_or(0, |size| size.elements);
+                let from = rng.below(elements as u64 + 2) as usize;
+                let found = range(&mut engine, key, from, count as usize, now);
+                let expected = range(&mut model, key, from, count as usize, now);
+                assert_eq!(found, expected, "{context}");
+            }
             0 if on_set => {
                 let names: Vec<Vec<u8>> = (0..count)
                     .map(|_| match rng.one_in(60) {
@@ -627,8 +917,13 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
         let packed_again = split && chunks.is_none();
         seen.packed_again += usize::from(packed_again && key_type == Some(KeyType::Hash));
         seen.sets_packed_again += usize::from(packed_again && key_type == Some(KeyType::Set));
-        seen.split_sets +=
-            usize::from(!split && chunks.is_some() && key_type == Some(KeyType::Set));
+        seen.lists_packed_again += usize::from(packed_again && key_type == Some(KeyType::List));
+        let is_sorted = key_type == Some(KeyType::SortedSet);
+        seen.sorted_sets_packed_again += usize::from(packed_again && is_sorted);
+        let new = !split && chunks.is_some();
+        seen.split_sets += usize::from(new && key_type == Some(KeyType::Set));
+        seen.split_lists += usize::from(new && key_type == Some(KeyType::List));
+        seen.split_sorted_sets += usize::from(new && is_sorted);
         if step % 29 == 0 {
             engine.check_invariants();
             assert_holds(&mut engine, &model.contents(now), now, &context);
@@ -675,7 +970,7 @@ fn config_of(config: Config) -> Config {
 
 /// Runs a write as the server does: again after the cleaner has made room,
 /// until it finds none.
-fn write<T>(
+pub(super) fn write<T>(
     engine: &mut Engine,
     now: u64,
     mut write: impl FnMut(&mut Engine) -> Result<T, CollectionError>,
@@ -728,11 +1023,16 @@ fn collections_behave_like_the_model() {
     }
     if !cfg!(miri) {
         assert!(seen.snapshots > 200, "{seen:?}");
-        assert!(seen.split > 400 && seen.packed_again > 60, "{seen:?}");
+        assert!(seen.split > 400 && seen.packed_again > 40, "{seen:?}");
         assert!(
-            seen.split_sets > 400 && seen.sets_packed_again > 30,
+            seen.split_sets > 300 && seen.sets_packed_again > 20,
             "{seen:?}"
         );
+        assert!(
+            seen.split_lists > 100 && seen.split_sorted_sets > 300,
+            "{seen:?}"
+        );
+        assert!(seen.sorted_sets_packed_again > 20, "{seen:?}");
         assert!(seen.max_chunks > 60, "{seen:?}");
         assert!(seen.watched_expired > 100, "{seen:?}");
         assert!(seen.watched_changes > 4_000, "{seen:?}");
@@ -1172,9 +1472,19 @@ fn a_refused_write_changes_nothing() {
 /// however full the log is, and take no more than that.
 #[test]
 fn writes_whose_need_is_free_are_stored() {
-    /// One key in four, named `key:0` to `key:3`.
+    /// One key in four each, named `key:0` to `key:3`.
     fn is_set(key: &[u8]) -> bool {
         key.ends_with(b"1")
+    }
+    fn is_list(key: &[u8]) -> bool {
+        key.ends_with(b"2")
+    }
+    /// The end of the list that a write with these values is for.
+    fn end_of(values: &[&[u8]]) -> End {
+        match values[0].len() % 2 {
+            0 => End::Front,
+            _ => End::Back,
+        }
     }
     let (mut accepted, mut refused, mut grown, mut tight) = (0, 0, 0, 0);
     let seeds = if cfg!(miri) { 2 } else { 24 * more_runs() };
@@ -1215,7 +1525,10 @@ fn writes_whose_need_is_free_are_stored() {
                     .collect();
                 let borrowed: Vec<(&[u8], &[u8])> =
                     pairs.iter().map(|(f, v)| (&f[..], &v[..])).collect();
-                let own = if is_set(&key) {
+                let values: Vec<&[u8]> = borrowed.iter().map(|(_, value)| *value).collect();
+                let own = if is_list(&key) {
+                    engine.list_push_need(&key, end_of(&values), &values, 0)
+                } else if is_set(&key) {
                     let members: Vec<&[u8]> = borrowed.iter().map(|(field, _)| *field).collect();
                     engine.set_add_need(&key, &members, 0)
                 } else {
@@ -1235,13 +1548,16 @@ fn writes_whose_need_is_free_are_stored() {
                 let pairs: Vec<(&[u8], &[u8])> =
                     pairs.iter().map(|(f, v)| (&f[..], &v[..])).collect();
                 let members: Vec<&[u8]> = pairs.iter().map(|(field, _)| *field).collect();
-                let answer = write(&mut engine, 0, |engine| match is_set(key) {
-                    true => engine.set_add(key, &members, 0),
-                    false => engine.hash_set(key, &pairs, false, 0),
+                let values: Vec<&[u8]> = pairs.iter().map(|(_, value)| *value).collect();
+                let answer = write(&mut engine, 0, |engine| match key {
+                    key if is_list(key) => engine.list_push(key, end_of(&values), &values, 0),
+                    key if is_set(key) => engine.set_add(key, &members, 0),
+                    key => engine.hash_set(key, &pairs, false, 0),
                 });
-                let expected = match is_set(key) {
-                    true => model.set_add(key, &members, 0),
-                    false => model.hash_set(key, &pairs, false, 0),
+                let expected = match key {
+                    key if is_list(key) => model.list_push(key, end_of(&values), &values, 0),
+                    key if is_set(key) => model.set_add(key, &members, 0),
+                    key => model.hash_set(key, &pairs, false, 0),
                 };
                 assert_eq!(answer, expected, "{context}");
             }
@@ -1266,6 +1582,12 @@ fn writes_whose_need_is_free_are_stored() {
                 let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
                 if rng.one_in(8) {
                     assert_eq!(engine.del(&key, 0), model.del(&key, 0));
+                } else if is_list(&key) {
+                    let (end, count) = (end_of(&[&key[..names.len() % 2]]), names.len());
+                    assert_eq!(
+                        pop(&mut engine, &key, end, count, 0),
+                        pop(&mut model, &key, end, count, 0)
+                    );
                 } else if is_set(&key) {
                     assert_eq!(
                         engine.set_remove(&key, &names, 0),
@@ -1287,21 +1609,38 @@ fn writes_whose_need_is_free_are_stored() {
     }
 }
 
-/// [`Engine::hash_changes_need`] and [`Engine::set_changes_need`]: before
-/// each of many changes of one hash or set that are made one after the
+/// [`Engine::hash_changes_need`] and the same for the other types: before
+/// each of many changes of one collection that are made one after the
 /// other, what the ones before it have taken and what it needs itself are no
 /// more than was said for all of them.
 #[test]
 fn many_changes_of_a_collection_take_no_more_than_their_need() {
-    /// A set has members without a value, which differ in length instead.
+    /// A set has members without a value, which differ in length instead; a
+    /// list has the values. In a sorted set the value is the score, behind a
+    /// `?` if it is not known yet when the need is asked for.
     enum Change {
         Set(Vec<(Vec<u8>, Vec<u8>)>),
         Remove(Vec<Vec<u8>>),
         Expiry(SetExpiry),
         Del,
     }
-    let (mut most, mut changes_made) = ([0.0f64; 2], 0);
-    let seeds = if cfg!(miri) { 2 } else { 24 * more_runs() };
+    /// The end of the list that this change is for.
+    fn end_of(values: &[&[u8]]) -> End {
+        match values[0].len() % 2 {
+            0 => End::Front,
+            _ => End::Back,
+        }
+    }
+    fn scored<'a>(pairs: &[(&'a [u8], &[u8])], all: bool) -> Vec<(&'a [u8], Option<f64>)> {
+        let score = |value: &[u8]| {
+            let text = std::str::from_utf8(value).unwrap();
+            let known = all || !text.starts_with('?');
+            known.then(|| text.trim_start_matches('?').parse().unwrap())
+        };
+        pairs.iter().map(|(m, value)| (*m, score(value))).collect()
+    }
+    let (mut most, mut changes_made) = ([0.0f64; 4], 0);
+    let seeds = if cfg!(miri) { 2 } else { 48 * more_runs() };
     for seed in 0..seeds {
         let mut rng = Rng(seed);
         let limits = if seed % 3 == 0 {
@@ -1316,14 +1655,20 @@ fn many_changes_of_a_collection_take_no_more_than_their_need() {
         let mut engine = engine(config, limits);
         let fields = [6, 40, 200, 1_000][rng.below(4) as usize];
         for round in 0..if cfg!(miri) { 4 } else { 60 } {
-            let is_set = rng.one_in(2);
-            let key = format!("{}:{}", if is_set { "set" } else { "key" }, rng.below(3));
+            let kind = rng.below(4) as usize;
+            let (is_set, is_list, is_sorted) = (kind == 1, kind == 2, kind == 3);
+            let kinds = ["hash", "set", "list", "sorted"];
+            let key = format!("{}:{}", kinds[kind], rng.below(3));
             let key = key.into_bytes();
             let longest = [1, 12, 30, 2_000][rng.below(4) as usize];
             let count = [3, 30, 200][rng.below(3) as usize];
             let removes = rng.one_in(2);
             let name = |n: u64| {
-                let padding = if is_set { n * 7 % longest } else { 0 };
+                let padding = if is_set || is_sorted {
+                    n * 7 % longest
+                } else {
+                    0
+                };
                 format!("f{n}{}", "m".repeat(padding as usize)).into_bytes()
             };
             let changes: Vec<Change> = (0..1 + rng.below(count))
@@ -1340,6 +1685,11 @@ fn many_changes_of_a_collection_take_no_more_than_their_need() {
                         (0..[1, 1, 1, 3, 12, 60][rng.below(6) as usize])
                             .map(|_| {
                                 let field = name(rng.below(fields));
+                                if is_sorted {
+                                    let unknown = if rng.one_in(3) { "?" } else { "" };
+                                    let score = format!("{unknown}{}", rng.below(1_000));
+                                    return (field, score.into_bytes());
+                                }
                                 let length = if is_set { 0 } else { rng.below(longest) };
                                 (field, vec![b'v'; length as usize])
                             })
@@ -1356,7 +1706,12 @@ fn many_changes_of_a_collection_take_no_more_than_their_need() {
                 .map(|(field, value)| (&field[..], &value[..]))
                 .collect();
             let members: Vec<&[u8]> = all.iter().map(|pair| pair.0).collect();
-            let need = if is_set {
+            let values: Vec<&[u8]> = all.iter().map(|pair| pair.1).collect();
+            let need = if is_sorted {
+                engine.sorted_changes_need(&key, &scored(&all, false), 0)
+            } else if is_list {
+                engine.list_changes_need(&key, &values, 0)
+            } else if is_set {
                 engine.set_changes_need(&key, &members, 0)
             } else {
                 engine.hash_changes_need(&key, &all, 0)
@@ -1368,6 +1723,26 @@ fn many_changes_of_a_collection_take_no_more_than_their_need() {
                 engine.clean_to_quiescence(10_000, 0);
                 let taken = free.saturating_sub(engine.free_bytes());
                 let own = match change {
+                    Change::Set(pairs) if is_sorted => {
+                        let pairs: Vec<(&[u8], &[u8])> =
+                            pairs.iter().map(|(m, s)| (&m[..], &s[..])).collect();
+                        let unknown = scored(&pairs, false);
+                        let own = engine.sorted_add_need(&key, &unknown, 0);
+                        let pairs: Vec<(&[u8], f64)> = scored(&pairs, true)
+                            .iter()
+                            .map(|(member, score)| (*member, score.unwrap()))
+                            .collect();
+                        let rule = SortedAddRule::default();
+                        engine.sorted_add(&key, &pairs, rule, 0).unwrap();
+                        own
+                    }
+                    Change::Set(pairs) if is_list => {
+                        let values: Vec<&[u8]> = pairs.iter().map(|pair| &pair.1[..]).collect();
+                        let end = end_of(&values);
+                        let own = engine.list_push_need(&key, end, &values, 0);
+                        engine.list_push(&key, end, &values, 0).unwrap();
+                        own
+                    }
                     Change::Set(pairs) if is_set => {
                         let members: Vec<&[u8]> = pairs.iter().map(|pair| &pair.0[..]).collect();
                         let own = engine.set_add_need(&key, &members, 0);
@@ -1383,12 +1758,17 @@ fn many_changes_of_a_collection_take_no_more_than_their_need() {
                     }
                     Change::Remove(names) => {
                         let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
-                        if is_set {
+                        if is_list {
+                            pop(&mut engine, &key, end_of(&names), names.len(), 0).unwrap();
+                        } else if is_sorted {
+                            engine.sorted_remove(&key, &names, 0).unwrap();
+                        } else if is_set {
                             engine.set_remove(&key, &names, 0).unwrap();
                         } else {
                             engine.hash_del(&key, &names, 0).unwrap();
                         }
-                        removed = true;
+                        // (Lists have no such case.)
+                        removed = !is_list;
                         0
                     }
                     Change::Expiry(expiry) => {
@@ -1410,7 +1790,7 @@ fn many_changes_of_a_collection_take_no_more_than_their_need() {
                         taken + own <= need,
                         "seed {seed}, round {round}, change {nth}: {taken} + {own} of {need}"
                     );
-                    let most = &mut most[usize::from(is_set)];
+                    let most = &mut most[kind];
                     *most = most.max((taken + own) as f64 / need as f64);
                 }
                 changes_made += 1;

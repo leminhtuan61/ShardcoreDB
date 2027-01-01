@@ -24,8 +24,8 @@ use shardcoredb::info::ServerState;
 use shardcoredb::replies::ReplyQueue;
 use shardcoredb_resp::{Parsed, Parser};
 use shardcoredb_storage::{
-    CollectionError, CollectionStore, Demand, Engine, EvictionPolicy, EvictionStats, KeyExpiry,
-    Room, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
+    CollectionError, Demand, End, Engine, EvictionPolicy, EvictionStats, KeyExpiry, Room,
+    SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
 };
 
 const MIB: usize = 1 << 20;
@@ -58,7 +58,7 @@ impl Checked {
         }
     }
 
-    /// A string or a hash.
+    /// A key of any type.
     fn has(&self, key: &[u8]) -> bool {
         self.engine.peek_expiry(key, 0) != KeyExpiry::Missing
     }
@@ -75,16 +75,15 @@ impl Checked {
 
     /// As the server does it: room is made until there is enough or no more
     /// to be had.
-    fn hash_set_evicting(
+    fn write_evicting<T>(
         &mut self,
         key: &[u8],
-        pairs: &[(&[u8], &[u8])],
-        only_new: bool,
         now_ms: u64,
-    ) -> Result<usize, CollectionError> {
+        write: &mut dyn FnMut(&mut Engine) -> Result<T, CollectionError>,
+    ) -> Result<T, CollectionError> {
         let mut demand = Demand::default();
         let result = loop {
-            match self.engine.hash_set(key, pairs, only_new, now_ms) {
+            match write(&mut self.engine) {
                 Err(CollectionError::Store(StoreError::OutOfMemory)) => {}
                 result => break result,
             }
@@ -106,7 +105,7 @@ impl Checked {
     }
 }
 
-common::collections::collections_of_field!(Checked, engine, Checked::hash_set_evicting);
+common::collections::collections_of_field!(Checked, engine, Checked::write_evicting);
 
 impl ShardStore for Checked {
     fn get(&mut self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
@@ -240,6 +239,27 @@ impl ServerStore for Checked {
 
     fn set_changes_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
         ServerStore::set_changes_need(&self.engine, key, members, now_ms)
+    }
+
+    fn list_push_need(&self, key: &[u8], end: End, elements: &[&[u8]], now_ms: u64) -> usize {
+        ServerStore::list_push_need(&self.engine, key, end, elements, now_ms)
+    }
+
+    fn list_changes_need(&self, key: &[u8], elements: &[&[u8]], now_ms: u64) -> usize {
+        ServerStore::list_changes_need(&self.engine, key, elements, now_ms)
+    }
+
+    fn sorted_add_need(&self, key: &[u8], members: &[(&[u8], Option<f64>)], now_ms: u64) -> usize {
+        ServerStore::sorted_add_need(&self.engine, key, members, now_ms)
+    }
+
+    fn sorted_changes_need(
+        &self,
+        key: &[u8],
+        members: &[(&[u8], Option<f64>)],
+        now_ms: u64,
+    ) -> usize {
+        ServerStore::sorted_changes_need(&self.engine, key, members, now_ms)
     }
 }
 
@@ -801,6 +821,71 @@ fn a_full_shard_makes_room_for_a_hash_that_grows_in_a_transaction() {
             );
             net.assert_idle();
         }
+    }
+}
+
+/// The same for a list that grows at both ends and loses elements on the way.
+#[test]
+fn a_full_shard_makes_room_for_a_list_that_grows_in_a_transaction() {
+    const ROUNDS: usize = 2_000;
+    let element = [b'e'; 20];
+    let list = key_on(1, "list");
+    for client in 0..2 {
+        let mut net = full(EvictionPolicy::AllKeysClock);
+        let mut commands: Vec<Vec<&[u8]>> = Vec::new();
+        for _ in 0..ROUNDS {
+            commands.push(vec![b"RPUSH", &list, &element]);
+            commands.push(vec![b"LPUSH", &list, &element, &element]);
+            commands.push(vec![b"RPOP", &list]);
+        }
+        let before = net.store(1).len();
+        net.send_transaction(client, &commands);
+        net.settle();
+        let reply = net.take_transaction(client, commands.len());
+        assert_eq!(reply.matches("\r\n$20\r\n").count(), ROUNDS);
+        assert!(!reply.contains("\r\n-"), "a push was refused");
+        assert_eq!(
+            net.call(client, &[b"LLEN", &list]),
+            format!(":{}\r\n", 2 * ROUNDS)
+        );
+        let after = net.store(1).len();
+        assert!(after > before / 2, "{after} of {before} keys are left");
+        net.assert_idle();
+    }
+}
+
+/// The same for a sorted set whose members get their scores by increments, in
+/// no order, so that what it writes is all over the set.
+#[test]
+fn a_full_shard_makes_room_for_a_sorted_set_that_grows_in_a_transaction() {
+    const MEMBERS: usize = 3_000;
+    let set = key_on(1, "sorted");
+    let names: Vec<String> = (0..MEMBERS).map(|n| format!("member:{n}")).collect();
+    let scores: Vec<String> = (0..MEMBERS)
+        .map(|n| (n * 7919 % 1009).to_string())
+        .collect();
+    for client in 0..2 {
+        let mut net = full(EvictionPolicy::AllKeysClock);
+        let mut commands: Vec<Vec<&[u8]>> = Vec::new();
+        for (at, (name, score)) in names.iter().zip(&scores).enumerate() {
+            let (name, score) = (name.as_bytes(), score.as_bytes());
+            commands.push(vec![b"ZINCRBY", &set, score, name]);
+            if at % 3 == 0 {
+                commands.push(vec![b"ZADD", &set, b"2000.5", name]);
+            }
+        }
+        let before = net.store(1).len();
+        net.send_transaction(client, &commands);
+        net.settle();
+        let reply = net.take_transaction(client, commands.len());
+        assert!(!reply.contains("\r\n-"), "a write was refused");
+        assert_eq!(
+            net.call(client, &[b"ZCARD", &set]),
+            format!(":{MEMBERS}\r\n")
+        );
+        let after = net.store(1).len();
+        assert!(after > before / 2, "{after} of {before} keys are left");
+        net.assert_idle();
     }
 }
 

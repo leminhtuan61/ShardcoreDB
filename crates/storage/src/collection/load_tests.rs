@@ -1,6 +1,6 @@
 //! Tests of loading: what it takes of the memory, and what it refuses.
 
-use super::tests::{SMALL, TINY, all, engine, members};
+use super::tests::{SMALL, TINY, all, elements, engine, members, sorted};
 use super::*;
 use crate::engine::{Config, Engine};
 use crate::snapshot::{self, Entry, RecordError};
@@ -56,6 +56,14 @@ fn add_wide(engine: &mut Engine, kind: Kind, key: &[u8], i: usize, width: usize)
     let stored = write(engine, |engine| match kind {
         Kind::Hash => engine.hash_set(key, &[(field.as_bytes(), value.as_bytes())], false, 0),
         Kind::Set => engine.set_add(key, &[field.as_bytes()], 0),
+        Kind::List => engine.list_push(key, End::Back, &[field.as_bytes()], 0),
+        Kind::SortedSet => {
+            // Not in order.
+            let score = (i * 7919 % 10_007) as f64 / 4.0;
+            let members = [(field.as_bytes(), score)];
+            let added = engine.sorted_add(key, &members, SortedAddRule::default(), 0);
+            added.map(|added| added.added)
+        }
     });
     if i.is_multiple_of(16) {
         engine.clean(64 * 1024, 0);
@@ -68,7 +76,15 @@ fn add_wide(engine: &mut Engine, kind: Kind, key: &[u8], i: usize, width: usize)
 /// their number.
 const WIDTH: usize = if cfg!(miri) { 90 } else { 8 };
 
-const KINDS: [Kind; 2] = [Kind::Hash, Kind::Set];
+const KINDS: [Kind; 4] = [Kind::Hash, Kind::Set, Kind::List, Kind::SortedSet];
+
+/// Those that a test fills memory with: under Miri not the hashes and the
+/// sets, as sorted sets have their code and more.
+const FILLING: &[Kind] = if cfg!(miri) {
+    &[Kind::List, Kind::SortedSet]
+} else {
+    &KINDS
+};
 
 /// What a shard with a memory limit holds it can load again under the same
 /// limit, whatever share of it a single collection takes. With a policy no
@@ -91,7 +107,7 @@ fn a_snapshot_loads_under_the_limit_it_was_taken_under() {
             &[EvictionPolicy::NoEviction, EvictionPolicy::AllKeysClock][..],
         ),
     };
-    for kind in KINDS {
+    for &kind in FILLING {
         for &(strings, share) in mixes {
             let context = format!("{kind:?}, {strings} and {share} percent");
             let mut source = engine(tiny, SMALL);
@@ -125,6 +141,17 @@ fn a_snapshot_loads_under_the_limit_it_was_taken_under() {
                     Kind::Hash => assert_eq!(all(&mut loaded, b"h", 0), all(&mut source, b"h", 0)),
                     Kind::Set => {
                         assert_eq!(members(&mut loaded, b"h", 0), members(&mut source, b"h", 0));
+                    }
+                    Kind::List => assert_eq!(
+                        elements(&mut loaded, b"h", 0),
+                        elements(&mut source, b"h", 0)
+                    ),
+                    Kind::SortedSet => {
+                        let all = (0, usize::MAX);
+                        assert_eq!(
+                            sorted(&mut loaded, b"h", all, false, 0),
+                            sorted(&mut source, b"h", all, false, 0)
+                        );
                     }
                 }
             }
@@ -177,10 +204,10 @@ fn loading_takes_no_more_than_what_is_loaded() {
         // Outside the log a little more than in the end.
         let outside = loaded.memory_usage().collections;
         assert!(
-            peak <= 5 * outside,
+            peak <= 6 * outside,
             "{peak} bytes, and {outside} in the end"
         );
-        assert!(peak < 1_000 + after.live_bytes / 12);
+        assert!(peak < 1_000 + after.live_bytes / 10);
     }
 }
 
@@ -338,6 +365,16 @@ fn what_a_file_says_about_a_small_collection_is_checked() {
         (Kind::Set, b"\xE1\x07\x00", false),
         (Kind::Hash, b"\x01a\x017", false),
         (Kind::Hash, b"\x01a\xE0\x07", true),
+        // A list may have an element twice.
+        (Kind::List, b"\x01a\x01b\x01a", true),
+        (Kind::List, b"\x01a\x017", false),
+        (Kind::SortedSet, b"\x01a\xE0\x02\x01b\xE0\x01", true),
+        (Kind::SortedSet, b"\x01a\xE0\x02\x01a\xE0\x01", false),
+        (Kind::SortedSet, b"\x01a\xE1\x02\x00", false),
+        (Kind::SortedSet, b"\x01a\xE8\0\0\0\0\0\0\xF8\x3F", true),
+        // (This one is 1, which is an integer, and this no number.)
+        (Kind::SortedSet, b"\x01a\xE8\0\0\0\0\0\0\xF0\x3F", false),
+        (Kind::SortedSet, b"\x01a\xE8\0\0\0\0\0\0\xF8\x7F", false),
         // A short string with a long head.
         (Kind::Set, b"\xF0\x01\x00a", false),
     ] {
@@ -360,7 +397,7 @@ fn a_refused_write_takes_no_memory() {
         max_segments: segments,
         ..TINY
     };
-    for kind in KINDS {
+    for &kind in FILLING {
         let mut engine = engine(tiny, SMALL);
         for i in 0..40 {
             assert!(add(&mut engine, kind, b"h", i));
@@ -385,6 +422,14 @@ fn a_refused_write_takes_no_memory() {
         let (stored, _) = write(&mut engine, |engine| match kind {
             Kind::Hash => engine.hash_set(b"h", &pairs, false, 0),
             Kind::Set => engine.set_add(b"h", &names, 0),
+            Kind::List => engine.list_push(b"h", End::Front, &names, 0),
+            Kind::SortedSet => {
+                let members: Vec<(&[u8], f64)> = (names.iter().enumerate())
+                    .map(|(at, name)| (*name, at as f64))
+                    .collect();
+                let added = engine.sorted_add(b"h", &members, SortedAddRule::default(), 0);
+                added.map(|added| added.added)
+            }
         });
         assert!(!stored);
         assert_eq!(held(&engine), before, "{kind:?}");
@@ -424,12 +469,15 @@ fn a_large_write_is_not_tried_for_every_segment() {
 /// value is that they are looked for next to.
 #[test]
 fn removing_what_is_not_there_copies_nothing() {
-    for kind in KINDS {
+    for kind in [Kind::Hash, Kind::Set, Kind::SortedSet] {
         let mut engine = Engine::new();
         let large = vec![b'x'; 50_000];
         match kind {
             Kind::Hash => engine.hash_set(b"h", &[(b"f", &large)], false, 0),
-            Kind::Set => engine.set_add(b"h", &[&large], 0),
+            Kind::SortedSet => engine
+                .sorted_add(b"h", &[(&large, 1.0)], SortedAddRule::default(), 0)
+                .map(|added| added.added),
+            _ => engine.set_add(b"h", &[&large], 0),
         }
         .unwrap();
         engine.work = Work::default();

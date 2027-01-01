@@ -125,9 +125,10 @@ use std::time::{Duration, Instant};
 
 use io_uring::{IoUring, squeue};
 use shardcoredb_storage::{
-    ApplyError, CleanerStats, CollectionError, CollectionStore, Demand, Element, Engine,
-    EvictionStats, HashSize, KeyExpiry, KeyType, LogStats, Room, SetExpiry, SetOptions, SetOutcome,
-    SetSize, SetStore, ShardStore, SnapshotProgress, StoreError, Sweep, WrongType,
+    ApplyError, CleanerStats, CollectionError, CollectionStore, Demand, Element, End, Engine,
+    EvictionStats, HashSize, KeyExpiry, KeyType, ListSize, ListStore, LogStats, Room, ScoreBound,
+    SetExpiry, SetOptions, SetOutcome, SetSize, SetStore, ShardStore, SnapshotProgress,
+    SortedAddRule, SortedAdded, SortedSetSize, SortedSetStore, StoreError, Sweep, WrongType,
 };
 
 use crate::dispatch::{FinishedSave, SHARD_LAYOUT, ServerStore, ShardOutcome};
@@ -1443,6 +1444,138 @@ impl CollectionStore for Shard {
     }
 }
 
+/// The most elements that are taken off a list between two looks at the buffer
+/// of the snapshot in progress. Each can bring a part of the list into it.
+const POPPED_AT_ONCE: usize = 64;
+
+impl ListStore for Shard {
+    fn list_push(
+        &mut self,
+        key: &[u8],
+        end: End,
+        elements: &[&[u8]],
+        now_ms: u64,
+    ) -> Result<usize, CollectionError> {
+        self.write_collection(now_ms, |engine| {
+            engine.list_push(key, end, elements, now_ms)
+        })
+    }
+
+    fn list_pop(
+        &mut self,
+        key: &[u8],
+        end: End,
+        count: usize,
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>),
+    ) -> Result<usize, WrongType> {
+        self.relieve();
+        if !self.engine.snapshot_active() {
+            return self.engine.list_pop(key, end, count, now_ms, visit);
+        }
+        let mut popped = 0;
+        loop {
+            self.relieve();
+            let some = (count - popped).min(POPPED_AT_ONCE);
+            let taken = self.engine.list_pop(key, end, some, now_ms, visit)?;
+            popped += taken;
+            if taken < some || popped == count {
+                return Ok(popped);
+            }
+        }
+    }
+
+    fn list_size(&mut self, key: &[u8], now_ms: u64) -> Result<ListSize, WrongType> {
+        self.relieve();
+        self.engine.list_size(key, now_ms)
+    }
+
+    fn list_range(
+        &mut self,
+        key: &[u8],
+        from: usize,
+        count: usize,
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>) -> ControlFlow<()>,
+    ) -> Result<(), WrongType> {
+        self.relieve();
+        self.engine.list_range(key, from, count, now_ms, visit)
+    }
+}
+
+impl SortedSetStore for Shard {
+    fn sorted_add(
+        &mut self,
+        key: &[u8],
+        members: &[(&[u8], f64)],
+        rule: SortedAddRule,
+        now_ms: u64,
+    ) -> Result<SortedAdded, CollectionError> {
+        self.write_collection(now_ms, |engine| {
+            engine.sorted_add(key, members, rule, now_ms)
+        })
+    }
+
+    fn sorted_remove(
+        &mut self,
+        key: &[u8],
+        members: &[&[u8]],
+        now_ms: u64,
+    ) -> Result<usize, WrongType> {
+        self.remove_entries(members, |engine, members| {
+            engine.sorted_remove(key, members, now_ms)
+        })
+    }
+
+    fn sorted_score(
+        &mut self,
+        key: &[u8],
+        member: &[u8],
+        now_ms: u64,
+    ) -> Result<Option<f64>, WrongType> {
+        self.relieve();
+        self.engine.sorted_score(key, member, now_ms)
+    }
+
+    fn sorted_rank(
+        &mut self,
+        key: &[u8],
+        member: &[u8],
+        now_ms: u64,
+    ) -> Result<Option<(usize, f64)>, WrongType> {
+        self.relieve();
+        self.engine.sorted_rank(key, member, now_ms)
+    }
+
+    fn sorted_before(
+        &mut self,
+        key: &[u8],
+        bound: ScoreBound,
+        now_ms: u64,
+    ) -> Result<usize, WrongType> {
+        self.relieve();
+        self.engine.sorted_before(key, bound, now_ms)
+    }
+
+    fn sorted_size(&mut self, key: &[u8], now_ms: u64) -> Result<SortedSetSize, WrongType> {
+        self.relieve();
+        self.engine.sorted_size(key, now_ms)
+    }
+
+    fn sorted_range(
+        &mut self,
+        key: &[u8],
+        from_and_count: (usize, usize),
+        reversed: bool,
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>, f64) -> ControlFlow<()>,
+    ) -> Result<(), WrongType> {
+        self.relieve();
+        self.engine
+            .sorted_range(key, from_and_count, reversed, now_ms, visit)
+    }
+}
+
 impl SetStore for Shard {
     fn set_add(
         &mut self,
@@ -1622,6 +1755,27 @@ impl ServerStore for Shard {
 
     fn set_changes_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
         self.engine.set_changes_need(key, members, now_ms)
+    }
+
+    fn list_push_need(&self, key: &[u8], end: End, elements: &[&[u8]], now_ms: u64) -> usize {
+        self.engine.list_push_need(key, end, elements, now_ms)
+    }
+
+    fn list_changes_need(&self, key: &[u8], elements: &[&[u8]], now_ms: u64) -> usize {
+        self.engine.list_changes_need(key, elements, now_ms)
+    }
+
+    fn sorted_add_need(&self, key: &[u8], members: &[(&[u8], Option<f64>)], now_ms: u64) -> usize {
+        self.engine.sorted_add_need(key, members, now_ms)
+    }
+
+    fn sorted_changes_need(
+        &self,
+        key: &[u8],
+        members: &[(&[u8], Option<f64>)],
+        now_ms: u64,
+    ) -> usize {
+        self.engine.sorted_changes_need(key, members, now_ms)
     }
 
     fn begin_snapshot(&mut self, generation: u64, now_ms: u64) {

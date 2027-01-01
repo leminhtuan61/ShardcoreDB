@@ -683,7 +683,7 @@ server without `--peers`, and each shard's part goes through that shard's log on
 | `DBSIZE` | **Ordered.** A read of every shard: answered after the writes each shard took before it, those earlier on the same connection among them. The shards are not read at one instant | Refused with `-READONLY` or `-TRYAGAIN`, like `GET` |
 | `INFO` sections `memory`, `persistence`, `stats`, `keyspace`, and `INFO` without arguments | Ordered like `DBSIZE` | **Diagnostics, from local data**: what this node holds, which can be behind the leader. Not a read of the cluster |
 | `DEBUG KEYS` | Ordered, for the shard of the connection's thread | Diagnostics, from local data |
-| `INFO` sections `server`, `clients`, `replication`; `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `COMMAND`, `CLIENT` | Answered at once: they read no store | The same |
+| `INFO` sections `server`, `clients`, `replication`; `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `DEBUG CONNECTIONS`, `COMMAND`, `CLIENT` | Answered at once: they read no store | The same |
 | `BGSAVE`, `SAVE` | Ask every shard **of that node** for a snapshot; they change no data | The same |
 
 ```text
@@ -894,6 +894,15 @@ loop during which a shard wrote a snapshot or one travelled, `snapshot_longest_i
 (the longest by the clock), `snapshot_longest_iteration_cpu_usec` (the processor time the
 thread used in that iteration: far less than the first means the thread was kept off the
 processor) and `snapshot_longest_work_usec` (the most processor time any such iteration used).
+
+A snapshot names the members of the cluster. A node that joins, or that came back without
+its disk, can hold a part of the log before it has reached the entry that names them. Until
+it has, its shards take no snapshot, however long their logs get; they take one as soon as
+they have the members, without waiting for another write. `SAVE` on such a node is answered
+with the error `ERR the snapshot could not be written; see the server's error output`, and
+`BGSAVE` with `Background saving started`, after which the shards without members save
+nothing; for both, each of these shards says so on the error output. Ask again once the
+node has caught up.
 
 A node that was down gets what it missed from the leader's log, up to a megabyte per
 message. Until the node has answered the first of them the leader does not know where the
@@ -1455,9 +1464,9 @@ Limits:
 - **Linux only, feature `replication`, off by default.**
 - **One node is added, promoted or removed at a time**, by hand
   ([above](#changing-the-members)).
-- **Strings only.** The commands on [hashes and sets](commands.md#collections) and `TYPE` are
+- **Strings only.** The commands on [collections](commands.md#collections) (hashes, sets, lists and sorted sets) and `TYPE` are
   answered with an error on every node, before anything reaches a log. A node refuses a
-  snapshot file that holds a hash or a set, with an error that says so.
+  snapshot file that holds a collection, with an error that says so.
 - **Hot keys are off** with `--peers`.
 - **A request longer than 4,128,768 bytes (about 3.9 MiB) is refused**, since a log entry
   has to fit into a message to another node:

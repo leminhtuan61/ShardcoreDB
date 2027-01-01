@@ -1,7 +1,8 @@
 //! The commands on collections, so far hashes (`HSET`, `HSETNX`, `HGET`,
 //! `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`,
-//! `HSTRLEN` and `HINCRBY`) and sets (`SADD`, `SREM`, `SISMEMBER`, `SCARD`
-//! and `SMEMBERS`); and `TYPE`.
+//! `HSTRLEN` and `HINCRBY`), sets (`SADD`, `SREM`, `SISMEMBER`, `SCARD`
+//! and `SMEMBERS`), lists (`LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`,
+//! `LLEN` and `LINDEX`) and sorted sets, which are in [`sorted`]; and `TYPE`.
 //!
 //! Each of them has one key, so each is executed as a whole by the shard
 //! that owns it, like the commands in [`command`](crate::command), from
@@ -9,18 +10,22 @@
 //! errors are those of Redis in RESP2. Where they differ:
 //!
 //! * `HSET` stores all of its fields or, if there is no memory for all of
-//!   them, none; and so does `SADD` with its members.
+//!   them, none; and so do `SADD`, `LPUSH`, `RPUSH` and `ZADD` with what
+//!   they add.
 //! * A reply that alone exceeds the hard limit of the output buffer is an
 //!   error instead ([`Engine::set_reply_limit`]): it would cost the client
 //!   its connection, and the server the work and the memory of building it.
+//!   `LPOP` and `RPOP` then take nothing.
 //!
 //! A server that replicates its shards (`--peers`) refuses these commands
 //! ([`CollectionCommand::refuse`]).
 
+mod sorted;
+
 use std::ops::ControlFlow;
 
 use shardcoredb_resp::{Request, encode};
-use shardcoredb_storage::{CollectionError, Element, ElementBuffer, KeyType};
+use shardcoredb_storage::{CollectionError, Element, ElementBuffer, End, KeyType};
 
 use crate::command::{Engine, NOT_AN_INTEGER, parse_i64, store_error};
 use crate::dispatch::ServerStore;
@@ -49,11 +54,25 @@ pub(crate) enum CollectionCommand {
     Sismember,
     Scard,
     Smembers,
+    Lpush,
+    Rpush,
+    Lpop,
+    Rpop,
+    Lrange,
+    Llen,
+    Lindex,
+    Zadd,
+    Zincrby,
+    Zrem,
+    Zscore,
+    Zrank,
+    Zcard,
+    Zrange,
 }
 
 impl CollectionCommand {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 18] = [
+    pub(crate) const ALL: [Self; 32] = [
         Self::Type,
         Self::Hset,
         Self::Hsetnx,
@@ -72,6 +91,20 @@ impl CollectionCommand {
         Self::Sismember,
         Self::Scard,
         Self::Smembers,
+        Self::Lpush,
+        Self::Rpush,
+        Self::Lpop,
+        Self::Rpop,
+        Self::Lrange,
+        Self::Llen,
+        Self::Lindex,
+        Self::Zadd,
+        Self::Zincrby,
+        Self::Zrem,
+        Self::Zscore,
+        Self::Zrank,
+        Self::Zcard,
+        Self::Zrange,
     ];
 
     /// Looks a command up by its name in upper case.
@@ -95,6 +128,20 @@ impl CollectionCommand {
             b"SISMEMBER" => Self::Sismember,
             b"SCARD" => Self::Scard,
             b"SMEMBERS" => Self::Smembers,
+            b"LPUSH" => Self::Lpush,
+            b"RPUSH" => Self::Rpush,
+            b"LPOP" => Self::Lpop,
+            b"RPOP" => Self::Rpop,
+            b"LRANGE" => Self::Lrange,
+            b"LLEN" => Self::Llen,
+            b"LINDEX" => Self::Lindex,
+            b"ZADD" => Self::Zadd,
+            b"ZINCRBY" => Self::Zincrby,
+            b"ZREM" => Self::Zrem,
+            b"ZSCORE" => Self::Zscore,
+            b"ZRANK" => Self::Zrank,
+            b"ZCARD" => Self::Zcard,
+            b"ZRANGE" => Self::Zrange,
             _ => return None,
         })
     }
@@ -120,13 +167,39 @@ impl CollectionCommand {
             Self::Sismember => "sismember",
             Self::Scard => "scard",
             Self::Smembers => "smembers",
+            Self::Lpush => "lpush",
+            Self::Rpush => "rpush",
+            Self::Lpop => "lpop",
+            Self::Rpop => "rpop",
+            Self::Lrange => "lrange",
+            Self::Llen => "llen",
+            Self::Lindex => "lindex",
+            Self::Zadd => "zadd",
+            Self::Zincrby => "zincrby",
+            Self::Zrem => "zrem",
+            Self::Zscore => "zscore",
+            Self::Zrank => "zrank",
+            Self::Zcard => "zcard",
+            Self::Zrange => "zrange",
         }
     }
 
     pub(crate) fn is_read(self) -> bool {
         !matches!(
             self,
-            Self::Hset | Self::Hsetnx | Self::Hdel | Self::Hincrby | Self::Sadd | Self::Srem
+            Self::Hset
+                | Self::Hsetnx
+                | Self::Hdel
+                | Self::Hincrby
+                | Self::Sadd
+                | Self::Srem
+                | Self::Lpush
+                | Self::Rpush
+                | Self::Lpop
+                | Self::Rpop
+                | Self::Zadd
+                | Self::Zincrby
+                | Self::Zrem
         )
     }
 
@@ -135,10 +208,21 @@ impl CollectionCommand {
     pub(crate) fn arity_ok(self, args: usize) -> bool {
         match self {
             Self::Type | Self::Hgetall | Self::Hlen | Self::Hkeys | Self::Hvals => args == 2,
-            Self::Scard | Self::Smembers => args == 2,
+            Self::Scard | Self::Smembers | Self::Llen => args == 2,
             Self::Hget | Self::Hexists | Self::Hstrlen | Self::Sismember => args == 3,
-            Self::Hsetnx | Self::Hincrby => args == 4,
+            Self::Lindex => args == 3,
+            // With a count or without one.
+            Self::Lpop | Self::Rpop => args == 2 || args == 3,
+            Self::Hsetnx | Self::Hincrby | Self::Lrange => args == 4,
             Self::Hmget | Self::Hdel | Self::Sadd | Self::Srem => args >= 3,
+            Self::Lpush | Self::Rpush | Self::Zrem => args >= 3,
+            Self::Zcard => args == 2,
+            Self::Zscore => args == 3,
+            // With the score or without it.
+            Self::Zrank => args == 3 || args == 4,
+            Self::Zincrby => args == 4,
+            // And options.
+            Self::Zadd | Self::Zrange => args >= 4,
             // The key, and pairs of field and value.
             Self::Hset => args >= 4 && args.is_multiple_of(2),
         }
@@ -171,7 +255,18 @@ impl CollectionCommand {
                     store.set_add_need(arg(1), members, now_ms)
                 })
             }
-            // Removing fields or members takes nothing.
+            Self::Lpush | Self::Rpush => {
+                let elements = (2..request.len()).map(arg);
+                with_slice(elements, Default::default(), |elements| {
+                    store.list_push_need(arg(1), self.end(), elements, now_ms)
+                })
+            }
+            Self::Zadd | Self::Zincrby => {
+                with_slice(self.scored(request), Default::default(), |members| {
+                    store.sorted_add_need(arg(1), members, now_ms)
+                })
+            }
+            // Removing fields, members or elements takes nothing.
             _ => 0,
         }
     }
@@ -197,6 +292,29 @@ impl CollectionCommand {
     pub(crate) fn added<'a>(self, request: Request<'_, 'a>) -> impl Iterator<Item = &'a [u8]> {
         let members = if self == Self::Sadd { usize::MAX } else { 0 };
         request.args().skip(2).take(members)
+    }
+
+    /// The elements the command adds to a list, if it is one that adds any,
+    /// each with the end it is added at.
+    pub(crate) fn pushed<'a>(
+        self,
+        request: Request<'_, 'a>,
+    ) -> impl Iterator<Item = (End, &'a [u8])> {
+        let pushes = matches!(self, Self::Lpush | Self::Rpush);
+        let elements = if pushes { usize::MAX } else { 0 };
+        request
+            .args()
+            .skip(2)
+            .take(elements)
+            .map(move |element| (self.end(), element))
+    }
+
+    /// The end of the list a command works on.
+    fn end(self) -> End {
+        match self {
+            Self::Lpush | Self::Lpop => End::Front,
+            _ => End::Back,
+        }
     }
 
     /// The reply on a server that replicates its shards: neither its log
@@ -250,6 +368,25 @@ fn bulk(out: &mut Vec<u8>, element: Element<'_>) {
 /// The least a bulk string takes on top of its bytes: `$0\r\n\r\n`.
 const BULK_OVERHEAD: usize = 6;
 
+/// The most it can take: 20 digits say how long it is.
+const BULK_MOST: usize = BULK_OVERHEAD + 19;
+
+/// The elements from `start` to `stop` of a list of `len`, both included and
+/// counted from the end if they are negative: the first, and how many.
+fn range_of(start: i64, stop: i64, len: usize) -> (usize, usize) {
+    // (Longer lists than this there are not.)
+    let signed = len as i64;
+    let from_start = |index: i64| match index < 0 {
+        true => index.saturating_add(signed),
+        false => index,
+    };
+    let (start, stop) = (from_start(start).max(0), from_start(stop).min(signed - 1));
+    if start > stop {
+        return (0, 0);
+    }
+    (start as usize, (stop - start + 1) as usize)
+}
+
 /// Which parts of the fields of a hash a reply lists.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Listed {
@@ -284,6 +421,8 @@ impl<S: ServerStore> Engine<S> {
                     Some(KeyType::String) => "string",
                     Some(KeyType::Hash) => "hash",
                     Some(KeyType::Set) => "set",
+                    Some(KeyType::List) => "list",
+                    Some(KeyType::SortedSet) => "zset",
                 };
                 encode::simple_string(out, name);
             }
@@ -383,6 +522,46 @@ impl<S: ServerStore> Engine<S> {
                 Err(_) => encode::error(out, WRONG_TYPE),
             },
             CollectionCommand::Smembers => self.smembers(key, out),
+            CollectionCommand::Lpush | CollectionCommand::Rpush => {
+                let elements = (2..request.len()).map(arg);
+                let store = &mut self.store;
+                let answer = with_slice(elements, Default::default(), |elements| {
+                    store.list_push(key, command.end(), elements, now_ms)
+                });
+                match answer {
+                    Ok(len) => encode::integer(out, len as i64),
+                    Err(error) => collection_error(out, error),
+                }
+            }
+            CollectionCommand::Lpop | CollectionCommand::Rpop if request.len() == 2 => {
+                let answer = self
+                    .store
+                    .list_pop(key, command.end(), 1, now_ms, &mut |element| {
+                        bulk(out, element);
+                    });
+                match answer {
+                    Ok(0) => encode::null(out),
+                    Ok(_) => {}
+                    Err(_) => encode::error(out, WRONG_TYPE),
+                }
+            }
+            CollectionCommand::Lpop | CollectionCommand::Rpop => {
+                self.pop_many(key, command.end(), arg(2), out);
+            }
+            CollectionCommand::Lrange => self.lrange(key, arg(2), arg(3), out),
+            CollectionCommand::Llen => match self.store.list_size(key, now_ms) {
+                Ok(size) => encode::integer(out, size.elements as i64),
+                Err(_) => encode::error(out, WRONG_TYPE),
+            },
+            CollectionCommand::Lindex => self.lindex(key, arg(2), out),
+            CollectionCommand::Zadd | CollectionCommand::Zincrby => {
+                self.zadd(command, request, out);
+            }
+            CollectionCommand::Zrem => self.zrem(request, out),
+            CollectionCommand::Zscore => self.zscore(key, arg(2), out),
+            CollectionCommand::Zrank => self.zrank(request, out),
+            CollectionCommand::Zcard => self.zcard(key, out),
+            CollectionCommand::Zrange => self.zrange(request, out),
         }
     }
 
@@ -458,6 +637,109 @@ impl<S: ServerStore> Engine<S> {
         if out.len() - start > limit {
             self.too_long(start, out);
         }
+    }
+
+    /// `LPOP key count` and `RPOP key count`.
+    fn pop_many(&mut self, key: &[u8], end: End, count: &[u8], out: &mut Vec<u8>) {
+        let count = match parse_i64(count).map(usize::try_from) {
+            Some(Ok(count)) => count,
+            _ => return encode::error(out, "ERR value is out of range, must be positive"),
+        };
+        let (limit, now_ms) = (self.limit(), self.now_ms);
+        let size = match self.store.list_size(key, now_ms) {
+            Ok(size) => size,
+            Err(_) => return encode::error(out, WRONG_TYPE),
+        };
+        if size.elements == 0 {
+            return encode::null_array(out);
+        }
+        let count = count.min(size.elements);
+        // What is taken cannot be put back: the reply has to be known to
+        // fit. It is only measured if the list is so long that it may not.
+        if size.bytes + BULK_MOST * (count + 1) > limit {
+            let from = match end {
+                End::Front => 0,
+                End::Back => size.elements - count,
+            };
+            let mut header = Vec::new();
+            encode::array_header(&mut header, count);
+            let mut len = header.len();
+            // It is a list: the size has just been asked for.
+            let _ = self
+                .store
+                .list_range(key, from, count, now_ms, &mut |element| {
+                    let text = element.text_len();
+                    let digits = text.checked_ilog10().unwrap_or(0) as usize;
+                    len += text + digits + BULK_OVERHEAD;
+                    within(len, limit)
+                });
+            if len > limit {
+                return self.too_long(out.len(), out);
+            }
+        }
+        encode::array_header(out, count);
+        let _ = self
+            .store
+            .list_pop(key, end, count, now_ms, &mut |element| {
+                bulk(out, element);
+            });
+    }
+
+    /// `LRANGE key start stop`.
+    fn lrange(&mut self, key: &[u8], start: &[u8], stop: &[u8], out: &mut Vec<u8>) {
+        let (Some(first), Some(last)) = (parse_i64(start), parse_i64(stop)) else {
+            return encode::error(out, NOT_AN_INTEGER);
+        };
+        let start = out.len();
+        let (limit, now_ms) = (self.limit(), self.now_ms);
+        let size = match self.store.list_size(key, now_ms) {
+            Ok(size) => size,
+            Err(_) => return encode::error(out, WRONG_TYPE),
+        };
+        let (from, count) = range_of(first, last, size.elements);
+        // How long the elements are is known of the whole list only.
+        let bytes = if count == size.elements {
+            size.bytes
+        } else {
+            0
+        };
+        if !self.begin_list(count, bytes, out) {
+            return;
+        }
+        // It is a list or nothing: the size has just been asked for.
+        let _ = self
+            .store
+            .list_range(key, from, count, now_ms, &mut |element| {
+                bulk(out, element);
+                within(out.len() - start, limit)
+            });
+        if out.len() - start > limit {
+            self.too_long(start, out);
+        }
+    }
+
+    /// `LINDEX key index`.
+    fn lindex(&mut self, key: &[u8], index: &[u8], out: &mut Vec<u8>) {
+        let now_ms = self.now_ms;
+        let len = match self.store.list_size(key, now_ms) {
+            Ok(size) => size.elements,
+            Err(_) => return encode::error(out, WRONG_TYPE),
+        };
+        // As in Redis the key is looked at before the index.
+        if len == 0 {
+            return encode::null(out);
+        }
+        let Some(index) = parse_i64(index) else {
+            return encode::error(out, NOT_AN_INTEGER);
+        };
+        let (from, count) = range_of(index, index, len);
+        if count == 0 {
+            return encode::null(out);
+        }
+        let _ = self.store.list_range(key, from, 1, now_ms, &mut |element| {
+            bulk(out, element);
+            ControlFlow::Continue(())
+        });
     }
 
     /// Begins a reply of `elements` strings of `bytes` bytes in all, or
@@ -565,14 +847,14 @@ mod tests {
 
     /// Runs one command, given as words, on both stores: the model, and the
     /// storage engine, whose replies must be the same but for the order of
-    /// the fields. Returns the reply of the first.
-    struct Both {
-        model: Engine<HashMapStore>,
-        real: Engine<shardcoredb_storage::Engine>,
+    /// fields and members. Returns the reply of the first.
+    pub(super) struct Both {
+        pub(super) model: Engine<HashMapStore>,
+        pub(super) real: Engine<shardcoredb_storage::Engine>,
     }
 
     impl Both {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let mut both = Self {
                 model: Engine::new(HashMapStore::new()),
                 real: Engine::new(shardcoredb_storage::Engine::new()),
@@ -586,7 +868,7 @@ mod tests {
             self.real.set_now_ms(now_ms);
         }
 
-        fn run(&mut self, command: &str) -> String {
+        pub(super) fn run(&mut self, command: &str) -> String {
             let argv: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
             let model = run(&mut self.model, &argv);
             let real = run(&mut self.real, &argv);
@@ -595,7 +877,11 @@ mod tests {
                 lines.sort();
                 lines
             };
-            assert_eq!(sorted(&model), sorted(&real), "{command}");
+            // The commands on lists and on sorted sets answer in an order.
+            match command.as_bytes()[0].to_ascii_uppercase() {
+                b'L' | b'R' | b'Z' => assert_eq!(model, real, "{command}"),
+                _ => assert_eq!(sorted(&model), sorted(&real), "{command}"),
+            }
             model
         }
     }
@@ -612,7 +898,8 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
-    const WRONG: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    pub(super) const WRONG: &str =
+        "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
     #[test]
     fn fields_are_set_read_and_removed() {
@@ -717,12 +1004,144 @@ mod tests {
     }
 
     #[test]
+    fn elements_are_pushed_read_and_popped() {
+        let mut e = Both::new();
+        assert_eq!(e.run("RPUSH l c d"), ":2\r\n");
+        assert_eq!(e.run("lpush l b a"), ":4\r\n");
+        assert_eq!(e.run("RPUSH l 5"), ":5\r\n");
+        assert_eq!(e.run("TYPE l"), "+list\r\n");
+        assert_eq!(e.run("LLEN l"), ":5\r\n");
+        assert_eq!(e.run("LLEN none"), ":0\r\n");
+        let list = |elements: &str| {
+            let elements: Vec<&str> = elements.split(' ').filter(|e| !e.is_empty()).collect();
+            let mut reply = format!("*{}\r\n", elements.len());
+            for element in elements {
+                reply += &format!("${}\r\n{element}\r\n", element.len());
+            }
+            reply
+        };
+        for (range, elements) in [
+            ("0 -1", "a b c d 5"),
+            ("0 0", "a"),
+            ("1 2", "b c"),
+            ("-2 -1", "d 5"),
+            ("-100 100", "a b c d 5"),
+            ("-100 -5", "a"),
+            ("-100 -6", ""),
+            ("3 2", ""),
+            ("5 9", ""),
+            ("4 9", "5"),
+            ("-9223372036854775808 9223372036854775807", "a b c d 5"),
+            ("9223372036854775807 -9223372036854775808", ""),
+        ] {
+            assert_eq!(
+                e.run(&format!("LRANGE l {range}")),
+                list(elements),
+                "{range}"
+            );
+        }
+        assert_eq!(e.run("LRANGE none 0 -1"), "*0\r\n");
+        for (index, element) in [("0", "a"), ("4", "5"), ("-1", "5"), ("-5", "a")] {
+            let reply = format!("$1\r\n{element}\r\n");
+            assert_eq!(e.run(&format!("LINDEX l {index}")), reply);
+        }
+        for command in [
+            "LINDEX l 5",
+            "LINDEX l -6",
+            "LINDEX l -9223372036854775808",
+            "LINDEX none 0",
+            "LINDEX none x",
+            "LPOP none",
+            "RPOP none",
+        ] {
+            assert_eq!(e.run(command), "$-1\r\n", "{command}");
+        }
+        let not_an_integer = "-ERR value is not an integer or out of range\r\n";
+        for command in ["LINDEX l x", "LRANGE l 0 x", "LRANGE none x 0"] {
+            assert_eq!(e.run(command), not_an_integer, "{command}");
+        }
+
+        assert_eq!(e.run("PEXPIRE l 100"), ":1\r\n");
+        assert_eq!(e.run("LPOP l"), "$1\r\na\r\n");
+        assert_eq!(e.run("RPOP l"), "$1\r\n5\r\n");
+        assert_eq!(e.run("LPOP l 0"), "*0\r\n");
+        assert_eq!(e.run("LPOP none 0"), "*-1\r\n");
+        assert_eq!(e.run("RPOP none 2"), "*-1\r\n");
+        for count in ["-1", "x", "9223372036854775808"] {
+            for key in ["l", "none"] {
+                assert_eq!(
+                    e.run(&format!("LPOP {key} {count}")),
+                    "-ERR value is out of range, must be positive\r\n"
+                );
+            }
+        }
+        // From the end inwards.
+        assert_eq!(e.run("RPOP l 2"), list("d c"));
+        // Changes of the elements leave the deadline alone.
+        assert_eq!(e.run("PTTL l"), ":100\r\n");
+        assert_eq!(e.run("RPUSH l x"), ":2\r\n");
+        // The last element takes the key with it.
+        assert_eq!(e.run("LPOP l 7"), list("b x"));
+        assert_eq!(e.run("EXISTS l"), ":0\r\n");
+        e.run("RPUSH l a");
+        e.run("PEXPIRE l 100");
+        e.at(NOW + 101);
+        assert_eq!(e.run("LRANGE l 0 -1"), "*0\r\n");
+        assert_eq!(e.run("TYPE l"), "+none\r\n");
+    }
+
+    /// `LPOP` with a count takes what it can answer with or nothing.
+    #[test]
+    fn a_pop_whose_reply_is_too_long_takes_nothing() {
+        for name in [&b"LPOP"[..], b"RPOP"] {
+            let mut e = Engine::new(shardcoredb_storage::Engine::new());
+            e.set_now_ms(NOW);
+            let fill = |e: &mut Engine<shardcoredb_storage::Engine>| {
+                run(e, &[b"DEL", b"l"]);
+                for i in 0..300 {
+                    let element = vec![b'x'; i % 120];
+                    run(e, &[b"RPUSH", b"l", &element]);
+                }
+            };
+            fill(&mut e);
+            let whole = run(&mut e, &[name, b"l", b"200"]);
+            for limit in [1, whole.len() / 2, whole.len() - 1] {
+                e.set_reply_limit(0);
+                fill(&mut e);
+                e.set_reply_limit(limit);
+                let reply = run(&mut e, &[name, b"l", b"200"]);
+                assert!(reply.starts_with("-ERR the reply is longer"), "{reply}");
+                assert_eq!(run(&mut e, &[b"LLEN", b"l"]), ":300\r\n");
+            }
+            e.set_reply_limit(whole.len());
+            assert_eq!(run(&mut e, &[name, b"l", b"200"]), whole);
+            assert_eq!(run(&mut e, &[b"LLEN", b"l"]), ":100\r\n");
+        }
+    }
+
+    #[test]
     fn a_key_of_the_other_type_is_refused() {
         let mut e = Both::new();
         e.run("SET s 1");
         e.run("HSET h f 1");
         e.run("SADD m f");
+        e.run("RPUSH l f");
         for command in [
+            "LPUSH s f",
+            "RPUSH h f",
+            "LPOP m",
+            "RPOP h 2",
+            "LPOP s 0",
+            "LRANGE m 0 -1",
+            "LLEN s",
+            "LINDEX h 0",
+            "LINDEX h x",
+            "HSET l f v",
+            "HGET l f",
+            "SADD l f",
+            "SMEMBERS l",
+            "GET l",
+            "INCR l",
             "SADD s f",
             "SADD h f",
             "SREM h f",
@@ -819,6 +1238,17 @@ mod tests {
             "SCARD",
             "SCARD s a",
             "SMEMBERS s a",
+            "LPUSH l",
+            "RPUSH l",
+            "LPOP",
+            "LPOP l 1 2",
+            "RPOP l 1 2",
+            "LRANGE l 0",
+            "LRANGE l 0 1 2",
+            "LLEN",
+            "LLEN l 1",
+            "LINDEX l",
+            "LINDEX l 0 1",
         ] {
             let name = command.split(' ').next().unwrap().to_lowercase();
             assert_eq!(
@@ -850,9 +1280,12 @@ mod tests {
                 ":1\r\n"
             );
             run(&mut e, &[b"SADD", b"s", field.as_bytes()]);
+            run(&mut e, &[b"RPUSH", b"l", field.as_bytes()]);
         }
         for argv in [
-            &[&b"SMEMBERS"[..], b"s"][..],
+            &[&b"LRANGE"[..], b"l", b"0", b"-1"][..],
+            &[b"LRANGE", b"l", b"7", b"300"],
+            &[b"SMEMBERS", b"s"],
             &[b"HGETALL", b"h"],
             &[b"HKEYS", b"h"],
             &[b"HVALS", b"h"],

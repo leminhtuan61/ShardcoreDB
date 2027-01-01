@@ -203,8 +203,20 @@ func TestClusterNodes(t *testing.T) {
 	if err := nodes[2].Pause(); err != nil {
 		t.Fatal(err)
 	}
-	if answers(nodes[2]) || !answers(nodes[0]) || !answers(nodes[1]) {
-		t.Fatal("after the pause of node 3: it answers, or another node does not")
+	// The signal only asks the process to stop: a thread that runs on
+	// another core can answer for a moment longer.
+	for deadline := time.Now().Add(10 * time.Second); answers(nodes[2]); {
+		if time.Now().After(deadline) {
+			t.Fatal("node 3 still answers after its pause")
+		}
+	}
+	if answers(nodes[2]) {
+		t.Fatal("node 3 was silent after its pause and answers again")
+	}
+	for _, node := range nodes[:2] {
+		if err := ping(node.Addr(), 5*time.Second); err != nil {
+			t.Fatalf("node %d does not answer while node 3 is paused: %v", node.ID(), err)
+		}
 	}
 	if err := nodes[2].Resume(); err != nil {
 		t.Fatal(err)

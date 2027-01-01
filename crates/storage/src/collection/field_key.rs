@@ -22,6 +22,9 @@ pub(crate) struct FieldKey(u64, u64);
 pub(crate) const FIELD_KEY_LEN: usize = 16;
 
 impl FieldKey {
+    /// That of a list, whose elements are not looked for by a hash.
+    pub(super) const NONE: Self = Self(0, 0);
+
     /// One that cannot be guessed.
     pub(super) fn random() -> Self {
         // The standard library draws the numbers this hash is keyed with.
@@ -83,12 +86,6 @@ fn round(state: &mut [u64; 4]) {
 }
 
 #[cfg(test)]
-impl FieldKey {
-    /// The same in every run, for tests that can be repeated.
-    pub(super) const ZERO: Self = Self(0, 0);
-}
-
-#[cfg(test)]
 mod tests {
     use std::hash::{DefaultHasher, Hasher};
 
@@ -101,7 +98,7 @@ mod tests {
         for len in 0..text.len() {
             let mut theirs = DefaultHasher::new();
             theirs.write(&text[..len]);
-            assert_eq!(FieldKey::ZERO.hash(&text[..len]), theirs.finish(), "{len}");
+            assert_eq!(FieldKey::NONE.hash(&text[..len]), theirs.finish(), "{len}");
         }
     }
 

@@ -15,8 +15,8 @@ use shardcoredb::info::ServerState;
 use shardcoredb::replies::ReplyQueue;
 use shardcoredb_resp::{Parsed, Parser};
 use shardcoredb_storage::{
-    CollectionStore, Engine, KeyExpiry, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError,
-    Sweep,
+    CollectionStore, End, Engine, KeyExpiry, SetExpiry, SetOptions, SetOutcome, ShardStore,
+    StoreError, Sweep,
 };
 
 /// An engine whose writes of strings have the cleaner make room, as those of
@@ -108,6 +108,14 @@ impl ServerStore for Store {
 
     fn set_add_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
         self.0.set_add_need(key, members, now_ms)
+    }
+
+    fn list_push_need(&self, key: &[u8], end: End, elements: &[&[u8]], now_ms: u64) -> usize {
+        self.0.list_push_need(key, end, elements, now_ms)
+    }
+
+    fn sorted_add_need(&self, key: &[u8], members: &[(&[u8], Option<f64>)], now_ms: u64) -> usize {
+        self.0.sorted_add_need(key, members, now_ms)
     }
 }
 
@@ -227,7 +235,7 @@ fn commands_on_hashes_wait_for_a_key_that_is_held() {
 /// and is stored.
 #[test]
 fn commands_on_hashes_leave_the_memory_that_is_set_aside() {
-    let (mut stored, mut refused, mut most_left) = (0, [0; 4], 0);
+    let (mut stored, mut refused, mut most_left) = (0, [0; 6], 0);
     let seeds = if cfg!(debug_assertions) { 6 } else { 24 };
     for seed in 0..seeds {
         let mut rng = Rng::new(seed);
@@ -237,6 +245,8 @@ fn commands_on_hashes_leave_the_memory_that_is_set_aside() {
         let held: Vec<Vec<u8>> = keys.by_ref().take(40).collect();
         let hashes: Vec<Vec<u8>> = keys.by_ref().take(6).collect();
         let set = keys.next().unwrap();
+        let list = keys.next().unwrap();
+        let sorted = keys.next().unwrap();
         // The shard fills up, but for a part of a megabyte.
         let filling = vec![b'f'; 3_000];
         for key in keys {
@@ -272,7 +282,7 @@ fn commands_on_hashes_leave_the_memory_that_is_set_aside() {
             let hash = &hashes[rng.below(6)];
             let field = format!("field:{i}").into_bytes();
             let value = &values[rng.below(3)][..];
-            let (kind, reply) = match rng.below(11) {
+            let (kind, reply) = match rng.below(13) {
                 0..5 => (0, pair.send(1, &[b"HSET", hash, &field, value])),
                 5 => (1, pair.send(1, &[b"HSETNX", hash, &field, value])),
                 6 => (2, pair.send(1, &[b"HINCRBY", hash, &field, b"7"])),
@@ -289,6 +299,24 @@ fn commands_on_hashes_leave_the_memory_that_is_set_aside() {
                     continue;
                 }
                 9 => (3, pair.send(1, &[b"SADD", &set, &field, value])),
+                10 => {
+                    let name: &[u8] = if i.is_multiple_of(2) {
+                        b"LPUSH"
+                    } else {
+                        b"RPUSH"
+                    };
+                    (4, pair.send(1, &[name, &list, &field, value]))
+                }
+                11 => {
+                    let score = rng.below(1_000).to_string().into_bytes();
+                    let name = if i.is_multiple_of(2) {
+                        &b"ZADD"[..]
+                    } else {
+                        b"ZINCRBY"
+                    };
+                    let member = [&field[..], value].concat();
+                    (5, pair.send(1, &[name, &sorted, &score, &member]))
+                }
                 _ => {
                     let pairs: Vec<Vec<u8>> = (0..20)
                         .map(|n| format!("field:{i}:{n}").into_bytes())
@@ -301,7 +329,8 @@ fn commands_on_hashes_leave_the_memory_that_is_set_aside() {
             if reply.starts_with("-OOM ") {
                 refused[kind] += 1;
             } else {
-                assert!(reply.starts_with(':'), "{reply}");
+                // `ZINCRBY` answers with the score.
+                assert!(reply.starts_with([':', '$']), "{reply}");
                 stored += 1;
             }
         }

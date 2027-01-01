@@ -19,19 +19,24 @@
 //! # Collections
 //!
 //! In the record of a key that holds a string all flags but the first are
-//! zero. For a hash, bits 4 to 6 are 1, for a set they are 3, and there are
-//! three kinds of record:
+//! zero. For a hash, bits 4 to 6 are 1, for a list they are 2, for a set 3,
+//! for a sorted set 4, and there are three kinds of record:
 //!
 //! | Bit 1 | Bit 2 | The value is |
 //! |---|---|---|
-//! | 0 | 0 | all fields of the hash with their values, or all members of the set |
-//! | 1 | 0 | the number of fields or members and the number of parts they follow in, two `u64`, LE, and the 16 bytes the hash of the fields is keyed with |
-//! | 0 | 1 | a *part*: its number, from 0, a `u32`, LE, and those of the fields or members of the key that belong to it. The key has a record of the kind before earlier in the stream |
+//! | 0 | 0 | all fields of the hash with their values, all members of the set, all elements of the list, or all members of the sorted set with their scores |
+//! | 1 | 0 | the number of fields, members or elements and the number of parts they follow in, two `u64`, LE, and the 16 bytes the hash of the fields is keyed with, zeros for a list |
+//! | 0 | 1 | a *part*: its number, from 0, a `u32`, LE, and those of the fields, members or elements of the key that belong to it. The key has a record of the kind before earlier in the stream |
 //!
-//! A part is a chunk of the engine, and is there even if it is empty. Which
-//! part a field belongs to follows from its hash, SipHash-1-3 of its
-//! encoding, and the number of parts (see `collection::table::chunk_of`). The
-//! parts of a key come in any order, and each once.
+//! A part is a chunk of the engine. Those of a hash or a set are there even if
+//! they are empty, and which one a field belongs to follows from its hash,
+//! SipHash-1-3 of its encoding, and the number of parts (see
+//! `collection::table::chunk_of`). Those of a list are numbered in its order.
+//! A sorted set has parts like a hash, with the scores for values, and its
+//! entries once more in parts with the numbers from 2^31 on: in each in the
+//! order of the scores and members, and no two of these overlap in it. Which
+//! comes first is not said by their numbers.
+//! The parts of a key come in any order, and each once.
 //!
 //! They are encoded as in the engine (see the source of
 //! `collection::element`): a tag byte, then the bytes.
@@ -60,12 +65,16 @@ const FLAG_PART: u8 = 1 << 2;
 /// The type of the key: zero for a string.
 const TYPE_MASK: u8 = 7 << 4;
 const TYPE_HASH: u8 = 1 << 4;
+const TYPE_LIST: u8 = 2 << 4;
 const TYPE_SET: u8 = 3 << 4;
+const TYPE_SORTED_SET: u8 = 4 << 4;
 
 fn type_of(kind: Kind) -> u8 {
     match kind {
         Kind::Hash => TYPE_HASH,
+        Kind::List => TYPE_LIST,
         Kind::Set => TYPE_SET,
+        Kind::SortedSet => TYPE_SORTED_SET,
     }
 }
 
@@ -107,8 +116,8 @@ impl Record<'_> {
 pub enum Entry<'a> {
     /// A key that holds a string.
     String(Record<'a>),
-    /// A key that holds a hash or a set, with all its entries: the fields
-    /// with their values, or the members.
+    /// A key that holds a collection, with all its entries: the fields of a
+    /// hash with their values, the members of a set, the elements of a list.
     Packed {
         /// What it is.
         kind: Kind,
@@ -119,7 +128,7 @@ pub enum Entry<'a> {
         /// See [`Record::deadline_ms`].
         deadline_ms: Option<u64>,
     },
-    /// A key that holds a hash or a set whose entries follow in parts.
+    /// A key that holds a collection whose entries follow in parts.
     Split {
         /// What it is.
         kind: Kind,
@@ -130,11 +139,12 @@ pub enum Entry<'a> {
         /// How many parts they come in.
         parts: u64,
         /// What the hash is keyed with that says which part a field is in.
+        /// Zeros for a list.
         field_key: [u8; FIELD_KEY_LEN],
         /// See [`Record::deadline_ms`].
         deadline_ms: Option<u64>,
     },
-    /// Some of the entries of a hash or a set.
+    /// Some of the entries of a collection.
     Part {
         /// What it is a part of.
         kind: Kind,
@@ -270,7 +280,7 @@ fn encode_typed(
     out.extend_from_slice(rest);
 }
 
-/// Appends the record of a key that holds a hash or a set of these encoded
+/// Appends the record of a key that holds a collection of these encoded
 /// entries.
 pub(crate) fn encode_packed(
     out: &mut Vec<u8>,
@@ -282,8 +292,8 @@ pub(crate) fn encode_packed(
     encode_typed(out, type_of(kind), key, (&[], elements), deadline_ms);
 }
 
-/// Appends the record of a key that holds a hash or a set whose entries come
-/// in parts.
+/// Appends the record of a key that holds a collection whose entries come in
+/// parts.
 pub(crate) fn encode_split(
     out: &mut Vec<u8>,
     kind: Kind,
@@ -352,7 +362,9 @@ impl<'a> Records<'a> {
         let collection = match flags & TYPE_MASK {
             0 => None,
             TYPE_HASH => Some(Kind::Hash),
+            TYPE_LIST => Some(Kind::List),
             TYPE_SET => Some(Kind::Set),
+            TYPE_SORTED_SET => Some(Kind::SortedSet),
             _ => return Err(RecordError::UnknownFlags(flags)),
         };
         let is_string = collection.is_none();
@@ -614,6 +626,9 @@ mod tests {
         encode_split(&mut stream, Kind::Set, b"many", (90, 2), field_key, None);
         encode_part(&mut stream, Kind::Set, b"many", 1, members);
         encode_part(&mut stream, Kind::Set, b"many", 0, b"");
+        encode_packed(&mut stream, Kind::List, b"l", members, None);
+        encode_split(&mut stream, Kind::List, b"long", (90, 7), [0; 16], Some(2));
+        encode_part(&mut stream, Kind::List, b"long", 6, members);
         let read: Vec<_> = entries(&stream).map(Result::unwrap).collect();
         assert_eq!(
             read,
@@ -683,6 +698,26 @@ mod tests {
                     number: 0,
                     elements: b""
                 },
+                Entry::Packed {
+                    kind: Kind::List,
+                    key: b"l",
+                    elements: members,
+                    deadline_ms: None
+                },
+                Entry::Split {
+                    kind: Kind::List,
+                    key: b"long",
+                    entries: 90,
+                    parts: 7,
+                    field_key: [0; 16],
+                    deadline_ms: Some(2)
+                },
+                Entry::Part {
+                    kind: Kind::List,
+                    key: b"long",
+                    number: 6,
+                    elements: members
+                },
             ]
         );
         assert_eq!(read[5].key(), b"big");
@@ -704,8 +739,9 @@ mod tests {
             FLAG_PART,
             TYPE_HASH | FLAG_SPLIT | FLAG_PART,
             TYPE_HASH | FLAG_PART | FLAG_DEADLINE,
-            2 << 4,
-            4 << 4,
+            TYPE_LIST | FLAG_SPLIT | FLAG_PART,
+            5 << 4,
+            TYPE_SORTED_SET | FLAG_SPLIT | FLAG_PART,
             TYPE_SET | FLAG_SPLIT | FLAG_PART,
             TYPE_SET | FLAG_PART | FLAG_DEADLINE,
             TYPE_HASH | 1 << 3,
