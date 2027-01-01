@@ -4,9 +4,9 @@
 
 use std::collections::HashMap;
 
-use super::CollectionStore;
 use super::table::Limits;
 use super::tests::{SMALL, TINY, engine as engine_with, more_runs};
+use super::{CollectionStore, SortedAddRule, SortedSetStore};
 use crate::engine::{Config, Engine};
 use crate::snapshot::{self, Entry, Record};
 use crate::snapshot_tests::Rng;
@@ -31,6 +31,8 @@ enum Write {
     Push(Vec<u8>, End, Vec<Vec<u8>>),
     /// So many are taken off.
     Pop(Vec<u8>, End, usize),
+    /// Members, each with a score and whether that is known before.
+    Scores(Vec<u8>, Vec<(Vec<u8>, f64, bool)>),
     /// Fields or members are removed.
     Less(Vec<u8>, Vec<Vec<u8>>),
     Remove(Vec<u8>),
@@ -44,6 +46,7 @@ impl Write {
             | Write::Expiry(key, _)
             | Write::Hash(key, ..)
             | Write::Members(key, _)
+            | Write::Scores(key, _)
             | Write::Push(key, ..)
             | Write::Pop(key, ..)
             | Write::Less(key, _)
@@ -54,6 +57,9 @@ impl Write {
 
 /// Fields with their values, as the store takes them.
 type Pairs<'a> = Vec<(&'a [u8], &'a [u8])>;
+
+/// Members with their scores, if these are known.
+type Scored<'a> = Vec<(&'a [u8], Option<f64>)>;
 
 /// Long enough for every value that is written.
 static VALUE: [u8; 1 << 17] = [b'v'; 1 << 17];
@@ -71,6 +77,7 @@ fn need_of(engine: &Engine, writes: &[Write], now: u64) -> usize {
     let mut commands: HashMap<&[u8], usize> = HashMap::new();
     let mut hashes: HashMap<&[u8], Pairs<'_>> = HashMap::new();
     let mut sets: HashMap<&[u8], Vec<&[u8]>> = HashMap::new();
+    let mut sorted: HashMap<&[u8], Scored<'_>> = HashMap::new();
     let mut lists: HashMap<&[u8], (End, Vec<&[u8]>)> = HashMap::new();
     for write in writes {
         for key in write.keys() {
@@ -110,6 +117,11 @@ fn need_of(engine: &Engine, writes: &[Write], now: u64) -> usize {
                 let list = lists.entry(key).or_insert((*end, Vec::new()));
                 list.1.extend(elements);
             }
+            Write::Scores(key, members) => {
+                let members = (members.iter())
+                    .map(|(member, score, known)| (&member[..], known.then_some(*score)));
+                sorted.entry(key).or_default().extend(members);
+            }
             Write::Pop(..) | Write::Less(..) | Write::Remove(_) => {}
         }
     }
@@ -123,6 +135,12 @@ fn need_of(engine: &Engine, writes: &[Write], now: u64) -> usize {
         need += match commands[key] {
             1 => engine.set_add_need(key, members, now),
             _ => engine.set_changes_need(key, members, now),
+        };
+    }
+    for (key, members) in &sorted {
+        need += match commands[key] {
+            1 => engine.sorted_add_need(key, members, now),
+            _ => engine.sorted_changes_need(key, members, now),
         };
     }
     for (key, (end, elements)) in &lists {
@@ -225,11 +243,22 @@ fn carry_out(engine: &mut Engine, write: &Write, now: u64) -> Result<(), Collect
             let _ = engine.list_pop(key, *end, *count, now, &mut |_| {});
             Ok(())
         }
+        Write::Scores(key, members) => {
+            let members: Vec<(&[u8], f64)> = (members.iter())
+                .map(|(member, score, _)| (&member[..], *score))
+                .collect();
+            let rule = SortedAddRule::default();
+            run(engine, now, |engine| {
+                engine.sorted_add(key, &members, rule, now)
+            })
+            .map(|_| ())
+        }
         Write::Less(key, entries) => {
             let entries: Vec<&[u8]> = entries.iter().map(|entry| &entry[..]).collect();
-            // One of the two is of the wrong type.
+            // All but one are of the wrong type.
             let _ = engine.hash_del(key, &entries, now);
             let _ = engine.set_remove(key, &entries, now);
+            let _ = engine.sorted_remove(key, &entries, now);
             Ok(())
         }
         Write::Remove(key) => {
@@ -314,8 +343,36 @@ impl Shard {
             .collect()
     }
 
+    /// Pairs with the value as the end of the name.
+    fn members(&mut self) -> Vec<Vec<u8>> {
+        let long = |(mut member, len): (Vec<u8>, usize)| {
+            member.resize(member.len().max(len), b'm');
+            member
+        };
+        self.pairs().into_iter().map(long).collect()
+    }
+
+    /// Members of a sorted set. Most are short, and have another score the
+    /// next time.
+    fn scores(&mut self) -> Vec<(Vec<u8>, f64, bool)> {
+        let members: Vec<Vec<u8>> = match self.rng.below(4) {
+            0 => self.members(),
+            // Often more than a packed one holds.
+            1 => {
+                let count = 1 + self.rng.below(60);
+                (0..count)
+                    .map(|_| format!("f{}", self.rng.below(80)).into_bytes())
+                    .collect()
+            }
+            _ => self.pairs().into_iter().map(|pair| pair.0).collect(),
+        };
+        let known = !self.rng.one_in(3);
+        let scored = |member| (member, self.rng.below(400) as f64 / 8.0, known);
+        members.into_iter().map(scored).collect()
+    }
+
     fn write(&mut self) -> Write {
-        match self.rng.below(24) {
+        match self.rng.below(30) {
             0..3 => {
                 let (key, len) = (self.string(), self.len());
                 Write::Set(key, len, self.expiry())
@@ -324,7 +381,7 @@ impl Shard {
                 let expiry = [SetExpiry::Never, SetExpiry::At(1 << 41)][self.rng.below(2) as usize];
                 let key = match self.rng.below(4) {
                     0 => {
-                        let kind = ["hash", "set", "list"][self.rng.below(3) as usize];
+                        let kind = ["hash", "set", "list", "sorted"][self.rng.below(4) as usize];
                         self.collection(kind)
                     }
                     _ => self.string(),
@@ -340,16 +397,12 @@ impl Shard {
                 Write::Hash(self.collection("hash"), self.pairs(), only_new)
             }
             11..14 => {
-                let members = self.pairs().into_iter().map(|(mut member, len)| {
-                    member.resize(member.len().max(len), b'm');
-                    member
-                });
-                let members = members.collect();
+                let members = self.members();
                 Write::Members(self.collection("set"), members)
             }
             14 => Write::Remove(self.collection("hash")),
             15..17 => {
-                let kind = ["hash", "set"][self.rng.below(2) as usize];
+                let kind = ["hash", "set", "sorted"][self.rng.below(3) as usize];
                 let count = 1 + self.rng.below(40);
                 let fields = (0..count).map(|_| format!("f{}", self.rng.below(80)).into_bytes());
                 let fields = fields.collect();
@@ -360,7 +413,11 @@ impl Shard {
                 let count = [1, 1, 3, 40][self.rng.below(4) as usize];
                 Write::Pop(self.collection("list"), self.end(), count)
             }
-            _ => Write::Remove(self.string()),
+            23 => Write::Remove(self.string()),
+            _ => {
+                let members = self.scores();
+                Write::Scores(self.collection("sorted"), members)
+            }
         }
     }
 }
@@ -372,6 +429,7 @@ struct Seen {
     evicted: u64,
     hashes: usize,
     pushes: usize,
+    sorted: usize,
     /// Accepted by a shard that loading has brought above its limit.
     above: usize,
 }
@@ -421,7 +479,7 @@ fn promised(config: Config, limits: Limits, policy: EvictionPolicy, seed: u64, s
             let _ = carry_out(&mut shard.engine, &write, shard.now);
         }
         while shard.engine.log_lasting_bytes() * 100 > all * share {
-            let kind = ["hash", "set", "list", "string"][shard.rng.below(4) as usize];
+            let kind = ["hash", "set", "list", "sorted", "string"][shard.rng.below(5) as usize];
             let mut key = match kind {
                 "string" => shard.string(),
                 kind => shard.collection(kind),
@@ -463,13 +521,18 @@ fn promised(config: Config, limits: Limits, policy: EvictionPolicy, seed: u64, s
         if shard.rng.one_in(3) {
             // The same collection once more.
             let again = writes.iter().find_map(|write| match write {
-                Write::Hash(key, ..) | Write::Push(key, ..) => Some(key.clone()),
+                Write::Hash(key, ..) | Write::Push(key, ..) | Write::Scores(key, _) => {
+                    Some(key.clone())
+                }
                 _ => None,
             });
             match again {
                 Some(key) if key.starts_with(b"list") => {
                     let (end, elements) = (shard.end(), shard.elements());
                     writes.push(Write::Push(key, end, elements));
+                }
+                Some(key) if key.starts_with(b"sorted") => {
+                    writes.push(Write::Scores(key, shard.scores()));
                 }
                 Some(key) => writes.push(Write::Hash(key, shard.pairs(), false)),
                 None => {}
@@ -502,6 +565,7 @@ fn promised(config: Config, limits: Limits, policy: EvictionPolicy, seed: u64, s
                     write
                 );
                 seen.hashes += usize::from(matches!(write, Write::Hash(..)));
+                seen.sorted += usize::from(matches!(write, Write::Scores(..)));
                 seen.pushes += usize::from(matches!(write, Write::Push(..)));
             }
         } else {
@@ -542,7 +606,7 @@ fn writes_whose_need_is_free_are_carried_out() {
         println!("{policy:?}: {seen:?}");
         if !cfg!(miri) {
             assert!(
-                seen.accepted > 4_000 && seen.hashes.min(seen.pushes) > 2_000,
+                seen.accepted > 4_000 && seen.hashes.min(seen.pushes).min(seen.sorted) > 2_000,
                 "{seen:?}"
             );
             assert!(seen.refused > 1_000, "{seen:?}");
@@ -641,6 +705,61 @@ fn a_list_of_one_chunk_with_a_long_key_gets_the_room_it_was_promised() {
             lists += 1;
         }
         assert!((20..100).contains(&lists), "{lists} lists");
+        assert!(engine.eviction_stats().evicted_keys > 0);
+        engine.check_invariants();
+    }
+}
+
+/// The same for a sorted set just too large to be packed: its chunks, the
+/// leaves of its order and the item of its key are asked for together.
+#[test]
+fn a_sorted_set_with_a_long_key_gets_the_room_it_was_promised() {
+    let config = Config {
+        max_segments: 12,
+        ..TINY
+    };
+    for policy in [EvictionPolicy::AllKeysClock, EvictionPolicy::VolatileClock] {
+        let mut engine = engine_with(config, SMALL);
+        engine.set_eviction(policy);
+        let item = engine.log.max_item();
+        let mut sets = 0;
+        for number in 0..100 {
+            for fill in 0..number % 7 {
+                let key = format!("fill:{number}:{fill}").into_bytes();
+                let write = Write::Set(key, item * 3 / 4, SetExpiry::At(1 << 40));
+                carry_out(&mut engine, &write, 0).unwrap();
+            }
+            let mut key = format!("sorted:{number}").into_bytes();
+            key.resize(2 * item, b'.');
+            let members = (0..=SMALL.packed_entries)
+                .map(|member| {
+                    (
+                        format!("{member}").into_bytes(),
+                        member as f64,
+                        number % 2 == 0,
+                    )
+                })
+                .collect();
+            let writes = [Write::Scores(key, members)];
+            let need = need_of(&engine, &writes, 0);
+            let mut demand = Demand::default();
+            let room = loop {
+                match engine.evict_until_free(need, &mut demand, 0) {
+                    Room::Working => {}
+                    room => break room,
+                }
+            };
+            if room == Room::Full {
+                break;
+            }
+            let result = carry_out(&mut engine, &writes[0], 0);
+            assert!(
+                result.is_ok(),
+                "{policy:?}, sorted set {number}, {need} bytes: {result:?}"
+            );
+            sets += 1;
+        }
+        assert!((10..100).contains(&sets), "{sets} sorted sets");
         assert!(engine.eviction_stats().evicted_keys > 0);
         engine.check_invariants();
     }
