@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use common::many_threads;
 use common::process::{
-    IO_TIMEOUT, Server, drain_until_closed, expect, info, read_exact, roundtrip, run_script,
+    IO_TIMEOUT, Server, drain_until_closed, expect, info, read_exact, read_to_end, roundtrip,
+    run_script,
 };
 use common::script::{Rng, Script, bulk, request};
 
@@ -361,8 +362,7 @@ fn a_half_closed_connection_gets_the_replies_of_a_scattered_pipeline() {
         let mut stream = server.connect();
         stream.write_all(&input).unwrap();
         stream.shutdown(Shutdown::Write).unwrap();
-        let mut replies = Vec::new();
-        stream.read_to_end(&mut replies).unwrap();
+        let replies = read_to_end(&mut stream).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&replies),
             String::from_utf8_lossy(&output)

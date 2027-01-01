@@ -259,6 +259,19 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   6.6.161, 6.12 before 6.12.115, 6.18 before 6.18.60, 7.0, 7.1, 7.2 before 7.2.14 and 7.3;
   7.3.1 and 7.4-rc1 have the repair. It was seen to happen on 6.4.0, 6.4.16 and 7.0.0. A
   distribution can have repaired a kernel without changing its version.
+- **Some kernels close a file late** that the server has closed: when the thread next
+  returns from its wait in `io_uring_enter`. Before the server had a way round it, a client
+  that closed its sending side and then waited for the end of the connection could wait for
+  as long as nobody else used that thread, if the server had to wait for it while it sent
+  the replies. Now the connection is ended before the socket is closed, and the thread
+  returns from its wait within 100 ms
+  ([how](architecture.md#the-end-of-a-connection)), so what remains is that the memory of the
+  socket, or the space of a deleted file, can be given back that much later. Commit
+  04beb6e0e08c of Linux, "io_uring: check for presence of task_work rather than
+  TIF_NOTIFY_SIGNAL", repairs it. According to the sources, 6.3 to 6.5, 6.6 before 6.6.54,
+  6.7 to 6.9, 6.10 before 6.10.13 and 6.11 before 6.11.2 have the fault; 6.1, 6.2 and 6.12
+  do not. It was seen to happen on 6.4.0 and 6.4.16. Here too a distribution can have
+  repaired a kernel without changing its version.
 - At most 256 threads. The rings between the threads grow with the square of their number
   (see [Number of threads](configuration.md#number-of-threads)), and more threads than
   cores share cores.

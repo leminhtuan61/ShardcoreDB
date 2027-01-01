@@ -571,13 +571,25 @@ pub fn roundtrip(stream: &mut TcpStream, args: &[&[u8]], expected: &[u8]) {
     expect(stream, expected);
 }
 
+/// Reads until the server ends the connection. If nothing comes for too
+/// long, the error says whether it came late or never.
+pub fn read_to_end(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    let mut some = vec![0; 64 * 1024];
+    loop {
+        match silence::read(stream, &mut some) {
+            Ok(0) => return Ok(all),
+            Ok(count) => all.extend_from_slice(&some[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Asserts that the server closes the connection without sending more data.
 #[track_caller]
 pub fn expect_eof(stream: &mut TcpStream) {
-    let mut rest = Vec::new();
-    stream
-        .read_to_end(&mut rest)
-        .expect("read until end of stream");
+    let rest = read_to_end(stream).expect("read until end of stream");
     assert_eq!(
         String::from_utf8_lossy(&rest),
         "",
