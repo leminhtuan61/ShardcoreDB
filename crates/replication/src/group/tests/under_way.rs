@@ -200,7 +200,7 @@ fn entries_that_were_dropped_or_lost_with_their_connection_are_given_back() {
     cluster.group(leader).unreachable(follower);
     assert_eq!(cluster.group(leader).under_way(follower), 0);
     assert!(!is_full(&mut cluster, leader, follower));
-    // With the next answer to a heartbeat, not after an election timeout.
+    // With the next answer to a heartbeat.
     assert_all_arrive(&mut cluster, 2);
 }
 
@@ -308,18 +308,119 @@ fn a_follower_that_is_sent_a_snapshot_has_no_entries_under_way() {
     assert_all_arrive(&mut cluster, 2);
 }
 
+/// The time after which a full follower's entries are taken for lost.
+fn patience(cluster: &Cluster) -> usize {
+    LOST_AFTER_ELECTIONS as usize * cluster.election_ticks
+}
+
 #[test]
-fn entries_lost_without_a_word_are_given_back_after_an_election_timeout() {
+fn entries_lost_without_a_word_are_given_back_after_ten_election_timeouts() {
     let (mut cluster, leader, follower, _) = led(110);
     propose_held(&mut cluster, leader, 2 * FIT);
     assert!(is_full(&mut cluster, leader, follower));
     lose(&mut cluster, follower);
-    let patience = cluster.election_ticks;
+    let patience = patience(&cluster);
     cluster.hold = false;
     cluster.ticks(patience - 1);
     assert!(is_full(&mut cluster, leader, follower), "not given up yet");
     assert_eq!(cluster.leader(), Some(leader), "heartbeats go on");
     assert_all_arrive(&mut cluster, 3);
+}
+
+/// An answer that acknowledges nothing new has the leader look at what it
+/// may send, and is no reason to wait any longer.
+#[test]
+fn an_answer_that_acknowledges_nothing_does_not_begin_the_wait_again() {
+    let (mut cluster, leader, follower, _) = led(113);
+    propose_held(&mut cluster, leader, 2 * FIT);
+    lose(&mut cluster, follower);
+    let patience = patience(&cluster);
+    cluster.hold = false;
+    cluster.ticks(patience / 2);
+    assert!(is_full(&mut cluster, leader, follower));
+    let group = cluster.group(leader);
+    let mut old = Message::default();
+    old.set_msg_type(MessageType::MsgAppendResponse);
+    (old.from, old.to, old.term) = (follower, leader, group.term());
+    old.index = group.matched(follower).unwrap();
+    group.step(old).unwrap();
+    cluster.ticks(patience - patience / 2 - 1);
+    assert!(is_full(&mut cluster, leader, follower), "not given up yet");
+    assert_all_arrive(&mut cluster, 3);
+}
+
+/// A follower behind a link that the load fills, whose machine takes
+/// nothing for one and a half election timeouts. What is on its way is only
+/// late. Were it taken for lost, it would be sent again into a connection
+/// that is full, which drops it, and so on for as long as the load lasts.
+#[test]
+fn a_stall_on_a_busy_link_does_not_have_entries_sent_again_and_again() {
+    const MESSAGE: u64 = 1000;
+    /// What the connection holds before it drops a batch that does not fit.
+    const OUTPUT: u64 = 8 * MESSAGE;
+    /// Entries a tick, which are one message, as much as the link takes.
+    const LOAD: usize = 4;
+    const ENTRIES: usize = 800;
+    let (mut cluster, leader, slow, _) = led(7);
+    let stall = 30..30 + 3 * cluster.election_ticks / 2;
+    let group = cluster.group(leader);
+    group.max_under_way = 6 * MESSAGE;
+    group.raw.raft.max_msg_size = MESSAGE;
+    let payload = MESSAGE as usize / LOAD - ENTRY_OVERHEAD as usize;
+    let size = |message: &Message| -> u64 {
+        let entries = message.entries.iter();
+        entries.map(|e| e.data.len() as u64 + ENTRY_OVERHEAD).sum()
+    };
+    cluster.hold = true;
+    let mut link: VecDeque<Message> = VecDeque::new();
+    let (mut proposed, mut sent, mut dropped) = (0, 0, 0);
+    for tick in 1.. {
+        assert!(tick < 20 * ENTRIES / LOAD, "the follower gets there");
+        for _ in 0..LOAD.min(ENTRIES - proposed) {
+            cluster.propose(leader, &vec![7; payload]);
+            proposed += 1;
+        }
+        for id in 1..=3 {
+            cluster.group(id).tick();
+        }
+        let mut room = MESSAGE;
+        for _ in 0..20 {
+            for id in 1..=3 {
+                cluster.process(id);
+            }
+            let (batch, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut cluster.network)
+                .into_iter()
+                .partition(|message| message.to == slow);
+            for message in rest {
+                cluster.deliver(message);
+            }
+            // What leaves together is one batch, which fits or is dropped.
+            let queued: u64 = link.iter().map(size).sum();
+            let bytes: u64 = batch.iter().map(size).sum();
+            if queued > 0 && queued + bytes > OUTPUT {
+                dropped += 1;
+                cluster.group(leader).unreachable(slow);
+            } else {
+                sent += bytes;
+                link.extend(batch);
+            }
+            while !stall.contains(&tick)
+                && let Some(message) = link.pop_front_if(|message| size(message) <= room)
+            {
+                room -= size(&message);
+                cluster.deliver(message);
+            }
+        }
+        let last = cluster.group(leader).log().last_index();
+        if proposed == ENTRIES && cluster.group(leader).matched(slow) == Some(last) {
+            break;
+        }
+    }
+    let log = ENTRIES as u64 * MESSAGE / LOAD as u64;
+    assert!(
+        sent < log + log / 10,
+        "{sent} bytes were sent of a log of {log}, {dropped} batches were dropped"
+    );
 }
 
 #[test]

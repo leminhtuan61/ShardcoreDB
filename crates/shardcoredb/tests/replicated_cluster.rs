@@ -771,6 +771,41 @@ fn writes_survive_the_leader_and_a_restarted_node_catches_up() {
     assert_eq!(Leader::of(&cluster).number("counter"), 450);
 }
 
+/// A node stands still until the leader sends it nothing more, because as
+/// much is on its way to it as may be, and is killed then, so that all of
+/// it is lost. It is sent everything again when it is back, and not when
+/// the leader takes what it sent for lost, ten election timeouts later.
+#[test]
+fn what_was_on_its_way_to_a_killed_node_is_sent_again_when_it_is_back() {
+    const ELECTION_TICKS: u32 = 200;
+    let tick: u32 = TICK_MS.parse().unwrap();
+    let election = Duration::from_millis(u64::from(ELECTION_TICKS * tick));
+    let more = ["--raft-election-ticks", &ELECTION_TICKS.to_string()];
+    let mut cluster = Cluster::new("under-way", 3);
+    if !(1..=3).all(|node| cluster.start_with(node, &more)) {
+        return;
+    }
+    let leader = cluster.leader();
+    let node = leader % 3 + 1;
+    cluster.caught_up(node);
+    cluster.stand_still(node);
+    // All in one shard, and more than the 6 MiB that may be on their way.
+    let value = "v".repeat(512 * 1024);
+    let mut client = Leader::of(&cluster);
+    for _ in 0..20 {
+        assert_eq!(client.call(&["SET", &settle_key(0), &value]), ok());
+    }
+    cluster.kill(node);
+    assert!(cluster.start_with(node, &more));
+    let back = Instant::now();
+    cluster.caught_up(node);
+    let took = back.elapsed();
+    assert!(
+        took < 5 * election,
+        "the node had everything after {took:?}"
+    );
+}
+
 #[test]
 fn a_node_that_does_not_lead_names_the_leader() {
     let Some(cluster) = Cluster::started("readonly", 3) else {

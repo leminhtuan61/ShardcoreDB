@@ -309,6 +309,9 @@ account, with what was run, is in
   seconds with 8 connections and 3.0 to 5.5 seconds with 64, and there was an election in
   all 3 runs with 64. A cut is small if little is written while the snapshot is made, so
   clients that wait for their answers before they send more keep it small.
+- **A value of more than about 2 MiB can still overflow the connection to a slow node.**
+  What was dropped is sent again. Until the node has taken it, `MEMBER PROMOTE` and
+  `MEMBER REMOVE` can be refused because it does not count as caught up; ask again.
 - **No authentication or encryption between nodes.**
 - **What the tests cover.** Every test ran on one arm64 machine, in one container, with
   the nodes as processes that reach each other over loopback: the server's own tests of

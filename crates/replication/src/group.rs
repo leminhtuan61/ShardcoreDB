@@ -78,8 +78,12 @@
 //!
 //! A follower at the limit is sent nothing that it could refuse, so entries
 //! that were lost in any other way would never be noticed. If it has
-//! acknowledged nothing for an election timeout, the leader takes the
-//! entries for lost. One that was only slow is sent some of them twice.
+//! acknowledged nothing for ten election timeouts, the leader takes the
+//! entries for lost. That is long, because entries that are only late must
+//! not be taken for lost: they would be sent again behind those that are
+//! still on their way, and on a connection that is full already, where that
+//! makes the next ones late too. And it can be long, because nothing that
+//! is known to lose entries is left to it.
 //!
 //! Heartbeats and votes are not entries and are never held back, and
 //! neither are the pieces of a snapshot, of which the owner sends one at a
@@ -248,6 +252,11 @@ pub use raft::eraftpb::Message;
 
 use crate::log::{ENTRY_OVERHEAD, Members, ShardLog, kept_entry};
 use crate::wal::{HardState, RecordWriter, SnapshotMark};
+
+/// How long a follower to which enough is under way may acknowledge nothing
+/// before that is taken for lost, in election timeouts. See *What is under
+/// way* in the [module](self) documentation.
+const LOST_AFTER_ELECTIONS: u64 = 10;
 
 /// The default of [`GroupConfig::max_under_way_bytes`].
 pub const MAX_UNDER_WAY_BYTES: u64 = 6 << 20;
@@ -1551,9 +1560,9 @@ impl Group {
     }
 
     /// Takes the entries under way to a follower for lost if it is full
-    /// and has acknowledged nothing for an election timeout.
+    /// and has acknowledged nothing for [`LOST_AFTER_ELECTIONS`].
     fn give_up_lost(&mut self) {
-        let patience = self.election_ticks as u64;
+        let patience = LOST_AFTER_ELECTIONS * self.election_ticks as u64;
         let now = self.now;
         while let Some(full) = self.full.iter().find(|full| now - full.since >= patience) {
             let id = full.id;
