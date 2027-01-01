@@ -95,8 +95,9 @@ equal share, rounded down to whole megabytes, and at least 4 MiB per thread is r
   [keys of several threads](#commands-on-keys-of-several-threads), with `--multi-key
   atomic`) are stored whole or refused whole, so each shard has to be certain that it has
   room before any of them stores a pair. Such a command is answered with `-OOM` when one
-  of its shards has less than about 2 MiB left. That is
-  also the answer with a policy that evicts: such a command does not evict other keys.
+  of its shards has less than about 2 MiB left. With a policy that evicts that is so as
+  well, because no key is evicted to make this room: once a shard has become full, writes
+  across threads are refused (see [Limitations](limitations.md)).
 - **Shares are per shard.** Keys are spread over the shards by hash, so the shares fill
   evenly when there are many keys; a single shard can still be full, and refuse writes to
   its keys, while others have room.

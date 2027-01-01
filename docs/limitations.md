@@ -35,6 +35,14 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   - With `--max-memory`, a write across shards is refused with `-OOM` when one of its
     shards has less than about 2 MiB left, although a write on one shard still fits:
     whether there is room has to be certain before any shard stores anything.
+  - With a [policy that evicts](configuration.md#eviction) that is so as well: no key is
+    evicted to make the room for a write across shards. A shard that has become full once
+    stays near its limit with such a policy, so writes across shards are refused with
+    `-OOM` from then on, while writes on one shard evict other keys and go on working.
+    `--multi-key split` evicts for both.
+  - With such a policy a key that a command across shards has reserved is not protected
+    either: it can be evicted for another write before the command has run, and the
+    command then finds it missing.
   - A `GET` of a [hot key](configuration.md#hot-keys) answered from a thread's copy has
     the window described below, as before: the owner takes the copies back before it
     accepts a multi-key write, which closes the window for those writes only.
