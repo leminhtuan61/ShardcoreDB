@@ -15,7 +15,7 @@
 //! ```text
 //! 64 bytes, once in each direction, before the first frame
 //!    0   8  magic "SCDBPEER"
-//!    8   4  protocol version (2)
+//!    8   4  protocol version (3)
 //!   12   4  number of the sending thread
 //!   16   4  number of threads of the sending node
 //!   20   4  format version of the snapshots the node writes
@@ -56,6 +56,7 @@
 //! | 4 | [`FrameKind::SnapshotEnd`]: the snapshot is complete |
 //! | 5 | [`FrameKind::NodeState`]: what the sender knows about the node as a whole |
 //! | 6 | [`FrameKind::Members`]: the members of the group as the sender has applied them |
+//! | 7 | [`FrameKind::Founding`]: how far the sender is with the founding of its cluster, and its mark |
 //!
 //! The group is the shard the frame is about. A payload is opaque here, and
 //! at most [`MAX_PAYLOAD_LEN`] bytes long: the receiver refuses a longer
@@ -112,7 +113,7 @@
 use xxhash_rust::xxh3::xxh3_64;
 
 /// The version of the protocol this code speaks.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Length of the handshake.
 pub const HELLO_LEN: usize = 64;
@@ -441,17 +442,25 @@ pub enum FrameKind {
     /// Sent behind the handshake and again after every change. It tells a
     /// node that was removed that it was.
     Members,
+    /// What the sender has on its disk of the founding of its cluster
+    /// ([`Says`](crate::founding::Says)), with a number of the sender's
+    /// for this connection and the one the other node has sent on it.
+    /// Sent behind the handshake and again when it changes. Two nodes
+    /// take the other frames of each other only if they have the same
+    /// mark; see [`Link`](crate::shard::Link).
+    Founding,
 }
 
 impl FrameKind {
     /// Every kind, in the order of their numbers.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Message,
         Self::SnapshotBegin,
         Self::SnapshotChunk,
         Self::SnapshotEnd,
         Self::NodeState,
         Self::Members,
+        Self::Founding,
     ];
 
     fn code(self) -> u8 {
@@ -462,6 +471,7 @@ impl FrameKind {
             Self::SnapshotEnd => 4,
             Self::NodeState => 5,
             Self::Members => 6,
+            Self::Founding => 7,
         }
     }
 
@@ -473,6 +483,7 @@ impl FrameKind {
             4 => Self::SnapshotEnd,
             5 => Self::NodeState,
             6 => Self::Members,
+            7 => Self::Founding,
             _ => return None,
         })
     }
@@ -720,7 +731,7 @@ pub enum Event<'a> {
 /// arrives. A caller that takes every event out after each
 /// [`push`](Self::push) never has more kept here than one incomplete frame,
 /// which is bounded by [`MAX_PAYLOAD_LEN`].
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Inbound {
     /// Bytes received and not given out yet, from `start` on.
     buf: Vec<u8>,

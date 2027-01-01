@@ -24,10 +24,11 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use shardcoredb_replication::group::Follower;
+use shardcoredb_replication::founding::{Record, Says};
+use shardcoredb_replication::group::{Began, Follower};
 use shardcoredb_replication::members::{Member, MemberRole, MemberTable, Standing};
 use shardcoredb_replication::node::NodeView;
 use shardcoredb_replication::shard::Stats;
@@ -62,11 +63,13 @@ fn counted(stats: &Stats) -> [(&'static str, u64); COUNTERS] {
         ("members_diverged", stats.members_diverged),
         ("removals_told", stats.removals_told),
         ("members_differed", stats.members_differed),
+        ("short_answers", stats.short_answers),
+        ("snapshots_held", stats.snapshots_held),
     ]
 }
 
 /// Number of figures in [`Stats`].
-const COUNTERS: usize = 24;
+const COUNTERS: usize = 26;
 
 /// What the thread of a shard says about it besides what is in the
 /// [`NodeView`].
@@ -159,6 +162,12 @@ struct Slot {
     removed: AtomicBool,
     /// See [`NodeStatus::set_ready`].
     ready: AtomicBool,
+    /// See [`NodeStatus::set_caught_up`].
+    caught_up: AtomicBool,
+    /// See [`NodeStatus::set_caught_up_recorded`].
+    caught_up_recorded: AtomicBool,
+    /// See [`NodeStatus::set_catching_up`].
+    catching_up: AtomicU8,
     counters: [AtomicU64; COUNTERS],
     /// See [`NodeStatus::publish_members`]. Locked for a moment, by the
     /// thread of the shard at its ticks and by whoever answers `MEMBER`
@@ -201,6 +210,27 @@ pub struct NodeStatus {
     new_directory: Option<PathBuf>,
     /// See [`NodeStatus::set_refused`].
     refused: AtomicBool,
+    /// See [`NodeStatus::set_founding`]; how often it was set is beside it,
+    /// so that a thread looks only when there is something new.
+    founding: Mutex<FoundingStatus>,
+    founding_version: AtomicU64,
+    /// See [`NodeStatus::set_founding_waits`].
+    founding_waits: Mutex<Vec<u64>>,
+}
+
+/// How far the node is with the founding of its cluster, for the threads
+/// of all shards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundingStatus {
+    /// What the node tells the others, which is what its disk holds.
+    pub says: Says,
+    /// Once the cluster is founded: how the shards of this node begin in
+    /// it. `None` on a founder, which is a member like any other.
+    pub began: Option<Began>,
+    /// The cluster was founded with the nodes that this one was started
+    /// with; `false` if it does not know that
+    /// ([`Founding::unsure`](shardcoredb_replication::founding::Founding::unsure)).
+    pub named: bool,
 }
 
 /// What another node said its memory limit is.
@@ -246,6 +276,13 @@ impl NodeStatus {
             memory: Mutex::default(),
             new_directory: None,
             refused: AtomicBool::new(false),
+            founding: Mutex::new(FoundingStatus {
+                says: Says::of(Record::unmarked()),
+                began: None,
+                named: true,
+            }),
+            founding_version: AtomicU64::new(1),
+            founding_waits: Mutex::default(),
         }
     }
 
@@ -267,8 +304,61 @@ impl NodeStatus {
     /// among it as those of the node until the first shard says otherwise.
     pub fn with_roster(mut self, roster: Roster) -> Self {
         self.set_members(&roster.known);
+        let founding = roster.founding(self.node);
+        self.set_founding_waits(founding.waits_for());
+        self.founding = Mutex::new(FoundingStatus {
+            says: founding.says(),
+            began: roster.catching_up.as_ref().map(|shards| shards.began),
+            named: true,
+        });
         self.roster = roster;
         self
+    }
+
+    /// The thread of the first shard says what the founding of the cluster
+    /// has come to, when `node.meta` has it. The thread of every shard
+    /// takes it from here ([`founding`](Self::founding)).
+    pub fn set_founding(&self, founding: FoundingStatus) {
+        let mut now = self
+            .founding
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        *now = founding;
+        self.founding_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// What [`set_founding`](Self::set_founding) said last, or else the
+    /// start, if that is not what `seen` stands for, which is then brought
+    /// up to date; 0 stands for nothing.
+    pub fn founding(&self, seen: &mut u64) -> Option<FoundingStatus> {
+        let version = self.founding_version.load(Ordering::Acquire);
+        if *seen == version {
+            return None;
+        }
+        *seen = version;
+        let now = self
+            .founding
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        Some(now.clone())
+    }
+
+    /// The nodes that the founding of the cluster waits for.
+    pub fn set_founding_waits(&self, nodes: Vec<u64>) {
+        let mut waits = self
+            .founding_waits
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        *waits = nodes;
+    }
+
+    /// `true` once the node is of a cluster that is founded.
+    pub fn founded(&self) -> bool {
+        let now = self
+            .founding
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        now.says.record.mark().is_some()
     }
 
     /// What the start knew of the members.
@@ -536,6 +626,63 @@ impl NodeStatus {
         self.view.report().leader
     }
 
+    /// `shard`, which had not caught up since the node started on an
+    /// empty data directory ([`Roster::began`]), has. The thread of the
+    /// first shard has `node.meta` say so.
+    pub fn set_caught_up(&self, shard: u32) {
+        self.slots[shard as usize]
+            .caught_up
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// `true` once [`set_caught_up`](Self::set_caught_up) was called for
+    /// `shard` in this run of the server.
+    pub fn caught_up(&self, shard: u32) -> bool {
+        self.slots
+            .get(shard as usize)
+            .is_some_and(|slot| slot.caught_up.load(Ordering::Relaxed))
+    }
+
+    /// `node.meta` no longer names `shard` among those that have not
+    /// caught up, and is on the disk. Said by the thread of the first
+    /// shard; the thread of `shard` then lets it vote.
+    pub fn set_caught_up_recorded(&self, shard: u32) {
+        self.slots[shard as usize]
+            .caught_up_recorded
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// `true` once
+    /// [`set_caught_up_recorded`](Self::set_caught_up_recorded) was called
+    /// for `shard` in this run of the server.
+    pub fn caught_up_recorded(&self, shard: u32) -> bool {
+        self.slots
+            .get(shard as usize)
+            .is_some_and(|slot| slot.caught_up_recorded.load(Ordering::Relaxed))
+    }
+
+    /// Says whether `shard` has not caught up since the node was empty, and
+    /// how that came about (`"back"`, as a member that has lost what it
+    /// held, or `"join"`): it gives no vote until it has. `None` once
+    /// `node.meta` says that it has. The thread of the shard says so.
+    pub fn set_catching_up(&self, shard: u32, began: Option<&str>) {
+        let mark = match began {
+            None => 0,
+            Some("back") => 1,
+            Some(_) => 2,
+        };
+        self.slots[shard as usize]
+            .catching_up
+            .store(mark, Ordering::Relaxed);
+    }
+
+    /// Number of shards that have not caught up; see
+    /// [`set_catching_up`](Self::set_catching_up).
+    pub fn shards_catching_up(&self) -> usize {
+        let marked = |slot: &&Slot| slot.catching_up.load(Ordering::Relaxed) != 0;
+        self.slots.iter().filter(marked).count()
+    }
+
     /// Says whether `shard` is ready: it knows a leader, its store holds
     /// the effect of the log up to the entry that was known to be
     /// committed when it first knew one after the start of the server,
@@ -578,6 +725,11 @@ impl NodeStatus {
     /// one line per shard, and the sums of what the members counted.
     pub fn info_section(&self, out: &mut String) {
         let report = self.view.report();
+        let waits = self
+            .founding_waits
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        let waits: Vec<String> = waits.iter().map(u64::to_string).collect();
         let _ = write!(
             out,
             "# Replication\r\n\
@@ -592,7 +744,10 @@ impl NodeStatus {
              shards_led:{}\r\n\
              shards_served:{}\r\n\
              shards_ready:{}\r\n\
-             ready:{}\r\n",
+             ready:{}\r\n\
+             shards_catching_up:{}\r\n\
+             founded:{}\r\n\
+             founding_waits_for:{}\r\n",
             if report.leads { "master" } else { "slave" },
             self.node,
             report.leader,
@@ -608,6 +763,9 @@ impl NodeStatus {
             report.shards_served,
             self.shards_ready(),
             u8::from(self.ready()),
+            self.shards_catching_up(),
+            u8::from(self.founded()),
+            waits.join(","),
         );
         let mut sums = [0u64; COUNTERS];
         let mut dropped = 0;
@@ -616,7 +774,8 @@ impl NodeStatus {
             let _ = write!(
                 out,
                 "shard_{shard}:role={},serving={},leader={},term={},commit={},applied={},\
-                 peers_connected={},ready={},sending={},loading={},members_epoch={}\r\n",
+                 peers_connected={},ready={},sending={},loading={},catching_up={},\
+                 members_epoch={}\r\n",
                 if state.led { "leader" } else { "follower" },
                 u8::from(state.serving),
                 state.leader,
@@ -627,6 +786,7 @@ impl NodeStatus {
                 u8::from(slot.ready.load(Ordering::Relaxed)),
                 slot.sending.load(Ordering::Relaxed),
                 u8::from(slot.loading.load(Ordering::Relaxed)),
+                ["0", "back", "join"][usize::from(slot.catching_up.load(Ordering::Relaxed))],
                 slot.members_epoch.load(Ordering::Relaxed),
             );
             dropped += slot.frames_dropped.load(Ordering::Relaxed);
@@ -692,6 +852,8 @@ mod tests {
             members_diverged: _,
             removals_told: _,
             members_differed: _,
+            short_answers: _,
+            snapshots_held: _,
         } = Stats::default();
         let names: Vec<&str> = counted(&Stats::default())
             .iter()
@@ -746,13 +908,14 @@ mod tests {
         status.publish(1, &figures);
         status.set_matched();
         status.set_ready(1, true);
+        status.set_catching_up(1, Some("join"));
         assert!(!status.ready());
 
         let mut text = String::new();
         status.info_section(&mut text);
         let lines: Vec<&str> = text.split("\r\n").collect();
         assert_eq!(
-            &lines[..15],
+            &lines[..18],
             [
                 "# Replication",
                 "role:master",
@@ -767,10 +930,15 @@ mod tests {
                 "shards_served:1",
                 "shards_ready:1",
                 "ready:0",
+                "shards_catching_up:1",
+                "founded:1",
+                "founding_waits_for:",
                 "shard_0:role=leader,serving=1,leader=2,term=7,commit=40,applied=39,\
-                 peers_connected=2,ready=0,sending=1,loading=0,members_epoch=0",
+                 peers_connected=2,ready=0,sending=1,loading=0,catching_up=0,\
+                 members_epoch=0",
                 "shard_1:role=follower,serving=0,leader=3,term=5,commit=11,applied=11,\
-                 peers_connected=1,ready=1,sending=1,loading=0,members_epoch=0",
+                 peers_connected=1,ready=1,sending=1,loading=0,catching_up=join,\
+                 members_epoch=0",
             ]
         );
         status.set_ready(0, true);
@@ -779,7 +947,7 @@ mod tests {
         assert!(lines.contains(&"raft_holds:6"));
         assert!(lines.contains(&"raft_writes_shed:8"));
         assert!(lines.contains(&"raft_frames_refused:0"));
-        assert_eq!(lines.len(), 15 + 1 + COUNTERS + 2 + 1);
+        assert_eq!(lines.len(), 18 + 1 + COUNTERS + 2 + 1);
         assert_eq!(
             &lines[lines.len() - 3..],
             ["max_memory:0", "max_memory_mismatches:0", ""]

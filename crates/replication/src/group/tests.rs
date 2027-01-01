@@ -14,6 +14,15 @@ mod members;
 /// One member, its disk, and the shard it applies entries to.
 pub(crate) struct Node {
     pub(crate) id: u64,
+    /// What the member's data directory says of a start on an empty one
+    /// that it has not caught up from: what a restart is given.
+    pub(crate) began: Option<Began>,
+    /// The member has caught up, and that is not recorded yet.
+    pub(crate) caught_up: bool,
+    /// The record that the member has caught up is written only when the
+    /// test says so ([`Cluster::record`]), as by an owner whose disk is
+    /// slow.
+    pub(crate) record_later: bool,
     /// `None` while the member is down.
     pub(crate) group: Option<Group>,
     /// The write-ahead log, one segment: everything written, synced or not.
@@ -94,6 +103,9 @@ impl Node {
         let synced = segment.len();
         Self {
             id,
+            began: None,
+            caught_up: false,
+            record_later: false,
             group: None,
             segment,
             wal,
@@ -131,6 +143,8 @@ pub(crate) struct Cluster {
     pub(crate) ledger: BTreeMap<u64, (u64, Vec<u8>)>,
     /// The leader of every term in which a member was seen to lead.
     pub(crate) leaders: BTreeMap<u64, u64>,
+    /// For a test that makes two leaders of one term.
+    rivals: bool,
     /// Election timeout of the members, in ticks.
     pub(crate) election_ticks: usize,
     /// Pairs of members between which messages are lost, in addition to
@@ -150,6 +164,10 @@ pub(crate) struct Cluster {
     /// Indices of the changes of the members that some member knew to be
     /// committed.
     pub(crate) changes_committed: std::collections::BTreeSet<u64>,
+    /// The test hands messages over in another order than they were sent
+    /// in. An answer that comes behind a later one can then look like one
+    /// of a member that has lost entries, and is dropped like it.
+    pub(crate) reorders: bool,
     /// Whether what a member's disk holds is looked at whenever it has
     /// been synced; see [`Cluster::check_disk`].
     pub(crate) disk_checked: bool,
@@ -182,6 +200,7 @@ impl Cluster {
             trace: Vec::new(),
             ledger: BTreeMap::new(),
             leaders: BTreeMap::new(),
+            rivals: false,
             election_ticks,
             cut_links: Vec::new(),
             reading: BTreeMap::new(),
@@ -189,6 +208,7 @@ impl Cluster {
             seed,
             tables: BTreeMap::new(),
             changes_committed: std::collections::BTreeSet::new(),
+            reorders: false,
             disk_checked: false,
             steps: 0,
             restart_at: None,
@@ -220,6 +240,27 @@ impl Cluster {
         id
     }
 
+    /// Member `id` loses its disk and is started on an empty one under
+    /// its id, as `began` says.
+    pub(crate) fn lose_disk(&mut self, id: u64, began: Began) {
+        let initial = match began {
+            Began::Back => Members::new(&self.voters, &[]),
+            Began::Join => Members::default(),
+        };
+        let mut node = Node::new(id, self.seed, initial.clone());
+        // Another machine's timeouts.
+        node.seed = node.seed.wrapping_add(0x77_0000);
+        node.began = Some(began);
+        let mut config = GroupConfig::new(id);
+        config.election_ticks = self.election_ticks;
+        config.election_seed = self.seed.map(|_| node.seed);
+        config.began = Some(began);
+        let log = ShardLog::with_members(initial);
+        node.group = Some(Group::new(&config, log, &silent()).unwrap());
+        self.reading.retain(|(member, _), _| *member != id);
+        self.nodes[(id - 1) as usize] = node;
+    }
+
     pub(crate) fn node(&mut self, id: u64) -> &mut Node {
         &mut self.nodes[(id - 1) as usize]
     }
@@ -242,6 +283,8 @@ impl Cluster {
                 return any;
             };
             any = true;
+            // Its messages wait for a sync that somebody has to ask for.
+            assert!(!ready.sync_state || ready.must_sync, "member {id}");
             self.network.extend(ready.messages);
             if let Some(mark) = ready.snapshot {
                 // The shard holds the snapshot's contents since the message
@@ -323,7 +366,8 @@ impl Cluster {
             }
             if group.role() == Role::Leader {
                 let leader = self.leaders.entry(group.term()).or_insert(id);
-                assert_eq!(*leader, id, "two leaders in term {}", group.term());
+                let alone = *leader == id || self.rivals;
+                assert!(alone, "two leaders in term {}", group.term());
             }
             node.unsynced = Some(ready.number);
             // A ready that left nothing to write is persisted as soon as
@@ -346,6 +390,20 @@ impl Cluster {
             let messages = node.group().persisted(number);
             self.network.extend(messages);
         }
+        let node = self.node(id);
+        node.caught_up |= node.group().take_caught_up();
+        if node.caught_up && !node.record_later {
+            self.record(id);
+        }
+    }
+
+    /// The owner of member `id` records that it has caught up, and tells
+    /// it so.
+    pub(crate) fn record(&mut self, id: u64) {
+        let node = self.node(id);
+        assert!(std::mem::take(&mut node.caught_up), "nothing to record");
+        node.began = None;
+        node.group().recorded();
     }
 
     /// What is on the disk of member `id` must do without what is not:
@@ -407,6 +465,7 @@ impl Cluster {
                 // An answer of a node that the receiver has removed.
                 Err(StepError::Refused(raft::Error::StepPeerNotFound))
                     if !self.group(to).members().contains(from) => {}
+                Err(StepError::Short(_)) if self.reorders => {}
                 result => result.unwrap(),
             }
         }
@@ -554,6 +613,7 @@ impl Cluster {
     pub(crate) fn crash(&mut self, id: u64, kept: usize) {
         let node = self.node(id);
         node.group = None;
+        node.caught_up = false;
         let unsynced = node.segment.len() - node.synced;
         node.segment.truncate(node.synced + kept.min(unsynced));
         node.unsynced = None;
@@ -600,6 +660,7 @@ impl Cluster {
         let mut config = GroupConfig::new(id);
         config.applied = mark.index;
         config.election_ticks = election_ticks;
+        config.began = node.began;
         // Another sequence than before the restart, as a real member's
         // would be.
         node.seed = node.seed.wrapping_add(0x1_0000);
@@ -1697,6 +1758,7 @@ fn random_run(seed: u64) -> (usize, usize, usize) {
         cluster.node(id).auto_sync = false;
     }
     cluster.hold = true;
+    cluster.reorders = true;
     // Payload -> (member, term and index it was proposed with).
     let mut proposed: BTreeMap<Vec<u8>, (u64, u64, u64)> = BTreeMap::new();
     let mut down: Vec<u64> = Vec::new();
@@ -1806,4 +1868,726 @@ fn random_faults_never_make_members_disagree() {
     assert!(committed > 10_000, "{committed}");
     assert!(proposed - committed > 500, "{proposed} {committed}");
     assert!(terms > 1500, "{terms}");
+}
+
+// ---- A member that started empty ----
+
+/// Three members of which `leader` leads; `behind` was cut off for the
+/// last five entries, which the leader and `lost` hold and the leader has
+/// committed. Then the leader goes down, `lost` loses its disk and is
+/// started under its id, and `behind` is reachable again.
+fn behind_and_empty(seed: u64, began: Began) -> (Cluster, u64, u64, u64) {
+    let mut cluster = Cluster::new(3, seed);
+    let leader = cluster.elect();
+    let others: Vec<u64> = (1..=3).filter(|id| *id != leader).collect();
+    let (behind, lost) = (others[0], others[1]);
+    for i in 0..5u8 {
+        cluster.propose(leader, &[b'a', i]);
+    }
+    cluster.pump();
+    cluster.assert_applied_alike(6);
+    cluster.cut.push(behind);
+    for i in 0..5u8 {
+        cluster.propose(leader, &[b'w', i]);
+    }
+    cluster.pump();
+    assert_eq!(cluster.node(lost).last_applied(), 11);
+    assert_eq!(cluster.node(leader).last_applied(), 11);
+    cluster.crash(leader, 0);
+    cluster.lose_disk(lost, began);
+    cluster.cut.clear();
+    (cluster, leader, behind, lost)
+}
+
+#[test]
+fn a_member_that_came_back_empty_gives_no_vote_to_a_member_that_is_behind() {
+    for began in [Began::Back, Began::Join] {
+        for seed in 0..8 {
+            let (mut cluster, leader, behind, lost) = behind_and_empty(seed, began);
+            let terms = cluster.leaders.len();
+            cluster.ticks(200);
+            // Nobody leads: the member that is behind lacks what was
+            // committed, and the empty one counts for nobody.
+            assert_eq!(cluster.leader(), None, "{began:?}, seed {seed}");
+            assert_eq!(cluster.leaders.len(), terms, "{began:?}, seed {seed}");
+            assert_eq!(cluster.group(lost).catching_up(), Some(began));
+            assert_eq!(cluster.node(behind).last_applied(), 6);
+
+            // The member that led is back, and holds what it committed.
+            cluster.restart(leader);
+            let now = cluster.elect();
+            assert_eq!(now, leader, "{began:?}, seed {seed}");
+            cluster.ticks(5);
+            assert_eq!(
+                cluster.node(lost).last_applied(),
+                cluster.node(leader).last_applied()
+            );
+            let applied = cluster.node(leader).applied.clone();
+            assert_eq!(cluster.node(behind).applied, applied);
+            let written = cluster.node(leader).payloads();
+            assert_eq!(written.len(), 10, "{began:?}, seed {seed}");
+            if began == Began::Join {
+                // The log does not say that it is a member: it was one from
+                // the beginning, and nobody has told it.
+                assert_eq!(cluster.group(lost).catching_up(), Some(began));
+                continue;
+            }
+            // The member that was empty has caught up, and counts again.
+            assert_eq!(cluster.group(lost).catching_up(), None);
+            cluster.crash(leader, 0);
+            let next = cluster.elect();
+            assert_ne!(next, leader);
+            assert_eq!(cluster.node(next).payloads().len(), 10);
+        }
+    }
+}
+
+/// A member that lost its disk and was started under its id, and the
+/// append with which the leader sends it the log: more than three entries,
+/// and the leader's commit index. Returns the group, the leader, the
+/// member and the append, which has not arrived.
+fn the_log_on_its_way(began: Began) -> (Cluster, u64, u64, Message) {
+    let (mut cluster, leader, behind, lost) = behind_and_empty(3, began);
+    // The member that led is back and leads again. It sends the log
+    // in pieces of one entry.
+    cluster.restart(leader);
+    assert_eq!(cluster.elect(), leader);
+    cluster.ticks(5);
+    assert_eq!(cluster.group(lost).catching_up(), None);
+
+    // Once more, and this time the empty member gets only a part.
+    cluster.cut.push(behind);
+    for i in 0..5u8 {
+        cluster.propose(leader, &[b'x', i]);
+    }
+    cluster.pump();
+    cluster.crash(leader, 0);
+    cluster.lose_disk(lost, began);
+    cluster.cut.clear();
+    // The leader is elected by the member that is behind, before the
+    // empty one hears of it.
+    cluster.cut.push(lost);
+    cluster.restart(leader);
+    assert_eq!(cluster.elect(), leader);
+    cluster.cut.clear();
+    // Of what the leader sends the empty member, the first three
+    // entries arrive, and nothing after them.
+    cluster.hold = true;
+    let mut part = None;
+    'ticks: for _ in 0..40 {
+        cluster.tick();
+        while let Some(message) = cluster.network.pop_front() {
+            if message.to == lost
+                && message.get_msg_type() == MessageType::MsgAppend
+                && message.entries.len() > 3
+            {
+                part = Some(message);
+                break 'ticks;
+            }
+            let to = message.to;
+            if cluster.node(to).group.is_some() {
+                let _ = cluster.group(to).step(message);
+                cluster.process(to);
+            }
+        }
+    }
+    let part = part.expect("an append with the log");
+    (cluster, leader, lost, part)
+}
+
+#[test]
+fn a_member_that_was_sent_a_part_of_the_log_has_not_caught_up() {
+    let (mut cluster, leader, lost, mut part) = the_log_on_its_way(Began::Back);
+    part.entries.truncate(3);
+    cluster.group(lost).step(part).unwrap();
+    cluster.process(lost);
+    let held = cluster.group(lost).commit_index();
+    let all = cluster.group(leader).commit_index();
+    assert!(held > 0 && held < all, "{held} of {all}");
+    assert_eq!(cluster.group(lost).catching_up(), Some(Began::Back));
+
+    // The leader goes down. The member with a part of the log gives
+    // no vote and asks for none, also after a restart.
+    cluster.network.clear();
+    cluster.hold = false;
+    cluster.crash(leader, 0);
+    let terms = cluster.leaders.len();
+    cluster.ticks(100);
+    assert_eq!(cluster.leader(), None);
+    cluster.crash(lost, 0);
+    cluster.restart(lost);
+    assert_eq!(cluster.group(lost).catching_up(), Some(Began::Back));
+    cluster.ticks(100);
+    assert_eq!(cluster.leader(), None);
+    assert_eq!(cluster.leaders.len(), terms);
+
+    // With the member that led back, there is a majority that holds
+    // the log: one of the two leads, and the third catches up.
+    cluster.restart(leader);
+    let leader = cluster.elect();
+    assert_ne!(leader, lost);
+    cluster.ticks(5);
+    assert_eq!(cluster.group(lost).catching_up(), None);
+    let last = cluster.node(leader).applied.last().cloned();
+    assert_eq!(cluster.node(lost).applied.last().cloned(), last);
+}
+
+/// A leader that was just elected may know less to be committed than is:
+/// the commit index it gives is at an entry of an earlier term until it has
+/// committed one of its own. A member that holds the log up to there has not
+/// caught up.
+#[test]
+fn a_commit_index_at_an_entry_of_an_earlier_term_is_not_enough() {
+    let (mut cluster, leader, lost, mut part) = the_log_on_its_way(Began::Back);
+    part.entries.truncate(3);
+    part.commit = 3;
+    assert!(part.entries[2].term < part.term);
+    cluster.group(lost).step(part).unwrap();
+    cluster.process(lost);
+    assert_eq!(cluster.group(lost).commit_index(), 3);
+    assert!(cluster.group(leader).commit_index() > 3);
+    assert_eq!(cluster.group(lost).catching_up(), Some(Began::Back));
+}
+
+#[test]
+fn a_member_has_not_caught_up_before_what_it_was_sent_is_on_the_disk() {
+    let (mut cluster, leader, lost, mut part) = the_log_on_its_way(Began::Back);
+    part.commit = cluster.group(leader).log().last_index();
+    assert_eq!(part.entries.len() as u64, part.commit);
+    cluster.group(lost).step(part).unwrap();
+    assert!(!cluster.group(lost).take_caught_up(), "nothing is written");
+    cluster.process(lost);
+    assert_eq!(cluster.group(lost).catching_up(), None);
+}
+
+/// As with a commit index: a snapshot that ends at an entry of an earlier
+/// term than that of the leader that sent it may end before something that
+/// is committed.
+#[test]
+fn a_snapshot_that_ends_at_an_entry_of_an_earlier_term_is_not_enough() {
+    let (mut cluster, first, lost) = behind_the_log(2);
+    // More is committed behind the snapshot.
+    cluster.propose(first, b"more");
+    cluster.pump();
+    cluster.crash(first, 0);
+    cluster.lose_disk(lost, Began::Back);
+    cluster.restart(first);
+    let leader = cluster.elect();
+    let term = cluster.group(leader).term();
+    cluster.cut.clear();
+    cluster.hold = true;
+    let snapshot = |m: &Message| m.get_msg_type() == MessageType::MsgSnapshot;
+    while !cluster.network.iter().any(snapshot) {
+        cluster.tick();
+        cluster.deliver_where(|m| !snapshot(m));
+        cluster.pump();
+    }
+    let sent = taken(&mut cluster, snapshot);
+    let (index, of) = {
+        let mark = sent.get_snapshot().get_metadata();
+        (mark.index, mark.term)
+    };
+    assert!(of < term && index < cluster.group(leader).commit_index());
+    cluster.network.clear();
+    cluster.deliver(sent);
+    cluster.process(lost);
+    assert_eq!(cluster.group(lost).log().last_index(), index);
+    assert_eq!(cluster.group(lost).catching_up(), Some(Began::Back));
+    // The rest of the log brings it there.
+    cluster.hold = false;
+    cluster.ticks(5);
+    assert_eq!(cluster.group(lost).catching_up(), None);
+}
+
+/// A member that holds the log and misses the append that says what of it is
+/// committed: the connection with it is another one now. The leader says it
+/// again when the member answers the next heartbeat.
+#[test]
+fn a_member_that_misses_the_commit_index_is_told_it_on_the_next_connection() {
+    let (mut cluster, leader, lost, mut part) = the_log_on_its_way(Began::Back);
+    // All entries arrive, and what the leader says of them is of before
+    // they were committed.
+    let commit = cluster.group(leader).commit_index();
+    assert_eq!(part.entries.len() as u64, commit);
+    part.commit = 3;
+    cluster.deliver(part);
+    cluster.pump();
+    cluster.deliver_where(|m| m.from == lost);
+    cluster.pump();
+    cluster.network.clear();
+    assert_eq!(cluster.group(leader).matched(lost), Some(commit));
+    assert_eq!(cluster.group(lost).catching_up(), Some(Began::Back));
+    cluster.group(leader).unheard(lost);
+    cluster.hold = false;
+    cluster.ticks(5);
+    assert_eq!(cluster.group(lost).commit_index(), commit);
+    assert_eq!(cluster.group(lost).catching_up(), None);
+}
+
+#[test]
+fn a_member_that_catches_up_records_the_leader_as_its_vote() {
+    let (mut cluster, leader, _, lost) = behind_and_empty(1, Began::Join);
+    cluster.restart(leader);
+    assert_eq!(cluster.elect(), leader);
+    cluster.ticks(5);
+    let term = cluster.group(leader).term();
+    assert_eq!(cluster.group(lost).voted, (term, leader));
+    // The vote is on its disk: after a restart it is still given.
+    cluster.crash(lost, 0);
+    cluster.restart(lost);
+    assert_eq!(cluster.group(lost).voted, (term, leader));
+}
+
+/// Takes the first queued message that `wanted` picks off the network.
+fn taken(cluster: &mut Cluster, wanted: impl Fn(&Message) -> bool) -> Message {
+    let at = cluster.network.iter().position(wanted);
+    let at = at.expect("a message of the kind is on its way");
+    cluster.network.remove(at).unwrap()
+}
+
+#[test]
+fn a_leader_drops_what_a_member_answers_that_has_lost_its_log() {
+    for began in [Began::Back, Began::Join] {
+        let mut cluster = Cluster::new(3, 5);
+        let leader = cluster.elect();
+        let lost = (1..=3).find(|id| *id != leader).unwrap();
+        for i in 0..5u8 {
+            cluster.propose(leader, &[b'a', i]);
+        }
+        cluster.pump();
+        let matched = cluster.group(leader).matched(lost).unwrap();
+        assert_eq!(matched, 6);
+        cluster.lose_disk(lost, began);
+
+        // The leader sends the next entry, and the member, which holds
+        // nothing, refuses it.
+        cluster.hold = true;
+        cluster.propose(leader, b"more");
+        cluster.pump();
+        let to_lost = move |m: &Message| m.to == lost;
+        let append = taken(&mut cluster, |m| {
+            m.to == lost && m.get_msg_type() == MessageType::MsgAppend
+        });
+        cluster.group(lost).step(append).unwrap();
+        cluster.pump();
+        let refusal = taken(&mut cluster, |m| {
+            m.from == lost && m.get_msg_type() == MessageType::MsgAppendResponse
+        });
+        assert!(refusal.reject);
+        assert_eq!(refusal.reject_hint, 0);
+        cluster.network.retain(|m| !to_lost(m));
+
+        // The leader does not take the answer, and sends nothing for it.
+        let said = cluster.group(leader).step(refusal);
+        let Err(StepError::Short(short)) = said else {
+            panic!("{began:?}: {said:?}");
+        };
+        let term = cluster.group(leader).term();
+        assert_eq!((short.from, short.term), (lost, term));
+        assert_eq!((short.matched, short.ends), (matched, 0));
+        cluster.pump();
+        assert!(!cluster.network.iter().any(to_lost), "{began:?}");
+        assert_eq!(cluster.group(leader).matched(lost), Some(matched));
+
+        // Its next heartbeat tells the member, which stops.
+        cluster.group(leader).tick();
+        cluster.pump();
+        let heartbeat = taken(&mut cluster, |m| {
+            m.to == lost && m.get_msg_type() == MessageType::MsgHeartbeat
+        });
+        let end = cluster.group(lost).step(heartbeat);
+        assert!(
+            matches!(end, Err(StepError::Behind(_))),
+            "{began:?}: {end:?}"
+        );
+    }
+}
+
+/// A leader, and a member whose log ends before the leader's log begins:
+/// the leader has kept a snapshot and dropped the entries before it.
+fn behind_the_log(seed: u64) -> (Cluster, u64, u64) {
+    let mut cluster = Cluster::new(3, seed);
+    let leader = cluster.elect();
+    let behind = (1..=3).find(|id| *id != leader).unwrap();
+    for i in 0..3u8 {
+        cluster.propose(leader, &[b'a', i]);
+    }
+    cluster.pump();
+    cluster.cut.push(behind);
+    for i in 0..20u8 {
+        cluster.propose(leader, &[b'b', i]);
+    }
+    cluster.pump();
+    for id in 1..=3 {
+        if id != behind {
+            cluster.checkpoint(id);
+        }
+    }
+    (cluster, leader, behind)
+}
+
+#[test]
+fn a_snapshot_for_a_member_that_is_counted_waits_for_its_answer_to_a_heartbeat() {
+    let (mut cluster, leader, behind) = behind_the_log(2);
+    assert!(cluster.group(leader).matched(behind).unwrap() > 0);
+    // It has answered on the connection of before.
+    let answered = Message {
+        from: behind,
+        to: leader,
+        term: cluster.group(leader).term(),
+        msg_type: MessageType::MsgHeartbeatResponse.into(),
+        ..Message::default()
+    };
+    cluster.group(leader).step(answered).unwrap();
+    cluster.process(leader);
+    assert!(!cluster.group(leader).holds_snapshot_for(behind));
+    // The connection ended and there is a new one. What arrives first is
+    // an entry, which the member refuses: its log ends before it.
+    cluster.group(leader).unheard(behind);
+    cluster.cut.clear();
+    cluster.hold = true;
+    cluster.network.clear();
+    cluster.propose(leader, b"next");
+    cluster.pump();
+    let append = taken(&mut cluster, |m| {
+        m.to == behind && m.get_msg_type() == MessageType::MsgAppend
+    });
+    cluster.network.clear();
+    cluster.deliver(append);
+    cluster.pump();
+    let refusal = taken(&mut cluster, |m| {
+        m.from == behind && m.get_msg_type() == MessageType::MsgAppendResponse
+    });
+    assert!(refusal.reject);
+    cluster.deliver(refusal);
+    cluster.pump();
+
+    // The leader has nothing but a snapshot for the member, and holds it
+    // back: it asks with a heartbeat first, at once.
+    let snapshot = |m: &Message| m.get_msg_type() == MessageType::MsgSnapshot;
+    assert_eq!(cluster.group(leader).snapshots_held(), 1);
+    assert!(!cluster.network.iter().any(snapshot));
+    let heartbeat = taken(&mut cluster, |m| {
+        m.to == behind && m.get_msg_type() == MessageType::MsgHeartbeat
+    });
+    cluster.deliver(heartbeat);
+    cluster.pump();
+    let answer = taken(&mut cluster, |m| {
+        m.from == behind && m.get_msg_type() == MessageType::MsgHeartbeatResponse
+    });
+    cluster.deliver(answer);
+    cluster.pump();
+    // The answer brings the snapshot, with no tick in between.
+    assert!(cluster.network.iter().any(snapshot));
+    assert_eq!(cluster.group(leader).snapshots_held(), 1);
+
+    cluster.hold = false;
+    cluster.ticks(3);
+    let last = cluster.node(leader).last_applied();
+    assert_eq!(cluster.node(behind).last_applied(), last);
+    assert_eq!(cluster.group(leader).snapshots_held(), 1);
+}
+
+#[test]
+fn an_answer_to_a_heartbeat_that_is_lost_is_made_up_for_by_the_next() {
+    let (mut cluster, leader, behind) = behind_the_log(2);
+    cluster.group(leader).unheard(behind);
+    cluster.cut.clear();
+    cluster.hold = true;
+    cluster.network.clear();
+    cluster.propose(leader, b"next");
+    cluster.pump();
+    let append = taken(&mut cluster, |m| {
+        m.to == behind && m.get_msg_type() == MessageType::MsgAppend
+    });
+    cluster.deliver(append);
+    cluster.pump();
+    let refusal = taken(&mut cluster, |m| {
+        m.from == behind && m.get_msg_type() == MessageType::MsgAppendResponse
+    });
+    cluster.deliver(refusal);
+    cluster.pump();
+    assert_eq!(cluster.group(leader).snapshots_held(), 1);
+    // The heartbeat that asks is lost, and so is everything else.
+    cluster.network.clear();
+    cluster.hold = false;
+    cluster.ticks(2);
+    let last = cluster.node(leader).last_applied();
+    assert_eq!(cluster.node(behind).last_applied(), last);
+    assert_eq!(cluster.group(leader).snapshots_held(), 1);
+}
+
+#[test]
+fn a_member_that_the_leader_counts_nothing_of_is_sent_its_snapshot_at_once() {
+    let (mut cluster, leader, behind) = behind_the_log(2);
+    // Another term: its leader has no answer of the member yet.
+    cluster.crash(leader, 0);
+    cluster.restart(leader);
+    let leader = cluster.elect();
+    assert_eq!(cluster.group(leader).matched(behind), Some(0));
+    cluster.group(leader).unheard(behind);
+    cluster.cut.clear();
+    cluster.ticks(3);
+    let last = cluster.node(leader).last_applied();
+    assert_eq!(cluster.node(behind).last_applied(), last);
+    assert_eq!(cluster.group(leader).snapshots_held(), 0);
+}
+
+/// A leader hands leadership to a member that holds the log, and goes on
+/// asking when it was removed. If that member has lost its disk since, it
+/// does not take it: it would vote for itself in a term in which it may
+/// have voted for another.
+#[test]
+fn a_member_that_comes_back_empty_does_not_take_leadership_over() {
+    for began in [Began::Back, Began::Join] {
+        let mut cluster = Cluster::new(3, 5);
+        let leader = cluster.elect();
+        let heir = (1..=3).find(|id| *id != leader).unwrap();
+        cluster.ticks(3);
+        cluster.hold = true;
+        cluster.group(leader).transfer_leader(heir);
+        cluster.pump();
+        let hand_over = taken(&mut cluster, |m| {
+            m.to == heir && m.get_msg_type() == MessageType::MsgTimeoutNow
+        });
+        cluster.lose_disk(heir, began);
+        cluster.deliver(hand_over);
+        cluster.pump();
+        let asks = |m: &Message| m.from == heir && m.get_msg_type() == MessageType::MsgRequestVote;
+        assert!(!cluster.network.iter().any(asks), "{began:?}");
+        assert_eq!(cluster.group(heir).log().hard_state().vote, 0, "{began:?}");
+    }
+}
+
+#[test]
+fn a_member_gives_its_vote_again_when_its_owner_has_recorded_that_it_caught_up() {
+    let (mut cluster, leader, behind, lost) = behind_and_empty(2, Began::Back);
+    cluster.node(lost).record_later = true;
+    cluster.restart(leader);
+    assert_eq!(cluster.elect(), leader);
+    cluster.ticks(5);
+    // It holds everything and takes entries, and is not asked again
+    // whether it has caught up.
+    assert!(cluster.node(lost).caught_up);
+    assert_eq!(cluster.group(lost).catching_up(), Some(Began::Back));
+    cluster.propose(leader, b"more");
+    cluster.ticks(3);
+    let last = cluster.node(leader).last_applied();
+    assert_eq!(cluster.node(lost).last_applied(), last);
+    // The other two are gone: with its vote one of them would do.
+    cluster.crash(leader, 0);
+    cluster.crash(behind, 0);
+    cluster.restart(behind);
+    cluster.ticks(100);
+    assert_eq!(cluster.leader(), None);
+    cluster.record(lost);
+    cluster.elect();
+}
+
+/// A member without members holds everything there is and could not ask
+/// to be elected: it has not caught up before it has been told that it is
+/// one.
+#[test]
+fn a_member_that_knows_of_no_members_has_not_caught_up() {
+    let mut cluster = Cluster::new(3, 4);
+    let leader = cluster.elect();
+    cluster.propose(leader, b"a");
+    cluster.pump();
+    let joins = cluster.join();
+    cluster.node(joins).began = Some(Began::Join);
+    cluster.group(joins).begin(Some(Began::Join));
+    let change = ConfChange {
+        step: Step::AddLearner,
+        id: joins,
+        context: Vec::new(),
+    };
+    // All of the log but the entry that adds the member, with a commit
+    // index at its end.
+    let index = cluster.group(leader).propose_conf(&change).unwrap();
+    cluster.hold = true;
+    let whole = |m: &Message| m.to == joins && m.entries.len() as u64 == index;
+    while !cluster.network.iter().any(whole) {
+        cluster.tick();
+        cluster.pump();
+        cluster.deliver_where(|m| !whole(m));
+    }
+    let mut part = taken(&mut cluster, whole);
+    part.entries.pop();
+    part.commit = index - 1;
+    cluster.network.clear();
+    cluster.hold = false;
+    cluster.group(joins).step(part).unwrap();
+    cluster.process(joins);
+    assert_eq!(cluster.group(joins).commit_index(), index - 1);
+    assert_eq!(cluster.group(joins).catching_up(), Some(Began::Join));
+    // The entry says so, and nothing is written after it.
+    cluster.ticks(5);
+    assert!(cluster.group(joins).members().contains(joins));
+    assert_eq!(cluster.group(joins).catching_up(), None);
+}
+
+#[test]
+fn a_member_that_misses_the_last_commit_index_is_told_it_by_the_next_heartbeat() {
+    let (mut cluster, leader, behind, lost) = behind_and_empty(5, Began::Back);
+    cluster.restart(leader);
+    cluster.cut.push(lost);
+    assert_eq!(cluster.elect(), leader);
+    cluster.cut.clear();
+    let append = |m: &Message| m.to == lost && m.get_msg_type() == MessageType::MsgAppend;
+    // It answers a heartbeat before it has the log: its appends are late.
+    cluster.hold = true;
+    for _ in 0..3 {
+        cluster.tick();
+        for _ in 0..5 {
+            cluster.deliver_where(|m| !append(m));
+            cluster.network.retain(|m| !append(m));
+            cluster.pump();
+        }
+    }
+    // Then the log comes, with a write that is not committed yet, and
+    // after it the append that says it is: that one is dropped, once.
+    cluster.cut.push(behind);
+    let last = cluster.propose(leader, b"b");
+    let says = |m: &Message| append(m) && m.entries.is_empty() && m.commit == last;
+    let mut dropped = 0;
+    for _ in 0..4 {
+        cluster.tick();
+        for _ in 0..8 {
+            if dropped == 0 {
+                dropped = cluster.network.iter().filter(|m| says(m)).count();
+                cluster.network.retain(|m| !says(m));
+            }
+            cluster.deliver_where(|_| true);
+            cluster.pump();
+        }
+    }
+    assert_eq!(dropped, 1);
+    // Nothing is lost any more, and nobody writes.
+    cluster.cut.clear();
+    cluster.hold = false;
+    cluster.ticks(1000);
+    assert_eq!(cluster.group(lost).commit_index(), last);
+    assert_eq!(cluster.group(lost).catching_up(), None);
+}
+
+/// A leads term 1 with the vote of B, and nothing is committed. B loses
+/// its disk, and C, which A does not reach, asks for votes in the same
+/// term.
+fn a_vote_that_was_lost(began: Option<Began>) -> Cluster {
+    let (a, b, c) = (1, 2, 3);
+    let mut cluster = Cluster::new(3, 5);
+    cluster.hold = true;
+    cluster.cut_links.push((a, c));
+    cluster.group(a).campaign();
+    let append = |m: &Message| m.get_msg_type() == MessageType::MsgAppend;
+    while !cluster.node(a).is_leader() {
+        cluster.pump();
+        cluster.deliver_where(|m| !append(m));
+    }
+    cluster.pump();
+    cluster.network.clear();
+    assert_eq!(cluster.group(a).term(), 1);
+    assert_eq!(cluster.group(a).commit_index(), 0);
+    cluster.lose_disk(b, Began::Back);
+    if began.is_none() {
+        // A member that does not know that it came back.
+        cluster.node(b).began = None;
+        cluster.group(b).begin(None);
+    }
+    cluster.group(c).campaign();
+    cluster
+}
+
+#[test]
+fn a_member_that_lost_its_vote_gives_none_to_another_in_the_same_term() {
+    let mut cluster = a_vote_that_was_lost(Some(Began::Back));
+    // `Cluster::process` asserts that a term has one leader.
+    for _ in 0..10 {
+        cluster.pump();
+        cluster.deliver_where(|m| m.from != 1 && m.to != 1);
+    }
+    assert!(!cluster.node(3).is_leader());
+}
+
+/// Should a member have voted twice in a term all the same, neither of
+/// the two leaders goes on beside the other.
+#[test]
+fn of_two_leaders_of_a_term_each_stops_at_the_word_of_the_other() {
+    let (a, b, c) = (1, 2, 3);
+    let mut cluster = a_vote_that_was_lost(None);
+    cluster.rivals = true;
+    for _ in 0..10 {
+        cluster.pump();
+        cluster.deliver_where(|m| m.from != a && m.to != a);
+    }
+    assert!(cluster.node(a).is_leader() && cluster.node(c).is_leader());
+    assert_eq!(cluster.group(a).term(), cluster.group(c).term());
+    // The member between them takes what the one it follows sends, and
+    // nothing of the other.
+    cluster.cut_links.clear();
+    cluster.network.clear();
+    assert_eq!(cluster.group(b).leader(), c);
+    for (leader, follows) in [(c, true), (a, false)] {
+        cluster.group(leader).tick();
+        cluster.pump();
+        let to = |id: u64| {
+            move |m: &Message| m.to == id && m.get_msg_type() == MessageType::MsgHeartbeat
+        };
+        let heartbeat = taken(&mut cluster, to(b));
+        let said = cluster.group(b).step(heartbeat);
+        let second = matches!(
+            said,
+            Err(StepError::SecondLeader { from, term: 1 }) if from == leader
+        );
+        assert!(said.is_ok() == follows && second != follows, "{said:?}");
+        let other = a + c - leader;
+        let heartbeat = taken(&mut cluster, to(other));
+        let said = cluster.group(other).step(heartbeat);
+        let rival = matches!(
+            said,
+            Err(StepError::Rival { from, term: 1 }) if from == leader
+        );
+        assert!(rival, "{said:?}");
+        cluster.network.clear();
+    }
+}
+
+/// Five members. One leads, and another has acknowledged an entry that
+/// nobody else holds, and loses its disk. Two of the five stay away. The
+/// member is told that it lost something, or is sent the log.
+#[test]
+fn a_member_that_lost_an_acknowledgement_of_what_is_not_committed_is_told() {
+    let mut cluster = Cluster::new(5, 5);
+    cluster.hold = true;
+    let (a, b) = (1, 2);
+    cluster.group(a).campaign();
+    let append = |m: &Message| m.get_msg_type() == MessageType::MsgAppend;
+    while !cluster.node(a).is_leader() {
+        cluster.pump();
+        cluster.deliver_where(|m| !append(m));
+    }
+    cluster.pump();
+    cluster.deliver_where(|m| m.to == b);
+    cluster.pump();
+    cluster.deliver_where(|m| m.to == a);
+    cluster.network.clear();
+    assert_eq!(cluster.group(a).matched(b), Some(1));
+    assert_eq!(cluster.group(a).commit_index(), 0);
+    cluster.lose_disk(b, Began::Back);
+    cluster.cut = vec![4, 5];
+    cluster.reorders = true;
+    for _ in 0..100 {
+        cluster.tick();
+        while let Some(message) = cluster.network.pop_front() {
+            if message.to == b && message.get_msg_type() == MessageType::MsgHeartbeat {
+                if let Err(StepError::Behind(_)) = cluster.group(b).step(message) {
+                    return;
+                }
+            } else {
+                cluster.deliver(message);
+            }
+            cluster.pump();
+        }
+    }
+    assert_eq!(cluster.group(b).catching_up(), None);
 }

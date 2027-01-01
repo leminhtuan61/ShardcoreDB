@@ -506,6 +506,11 @@ var soakExpected = compileAll(
 	`shardcoredb: node \d+ of cluster \d+, one of \d+ nodes, with its snapshots and logs in .*`,
 	`shardcoredb: node \d+ joins cluster \d+ with an empty data directory in .*`,
 	`shardcoredb: \d+ threads on \d+ available cores?: the threads share cores .*`,
+	// The first start, which needs every node once, and a node that was
+	// added and has caught up.
+	`shardcoredb: cluster \d+ is not founded yet\. That needs all of its first nodes \([\d, ]+\) up at the same time, once; this node waits for \d+(, \d+)*\. No shard has a leader before that\. If one of them never comes, stop every node, empty the data directory of each and start them with another --peers`,
+	`shardcoredb: cluster \d+ is founded, with the mark [0-9a-f]{16}`,
+	`shardcoredb: shard \d+ has caught up with the leader of its group: it holds what that leader has committed, and votes from here on`,
 	`shardcoredb: shard \d+: connected to node \d+`,
 	`shardcoredb: shard \d+: the connection to node \d+ is gone \([A-Za-z]+(\(\d+\))?\)`,
 	`shardcoredb: shard \d+: node \d+ is no longer a member of the shard's group: the connection to it is given up`,
