@@ -204,6 +204,9 @@ pub struct ServerState {
     /// Connections closed because their replies exceeded the hard limit of
     /// the output buffer, since the server started.
     overflow_closed: AtomicU64,
+    /// Wake-ups of sockets that the kernel has lost and that were made up
+    /// for.
+    lost_wakeups: AtomicU64,
     /// What the server does with commands on keys of several shards.
     multi_key: crate::dispatch::MultiKey,
     /// Shards whose snapshot has more waiting for the disk than it may: no
@@ -268,6 +271,7 @@ impl ServerState {
             shards_behind: AtomicU32::new(0),
             write_holds: AtomicU64::new(0),
             overflow_closed: AtomicU64::new(0),
+            lost_wakeups: AtomicU64::new(0),
             multi_key: crate::dispatch::MultiKey::DEFAULT,
             task_run: OnceLock::new(),
             shard_snapshots: None,
@@ -422,6 +426,12 @@ impl ServerState {
         self.overflow_closed.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts a socket with something in it that the kernel did not say
+    /// (see the module `looks` of the worker).
+    pub fn wakeup_lost(&self) {
+        self.lost_wakeups.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// `true` if the server has a snapshot directory.
     pub fn snapshots_enabled(&self) -> bool {
         self.snapshots
@@ -534,8 +544,10 @@ impl ServerState {
         let _ = write!(
             out,
             "# Stats\r\n\
-             client_output_buffer_limit_disconnections:{}\r\n",
+             client_output_buffer_limit_disconnections:{}\r\n\
+             lost_socket_wakeups:{}\r\n",
             self.overflow_closed.load(Ordering::Relaxed),
+            self.lost_wakeups.load(Ordering::Relaxed),
         );
     }
 

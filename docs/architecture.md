@@ -184,6 +184,28 @@ default of 64 MiB and keys on one shard that is 192 MiB, whatever the client ask
 `connected_clients`, `clients_paused_for_output`, `total_watched_keys` (the keys that some
 connection [watches](#watch)) and `client_output_buffer_limit_disconnections`.
 
+### Input that the kernel does not announce
+
+Each thread has one multishot receive per connection and one multishot accept. Some kernels
+can lose the wake-up of such a request
+([which ones](limitations.md#current-limitations-of-the-code-on-main)): input is in the
+socket, the request is in the kernel, and nothing happens until more input arrives. A client
+that waits for its reply sends none.
+
+So every socket from which something was received is looked at once when nothing has come for
+50 to 100 ms, with a `recv` that takes nothing out. If there is something in it, and the next
+iteration of the loop does not receive it either, the receive is cancelled and made anew,
+which is what happens when a connection is paused and goes on: the cancelled receive has
+ended before the new one begins, so the input stays in order and is received once. One look
+is enough, because the wake-up is lost, if it is, while the kernel delivers other input. What
+comes after the look has a wake-up of its own. A connection that is paused or closing has
+no receive that could miss anything and is left alone.
+
+The rounds are started by a timer on the ring, and only while there are sockets to be looked
+at: a thread without traffic sleeps. A round reads one byte per connection. The looks are
+system calls, at most 32 per millisecond, and none is made for a connection that receives
+all the time. `lost_socket_wakeups` in `INFO` counts what was found.
+
 ### Turns of connections
 
 A thread serves its connections in turns, one of each per iteration of the loop, and sends
