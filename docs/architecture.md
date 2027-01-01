@@ -136,6 +136,7 @@ This is a sketch, not the code.
 | Wake-up through an eventfd read queued in each thread's io_uring | A thread blocked in the kernel sees a batch from another thread as an ordinary completion (see [Sharding and cross-core dispatch](#sharding-and-cross-core-dispatch)) | Implemented |
 | Stop on `SIGINT` / `SIGTERM`; a thread that fails stops the others | Clean exit | Implemented |
 | Output buffer limits: pausing a connection by cancelling its multishot receive, closing it at a hard limit | Bound memory per connection (see [Clients that do not read](#clients-that-do-not-read)) | Implemented |
+| Turns: a limit on what one connection has handled per iteration, and an order in which connections receive | No connection waits without limit because others send (see [Turns of connections](#turns-of-connections)) | Implemented |
 | Graceful shutdown: draining in-flight requests and replies before closing | Operability | Planned |
 | Registered (fixed) files for the sockets | Saves looking up the socket's file on every send (`fget`/`fput`). Measured at about 0.6% of the server's CPU time (profile of `get` on 2 cores); not worth it, because on the kernels the server supports a socket removed from the fixed table is only released once the requests that were issued before its removal have completed, so one send stuck on a client that does not read would keep closed sockets open | Not done |
 | Fixed (registered) buffers | A plain `send` cannot use them (only `SEND_ZC` can); receives already use the provided buffer ring | Not applicable |
@@ -163,6 +164,54 @@ a connection that is not paused, or one turn of the log on a replicated node): a
 is closed holding the limit and one reply more at most. `INFO` reports
 `connected_clients`, `clients_paused_for_output` and
 `client_output_buffer_limit_disconnections`.
+
+### Turns of connections
+
+A thread serves its connections in turns, one of each per iteration of the loop, and sends
+the replies of all of them at the end of it. Two things keep a connection that sends
+without end from holding up the others:
+
+- **The length of a turn.** In one iteration a connection has at most 1 MiB of input
+  handled, each command counted as 256 bytes more, so at most 4096 commands. The command
+  that reaches the limit is the last one and is executed whole. What is left is kept,
+  unparsed, the receive is cancelled, and the next iteration goes on with it.
+- **The order of the receives.** All connections of a thread, those between nodes included,
+  share its receive buffers (1024 of 16 KiB by default), and a multishot receive takes them
+  for as long as its socket has data. A receive that finds none free ends with `ENOBUFS`. A
+  connection that this happened to is the first to receive in the next iteration, in the
+  order of asking, and it receives one buffer only. So does one whose receive had to be
+  cancelled. Multishot receives are queued behind all of those. A connection returns to one
+  when a buffer comes back that is not full.
+
+*The bound.* A request that reaches its socket during one iteration can find no free buffer
+in the next, and is then received and executed in the one after that. Until its reply is
+sent, every other connection of the thread has three turns at most: **3 MiB of input or
+12,288 commands per other connection**, whichever is less, and the rest of the last command
+of each turn. Every further 1024 connections that were refused a buffer before it (as many
+as there are buffers) add one turn. Input that the kernel delivers beyond a turn, a full set
+of receive buffers at most, is copied in that time but not executed. The bound is on the
+work of the thread that the connection belongs to. Commands that other threads send to its
+shard come on top, and are limited in the same way by the turns on those threads.
+
+The bound is per connection, so the time it allows grows with the number of connections that
+send without end. A single command has no limit but that of its size (see
+[Limitations](limitations.md)).
+
+*What it costs.* A connection that sends less than a turn per iteration keeps its multishot
+receive and causes no request or system call that was not there before: a pipeline of a
+thousand small commands is far below the limit. One that sends more is received one buffer
+at a time, which takes one request per 16 KiB, submitted with the others of the iteration.
+
+*Going on.* A connection can be stopped for three reasons: its turn is over, its output is
+over the limit, or its next command is a write and the disk is behind with a snapshot. It
+is stopped for one of them at a time. The turn is over only until the next iteration, which
+begins with a list of these connections, and the thread does not sleep while there is one in
+the list. All three continue at the same place of the input and can end in one another.
+
+*Connections between nodes.* They run on the same loop and use the same receive buffers, but
+are not stopped and have no turns. Their receives are queued when their completions are
+handled, which is before those of any client, so one that found no buffer free gets one
+in the next iteration.
 
 `unsafe` is confined to the buffer-ring memory (tested under Miri), the event loop, the
 system-call wrappers and the SPSC ring (tested under Miri).
@@ -1015,8 +1064,8 @@ and leaves the old entry dead.
   at most 1.25 times the live bytes plus that floor. A test deletes or expires a random
   90% of the keys and holds the engine to this bound.
 - *What is not bounded.* The step is fixed. If clients produce garbage faster than one step
-  per loop iteration collects it (a long pipeline of overwrites does: a thread executes
-  everything it has received before it cleans again), dead bytes grow. With a memory limit
+  per loop iteration collects it (long pipelines of overwrites do: a thread executes up to a
+  turn of every connection before it cleans again), dead bytes grow. With a memory limit
   (`--max-memory`) they grow until the shard is full; from then on every write that needs
   room cleans until it has some, which paces the writers to the cleaner, and the dead
   bytes can be nearly all of the limit that is not live data until the burst is over.
@@ -1732,7 +1781,7 @@ Known costs: a walk step serialises up to one index segment (about 3,500 keys) i
 iteration, which delays the requests of that iteration; under load a snapshot takes about
 forty times the CPU time of its walk; and a burst of writes beyond the backlog limit waits
 for the disk. Earlier versions let the thread wait in place at that limit, in the middle of
-an iteration that can hold 16 MiB of requests, so that no client of the thread got a reply
+an iteration that could hold 16 MiB of requests, so that no client of the thread got a reply
 until the disk had taken what they copied: 10 to 20 seconds on a disk that takes 1 MiB per
 second. Before that they serialised a whole index segment ahead of the first change to it,
 and a thread whose 1 MiB buffer was full waited for the disk: on a laptop VM at 10 million
