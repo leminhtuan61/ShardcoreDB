@@ -53,31 +53,35 @@
 //! ```text
 //! Load::Begin   give up a snapshot of its own that the shard is writing,
 //!               replace the store by an empty one, create
-//!               "snap-<index>-<term>.scdb.tmp"
-//! Load::Chunk   append to the file; load the keys the bytes complete
-//! Load::End     on another thread: fsync, rename, fsync of the directory
+//!               "snap-<index>-<term>.scdb.tmp" *
+//! Load::Chunk   load the keys the bytes complete; append them to the file *
+//! Load::End     fsync, rename, fsync of the directory *
 //!               then: snapshot_loaded, and the older snapshot files go
-//! Load::Abort   remove the temporary file, replace the store by an empty
-//!               one
+//! Load::Abort   remove the temporary file *, replace the store by an
+//!               empty one
+//!
+//! * on the thread that writes the file, in this order; see `disk`
 //! ```
 //!
 //! **An iteration takes a bounded part.** The pieces arrive as fast as the
 //! connection brings them, many in one iteration if the other node is
 //! quick, and loading one means storing every key in it. An iteration
-//! therefore writes and loads at most [`CHUNK_BYTES`] of what has arrived
+//! therefore loads at most [`CHUNK_BYTES`] of what has arrived
 //! (one piece, if the node that sends makes its pieces longer than that),
 //! and the loop goes round again without sleeping while more waits
 //! ([`Loaded::more`]), so that clients, the log and the other nodes are
 //! looked after between two pieces. What has arrived and is not loaded
-//! yet is kept in memory; above [`HOLD_ABOVE`] bytes of it the thread
+//! yet, or is loaded and not yet written to the file, is kept in memory;
+//! above [`HOLD_ABOVE`] bytes of both together the thread
 //! stops receiving from the other nodes ([`Transfers::congested`]) until
 //! it is down to [`RELEASE_BELOW`], so that the bytes wait in the kernel
 //! and the sender, whose output then fills up, reads no further pieces.
 //! The heartbeats of the leader wait in the kernel with them, so at every
 //! tick of that time the member is told (`snapshot_waits`) and tells the
-//! leader that it is there: otherwise a node that loads slowly is taken
-//! for gone, the leader gives up its place if it needs the node for a
-//! majority, and the snapshot is begun again by the next one.
+//! leader that it is there: otherwise a node that loads slowly, or whose
+//! disk is busy, is taken for gone, the leader gives up its place if it
+//! needs the node for a majority, and the snapshot is begun again by the
+//! next one.
 //! That is all the memory a snapshot takes besides the store it becomes,
 //! whatever its length.
 //!
@@ -88,12 +92,14 @@
 //! announced make the load fail ([`Replica::snapshot_load_failed`]), and
 //! the member asks for another.
 //!
-//! **Nothing here makes the thread wait for the disk longer than a write
-//! of one piece into the page cache.** The sync of the file, the rename and the sync of
-//! the directory run on a thread of their own, and the loop looks every
-//! millisecond whether they are done; a store that holds many keys is
-//! dropped on a thread of its own as well. The steps of the member that
-//! come meanwhile wait in their order.
+//! **Nothing here makes the thread wait for the disk.** Not even a write
+//! into the page cache: on a busy disk the kernel makes the writer wait
+//! there. Everything that is done to the file of a snapshot that arrives is
+//! done by a thread of its own (see `disk`), and while the loop waits for it
+//! (for the file to be durable, or for less to wait for the disk) it looks
+//! every millisecond. A store that holds many keys is dropped on a thread of
+//! its own as well. The steps of the member that come meanwhile wait in
+//! their order.
 //!
 //! **What is on the disk stays usable.** The snapshot the shard had, and
 //! its log, are untouched until the new file is durable under its final
@@ -101,11 +107,10 @@
 //! sent the snapshot again; one that goes down after it starts from the
 //! new snapshot, whether or not its log has the mark of it yet.
 
+mod disk;
+
 use std::collections::VecDeque;
-use std::fs::{self, File};
-use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 use shardcoredb_replication::shard::{Load, SnapshotMeta, SnapshotRead};
@@ -117,7 +122,9 @@ use crate::filejob::{self, c_name};
 use crate::killpoint;
 use crate::persist::Shard;
 use crate::shardsnap::file_name;
-use crate::snapshot::{Expiry, ShardFile, ShardLoader, Step, TMP_SUFFIX};
+use crate::snapshot::{Expiry, ShardFile, ShardLoader, Step};
+
+use self::disk::Disk;
 
 /// The most bytes of a snapshot that this node puts into one frame, and
 /// so the most that one iteration copies of a file it sends. An iteration
@@ -136,7 +143,7 @@ const LOAD_RECORDS: usize = 4096;
 const DROP_ELSEWHERE_KEYS: usize = 4096;
 
 /// The thread stops receiving from other nodes while more bytes of a
-/// snapshot than this have arrived and are not loaded,
+/// snapshot than this have arrived and are not loaded and written,
 const HOLD_ABOVE: usize = 4 << 20;
 
 /// and receives again when no more than this many are left.
@@ -173,8 +180,6 @@ struct Install {
     meta: SnapshotMeta,
     /// The name its file will have.
     name: String,
-    /// The temporary file; `None` if it could not be created.
-    file: Option<File>,
     loader: ShardLoader,
     /// The length that was announced, and how much of it has arrived.
     len: u64,
@@ -187,21 +192,18 @@ struct Install {
     failed: Option<String>,
 }
 
-/// A snapshot that arrived in full and is being made durable on another
-/// thread.
+/// A snapshot that arrived in full, while the rest of its file is written
+/// and the file is made durable.
 #[derive(Debug)]
 struct Keeping {
     index: u64,
     name: String,
     file: ShardFile,
-    done: Receiver<io::Result<()>>,
 }
 
 /// See the [module](self) documentation.
 #[derive(Debug)]
 pub(super) struct Transfers {
-    /// The directory of the shard.
-    dir: PathBuf,
     shard: usize,
     shards: usize,
     /// The memory limit of the shard's store, or 0.
@@ -218,8 +220,11 @@ pub(super) struct Transfers {
     waiting: VecDeque<Load>,
     /// and the bytes of snapshot in them.
     waiting_bytes: usize,
-    /// The thread does not receive from other nodes because of them.
+    /// The thread does not receive from other nodes because of them, and
+    /// of what waits for the disk.
     congested: bool,
+    /// Writes the files of the snapshots that arrive.
+    disk: Disk,
     install: Option<Install>,
     keeping: Option<Keeping>,
 }
@@ -231,7 +236,6 @@ impl Transfers {
     /// ([`Shard::add_lane`]); it has none to begin with.
     pub(super) fn new(dir: PathBuf, shard: usize, shards: usize, limit: usize) -> Self {
         Self {
-            dir,
             shard,
             shards,
             limit,
@@ -241,6 +245,7 @@ impl Transfers {
             waiting: VecDeque::new(),
             waiting_bytes: 0,
             congested: false,
+            disk: Disk::new(dir),
             install: None,
             keeping: None,
         }
@@ -282,7 +287,7 @@ impl Transfers {
     /// `true` while something waits that no completion announces: the
     /// loop looks again shortly.
     pub(super) fn busy(&self) -> bool {
-        self.keeping.is_some() || !self.waiting.is_empty()
+        self.keeping.is_some() || !self.waiting.is_empty() || self.congested
     }
 
     /// `true` while a snapshot is on its way to another node or arrives
@@ -295,9 +300,10 @@ impl Transfers {
     /// a snapshot has arrived than is to be kept in memory; see the
     /// [module](self) documentation.
     pub(super) fn congested(&mut self) -> bool {
-        if self.waiting_bytes > HOLD_ABOVE {
+        let waiting = self.waiting_bytes + self.disk.waiting();
+        if waiting > HOLD_ABOVE {
             self.congested = true;
-        } else if self.waiting_bytes <= RELEASE_BELOW {
+        } else if waiting <= RELEASE_BELOW {
             self.congested = false;
         }
         self.congested
@@ -495,7 +501,7 @@ impl Transfers {
     /// Does what the member says about a snapshot that arrives, in its
     /// order and as far as it can be done now, and looks whether a
     /// snapshot that arrived in full has become durable. About
-    /// [`CHUNK_BYTES`] of the snapshot are written and loaded at most; see
+    /// [`CHUNK_BYTES`] of the snapshot are loaded at most; see
     /// the [module](self) documentation.
     pub(super) fn load(
         &mut self,
@@ -510,18 +516,11 @@ impl Transfers {
             self.waiting.push_back(load);
         }
         let mut loaded = Loaded::default();
-        if let Some(keeping) = &self.keeping {
-            let kept = match keeping.done.try_recv() {
-                Err(TryRecvError::Empty) => return loaded,
-                Ok(kept) => kept,
-                Err(TryRecvError::Disconnected) => {
-                    Err(io::Error::other("the thread that syncs the file has ended"))
-                }
+        if self.keeping.is_some() {
+            let Some(kept) = self.disk.outcome() else {
+                return loaded;
             };
-            let Some(Keeping {
-                index, name, file, ..
-            }) = self.keeping.take()
-            else {
+            let Some(Keeping { index, name, file }) = self.keeping.take() else {
                 return loaded;
             };
             match kept {
@@ -535,9 +534,7 @@ impl Transfers {
                     replica.snapshot_loaded(index);
                     loaded.installed = Some(file);
                 }
-                Err(error) => {
-                    self.failed(store, replica, index, &name, &error.to_string());
-                }
+                Err(problem) => self.failed(store, replica, index, &problem),
             }
         }
         let mut budget = CHUNK_BYTES;
@@ -564,7 +561,13 @@ impl Transfers {
                         && install.failed.is_none()
                     {
                         killpoint::reached("install-chunk");
-                        install.failed = install.take(store, &bytes).err();
+                        install.failed = match self.disk.outcome() {
+                            Some(Err(problem)) => Some(problem),
+                            _ => install.take(store, &bytes).err(),
+                        };
+                        if install.failed.is_none() {
+                            self.disk.write(bytes);
+                        }
                     }
                 }
                 Some(Load::End) => self.end(store, replica),
@@ -579,9 +582,8 @@ impl Transfers {
 
     /// Removes what a snapshot that will not be used has left.
     fn discard(&mut self) {
-        if let Some(install) = self.install.take() {
-            drop(install.file);
-            let _ = fs::remove_file(self.dir.join(format!("{}{TMP_SUFFIX}", install.name)));
+        if self.install.take().is_some() {
+            self.disk.discard();
         }
     }
 
@@ -589,15 +591,11 @@ impl Transfers {
         self.discard();
         empty(store, self.limit, true);
         let name = file_name(meta.mark.index, meta.mark.term);
-        let created = File::create(self.dir.join(format!("{name}{TMP_SUFFIX}")));
-        let (file, failed) = match created {
-            Ok(file) => (Some(file), None),
-            Err(error) => (None, Some(format!("cannot create its file: {error}"))),
-        };
+        let failed = (self.disk.begin(&name).err())
+            .map(|error| format!("cannot start a thread to write its file: {error}"));
         self.install = Some(Install {
             meta,
             name,
-            file,
             loader: ShardLoader::new(len, self.shard, self.shards, SHARD_LAYOUT, Expiry::Keep),
             len,
             received: 0,
@@ -615,74 +613,38 @@ impl Transfers {
         let index = install.meta.mark.index;
         let short = (!install.whole || install.received != install.len)
             .then(|| "it ends before its end".to_owned());
-        let problem = install.failed.take().or(short);
-        let file = match (problem, install.file.take()) {
-            (None, Some(file)) => file,
-            (problem, _) => {
-                let problem = problem.unwrap_or_else(|| "it has no file".to_owned());
-                self.failed(store, replica, index, &install.name, &problem);
-                return;
-            }
-        };
-        let (dir, name) = (self.dir.clone(), install.name.clone());
-        let (report, done) = mpsc::channel();
-        let keep = move || -> io::Result<()> {
-            killpoint::reached("install-sync");
-            file.sync_all()?;
-            drop(file);
-            killpoint::reached("install-rename");
-            fs::rename(dir.join(format!("{name}{TMP_SUFFIX}")), dir.join(&name))?;
-            killpoint::reached("install-syncdir");
-            File::open(&dir)?.sync_all()
-        };
-        let spawned = thread::Builder::new()
-            .name("scdb-install".to_owned())
-            .spawn(move || {
-                // If nobody waits, nobody needs to know.
-                let _ = report.send(keep());
-            });
-        match spawned {
-            Ok(_) => {
-                self.keeping = Some(Keeping {
-                    index,
-                    file: ShardFile {
-                        len: install.len,
-                        records: install.loader.loaded().keys,
-                    },
-                    name: install.name,
-                    done,
-                });
-            }
-            Err(error) => {
-                let problem = format!("cannot start a thread to sync its file: {error}");
-                self.failed(store, replica, index, &install.name, &problem);
-            }
+        if let Some(problem) = install.failed.take().or(short) {
+            self.failed(store, replica, index, &problem);
+            return;
         }
+        // An error of a write that is still to come is the outcome of this.
+        self.disk.keep();
+        self.keeping = Some(Keeping {
+            index,
+            file: ShardFile {
+                len: install.len,
+                records: install.loader.loaded().keys,
+            },
+            name: install.name,
+        });
     }
 
     /// A snapshot that arrived cannot be used: drops what was loaded of
     /// it and tells the member, which asks for another.
-    fn failed(
-        &mut self,
-        store: &mut Shard,
-        replica: &mut Replica,
-        index: u64,
-        name: &str,
-        problem: &str,
-    ) {
+    fn failed(&mut self, store: &mut Shard, replica: &mut Replica, index: u64, problem: &str) {
         eprintln!(
             "shardcoredb: shard {}: the snapshot of another node that ends at log entry {index} \
              cannot be used: {problem}. The shard asks for another",
             self.shard
         );
-        let _ = fs::remove_file(self.dir.join(format!("{name}{TMP_SUFFIX}")));
+        self.disk.discard();
         empty(store, self.limit, false);
         replica.snapshot_load_failed(index);
     }
 }
 
 impl Install {
-    /// Takes the next bytes: into the file, and their keys into `store`,
+    /// Takes the next bytes of the file: puts their keys into `store`,
     /// which holds them whatever its memory limit says, like the writes of
     /// the log.
     fn take(&mut self, store: &mut Shard, bytes: &[u8]) -> Result<(), String> {
@@ -693,11 +655,6 @@ impl Install {
                 self.len
             ));
         }
-        let Some(file) = &mut self.file else {
-            return Err("it has no file".to_owned());
-        };
-        file.write_all(bytes)
-            .map_err(|error| format!("cannot write its file: {error}"))?;
         self.loader.feed(bytes);
         let now_ms = self.meta.now_ms;
         loop {

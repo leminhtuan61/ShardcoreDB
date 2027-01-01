@@ -64,7 +64,14 @@ write that was answered is read afterwards from the node that was sent it; a nod
 stopped (`SIGSTOP`) just after it began a snapshot of its own and is sent one when it goes
 on, which it takes in place of its own; and two nodes of five are sent the snapshots of
 their shards at the same time (the nodes that stayed stand still until both are back, and
-the test goes round again if no shard was seen sending to both at once). A transfer of
+the test goes round again if no shard was seen sending to both at once). Seven tests are
+about the disk of the node that receives. In six it takes nothing for a while, which a pipe
+in place of the file does: for several election timeouts, in which the node answers its
+clients and the leader, which needs it for a majority, keeps its place; with snapshots that
+are longer than what may wait for the disk, of which the node takes in only a part; with a
+leader that ends itself in the middle and sends the same snapshot again, or is replaced by
+a node with a newer one; and with the node killed or told to stop. In the last the disk is
+full (`/dev/full`). A transfer of
 hundreds of megabytes is a test of its own that is not run by default (it writes and
 holds that much on each of three nodes; it has been run with 256 and with 512):
 
