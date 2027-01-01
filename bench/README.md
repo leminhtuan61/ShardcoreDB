@@ -1409,7 +1409,7 @@ absolute deviation of the samples and the mean, from `estimates.json`.
 - A committed comparison that includes kevy. The tables in this file cover Redis, Valkey
   and Dragonfly only. ShardcoreDB against Valkey on 1, 2 and 4 cores is in
   [`baselines/2026-12-23-docker-desktop-1c/`](baselines/2026-12-23-docker-desktop-1c/), `-2c/`
-  and `-4c/`, and summarised in the [top-level README](../README.md#local-results-2026-12-23);
+  and `-4c/`, and summarised in [docs/benchmarks.md](../docs/benchmarks.md#local-results-2026-12-23);
   earlier runs with Dragonfly on 2 cores are in
   [`baselines/2026-12-22-docker-desktop-2c/`](baselines/2026-12-22-docker-desktop-2c/) and
   [`baselines/2026-12-21-docker-desktop-2c/`](baselines/2026-12-21-docker-desktop-2c/).

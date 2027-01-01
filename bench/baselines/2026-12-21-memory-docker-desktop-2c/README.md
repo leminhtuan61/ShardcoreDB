@@ -4,7 +4,7 @@ A full run of the [memory suite](../../README.md#memory-suite) (`bench/memory.sh
 random value content, on 2 server cores, on a MacBook (Apple M1 Pro) inside the Docker
 Desktop Linux VM. It is the source of the memory tables in
 [`docs/benchmarks.md`](../../../docs/benchmarks.md#memory) and in the
-[top-level README](../../../README.md#memory-2026-12-21), which also list what the numbers
+[top-level README](../../../README.md#memory-2026-12-21-and-2026-12-30), which also list what the numbers
 do and do not show.
 
 | Target | What it is |
