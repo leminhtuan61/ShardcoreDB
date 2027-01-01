@@ -471,6 +471,7 @@ the replies the clients got are those of a single store.
 | `members-partial` | The node that drives a change goes down when none, some or all of its shards have made it; another node finishes |
 | `members-leader` | The node that leads every shard is removed, then a node that leads shard 0 and not every other shard |
 | `members-snapshot` | A learner is added behind a cut log and caught up with a snapshot; the leader or the learner goes down while it arrives, or the learner is removed |
+| `members-lost-shard` | A member loses the log and the snapshots of one of its shards, and nothing else, under crashes and cut links. It is started again and again and ends each time, until it is removed and replaced |
 | `members-joins-long` | A learner gets the log from its first entry and holds enough of it for a snapshot before it has applied the entry that adds it, which is the first to name the members; there it goes on, or it or the leader goes down. No snapshot without members may be begun, and every shard of the learner has one in the end |
 | `members-lost-disk` | A member loses its disk under crashes and cut links, is removed and replaced; in half of the runs the machine comes back at once under the id it had, to join or as one of a new cluster |
 | `members-returns` | The changes of `members-chaos` with its faults, in which every machine that loses its disk comes back at once under the id it had |
@@ -678,7 +679,7 @@ python3 docker/dev/upgrade-check.py /target/before/debug/shardcoredb "$CARGO_TAR
 | `stopped` | A cluster of the old server writes until every shard has snapshots and a cut log, and is stopped with `SIGTERM`. The new server on those directories has every write, every `node.meta` is of its version afterwards, and the members change from there: a fourth node is added, sent a snapshot and promoted, the first node is removed and ends, and the three members have every write after a restart |
 | `killed` | The same, with the old cluster ended by `SIGKILL` in the middle of writes |
 | `interrupted` | The new server, started on directories of the old one, ends itself where `node.meta` is written anew (`meta-write`, `meta-rename`): the file is the old one still, and the next start goes on and has every write |
-| `mixed` | Two nodes of one version and one of the other, both ways round, on directories of the old server: the two go on and take writes, the new server names both versions of the protocol in its log, and the new server on all three directories afterwards has every write, also those of the meantime |
+| `mixed` | Two nodes of one version and one of the other, both ways round, on directories of the old server: the two go on and take writes, the new server names both versions of the protocol in its log or, if they speak the same one, the third node takes the writes as well, and the new server on all three directories afterwards has every write, also those of the meantime |
 | `back` | The old server on a directory the new one has written refuses, and changes no file of it but `LOCK`, in which every server that takes a directory writes its process id |
 
 The changes of the members are made with the `MEMBER` commands of the new server. The exit status is 0 if every step holds; if one does

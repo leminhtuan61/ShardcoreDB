@@ -168,6 +168,8 @@ struct Slot {
     caught_up_recorded: AtomicBool,
     /// See [`NodeStatus::set_catching_up`].
     catching_up: AtomicU8,
+    /// See [`NodeStatus::set_log`].
+    log: AtomicU64,
     counters: [AtomicU64; COUNTERS],
     /// See [`NodeStatus::publish_members`]. Locked for a moment, by the
     /// thread of the shard at its ticks and by whoever answers `MEMBER`
@@ -659,6 +661,21 @@ impl NodeStatus {
         self.slots
             .get(shard as usize)
             .is_some_and(|slot| slot.caught_up_recorded.load(Ordering::Relaxed))
+    }
+
+    /// The log of `shard` has been through this many files that are synced
+    /// with records in them. Said by the thread of the shard; the thread of
+    /// the first one writes it down.
+    pub fn set_log(&self, shard: u32, files: u64) {
+        self.slots[shard as usize]
+            .log
+            .store(files, Ordering::Relaxed);
+    }
+
+    /// What [`set_log`](Self::set_log) was last told for `shard`.
+    pub fn log(&self, shard: u32) -> u64 {
+        let slot = self.slots.get(shard as usize);
+        slot.map_or(0, |slot| slot.log.load(Ordering::Relaxed))
     }
 
     /// Says whether `shard` has not caught up since the node was empty, and

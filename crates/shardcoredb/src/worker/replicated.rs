@@ -444,7 +444,7 @@ use shardcoredb_replication::shard::{
     ChangeError, Do, Fatal, LinkError, LinkNews, Links, Output, ShardConfig, SnapshotMeta,
 };
 use shardcoredb_replication::ticks::{Due, Ticker};
-use shardcoredb_replication::wal::SnapshotMark;
+use shardcoredb_replication::wal::{SEGMENT_HEADER_LEN, SnapshotMark};
 use shardcoredb_storage::{Engine, ShardStore};
 
 use self::transfer::Transfers;
@@ -453,7 +453,7 @@ use crate::cluster::names::Answer;
 use crate::cluster::reach::{Next, Reach, Source};
 use crate::cluster::{
     CatchingUp, FoundingStatus, META_NAME, NodeMeta, NodeStatus, Peer, Roster, Settings,
-    ShardFigures, WalSync, random, removed_message,
+    ShardFigures, WalSync, logs, random, removed_message,
 };
 use crate::dispatch::replicated::{Replica, Stop, Waiting, describe_members, members_asked};
 use crate::dispatch::{SHARD_LAYOUT, ShardOutcome};
@@ -522,6 +522,15 @@ const REMOVED_SAY_TICKS: usize = 500;
 /// A node whose cluster is not founded says which nodes it waits for
 /// every this many ticks.
 const FOUNDING_SAY_TICKS: u32 = 100;
+
+/// What is to be done with a node that has committed another log than its
+/// leader. Which of the two lost something is not known here, and the one
+/// that stops may be the one that did not.
+const KEEP: &str = "Keep this data directory, and do not start the node again on it for now. One of \
+     the two nodes has lost a part of its log, and it may be the other one: this directory can \
+     hold the only copy of writes that were answered. Find out which of them it was before you \
+     replace either; docs/replication.md says how, under 'Two nodes that have committed \
+     different logs'";
 
 /// What to do with a node that cannot come back under its id.
 const REPLACE: &str = "Do not start the node again on this directory. Replace it: start a new \
@@ -633,6 +642,8 @@ struct MetaWriter {
     /// The members have changed since that write was begun, or a write
     /// failed: another one follows.
     pending: bool,
+    /// The same for the logs, which alone have got further.
+    logs_pending: bool,
     /// The shards that the file names as not caught up, or named when a
     /// write that has not ended was begun.
     named: Vec<u32>,
@@ -651,6 +662,7 @@ impl MetaWriter {
             meta,
             writing: None,
             pending: false,
+            logs_pending: false,
             named,
             writing_names: Vec::new(),
         })
@@ -680,6 +692,17 @@ impl MetaWriter {
         }
     }
 
+    /// Takes over how far the logs of the shards have got.
+    fn logs(&mut self, status: &NodeStatus) {
+        for (shard, number) in (0..).zip(self.meta.logs.iter_mut().flatten()) {
+            let synced = status.log(shard);
+            if synced > *number {
+                *number = synced;
+                self.logs_pending = true;
+            }
+        }
+    }
+
     /// Writes down what the founding of the cluster has come to. Waits for
     /// the disk: until the cluster is founded the node serves nobody, and
     /// its first shard has nothing else to do.
@@ -693,6 +716,7 @@ impl MetaWriter {
         }
         self.meta.founded(record, unsure);
         self.pending = false;
+        self.logs_pending = false;
         self.named = Self::names(&self.meta);
         self.meta.write_founding(&self.dir)
     }
@@ -738,7 +762,8 @@ impl MetaWriter {
             recorded.extend(self.named.iter().filter(|shard| !names.contains(shard)));
             self.named = names;
         }
-        if !std::mem::take(&mut self.pending) {
+        let members = std::mem::take(&mut self.pending);
+        if !std::mem::take(&mut self.logs_pending) && !members {
             return recorded;
         }
         self.writing_names = Self::names(&self.meta);
@@ -748,7 +773,10 @@ impl MetaWriter {
             .name("scdb-meta".to_owned())
             .spawn(move || {
                 // If nobody waits, nobody needs to know.
-                let _ = report.send(meta.write(&dir));
+                let _ = report.send(match members {
+                    true => meta.write(&dir),
+                    false => meta.write_logs(&dir),
+                });
             });
         match spawned {
             Ok(_) => self.writing = Some(written),
@@ -1063,6 +1091,7 @@ fn member_failed(shard: usize, stop: Stop) -> io::Error {
              disk lost what was written and not synced. Such a node cannot rejoin its cluster \
              under its id, because the others count on what it had acknowledged. {REPLACE}"
         ),
+        false if matches!(stop, Stop::Log(Fatal::Diverged(_))) => format!(". {KEEP}"),
         false if matches!(stop, Stop::Log(Fatal::Unfit { .. })) => format!(". {REPLACE}"),
         false => String::new(),
     };
@@ -1481,8 +1510,13 @@ impl Worker {
             replication.status.set_caught_up(id);
             replication.recording = true;
         }
+        if let Some((segment, end)) = store.wal().map(WalFile::synced) {
+            let records = end > SEGMENT_HEADER_LEN as u64;
+            (replication.status).set_log(id, logs::files(segment, records));
+        }
         if let Some(meta) = &mut replication.meta {
             meta.caught_up(&replication.status);
+            meta.logs(&replication.status);
             for shard in meta.tick() {
                 replication.status.set_caught_up_recorded(shard);
             }

@@ -62,6 +62,8 @@ mod lock;
 #[cfg(feature = "replication")]
 pub use lock::DirLock;
 #[cfg(feature = "replication")]
+pub(crate) mod logs;
+#[cfg(feature = "replication")]
 mod meta;
 #[cfg(feature = "replication")]
 pub use meta::{
@@ -84,7 +86,7 @@ pub const META_TMP_NAME: &str = "node.meta.tmp";
 /// has the members the node was started with and nothing of what became of
 /// them, and one of version 2, which says nothing of how the cluster was
 /// founded, are read and written anew in this version.
-pub const META_VERSION: u32 = 3;
+pub const META_VERSION: u32 = 4;
 /// Name of the file in the data directory that a running server holds a
 /// lock on.
 pub const LOCK_NAME: &str = "LOCK";
@@ -719,6 +721,16 @@ pub enum Error {
         /// What is in it.
         holds: String,
     },
+    /// The logs of some shards are gone, or are not those that were there.
+    ShardsLost {
+        /// The data directory.
+        path: PathBuf,
+        /// What is missing, a sentence for each of those shards.
+        missing: Vec<String>,
+        /// `node.meta` is of an earlier version of the server, whose first
+        /// start may have been ended before it had begun every log.
+        earlier: bool,
+    },
     /// The data directory is that of a node that was removed from its
     /// cluster.
     Removed {
@@ -852,6 +864,32 @@ impl fmt::Display for Error {
                  is started without --cluster-state join; a node that joins anew does so \
                  under an id that was never used in the cluster, with a directory of its own",
                 path.display()
+            ),
+            Self::ShardsLost {
+                path,
+                missing,
+                earlier,
+            } => write!(
+                f,
+                "the data directory {} has lost what it held of its shards: {}. No shard was \
+                 opened. If the files were moved or mixed up, put them back as they were when \
+                 the server last stopped, all from this node and that moment. If they are \
+                 gone, the node cannot rejoin its cluster under its id, because the others \
+                 count on what it had acknowledged and voted for. Replace it: start a new node \
+                 under an id the cluster never had with --cluster-state join, add and promote \
+                 it with MEMBER ADD and MEMBER PROMOTE on the node that leads, and take this \
+                 one out with MEMBER REMOVE{}",
+                path.display(),
+                missing.join("; "),
+                match earlier {
+                    true =>
+                        ". There is one other case: node.meta was written by an earlier version \
+                         of the server, and if that server was ended during the very first start \
+                         of this node, before it said where it listens, it had not begun every \
+                         log yet. Such a node has answered nothing: empty the directory and give \
+                         the command of its first start again",
+                    false => "",
+                },
             ),
             Self::Removed {
                 node,

@@ -183,7 +183,14 @@ fn a_second_server_on_a_data_directory_does_not_start() {
         c.call(&[b"SET", b"k", b"v"]),
         Reply::Simple("OK".to_owned())
     );
-    let before = fs::read_to_string(dir.path().join("node.meta")).unwrap();
+    // The file follows the logs to their first records.
+    let meta = || fs::read_to_string(dir.path().join("node.meta")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !meta().contains("\nlogs 1 1\n") {
+        assert!(Instant::now() < deadline, "{}", meta());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let before = meta();
 
     // With the same settings, and with others: the lock comes before
     // anything of the directory is looked at.
@@ -201,10 +208,7 @@ fn a_second_server_on_a_data_directory_does_not_start() {
     }
     // The server that holds the directory is not disturbed.
     assert_eq!(c.get("k").as_deref(), Some("v"));
-    assert_eq!(
-        fs::read_to_string(dir.path().join("node.meta")).unwrap(),
-        before
-    );
+    assert_eq!(meta(), before);
 
     // The lock goes with the process, however it ends; the file stays.
     server.stop(libc::SIGKILL);

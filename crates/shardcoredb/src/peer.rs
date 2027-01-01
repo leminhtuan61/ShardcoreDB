@@ -1306,13 +1306,15 @@ impl Peers {
             matched: conn.node.is_some(),
             why,
         });
+        // Ends the receive and the send, and a connect that is not made.
+        // Also without any of them: dropping the connection closes the
+        // descriptor, but the kernel can hold the socket for longer, by a
+        // request that has completed, and the other end would not be told.
+        // What was sent before still arrives.
+        let _ = conn.socket.shutdown(Shutdown::Both);
         if conn.busy() {
-            // Ends the receive and the send, and a connect that is not
-            // made.
-            let _ = conn.socket.shutdown(Shutdown::Both);
             self.draining.push(conn);
         }
-        // Otherwise dropping the connection closes its socket.
     }
 
     /// A completion arrived for a connection that is closed.
