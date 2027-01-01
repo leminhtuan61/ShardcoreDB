@@ -925,7 +925,8 @@ impl<S: ServerStore> Dispatcher<S> {
             node.info_section(&mut text);
             sections.push(Section::Text(text));
         }
-        let figures = |section: &Section| !matches!(section, Section::Text(_));
+        let figures =
+            |section: &Section| !matches!(section, Section::Text(_) | Section::Clients(_));
         match &reply {
             StatsReply::Info(sections) if sections.iter().any(figures) => {
                 self.gather_replicated(conn, queue, reply, Shape::Figures);

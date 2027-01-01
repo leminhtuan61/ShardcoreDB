@@ -192,7 +192,8 @@ server starts, and `INFO server` shows it as `multi_key`.
   refused with a `CROSSSLOT` error. Nothing is held and nothing waits.
 
 `--multi-key` also decides which keys a [transaction](architecture.md#transactions) can name:
-with `atomic` keys of any threads, with `split` only keys of one thread.
+with `atomic` keys of any threads, with `split` only keys of one thread. The keys it
+[watches](architecture.md#watch) count as well.
 
 Commands on one key, and commands whose keys are all on one thread (keys with one
 [hash tag](commands.md#hash-tags), or a server with one thread), are the same with both
@@ -559,7 +560,7 @@ shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcore
 - `--multi-key atomic` is refused with `--peers`, and `--multi-key` is `split` with it:
   every shard carries out its part of a command through its own log.
 - There are no transactions with `--peers`: every command after `MULTI` is refused, and so
-  is `EXEC`.
+  are `EXEC` and `WATCH`.
 - `--hot-keys on` is refused with `--peers`, and `--hot-keys` is `off` by default with it:
   a thread would answer a read from its copy of a [hot key](#hot-keys) without asking the
   shard's group whether the copy is current.

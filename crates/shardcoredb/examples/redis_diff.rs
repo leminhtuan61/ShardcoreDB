@@ -37,6 +37,16 @@
 //! outside of transactions is what ShardcoreDB answers differently there:
 //! `DBSIZE`, and `MSETNX` on keys of several shards.
 //!
+//! Before one batch in three, or somewhere in it, the connection sends
+//! `WATCH` for a few keys as well, now and then `UNWATCH`, and the batches of
+//! the other connections change these keys until the next transaction. Both
+//! servers must then carry it out, or both must not. That is the same on both
+//! only if it is certain which commands changed a key. So before a batch of a
+//! connection that watches keys the harness waits for their deadlines too,
+//! does not watch a key that the same batch has given a deadline before, and
+//! sends `UNWATCH` first if a reply about one of the keys fell under case 2
+//! or 3 below, or the batch has an `EXPIRE` with `GT` or `LT` for one.
+//!
 //! # Collections
 //!
 //! Every type of command is sent to every key, so commands meet keys of
@@ -368,6 +378,8 @@ enum Kind {
     Unordered { pairs: bool },
     /// `DBSIZE`: depends on every key, names none.
     Dbsize,
+    /// `WATCH`. Redis does not remove a key that has run out for it.
+    Watch,
 }
 
 struct Command {
@@ -380,6 +392,24 @@ struct Command {
 impl Command {
     fn new(args: Vec<Vec<u8>>, keys: Vec<usize>, kind: Kind) -> Self {
         Self { args, keys, kind }
+    }
+
+    /// `WATCH` or `UNWATCH`.
+    fn is_about_watched_keys(&self) -> bool {
+        self.kind == Kind::Watch || self.args[0].eq_ignore_ascii_case(b"UNWATCH")
+    }
+
+    /// Whether it does something can depend on the moment.
+    fn may_be_too_close(&self) -> bool {
+        matches!(self.kind, Kind::Expire { compares: true, .. })
+    }
+
+    fn sets_a_deadline(&self) -> bool {
+        match self.kind {
+            Kind::Expire { .. } => true,
+            Kind::Set { expiry, .. } => matches!(expiry, Expiry::In(_) | Expiry::At(_)),
+            _ => false,
+        }
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
@@ -481,7 +511,7 @@ impl Generator {
         let fits = |command: &Command| {
             let keys = &command.keys;
             let one_shard = keys.iter().all(has_tag) || keys.iter().all(|key| *key == keys[0]);
-            command.kind != Kind::Dbsize
+            !matches!(command.kind, Kind::Dbsize | Kind::Watch)
                 && (command.kind != Kind::Msetnx || one_shard)
                 && (!tagged || keys.iter().all(has_tag))
         };
@@ -503,6 +533,33 @@ impl Generator {
             at += len.max(1);
         }
         found
+    }
+
+    /// Puts a `WATCH` or an `UNWATCH` into `batch`, from `first` on, or
+    /// neither. With `tagged` only keys with the hash tag are watched.
+    fn watch(&mut self, batch: &mut Vec<Command>, first: usize, tagged: bool) {
+        let at = |rng: &mut Rng, len: usize| first + rng.below((len - first + 1) as u64) as usize;
+        if self.rng.one_in(20) {
+            let at = at(&mut self.rng, batch.len());
+            batch.insert(at, self.simple("UNWATCH", Vec::new(), Kind::Plain));
+        }
+        if !self.rng.one_in(3) {
+            return;
+        }
+        let at = at(&mut self.rng, batch.len());
+        let mut keys = self.several_keys(3);
+        if tagged {
+            for key in &mut keys {
+                *key = *key / 4 * 4 + 3;
+            }
+        }
+        let unclear = batch.iter().enumerate().any(|(i, command)| {
+            command.keys.iter().any(|key| keys.contains(key))
+                && (command.may_be_too_close() || i < at && command.sets_a_deadline())
+        });
+        if !unclear && keys.iter().all(|&key| key < self.keys.len()) {
+            batch.insert(at, self.simple("WATCH", keys, Kind::Watch));
+        }
     }
 
     /// Keys of one shard: some of those with the hash tag `{t}`, or one key
@@ -1179,6 +1236,10 @@ struct Stats {
     /// a command in them.
     transactions: u64,
     transactions_refused: u64,
+    /// Of connections that watched keys: carried out, and not carried out
+    /// because one had changed.
+    unchanged: u64,
+    changed: u64,
     /// Times a key was found to have outlived its deadline: the commands
     /// after that saw it expired on both servers.
     expirations: u64,
@@ -1420,7 +1481,7 @@ fn judge(
             command.kind,
             Kind::Plain | Kind::Ttl { .. } | Kind::Unordered { .. }
         );
-        if looked_up && !(replicated_node && read) {
+        if looked_up && !(replicated_node && read) && command.kind != Kind::Watch {
             state.lingering = false;
         }
     }
@@ -1505,7 +1566,12 @@ fn judge(
     let unsure = (expiring || too_close) && !same;
     let failed = is_error(redis) && is_error(shardcoredb);
     match command.kind {
-        Kind::Plain | Kind::Fails | Kind::Ttl { .. } | Kind::Unordered { .. } | Kind::Dbsize => {}
+        Kind::Plain
+        | Kind::Fails
+        | Kind::Ttl { .. }
+        | Kind::Unordered { .. }
+        | Kind::Dbsize
+        | Kind::Watch => {}
         // Whatever the servers thought of the keys before, they are gone on
         // both now.
         Kind::Del if !failed => {
@@ -1834,7 +1900,19 @@ fn lossy(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 // The run
 
+/// The keys a connection watches.
+#[derive(Debug, Default, Clone)]
+struct Watched {
+    keys: Vec<usize>,
+    /// Whether one of them has changed may not be the same on both servers.
+    unsure: bool,
+    /// The commands on these keys since, with the replies, for a report.
+    since: Vec<String>,
+}
+
 struct Harness {
+    /// By connection.
+    watched: Vec<Watched>,
     redis: Vec<Conn>,
     shardcoredb: Vec<Conn>,
     keys: Vec<KeyState>,
@@ -1843,14 +1921,56 @@ struct Harness {
 }
 
 impl Harness {
-    /// Waits until no key of `batch` is close to its deadline.
-    fn wait_for_deadlines(&mut self, batch: &[Command]) {
+    /// What each connection watches after connection `conn` has sent `batch`.
+    fn follow_watches(
+        &mut self,
+        batch: &[Command],
+        transactions: &[Range<usize>],
+        conn: usize,
+        replies: (&[Vec<u8>], &[Vec<u8>]),
+    ) {
+        for (other, watched) in self.watched.iter_mut().enumerate() {
+            for (at, command) in batch.iter().enumerate() {
+                if other != conn && command.keys.iter().any(|key| watched.keys.contains(key)) {
+                    watched.since.push(with_replies(command, replies, at));
+                }
+            }
+        }
+        let watched = &mut self.watched[conn];
+        for at in 0..=batch.len() {
+            if transactions.iter().any(|one| one.end == at) {
+                *watched = Watched::default();
+            }
+            let Some(command) = batch.get(at) else {
+                break;
+            };
+            if transactions.iter().any(|one| one.contains(&at)) {
+                continue;
+            }
+            if command.keys.iter().any(|key| watched.keys.contains(key)) {
+                watched.since.push(with_replies(command, replies, at));
+            }
+            if command.kind == Kind::Watch {
+                watched.keys.extend(&command.keys);
+            } else if command.is_about_watched_keys() {
+                *watched = Watched::default();
+            }
+        }
+        for watched in &mut self.watched {
+            watched.unsure |= watched.keys.iter().any(|&key| self.keys[key].tainted);
+        }
+    }
+
+    /// Waits until no key of `batch`, and none that connection `conn`
+    /// watches, is close to its deadline.
+    fn wait_for_deadlines(&mut self, batch: &[Command], conn: usize) {
         let started = Instant::now();
         loop {
             let now = now_ms();
             let clear_at = batch
                 .iter()
                 .flat_map(|command| &command.keys)
+                .chain(&self.watched[conn].keys)
                 .filter_map(|&key| self.keys[key].deadline)
                 .filter(|&(lo, hi)| {
                     lo.saturating_sub(SLACK_MS + LOOKAHEAD_MS) <= now
@@ -1880,7 +2000,7 @@ impl Harness {
         conn: usize,
         context: &str,
     ) -> io::Result<bool> {
-        self.wait_for_deadlines(batch);
+        self.wait_for_deadlines(batch, conn);
         let mut requests = Vec::new();
         let mut frames = transactions.iter().peekable();
         for at in 0..=batch.len() {
@@ -1945,10 +2065,37 @@ impl Harness {
                 );
                 println!("  Redis:      {}", lossy(&one.1));
                 println!("  ShardcoreDB: {}", lossy(&other.1));
+                println!("  before this batch connection {conn} watched:");
+                let watched = &self.watched[conn];
+                for &key in &watched.keys {
+                    println!("    key {key}: {:?}", self.keys[key]);
+                }
+                println!("  and there have been since, on these keys:");
+                for line in &watched.since {
+                    println!("    {line}");
+                }
+                println!("  the batch up to the transaction:");
+                for (at, command) in batch[..transaction.start].iter().enumerate() {
+                    let replies = (&redis.replies[..], &shardcoredb.replies[..]);
+                    println!("    {}", with_replies(command, replies, at));
+                }
                 return Ok(false);
             }
             self.stats.transactions += 1;
-            self.stats.transactions_refused += u64::from(!one.0);
+            let changed = one.1.ends_with(b"*-1\r\n");
+            self.stats.transactions_refused += u64::from(!one.0 && !changed);
+            self.stats.changed += u64::from(changed);
+            let last = batch[..transaction.start]
+                .iter()
+                .rposition(Command::is_about_watched_keys);
+            let watches = match last {
+                Some(last) => {
+                    batch[last].kind == Kind::Watch
+                        && !transactions[..at].iter().any(|one| one.end > last)
+                }
+                None => at == 0 && !self.watched[conn].keys.is_empty(),
+            };
+            self.stats.unchanged += u64::from(one.0 && watches);
         }
         let refused = |index: usize| {
             let at = transactions.iter().position(|one| one.contains(&index));
@@ -2007,6 +2154,7 @@ impl Harness {
             }
             return Ok(false);
         }
+        self.follow_watches(batch, transactions, conn, (redis, shardcoredb));
         Ok(true)
     }
 
@@ -2023,6 +2171,16 @@ impl Harness {
                 Command::new(args, vec![key], Kind::Del)
             })
             .collect()
+    }
+}
+
+/// Command `at` of a batch with the replies of Redis and of ShardcoreDB.
+fn with_replies(command: &Command, replies: (&[Vec<u8>], &[Vec<u8>]), at: usize) -> String {
+    let (redis, shardcoredb) = (lossy(&replies.0[at]), lossy(&replies.1[at]));
+    if redis == shardcoredb {
+        format!("{} -> {redis}", command.text())
+    } else {
+        format!("{} -> {redis} and {shardcoredb}", command.text())
     }
 }
 
@@ -2099,6 +2257,7 @@ fn connect_all(addr: &str, count: usize, what: &str) -> io::Result<Vec<Conn>> {
 
 fn run(options: &Options) -> io::Result<bool> {
     let mut harness = Harness {
+        watched: vec![Watched::default(); options.connections],
         redis: connect_all(&options.redis, options.connections, "Redis")?,
         shardcoredb: connect_all(&options.shardcoredb, options.connections, "ShardcoreDB")?,
         keys: vec![KeyState::default(); options.keys],
@@ -2166,10 +2325,26 @@ fn run(options: &Options) -> io::Result<bool> {
         let size = size.min(options.commands - done);
         let conn = generator.rng.below(options.connections as u64) as usize;
         let mut batch = harness.resync(&generator);
-        let resyncs = batch.len();
+        let mut resyncs = batch.len();
         batch.extend((0..size).map(|_| generator.next()));
+        if options.transactions {
+            generator.watch(&mut batch, resyncs, options.split);
+            let watched = &harness.watched[conn];
+            let unsure = watched.unsure
+                || batch.iter().any(|command| {
+                    command.may_be_too_close()
+                        && command.keys.iter().any(|key| watched.keys.contains(key))
+                });
+            if unsure {
+                batch.insert(0, generator.simple("UNWATCH", Vec::new(), Kind::Plain));
+                resyncs += 1;
+            }
+        }
         for command in &batch[resyncs..] {
-            harness.stats.by_name.0[name_index(command)] += 1;
+            // Beside the stream, like what brings the keys back in line.
+            if !command.is_about_watched_keys() {
+                harness.stats.by_name.0[name_index(command)] += 1;
+            }
         }
 
         let transactions = if options.transactions {
@@ -2237,6 +2412,11 @@ fn run(options: &Options) -> io::Result<bool> {
         println!(
             "  {:>10} transactions, {} of them refused by both servers",
             stats.transactions, stats.transactions_refused
+        );
+        println!(
+            "  {:>10} transactions with watched keys carried out, and {} not, because a key \
+             had changed",
+            stats.unchanged, stats.changed
         );
     }
     println!(

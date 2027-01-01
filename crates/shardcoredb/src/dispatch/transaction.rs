@@ -1,4 +1,4 @@
-//! `MULTI`, `EXEC` and `DISCARD`.
+//! `MULTI`, `EXEC`, `DISCARD`, `WATCH` and `UNWATCH`.
 //!
 //! Between `MULTI` and `EXEC` the commands of a connection are checked and
 //! queued ([`Dispatcher::queue_command`]); no shard knows of them. `EXEC`
@@ -20,8 +20,17 @@
 //! `DBSIZE`, `INFO` and `BGSAVE` look at every shard and name no key. They
 //! are carried out after the shares, as if they had been sent right behind
 //! the transaction ([`After`]).
+//!
+//! `WATCH` ([`Dispatcher::watch`]) has every shard enter its keys in a table
+//! and answer with a number for each, which is another one after every
+//! change. The connection keeps them ([`Watching`]), and `EXEC` sends them
+//! along as entries of the shares ([`What::Watched`]), held like keys that
+//! are read. A shard compares them before it carries its share out or
+//! accepts it, and answers with a null array if one is not the same. Of an
+//! accepted share it says when the first of its watched keys expires, since
+//! that is a change too and can come before the decision.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
 
@@ -31,14 +40,15 @@ use super::{
     ServerCommand, ServerStore, Ticket, key_hash, shard_of, shard_of_hashed,
 };
 use crate::collections::CollectionCommand;
-use crate::command::{self, Command, Routing};
+use crate::command::{self, Command, Engine, Routing};
 use crate::hot::{ByHash, Held, HeldBody, HotKeys};
 use crate::info::StatsReply;
 use crate::replies::{ReplyQueue, ResultKind, Results};
-use crate::transaction::{MAX_BYTES, MAX_ENTRIES, Queued};
+use crate::transaction::{MAX_BYTES, MAX_ENTRIES, Queued, Watching, push_number};
 
 const NESTED: &str = "ERR MULTI calls can not be nested";
 const NOT_INSIDE: &str = "ERR Command not allowed inside a transaction";
+const WATCH_INSIDE: &str = "ERR WATCH inside MULTI is not allowed";
 const SPOILED: &str = "EXECABORT Transaction discarded because of previous errors.";
 const EXEC_ARITY: &str = "EXECABORT Transaction discarded because of: wrong number of arguments \
      for 'exec' command";
@@ -58,12 +68,14 @@ pub(super) fn out_of_memory(out: &mut Vec<u8>) {
     encode::error(out, OUT_OF_MEMORY);
 }
 
-/// The commands that open and end a transaction.
+/// The commands that open and end a transaction, and those on watched keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Control {
     Multi,
     Exec,
     Discard,
+    Watch,
+    Unwatch,
 }
 
 impl Control {
@@ -75,6 +87,10 @@ impl Control {
             Self::Exec
         } else if is("DISCARD") {
             Self::Discard
+        } else if is("WATCH") {
+            Self::Watch
+        } else if is("UNWATCH") {
+            Self::Unwatch
         } else {
             return None;
         })
@@ -85,6 +101,16 @@ impl Control {
             Self::Multi => "multi",
             Self::Exec => "exec",
             Self::Discard => "discard",
+            Self::Watch => "watch",
+            Self::Unwatch => "unwatch",
+        }
+    }
+
+    /// `true` if it can have `args` arguments, its name included.
+    fn arity_ok(self, args: usize) -> bool {
+        match self {
+            Self::Watch => args > 1,
+            _ => args == 1,
         }
     }
 }
@@ -92,8 +118,9 @@ impl Control {
 /// What a shard carries out of a transaction: entries one after another,
 /// each the slot of its command in the reply queue of the transaction
 /// (4 bytes), its [`What`] (1 byte), the length of its bytes (4 bytes) and
-/// the bytes: the request for [`What::Whole`], else a [`KeyList`] of the
-/// keys that the shard owns. Numbers are little-endian.
+/// the bytes: the request for [`What::Whole`], the number (8 bytes) and the
+/// key for [`What::Watched`], else a [`KeyList`] of the keys that the shard
+/// owns. The watched keys come first. Numbers are little-endian.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Share<'a> {
     rest: &'a [u8],
@@ -130,6 +157,7 @@ impl<'a> Share<'a> {
                         all.extend(keys.into_iter().map(|key| (key, write)));
                     }
                 }
+                What::Watched => all.push((bytes.get(8..).unwrap_or_default(), false)),
                 what => {
                     let multi = what.list();
                     let write = matches!(multi, Multi::Del | Multi::Mset);
@@ -140,13 +168,25 @@ impl<'a> Share<'a> {
         all
     }
 
+    /// The watched keys and their numbers.
+    pub(super) fn watched(self) -> impl Iterator<Item = (&'a [u8], u64)> {
+        self.take_while(|entry| entry.1 == What::Watched)
+            .filter_map(|(_, _, bytes)| {
+                let (number, key) = bytes.split_first_chunk::<8>()?;
+                Some((key, u64::from_le_bytes(*number)))
+            })
+    }
+
     /// For how many outstanding results of its slot the share stands.
     fn results(self) -> u32 {
-        self.map(|(_, what, bytes)| match what {
+        // That the watched keys have been compared is one, for all of them.
+        let compared = u32::from(self.watched().next().is_some());
+        let commands = self.map(|(_, what, bytes)| match what {
             What::Whole => 1,
+            What::Watched => 0,
             what => KeyList::keys(what.list(), bytes).count() as u32,
-        })
-        .sum()
+        });
+        compared + commands.sum::<u32>()
     }
 }
 
@@ -218,6 +258,16 @@ impl Shares {
         &mut self.parts[index].message
     }
 
+    /// Adds a watched key. Before all commands.
+    fn watched(&mut self, shard: usize, key: &[u8], number: u64) {
+        self.hashes.push(key_hash(key));
+        let message = self.part(shard);
+        let start = Share::begin(message, Results::NO_SLOT, What::Watched);
+        message.extend_from_slice(&number.to_le_bytes());
+        message.extend_from_slice(key);
+        Share::end(message, start);
+    }
+
     /// Adds a command on keys of one shard.
     fn whole(&mut self, slot: u32, command: Command, request: Request<'_, '_>, raw: &[u8]) {
         let routing = command.routing(request.len());
@@ -264,15 +314,27 @@ impl Shares {
 }
 
 impl<S: ServerStore> Dispatcher<S> {
-    /// `MULTI`, `EXEC` or `DISCARD` of a connection that is not in a
+    /// One of the commands of this module on a connection that is not in a
     /// transaction.
-    pub(super) fn control(control: Control, queue: &mut ReplyQueue, request: Request<'_, '_>) {
-        if request.len() != 1 {
+    pub(super) fn control(
+        &mut self,
+        control: Control,
+        conn: u32,
+        queue: &mut ReplyQueue,
+        request: Request<'_, '_>,
+    ) {
+        if !control.arity_ok(request.len()) {
             return command::wrong_arity(queue.local(), control.name());
         }
         match control {
             Control::Multi => {
-                *queue.queued() = Some(Box::default());
+                let queued = Queued::after(queue.watching().as_deref());
+                *queue.queued() = Some(Box::new(queued));
+                encode::simple_string(queue.local(), "OK");
+            }
+            Control::Watch => self.watch(conn, queue, request),
+            Control::Unwatch => {
+                self.unwatch_all(queue);
                 encode::simple_string(queue.local(), "OK");
             }
             Control::Exec => encode::error(queue.local(), "ERR EXEC without MULTI"),
@@ -301,7 +363,10 @@ impl<S: ServerStore> Dispatcher<S> {
         let control = request.name().and_then(Control::parse);
         if queue.queued().is_none() {
             return match control {
-                Some(control) => Self::control(control, queue, request),
+                Some(Control::Watch) if request.len() > 1 => {
+                    encode::error(queue.local(), REPLICATED);
+                }
+                Some(control) => self.control(control, conn, queue, request),
                 None => self.dispatch_replicated(conn, queue, request, raw),
             };
         }
@@ -330,22 +395,27 @@ impl<S: ServerStore> Dispatcher<S> {
         request: Request<'_, '_>,
         raw: &[u8],
     ) {
-        if let Some(control) = Control::parse(name) {
-            match (control, request.len() == 1) {
-                (Control::Exec, true) => return self.exec(conn, queue),
-                (Control::Exec, false) => {
-                    *queue.queued() = None;
-                    return encode::error(queue.local(), EXEC_ARITY);
-                }
-                (Control::Discard, true) => {
-                    *queue.queued() = None;
-                    return encode::simple_string(queue.local(), "OK");
-                }
-                // The transaction goes on.
-                (Control::Multi, true) => return encode::error(queue.local(), NESTED),
-                (_, false) => command::wrong_arity(queue.local(), control.name()),
+        match Control::parse(name) {
+            Some(Control::Exec) if request.len() == 1 => return self.exec(conn, queue),
+            Some(Control::Exec) => {
+                *queue.queued() = None;
+                self.unwatch_all(queue);
+                return encode::error(queue.local(), EXEC_ARITY);
             }
-            return Self::spoil(queue);
+            Some(control) if !control.arity_ok(request.len()) => {
+                command::wrong_arity(queue.local(), control.name());
+                return Self::spoil(queue);
+            }
+            Some(Control::Discard) => {
+                *queue.queued() = None;
+                self.unwatch_all(queue);
+                return encode::simple_string(queue.local(), "OK");
+            }
+            // The transaction goes on.
+            Some(Control::Multi) => return encode::error(queue.local(), NESTED),
+            Some(Control::Watch) => return encode::error(queue.local(), WATCH_INSIDE),
+            // Queued: `EXEC` looks at the watched keys all the same.
+            Some(Control::Unwatch) | None => {}
         }
         let Some(mut queued) = queue.queued().take() else {
             return;
@@ -361,7 +431,8 @@ impl<S: ServerStore> Dispatcher<S> {
             Ok(_) => {
                 let error = format!(
                     "ERR transaction too large: it can hold {MAX_ENTRIES} commands, each key of \
-                     a command on several keys counting as one, and {MAX_BYTES} bytes"
+                     a command on several keys and each watched key counting as one, and \
+                     {MAX_BYTES} bytes"
                 );
                 encode::error(queue.local(), &error);
                 queued.spoil();
@@ -389,6 +460,9 @@ impl<S: ServerStore> Dispatcher<S> {
     ) -> Result<usize, fn(&mut Self, Request<'_, '_>, &mut Vec<u8>)> {
         let args = request.len();
         let Some(command) = Command::parse(name) else {
+            if Control::parse(name) == Some(Control::Unwatch) {
+                return Ok(1);
+            }
             return match ServerCommand::parse(name) {
                 // These answer with the error themselves.
                 Some(ServerCommand::Dbsize) if args != 1 => {
@@ -461,11 +535,14 @@ impl<S: ServerStore> Dispatcher<S> {
             return;
         };
         if queued.is_spoiled() {
+            self.unwatch_all(queue);
             return encode::error(queue.local(), SPOILED);
         }
-        // Commands that look at all shards wait for the replies to those
-        // sent before them; see `server_command`.
-        if self.atomic && queued.looks && queue.outstanding() > 0 {
+        let complete = queue.watching().as_ref().is_none_or(|w| w.is_complete());
+        // The numbers of the watched keys are compared, so they have to be
+        // here. And commands that look at all shards wait for the replies to
+        // those sent before them; see `server_command`.
+        if !complete || self.atomic && queued.looks && queue.outstanding() > 0 {
             *queue.queued() = Some(queued);
             return queue.wait_for_replies(true);
         }
@@ -473,6 +550,12 @@ impl<S: ServerStore> Dispatcher<S> {
         // The replies of the commands come together in a queue of their own.
         let mut inner = ReplyQueue::new();
         let mut shares = Shares::new(self.shards);
+        if let Some(watching) = queue.watching().take() {
+            for (shard, key, number) in watching.iter() {
+                shares.watched(shard, key, number);
+            }
+        }
+        let compared = shares.parts.len();
         let mut after = After::default();
         // The figures of a shard are sent once, for all that want them.
         let mut wanted = 0;
@@ -511,6 +594,9 @@ impl<S: ServerStore> Dispatcher<S> {
                         encode::integer(inner.local(), self.state.last_save_s() as i64);
                     }
                     Some(ServerCommand::Member) => encode::error(inner.local(), NO_MEMBERS),
+                    None if Control::parse(name) == Some(Control::Unwatch) => {
+                        encode::simple_string(inner.local(), "OK");
+                    }
                     Some(ServerCommand::Save) | None => {
                         debug_assert!(false, "queued although it is refused");
                         encode::error(inner.local(), NOT_INSIDE);
@@ -534,9 +620,10 @@ impl<S: ServerStore> Dispatcher<S> {
         }
 
         after.stats = wanted > 0;
-        // The queue counts one result per shard for each of them.
-        let results =
-            inner.outstanding() - wanted * self.shards + if after.stats { self.shards } else { 0 };
+        // The queue counts one result per shard for each of them, and none
+        // for the watched keys.
+        let results = compared + inner.outstanding() - wanted * self.shards
+            + if after.stats { self.shards } else { 0 };
         if results == 0 {
             let out = queue.local();
             encode::array_header(out, queued.len());
@@ -556,7 +643,9 @@ impl<S: ServerStore> Dispatcher<S> {
             && hashes
                 .iter()
                 .any(|&hash| self.ordered.follows_undecided(conn, hash));
-        if self.atomic && (parts.len() > 1 || follows || looks && !parts.is_empty()) {
+        // What looks at all shards is not carried out if the shares are not,
+        // so it waits for the decision, also if there is one shard.
+        if parts.len() > 1 || (follows || looks) && !parts.is_empty() {
             let mut command = Undecided::new(ticket, What::Share, parts, hashes, queued.bytes());
             command.keys = results as u32;
             command.after = after;
@@ -573,7 +662,7 @@ impl<S: ServerStore> Dispatcher<S> {
             self.look_after(ticket, &after);
             self.release_all(&mut |ticket, body| queue.complete(ticket.slot, body));
         }
-        if self.atomic && looks {
+        if looks {
             // See `gather`.
             queue.wait_for_replies(false);
         }
@@ -605,13 +694,150 @@ impl<S: ServerStore> Dispatcher<S> {
         }
     }
 
+    /// `WATCH`: has every shard enter its keys.
+    fn watch(&mut self, conn: u32, queue: &mut ReplyQueue, request: Request<'_, '_>) {
+        // A write this connection has sent before is not a change after the
+        // `WATCH`. Once it is answered it has run, or it holds its keys and
+        // the shard waits for it.
+        if queue.outstanding() > 0 {
+            return queue.wait_for_replies(true);
+        }
+        let none = Watching::default();
+        let before = queue.watching().as_deref().unwrap_or(&none);
+        let mut shard_of_all = before.shard();
+        let (mut entries, mut bytes) = (before.len(), before.bytes());
+        let mut fresh = Vec::new();
+        let mut named = HashSet::new();
+        for key in request.args().skip(1) {
+            let hash = key_hash(key);
+            let shard = shard_of_hashed(key, hash, self.shards);
+            if !self.atomic && *shard_of_all.get_or_insert(shard) != shard {
+                return encode::error(queue.local(), CROSS_SHARD);
+            }
+            // The first number counts.
+            if before.contains(hash, key) || !named.insert(key) {
+                continue;
+            }
+            entries += 1;
+            bytes += key.len();
+            fresh.push((hash, key, shard));
+        }
+        if entries > MAX_ENTRIES || bytes > MAX_BYTES {
+            let error = format!(
+                "ERR too many watched keys: a connection can watch {MAX_ENTRIES} keys of \
+                 {MAX_BYTES} bytes together, nothing more is watched"
+            );
+            return encode::error(queue.local(), &error);
+        }
+        if fresh.is_empty() {
+            return encode::simple_string(queue.local(), "OK");
+        }
+        let watching = queue.watching().get_or_insert_default();
+        let mut lists: Vec<(usize, Vec<u8>)> = Vec::new();
+        for &(hash, key, shard) in &fresh {
+            let index = watching.add(hash, key, shard);
+            let list = Self::list_of(&mut lists, shard);
+            list.extend_from_slice(&index.to_le_bytes());
+            KeyList::push(list, key);
+        }
+        let slot = queue.status(fresh.len());
+        let ticket = Ticket { conn, slot };
+        for (shard, list) in lists {
+            if shard == self.id {
+                self.receive_watch(shard, ticket, &list);
+            } else {
+                self.send(shard, OpKind::Ordered(Step::Watch), ticket, &list);
+            }
+        }
+        self.release_all(&mut |ticket, body| queue.complete(ticket.slot, body));
+    }
+
+    /// The list of `shard` among `lists`, which has one for each shard that
+    /// was asked for: few, or as many as there are keys to go through.
+    fn list_of(lists: &mut Vec<(usize, Vec<u8>)>, shard: usize) -> &mut Vec<u8> {
+        let index = lists.iter().position(|list| list.0 == shard);
+        let index = index.unwrap_or_else(|| {
+            lists.push((shard, Vec::new()));
+            lists.len() - 1
+        });
+        &mut lists[index].1
+    }
+
+    /// The connection of `queue` watches no key any more: for `UNWATCH`, the
+    /// end of a transaction that `EXEC` does not get to, and the end of the
+    /// connection, which has to call it.
+    pub fn unwatch_all(&mut self, queue: &mut ReplyQueue) {
+        let Some(watching) = queue.watching().take() else {
+            return;
+        };
+        let mut lists = Vec::new();
+        for (shard, key, _) in watching.iter() {
+            KeyList::push(Self::list_of(&mut lists, shard), key);
+        }
+        for (shard, list) in lists {
+            if shard == self.id {
+                self.unwatch_keys(&list);
+            } else {
+                // Nothing comes back.
+                let ticket = Ticket { conn: 0, slot: 0 };
+                self.outgoing[shard].push_op(OpKind::Ordered(Step::Unwatch), ticket, &list);
+            }
+        }
+    }
+
     // The shard.
+
+    pub(super) fn unwatch_keys(&mut self, list: &[u8]) {
+        for key in KeyList::keys(Multi::Del, list) {
+            self.engine.store_mut().unwatch(key);
+        }
+    }
+
+    /// Sends the numbers of the keys of a `WATCH` to thread `from`. They go
+    /// where the copies of hot keys go: the thread then has the copy of a
+    /// key as of this number, or a later one.
+    pub(super) fn answer_watch(&mut self, from: usize, ticket: Ticket, bytes: &[u8]) {
+        let now_ms = self.engine.now_ms();
+        let store = self.engine.store_mut();
+        let mut list = KeyList { rest: bytes };
+        let mut numbers = Vec::new();
+        while !list.is_empty() {
+            let index = list.u32();
+            let number = store.watched_number(list.bytes(), now_ms);
+            push_number(&mut numbers, index, number);
+        }
+        let body = HeldBody::Watched(numbers);
+        self.released.push(if from == self.id {
+            Held::Local { ticket, body }
+        } else {
+            let to = from;
+            Held::Remote { to, ticket, body }
+        });
+    }
+
+    /// `true` if a watched key of the share has changed.
+    pub(super) fn is_changed(engine: &mut Engine<S>, share: &[u8]) -> bool {
+        let now_ms = engine.now_ms();
+        let store = engine.store_mut();
+        Share::new(share)
+            .watched()
+            .any(|(key, number)| store.watched_number(key, now_ms) != number)
+    }
 
     /// A transaction whose keys are all on this shard, from thread `from`
     /// (this thread: for one of its own connections): carries it out, or
-    /// refuses it if there may not be the memory for all of it, not even
-    /// after evicting other keys.
+    /// refuses it if a watched key has changed or there may not be the
+    /// memory for all of it, not even after evicting other keys.
     pub(super) fn run_share(&mut self, from: usize, ticket: Ticket, share: &[u8]) {
+        let changed = Self::is_changed(&mut self.engine, share);
+        for (key, _) in Share::new(share).watched() {
+            self.engine.store_mut().unwatch(key);
+        }
+        if changed {
+            let mut reply = Vec::new();
+            encode::null_array(&mut reply);
+            return self.refuse_share(from, ticket, share, reply);
+        }
         let need = self.share_need(share);
         let bytes = self.ordered.set_aside().saturating_add(need);
         if need == 0 || self.engine.store().free_bytes() >= bytes {
@@ -637,6 +863,12 @@ impl<S: ServerStore> Dispatcher<S> {
         }
         let mut error = Vec::new();
         out_of_memory(&mut error);
+        self.refuse_share(from, ticket, share, error);
+    }
+
+    /// Answers a share that is not carried out with `error`, the reply of its
+    /// transaction.
+    fn refuse_share(&mut self, from: usize, ticket: Ticket, share: &[u8], error: Vec<u8>) {
         let keys = Share::new(share).results();
         if from == self.id {
             let body = HeldBody::Failed { error, keys };
@@ -700,7 +932,14 @@ impl<S: ServerStore> Dispatcher<S> {
     /// [`Results`] to `out`.
     fn execute_share(&mut self, share: &[u8], out: &mut Vec<u8>) {
         let mut parser = Parser::new();
+        if Share::new(share).watched().next().is_some() {
+            let start = Results::begin(out, Results::NO_SLOT);
+            Results::end(out, start, ResultKind::Bytes);
+        }
         for (slot, what, bytes) in Share::new(share) {
+            if what == What::Watched {
+                continue;
+            }
             let start = Results::begin(out, slot);
             let kind = if what == What::Whole {
                 match parser.parse(bytes) {
@@ -809,6 +1048,9 @@ impl<S: ServerStore> Dispatcher<S> {
         need
     }
 }
+
+#[cfg(test)]
+mod watch_tests;
 
 #[cfg(test)]
 mod tests {

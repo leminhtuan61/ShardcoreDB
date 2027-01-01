@@ -1556,6 +1556,22 @@ impl ServerStore for Shard {
         self.engine.unhold(key);
     }
 
+    fn watch(&mut self, key: &[u8]) {
+        self.engine.watch(key);
+    }
+
+    fn unwatch(&mut self, key: &[u8]) {
+        self.engine.unwatch(key);
+    }
+
+    fn watched_keys(&self) -> usize {
+        self.engine.watched_keys()
+    }
+
+    fn watched_number(&mut self, key: &[u8], now_ms: u64) -> u64 {
+        self.engine.watched_number(key, now_ms)
+    }
+
     fn begin_batch<'k>(
         &mut self,
         pairs: impl Iterator<Item = (&'k [u8], usize)> + Clone,

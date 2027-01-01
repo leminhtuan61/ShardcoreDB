@@ -288,6 +288,31 @@ pub trait ServerStore: SetStore {
         let _ = key;
     }
 
+    /// Watches `key` until [`unwatch`](Self::unwatch) has been called as
+    /// often as this. A store that does not know these functions reports no
+    /// change.
+    fn watch(&mut self, key: &[u8]) {
+        let _ = key;
+    }
+
+    /// Takes back one [`watch`](Self::watch) of `key`.
+    fn unwatch(&mut self, key: &[u8]) {
+        let _ = key;
+    }
+
+    /// For how many keys [`watch`](Self::watch) has been called and not
+    /// taken back.
+    fn watched_keys(&self) -> usize {
+        0
+    }
+
+    /// A number that is another one after every change of `key`, as long as
+    /// it is watched. That the key has expired is a change too.
+    fn watched_number(&mut self, key: &[u8], now_ms: u64) -> u64 {
+        let _ = (key, now_ms);
+        0
+    }
+
     /// Begins the writes of one command, of keys and values of the lengths
     /// `pairs`: until [`end_batch`](Self::end_batch) none of the keys it
     /// has written is evicted for a later one. Fails, with nothing begun and
@@ -439,6 +464,22 @@ impl ServerStore for shardcoredb_storage::Engine {
 
     fn unhold(&mut self, key: &[u8]) {
         shardcoredb_storage::Engine::unhold(self, key);
+    }
+
+    fn watch(&mut self, key: &[u8]) {
+        shardcoredb_storage::Engine::watch(self, key);
+    }
+
+    fn unwatch(&mut self, key: &[u8]) {
+        shardcoredb_storage::Engine::unwatch(self, key);
+    }
+
+    fn watched_keys(&self) -> usize {
+        shardcoredb_storage::Engine::watched_keys(self)
+    }
+
+    fn watched_number(&mut self, key: &[u8], now_ms: u64) -> u64 {
+        shardcoredb_storage::Engine::watched_number(self, key, now_ms)
     }
 
     fn begin_batch<'k>(
@@ -593,6 +634,7 @@ fn stats_of(store: &impl ServerStore) -> ShardStats {
         cleaner_expired_keys: cleaner.expired_keys,
         evicted_keys: eviction.evicted_keys,
         evicted_used_keys: eviction.evicted_used_keys,
+        watched_keys: store.watched_keys() as u64,
         ..ShardStats::default()
     }
 }
@@ -1118,7 +1160,7 @@ impl<S: ServerStore> Dispatcher<S> {
             None => match ServerCommand::parse(name) {
                 Some(command) => return self.server_command(command, conn, queue, request),
                 None => match Control::parse(name) {
-                    Some(control) => return Self::control(control, queue, request),
+                    Some(control) => return self.control(control, conn, queue, request),
                     None => (Command::Ping, Routing::Anywhere),
                 },
             },
@@ -1405,6 +1447,7 @@ impl<S: ServerStore> Dispatcher<S> {
                     HeldBody::Uncharge(bytes) => deliver(ticket, Body::Uncharge(bytes)),
                     HeldBody::Decided => deliver(ticket, Body::Decided),
                     HeldBody::Share(results) => deliver(ticket, Body::Share(&results)),
+                    HeldBody::Watched(numbers) => deliver(ticket, Body::Watched(&numbers)),
                 },
                 Held::Remote {
                     body: HeldBody::Uncharge(_) | HeldBody::Decided,
@@ -1441,6 +1484,10 @@ impl<S: ServerStore> Dispatcher<S> {
                         HeldBody::Stats(stats) => Outcome::Stats(stats),
                         HeldBody::Share(results) => {
                             back.push_op(OpKind::Ordered(Step::Results), ticket, &results);
+                            continue;
+                        }
+                        HeldBody::Watched(numbers) => {
+                            back.push_op(OpKind::Ordered(Step::Watched), ticket, &numbers);
                             continue;
                         }
                         HeldBody::Uncharge(_) | HeldBody::Decided => continue,
