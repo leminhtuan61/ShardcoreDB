@@ -405,19 +405,20 @@ recorded for every fault (`faults.tsv`), and for the time outside of the faults.
   stopped and continued until every node has led and has been read in full; then the
   members must agree on who they are.
 - *Every 30 seconds* a line per node goes to `samples.tsv`: resident memory, open files
-  and threads (from `/proc`), the bytes and the number of its log files and snapshot files,
-  `used_memory`, the part of the resident memory that is not a mapped file, connections,
-  whether the node leads, and its snapshots written, sent and taken in; and a line to
-  `load.tsv`: commands answered, refused and without a reply, commands per second, the
-  median, 99th percentile and highest latency of the interval, and what it ran under: the
-  load average, how long a write of 4 KiB with an fsync to the same disk took without a
-  server (median and 99th percentile, tried every 200 ms), and the keys in use. At the end each figure is judged by its trend, not by its maximum: the time
-  after the warm-up (a sixth of the run, 5 to 30 minutes) is cut in three, and a figure has
-  grown if the median of the last third lies above that of the first by more than a part of
-  it and a fixed allowance (25% and 24 MiB for resident memory, 25% and 16 open files, one
-  thread, 50% and 64 MiB for the log files) and the line through all samples (the median of
-  the slopes between any two) rises by more than that too. Of several nodes the highest
-  counts.
+  and threads (from `/proc`), the bytes and the number of its log files and snapshot
+  files, `used_memory`, the part of the resident memory that is not a mapped file,
+  connections, whether the node leads, and its snapshots written, sent and taken in; and
+  a line to `load.tsv`: commands answered, refused and without a reply, commands per
+  second, the median, 99th percentile and highest latency of the interval, and what it
+  ran under: the load average, how long a write of 4 KiB with an fsync to the same disk
+  took without a server (median and 99th percentile, tried every 200 ms), and the keys
+  in use. At the end each figure is judged by its trend, not by its maximum: the time
+  after the warm-up (a sixth of the run, 5 to 30 minutes) is cut in three, and a figure
+  has grown if the median of the last third lies above that of the first by more than a
+  part of it and a fixed allowance (25% and 24 MiB for resident memory, 25% and 16 open
+  files, one thread, 50% and 64 MiB for the log files) and the line through all samples
+  (the median of the slopes between any two) rises by more than that too. Of several
+  nodes the highest counts.
 - *Throughput and latency* follow what else the machine and its disk do, so a change alone
   is no failure. If throughput fell by more than a fifth from the first third to the last,
   or the 99th percentile of the latency rose to more than twice the first third and 5 ms
