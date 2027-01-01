@@ -280,8 +280,9 @@ account, with what was run, is in
 - **The members change one node at a time, by hand.** A node is added as a learner,
   promoted and removed with the `MEMBER` commands, sent to the leader; nothing promotes a
   learner or removes a dead node by itself, and an id is never used again. A node must
-  come back with the data directory it had: one with an emptied directory is not started, and
-  one whose log ends before what the leader counts on stops with an error. A node that is
+  come back with the data directory it had: one with an emptied directory, or without the log
+  of one of its shards, is not started, and one whose log ends before what the leader counts
+  on, or differs from the leader's in what is committed, stops with an error. A node that is
   started on an emptied directory all the same, with `--cluster-state new` or `join`,
   gives no vote until it holds what the cluster has committed; the cases this does not
   cover are under

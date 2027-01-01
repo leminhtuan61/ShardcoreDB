@@ -1616,9 +1616,14 @@ Not verified:
   x86-64: the server's tests with the feature, the suites against a single node, the client checks with three nodes, the
   simulation, and four runs of 15 seconds of the linearizability test. The campaigns, the
   long runs and the commands of this page ran on one arm64 machine, in one container.
-- **Nodes on more than one host.** Everything ran over loopback. `--bind` with an address
-  other than `127.0.0.1` for the peer
-  ports, host names in `--peers`, real network delay and loss between nodes are untested.
+- **Nodes on more than one host.** Everything ran over loopback: peer ports on an address
+  that another machine reaches, and real network delay and loss between nodes, are
+  untested.
+- **A name server.** Host names in `--peers` and in `MEMBER ADD` are tested on real nodes,
+  also names that come to point to another address of the same machine, but nearly all of
+  them come from a file that the test changes. The resolver of the operating system was asked
+  only for `localhost` and for names that do not exist, and a slow one is imitated by a delay
+  ([Testing](testing.md)).
 - **A cut network, for this page.** The runs here paused and ended processes. The
   [linearizability test](../linearizability/README.md) cuts the connections between three
   real nodes, among its other faults. Its last campaign, 330 runs of 60 seconds with
