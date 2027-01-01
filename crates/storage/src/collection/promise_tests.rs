@@ -8,10 +8,11 @@ use super::CollectionStore;
 use super::table::Limits;
 use super::tests::{SMALL, TINY, engine as engine_with, more_runs};
 use crate::engine::{Config, Engine};
+use crate::snapshot::{self, Entry, Record};
 use crate::snapshot_tests::Rng;
 use crate::{
     CollectionError, Demand, EvictionPolicy, Room, SetExpiry, SetOptions, SetStore, ShardStore,
-    StoreError,
+    SnapshotProgress, StoreError,
 };
 
 /// One command of a transaction.
@@ -315,12 +316,32 @@ struct Seen {
     refused: usize,
     evicted: u64,
     hashes: usize,
+    /// Accepted by a shard that loading has brought above its limit.
+    above: usize,
+}
+
+/// The shard after a restart: what loading takes can be more than the limit.
+fn restarted(engine: &mut Engine, mut empty: Engine, now: u64) -> Engine {
+    engine.snapshot_begin(now);
+    while engine.snapshot_step(1 << 14) != SnapshotProgress::Complete {}
+    let mut stream = Vec::new();
+    engine.snapshot_swap_buffer(&mut stream);
+    engine.snapshot_end();
+    for entry in snapshot::entries(&stream) {
+        empty.load(entry.unwrap(), now).unwrap();
+    }
+    empty.load_end().unwrap();
+    empty
 }
 
 fn promised(config: Config, limits: Limits, policy: EvictionPolicy, seed: u64, seen: &mut Seen) {
-    let segments = config.max_segments;
-    let mut engine = engine_with(config, limits);
-    engine.set_eviction(policy);
+    let (segments, segment_size) = (config.max_segments, config.segment_size);
+    let empty = || {
+        let mut engine = engine_with(config.clone(), limits);
+        engine.set_eviction(policy);
+        engine
+    };
+    let engine = empty();
     let mut shard = Shard {
         item: engine.log.max_item(),
         engine,
@@ -332,7 +353,7 @@ fn promised(config: Config, limits: Limits, policy: EvictionPolicy, seed: u64, s
     // How much of the shard collections take, in percent: what no policy
     // evicts, and what is removed here before it takes more.
     let share = [30, 60, 80, 90][seed as usize % 4];
-    let all = segments * config.segment_size;
+    let all = segments * segment_size;
     let rounds = if cfg!(miri) { 60 } else { 400 };
     for round in 0..rounds {
         // Others fill what is free.
@@ -353,6 +374,31 @@ fn promised(config: Config, limits: Limits, policy: EvictionPolicy, seed: u64, s
             // The chunks of a collection that is removed stay for a while.
             shard.engine.clean(64 * 1024, shard.now);
         }
+
+        if shard.rng.one_in(20) {
+            shard.engine = restarted(&mut shard.engine, empty(), shard.now);
+            // Or after that of a shard that was full, with items that leave
+            // long ends of segments unused. A key can be longer than an item.
+            let live =
+                |engine: &Engine| engine.log_stats().live_bytes + engine.log.large_item_bytes();
+            let item = shard.item;
+            while shard.rng.below(2_000) > 0 && live(&shard.engine) + 3 * item < all {
+                let len = item / 2 + shard.rng.below(item as u64 / 2 - 40) as usize;
+                let key = shard.string();
+                if shard.engine.peek(&key, shard.now).is_some() {
+                    continue;
+                }
+                let record = Record {
+                    key: &key,
+                    value: value(len),
+                    deadline_ms: Some(1 << 40),
+                };
+                let entry = Entry::String(record);
+                shard.engine.load(entry, shard.now).unwrap();
+            }
+            shard.engine.load_end().unwrap();
+        }
+        let above = shard.engine.over_limit();
 
         let count = 1 + shard.rng.below(5);
         let mut writes: Vec<Write> = (0..count).map(|_| shard.write()).collect();
@@ -382,6 +428,7 @@ fn promised(config: Config, limits: Limits, policy: EvictionPolicy, seed: u64, s
         };
         if made {
             seen.accepted += 1;
+            seen.above += usize::from(above);
             let free = engine.free_bytes();
             assert!(free >= need);
             for (at, write) in writes.iter().enumerate() {
@@ -433,6 +480,7 @@ fn writes_whose_need_is_free_are_carried_out() {
         if !cfg!(miri) {
             assert!(seen.accepted > 4_000 && seen.hashes > 4_000, "{seen:?}");
             assert!(seen.refused > 1_000, "{seen:?}");
+            assert!(seen.above > 20, "{seen:?}");
             let evicts = policy != EvictionPolicy::NoEviction;
             assert!(!evicts || seen.evicted > 10_000, "{seen:?}");
         }

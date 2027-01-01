@@ -252,7 +252,7 @@ use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use shardcoredb_resp::{Parser, Request, encode};
 use shardcoredb_spsc::{Consumer, Producer};
 use shardcoredb_storage::snapshot::Entry;
-use shardcoredb_storage::{Engine, ShardStore};
+use shardcoredb_storage::{Engine, LoadError, ShardStore, StoreError};
 
 use crate::bufring::BufRing;
 use crate::command::Command;
@@ -1022,9 +1022,24 @@ impl Worker {
             // A snapshot that is served in part is worse than none.
             let refused = refused.or_else(|| engine.load_end().err());
             if let Some(error) = refused {
+                let mut problem = format!("cannot load shard {}: {error}", setup.id);
+                // If there is room for what was refused, it was not the
+                // limit that refused it.
+                if error == LoadError::Store(StoreError::OutOfMemory)
+                    && config.max_memory > 0
+                    && !engine.refused_fits()
+                {
+                    problem += &format!(
+                        ": it holds more than its share of the memory limit, which is {} of {} \
+                         bytes. With a higher --max-memory, or with fewer --threads, a share is \
+                         larger",
+                        config.max_memory / threads,
+                        config.max_memory,
+                    );
+                }
                 return Err(StartError::Snapshot(SnapshotError::new(
                     dir.path(),
-                    format!("cannot load shard {}: {error}", setup.id),
+                    problem,
                 )));
             }
             let evicted = engine.eviction_stats().evicted_keys;

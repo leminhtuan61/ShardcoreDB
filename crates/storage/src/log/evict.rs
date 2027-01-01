@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 
-use super::{ItemRef, Log, NONE, SCAN_COST, Segment, State};
+use super::{ItemRef, Limit, Log, NONE, SCAN_COST, Segment, State};
 use crate::item::{self, Item, Tag};
 
 /// The share of the log, in percent, that segments on probation may take
@@ -88,8 +88,9 @@ pub(super) struct Turn {
     passed: [usize; 2],
     /// No segment has [`WORTH_FRACTION`]: less is enough.
     scrape: bool,
-    /// Not even that: no closed segment is worth a walk. Cleared when an
-    /// entry dies or a segment is closed.
+    /// Not even that: no closed segment is worth a walk. Or there is no need
+    /// for one, as the log has just been loaded. Cleared when an entry dies
+    /// or a segment is closed.
     pub(super) barren: bool,
     /// Bytes of the live items with a deadline. Only counted with
     /// [`Evicts::Volatile`].
@@ -123,10 +124,12 @@ impl Log {
         }
     }
 
-    /// `true` while the head could not open another segment.
+    /// `true` while the head could not open another segment. Not while a
+    /// snapshot is loaded: nothing is evicted ahead of need then, since what
+    /// the log has held before will fit.
     #[inline]
     pub(crate) fn short_of_room(&self) -> bool {
-        self.out_of_segments()
+        self.limit != Limit::Loading && self.out_of_segments()
     }
 
     /// `true` if a write of an item of `size` bytes has room: for an item
@@ -269,7 +272,8 @@ impl Log {
         self.turn.evicts != Evicts::Nothing && !self.turn.barren && self.out_of_segments()
     }
 
-    /// Notes that everything there is has been looked at in vain.
+    /// Notes that everything there is has been looked at in vain, or that
+    /// nothing is to be evicted ahead of need before there is a change.
     pub(crate) fn set_barren(&mut self) {
         self.turn.barren = true;
     }

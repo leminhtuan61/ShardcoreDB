@@ -363,9 +363,14 @@ use std::ops::Range;
 use raft::eraftpb::MessageType;
 use raft::protocompat::PbMessage;
 
+use xxhash_rust::xxh3::xxh3_64_with_seed;
+
 use crate::commit::{ClientError, CommitQueue, Step};
 use crate::entry::{Entry, EntryError, EntryWriter, OpKind};
-use crate::group::{Behind, Committed, ConfChange, ConfError, Group, Message, Role, StepError};
+use crate::founding::{Mark, Record, Says, Stage};
+use crate::group::{
+    Began, Behind, Committed, ConfChange, ConfError, Group, Message, Role, StepError,
+};
 use crate::log::{KIND_NORMAL, Members, RecoverError, ShardLog};
 use crate::members::{Follow, MemberChange, MemberError, MemberTable, Standing};
 use crate::node::{ANCHOR, NodeConfig, NodeView, ShardPolicy, ShardStatus};
@@ -443,6 +448,19 @@ pub struct ShardConfig {
     /// snapshot's mark and a new segment wait for their sync all the same
     /// ([`Output::must_sync`]).
     pub sync_entries: bool,
+    /// `Some`: the shard started on an empty data directory, as one of
+    /// the members of a new group or to join one, and has not caught up
+    /// since ([`Shard::catching_up`]). The owner keeps this over restarts
+    /// until [`Shard::take_caught_up`] says that it has. See
+    /// [`GroupConfig::began`](crate::group::GroupConfig::began).
+    pub began: Option<Began>,
+    /// `false`: the cluster of the node is not founded, or the node has not
+    /// been told whose member it is ([`founding`](crate::founding)). The
+    /// shard opens its log and does nothing more until the owner calls
+    /// [`Shard::founded`]. Until then it has no members either: those of
+    /// [`NodeConfig::members`] are what the node was started with, and
+    /// whether the cluster began with them is not known.
+    pub founded: bool,
 }
 
 impl ShardConfig {
@@ -452,7 +470,8 @@ impl ShardConfig {
     /// snapshot after 1 GiB of log, 64 MiB of entries kept before it,
     /// snapshots sent 256 KiB at a time, up to 1024 entries or 1 MiB
     /// applied per iteration, writes refused above 4096 entries that are
-    /// not applied, and entries synced before they are acknowledged.
+    /// not applied, entries synced before they are acknowledged, and a
+    /// cluster that is founded.
     pub fn new(node: NodeConfig, shard: u32) -> Self {
         assert!(shard < node.shards, "the node has no such shard");
         Self {
@@ -472,6 +491,8 @@ impl ShardConfig {
             apply_bytes: 1 << 20,
             max_backlog: 4096,
             sync_entries: true,
+            began: None,
+            founded: true,
         }
     }
 
@@ -865,6 +886,34 @@ pub enum Fatal {
     /// record for its log, also not for what arrived earlier in the same
     /// iteration.
     Behind(Behind),
+    /// This node started on an empty data directory to join the cluster,
+    /// and a member of the cluster has it as a voter of this shard's
+    /// group: the node was a member before and has lost what it held.
+    /// Nothing of what arrived is handed out, as for [`Fatal::Behind`].
+    Emptied {
+        /// The number of changes the members that said so have been
+        /// through.
+        epoch: u64,
+    },
+    /// This member leads a term, and so does another: see *One leader per
+    /// term* in [`group`](crate::group). Nothing of what arrived is handed
+    /// out, as for [`Fatal::Behind`].
+    Rival {
+        /// The other leader.
+        from: u64,
+        /// The term both lead in.
+        term: u64,
+    },
+    /// A committed change of the members does not fit those this member has,
+    /// and does not name them either: they are not the members of the
+    /// group.
+    Unfit {
+        /// The index of the entry.
+        index: u64,
+        /// The number of changes that the members this member has have been
+        /// through.
+        epoch: u64,
+    },
     /// A committed change of the members that took effect in the group
     /// and does not carry the table it makes. This member would not know
     /// the addresses, the epoch or the highest id that the others have.
@@ -925,6 +974,23 @@ impl std::fmt::Display for Fatal {
                 "the committed log entry {index} cannot be applied: {error}"
             ),
             Self::Behind(behind) => behind.fmt(f),
+            Self::Emptied { epoch } => write!(
+                f,
+                "a member of the cluster has this node as a voter of the shard's group (after \
+                 {epoch} changes of its members), and the node was started to join with an \
+                 empty data directory: this member has lost entries that it had acknowledged"
+            ),
+            Self::Rival { from, term } => StepError::Rival {
+                from: *from,
+                term: *term,
+            }
+            .fmt(f),
+            Self::Unfit { index, epoch } => write!(
+                f,
+                "the committed log entry {index} changes the members of the group, and does not \
+                 fit those this node has after {epoch} changes: they are not the members of the \
+                 group"
+            ),
             Self::Members { index } => write!(
                 f,
                 "the committed log entry {index} changes the members and does not say what \
@@ -994,7 +1060,8 @@ pub struct Stats {
     /// Changes of the members that were applied and took effect.
     pub changes_applied: u64,
     /// Committed entries that would change the members and changed
-    /// nothing, because they did not fit the members.
+    /// nothing, because what they ask for was there already. One that does
+    /// not fit in another way is [`Fatal::Unfit`].
     pub changes_ignored: u64,
     /// Changes this member proposed in its group to follow shard 0.
     pub changes_followed: u64,
@@ -1009,6 +1076,13 @@ pub struct Stats {
     /// member's and have been through as many changes: the nodes did not
     /// begin with the same members. Nothing is done about it.
     pub members_differed: u64,
+    /// As a leader: answers of a member that said its log ends before
+    /// what it had acknowledged, and were dropped: they were late, or the
+    /// member has lost its log ([`Short`](crate::group::Short)).
+    pub short_answers: u64,
+    /// As a leader: snapshots that waited for the member they were for to
+    /// answer a heartbeat ([`Group::snapshots_held`]).
+    pub snapshots_held: u64,
 }
 
 impl Stats {
@@ -1038,6 +1112,8 @@ impl Stats {
         self.members_diverged += other.members_diverged;
         self.removals_told += other.removals_told;
         self.members_differed += other.members_differed;
+        self.short_answers += other.short_answers;
+        self.snapshots_held += other.snapshots_held;
     }
 }
 
@@ -1333,6 +1409,8 @@ pub struct Shard<T> {
     /// those of shard 0.
     diverged: bool,
 
+    /// The cluster is not founded: [`ShardConfig::founded`].
+    held: bool,
     failed: Option<Fatal>,
     /// The owner reported that the log file failed.
     stopped: bool,
@@ -1367,8 +1445,11 @@ impl<T> Shard<T> {
         assert!(config.apply_entries > 0, "an iteration applies an entry");
         // The members as of the entry the store was loaded at: those of
         // the snapshot, or those the group began with.
-        let table = base.map_or(&config.node.members, |base| &base.members);
-        let table = table.clone();
+        let table = match base {
+            Some(base) => base.members.clone(),
+            None if config.founded => config.node.members.clone(),
+            None => MemberTable::default(),
+        };
         // A snapshot of a group that this node was removed from: the
         // member opens and stands back, as one that applies the entry
         // from its log does. The other shards of its node may not have
@@ -1566,7 +1647,9 @@ impl<T> Shard<T> {
         group_config.applied = mark.index;
         // Entries are taken from the log as they are applied.
         group_config.committed_in_ready = false;
+        group_config.began = config.began;
         let group = Group::new(&group_config, log, logger).map_err(OpenError::Settings)?;
+        let held = !config.founded;
         let shard = Self {
             policy: ShardPolicy::new(&config.node, config.shard),
             config,
@@ -1622,6 +1705,7 @@ impl<T> Shard<T> {
             removed_by: None,
             removal_seen: false,
             diverged: false,
+            held,
             failed: None,
             stopped: false,
             stats: Stats::default(),
@@ -1767,6 +1851,17 @@ impl<T> Shard<T> {
 
     /// Another node's members of this group arrived.
     fn told_members(&mut self, theirs: &MemberTable) {
+        // A node that joins holds nothing and is nobody's voter. One that
+        // has taken something in may have been promoted since.
+        let joins = self.group.catching_up() == Some(Began::Join)
+            && self.table.is_empty()
+            && self.group.log().last_index() == 0;
+        if joins && theirs.is_voter(self.config.node.id) {
+            self.failed.get_or_insert(Fatal::Emptied {
+                epoch: theirs.epoch(),
+            });
+            return;
+        }
         let later = theirs.epoch() > self.table.epoch();
         let removed = theirs.standing(self.config.node.id) == Standing::Removed;
         if later && removed && !self.removed {
@@ -1998,7 +2093,75 @@ impl<T> Shard<T> {
 
     /// What the shard counted.
     pub fn stats(&self) -> Stats {
-        self.stats
+        let mut stats = self.stats;
+        stats.snapshots_held = self.group.snapshots_held();
+        stats
+    }
+
+    /// `Some` while the shard has not caught up since it started on an
+    /// empty data directory ([`ShardConfig::began`]): it grants no vote
+    /// and asks for none.
+    pub fn catching_up(&self) -> Option<Began> {
+        self.group.catching_up()
+    }
+
+    /// `true` once, when the shard has caught up and the records that
+    /// show it are on the disk. The owner records, durably, that the shard
+    /// need not be started with [`ShardConfig::began`] again, and then
+    /// calls [`caught_up_recorded`](Self::caught_up_recorded). It need not
+    /// wait for that: until then the shard goes on, and only its vote
+    /// waits.
+    pub fn take_caught_up(&mut self) -> bool {
+        self.group.take_caught_up()
+    }
+
+    /// The owner has recorded that the shard has caught up; see
+    /// [`take_caught_up`](Self::take_caught_up). The shard votes from
+    /// here on.
+    pub fn caught_up_recorded(&mut self) {
+        self.group.recorded();
+    }
+
+    /// The cluster is founded, or the node was told whose member it is,
+    /// and the disk says so: the shard begins. `began` is what
+    /// [`ShardConfig::began`] would be from now on: `None` for a node that
+    /// founded the cluster, which is an ordinary member. Nothing happens if
+    /// the shard has begun.
+    ///
+    /// With `named` the cluster began with the members the shard was
+    /// configured with ([`NodeConfig::members`]): they are those of the
+    /// group before its first entry. Without, the node does not know who
+    /// they were ([`Founding::unsure`](crate::founding::Founding::unsure)).
+    /// The shard then has no members, and takes them from the first change
+    /// in its log or from a snapshot, as on a node that joins; before that
+    /// it has not caught up.
+    pub fn founded(&mut self, began: Option<Began>, named: bool) {
+        if !std::mem::take(&mut self.held) {
+            return;
+        }
+        self.config.began = began;
+        self.group.begin(began);
+        if !named {
+            self.config.node.members = MemberTable::default();
+        } else if self.table.is_empty() && !self.config.node.members.is_empty() {
+            let members = self.config.node.members.clone();
+            self.group.set_first_members(&members.ids());
+            self.set_members(members);
+        }
+    }
+
+    /// Whether the shard waits for the founding of the cluster.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// A connection with `node` has introduced itself, a frame arrived
+    /// on one that is not the newest with that node, or a frame for the
+    /// node was dropped for want of room: what the node
+    /// answered so far does not count as an answer of the node behind
+    /// the connection of now; see [`Group::unheard`].
+    pub fn peer_changed(&mut self, node: u64) {
+        self.group.unheard(node);
     }
 
     /// Whether an operation is taken now, or what its client is told.
@@ -2104,7 +2267,7 @@ impl<T> Shard<T> {
     /// called with the change, at the one place where that is done. The
     /// group may still not take the change at this tick.
     pub fn tick_with(&mut self, view: &NodeView, about_to: &mut dyn FnMut(&MemberChange)) {
-        if !self.started || self.stopped || self.failed.is_some() {
+        if !self.started || self.held || self.stopped || self.failed.is_some() {
             return;
         }
         self.age_undecided();
@@ -2230,9 +2393,16 @@ impl<T> Shard<T> {
         }
         if kind == FrameKind::Members {
             match MemberTable::decode(payload) {
+                // All that concerns a node without a cluster is that it
+                // cannot be a member of this one again.
+                Some(theirs)
+                    if self.held && theirs.standing(self.config.node.id) != Standing::Removed => {}
                 Some(theirs) => self.told_members(&theirs),
                 None => self.stats.frames_refused += 1,
             }
+            return;
+        }
+        if self.held {
             return;
         }
         if kind != FrameKind::Message {
@@ -2261,6 +2431,10 @@ impl<T> Shard<T> {
                 // The end: the next `finish` says so, and hands out
                 // nothing of what the protocol has taken in so far.
                 Err(StepError::Behind(behind)) => self.failed = Some(Fatal::Behind(behind)),
+                Err(StepError::Rival { from, term }) => {
+                    self.failed = Some(Fatal::Rival { from, term });
+                }
+                Err(StepError::Short(_)) => self.stats.short_answers += 1,
                 Err(_) => self.stats.messages_refused += 1,
             },
         }
@@ -2405,6 +2579,7 @@ impl<T> Shard<T> {
     /// The connection to `node` has ended. A snapshot that was on its way
     /// to that node or from it is given up; frames of it may be lost.
     pub fn peer_lost(&mut self, node: u64) {
+        self.group.unheard(node);
         self.fail_transfer(node);
         self.outbox.retain(|(to, _)| *to != node);
         // What the owner holds in full does not depend on the connection,
@@ -2449,6 +2624,7 @@ impl<T> Shard<T> {
         let before = self.transfers.len();
         self.transfers.retain(|transfer| transfer.to != to);
         if self.transfers.len() < before {
+            self.group.unheard(to);
             self.group.report_snapshot(to, false);
             self.stats.sends_failed += 1;
         }
@@ -3084,8 +3260,32 @@ impl<T> Shard<T> {
                 self.set_members(table);
                 self.stats.changes_applied += 1;
             }
-            // The entry changed nothing, on any member.
-            Err(_) => self.stats.changes_ignored += 1,
+            // The entry changed nothing. That is right only if it asks for
+            // what is there already, as the same change does that is in the
+            // log twice: every member finds the second one done. A leader
+            // of this code proposes no such change, since it waits until
+            // what its log held when it was elected is applied; the
+            // protocol would take one that did not wait. (A start does not
+            // apply an entry twice: it goes on behind the snapshot the
+            // store was loaded from, with the members as of there.)
+            //
+            // In any other case the members this node goes by are not those
+            // of the group: with the next changes it would count majorities
+            // that are none.
+            Err(_) => {
+                let entry = self.group.log().entry(index);
+                let names = entry.and_then(|entry| ConfChange::decode(&entry.data));
+                let same = names.is_some_and(|(change, _)| {
+                    MemberTable::decode(&change.context).is_some_and(|table| table == self.table)
+                });
+                if !same {
+                    return Err(Fatal::Unfit {
+                        index,
+                        epoch: self.table.epoch(),
+                    });
+                }
+                self.stats.changes_ignored += 1;
+            }
         }
         Ok(())
     }
@@ -3255,6 +3455,16 @@ pub enum LinkError {
     Mismatch(Mismatch),
     /// The connection is not open here.
     Closed,
+    /// What the other node said of the founding of its cluster does not
+    /// read, or the connection has gone over to another process.
+    Founding,
+    /// The other node is of another cluster that was given the same id.
+    Stranger {
+        /// The mark of this node's cluster.
+        ours: Mark,
+        /// The mark of the other node's cluster.
+        theirs: Mark,
+    },
 }
 
 impl std::fmt::Display for LinkError {
@@ -3263,6 +3473,15 @@ impl std::fmt::Display for LinkError {
             Self::Inbound(error) => error.fmt(f),
             Self::Mismatch(error) => error.fmt(f),
             Self::Closed => write!(f, "the connection is not open"),
+            Self::Founding => write!(
+                f,
+                "what the peer says of the founding of its cluster does not read"
+            ),
+            Self::Stranger { ours, theirs } => write!(
+                f,
+                "the peer belongs to another cluster with the same id: it was founded with the \
+                 mark {theirs}, that of this server with the mark {ours}"
+            ),
         }
     }
 }
@@ -3280,7 +3499,24 @@ impl std::error::Error for LinkError {}
 /// the connection sends it the members and closes ([`Links::route`]).
 /// With no members, on a node that joins, every node of the cluster is
 /// taken.
-#[derive(Debug)]
+///
+/// # Marks
+///
+/// Behind the handshake each side says how far it is with the founding of
+/// its cluster, and the mark of the cluster once it has one
+/// ([`FrameKind::Founding`], [`founding`](crate::founding)). Each side
+/// sends a number of its own with it that no other connection had, and
+/// repeats the number of the other. What a node says counts for the
+/// founding only with the right number in it: it was then said after this
+/// connection was made, by a process that lived then.
+///
+/// Every other frame is given to the shard only when both nodes have the
+/// same mark. Two exceptions let a node find its place that has no mark:
+/// the members that a node with a mark sends say whether this node is one
+/// of them ([`LinkNews::CountedBy`]), and whether it was removed. Nodes
+/// with different marks are of different clusters and take nothing from
+/// each other ([`LinkError::Stranger`], [`LinkNews::Displaced`]).
+#[derive(Clone, Debug)]
 pub struct Link {
     ours: Hello,
     expected: Option<u64>,
@@ -3292,6 +3528,29 @@ pub struct Link {
     /// ([`Shard::members_version`]); 0 if none was.
     told: u64,
     refused: bool,
+    /// The place of its question among all that were asked, from 1: when
+    /// it was opened, or last asked again ([`Links::ask`]).
+    order: u64,
+    /// The number of the question, which an answer repeats.
+    nonce: u64,
+    /// The other side has answered it.
+    answered: bool,
+    /// The place of the question that the last answer was handed on with
+    /// ([`LinkNews::Says`]); 0 before the first one.
+    heard: u64,
+    /// The number the other side has given it; 0 until it has.
+    their_nonce: u64,
+    /// The mark the other node has said, once it has said anything of the
+    /// founding: `Some(None)` if it has none.
+    their_mark: Option<Option<Mark>>,
+    /// What the other node said last that it has on its disk.
+    their_stage: Option<Stage>,
+    /// What this side said last of the founding: the version of it, and
+    /// the other side's number in it.
+    said: Option<(u64, u64)>,
+    /// Its place among the connections of the [`Links`] whose handshake
+    /// was accepted, from 1; 0 before that.
+    accepted: u64,
 }
 
 impl Link {
@@ -3308,7 +3567,62 @@ impl Link {
             failed: None,
             told: 0,
             refused: false,
+            order: 0,
+            nonce: 0,
+            answered: false,
+            heard: 0,
+            their_nonce: 0,
+            their_mark: None,
+            their_stage: None,
+            said: None,
+            accepted: 0,
         }
+    }
+
+    /// Appends what this node says of the founding of its cluster to
+    /// `out`, if this connection has not sent it as it is now; `version`
+    /// tells. To be called behind [`greet`](Self::greet).
+    fn say(&mut self, out: &mut Vec<u8>, group: u32, version: u64, says: &Says) {
+        let now = Some((version, self.their_nonce));
+        if self.said == now {
+            return;
+        }
+        self.said = now;
+        let frame = FrameWriter::begin(out, FrameKind::Founding, group);
+        out.extend_from_slice(&self.nonce.to_le_bytes());
+        out.extend_from_slice(&self.their_nonce.to_le_bytes());
+        says.encode(out);
+        frame.finish(out).expect("shorter than a frame");
+    }
+
+    /// Takes what the other node says of the founding of its cluster, and
+    /// returns it if it was said on this connection by a process that
+    /// this side has asked.
+    fn hear(&mut self, payload: &[u8]) -> Result<Option<Says>, LinkError> {
+        let read = || {
+            let (nonce, rest) = payload.split_first_chunk::<8>()?;
+            let (echo, rest) = rest.split_first_chunk::<8>()?;
+            let says = Says::decode(rest)?;
+            Some((u64::from_le_bytes(*nonce), u64::from_le_bytes(*echo), says))
+        };
+        let Some((nonce, echo, says)) = read() else {
+            return Err(self.fail(LinkError::Founding));
+        };
+        if nonce == 0 {
+            return Err(self.fail(LinkError::Founding));
+        }
+        // Another one than before asks again ([`Links::ask`]): what this
+        // side says is said once more, with the new number.
+        self.their_nonce = nonce;
+        self.their_stage = Some(says.record.stage.clone());
+        let mark = Some(says.record.mark());
+        if self.their_mark != mark {
+            // It has dropped the members it was told before.
+            self.their_mark = mark;
+            self.told = 0;
+        }
+        self.answered |= echo == self.nonce;
+        Ok((echo == self.nonce).then_some(says))
     }
 
     /// Appends this side's handshake to `out` if it has not been sent.
@@ -3373,23 +3687,11 @@ impl Link {
     ///
     /// An error is final: the connection must be closed.
     pub fn next_frame(&mut self, members: &MemberTable) -> Result<Option<Frame<'_>>, LinkError> {
-        if let Some(error) = self.failed {
-            return Err(error);
-        }
         if self.refused {
             return Ok(None);
         }
-        if self.theirs.is_none() {
-            let theirs = match self.inbound.next_event() {
-                Ok(Some(Event::Hello(theirs))) => theirs,
-                Ok(Some(Event::Frame(_))) => unreachable!("a connection begins with a handshake"),
-                Ok(None) => return Ok(None),
-                Err(error) => return Err(self.fail(LinkError::Inbound(error))),
-            };
-            if let Err(mismatch) = self.ours.accept(&theirs, self.expected) {
-                return Err(self.fail(LinkError::Mismatch(mismatch)));
-            }
-            self.theirs = Some(theirs);
+        if !self.meet()? {
+            return Ok(None);
         }
         if self
             .theirs
@@ -3412,10 +3714,71 @@ impl Link {
         }
     }
 
+    /// Takes and checks the other node's handshake if it has arrived and
+    /// was not taken yet. `true` once the node has introduced itself.
+    fn meet(&mut self) -> Result<bool, LinkError> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        if self.theirs.is_none() && !self.refused {
+            let theirs = match self.inbound.next_event() {
+                Ok(Some(Event::Hello(theirs))) => theirs,
+                Ok(Some(Event::Frame(_))) => unreachable!("a connection begins with a handshake"),
+                Ok(None) => return Ok(false),
+                Err(error) => return Err(self.fail(LinkError::Inbound(error))),
+            };
+            if let Err(mismatch) = self.ours.accept(&theirs, self.expected) {
+                return Err(self.fail(LinkError::Mismatch(mismatch)));
+            }
+            self.theirs = Some(theirs);
+        }
+        Ok(self.theirs.is_some())
+    }
+
     fn fail(&mut self, error: LinkError) -> LinkError {
         self.failed = Some(error);
         error
     }
+}
+
+/// What a connection has shown about the clusters the two nodes are of,
+/// for the owner of the shard; see [`Links::take_news`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkNews {
+    /// A node said this of the founding of its cluster
+    /// ([`Founding::hear`](crate::founding::Founding::hear)).
+    Says {
+        /// The node.
+        from: u64,
+        /// The place of the question it answers among those that were asked.
+        order: u64,
+        /// What it said.
+        says: Says,
+    },
+    /// The connection to a node with the question of this order is gone
+    /// ([`Founding::lost`](crate::founding::Founding::lost)).
+    Lost {
+        /// The node.
+        from: u64,
+        /// The place of the question.
+        order: u64,
+    },
+    /// This node has no mark, and a node that has written this down counts
+    /// it as a member
+    /// ([`Founding::counted_by`](crate::founding::Founding::counted_by)).
+    CountedBy(Stage),
+    /// A node of another cluster counts this node as a member of that one,
+    /// and is none of this node's own. This node has been a member there
+    /// before it lost its disk, and must stop: the cluster it is of now
+    /// was founded by mistake.
+    Displaced {
+        /// The node that says so.
+        from: u64,
+        /// The mark of its cluster.
+        theirs: Mark,
+        /// The mark of this node's cluster.
+        ours: Mark,
+    },
 }
 
 /// The connections of one shard to the same shard of other nodes.
@@ -3423,20 +3786,173 @@ impl Link {
 /// A connection has a number of the owner's choice. The owner says when
 /// one is opened and closed and hands in the bytes that arrive on it;
 /// [`route`](Self::route) says which bytes to send on which.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Links {
     ours: Hello,
     /// In the order they were opened.
     links: Vec<(u64, Link)>,
+    /// Handshakes accepted so far.
+    accepted: u64,
+    /// Questions asked so far, one at least for every connection.
+    asked: u64,
+    /// What the numbers of the connections are made from.
+    seed: u64,
+    /// What this node says of the founding of its cluster, and how often
+    /// that was set.
+    says: Says,
+    says_version: u64,
+    news: Vec<LinkNews>,
 }
 
 impl Links {
     /// No connections, for the shard that introduces itself with `ours`.
-    pub fn new(ours: Hello) -> Self {
+    /// `seed` must be random, or at least another one at every start of
+    /// every node: the number that tells a connection from all others is
+    /// made from it. The node is one of a cluster without a mark until
+    /// [`say`](Self::say) says something else.
+    pub fn new(ours: Hello, seed: u64) -> Self {
         Self {
             ours,
             links: Vec::new(),
+            accepted: 0,
+            asked: 0,
+            seed,
+            says: Says::of(Record::unmarked()),
+            says_version: 1,
+            news: Vec::new(),
         }
+    }
+
+    /// Sets what this node says of the founding of its cluster
+    /// ([`Founding::says`](crate::founding::Founding::says)), which leaves
+    /// on every connection with the next [`route`](Self::route). It is
+    /// what the node has on its disk, and no frame but those of the
+    /// founding is given to the shard while it has no mark.
+    pub fn say(&mut self, says: Says) {
+        if says != self.says {
+            self.says = says;
+            self.says_version += 1;
+        }
+    }
+
+    /// Bytes of the last [`route`](Self::route) for a connection were
+    /// dropped for want of room, and the connection goes on. What a node
+    /// says once on a connection, of the founding and of the members, is
+    /// said again with the next one.
+    pub fn unsent(&mut self, connection: u64) {
+        let of = |(number, _): &&mut (u64, Link)| *number == connection;
+        if let Some((_, link)) = self.links.iter_mut().find(of) {
+            link.said = None;
+            link.told = 0;
+        }
+    }
+
+    /// What the connections have shown since the last call about the
+    /// clusters of the nodes, in the order it happened.
+    pub fn take_news(&mut self) -> Vec<LinkNews> {
+        std::mem::take(&mut self.news)
+    }
+
+    /// Asks the nodes `missing` anew what they say of the founding: those
+    /// it waits for ([`Founding::waits_for`](crate::founding::Founding::waits_for)).
+    /// To be called whenever the [news](Self::take_news) have been taken.
+    ///
+    /// What a node says counts only if it answers the newest question that
+    /// any of its connections has an answer to. So an answer may not count,
+    /// or not any more: of two connections with a node one is closed, which
+    /// may be the newer one, before or after anything arrives on the other.
+    /// A node that has answered on a connection and is waited for all the
+    /// same is asked there again, with a new number, which makes that the
+    /// newest question. Whatever the order in which two connections are
+    /// opened, used and closed, every one that stays has a question that is
+    /// not answered yet, or the node was heard.
+    ///
+    /// Asking too often does no harm. The process at the other end was there
+    /// before the question, so an answer to a later one is never from a
+    /// process that had ended before.
+    ///
+    /// With `again` a question that has no answer yet is asked again too.
+    /// Nothing is known that loses one on a connection that stays; the owner
+    /// does so after a long time without an answer.
+    pub fn ask(&mut self, missing: &[u64], again: bool) {
+        for at in 0..self.links.len() {
+            let link = &self.links[at].1;
+            let waited = link.peer().is_some_and(|node| missing.contains(&node));
+            if waited && (again || link.answered) {
+                let (order, nonce) = self.place();
+                let link = &mut self.links[at].1;
+                (link.order, link.nonce) = (order, nonce);
+                (link.answered, link.said) = (false, None);
+            }
+        }
+    }
+
+    /// Forgets the connection at a place of the list.
+    fn forget(&mut self, at: usize) {
+        let (_, link) = self.links.remove(at);
+        if let Some(theirs) = link.theirs {
+            // What was heard on it goes with it, also if it was asked
+            // again since.
+            self.news.push(LinkNews::Lost {
+                from: theirs.node,
+                order: if link.heard == 0 {
+                    link.order
+                } else {
+                    link.heard
+                },
+            });
+        }
+    }
+
+    /// The place of a question among those that were asked, the first of
+    /// every connection when it is opened, and the number that tells it from
+    /// all others.
+    fn place(&mut self) -> (u64, u64) {
+        self.asked += 1;
+        let drawn = xxh3_64_with_seed(&self.asked.to_le_bytes(), self.seed);
+        (self.asked, drawn.max(1))
+    }
+
+    /// A frame of a node that has not the mark of this one, or that says
+    /// what it has. `true` if it is for the shard all the same.
+    fn sort_frame(
+        ours: &Says,
+        link: &mut Link,
+        frame: (FrameKind, &[u8]),
+        members: &MemberTable,
+        news: &mut Vec<LinkNews>,
+    ) -> Result<bool, LinkError> {
+        let (kind, payload) = frame;
+        let from = link.theirs.map_or(0, |theirs| theirs.node);
+        if kind == FrameKind::Founding {
+            if let Some(says) = link.hear(payload)? {
+                let order = link.order;
+                link.heard = order;
+                news.push(LinkNews::Says { from, order, says });
+            }
+            return Ok(false);
+        }
+        let Some(theirs) = link.their_mark.flatten() else {
+            return Ok(false);
+        };
+        let ours = ours.record.mark();
+        // The members are what is left that says something, and they
+        // follow what the node said of the founding.
+        if kind != FrameKind::Members {
+            return Ok(false);
+        }
+        let node = link.ours.node;
+        let counted = MemberTable::decode(payload).is_some_and(|table| table.get(node).is_some());
+        let Some(ours) = ours else {
+            if counted && let Some(stage) = &link.their_stage {
+                news.push(LinkNews::CountedBy(stage.clone()));
+            }
+            return Ok(true);
+        };
+        if counted && members.get(from).is_none() {
+            news.push(LinkNews::Displaced { from, theirs, ours });
+        }
+        Err(link.fail(LinkError::Stranger { ours, theirs }))
     }
 
     /// Number of open connections.
@@ -3454,13 +3970,17 @@ impl Links {
     /// connection with the same number is closed first.
     pub fn open(&mut self, connection: u64, expected: Option<u64>) {
         self.close(connection);
-        self.links
-            .push((connection, Link::new(self.ours, expected)));
+        let mut link = Link::new(self.ours, expected);
+        (link.order, link.nonce) = self.place();
+        self.links.push((connection, link));
     }
 
     /// A connection is gone, or is to be forgotten.
     pub fn close(&mut self, connection: u64) {
-        self.links.retain(|(number, _)| *number != connection);
+        let number = |(number, _): &(u64, Link)| *number == connection;
+        if let Some(at) = self.links.iter().position(number) {
+            self.forget(at);
+        }
     }
 
     /// The node at the other end of a connection, once it is known.
@@ -3505,12 +4025,61 @@ impl Links {
             return Ok(());
         }
         link.push(bytes);
+        let node = match link.meet() {
+            Ok(true) => link.theirs.map(|theirs| theirs.node),
+            Ok(false) => return Ok(()),
+            Err(error) => {
+                self.forget(at);
+                return Err(error);
+            }
+        };
+        let Some(node) = node else {
+            return Ok(());
+        };
+        if link.accepted == 0 {
+            // Another connection with the node than the one before, and
+            // perhaps another start of the node behind it.
+            self.accepted += 1;
+            link.accepted = self.accepted;
+            shard.peer_changed(node);
+        }
+        // The node may have been started again since it made an older
+        // connection, and what is still on its way there is not what the
+        // node of now says.
+        let place = link.accepted;
+        let from = |link: &Link| link.theirs.is_some_and(|theirs| theirs.node == node);
+        let newer = |(_, link): &(u64, Link)| from(link) && link.accepted > place;
+        let older = self.links.iter().any(newer);
+        let link = &mut self.links[at].1;
         loop {
+            let mark = self.says.record.mark();
+            let same = mark.is_some() && link.their_mark.flatten() == mark;
             match link.next_frame(&shard.table) {
-                Ok(Some(frame)) => shard.frame(frame.kind, frame.group, frame.payload),
+                Ok(Some(frame)) if same && frame.kind != FrameKind::Founding => {
+                    shard.frame(frame.kind, frame.group, frame.payload);
+                    if older {
+                        shard.peer_changed(node);
+                    }
+                }
+                Ok(Some(frame)) => {
+                    let (kind, group) = (frame.kind, frame.group);
+                    let payload = frame.payload.to_vec();
+                    let frame = (kind, &payload[..]);
+                    let sorted =
+                        Self::sort_frame(&self.says, link, frame, &shard.table, &mut self.news);
+                    match sorted {
+                        // Only the members reach the shard this way.
+                        Ok(true) => shard.frame(kind, group, &payload),
+                        Ok(false) => {}
+                        Err(error) => {
+                            self.forget(at);
+                            return Err(error);
+                        }
+                    }
+                }
                 Ok(None) => return Ok(()),
                 Err(error) => {
-                    self.links.remove(at);
+                    self.forget(at);
                     return Err(error);
                 }
             }
@@ -3521,6 +4090,9 @@ impl Links {
     /// connection ([`Output::sends`]):
     ///
     /// * the handshake of every connection that has not sent it;
+    /// * what the node says of the founding of its cluster
+    ///   ([`FrameKind::Founding`]), behind the handshake and again when it
+    ///   changes;
     /// * the members of the shard's group ([`FrameKind::Members`]) on
     ///   every connection that has not sent them as they are now: behind
     ///   the handshake, and again after every change;
@@ -3536,6 +4108,7 @@ impl Links {
         self.links.retain_mut(|(connection, link)| {
             let mut bytes = Vec::new();
             link.greet(&mut bytes);
+            link.say(&mut bytes, group, self.says_version, &self.says);
             link.tell(&mut bytes, group, version, members);
             if !bytes.is_empty() {
                 out.sends.push((*connection, bytes));
@@ -3544,6 +4117,12 @@ impl Links {
             let close = link.peer().is_some_and(removed);
             if close {
                 out.closes.push(*connection);
+                if let Some(theirs) = link.theirs {
+                    self.news.push(LinkNews::Lost {
+                        from: theirs.node,
+                        order: link.order,
+                    });
+                }
             }
             !close
         });
@@ -3578,8 +4157,8 @@ pub struct NodeShards<T> {
 
 impl<T> NodeShards<T> {
     /// The shards of one node: `shards[i]` is shard `i`, and there are as
-    /// many as the node has.
-    pub fn new(shards: Vec<Shard<T>>) -> Self {
+    /// many as the node has. `seed` is that of [`Links::new`].
+    pub fn new(shards: Vec<Shard<T>>, seed: u64) -> Self {
         for (number, shard) in shards.iter().enumerate() {
             assert_eq!(shard.shard() as usize, number, "shards in order");
             assert_eq!(shard.config().node.shards as usize, shards.len());
@@ -3589,7 +4168,8 @@ impl<T> NodeShards<T> {
             shards: shards
                 .into_iter()
                 .map(|shard| {
-                    let links = Links::new(shard.config().hello());
+                    let seed = seed.wrapping_add(shard.shard().into());
+                    let links = Links::new(shard.config().hello(), seed);
                     (shard, links)
                 })
                 .collect(),

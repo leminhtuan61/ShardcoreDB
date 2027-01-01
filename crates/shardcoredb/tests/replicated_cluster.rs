@@ -879,7 +879,8 @@ fn what_the_nodes_say_of_the_leader(cluster: &Cluster) {
 #[test]
 fn a_node_that_knows_no_leader_says_to_try_again() {
     let mut cluster = Cluster::new("tryagain", 3);
-    // One node of three: it can elect nobody.
+    // One node of three, of a cluster that is not founded: it can elect
+    // nobody.
     if !cluster.start(2) {
         return;
     }
@@ -905,27 +906,28 @@ fn a_node_that_knows_no_leader_says_to_try_again() {
     assert_eq!(cluster.info(2, "leader_node_id"), "0");
     assert_eq!(cluster.shard(2, 0, "peers_connected"), 0);
 
-    // With a second node there is a majority, and one of the two leads.
-    assert!(cluster.start(3));
+    // With all of them the cluster is founded, and one of them leads.
+    assert!(cluster.start(3) && cluster.start(1));
     assert_eq!(Leader::of(&cluster).call(&["SET", "k", "v"]), ok());
     eventually("the nodes do not report their connection", || {
-        (2..=3).all(|node| {
-            (0..THREADS).all(|shard| cluster.shard(node, shard, "peers_connected") == 1)
+        (1..=3).all(|node| {
+            (0..THREADS).all(|shard| cluster.shard(node, shard, "peers_connected") == 2)
         })
     });
 }
 
-/// Starts two nodes of a cluster of three, waits for one of them to lead,
-/// and starts the third with `option value` in the place of what the
+/// Starts two nodes of a cluster of three, waits until they wait for the
+/// third to found the cluster, and starts that one with `option value` in the place of what the
 /// others have: it must stop, saying `says`, which names its value and
 /// that of the others; a node it met must say `others_say`, which names
-/// the same two the other way round; and the others must go on serving.
+/// the same two the other way round; and the others must go on waiting.
 ///
 /// The third node is started for the first time, so it has written a data
 /// directory by the time another node refuses it. It has taken no part in
 /// the cluster, and leaves the directory as it found it: not there, or,
 /// with `empty`, there and empty. Started with the settings of the others
-/// it then joins like a node that was never started.
+/// it then founds the cluster with them, like a node that was never
+/// started.
 fn refused(
     name: &str,
     third: u64,
@@ -939,7 +941,11 @@ fn refused(
     if !others.iter().all(|node| cluster.start(*node)) {
         return;
     }
-    write(&cluster, "k", 0..10);
+    eventually("the two do not wait for the third", || {
+        others
+            .iter()
+            .all(|node| cluster.info(*node, "founding_waits_for") == third.to_string())
+    });
 
     let data = cluster.data(third);
     if empty {
@@ -983,13 +989,15 @@ fn refused(
             })
         })
     });
-    // The two that agree are a majority, and still are a cluster.
-    check(&cluster, "k", 10);
-    write(&cluster, "after", 0..10);
+    // The two that agree go on.
+    for node in &others {
+        assert_eq!(cluster.info(*node, "founding_waits_for"), third.to_string());
+    }
 
     // With the settings of the others, the node starts as for the first
-    // time and is given everything.
+    // time, and the cluster begins.
     assert!(cluster.start(third));
+    write(&cluster, "k", 0..10);
     cluster.caught_up(third);
     let held = keys(&mut cluster.client(cluster.leader()));
     eventually("the node that joined does not hold the keys", || {
