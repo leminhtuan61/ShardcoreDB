@@ -109,6 +109,18 @@
 //! are buffers can be refused in one iteration, and all of them get a
 //! buffer in the next.
 //!
+//! # Lost wake-ups
+//!
+//! Kernels before the repair can lose the wake-up of a multishot request,
+//! and what has arrived then stays in its socket. So a connection from which
+//! something was received is looked at once when it has become quiet
+//! ([`Worker::look_at_quiet`]), and the listening socket likewise; the
+//! module [`looks`] describes the fault and the way round it. The other
+//! requests that wait for something do not need it: the read of the eventfd
+//! by which other threads wake this one, the receives of one buffer, and the
+//! sends are requests for one completion, which leave the wait queue at the
+//! first wake-up and ask the file again when they are made anew.
+//!
 //! # Replies to a pipeline
 //!
 //! The requests of one pipeline can go to several threads, and their results
@@ -264,9 +276,13 @@ use crate::replies::{Body, OutputLimits, ReplyQueue};
 use crate::server::{Config, Shared, StartError};
 use crate::session::{Flow, Input, ProtocolError, Session};
 use crate::snapshot::{self, Loaded, Manifest, SnapshotError};
+use crate::sys;
 
+mod looks;
 #[cfg(feature = "replication")]
 mod replicated;
+
+use looks::{LISTENER, Looks};
 
 /// Preferred submission queue size. Requests beyond this within one
 /// iteration force an early submit, so this bounds batching, not the number
@@ -357,6 +373,8 @@ const OP_SEND: u64 = 2;
 const OP_WAKE: u64 = 3;
 // 4 is `persist::OP_FILE`.
 const OP_CANCEL: u64 = 5;
+// 6 to 10 are those of `peer`.
+const OP_LOOK: u64 = 11;
 
 /// `user_data` layout: operation in the high half, connection slot in the low
 /// half.
@@ -902,6 +920,9 @@ pub(crate) struct Worker {
     /// Connections whose receive is to be queued at the end of this
     /// iteration.
     arming: Vec<u32>,
+    /// The sockets that are still to be looked at for input whose wake-up
+    /// the kernel has lost.
+    looks: Looks,
     /// What this thread has told the others about its shard:
     /// [`Shard::behind_disk`].
     behind_disk: bool,
@@ -1107,6 +1128,7 @@ impl Worker {
             disk_held: VecDeque::new(),
             turns: Vec::new(),
             arming: Vec::new(),
+            looks: Looks::default(),
             behind_disk: false,
             now_ms: 0,
             parser: Parser::new(),
@@ -1222,6 +1244,7 @@ impl Worker {
                 self.begin_replicated()?;
             }
 
+            let mut look = false;
             let mut batch = mem::take(&mut self.shard().completions);
             for (user_data, result, flags) in batch.drain(..) {
                 let slot = user_data as u32;
@@ -1231,6 +1254,7 @@ impl Worker {
                     OP_SEND => self.on_send(slot, result),
                     OP_WAKE => self.on_wake(result)?,
                     OP_CANCEL => self.on_cancel(slot, result),
+                    OP_LOOK => look = true,
                     #[cfg(feature = "replication")]
                     crate::peer::OP_PEER_ACCEPT..=crate::peer::OP_PEER_CANCEL => {
                         self.on_peer((user_data, result, flags))?;
@@ -1243,6 +1267,10 @@ impl Worker {
             if self.shard().completions.is_empty() {
                 // Keep the allocation for the next iteration.
                 self.shard().completions = batch;
+            }
+            if look {
+                // Once everything is known that was received.
+                self.look_at_quiet()?;
             }
 
             self.take_turns();
@@ -1268,6 +1296,7 @@ impl Worker {
             }
             self.dirty = dirty;
             self.arm_receives()?;
+            self.arm_look()?;
             // Forget the connections that have just sent their replies, so
             // that they do not limit how long the thread may sleep.
             self.release_held(false);
@@ -1712,6 +1741,7 @@ impl Worker {
             self.accept_armed = false;
         }
         if result >= 0 {
+            self.looks.heard_listener();
             // SAFETY: `result` is a file descriptor just created by the
             // kernel for this accept; nothing else owns it.
             let stream = unsafe { TcpStream::from_raw_fd(result) };
@@ -1723,8 +1753,9 @@ impl Worker {
         } else {
             match -result {
                 // The connection went away before it was accepted, or the
-                // request was interrupted: nothing to do but accept again.
-                libc::ECONNABORTED | libc::EINTR | libc::EAGAIN => {}
+                // request was interrupted or cancelled: nothing to do but
+                // accept again.
+                libc::ECONNABORTED | libc::EINTR | libc::EAGAIN | libc::ECANCELED => {}
                 libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM => {
                     let error = io::Error::from_raw_os_error(-result);
                     eprintln!("shardcoredb: cannot accept a connection: {error}");
@@ -1757,6 +1788,13 @@ impl Worker {
     }
 
     fn on_cancel(&mut self, slot: u32, result: i32) {
+        if slot == LISTENER {
+            // As below: if the accept is still there, it is looked at again.
+            if result < 0 && self.accept_armed {
+                self.looks.heard_listener();
+            }
+            return;
+        }
         // A cancellation that found its receive (0) is followed by the last
         // completion of that receive, and one that found none (ENOENT) was
         // preceded by it; either way there is nothing to do here. The slot
@@ -1767,11 +1805,82 @@ impl Worker {
         };
         if result < 0 && conn.recv_armed && conn.recv_cancelling {
             conn.recv_cancelling = false;
+            self.looks.heard(slot);
             self.mark_dirty(slot);
         }
     }
 
+    /// Goes through the connections that have become quiet, and the
+    /// listening socket, for input whose wake-up the kernel has lost; see
+    /// [`looks`].
+    fn look_at_quiet(&mut self) -> io::Result<()> {
+        let mut looks = mem::take(&mut self.looks);
+        looks.timer_ended();
+        for slot in looks.take_lost() {
+            if !self.is_receiving(slot) {
+                continue;
+            }
+            self.state.wakeup_lost();
+            if slot == LISTENER {
+                let sqe = opcode::AsyncCancel::new(user_data(OP_ACCEPT, 0))
+                    .build()
+                    .user_data(user_data(OP_CANCEL, LISTENER));
+                // SAFETY: the request carries no pointers.
+                unsafe { self.push(sqe) }?;
+            } else {
+                // Its last completion has the connection receive again.
+                self.cancel_recv(slot)?;
+            }
+        }
+        looks.step(|slot| {
+            self.is_receiving(slot)
+                && match slot {
+                    LISTENER => sys::has_connection(self.listener.as_raw_fd()),
+                    _ => self.conns[slot as usize]
+                        .as_ref()
+                        .is_some_and(|conn| sys::has_input(conn.stream.as_raw_fd())),
+                }
+        });
+        self.looks = looks;
+        Ok(())
+    }
+
+    /// `true` if what arrives in the socket is wanted and a request that
+    /// takes it is in the kernel. Otherwise there is nothing to repair: the
+    /// request that is made when it is wanted again begins with a look at the
+    /// socket.
+    fn is_receiving(&self, slot: u32) -> bool {
+        if slot == LISTENER {
+            return self.accept_armed;
+        }
+        self.conns
+            .get(slot as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|conn| {
+                conn.recv_armed
+                    && !conn.recv_cancelling
+                    && !conn.stopped()
+                    && !conn.closing
+                    && !conn.dead
+            })
+    }
+
+    /// Has the next step of [`look_at_quiet`](Self::look_at_quiet) come, if
+    /// there is anything to look at.
+    #[inline]
+    fn arm_look(&mut self) -> io::Result<()> {
+        let Some(wait) = self.looks.take_timer() else {
+            return Ok(());
+        };
+        let sqe = opcode::Timeout::new(wait.timespec())
+            .build()
+            .user_data(user_data(OP_LOOK, 0));
+        // SAFETY: the request points to a static.
+        unsafe { self.push(sqe) }
+    }
+
     fn on_recv(&mut self, slot: u32, result: i32, flags: u32) {
+        self.looks.heard(slot);
         let Self {
             conns,
             bufs,
@@ -2145,7 +2254,7 @@ impl Worker {
     fn insert(&mut self, conn: Conn) -> u32 {
         self.live_conns += 1;
         self.state.client_connected();
-        match self.free_slots.pop() {
+        let slot = match self.free_slots.pop() {
             Some(slot) => {
                 self.conns[slot as usize] = Some(conn);
                 slot
@@ -2155,7 +2264,9 @@ impl Worker {
                 self.conns.push(Some(conn));
                 slot
             }
-        }
+        };
+        self.looks.insert(slot);
+        slot
     }
 
     /// Releases a slot; dropping the connection closes its socket.
@@ -2289,7 +2400,8 @@ mod tests {
     /// that are to receive again, 256 bytes what it takes to hold
     /// collections, 8 bytes the pointer to the table of watched keys, and
     /// 24 bytes the list of those who have asked what the thread holds for
-    /// its connections.
+    /// its connections, and 72 bytes what is known of the sockets that are
+    /// to be looked at.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn replication_adds_three_pointers_to_a_worker() {
@@ -2304,7 +2416,7 @@ mod tests {
             0
         };
         assert!(
-            size_of::<Worker>() <= 2888 + replication,
+            size_of::<Worker>() <= 2960 + replication,
             "{}",
             size_of::<Worker>()
         );

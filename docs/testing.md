@@ -256,6 +256,12 @@ Six of the mixes have transactions of one to five commands among the others. A t
 is one step of the order, in which its commands are applied one after another. In three of
 these the clients watch keys: the order has to say for every transaction of such a client
 whether it was carried out.
+
+`tests/lost_wakeups.rs` has a socket keep input to itself, as a kernel does that loses a
+wake-up (`SO_RCVLOWAT` does that), and checks that the server finds it, that nothing is
+received twice or out of order when the receive is made anew while more input arrives, and
+that a paused connection is left alone.
+
 `tests/transactions.rs` checks transactions on a real server: the sum of several accounts
 stays the same for every reader while money is moved between them, by transactions and by
 `WATCH` with retries; a connection that is lost has carried out all of its transaction or
