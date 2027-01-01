@@ -9,13 +9,14 @@
 
 mod common;
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::process::{Server, expect, expect_eof, info, replicated, roundtrip};
+use common::process::{Server, expect, expect_eof, info, read_exact, replicated, roundtrip};
 use common::script::{bulk, request};
+use common::silence;
 
 /// A pipeline of `count` SET/GET/DEL/GET rounds on distinct keys, and the
 /// replies it must produce.
@@ -188,7 +189,7 @@ fn integer(stream: &mut TcpStream, args: &[&[u8]]) -> i64 {
     let mut line = String::new();
     let mut byte = [0u8; 1];
     while !line.ends_with("\r\n") {
-        stream.read_exact(&mut byte).unwrap();
+        read_exact(stream, &mut byte).unwrap();
         line.push(byte[0] as char);
     }
     line.strip_prefix(':')
@@ -743,4 +744,106 @@ fn info_names_how_completion_work_is_run() {
         matches!(task_run.as_str(), "deferred" | "cooperative"),
         "unexpected io_uring_task_run: {task_run}"
     );
+}
+
+/// The bulk string that answers `args`.
+fn text(stream: &mut TcpStream, args: &[&[u8]]) -> String {
+    stream.write_all(&request(args)).unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n") {
+        let mut byte = [0];
+        read_exact(stream, &mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let len = head.trim_end().strip_prefix('$').expect("a bulk string");
+    let mut text = vec![0; len.parse::<usize>().unwrap() + 2];
+    read_exact(stream, &mut text).unwrap();
+    String::from_utf8(text).unwrap()
+}
+
+/// `DEBUG CONNECTIONS` shows a command of which a part has arrived, and
+/// that the server goes on reading from that connection. In a transaction
+/// there is no such thing.
+#[test]
+fn debug_connections_shows_what_is_held_for_a_connection() {
+    let Some(server) = Server::start(&["--threads", "1"]) else {
+        return;
+    };
+    let mut half = server.connect();
+    half.write_all(b"*2\r\n$4\r\nPING\r\n$10\r\n01234").unwrap();
+    let peer = format!("peer={} ", half.local_addr().unwrap());
+    let mut c = server.connect();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let line = loop {
+        let said = text(&mut c, &[b"DEBUG", b"CONNECTIONS"]);
+        assert!(said.starts_with("thread=0 connections=2 "), "{said}");
+        let line = said.lines().find(|line| line.starts_with(&peer));
+        let line = line.expect("the connection is listed").to_owned();
+        if !line.contains(" unparsed=0 ") {
+            break line;
+        }
+        assert!(Instant::now() < deadline, "{line}");
+    };
+    for held in [
+        "unparsed=24 needed=31 ",
+        " results_awaited=0 ",
+        " paused=0 ",
+        " recv_armed=1 ",
+        " send_in_flight=0 ",
+    ] {
+        assert!(line.contains(held), "{held:?} is not in {line}");
+    }
+    half.write_all(b"56789\r\n").unwrap();
+    expect(&mut half, b"$10\r\n0123456789\r\n");
+
+    roundtrip(&mut c, &[b"MULTI"], b"+OK\r\n");
+    roundtrip(&mut c, &[b"DEBUG", b"CONNECTIONS"], b"+QUEUED\r\n");
+    roundtrip(
+        &mut c,
+        &[b"EXEC"],
+        b"*1\r\n-ERR Command not allowed inside a transaction\r\n",
+    );
+}
+
+/// What a test says when it has waited too long: a reply that comes late is
+/// told from one that never comes, and one that comes by itself from one
+/// that comes when the server is asked something else.
+#[test]
+fn a_late_reply_is_told_from_one_that_never_comes() {
+    let Some(server) = Server::start(&["--threads", "2"]) else {
+        return;
+    };
+    let second = Duration::from_secs(1);
+
+    let mut late = server.connect();
+    roundtrip(&mut late, &[b"PING"], b"+PONG\r\n");
+    server.stand_still();
+    late.write_all(&request(&[b"PING"])).unwrap();
+    let said = thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(3 * second);
+            server.signal(libc::SIGCONT);
+        });
+        silence::explain_within(&late, Instant::now(), 20 * second, second)
+    });
+    assert!(said.starts_with("LATE: the reply came after "), "{said}");
+    assert!(said.ends_with(" by itself"), "{said}");
+    expect(&mut late, b"+PONG\r\n");
+
+    let mut never = server.connect();
+    never.write_all(b"*1\r\n$4\r\nPI").unwrap();
+    let began = Instant::now();
+    let said = silence::explain_within(&never, began, second / 10, second / 10);
+    assert!(said.starts_with("NEVER"), "{said}");
+    let addr = server.addr;
+    let client = never.local_addr().unwrap();
+    let looked = silence::looked_at(server.pid(), Some((client, addr)), began);
+    assert!(
+        looked.contains("0 bytes received that the process has not read"),
+        "{looked}"
+    );
+    let asked = silence::asked(server.pid(), addr, Some(client));
+    assert!(asked.contains("<- this one"), "{asked}");
+    assert!(asked.contains(" unparsed=10 "), "{asked}");
 }

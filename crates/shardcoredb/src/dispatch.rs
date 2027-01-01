@@ -637,6 +637,14 @@ impl ServerCommand {
     }
 }
 
+/// `true` for `DEBUG CONNECTIONS`.
+fn is_debug_connections(request: Request<'_, '_>) -> bool {
+    request.len() == 2
+        && request
+            .get(1)
+            .is_some_and(|sub| sub.eq_ignore_ascii_case(b"CONNECTIONS"))
+}
+
 /// The figures of one shard.
 fn stats_of(store: &impl ServerStore) -> ShardStats {
     let log = store.log_stats();
@@ -989,6 +997,9 @@ pub struct Dispatcher<S> {
     state: Arc<ServerState>,
     /// The snapshot this thread coordinates, if any.
     saving: Option<Saving>,
+    /// The `DEBUG CONNECTIONS` that the owner of the connections has still
+    /// to answer; see [`take_asked`](Self::take_asked).
+    asked: Vec<Ticket>,
     /// The thread that coordinates the snapshot this thread's shard is part
     /// of.
     coordinator: usize,
@@ -1055,6 +1066,7 @@ impl<S: ServerStore> Dispatcher<S> {
             starts: vec![None; shards],
             state,
             saving: None,
+            asked: Vec::new(),
             coordinator: id,
             hot: (shards > 1).then(|| HotKeys::new(HotConfig::default(), shards)),
             held_reply: Vec::new(),
@@ -1832,6 +1844,10 @@ impl<S: ServerStore> Dispatcher<S> {
             return queue.wait_for_replies(true);
         }
         match command {
+            ServerCommand::Debug if is_debug_connections(request) => {
+                let slot = queue.pending();
+                self.asked.push(Ticket { conn, slot });
+            }
             ServerCommand::Debug => self.debug(queue.local(), request),
             ServerCommand::Dbsize if args == 1 => self.gather(conn, queue, StatsReply::Dbsize),
             ServerCommand::Dbsize => command::wrong_arity(queue.local(), "dbsize"),
@@ -2021,6 +2037,30 @@ impl<S: ServerStore> Dispatcher<S> {
     /// `DEBUG SHARD key`: the number of the shard (and thread) that owns
     /// `key`. Tools use the two to choose keys that are, or are not, local to
     /// a connection.
+    /// `true` if a `DEBUG CONNECTIONS` waits for its answer.
+    pub fn is_asked(&self) -> bool {
+        !self.asked.is_empty()
+    }
+
+    /// The `DEBUG CONNECTIONS` that wait for their answer: what the thread
+    /// holds for its connections, which the dispatcher does not know.
+    pub fn take_asked(&mut self) -> Vec<Ticket> {
+        std::mem::take(&mut self.asked)
+    }
+
+    /// Writes of copied keys whose copies have not all been acknowledged
+    /// yet, and rounds that bring out or take back copies.
+    pub fn hot_rounds(&self) -> usize {
+        self.hot.as_ref().map_or(0, HotKeys::open_rounds)
+    }
+
+    /// Operations and results for thread `to` that have not been handed
+    /// over yet.
+    pub fn not_handed_over(&self, to: usize) -> (usize, usize) {
+        let batch = &self.outgoing[to];
+        (batch.ops.len(), batch.replies.len())
+    }
+
     /// `DEBUG KEYS`: the number of keys stored in the shard of the thread
     /// serving this connection, including expired keys that have not been
     /// removed yet. Tests use it to watch the expiry sweep.
@@ -2032,6 +2072,10 @@ impl<S: ServerStore> Dispatcher<S> {
             }
             (Some(sub), 2) if sub.eq_ignore_ascii_case(b"KEYS") => {
                 encode::integer(out, self.engine.store().len() as i64);
+            }
+            // Elsewhere it is not handled here.
+            (Some(sub), 2) if sub.eq_ignore_ascii_case(b"CONNECTIONS") => {
+                encode::error(out, "ERR Command not allowed inside a transaction");
             }
             (Some(sub), 3) if sub.eq_ignore_ascii_case(b"SHARD") => {
                 let key = request.get(2).unwrap_or_default();
@@ -2412,7 +2456,7 @@ mod tests {
         } else {
             0
         };
-        assert_eq!(own, 616 + pointer);
+        assert_eq!(own, 640 + pointer);
     }
 
     #[test]

@@ -23,6 +23,7 @@
 //! test keeps.
 
 use super::script::{Rng, Script, request};
+use super::silence;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -285,6 +286,7 @@ impl Server {
             .next()
             .and_then(|addr| addr.parse().ok())
             .unwrap_or_else(|| panic!("unexpected startup line: {line:?}"));
+        silence::started(addr, child.id());
         Ok(Some(Self {
             child,
             addr,
@@ -512,6 +514,7 @@ impl Drop for Server {
         let exited = self.child.try_wait().expect("query the server process");
         let _ = self.child.kill();
         let _ = self.child.wait();
+        silence::ended(self.addr);
         if let Some(status) = exited
             && !self.exit_expected
             && !thread::panicking()
@@ -521,11 +524,26 @@ impl Drop for Server {
     }
 }
 
+/// Fills `buf` from `stream`. If it has to wait too long, the error says
+/// whether the rest came late or never; see [`silence`].
+pub fn read_exact(stream: &mut TcpStream, buf: &mut [u8]) -> std::io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match silence::read(stream, &mut buf[filled..]) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Reads exactly `expected.len()` bytes and compares them with `expected`.
 #[track_caller]
 pub fn expect(stream: &mut TcpStream, expected: &[u8]) {
     let mut actual = vec![0; expected.len()];
-    if let Err(error) = stream.read_exact(&mut actual) {
+    if let Err(error) = read_exact(stream, &mut actual) {
         panic!(
             "reading a reply failed: {error}; expected {:?}",
             String::from_utf8_lossy(&expected[..expected.len().min(200)])
@@ -605,6 +623,7 @@ pub fn run_script(mut stream: TcpStream, script: &Script, rng: &mut Rng, context
         let mut filled = 0;
         while filled < reply.len() {
             let before = sent.load(Ordering::Relaxed);
+            let began = Instant::now();
             let error = match stream.read(&mut reply[filled..]) {
                 Ok(0) => std::io::ErrorKind::UnexpectedEof.into(),
                 Ok(read) => {
@@ -619,6 +638,12 @@ pub fn run_script(mut stream: TcpStream, script: &Script, rng: &mut Rng, context
             {
                 continue;
             }
+            let error = if error.kind() == std::io::ErrorKind::WouldBlock {
+                eprintln!("{context}: no reply to command {index}");
+                silence::explain(&stream, began)
+            } else {
+                error.to_string()
+            };
             panic!(
                 "{context}: reading the reply to command {index} ({}) failed: {error}; \
                  {} bytes sent, {needed} up to this command",
@@ -642,7 +667,13 @@ pub fn run_script(mut stream: TcpStream, script: &Script, rng: &mut Rng, context
 /// The text of an `INFO` reply for `section` (all sections if empty).
 #[track_caller]
 pub fn info_text(stream: &mut TcpStream, section: &str) -> String {
-    try_info_text(stream, section).unwrap_or_else(|error| panic!("INFO {section}: {error}"))
+    let began = Instant::now();
+    try_info_text(stream, section).unwrap_or_else(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            panic!("INFO {section}: {}", silence::explain(stream, began));
+        }
+        panic!("INFO {section}: {error}")
+    })
 }
 
 /// [`info_text`] of a server that may be ending: the error if the

@@ -23,16 +23,17 @@ use std::time::{Duration, Instant};
 
 use common::process::{Server, info, replicated};
 use common::script::request;
+use common::silence::Patient;
 
 /// A connection that reads replies through a buffer.
 struct Conn {
     stream: TcpStream,
-    reader: BufReader<TcpStream>,
+    reader: BufReader<Patient>,
 }
 
 impl Conn {
     fn new(stream: TcpStream) -> Self {
-        let reader = BufReader::new(stream.try_clone().unwrap());
+        let reader = BufReader::new(Patient(stream.try_clone().unwrap()));
         Self { stream, reader }
     }
 

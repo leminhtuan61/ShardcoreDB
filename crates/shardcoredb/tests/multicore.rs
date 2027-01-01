@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use common::many_threads;
 use common::process::{
-    IO_TIMEOUT, Server, drain_until_closed, expect, info, roundtrip, run_script,
+    IO_TIMEOUT, Server, drain_until_closed, expect, info, read_exact, roundtrip, run_script,
 };
 use common::script::{Rng, Script, bulk, request};
 
@@ -198,7 +198,7 @@ fn integer(stream: &mut TcpStream, args: &[&[u8]]) -> usize {
     let mut reply = Vec::new();
     let mut byte = [0];
     while !reply.ends_with(b"\r\n") {
-        stream.read_exact(&mut byte).unwrap();
+        read_exact(stream, &mut byte).unwrap();
         reply.push(byte[0]);
     }
     let text = std::str::from_utf8(&reply).unwrap();
@@ -592,7 +592,7 @@ fn read_values(stream: &mut TcpStream) -> Vec<Option<Vec<u8>>> {
         let mut line = Vec::new();
         let mut byte = [0];
         while !line.ends_with(b"\r\n") {
-            stream.read_exact(&mut byte).unwrap();
+            read_exact(stream, &mut byte).unwrap();
             line.push(byte[0]);
         }
         line.truncate(line.len() - 2);
@@ -609,7 +609,7 @@ fn read_values(stream: &mut TcpStream) -> Vec<Option<Vec<u8>>> {
             let len: i64 = line(stream).strip_prefix('$').unwrap().parse().unwrap();
             let len = usize::try_from(len).ok()?;
             let mut value = vec![0; len + 2];
-            stream.read_exact(&mut value).unwrap();
+            read_exact(stream, &mut value).unwrap();
             value.truncate(len);
             Some(value)
         })

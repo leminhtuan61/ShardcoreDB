@@ -240,6 +240,7 @@
 //! `replication`). A server that is not replicated runs none of it.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::io;
 use std::mem;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -1180,6 +1181,7 @@ impl Worker {
                 && self.turns.is_empty()
                 && !self.dispatcher.store().busy()
                 && !self.log_wants_loop()
+                && !self.dispatcher.is_asked()
                 && self.prepare_to_block();
             let result = match self.wait_limit().filter(|_| block) {
                 // Keys with a deadline are stored, replies are being held
@@ -1254,6 +1256,9 @@ impl Worker {
             self.clean(now_ms);
             self.snapshot();
             self.publish_backlog();
+            if self.dispatcher.is_asked() {
+                self.describe_connections();
+            }
 
             self.resume_writes()?;
             self.release_held(true);
@@ -1523,6 +1528,84 @@ impl Worker {
                     self.dirty.push(ticket.conn);
                 }
             }
+        }
+    }
+
+    /// Answers `DEBUG CONNECTIONS`: what this thread waits for, and for
+    /// each of its connections what it holds and why it takes no requests,
+    /// if it does not. One line for the thread and one for each connection,
+    /// each a list of `name=value`.
+    #[cold]
+    fn describe_connections(&mut self) {
+        let asked = self.dispatcher.take_asked();
+        let flag = u8::from;
+        let waiting = self.inboxes.iter().filter(|(_, inbox)| !inbox.is_empty());
+        let not_handed_over = (0..self.outboxes.len())
+            .map(|to| self.dispatcher.not_handed_over(to))
+            .fold((0, 0), |sum, of| (sum.0 + of.0, sum.1 + of.1));
+        let mut text = format!(
+            "thread={} connections={} awaiting={} hot_rounds={} operations_not_handed_over={} \
+             results_not_handed_over={} ring_was_full={} rings_with_work={} turns={} \
+             held_for_disk={} holding={}\r\n",
+            self.id,
+            self.live_conns,
+            self.dispatcher.awaiting(),
+            self.dispatcher.hot_rounds(),
+            not_handed_over.0,
+            not_handed_over.1,
+            flag(self.backlog),
+            waiting.count(),
+            self.turns.len(),
+            self.disk_held.len(),
+            self.holding.len(),
+        );
+        for conn in self.conns.iter_mut().flatten() {
+            let peer = conn
+                .stream
+                .peer_addr()
+                .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string());
+            let ready = conn.replies.ready_mut().len();
+            let _ = write!(
+                text,
+                "peer={peer} unparsed={} needed={} results_awaited={} waits_for_replies={} \
+                 paused={} turn_over={} disk_hold={} recv_armed={} recv_cancelling={} ready={} \
+                 buffered={} held_back={} send_in_flight={} unsent={} queued_to_advance={} \
+                 eof={} closing={} dead={}\r\n",
+                conn.session.buffered(),
+                conn.session.needed(),
+                conn.replies.outstanding(),
+                flag(conn.replies.waits_for_replies()),
+                flag(conn.paused),
+                flag(conn.turn_over),
+                flag(conn.disk != DiskHold::No),
+                flag(conn.recv_armed),
+                flag(conn.recv_cancelling),
+                ready,
+                conn.replies.buffered(),
+                flag(conn.held_since_ms.is_some()),
+                flag(conn.send_in_flight),
+                conn.unsent(),
+                flag(conn.dirty),
+                flag(conn.eof),
+                flag(conn.closing),
+                flag(conn.dead),
+            );
+        }
+        let mut reply = Vec::new();
+        encode::bulk_string(&mut reply, text.as_bytes());
+        for ticket in asked {
+            // The connection is still there: a slot is not released while a
+            // reply is outstanding.
+            let Some(conn) = self
+                .conns
+                .get_mut(ticket.conn as usize)
+                .and_then(Option::as_mut)
+            else {
+                debug_assert!(false, "reply for a released connection");
+                continue;
+            };
+            conn.replies.complete(ticket.slot, Body::Bytes(&reply));
+            self.mark_dirty(ticket.conn);
         }
     }
 
@@ -2203,7 +2286,9 @@ mod tests {
     /// slow to take a snapshot, and the size of the largest block of one,
     /// 48 bytes the lists of connections whose turn was over and of those
     /// that are to receive again, 256 bytes what it takes to hold
-    /// collections, and 8 bytes the pointer to the table of watched keys.
+    /// collections, 8 bytes the pointer to the table of watched keys, and
+    /// 24 bytes the list of those who have asked what the thread holds for
+    /// its connections.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn replication_adds_three_pointers_to_a_worker() {
@@ -2218,7 +2303,7 @@ mod tests {
             0
         };
         assert!(
-            size_of::<Worker>() <= 2864 + replication,
+            size_of::<Worker>() <= 2888 + replication,
             "{}",
             size_of::<Worker>()
         );
