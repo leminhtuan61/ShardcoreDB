@@ -275,8 +275,13 @@ impl<S: ServerStore> Engine<S> {
         match request.name().and_then(Command::parse) {
             Some(Command::Get) => self.peek_element(arg(1), out),
             Some(Command::Mget) => {
+                let most = out.len().saturating_add(self.limit());
                 encode::array_header(out, request.len() - 1);
                 for key in request.args().skip(1) {
+                    // Longer than it can be sent: the connection is closed.
+                    if out.len() > most {
+                        break;
+                    }
                     self.peek_element(key, out);
                 }
             }
@@ -449,8 +454,13 @@ impl<S: ServerStore> Engine<S> {
                 encode::integer(out, removed as i64);
             }
             Command::Mget => {
+                let most = out.len().saturating_add(self.limit());
                 encode::array_header(out, request.len() - 1);
                 for key in request.args().skip(1) {
+                    // Longer than it can be sent: the connection is closed.
+                    if out.len() > most {
+                        break;
+                    }
                     self.mget_element(key, out);
                 }
             }

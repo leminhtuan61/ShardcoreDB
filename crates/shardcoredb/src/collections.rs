@@ -259,8 +259,11 @@ enum Listed {
 }
 
 impl<S: ServerStore> Engine<S> {
-    /// Sets the size a reply that lists the contents of a collection must
-    /// not exceed, 0 for no limit. A longer one is an error instead.
+    /// Sets the size above which a connection is closed for the replies it
+    /// holds, 0 for no limit. A reply that lists the contents of a
+    /// collection and would be longer is an error instead. Of the replies
+    /// of an `MGET` or a transaction nothing more is kept once they are
+    /// longer, and the connection is closed.
     pub fn set_reply_limit(&mut self, bytes: usize) {
         self.reply_limit = bytes;
     }
@@ -474,7 +477,8 @@ impl<S: ServerStore> Engine<S> {
         true
     }
 
-    fn limit(&self) -> usize {
+    /// See [`set_reply_limit`](Self::set_reply_limit).
+    pub(crate) fn limit(&self) -> usize {
         match self.reply_limit {
             0 => usize::MAX,
             limit => limit,

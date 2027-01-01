@@ -679,6 +679,84 @@ fn a_reply_larger_than_the_hard_limit_closes_the_connection() {
     roundtrip(&mut control, &[b"GET", &big_key(0)], &bulk(&big_value(0)));
 }
 
+/// A request of a few kilobytes whose reply would be 400 MiB, far beyond the
+/// hard limit: the server stops at the limit, and does not find out when it
+/// has the whole reply. What it has is bounded by a number of limits.
+#[test]
+fn one_request_makes_no_more_replies_than_a_few_limits() {
+    const THREADS: usize = 4;
+    const HARD_LIMIT: u64 = 8 * MIB;
+    const VALUE: usize = 1024 * 1024;
+    const COUNT: usize = 400;
+
+    let hard_limit = HARD_LIMIT.to_string();
+    let threads = THREADS.to_string();
+    let args = [
+        &["--threads", &threads, "--output-buffer-hard-limit"],
+        &[&*hard_limit][..],
+        &SMALL_RING[..],
+    ]
+    .concat();
+    let keys: Vec<Vec<u8>> = (0..BIG_KEYS).map(big_key).collect();
+    for transaction in [false, true] {
+        // A replicated node refuses transactions.
+        if transaction && replicated() {
+            continue;
+        }
+        for keys in [&keys[..1], &keys[..]] {
+            if transaction && keys.len() > 1 && splits_multi_key() {
+                continue;
+            }
+            let Some(server) = Server::start(&args) else {
+                return;
+            };
+            let mut control = server.connect();
+            for key in keys {
+                roundtrip(&mut control, &[b"SET", key, &vec![b'v'; VALUE]], b"+OK\r\n");
+            }
+            let before = server.resident_memory();
+            let named = keys.iter().cycle().take(COUNT).map(Vec::as_slice);
+            let requests = if transaction {
+                let gets = named.flat_map(|key| request(&[b"GET", key]));
+                let mut requests = request(&[b"MULTI"]);
+                requests.extend(gets);
+                // Behind all of them, and carried out.
+                requests.extend(request(&[b"SET", &keys[0], b"end"]));
+                requests.extend(request(&[b"EXEC"]));
+                requests
+            } else {
+                let mut mget: Vec<&[u8]> = vec![b"MGET"];
+                mget.extend(named);
+                request(&mget)
+            };
+            let mut stream = server.connect();
+            stream.write_all(&requests).unwrap();
+            let read = drain_until_closed(stream);
+            assert!(read < VALUE, "{read} bytes were delivered");
+            let figure = "client_output_buffer_limit_disconnections";
+            wait_for(&mut control, "stats", figure, 1);
+            if transaction {
+                roundtrip(&mut control, &[b"GET", &keys[0]], b"$3\r\nend\r\n");
+            }
+
+            // Each shard with keys keeps the limit and one reply. For one
+            // shard there are two copies more, in the queue of the
+            // transaction and in that of the connection, for several the
+            // thread of the connection keeps one limit. A buffer that
+            // grows is there twice for a moment.
+            let shards = if keys.len() > 1 { THREADS } else { 1 };
+            let bound = 2 * (shards as u64 + 2) * (HARD_LIMIT + VALUE as u64);
+            let grown = server.peak_memory().saturating_sub(before);
+            eprintln!(
+                "{COUNT} values of 1 MiB, {} keys, transaction: {transaction}: memory grew by \
+                 {grown} bytes",
+                keys.len()
+            );
+            assert!(grown <= bound, "{grown} bytes, and the bound is {bound}");
+        }
+    }
+}
+
 /// A connection that was paused goes on as soon as its client has read,
 /// also on a replicated node, where its requests are then handed to the
 /// shard at the end of an iteration: the shard has to look at them before

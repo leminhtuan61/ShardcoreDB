@@ -200,7 +200,11 @@ server starts, and `INFO server` shows it as `multi_key`.
 - **`split`**. Every thread does its part when the command reaches it, each at its own
   time. Another client can see some keys of a `DEL` gone and others still there, an `MGET`
   can return values of different moments, and `MSETNX` on keys of several threads is
-  refused with a `CROSSSLOT` error. Nothing is held and nothing waits.
+  refused with a `CROSSSLOT` error. None of these commands holds a key. One thing does: a
+  [transaction](architecture.md#transactions) with `DBSIZE`, `INFO` or `BGSAVE` in it holds
+  its keys until it has been carried out, and commands on these keys wait for it. For that
+  reason `DBSIZE`, `INFO`, `BGSAVE` and `SAVE` are taken from a pipeline when the commands
+  before them have been answered, as with `atomic`.
 
 `--multi-key` also decides which keys a [transaction](architecture.md#transactions) can name:
 with `atomic` keys of any threads, with `split` only keys of one thread. The keys it
