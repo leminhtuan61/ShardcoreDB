@@ -361,9 +361,8 @@ pub trait ShardStore {
     /// dropped, as a plain Redis `SET` does. [`SetExpiry::Keep`] carries the
     /// deadline of the previous value over instead (`KEEPTTL`).
     ///
-    /// A deadline that is already in the past is accepted: the key is stored
-    /// and is expired from the first read on, which is indistinguishable from
-    /// deleting it.
+    /// A deadline that is already in the past is accepted: the key is missing
+    /// from the first read on, which is indistinguishable from deleting it.
     ///
     /// # Errors
     ///

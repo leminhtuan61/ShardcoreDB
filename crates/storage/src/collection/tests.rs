@@ -276,9 +276,85 @@ impl Taking {
     }
 }
 
+/// The keys of a run that are watched, each with what there is to compare
+/// at the next look.
+#[derive(Default)]
+struct Watching {
+    keys: BTreeMap<Vec<u8>, Look>,
+}
+
+struct Look {
+    number: u64,
+    expiry: KeyExpiry,
+    /// A command has changed the key since.
+    changed: bool,
+    /// A command has written to the key since, maybe what it held before.
+    written: bool,
+}
+
+impl Watching {
+    fn look(engine: &mut Engine, model: &mut HashMapStore, key: &[u8], now: u64) -> Look {
+        Look {
+            number: engine.watched_number(key, now),
+            expiry: model.expiry(key, now),
+            changed: false,
+            written: false,
+        }
+    }
+
+    /// Begins or ends the watch of `key`.
+    fn toggle(&mut self, engine: &mut Engine, model: &mut HashMapStore, key: &[u8], now: u64) {
+        if self.keys.remove(key).is_some() {
+            engine.unwatch(key);
+        } else {
+            engine.watch(key);
+            let look = Self::look(engine, model, key, now);
+            self.keys.insert(key.to_vec(), look);
+        }
+        assert_eq!(engine.watched_keys(), self.keys.len());
+    }
+
+    fn wrote(&mut self, key: &[u8], changed: bool) {
+        if let Some(look) = self.keys.get_mut(key) {
+            look.changed |= changed;
+            look.written = true;
+        }
+    }
+
+    /// The number of `key` is another one if and only if the key has
+    /// changed since the last look.
+    fn check(
+        &mut self,
+        engine: &mut Engine,
+        model: &mut HashMapStore,
+        key: &[u8],
+        now: u64,
+        seen: &mut Seen,
+        context: &str,
+    ) {
+        let Some(before) = self.keys.get_mut(key) else {
+            return;
+        };
+        let look = Self::look(engine, model, key, now);
+        let expired = before.expiry != KeyExpiry::Missing && look.expiry == KeyExpiry::Missing;
+        if before.changed || before.expiry != look.expiry {
+            assert_ne!(before.number, look.number, "{context}");
+            seen.watched_changes += 1;
+            seen.watched_expired += usize::from(expired && !before.written);
+        } else if !before.written {
+            assert_eq!(before.number, look.number, "{context}");
+            seen.watched_unchanged += 1;
+        }
+        *before = look;
+    }
+}
+
 /// What a run of the model test came across.
 #[derive(Debug, Default)]
 struct Seen {
+    watched_changes: usize,
+    watched_expired: usize,
+    watched_unchanged: usize,
     snapshots: usize,
     split: usize,
     packed_again: usize,
@@ -306,6 +382,7 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
     let mut taking: Option<Taking> = None;
     let step_one_in = [1, 3, 20, 400][rng.below(4) as usize];
     let mut growing = true;
+    let mut watching = Watching::default();
     const KEYS: u64 = 12;
 
     for step in 0..ops {
@@ -344,6 +421,9 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
         // Every other key is mostly a set, and now and then either is
         // taken for the other.
         let on_set = number.is_multiple_of(2) != rng.one_in(40);
+        if rng.one_in(40) {
+            watching.toggle(&mut engine, &mut model, key, now);
+        }
         let split = engine.split_hash_id(key, now).is_some();
         let field = |rng: &mut Rng| match rng.below(fields) {
             // Integers, short strings, and one longer than a tag can say.
@@ -382,8 +462,12 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                 if answer == Err(StoreError::OutOfMemory.into()) {
                     assert_ne!(config.max_segments, usize::MAX);
                     seen.refused += 1;
+                    watching.wrote(key, false);
                 } else {
                     assert_eq!(answer, model.set_add(key, &names, now), "{context}");
+                    if answer.is_ok_and(|added| added > 0) {
+                        watching.wrote(key, true);
+                    }
                 }
             }
             1 if on_set => {
@@ -393,11 +477,11 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                     names.extend(all.into_iter().filter(|member| member.len() > 300));
                 }
                 let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
-                assert_eq!(
-                    engine.set_remove(key, &names, now),
-                    model.set_remove(key, &names, now),
-                    "{context}"
-                );
+                let answer = engine.set_remove(key, &names, now);
+                assert_eq!(answer, model.set_remove(key, &names, now), "{context}");
+                if answer.is_ok_and(|removed| removed > 0) {
+                    watching.wrote(key, true);
+                }
             }
             12 if on_set => {
                 for _ in 0..count {
@@ -427,19 +511,25 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                 if answer == Err(StoreError::OutOfMemory.into()) {
                     assert_ne!(config.max_segments, usize::MAX);
                     seen.refused += 1;
+                    watching.wrote(key, false);
                 } else {
                     let expected = model.hash_set(key, &pairs, only_new, now);
                     assert_eq!(answer, expected, "{context}");
+                    // A hash that gets a pair it holds is written as well.
+                    let writes = !(only_new || pairs.is_empty());
+                    if answer.is_ok_and(|added| added > 0 || writes) {
+                        watching.wrote(key, true);
+                    }
                 }
             }
             1 => {
                 let names: Vec<Vec<u8>> = (0..count).map(|_| field(&mut rng)).collect();
                 let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
-                assert_eq!(
-                    engine.hash_del(key, &names, now),
-                    model.hash_del(key, &names, now),
-                    "{context}"
-                );
+                let answer = engine.hash_del(key, &names, now);
+                assert_eq!(answer, model.hash_del(key, &names, now), "{context}");
+                if answer.is_ok_and(|removed| removed > 0) {
+                    watching.wrote(key, true);
+                }
             }
             12 => {
                 let names: Vec<Vec<u8>> = (0..count).map(|_| field(&mut rng)).collect();
@@ -468,6 +558,7 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                     match answer {
                         Ok(SetOutcome::Stored) => {
                             model.set(key, &value, options, now).unwrap();
+                            watching.wrote(key, true);
                         }
                         _ => seen.refused += 1,
                     }
@@ -475,7 +566,11 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
             }
             14 => {
                 if rng.one_in(3) {
-                    assert_eq!(engine.del(key, now), model.del(key, now), "{context}");
+                    let removed = engine.del(key, now);
+                    assert_eq!(removed, model.del(key, now), "{context}");
+                    if removed {
+                        watching.wrote(key, true);
+                    }
                 }
             }
             15 => {
@@ -490,6 +585,9 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                 match answer {
                     Ok(answer) => {
                         assert_eq!(Ok(answer), model.set_expiry(key, expiry, now), "{context}");
+                        if answer {
+                            watching.wrote(key, false);
+                        }
                     }
                     Err(_) => seen.refused += 1,
                 }
@@ -516,6 +614,8 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                 assert_eq!(engine.expiry(key, now), model.expiry(key, now));
             }
         }
+        let other = format!("key{}", rng.below(KEYS)).into_bytes();
+        watching.check(&mut engine, &mut model, &other, now, seen, &context);
         let chunks = engine.split_hash_id(key, now);
         let chunks = chunks.map(|id| engine.collections.get(id).len());
         seen.max_chunks = seen.max_chunks.max(chunks.unwrap_or(1));
@@ -534,6 +634,10 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
     if let Some(snapshot) = taking {
         snapshot.finish(&mut engine, config_of(config), limits, "at the end");
     }
+    for key in watching.keys.into_keys() {
+        engine.unwatch(&key);
+    }
+    assert_eq!(engine.watched_keys(), 0);
     // Everything goes, and nothing stays behind.
     let keys: Vec<Vec<u8>> = model.contents(now).into_keys().collect();
     for key in keys {
@@ -627,6 +731,9 @@ fn collections_behave_like_the_model() {
             "{seen:?}"
         );
         assert!(seen.max_chunks > 60, "{seen:?}");
+        assert!(seen.watched_expired > 100, "{seen:?}");
+        assert!(seen.watched_changes > 4_000, "{seen:?}");
+        assert!(seen.watched_unchanged > 4_000, "{seen:?}");
     }
 }
 
@@ -820,8 +927,11 @@ fn many_members_at_once() {
         assert_eq!(shape, Shape::Fits);
     }
     let chunks = engine.chunks(b"new");
+    engine.watch(b"new");
+    let number = engine.watched_number(b"new", 0);
     assert_eq!(engine.set_add(b"new", &names, 0), Ok(0));
     assert_eq!(engine.chunks(b"new"), chunks);
+    assert_eq!(engine.watched_number(b"new", 0), number);
     // The same member over and over does not leave chunks for each time.
     let mut long = names[..100].to_vec();
     long.extend((0..n).map(|_| &b"same"[..]));

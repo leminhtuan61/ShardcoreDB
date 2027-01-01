@@ -193,7 +193,10 @@ impl ShardStore for HashMapStore {
                 SetExpiry::Keep => self.map.get(key).and_then(|e| e.deadline_ms),
             },
         };
-        self.map.insert(key.into(), entry);
+        // Like the engine, which stores nothing if the key stays missing.
+        if exists || !entry.is_expired(now_ms) {
+            self.map.insert(key.into(), entry);
+        }
         Ok(SetOutcome::Stored)
     }
 
