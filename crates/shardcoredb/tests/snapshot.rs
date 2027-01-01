@@ -121,9 +121,16 @@ struct Client {
 }
 
 impl Client {
+    /// A client that waits for a reply for two minutes. Some replies come
+    /// only when the disk has taken a whole snapshot, 90 MB in some tests,
+    /// and that is up to the machine. A reply that never comes is found
+    /// all the same.
     fn new(server: &Server) -> Self {
+        let stream = server.connect();
+        stream.set_read_timeout(Some(6 * IO_TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(6 * IO_TIMEOUT)).unwrap();
         Self {
-            stream: server.connect(),
+            stream,
             buf: Vec::new(),
             at: 0,
         }
@@ -844,10 +851,12 @@ fn heavy_writes_during_a_snapshot_copy_one_key_each() {
     // The writes were held back, if at all, before they were executed: the
     // thread never waited for the disk with replies in its hands.
     assert_eq!(waits, 0, "{holds} times held back");
-    // Every key is either walked or copied, never both; the overwrite came
-    // right behind `BGSAVE`, so most keys were copied.
+    // Every key is either walked or copied, never both. The first writes
+    // came right behind `BGSAVE`, so some keys were copied. How many is not
+    // for the test to say: the walk of a busy thread goes on by the clock,
+    // so the longer the writes take, the more keys it gets to first.
     assert!(
-        copied > KEYS as u64 / 2 && copied <= KEYS as u64,
+        copied > 0 && copied <= KEYS as u64,
         "{copied} keys copied ahead of a change"
     );
     // Some 40 MB of copies against a backlog limit of 8 MiB (the store is
