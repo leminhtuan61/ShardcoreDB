@@ -225,6 +225,158 @@ fn transfers_between_accounts_keep_the_sum() {
     }
 }
 
+fn number(reply: &Reply) -> i64 {
+    sum(std::slice::from_ref(reply))
+}
+
+/// The same with `WATCH`: the client reads two balances, computes the new
+/// ones, and stores them in a transaction that is carried out only if nobody
+/// has changed either of them since. With few accounts for four clients that
+/// fails often, and is tried again.
+#[test]
+fn transfers_that_watch_the_accounts_keep_the_sum() {
+    const START: i64 = 1000;
+    let Some(server) = Server::start(&["--threads", "4", "--multi-key", "atomic"]) else {
+        return;
+    };
+    let server = Arc::new(server);
+    let accounts = Arc::new(spread_keys(&mut Client::new(&server), "account", 1));
+    let mut client = Client::new(&server);
+    let start = START.to_string().into_bytes();
+    for account in accounts.iter() {
+        client.call(&[b"SET", account, &start]);
+    }
+    let total = START * accounts.len() as i64;
+    let done = Arc::new(AtomicBool::new(false));
+    let movers: Vec<_> = (0..4)
+        .map(|seed| {
+            let (server, accounts) = (Arc::clone(&server), Arc::clone(&accounts));
+            thread::spawn(move || {
+                let mut client = Client::new(&server);
+                let mut rng = Rng::new(seed);
+                let (mut moved, mut retries) = (vec![0; accounts.len()], 0);
+                for _ in 0..1000 {
+                    let from = rng.below(accounts.len());
+                    let to = (from + 1 + rng.below(accounts.len() - 1)) % accounts.len();
+                    let amount = 1 + rng.below(50) as i64;
+                    let (a, b) = (&accounts[from], &accounts[to]);
+                    loop {
+                        assert_eq!(client.call(&[b"WATCH", a, b]), Reply::Simple("OK".into()));
+                        // Two reads, between which others write.
+                        let before = number(&client.call(&[b"GET", a]));
+                        let other = number(&client.call(&[b"GET", b]));
+                        let reply = client.transaction(&[
+                            vec![b"SET", a, (before - amount).to_string().as_bytes()],
+                            vec![b"SET", b, (other + amount).to_string().as_bytes()],
+                        ]);
+                        match reply {
+                            Reply::Array(None) => retries += 1,
+                            Reply::Array(Some(each)) if each.len() == 2 => break,
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                    moved[from] -= amount;
+                    moved[to] += amount;
+                }
+                (moved, retries)
+            })
+        })
+        .collect();
+    let reader = {
+        let (server, accounts, done) = (
+            Arc::clone(&server),
+            Arc::clone(&accounts),
+            Arc::clone(&done),
+        );
+        thread::spawn(move || {
+            let mut client = Client::new(&server);
+            while !done.load(Ordering::Relaxed) {
+                let Reply::Array(Some(balances)) = client.call(&with_name(b"MGET", &accounts))
+                else {
+                    panic!("not an array");
+                };
+                assert_eq!(sum(&balances), total);
+            }
+        })
+    };
+    let mut expected = vec![START; accounts.len()];
+    let mut retries = 0;
+    for mover in movers {
+        let (moved, tried) = mover.join().unwrap();
+        for (balance, moved) in expected.iter_mut().zip(moved) {
+            *balance += moved;
+        }
+        retries += tried;
+    }
+    done.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+    // No transfer was lost under another one.
+    for (account, expected) in accounts.iter().zip(expected) {
+        assert_eq!(number(&client.call(&[b"GET", account])), expected);
+    }
+    assert!(retries > 0, "no transaction met a change");
+    let mut control = server.connect();
+    assert_eq!(
+        common::process::info(&mut control, "clients", "total_watched_keys"),
+        "0"
+    );
+}
+
+/// Connections that are lost after a `WATCH`, in the middle of it, in a
+/// transaction or right after its `EXEC` leave no key watched, and one that
+/// is there keeps its own.
+#[test]
+fn a_lost_connection_watches_nothing() {
+    let Some(server) = Server::start(&["--threads", "4", "--multi-key", "atomic"]) else {
+        return;
+    };
+    let mut client = Client::new(&server);
+    let keys = spread_keys(&mut client, "watched", 3);
+    assert_eq!(
+        client.call(&[b"WATCH", &keys[0], &keys[1]]),
+        Reply::Simple("OK".into())
+    );
+    let mut requests = request(&with_name(b"WATCH", &keys));
+    let first = requests.len();
+    requests.extend(framed(&[
+        vec![b"GET", &keys[0]],
+        vec![b"SET", &keys[2], b"x"],
+    ]));
+    requests.extend(request(&with_name(b"WATCH", &keys[3..])));
+    for round in 0..300 {
+        let mut lost = server.connect();
+        let sent = 1 + round * 37 % requests.len();
+        lost.write_all(&requests[..sent]).unwrap();
+        if round % 2 == 0 && sent >= first {
+            // The server has read some of it, and has sent replies.
+            let _ = lost.read(&mut [0; 4]);
+        }
+        drop(lost);
+    }
+    let begun = Instant::now();
+    let mut control = server.connect();
+    let clients = |control: &mut TcpStream, name| {
+        common::process::info(control, "clients", name)
+            .parse::<u64>()
+            .unwrap()
+    };
+    while clients(&mut control, "connected_clients") != 2
+        || clients(&mut control, "total_watched_keys") != 2
+    {
+        assert!(
+            begun.elapsed() < Duration::from_secs(30),
+            "{}",
+            common::process::info_text(&mut control, "clients")
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        client.transaction(&[vec![b"PING"]]),
+        Reply::Array(Some(vec![Reply::Simple("PONG".into())]))
+    );
+    assert_eq!(clients(&mut control, "total_watched_keys"), 0);
+}
+
 /// A connection that is lost before its `EXEC` has done nothing, and one
 /// that is lost after it everything or, if the request did not arrive,
 /// nothing. Neither leaves a key held.
