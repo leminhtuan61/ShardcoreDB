@@ -559,6 +559,10 @@ pub fn expect_eof(stream: &mut TcpStream) {
 
 /// Runs one connection's script: writes the whole pipeline in chunks while
 /// reading the replies, and compares them one by one with the model's.
+///
+/// A reply has to come within [`IO_TIMEOUT`] of its command being sent.
+/// Sending a long command in pieces of a few bytes can itself take longer
+/// than that on a busy machine, and the server is not to blame for it.
 pub fn run_script(mut stream: TcpStream, script: &Script, rng: &mut Rng, context: &str) {
     let input = script.input();
     let mut chunks = Vec::new();
@@ -572,21 +576,44 @@ pub fn run_script(mut stream: TcpStream, script: &Script, rng: &mut Rng, context
     }
 
     let mut writer = stream.try_clone().unwrap();
+    let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = sent.clone();
     let writing = thread::spawn(move || {
         for (chunk, pause) in chunks {
             writer.write_all(&chunk).unwrap();
+            count.fetch_add(chunk.len(), Ordering::Relaxed);
             if pause {
                 thread::sleep(Duration::from_micros(200));
             }
         }
     });
 
+    let mut needed = 0;
     for (index, step) in script.steps.iter().enumerate() {
+        needed += step.request.len();
         let mut reply = vec![0; step.reply.len()];
-        if let Err(error) = stream.read_exact(&mut reply) {
+        let mut filled = 0;
+        while filled < reply.len() {
+            let before = sent.load(Ordering::Relaxed);
+            let error = match stream.read(&mut reply[filled..]) {
+                Ok(0) => std::io::ErrorKind::UnexpectedEof.into(),
+                Ok(read) => {
+                    filled += read;
+                    continue;
+                }
+                Err(error) => error,
+            };
+            let sending = before < needed && sent.load(Ordering::Relaxed) > before;
+            if error.kind() == std::io::ErrorKind::Interrupted
+                || error.kind() == std::io::ErrorKind::WouldBlock && sending
+            {
+                continue;
+            }
             panic!(
-                "{context}: reading the reply to command {index} ({}) failed: {error}",
-                step.text
+                "{context}: reading the reply to command {index} ({}) failed: {error}; \
+                 {} bytes sent, {needed} up to this command",
+                step.text,
+                sent.load(Ordering::Relaxed)
             );
         }
         assert!(

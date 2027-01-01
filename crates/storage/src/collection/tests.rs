@@ -104,7 +104,9 @@ impl Engine {
                 let elements = chunk.value();
                 totals += super::hash::totals_of(&self.collections, elements, kind);
                 for entry in element::entries(elements, kind) {
-                    let hash = self.collections.hash_field(entry.field(elements));
+                    let hash = self
+                        .collections
+                        .hash_field(collection.field_key, entry.field(elements));
                     assert_eq!(chunk_of(hash, collection.len()), number);
                 }
                 check_distinct(elements, kind);
@@ -263,12 +265,13 @@ impl Taking {
         let mut keys = HashSet::new();
         let mut loaded = Engine::with_config(config);
         loaded.collections.limits = limits;
+        loaded.collections.hash_like(&engine.collections);
         for entry in entries {
             // The record of a key is there once, and before its parts.
             assert_eq!(keys.insert(entry.key()), !entry.is_part(), "{context}");
             loaded.load(entry, self.began_at).unwrap();
         }
-        loaded.load_end(self.began_at).unwrap();
+        loaded.load_end().unwrap();
         loaded.check_invariants();
         assert_eq!(keys.len(), self.expected.len(), "{context}");
         assert_eq!(loaded.len(), self.expected.len(), "{context}");
@@ -1028,6 +1031,96 @@ fn many_fields_at_once() {
     engine.check_invariants();
 }
 
+/// The ways to write to a large hash or set differ in what they touch. Who
+/// watches the key learns of each, and of none that leaves it as it was.
+#[test]
+fn every_change_of_a_large_collection_is_noted() {
+    fn step(
+        engine: &mut Engine,
+        key: &[u8],
+        changes: bool,
+        what: &str,
+        command: impl FnOnce(&mut Engine),
+    ) {
+        let before = engine.watched_number(key, 0);
+        command(engine);
+        let changed = engine.watched_number(key, 0) != before;
+        assert_eq!(changed, changes, "{}: {what}", key.escape_ascii());
+    }
+    let names: Vec<Vec<u8>> = (0..300).map(|i| format!("f{i}").into_bytes()).collect();
+    let pairs: Vec<(&[u8], &[u8])> = names.iter().map(|name| (&name[..], &b"v"[..])).collect();
+    let members: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+    for snapshot in [false, true] {
+        let mut engine = engine(TINY, SMALL);
+        engine.hash_set(b"h", &pairs[..40], false, 0).unwrap();
+        engine.set_add(b"s", &members[..40], 0).unwrap();
+        engine.watch(b"h");
+        engine.watch(b"s");
+        if snapshot {
+            engine.snapshot_begin(0);
+        }
+        type Write<'a> = (&'a str, bool, &'a [(&'a [u8], &'a [u8])], bool);
+        let writes: [Write<'_>; 7] = [
+            ("the same length, in place", true, &[(b"f3", b"w")], false),
+            ("another length", true, &[(b"f3", b"longer")], false),
+            ("a new field", true, &[(b"new", b"v")], true),
+            ("one that is there", false, &[(b"new", b"w")], true),
+            ("some that are there", true, &pairs[..30], false),
+            ("so many that the chunks get more", true, &pairs, false),
+            ("nothing", false, &[], false),
+        ];
+        for (what, changes, pairs, only_new) in writes {
+            step(&mut engine, b"h", changes, what, |engine| {
+                engine.hash_set(b"h", pairs, only_new, 0).unwrap();
+            });
+        }
+        let adds: [(&str, bool, &[&[u8]]); 5] = [
+            ("a new member", true, &[b"new"]),
+            ("one that is there", false, &[b"new"]),
+            ("some that are there", false, &members[..30]),
+            ("so many that the chunks get more", true, &members),
+            ("very many that are there", false, &members),
+        ];
+        for (what, changes, members) in adds {
+            step(&mut engine, b"s", changes, what, |engine| {
+                engine.set_add(b"s", members, 0).unwrap();
+            });
+        }
+        // Until the chunks are fewer, the collection is packed, and gone.
+        let parts = [1, 30, 250, 290, 300];
+        for (from, to) in std::iter::once(0).chain(parts).zip(parts) {
+            let what = format!("{from} to {to} are removed");
+            for key in [b"h", b"s"] {
+                let (fields, kind) = (&members[from..to], key == b"s");
+                for changes in [true, false] {
+                    step(&mut engine, key, changes, &what, |engine| {
+                        let removed = match kind {
+                            true => engine.set_remove(key, fields, 0),
+                            false => engine.hash_del(key, fields, 0),
+                        };
+                        assert_eq!(removed, Ok(if changes { to - from } else { 0 }));
+                    });
+                }
+            }
+            engine.check_invariants();
+        }
+        for key in [b"h", b"s"] {
+            step(&mut engine, key, true, "the last one", |engine| {
+                let last = [&b"new"[..]];
+                let gone = match key {
+                    b"s" => engine.set_remove(key, &last, 0),
+                    _ => engine.hash_del(key, &last, 0),
+                };
+                assert_eq!(gone, Ok(1));
+            });
+        }
+        assert_eq!(engine.len(), 0);
+        if snapshot {
+            engine.snapshot_end();
+        }
+    }
+}
+
 /// A command that does not fit is refused before anything of it is stored,
 /// for a new hash, a packed one and a split one, and it leaves no garbage.
 #[test]
@@ -1379,7 +1472,7 @@ fn chosen_fields_do_not_share_a_chunk() {
     let mut i = 0u64;
     while fields.len() < 4_000 {
         let field = format!("{i:x}-").into_bytes();
-        if crate::engine::hash_key(&field) % 256 == 0 {
+        if crate::engine::hash_key(&field).is_multiple_of(256) {
             fields.push(field);
         }
         i += 1;
@@ -1551,7 +1644,7 @@ fn a_hash_that_is_not_complete_is_noticed() {
         for entry in entries {
             engine.load(*entry, 0).unwrap();
         }
-        engine.load_end(0)?;
+        engine.load_end()?;
         engine.check_invariants();
         Ok(engine.hash_size(b"h", 0).unwrap().fields)
     };
@@ -1559,7 +1652,7 @@ fn a_hash_that_is_not_complete_is_noticed() {
     for missing in (1..entries.len()).step_by(if cfg!(miri) { 4 } else { 1 }) {
         let mut some = entries.clone();
         some.remove(missing);
-        assert_eq!(load(&some), Err(LoadError::WrongCount));
+        assert_eq!(load(&some), Err(LoadError::Inconsistent));
     }
     // Without the record of the key, as if it had expired: nothing.
     assert_eq!(load(&entries[1..]), Ok(0));

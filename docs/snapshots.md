@@ -89,6 +89,14 @@ only the part it touches (about 512 bytes), not the whole. `snapshot_last_keys` 
 the records waiting for the disk and `snapshot_copied_keys` count the parts of large hashes
 and sets as well.
 
+A snapshot holds, next to each large hash and set, the random number that decides which of its
+parts a field or member is in. Whoever can read the file, and can write to the server, can choose
+fields of that hash that all fall into one part. The server stays correct then, but such a part
+grows with them instead of being divided: reading one of these fields looks through all of them,
+and changing one can copy them all, so that in the worst case a change costs as much as
+writing the whole hash. It concerns only the hashes and sets in that file, until they are
+deleted; each has a number of its own. Keep the files as private as the data in them.
+
 ## Files
 
 A snapshot is one file per thread plus `snapshot.manifest`. A new snapshot

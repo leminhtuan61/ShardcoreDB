@@ -9,10 +9,10 @@
 //! chunks (linear hashing), so the chunk table is all the directory there
 //! is, and it grows by one entry at a time.
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
+use std::collections::BTreeMap;
 
 use super::Kind;
+use super::field_key::FieldKey;
 use crate::engine::Snapshot;
 use crate::log::{ALLOC_OVERHEAD, ItemRef};
 
@@ -217,6 +217,21 @@ impl ChunkTable {
     }
 }
 
+/// The chunks of a collection that is being loaded, as far as they have come:
+/// in any order, and no more is held than that.
+struct Incoming {
+    chunks: BTreeMap<usize, ItemRef>,
+    /// How many there will be, and how many entries in all.
+    expected: usize,
+    entries: u64,
+}
+
+/// The chunks of a collection, by number.
+enum Chunks {
+    Table(ChunkTable),
+    Incoming(Incoming),
+}
+
 /// The record of one split collection.
 pub(crate) struct Collection {
     pub(crate) kind: Kind,
@@ -226,6 +241,8 @@ pub(crate) struct Collection {
     pub(crate) stored: usize,
     /// The hash of the key, to find its item from here.
     pub(crate) key_hash: u64,
+    /// Keys the hash of its fields.
+    pub(crate) field_key: FieldKey,
     /// The number of the last snapshot that the record of the key is part
     /// of. During that snapshot, the chunks that do not carry its number
     /// are still to be written to it.
@@ -234,31 +251,73 @@ pub(crate) struct Collection {
     dying: bool,
     /// The key of a dying collection that a snapshot still needs.
     pub(crate) key: Option<Box<[u8]>>,
-    chunks: ChunkTable,
+    chunks: Chunks,
 }
 
 impl Collection {
     /// Number of chunks.
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.chunks.len
+        match &self.chunks {
+            Chunks::Table(table) => table.len,
+            Chunks::Incoming(incoming) => incoming.chunks.len(),
+        }
     }
 
-    /// Where chunk `number` is. `None` if it has been released already,
-    /// which only happens to the chunks of a dying collection.
+    /// The highest number of a chunk.
+    pub(crate) fn last(&self) -> Option<usize> {
+        match &self.chunks {
+            Chunks::Table(table) => table.len.checked_sub(1),
+            Chunks::Incoming(incoming) => incoming.chunks.keys().next_back().copied(),
+        }
+    }
+
+    /// How many chunks it is to have, while it is being loaded and has not
+    /// got them all.
+    pub(super) fn expected_chunks(&self) -> Option<usize> {
+        match &self.chunks {
+            Chunks::Table(_) => None,
+            Chunks::Incoming(incoming) => Some(incoming.expected),
+        }
+    }
+
+    /// Where chunk `number` is. `None` if there is none, or if it has been
+    /// released already, which only happens to the chunks of a dying
+    /// collection.
     #[inline]
     pub(crate) fn chunk(&self, number: usize) -> Option<ItemRef> {
-        let item = self.chunks.get(number);
-        (item != RELEASED).then_some(item)
+        let item = match &self.chunks {
+            Chunks::Table(table) => (number < table.len).then(|| table.get(number)),
+            Chunks::Incoming(incoming) => incoming.chunks.get(&number).copied(),
+        };
+        item.filter(|&item| item != RELEASED)
+    }
+
+    /// Points at another item for a chunk there is.
+    fn set_chunk(&mut self, number: usize, item: ItemRef) {
+        match &mut self.chunks {
+            Chunks::Table(table) => *table.slot(number) = item,
+            Chunks::Incoming(incoming) => {
+                incoming.chunks.insert(number, item);
+            }
+        }
     }
 
     /// The key is gone.
+    #[cfg(test)]
     pub(crate) fn is_dying(&self) -> bool {
         self.dying
     }
 
     fn memory_bytes(&self) -> usize {
-        size_of::<Self>() + ALLOC_OVERHEAD + self.chunks.memory_bytes()
+        let chunks = match &self.chunks {
+            Chunks::Table(table) => table.memory_bytes(),
+            // The nodes of the tree are at least half full, or nearly so.
+            Chunks::Incoming(incoming) => {
+                2 * incoming.chunks.len() * size_of::<(usize, ItemRef)>() + ALLOC_OVERHEAD
+            }
+        };
+        size_of::<Self>() + ALLOC_OVERHEAD + chunks
     }
 }
 
@@ -294,22 +353,14 @@ pub(crate) fn parse_chunk_key(key: &[u8]) -> (u32, usize) {
     (collection, chunk as usize)
 }
 
-/// How the fields of split hashes are hashed.
-///
-/// The hash is keyed with numbers drawn when the engine is created, and it
-/// is SipHash, which is made so that who does not know the key cannot find
-/// strings that collide. A client that chooses its fields can therefore not
-/// bring them all into one chunk, which would then be written anew as a
-/// whole with every change. The hash of a field is not stored anywhere, so
-/// it may be another one after a restart.
-enum FieldHasher {
-    Random(RandomState),
+/// What tests can do to the hash of fields.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestHash {
     /// The same in every run, for tests that can be repeated.
-    #[cfg(test)]
     Fixed,
     /// Every field has this hash: what a chunk goes through if fields do
     /// collide.
-    #[cfg(test)]
     Constant(u64),
 }
 
@@ -326,7 +377,8 @@ pub(crate) struct Collections {
     dying_bytes: usize,
     /// Sum of [`Collection::memory_bytes`].
     record_bytes: usize,
-    hasher: FieldHasher,
+    #[cfg(test)]
+    test_hash: Option<TestHash>,
     pub(crate) limits: Limits,
 }
 
@@ -338,41 +390,53 @@ impl Collections {
             dying: Vec::new(),
             dying_bytes: 0,
             record_bytes: 0,
-            hasher: FieldHasher::Random(RandomState::new()),
+            #[cfg(test)]
+            test_hash: None,
             limits: Limits::default(),
         }
     }
 
-    /// The hash that decides about the chunk of an encoded field.
-    pub(crate) fn hash_field(&self, field: &[u8]) -> u64 {
-        match &self.hasher {
-            FieldHasher::Random(state) => {
-                let mut hasher = state.build_hasher();
-                hasher.write(field);
-                hasher.finish()
-            }
-            #[cfg(test)]
-            FieldHasher::Fixed => {
-                let mut hasher = std::hash::DefaultHasher::new();
-                hasher.write(field);
-                hasher.finish()
-            }
-            #[cfg(test)]
-            FieldHasher::Constant(hash) => *hash,
+    /// The key for the fields of a collection to be split.
+    pub(super) fn draw_key(&self) -> FieldKey {
+        #[cfg(test)]
+        if self.test_hash.is_some() {
+            return FieldKey::ZERO;
         }
+        FieldKey::random()
+    }
+
+    /// The hash that decides about the chunk of an encoded field.
+    #[inline]
+    pub(super) fn hash_field(&self, key: FieldKey, field: &[u8]) -> u64 {
+        #[cfg(test)]
+        if let Some(TestHash::Constant(hash)) = self.test_hash {
+            return hash;
+        }
+        key.hash(field)
+    }
+
+    /// The chunk of collection `id` that an encoded field belongs to.
+    #[inline]
+    pub(super) fn chunk_for(&self, id: u32, field: &[u8]) -> usize {
+        let collection = self.get(id);
+        chunk_of(
+            self.hash_field(collection.field_key, field),
+            collection.len(),
+        )
     }
 
     /// Adds a collection without chunks and returns its number.
-    pub(crate) fn add(&mut self, kind: Kind, key_hash: u64) -> u32 {
+    pub(super) fn add(&mut self, kind: Kind, key_hash: u64, field_key: FieldKey) -> u32 {
         let collection = Box::new(Collection {
             kind,
             totals: Totals::default(),
             stored: 0,
             key_hash,
+            field_key,
             recorded: 0,
             dying: false,
             key: None,
-            chunks: ChunkTable::default(),
+            chunks: Chunks::Table(ChunkTable::default()),
         });
         self.record_bytes += collection.memory_bytes();
         match self.vacant.pop() {
@@ -414,9 +478,7 @@ impl Collections {
     /// Whose chunk the entry at `item` is, given the numbers in its key.
     pub(crate) fn owner(&self, id: u32, chunk: usize, item: ItemRef) -> Owner {
         match self.find(id) {
-            Some(collection)
-                if chunk < collection.len() && collection.chunks.get(chunk) == item =>
-            {
+            Some(collection) if collection.chunk(chunk) == Some(item) => {
                 if collection.dying {
                     Owner::Dying
                 } else {
@@ -427,29 +489,93 @@ impl Collections {
         }
     }
 
-    /// Adds chunk number `len` of a collection, an item of `size` bytes.
-    pub(crate) fn push_chunk(&mut self, id: u32, item: ItemRef, size: usize) {
+    /// Runs `change`, which may change what the collection holds outside the
+    /// log, and keeps the sum of that up to date.
+    fn resize<T>(&mut self, id: u32, change: impl FnOnce(&mut Collection) -> T) -> T {
         let collection = self.get_mut(id);
         let before = collection.memory_bytes();
-        collection.chunks.push(item);
-        collection.stored += size;
+        let result = change(collection);
         let after = collection.memory_bytes();
         self.record_bytes = self.record_bytes + after - before;
+        result
+    }
+
+    /// Adds chunk number `len` of a collection, an item of `size` bytes.
+    pub(crate) fn push_chunk(&mut self, id: u32, item: ItemRef, size: usize) {
+        self.resize(id, |collection| {
+            match &mut collection.chunks {
+                Chunks::Table(table) => table.push(item),
+                Chunks::Incoming(_) => unreachable!("the collection is being loaded"),
+            }
+            collection.stored += size;
+        });
     }
 
     /// Takes the last chunk, of `size` bytes, off a collection.
     pub(crate) fn pop_chunk(&mut self, id: u32, size: usize) {
-        let collection = self.get_mut(id);
-        let before = collection.memory_bytes();
-        collection.chunks.pop().expect("the collection has a chunk");
-        collection.stored -= size;
-        let after = collection.memory_bytes();
-        self.record_bytes = self.record_bytes + after - before;
+        self.resize(id, |collection| {
+            let chunk = match &mut collection.chunks {
+                Chunks::Table(table) => table.pop(),
+                Chunks::Incoming(incoming) => incoming.chunks.pop_last().map(|(_, item)| item),
+            };
+            chunk.expect("the collection has a chunk");
+            collection.stored -= size;
+        });
+    }
+
+    /// The chunks of a collection, which has none yet, will come in any
+    /// order: `expected` of them, with `entries` entries.
+    pub(super) fn expect(&mut self, id: u32, expected: usize, entries: u64) {
+        self.resize(id, |collection| {
+            collection.chunks = Chunks::Incoming(Incoming {
+                chunks: BTreeMap::new(),
+                expected,
+                entries,
+            });
+        });
+    }
+
+    /// Takes over a chunk of a collection that is being loaded: one that it
+    /// does not have and is to have. Returns `false` if that was the last one
+    /// and the entries are not as many as there should be.
+    pub(super) fn take_in(
+        &mut self,
+        id: u32,
+        number: usize,
+        item: ItemRef,
+        size: usize,
+        totals: Totals,
+    ) -> bool {
+        self.resize(id, |collection| {
+            collection.stored += size;
+            collection.totals += totals;
+            let Chunks::Incoming(incoming) = &mut collection.chunks else {
+                unreachable!("the collection is not being loaded");
+            };
+            incoming.chunks.insert(number, item);
+            debug_assert!(number < incoming.expected);
+            if incoming.chunks.len() < incoming.expected {
+                return true;
+            }
+            let complete = collection.totals.entries as u64 == incoming.entries;
+            let mut table = ChunkTable::default();
+            for &item in incoming.chunks.values() {
+                table.push(item);
+            }
+            collection.chunks = Chunks::Table(table);
+            complete
+        })
+    }
+
+    /// Whether a collection that a key holds lacks chunks.
+    pub(super) fn any_incomplete(&self) -> bool {
+        let mut collections = self.slots.iter().flatten();
+        collections.any(|collection| !collection.dying && collection.expected_chunks().is_some())
     }
 
     /// Points at another item for a chunk: a copy of the same size.
     pub(crate) fn move_chunk(&mut self, id: u32, chunk: usize, item: ItemRef) {
-        *self.get_mut(id).chunks.slot(chunk) = item;
+        self.get_mut(id).set_chunk(chunk, item);
     }
 
     /// Points at another item for a chunk, of `new` bytes instead of `old`.
@@ -462,7 +588,7 @@ impl Collections {
         new: usize,
     ) {
         let collection = self.get_mut(id);
-        *collection.chunks.slot(chunk) = item;
+        collection.set_chunk(chunk, item);
         collection.stored = collection.stored + new - old;
     }
 
@@ -499,7 +625,7 @@ impl Collections {
     pub(crate) fn chunk_released(&mut self, id: u32, chunk: usize, size: usize) {
         let collection = self.get_mut(id);
         debug_assert!(collection.dying);
-        *collection.chunks.slot(chunk) = RELEASED;
+        collection.set_chunk(chunk, RELEASED);
         collection.stored -= size;
         self.dying_bytes -= size;
     }
@@ -507,9 +633,10 @@ impl Collections {
     /// Drops the last chunk of a dying collection, which has been released,
     /// from its table.
     pub(crate) fn drop_released(&mut self, id: u32) {
-        debug_assert_eq!(
-            self.get(id).chunk(self.get(id).len() - 1),
-            None,
+        debug_assert!(
+            self.get(id)
+                .last()
+                .is_some_and(|last| self.get(id).chunk(last).is_none()),
             "a chunk is dropped before it is released"
         );
         self.pop_chunk(id, 0);
@@ -547,10 +674,10 @@ impl Collections {
 
     /// The items of all chunks that are not released.
     pub(crate) fn chunk_items(&self) -> impl Iterator<Item = ItemRef> + '_ {
-        self.slots
-            .iter()
-            .flatten()
-            .flat_map(|collection| (0..collection.len()).filter_map(|at| collection.chunk(at)))
+        self.slots.iter().flatten().flat_map(|collection| {
+            let numbers = 0..collection.last().map_or(0, |last| last + 1);
+            numbers.filter_map(|number| collection.chunk(number))
+        })
     }
 }
 
@@ -558,12 +685,18 @@ impl Collections {
 impl Collections {
     /// Makes the hash of a field the same in every run.
     pub(crate) fn fix_hash(&mut self) {
-        self.hasher = FieldHasher::Fixed;
+        self.test_hash = Some(TestHash::Fixed);
     }
 
     /// Gives every field the same hash.
     pub(crate) fn collide(&mut self, hash: u64) {
-        self.hasher = FieldHasher::Constant(hash);
+        self.test_hash = Some(TestHash::Constant(hash));
+    }
+
+    /// Hashes fields as `other` does: what its snapshots are loaded into has to
+    /// agree with it if that is not the hash of a server.
+    pub(crate) fn hash_like(&mut self, other: &Self) {
+        self.test_hash = other.test_hash;
     }
 
     /// Recounts what is kept as sums.

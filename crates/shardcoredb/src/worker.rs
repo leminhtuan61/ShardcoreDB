@@ -1020,7 +1020,7 @@ impl Worker {
             )
             .map_err(StartError::Snapshot)?;
             // A snapshot that is served in part is worse than none.
-            let refused = refused.or_else(|| engine.load_end(now_ms).err());
+            let refused = refused.or_else(|| engine.load_end().err());
             if let Some(error) = refused {
                 return Err(StartError::Snapshot(SnapshotError::new(
                     dir.path(),

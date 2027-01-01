@@ -224,6 +224,26 @@ pub(super) fn decode(encoded: &[u8]) -> Element<'_> {
     }
 }
 
+/// Whether an element is encoded in the one way [`encode`] does it. Two
+/// encodings of the same string would be two fields.
+pub(super) fn is_canonical(encoded: &[u8]) -> bool {
+    match decode(encoded) {
+        Element::Int(int) => {
+            let mut again = Vec::with_capacity(9);
+            encode(&mut again, int.to_string().as_bytes());
+            again == encoded
+        }
+        Element::Bytes(bytes) => {
+            let head = match bytes.len() {
+                0..=MAX_INLINE => 1,
+                len if len <= u16::MAX as usize => 3,
+                _ => 5,
+            };
+            encoded.len() == head + bytes.len() && matches!(Element::new(bytes), Element::Bytes(_))
+        }
+    }
+}
+
 /// Where an entry of a collection is in a sequence of elements: the field of
 /// a hash starts at `start`, its value at `value`, and the entry ends at
 /// `end`. A member of a set is a field without a value: `value` is `end`,
