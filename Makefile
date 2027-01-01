@@ -1,4 +1,4 @@
-.PHONY: baseline bench-smoke bench-test check check-feature check-node check-clients check-linux
+.PHONY: baseline bench-smoke bench-test check check-split check-feature check-node check-clients check-linux
 
 # Full baseline: every target, RUNS=2, prints the table and writes raw CSV to
 # bench/results/<run-id>/. Override knobs via env, e.g. `make baseline RUNS=3`.
@@ -23,15 +23,18 @@ check:
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
-	SHARDCOREDB_TEST_MULTI_KEY=split cargo test -p shardcoredb \
-		--test server --test multicore --test backpressure --test hotkeys
+	$(MAKE) check-split
 	$(MAKE) check-feature
 	$(MAKE) check-node
 
-# The parts of `check` and `check-linux` that are about the `replication`
-# feature, each a target of its own: the workflow Replication runs them as
-# separate jobs. TEST_FLAGS adds options of `cargo test`, e.g.
-# `make check-node TEST_FLAGS=--no-fail-fast`.
+# Parts of `check` and `check-linux`, each a target of its own, which the
+# workflows run as separate jobs: Server the first, Replication the others,
+# which are about the `replication` feature. TEST_FLAGS adds options of
+# `cargo test`, e.g. `make check-node TEST_FLAGS=--no-fail-fast`.
+check-split:
+	SHARDCOREDB_TEST_MULTI_KEY=split cargo test -p shardcoredb $(TEST_FLAGS) \
+		--test server --test multicore --test backpressure --test hotkeys
+
 check-feature:
 	cargo clippy -p shardcoredb --all-targets --features replication -- -D warnings
 	cargo test -p shardcoredb --features replication $(TEST_FLAGS)

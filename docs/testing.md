@@ -27,7 +27,8 @@ among them and need Linux. With the feature, the suites that start the server (`
 node (`SHARDCOREDB_TEST_REPLICATED=1`; see `crates/shardcoredb/tests/common/process.rs`),
 and `make check-linux` runs the redis-cli and go-redis checks against one as well. These
 parts are the targets `check-feature`, `check-node` and `check-clients` of the Makefile, and
-the workflow `Replication` runs each as a job of its own.
+the workflow `Replication` runs each as a job of its own. The run with commands
+split between shards is the target `check-split`, and a job of the workflow `Server`.
 `crates/shardcoredb/tests/replicated_node.rs` holds the tests of what such a node promises
 across a restart: acknowledged writes survive `SIGKILL` under load, a log cut at any byte of
 its last record loses that record only, a log damaged in a part that had been synced is
