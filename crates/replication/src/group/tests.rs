@@ -2032,6 +2032,98 @@ fn a_member_that_was_sent_a_part_of_the_log_has_not_caught_up() {
     assert_eq!(cluster.node(lost).applied.last().cloned(), last);
 }
 
+/// A leader that was just elected may know less to be committed than is:
+/// the commit index it gives is at an entry of an earlier term until it has
+/// committed one of its own. A member that holds the log up to there has not
+/// caught up.
+#[test]
+fn a_commit_index_at_an_entry_of_an_earlier_term_is_not_enough() {
+    let (mut cluster, leader, lost, mut part) = the_log_on_its_way(Began::Back);
+    part.entries.truncate(3);
+    part.commit = 3;
+    assert!(part.entries[2].term < part.term);
+    cluster.group(lost).step(part).unwrap();
+    cluster.process(lost);
+    assert_eq!(cluster.group(lost).commit_index(), 3);
+    assert!(cluster.group(leader).commit_index() > 3);
+    assert_eq!(cluster.group(lost).catching_up(), Some(Began::Back));
+}
+
+#[test]
+fn a_member_has_not_caught_up_before_what_it_was_sent_is_on_the_disk() {
+    let (mut cluster, leader, lost, mut part) = the_log_on_its_way(Began::Back);
+    part.commit = cluster.group(leader).log().last_index();
+    assert_eq!(part.entries.len() as u64, part.commit);
+    cluster.group(lost).step(part).unwrap();
+    assert!(!cluster.group(lost).take_caught_up(), "nothing is written");
+    cluster.process(lost);
+    assert_eq!(cluster.group(lost).catching_up(), None);
+}
+
+/// As with a commit index: a snapshot that ends at an entry of an earlier
+/// term than that of the leader that sent it may end before something that
+/// is committed.
+#[test]
+fn a_snapshot_that_ends_at_an_entry_of_an_earlier_term_is_not_enough() {
+    let (mut cluster, first, lost) = behind_the_log(2);
+    // More is committed behind the snapshot.
+    cluster.propose(first, b"more");
+    cluster.pump();
+    cluster.crash(first, 0);
+    cluster.lose_disk(lost, Began::Back);
+    cluster.restart(first);
+    let leader = cluster.elect();
+    let term = cluster.group(leader).term();
+    cluster.cut.clear();
+    cluster.hold = true;
+    let snapshot = |m: &Message| m.get_msg_type() == MessageType::MsgSnapshot;
+    while !cluster.network.iter().any(snapshot) {
+        cluster.tick();
+        cluster.deliver_where(|m| !snapshot(m));
+        cluster.pump();
+    }
+    let sent = taken(&mut cluster, snapshot);
+    let (index, of) = {
+        let mark = sent.get_snapshot().get_metadata();
+        (mark.index, mark.term)
+    };
+    assert!(of < term && index < cluster.group(leader).commit_index());
+    cluster.network.clear();
+    cluster.deliver(sent);
+    cluster.process(lost);
+    assert_eq!(cluster.group(lost).log().last_index(), index);
+    assert_eq!(cluster.group(lost).catching_up(), Some(Began::Back));
+    // The rest of the log brings it there.
+    cluster.hold = false;
+    cluster.ticks(5);
+    assert_eq!(cluster.group(lost).catching_up(), None);
+}
+
+/// A member that holds the log and misses the append that says what of it is
+/// committed: the connection with it is another one now. The leader says it
+/// again when the member answers the next heartbeat.
+#[test]
+fn a_member_that_misses_the_commit_index_is_told_it_on_the_next_connection() {
+    let (mut cluster, leader, lost, mut part) = the_log_on_its_way(Began::Back);
+    // All entries arrive, and what the leader says of them is of before
+    // they were committed.
+    let commit = cluster.group(leader).commit_index();
+    assert_eq!(part.entries.len() as u64, commit);
+    part.commit = 3;
+    cluster.deliver(part);
+    cluster.pump();
+    cluster.deliver_where(|m| m.from == lost);
+    cluster.pump();
+    cluster.network.clear();
+    assert_eq!(cluster.group(leader).matched(lost), Some(commit));
+    assert_eq!(cluster.group(lost).catching_up(), Some(Began::Back));
+    cluster.group(leader).unheard(lost);
+    cluster.hold = false;
+    cluster.ticks(5);
+    assert_eq!(cluster.group(lost).commit_index(), commit);
+    assert_eq!(cluster.group(lost).catching_up(), None);
+}
+
 #[test]
 fn a_member_that_catches_up_records_the_leader_as_its_vote() {
     let (mut cluster, leader, _, lost) = behind_and_empty(1, Began::Join);
@@ -2138,6 +2230,17 @@ fn behind_the_log(seed: u64) -> (Cluster, u64, u64) {
 fn a_snapshot_for_a_member_that_is_counted_waits_for_its_answer_to_a_heartbeat() {
     let (mut cluster, leader, behind) = behind_the_log(2);
     assert!(cluster.group(leader).matched(behind).unwrap() > 0);
+    // It has answered on the connection of before.
+    let answered = Message {
+        from: behind,
+        to: leader,
+        term: cluster.group(leader).term(),
+        msg_type: MessageType::MsgHeartbeatResponse.into(),
+        ..Message::default()
+    };
+    cluster.group(leader).step(answered).unwrap();
+    cluster.process(leader);
+    assert!(!cluster.group(leader).holds_snapshot_for(behind));
     // The connection ended and there is a new one. What arrives first is
     // an entry, which the member refuses: its log ends before it.
     cluster.group(leader).unheard(behind);
