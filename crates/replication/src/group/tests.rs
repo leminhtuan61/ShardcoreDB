@@ -2591,3 +2591,75 @@ fn a_member_that_lost_an_acknowledgement_of_what_is_not_committed_is_told() {
     }
     assert_eq!(cluster.group(b).catching_up(), None);
 }
+
+/// A follower compares what its leader sends with what it has committed.
+/// What is sent again late is the same; whatever differs ends the member.
+#[test]
+fn a_member_stops_when_its_leader_has_another_entry_than_it_has_committed() {
+    let mut cluster = Cluster::new(3, 5);
+    let leader = cluster.elect();
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    for i in 0..5u8 {
+        cluster.propose(leader, &[b'a', i]);
+    }
+    cluster.pump();
+    cluster.tick();
+    cluster.pump();
+    let group = cluster.group(follower);
+    let (term, commit) = (group.term(), group.commit_index());
+    assert!(commit >= 5, "{commit}");
+    let entry = |group: &Group, index: u64| {
+        let stored = group.log().entry(index).expect("an entry that is held");
+        let mut entry = raft::eraftpb::Entry::default();
+        (entry.index, entry.term) = (index, stored.term);
+        entry.data = stored.data.to_vec();
+        entry
+    };
+    let late = |group: &Group| {
+        let mut message = Message::default();
+        message.set_msg_type(MessageType::MsgAppend);
+        (message.from, message.to, message.term) = (leader, follower, term);
+        (message.index, message.log_term) = (2, group.log().term(2).unwrap());
+        message.commit = 3;
+        message.entries = vec![entry(group, 3), entry(group, 4)];
+        message
+    };
+
+    let same = late(group);
+    group.step(same).unwrap();
+
+    type Change = fn(&mut Message);
+    let changes: [(Change, u64); 4] = [
+        (|m| m.log_term += 1, 2),
+        (|m| m.entries[1].term += 1, 4),
+        (|m| m.entries[0].data = b"other".to_vec(), 3),
+        (
+            |m| {
+                m.set_msg_type(MessageType::MsgSnapshot);
+                m.entries.clear();
+                let metadata = m.mut_snapshot().mut_metadata();
+                (metadata.index, metadata.term) = (3, 9);
+            },
+            3,
+        ),
+    ];
+    for (change, index) in changes {
+        let mut message = late(group);
+        change(&mut message);
+        let said = match message.get_msg_type() {
+            MessageType::MsgSnapshot => group.step_snapshot(message).map(|_| ()),
+            _ => group.step(message),
+        };
+        let Err(StepError::Diverged(diverged)) = said else {
+            panic!("{said:?}");
+        };
+        assert_eq!((diverged.from, diverged.term), (leader, term));
+        assert_eq!((diverged.index, diverged.commit), (index, commit));
+    }
+
+    // Of a term that has passed nothing is taken, and nothing is said.
+    let mut old = late(group);
+    old.term -= 1;
+    old.log_term += 1;
+    assert!(!matches!(group.step(old), Err(StepError::Diverged(_))));
+}
