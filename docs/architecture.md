@@ -251,7 +251,13 @@ struct CommandSpec {
 - **Batching.** The ring item is a whole batch, not a single request: the operations to
   execute for the other thread plus the results of operations it sent earlier, with their
   bytes in one buffer. A thread hands over at most one batch per destination per loop
-  iteration. Emptied batches are pooled, so steady traffic does not allocate.
+  iteration. Emptied batches are pooled, so steady traffic does not allocate. A thread that
+  goes round more often than another hands it more batches than it gets back, so each
+  thread counts what it was handed by every other thread and puts the emptied batches it
+  got beyond those it handed over into its next batch for that thread; otherwise they
+  would pile up with the slower thread while the faster one allocates new ones. What a
+  thread holds of emptied batches, kept or on their way back, is at most 16 MiB and 64
+  batches, so 64 MiB for a server of 4 threads; a batch beyond that is freed.
 - **Full ring.** If the ring to a destination is full, the batch stays open and keeps
   growing. A full ring never blocks a thread and never reorders work.
 - **What crosses.** A single-key command crosses as its raw request bytes and is parsed again
