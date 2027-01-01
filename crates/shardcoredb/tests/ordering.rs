@@ -11,6 +11,10 @@
 //! filled, and which batch is processed next; batches between two threads
 //! stay in order, as in a ring.
 //!
+//! One of the mixes has transactions as well: a `MULTI`, up to five of these
+//! commands and an `EXEC`, sent in one go. A transaction is one command of
+//! the history, and its reply the replies of all of its commands.
+//!
 //! What every client saw is then checked against a sequential execution:
 //! there must be one order of all the commands in which each returns the
 //! reply it returned, which keeps the commands a client sent for one key in
@@ -139,6 +143,8 @@ enum Command {
     /// Not a command: the time limit of a key has run out, which the event
     /// with the given index has set.
     Expired(usize, u64, usize),
+    /// `MULTI`, the commands, `EXEC`. The keys of all of them.
+    Exec(Vec<Command>, Vec<usize>),
 }
 
 impl Command {
@@ -157,7 +163,8 @@ impl Command {
             | Command::Exists(keys)
             | Command::Mset(keys, _)
             | Command::Mget(keys)
-            | Command::Msetnx(keys, _) => keys,
+            | Command::Msetnx(keys, _)
+            | Command::Exec(_, keys) => keys,
             Command::Bgsave | Command::Dbsize => &[],
         }
     }
@@ -167,6 +174,19 @@ impl Command {
             self,
             Command::Get(_) | Command::Exists(_) | Command::Mget(_) | Command::Dbsize
         )
+    }
+
+    /// `true` if a transaction that was answered `reply` changes nothing in
+    /// whatever state it is carried out. One that stores a key and removes
+    /// it again changes nothing if the key was missing, and removes it
+    /// otherwise, with the same replies.
+    fn never_changes(&self, reply: &Reply) -> bool {
+        let (Command::Exec(commands, _), Reply::Each(replies)) = (self, reply) else {
+            return true;
+        };
+        commands.iter().zip(replies).all(|(command, reply)| {
+            command.only_reads() || matches!(reply, Reply::Value(None) | Reply::Integer(0))
+        })
     }
 
     /// The time limit the command sets.
@@ -279,6 +299,8 @@ enum Reply {
     Integer(i64),
     Value(Option<u32>),
     Values(Vec<Option<u32>>),
+    /// The replies of the commands of a transaction.
+    Each(Vec<Reply>),
     Other(String),
 }
 
@@ -364,6 +386,12 @@ impl Command {
             // See `explains`.
             Command::Dbsize => Reply::Integer(0),
             Command::Bgsave => Reply::Ok,
+            Command::Exec(commands, _) => Reply::Each(
+                commands
+                    .iter()
+                    .map(|command| command.apply(state))
+                    .collect(),
+            ),
         }
     }
 
@@ -405,6 +433,11 @@ impl Command {
             {
                 Some(*state)
             }
+            (Command::Exec(..), Reply::Other(error))
+                if error.starts_with("-EXECABORT") && error.contains("OOM") =>
+            {
+                Some(*state)
+            }
             // Started, or refused because one is under way.
             (Command::Bgsave, Reply::Other(_)) => Some(*state),
             // The shards are counted at different moments.
@@ -413,6 +446,28 @@ impl Command {
                 let mut after = *state;
                 (self.apply(&mut after) == *reply).then_some(after)
             }
+        }
+    }
+
+    /// The requests the client sends for the command.
+    fn requests(&self, names: &[Vec<u8>], fill: usize) -> Vec<Vec<u8>> {
+        match self {
+            Command::Exec(commands, _) => {
+                let mut requests = vec![request(&[b"MULTI"])];
+                requests.extend(commands.iter().map(|command| command.encode(names, fill)));
+                requests.push(request(&[b"EXEC"]));
+                requests
+            }
+            command => vec![command.encode(names, fill)],
+        }
+    }
+
+    /// How many replies come before the one that counts: `+OK` and a
+    /// `+QUEUED` for each command of a transaction.
+    fn replies_before(&self) -> usize {
+        match self {
+            Command::Exec(commands, _) => 1 + commands.len(),
+            _ => 0,
         }
     }
 
@@ -479,6 +534,7 @@ impl Command {
             Command::Dbsize => request(&[b"DBSIZE"]),
             Command::Bgsave => request(&[b"BGSAVE"]),
             Command::Expired(..) => unreachable!("no client sends it"),
+            Command::Exec(..) => unreachable!("transactions are not nested"),
         }
     }
 }
@@ -513,13 +569,20 @@ fn parse_replies(stream: &mut Vec<u8>) -> Vec<Reply> {
             }
             b'*' => {
                 let mut rest = rest;
-                let mut values = Vec::new();
+                let mut each = Vec::new();
                 for _ in 0..number(&head[1..]) {
-                    let (value, after) = bulk(rest)?;
-                    values.push(value);
+                    let (reply, after) = one(rest)?;
+                    each.push(reply);
                     rest = after;
                 }
-                (Reply::Values(values), rest)
+                let values: Option<Vec<Option<u32>>> = each
+                    .iter()
+                    .map(|reply| match reply {
+                        Reply::Value(value) => Some(*value),
+                        _ => None,
+                    })
+                    .collect();
+                (values.map_or(Reply::Each(each), Reply::Values), rest)
             }
             _ => (
                 Reply::Other(String::from_utf8_lossy(head).into_owned()),
@@ -547,6 +610,9 @@ struct Client {
     /// Its commands, as indices into the history.
     sent: Vec<usize>,
     answered: usize,
+    /// Replies that have come for the next command to be answered and are
+    /// not the one that counts ([`Command::replies_before`]).
+    before: usize,
     /// The command sent last, if the dispatcher has asked for it again when
     /// the replies to those before it are in.
     again: Option<usize>,
@@ -593,6 +659,67 @@ enum Mix {
     /// Every command that writes one key, `DBSIZE`, commands with many keys,
     /// and time limits that run out.
     Clock,
+    /// Transactions of several commands, and the other commands.
+    Transactions,
+    /// The same as `Hot` and as `Rough`, with transactions on keys of at
+    /// least two shards.
+    HotTransactions,
+    RoughTransactions,
+}
+
+impl Mix {
+    /// The mix of the commands that are not transactions.
+    fn base(self) -> Mix {
+        match self {
+            Mix::Transactions => Mix::Msetnx,
+            Mix::HotTransactions => Mix::Hot,
+            Mix::RoughTransactions => Mix::Rough,
+            mix => mix,
+        }
+    }
+}
+
+/// A transaction of one to five commands.
+fn random_transaction(
+    rng: &mut Rng,
+    mix: Mix,
+    next_value: &mut u32,
+    names: &[Vec<u8>],
+    threads: usize,
+) -> Command {
+    loop {
+        let commands: Vec<Command> = (0..rng.between(1, 5))
+            .map(|_| {
+                let keys: Vec<usize> = (0..rng.between(1, 3)).map(|_| rng.below(KEYS)).collect();
+                let key = keys[0];
+                let mut value = || {
+                    *next_value += 1000;
+                    *next_value
+                };
+                match rng.below(10) {
+                    8 => Command::Incr(key),
+                    9 => Command::SetIf(key, value(), keys.len() > 1),
+                    0 => Command::Set(key, value()),
+                    1 => Command::Get(key),
+                    2 => Command::Del(keys),
+                    3 => Command::Exists(keys),
+                    4 | 5 => Command::Mset(keys, value()),
+                    6 if keys.len() > 1 => Command::Mget(keys),
+                    6 => Command::Get(key),
+                    _ => Command::Msetnx(vec![key], value()),
+                }
+            })
+            .collect();
+        let mut keys: Vec<usize> = commands.iter().flat_map(Command::keys).copied().collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let shard = |key: usize| shard_of(&names[key], threads);
+        // On one shard it has the limits of a single-shard command; see
+        // `random_command`.
+        if mix == Mix::Msetnx || keys.iter().any(|&key| shard(key) != shard(keys[0])) {
+            return Command::Exec(commands, keys);
+        }
+    }
 }
 
 impl Mix {
@@ -626,6 +753,11 @@ fn random_command(
     threads: usize,
     limits: &mut TimeLimits,
 ) -> Command {
+    let transactions = mix != mix.base();
+    let mix = mix.base();
+    if transactions && rng.below(3) == 0 {
+        return random_transaction(rng, mix, next_value, names, threads);
+    }
     let some_keys = |rng: &mut Rng| -> Vec<usize> {
         loop {
             let keys: Vec<usize> = (0..rng.between(2, 4)).map(|_| rng.below(KEYS)).collect();
@@ -666,6 +798,7 @@ fn random_command(
                 _ => 8,
             }
         }
+        _ => unreachable!("not a base mix"),
     };
     match rng.below(kinds) {
         0 => Command::Mset(some_keys(rng), value()),
@@ -740,6 +873,11 @@ struct Watch {
     batches: Vec<(usize, u64)>,
     /// When the last of these batches had arrived.
     arrived_at: Option<u64>,
+    /// Its age, while it is not decided.
+    age: Option<u64>,
+    /// When it was decided. An `EXEC` is answered a round trip later: what
+    /// is sent and answered in between has not overtaken it.
+    decided_at: u64,
 }
 
 /// Lets thread `from` coordinate `n` commands on keys of two shards that
@@ -792,6 +930,7 @@ fn run(seed: u64, mix: Mix, total: &mut Did) -> Vec<Event> {
 /// [`run`] on a server that does `multi_key` with commands on keys of
 /// several shards.
 fn run_as(seed: u64, mix: Mix, multi_key: MultiKey, total: &mut Did) -> Vec<Event> {
+    let (full_mix, mix) = (mix, mix.base());
     let mut rng = Rng::new(seed);
     let threads = rng.between(2, 8);
     // The keys are on two shards at least: the first set of names for
@@ -874,6 +1013,7 @@ fn run_as(seed: u64, mix: Mix, multi_key: MultiKey, total: &mut Did) -> Vec<Even
             stream: Vec::new(),
             sent: Vec::new(),
             answered: 0,
+            before: 0,
             again: None,
             gone: false,
         })
@@ -896,7 +1036,24 @@ fn run_as(seed: u64, mix: Mix, multi_key: MultiKey, total: &mut Did) -> Vec<Even
         client.stream.extend_from_slice(&ready);
         for reply in parse_replies(&mut client.stream) {
             let event = &mut history[client.sent[client.answered]];
-            event.reply = Some(reply);
+            if client.before < event.command.replies_before() {
+                let expected = if client.before == 0 {
+                    Reply::Ok
+                } else {
+                    Reply::Other("+QUEUED".into())
+                };
+                assert_eq!(reply, expected, "{:?}", event.command);
+                client.before += 1;
+                continue;
+            }
+            client.before = 0;
+            // An array of bulk strings looks like the reply to an `MGET`.
+            event.reply = Some(match (&event.command, reply) {
+                (Command::Exec(..), Reply::Values(values)) => {
+                    Reply::Each(values.into_iter().map(Reply::Value).collect())
+                }
+                (_, reply) => reply,
+            });
             event.answered_at = time;
             client.answered += 1;
         }
@@ -983,8 +1140,14 @@ fn run_as(seed: u64, mix: Mix, multi_key: MultiKey, total: &mut Did) -> Vec<Even
         if let Some(&c) = senders.get(choice) {
             let client = &mut clients[c];
             let event = client.again.take().unwrap_or_else(|| {
-                let command =
-                    random_command(&mut rng, mix, &mut next_value, &names, threads, &mut limits);
+                let command = random_command(
+                    &mut rng,
+                    full_mix,
+                    &mut next_value,
+                    &names,
+                    threads,
+                    &mut limits,
+                );
                 client.sent.push(history.len());
                 if command.deadline().is_some() {
                     limits_set.push(history.len());
@@ -1001,11 +1164,12 @@ fn run_as(seed: u64, mix: Mix, multi_key: MultiKey, total: &mut Did) -> Vec<Even
                 });
                 history.len() - 1
             });
-            let raw = history[event].command.encode(&names, history[event].fill);
-            let Ok(Parsed::Request(parsed)) = parser.parse(&raw) else {
-                panic!("an incomplete request");
-            };
-            dispatchers[client.thread].dispatch(c as u32, &mut client.queue, parsed, &raw);
+            for raw in history[event].command.requests(&names, history[event].fill) {
+                let Ok(Parsed::Request(parsed)) = parser.parse(&raw) else {
+                    panic!("an incomplete request");
+                };
+                dispatchers[client.thread].dispatch(c as u32, &mut client.queue, parsed, &raw);
+            }
             if client.queue.take_again() {
                 client.again = Some(event);
             } else if history[event].command == Command::Bgsave && !saving {
@@ -1024,6 +1188,8 @@ fn run_as(seed: u64, mix: Mix, multi_key: MultiKey, total: &mut Did) -> Vec<Even
                     event,
                     batches,
                     arrived_at: None,
+                    age: dispatchers[client.thread].first_undecided(c as u32),
+                    decided_at: time + 1,
                 });
             }
             collect(&mut clients, c, &mut history, time + 1);
@@ -1059,6 +1225,12 @@ fn run_as(seed: u64, mix: Mix, multi_key: MultiKey, total: &mut Did) -> Vec<Even
                 if clients[c].thread == to {
                     collect(&mut clients, c, &mut history, time + 1);
                 }
+            }
+        }
+        for watch in watched.iter_mut().filter(|one| one.age.is_some()) {
+            let c = history[watch.event].client;
+            if dispatchers[clients[c].thread].first_undecided(c as u32) != watch.age {
+                (watch.age, watch.decided_at) = (None, time + 1);
             }
         }
         // A snapshot that started on a shard: what the shard held then is
@@ -1181,7 +1353,7 @@ fn most_overtaken<'w>(
                     is_ordered(other)
                         && of(other.client).0 == thread
                         && other.sent_at > arrived_at
-                        && other.answered_at < one.answered_at
+                        && other.answered_at < watch.decided_at
                         && !other.is_refused()
                         && one.command.shares_a_key(&other.command)
                         && !(one.command.only_reads() && other.command.only_reads())
@@ -1254,7 +1426,10 @@ fn explained(history: &[Event]) -> bool {
         let changes_nothing = (next == 0)
             .then(|| {
                 (0..history.len()).find(|&i| {
-                    history[i].reply.is_some()
+                    let (command, reply) = (&history[i].command, &history[i].reply);
+                    reply
+                        .as_ref()
+                        .is_some_and(|reply| command.never_changes(reply))
                         && can_be_next(i)
                         && after(&history[i], &state) == Some(state)
                 })
@@ -1569,6 +1744,28 @@ fn refused_commands_do_not_keep_a_younger_one_waiting() {
     assert_eq!(*queues[1].ready_mut(), b"+OK\r\n");
 }
 
+#[test]
+fn transactions_are_explained_by_a_sequential_execution() {
+    check(Mix::Transactions, 6_000_000);
+}
+
+#[test]
+fn transactions_are_explained_with_copies_of_hot_keys() {
+    check(Mix::HotTransactions, 7_000_000);
+}
+
+#[test]
+fn transactions_are_carried_out_whole_or_not_at_all_when_things_go_wrong() {
+    let did = check(Mix::RoughTransactions, 8_000_000);
+    if is_replay() {
+        return;
+    }
+    assert!(
+        did.ordered.refused > 0,
+        "no reservation was refused: {did:?}"
+    );
+}
+
 /// The check itself: it accepts what one thread would have replied and
 /// refuses a reply that mixes two writes.
 #[test]
@@ -1652,6 +1849,29 @@ fn the_check_tells_a_mixed_reply_from_a_whole_one() {
         explained(&events)
     };
     assert!(late(50, 1) && !late(51, 1) && !late(50, 3));
+
+    // A transaction that sees one of two keys written together.
+    let seen = |values: [Option<u32>; 2]| {
+        let sets = vec![Command::Set(0, 1), Command::Set(1, 1)];
+        let gets = vec![Command::Get(0), Command::Get(1)];
+        let done = Reply::Each(vec![Reply::Ok, Reply::Ok]);
+        let values = Reply::Each(values.map(Reply::Value).to_vec());
+        explained(&[
+            event(0, Command::Exec(sets, vec![0, 1]), 0, 10, done),
+            event(1, Command::Exec(gets, vec![0, 1]), 0, 10, values),
+        ])
+    };
+    assert!(seen([None, None]) && seen([Some(1), Some(1)]));
+    assert!(!seen([Some(1), None]) && !seen([None, Some(1)]));
+    // One that stores a key and removes it again changes nothing if it is
+    // first here, and has to come second.
+    let removes = vec![Command::Set(0, 2), Command::Del(vec![0])];
+    let replies = Reply::Each(vec![Reply::Ok, Reply::Integer(1)]);
+    assert!(explained(&[
+        event(0, Command::Set(0, 1), 0, 10, Reply::Ok),
+        event(1, Command::Exec(removes, vec![0]), 0, 10, replies),
+        event(2, Command::Get(0), 12, 14, Reply::Value(None)),
+    ]));
 }
 
 /// The shard of the coordinator itself has no memory for its part, and the

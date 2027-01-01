@@ -23,7 +23,8 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 | `TTL key`, `PTTL key` | |
 | `PERSIST key` | |
 | `INCR key`, `INCRBY key increment`, `DECR key`, `DECRBY key decrement` | 64-bit signed integers. The key keeps its time limit. |
-| The commands on [hashes](#hashes), and `TYPE key` | Not on a node started with `--peers`. |
+| The commands on [hashes](#hashes) and [sets](#sets), and `TYPE key` | Not on a node started with `--peers`. |
+| `MULTI`, `EXEC`, `DISCARD` | The commands between `MULTI` and `EXEC` are carried out as one step, whichever shards their keys are on: other clients see all of their effects or none ([how](architecture.md#transactions), [differences from Redis](architecture.md#differences-from-redis)). At most 16,384 commands and 16 MiB. With `--multi-key split` all keys must be on one shard, otherwise the command is refused with a `CROSSSLOT` error and `EXEC` with `EXECABORT`. Not available on a node started with `--peers`. There is no `WATCH`. |
 | `DBSIZE` | Keys on all shards, added up; each shard counts at its own moment, after every command that has been answered. Can include expired keys that have not been removed yet. On a node started with `--peers` it is a read of every shard, answered by the node that leads; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
 | `INFO [section ...]` | Sections `Server`, `Clients`, `Memory`, `Persistence`, `Stats` and `Keyspace`, added up over all shards; see [INFO fields](#info-fields). `redis_version` is reported for clients that choose their commands by it. A node started with `--peers` has a `Replication` section as well; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
 | `BGSAVE`, `SAVE`, `LASTSAVE` | See [Snapshots](snapshots.md). They need `--snapshot-dir`; without it `BGSAVE` and `SAVE` are answered with an error. On a node started with `--peers` they ask every shard of that node for its own snapshot, and `LASTSAVE` is the oldest of the shards' last ones; see [A single replicated node](configuration.md#a-single-replicated-node). |
@@ -38,9 +39,14 @@ clock once per event-loop iteration, so expiry is accurate to about a millisecon
 On a node started with `--peers` a read removes nothing, and expired keys are removed by
 the time of the shard's log; see [Expiry and time](replication.md#expiry-and-time).
 
-## Hashes
+## Collections
 
-A key can hold a hash, a map from fields to values, instead of a string.
+A key can hold a collection instead of a string: a hash or a set. `TYPE key` answers with
+`string`, `hash`, `set` or `none`.
+
+### Hashes
+
+A map from fields to values.
 
 | Command | Reply |
 |---|---|
@@ -55,31 +61,48 @@ A key can hold a hash, a map from fields to values, instead of a string.
 | `HLEN key` | The number of fields |
 | `HSTRLEN key field` | The length of the value, `0` if there is none |
 | `HINCRBY key field increment` | The new value. 64-bit signed integers; a missing field counts as 0 |
-| `TYPE key` | `string`, `hash` or `none` |
 
-A command on hashes that meets a string, and `GET` or one of the `INCR` family that meets a
-hash, is answered with `WRONGTYPE Operation against a key holding the wrong kind of value`.
+### Sets
+
+Strings without order, each at most once.
+
+| Command | Reply |
+|---|---|
+| `SADD key member [member ...]` | How many of the members are new. All of them are stored or, if there is no memory for all of them, none |
+| `SREM key member [member ...]` | How many of the members were there. The key goes with its last member |
+| `SISMEMBER key member` | `1` or `0` |
+| `SCARD key` | The number of members |
+| `SMEMBERS key` | The members, in no particular order |
+
+### What holds for all of them
+
+A command on one type that meets a key of another, and `GET` or one of the `INCR` family that
+meets a collection, is answered with
+`WRONGTYPE Operation against a key holding the wrong kind of value`.
 `SET`, `MSET`, `DEL`, `EXISTS`, the `EXPIRE` family, `TTL` and `PERSIST` work on a key of
-either type, and `MGET` gives nil for a hash, as in Redis. The time limit belongs to the key;
-fields have none.
+any type, and `MGET` gives nil for a collection, as in Redis. The time limit belongs to the
+key; fields and members have none.
 
 Differences from Redis:
 
-- **An `HSET` that runs out of memory stores nothing.** The room for the whole command is
-  checked first; the reply is `-OOM the shard is out of memory`. (An `MSET` can store some of
-  its pairs.) `HDEL` and `DEL` work whether or not there is memory left.
+- **An `HSET` or `SADD` that runs out of memory stores nothing.** The room for the whole
+  command is checked first; the reply is `-OOM the shard is out of memory`. (An `MSET` with
+  all keys on one shard can store some of its pairs.) `HDEL`, `SREM` and `DEL` work whether or
+  not there is memory left.
 - **A reply that could not be delivered is an error.** When the reply to `HGETALL`, `HKEYS`,
-  `HVALS` or `HMGET` alone would be longer than `--output-buffer-hard-limit`, the reply is
-  `-ERR the reply is longer than the hard limit of the output buffer, <n> bytes`, and the
-  connection stays open. Redis builds the reply and then closes the connection, if it has such
-  a limit for the client. With the limit off (`0`) there is no such check.
-- The order of the fields is not that of Redis, and it changes when fields are added or
-  removed. Small hashes list their fields in no promised order either.
-- Hashes are not [evicted](configuration.md#eviction), whatever the policy.
+  `HVALS`, `HMGET` or `SMEMBERS` alone would be longer than `--output-buffer-hard-limit`, the
+  reply is `-ERR the reply is longer than the hard limit of the output buffer, <n> bytes`, and
+  the connection stays open. Redis builds the reply and then closes the connection, if it has
+  such a limit for the client. With the limit off (`0`) there is no such check.
+- The order of fields and members is not that of Redis, and it changes when some are added or
+  removed. Small collections list them in no promised order either; a set of integers is not
+  sorted.
+- Collections are not [evicted](configuration.md#eviction), whatever the policy.
 - `HSCAN`, `HINCRBYFLOAT`, `HRANDFIELD`, `HMSET`, time limits on fields (`HEXPIRE` and
-  others), `OBJECT` and `MEMORY` are not supported.
+  others), `SSCAN`, `SPOP`, `SRANDMEMBER`, `SMISMEMBER`, `SMOVE`, the commands on several sets
+  (`SINTER`, `SUNION`, `SDIFF` and the others), `OBJECT` and `MEMORY` are not supported.
 
-How hashes are stored, and what a field costs, is under
+How collections are stored, and what a field costs, is under
 [Data types](architecture.md#data-types).
 
 ## Hash tags
@@ -106,7 +129,7 @@ then still loads correctly, each key going to the shard that owns it now (see
 ## On a replicated node
 
 On a node started with `--peers` ([Replication](replication.md)) the commands are the same
-but for those on [hashes](#hashes) and `TYPE`, which every node refuses (`-ERR 'hset' is not
+but for those on [collections](#collections) and `TYPE`, which every node refuses (`-ERR 'hset' is not
 supported on a server started with --peers`), and who answers them differs. One node of the cluster, the leader node, executes commands
 on keys; the others refuse them.
 
@@ -114,6 +137,7 @@ on keys; the others refuse them.
 |---|---|---|
 | Every command on a key, reads included | Executed once the shard's log allows: a write when a majority of the nodes has it, a read after the writes before it | `-READONLY Node N leads the shard of the key; ...` with the id of the leader node, or `-TRYAGAIN ...` while none is known. Nothing was done |
 | `MGET`, `MSET`, `DEL`, `EXISTS` with keys on several shards | Split by shard, each part through its shard's log; not atomic across shards | Refused as a whole, before any shard gets its part |
+| `MULTI`, `EXEC`, `DISCARD` | There are no transactions: `MULTI` is answered `+OK`, every command after it is refused, and `EXEC` is answered with `EXECABORT`. Nothing was done | The same |
 | `DBSIZE` | A read of every shard, after the writes before it | Refused like a command on a key |
 | `INFO` (sections `memory`, `persistence`, `stats`, `keyspace`), `DEBUG KEYS` | After the writes before them | Answered from what the node holds: diagnostics, not a read of the cluster |
 | `INFO` (sections `server`, `clients`, `replication`), `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `COMMAND`, `CLIENT` | Answered at once | Answered at once |
@@ -150,7 +174,7 @@ All figures are sums over the shards.
 
 | Field | Meaning |
 |---|---|
-| `used_memory` | Memory of the storage engine by its own accounting: the log segments it holds (with their dead and unused bytes), the items too large for the log, the index, what large hashes keep outside the log, and the buffer of a snapshot in progress. Not process memory |
+| `used_memory` | Memory of the storage engine by its own accounting: the log segments it holds (with their dead and unused bytes), the items too large for the log, the index, what large collections keep outside the log, and the buffer of a snapshot in progress. Not process memory |
 | `maxmemory` | The memory limit (`--max-memory`), `0` if there is none. It limits the log segments and the large items; see [Server options](configuration.md) |
 | `maxmemory_policy` | What happens to a write that finds no room (`--max-memory-policy`): `noeviction`, `allkeys-clock` or `volatile-clock`. See [Eviction](configuration.md#eviction) |
 | `log_live_bytes` | Bytes of the items in the log that are in use. Items over 4096 bytes are not in the log and not counted here |

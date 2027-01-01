@@ -7,7 +7,7 @@
 //! - counters: `INCR`, `DECR`, `INCRBY`, `DECRBY`;
 //! - expiry: `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT` (with
 //!   `NX`/`XX`/`GT`/`LT`), `TTL`, `PTTL`, `PERSIST`;
-//! - hashes, and `TYPE`: in the module `collections`;
+//! - hashes and sets, and `TYPE`: in the module `collections`;
 //! - `PING`, and minimal `HELLO`, `COMMAND` and `CLIENT SETINFO`/`SETNAME` so
 //!   that clients can complete their connection handshake.
 //!
@@ -92,7 +92,7 @@ pub(crate) enum Command {
     Hello,
     Introspect,
     Client,
-    /// A command on a hash, or `TYPE`.
+    /// A command on a hash or a set, or `TYPE`.
     Collection(CollectionCommand),
 }
 
@@ -161,7 +161,7 @@ impl Command {
     }
 
     /// The name used in error messages.
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Get => "get",
             Self::Set => "set",
@@ -193,7 +193,7 @@ impl Command {
 
     /// `true` if a request of `args` arguments (the name included) has an
     /// acceptable number of them.
-    fn arity_ok(self, args: usize) -> bool {
+    pub(crate) fn arity_ok(self, args: usize) -> bool {
         match self {
             Self::Get | Self::Incr | Self::Decr | Self::Ttl | Self::Pttl | Self::Persist => {
                 args == 2

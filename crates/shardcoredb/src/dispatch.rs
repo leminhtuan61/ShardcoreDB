@@ -123,8 +123,8 @@ use std::sync::Arc;
 
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
 use shardcoredb_storage::{
-    CleanerStats, CollectionStore, EvictionStats, HashMapStore, KeyExpiry, LogStats, SetExpiry,
-    ShardStore, StoreError, Sweep,
+    CleanerStats, Demand, EvictionStats, HashMapStore, KeyExpiry, LogStats, Room, SetExpiry,
+    SetStore, StoreError, Sweep,
 };
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -137,9 +137,11 @@ use crate::snapshot::ShardFile;
 mod ordered;
 #[cfg(feature = "replication")]
 pub mod replicated;
+mod transaction;
 
 pub use ordered::OrderedStats;
 use ordered::{Look, Ordered, Step, What};
+use transaction::Control;
 
 /// Seed of the hash that assigns keys to shards.
 ///
@@ -217,7 +219,7 @@ pub fn shard_of_hashed(key: &[u8], hash: u64, shards: usize) -> usize {
 
 /// What the server needs from the store of a shard on top of the data
 /// operations.
-pub trait ServerStore: ShardStore + CollectionStore {
+pub trait ServerStore: SetStore {
     /// Bytes of memory the store uses, by its own accounting.
     fn used_memory(&self) -> usize {
         0
@@ -259,6 +261,20 @@ pub trait ServerStore: ShardStore + CollectionStore {
     /// store that does not evict.
     fn eviction_stats(&self) -> EvictionStats {
         EvictionStats::default()
+    }
+
+    /// `true` if the store evicts keys when it is full.
+    fn evicts(&self) -> bool {
+        false
+    }
+
+    /// Makes [`free_bytes`](Self::free_bytes) at least `bytes`, if need be
+    /// by evicting keys that are not [held](Self::hold). `false` if that
+    /// many are not free and nothing more may be evicted; a store that does
+    /// not evict only looks.
+    fn make_free(&mut self, bytes: usize, now_ms: u64) -> bool {
+        let _ = now_ms;
+        self.free_bytes() >= bytes
     }
 
     /// Keeps `key` from being evicted until [`unhold`](Self::unhold) has
@@ -350,6 +366,26 @@ pub trait ServerStore: ShardStore + CollectionStore {
         let _ = (key, pairs, now_ms);
         0
     }
+
+    /// The same for adding these members to the set `key` holds.
+    fn set_add_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        let _ = (key, members, now_ms);
+        0
+    }
+
+    /// The same for several writes one after the other, `pairs` being those
+    /// of all of them, where the key can be changed otherwise in between.
+    fn hash_changes_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
+        let _ = (key, pairs, now_ms);
+        0
+    }
+
+    /// [`hash_changes_need`](Self::hash_changes_need) for adding these
+    /// members to the set `key` holds.
+    fn set_changes_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        let _ = (key, members, now_ms);
+        0
+    }
 }
 
 impl ServerStore for HashMapStore {
@@ -381,6 +417,20 @@ impl ServerStore for shardcoredb_storage::Engine {
 
     fn eviction_stats(&self) -> EvictionStats {
         shardcoredb_storage::Engine::eviction_stats(self)
+    }
+
+    fn evicts(&self) -> bool {
+        shardcoredb_storage::Engine::evicts(self)
+    }
+
+    fn make_free(&mut self, bytes: usize, now_ms: u64) -> bool {
+        let mut demand = Demand::default();
+        loop {
+            match self.evict_until_free(bytes, &mut demand, now_ms) {
+                Room::Working => {}
+                room => return room == Room::Made,
+            }
+        }
     }
 
     fn hold(&mut self, key: &[u8]) {
@@ -425,6 +475,18 @@ impl ServerStore for shardcoredb_storage::Engine {
     fn hash_set_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
         shardcoredb_storage::Engine::hash_set_need(self, key, pairs, now_ms)
     }
+
+    fn set_add_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        shardcoredb_storage::Engine::set_add_need(self, key, members, now_ms)
+    }
+
+    fn hash_changes_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
+        shardcoredb_storage::Engine::hash_changes_need(self, key, pairs, now_ms)
+    }
+
+    fn set_changes_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        shardcoredb_storage::Engine::set_changes_need(self, key, members, now_ms)
+    }
 }
 
 /// How writing the snapshot file of one shard ended.
@@ -467,6 +529,9 @@ const CROSS_SHARD: &str = "CROSSSLOT Keys in request don't hash to the same shar
 /// The reply to `MEMBER` on a server that is not a node of a cluster.
 const NO_MEMBERS: &str = "ERR MEMBER is about the members of a cluster, and this server is not a \
      node of one: it runs without replication";
+
+/// The reply to a `BGSAVE` that has started a snapshot.
+const SAVE_STARTED: &str = "Background saving started";
 
 /// The commands that are about the server as a whole, not about a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -734,10 +799,8 @@ enum Outcome {
     /// A [`OpKind::HotSet`] or [`OpKind::HotDrop`] was carried out.
     Ack,
     /// The shard did not carry out the `keys` keys it had of a multi-key
-    /// command: the error reply, in the batch's `data`. See
-    /// [`Body::Failed`].
-    // Only a replicated shard makes one.
-    #[cfg_attr(not(feature = "replication"), allow(dead_code))]
+    /// command or of a transaction: the error reply, in the batch's
+    /// `data`. See [`Body::Failed`].
     Failed { error: Range<usize>, keys: u32 },
     /// It is not known whether the operation was carried out: the
     /// connection that asked is to be closed. See [`Body::Abort`].
@@ -1047,11 +1110,17 @@ impl<S: ServerStore> Dispatcher<S> {
         let Some(name) = request.name() else {
             return;
         };
+        if queue.queued().is_some() {
+            return self.queue_command(conn, queue, name, request, raw);
+        }
         let (command, routing) = match Command::parse(name) {
             Some(command) => (command, command.routing(request.len())),
             None => match ServerCommand::parse(name) {
                 Some(command) => return self.server_command(command, conn, queue, request),
-                None => (Command::Ping, Routing::Anywhere),
+                None => match Control::parse(name) {
+                    Some(control) => return Self::control(control, queue, request),
+                    None => (Command::Ping, Routing::Anywhere),
+                },
             },
         };
         if self.busy != 0 && self.dispatch_busy(conn, queue, command, routing, request, raw) {
@@ -1335,6 +1404,7 @@ impl<S: ServerStore> Dispatcher<S> {
                     HeldBody::Stats(stats) => deliver(ticket, Body::Stats(*stats)),
                     HeldBody::Uncharge(bytes) => deliver(ticket, Body::Uncharge(bytes)),
                     HeldBody::Decided => deliver(ticket, Body::Decided),
+                    HeldBody::Share(results) => deliver(ticket, Body::Share(&results)),
                 },
                 Held::Remote {
                     body: HeldBody::Uncharge(_) | HeldBody::Decided,
@@ -1369,6 +1439,10 @@ impl<S: ServerStore> Dispatcher<S> {
                             }
                         }
                         HeldBody::Stats(stats) => Outcome::Stats(stats),
+                        HeldBody::Share(results) => {
+                            back.push_op(OpKind::Ordered(Step::Results), ticket, &results);
+                            continue;
+                        }
                         HeldBody::Uncharge(_) | HeldBody::Decided => continue,
                     };
                     back.replies.push(Reply { ticket, outcome });
@@ -1736,33 +1810,40 @@ impl<S: ServerStore> Dispatcher<S> {
     ///
     /// See the module documentation for what the snapshot contains.
     fn save(&mut self, conn: u32, queue: &mut ReplyQueue, wait: bool) {
+        if let Err(error) = self.start_save() {
+            return encode::error(queue.local(), error);
+        }
+        if !wait {
+            return encode::simple_string(queue.local(), SAVE_STARTED);
+        }
+        let ticket = Ticket {
+            conn,
+            slot: queue.pending(),
+        };
+        if let Some(saving) = &mut self.saving {
+            saving.waiters.push(ticket);
+        }
+    }
+
+    /// Starts a snapshot of every shard, with this thread as its
+    /// coordinator, unless there is a reason not to: the error reply.
+    fn start_save(&mut self) -> Result<(), &'static str> {
         if !self.state.snapshots_enabled() {
-            return encode::error(
-                queue.local(),
+            return Err(
                 "ERR snapshots are disabled: the server was started without --snapshot-dir",
             );
         }
         let now_ms = self.engine.now_ms();
         let Some(generation) = self.state.begin_save(now_ms) else {
-            return encode::error(queue.local(), "ERR Background save already in progress");
+            return Err("ERR Background save already in progress");
         };
-        let mut saving = Saving {
+        self.saving = Some(Saving {
             generation,
             started_ms: now_ms,
             outcomes: vec![None; self.shards],
             handed_over: false,
             waiters: Vec::new(),
-        };
-        if wait {
-            let ticket = Ticket {
-                conn,
-                slot: queue.pending(),
-            };
-            saving.waiters.push(ticket);
-        } else {
-            encode::simple_string(queue.local(), "Background saving started");
-        }
-        self.saving = Some(saving);
+        });
 
         // The other shards start when this reaches them: behind everything
         // this thread has sent them so far, ahead of everything it sends
@@ -1773,6 +1854,7 @@ impl<S: ServerStore> Dispatcher<S> {
         }
         self.coordinator = self.id;
         self.look(Look::Snapshot(generation));
+        Ok(())
     }
 
     /// Reports that the snapshot file of this thread's shard has been
@@ -2135,13 +2217,14 @@ mod tests {
     use std::ops::ControlFlow;
 
     use shardcoredb_storage::{
-        CollectionError, Element, HashMapStore, HashSize, KeyType, WrongType,
+        CollectionError, CollectionStore, Element, HashMapStore, HashSize, KeyType, SetSize,
+        ShardStore, WrongType,
     };
 
     use super::*;
 
     /// Two keys per shard for `shards` shards: `keys[shard]`.
-    fn keys_by_shard(shards: usize) -> Vec<[String; 2]> {
+    pub(super) fn keys_by_shard(shards: usize) -> Vec<[String; 2]> {
         let mut found: Vec<Vec<String>> = vec![Vec::new(); shards];
         for i in 0.. {
             let key = format!("key:{i}");
@@ -2159,7 +2242,7 @@ mod tests {
             .collect()
     }
 
-    fn dispatch<S: ServerStore>(
+    pub(super) fn dispatch<S: ServerStore>(
         dispatcher: &mut Dispatcher<S>,
         queue: &mut ReplyQueue,
         argv: &[&[u8]],
@@ -2190,7 +2273,7 @@ mod tests {
 
     /// Hands batches around until none is left; every result is for
     /// `queue`, the one connection of the test.
-    fn hand_around(d: &mut [Dispatcher<HashMapStore>], queue: &mut ReplyQueue) {
+    pub(super) fn hand_around(d: &mut [Dispatcher<HashMapStore>], queue: &mut ReplyQueue) {
         loop {
             let mut moved = false;
             for from in 0..d.len() {
@@ -2212,7 +2295,7 @@ mod tests {
         }
     }
 
-    fn ready(queue: &mut ReplyQueue) -> String {
+    pub(super) fn ready(queue: &mut ReplyQueue) -> String {
         String::from_utf8(std::mem::take(queue.ready_mut())).unwrap()
     }
 
@@ -2529,7 +2612,7 @@ mod tests {
 
     /// A dispatcher of a server that splits commands on keys of several
     /// shards ([`MultiKey::Split`]).
-    fn split(id: usize, shards: usize) -> Dispatcher<HashMapStore> {
+    pub(super) fn split(id: usize, shards: usize) -> Dispatcher<HashMapStore> {
         let mut dispatcher = Dispatcher::new(id, shards, HashMapStore::new());
         dispatcher.set_multi_key(MultiKey::Split);
         dispatcher
@@ -3462,6 +3545,42 @@ mod tests {
         assert_eq!(d[0].hot_stats().hits + d[1].hot_stats().hits, 4);
     }
 
+    /// A transaction on one shard is one more write of its keys: whoever has
+    /// its reply finds what it wrote in every copy.
+    #[test]
+    fn a_transaction_is_answered_once_every_copy_has_what_it_wrote() {
+        let (mut d, mut q) = hot_cluster(3);
+        let keys = keys_by_shard(3);
+        let (hot, other) = (keys[2][0].as_bytes(), keys[2][1].as_bytes());
+        run(&mut d, &mut q, 2, &[b"SET", hot, b"v0"]);
+        make_hot(&mut d, &mut q, 2, hot);
+        // From a connection of the owner, and from one of another thread.
+        for (at, value) in [(2, "v1"), (0, "v2")] {
+            run(&mut d, &mut q, at, &[b"MULTI"]);
+            run(&mut d, &mut q, at, &[b"SET", other, b"x"]);
+            run(&mut d, &mut q, at, &[b"SET", hot, value.as_bytes()]);
+            run(&mut d, &mut q, at, &[b"GET", hot]);
+            ready(&mut q[at]);
+            run(&mut d, &mut q, at, &[b"EXEC"]);
+            if at != 2 {
+                pass(&mut d, &mut q, at, 2);
+                pass(&mut d, &mut q, 2, at);
+            }
+            assert_eq!(ready(&mut q[at]), "", "held for the copies");
+            settle(&mut d, &mut q);
+            assert_eq!(
+                ready(&mut q[at]),
+                format!("*3\r\n+OK\r\n+OK\r\n$2\r\n{value}\r\n")
+            );
+            for reader in [0, 1] {
+                let hits = d[reader].hot_stats().hits;
+                run(&mut d, &mut q, reader, &[b"GET", hot]);
+                assert_eq!(ready(&mut q[reader]), format!("$2\r\n{value}\r\n"));
+                assert_eq!(d[reader].hot_stats().hits, hits + 1);
+            }
+        }
+    }
+
     #[test]
     fn del_and_expiry_of_a_hot_key_reach_the_copies() {
         let (mut d, mut q) = hot_cluster(3);
@@ -3786,6 +3905,39 @@ mod tests {
             visit: &mut dyn FnMut(Element<'_>, Element<'_>) -> ControlFlow<()>,
         ) -> Result<(), WrongType> {
             self.store.hash_each(key, now_ms, visit)
+        }
+    }
+
+    impl SetStore for Recording {
+        fn set_add(
+            &mut self,
+            key: &[u8],
+            members: &[&[u8]],
+            now_ms: u64,
+        ) -> Result<usize, CollectionError> {
+            self.store.set_add(key, members, now_ms)
+        }
+        fn set_remove(
+            &mut self,
+            key: &[u8],
+            members: &[&[u8]],
+            now_ms: u64,
+        ) -> Result<usize, WrongType> {
+            self.store.set_remove(key, members, now_ms)
+        }
+        fn set_has(&mut self, key: &[u8], member: &[u8], now_ms: u64) -> Result<bool, WrongType> {
+            self.store.set_has(key, member, now_ms)
+        }
+        fn set_size(&mut self, key: &[u8], now_ms: u64) -> Result<SetSize, WrongType> {
+            self.store.set_size(key, now_ms)
+        }
+        fn set_each(
+            &mut self,
+            key: &[u8],
+            now_ms: u64,
+            visit: &mut dyn FnMut(Element<'_>) -> ControlFlow<()>,
+        ) -> Result<(), WrongType> {
+            self.store.set_each(key, now_ms, visit)
         }
     }
 

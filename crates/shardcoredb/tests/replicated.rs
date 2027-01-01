@@ -134,7 +134,7 @@ impl Node {
         let Conn { thread, replies } = &mut self.conns[conn];
         self.threads[*thread]
             .dispatcher
-            .dispatch_replicated(conn as u32, replies, request, raw);
+            .dispatch_on_node(conn as u32, replies, request, raw);
     }
 
     fn send(&mut self, conn: usize, argv: &[&[u8]]) {
@@ -866,6 +866,64 @@ fn what_reads_no_store_does_not_wait_for_the_log() {
     node.settle();
     assert!(node.replies(other).starts_with('$'));
     assert_eq!(node.replies(conn), "", "the write is not in the log");
+}
+
+/// A replicated shard has no transactions: everything from `MULTI` to
+/// `EXEC` is refused, behind the replies to the commands before it, and
+/// nothing of it reaches the log.
+#[test]
+fn a_transaction_is_refused_in_its_place_in_the_pipeline() {
+    const REFUSED: &str = "-ERR transactions are not available with --peers, nothing was done\r\n";
+    let aborted = REFUSED.replace("-ERR ", "-EXECABORT Transaction discarded because of: ");
+    let mut node = Node::alone(2);
+    let near = &keys_of(0, 2, 1)[0];
+    let far = &keys_of(1, 2, 1)[0];
+    for key in [near, far] {
+        let conn = node.connect(0);
+        node.threads[0].hold_sync = true;
+        node.threads[1].hold_sync = true;
+        node.send(conn, &[b"SET", key, b"1"]);
+        node.send(conn, &[b"MULTI"]);
+        node.send(conn, &[b"SET", key, b"2"]);
+        node.send(conn, &[b"EXEC"]);
+        for _ in 0..5 {
+            node.round();
+        }
+        assert_eq!(node.replies(conn), "", "the first write is not in the log");
+        node.threads[0].hold_sync = false;
+        node.threads[1].hold_sync = false;
+        node.settle();
+        assert_eq!(
+            node.replies(conn),
+            format!("+OK\r\n+OK\r\n{REFUSED}{aborted}")
+        );
+        assert_eq!(node.stored(key), "$1\r\n1\r\n");
+
+        // It is over, and so it is after a `DISCARD`.
+        let in_between: [&[&[u8]]; 5] = [
+            &[b"PING"],
+            &[b"MEMBER", b"LIST"],
+            &[b"NOPE"],
+            &[b"MULTI"],
+            &[b"GET", key],
+        ];
+        node.send(conn, &[b"MULTI"]);
+        for command in in_between {
+            node.send(conn, command);
+        }
+        node.send(conn, &[b"DISCARD"]);
+        node.send(conn, &[b"SET", key, b"3"]);
+        node.send(conn, &[b"EXEC"]);
+        node.settle();
+        assert_eq!(
+            node.replies(conn),
+            format!(
+                "+OK\r\n{}+OK\r\n+OK\r\n-ERR EXEC without MULTI\r\n",
+                REFUSED.repeat(5)
+            )
+        );
+        assert_eq!(node.stored(key), "$1\r\n3\r\n");
+    }
 }
 
 /// Two nodes, one thread each, that replicate the one shard between them.

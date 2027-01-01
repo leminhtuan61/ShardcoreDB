@@ -12,6 +12,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
+use super::Kind;
 use crate::engine::Snapshot;
 use crate::log::{ALLOC_OVERHEAD, ItemRef};
 
@@ -84,16 +85,16 @@ impl Limits {
     }
 }
 
-/// Sums over the entries of a hash.
+/// Sums over the entries of a collection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Totals {
     /// Number of entries.
     pub(crate) entries: usize,
     /// Sum of [`Limits::weight`] of their encoded sizes.
     pub(crate) load: usize,
-    /// Lengths of all fields, as the client sees them.
+    /// Lengths of all fields or members, as the client sees them.
     pub(crate) field_bytes: usize,
-    /// Lengths of all values, as the client sees them.
+    /// Lengths of all values, as the client sees them. 0 in a set.
     pub(crate) value_bytes: usize,
 }
 
@@ -218,6 +219,7 @@ impl ChunkTable {
 
 /// The record of one split collection.
 pub(crate) struct Collection {
+    pub(crate) kind: Kind,
     pub(crate) totals: Totals,
     /// Bytes of the chunks: what they take in the log and in blocks of
     /// their own.
@@ -361,8 +363,9 @@ impl Collections {
     }
 
     /// Adds a collection without chunks and returns its number.
-    pub(crate) fn add(&mut self, key_hash: u64) -> u32 {
+    pub(crate) fn add(&mut self, kind: Kind, key_hash: u64) -> u32 {
         let collection = Box::new(Collection {
+            kind,
             totals: Totals::default(),
             stored: 0,
             key_hash,
@@ -592,7 +595,7 @@ mod tests {
 
     #[test]
     fn one_more_chunk_only_divides_its_partner() {
-        let hashes: Vec<u64> = (0..2_000u64)
+        let hashes: Vec<u64> = (0..if cfg!(miri) { 100 } else { 2_000u64 })
             .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
             .collect();
         for chunks in 1..300 {

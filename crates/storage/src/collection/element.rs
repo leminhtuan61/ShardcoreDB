@@ -2,7 +2,9 @@
 //!
 //! A packed collection and a chunk of a split one are the same thing: a
 //! sequence of *elements*, each a tag byte and its payload, one after the
-//! other. A hash is pairs of them, a field and its value.
+//! other. A hash is pairs of them, a field and its value; a set is its
+//! members. What belongs together is an *entry* ([`Kind`] says how many
+//! elements that is).
 //!
 //! ```text
 //! 0x00..0xDF   a byte string of that many bytes (0 to 223)
@@ -22,6 +24,8 @@
 //! memory for a new item: the item keeps its size and what is left of the
 //! value is marked as unused.
 
+use super::Kind;
+
 /// The longest string whose length is its tag.
 const MAX_INLINE: usize = 0xDF;
 const TAG_INT: u8 = 0xE0;
@@ -34,7 +38,8 @@ pub(super) const TAG_UNUSED: u8 = 0xFF;
 /// The most bytes the decimal form of an `i64` takes: a sign and 19 digits.
 const MAX_DIGITS: usize = 20;
 
-/// One element of a collection: a field or a value of a hash.
+/// One element of a collection: a field or a value of a hash, a member of a
+/// set.
 ///
 /// Every element is a byte string to the outside. One that is the decimal
 /// form of an integer is stored as the integer, and handed out as one, so
@@ -219,8 +224,10 @@ pub(super) fn decode(encoded: &[u8]) -> Element<'_> {
     }
 }
 
-/// Where an entry of a hash is in a sequence of elements: the field starts
-/// at `start`, its value at `value`, and the entry ends at `end`.
+/// Where an entry of a collection is in a sequence of elements: the field of
+/// a hash starts at `start`, its value at `value`, and the entry ends at
+/// `end`. A member of a set is a field without a value: `value` is `end`,
+/// which it never is in a hash, as an empty value is encoded too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Entry {
     pub(super) start: usize,
@@ -231,9 +238,12 @@ pub(super) struct Entry {
 impl Entry {
     /// The entry at `at`, or `None` where the elements end.
     #[inline]
-    fn at(elements: &[u8], at: usize) -> Option<Self> {
+    fn at(elements: &[u8], at: usize, kind: Kind) -> Option<Self> {
         let value = skip(elements, at)?;
-        let end = skip(elements, value).expect("a field without a value");
+        let end = match kind {
+            Kind::Hash => skip(elements, value).expect("a field without a value"),
+            Kind::Set => value,
+        };
         Some(Self {
             start: at,
             value,
@@ -241,24 +251,33 @@ impl Entry {
         })
     }
 
-    /// The encoded field.
+    /// The encoded field, or member.
     #[inline]
     pub(super) fn field<'a>(&self, elements: &'a [u8]) -> &'a [u8] {
         &elements[self.start..self.value]
     }
 
-    /// The encoded value.
+    /// The encoded value. Empty in a set.
     #[inline]
     pub(super) fn value<'a>(&self, elements: &'a [u8]) -> &'a [u8] {
         &elements[self.value..self.end]
     }
+
+    /// The length of the value as the client sees it; 0 in a set.
+    pub(super) fn value_len(&self, elements: &[u8]) -> usize {
+        match self.value(elements) {
+            [] => 0,
+            value => decode(value).text_len(),
+        }
+    }
 }
 
-/// The entries of a hash in a sequence of elements, in order.
-pub(super) fn entries(elements: &[u8]) -> impl Iterator<Item = Entry> + '_ {
+/// The entries of a collection in a sequence of elements, in order.
+#[inline]
+pub(super) fn entries(elements: &[u8], kind: Kind) -> impl Iterator<Item = Entry> + '_ {
     let mut at = 0;
     std::iter::from_fn(move || {
-        let entry = Entry::at(elements, at)?;
+        let entry = Entry::at(elements, at, kind)?;
         at = entry.end;
         Some(entry)
     })
@@ -266,22 +285,25 @@ pub(super) fn entries(elements: &[u8]) -> impl Iterator<Item = Entry> + '_ {
 
 /// The entry whose encoded field is `field`.
 #[inline]
-pub(super) fn find(elements: &[u8], field: &[u8]) -> Option<Entry> {
-    entries(elements).find(|entry| entry.field(elements) == field)
+pub(super) fn find(elements: &[u8], field: &[u8], kind: Kind) -> Option<Entry> {
+    entries(elements, kind).find(|entry| entry.field(elements) == field)
 }
 
 /// The elements without the unused rest behind them.
 pub(crate) fn used(elements: &[u8]) -> &[u8] {
-    let end = entries(elements).last().map_or(0, |entry| entry.end);
+    let mut end = 0;
+    while let Some(next) = skip(elements, end) {
+        end = next;
+    }
     &elements[..end]
 }
 
 /// Checks a sequence of elements that comes from outside: whole entries of
-/// a hash up to the end, none unused.
-pub(crate) fn is_well_formed(elements: &[u8]) -> bool {
+/// a collection of this kind up to the end, none unused.
+pub(crate) fn is_well_formed(elements: &[u8], kind: Kind) -> bool {
     let mut at = 0;
     while at < elements.len() {
-        for _ in 0..2 {
+        for _ in 0..kind.elements() {
             match skip(elements, at) {
                 Some(end) if end <= elements.len() => at = end,
                 _ => return false,
@@ -380,15 +402,18 @@ mod tests {
             encode(&mut elements, value.as_bytes());
         }
         let len = elements.len();
-        assert!(is_well_formed(&elements));
+        assert!(is_well_formed(&elements, Kind::Hash));
         for rest in 0..5 {
             assert_eq!(used(&elements).len(), len);
-            assert_eq!(entries(&elements).count(), 3);
-            let found = find(&elements, &[1, b'a']).unwrap();
+            assert_eq!(entries(&elements, Kind::Hash).count(), 3);
+            let found = find(&elements, &[1, b'a'], Kind::Hash).unwrap();
             assert_eq!(decode(found.value(&elements)), Element::Int(1));
-            assert_eq!(find(&elements, &[0]).unwrap().value(&elements), [0]);
-            assert_eq!(find(&elements, &[1, b'b']), None);
-            assert_eq!(is_well_formed(&elements), rest == 0);
+            assert_eq!(
+                find(&elements, &[0], Kind::Hash).unwrap().value(&elements),
+                [0]
+            );
+            assert_eq!(find(&elements, &[1, b'b'], Kind::Hash), None);
+            assert_eq!(is_well_formed(&elements, Kind::Hash), rest == 0);
             elements.push(if rest == 0 { TAG_UNUSED } else { 0 });
         }
         assert_eq!(used(&[]).len(), 0);
@@ -400,14 +425,17 @@ mod tests {
         let mut elements = vec![];
         encode(&mut elements, b"field");
         encode(&mut elements, &[7; 300]);
-        assert!(is_well_formed(&elements));
-        assert!(is_well_formed(&[]));
+        assert!(is_well_formed(&elements, Kind::Hash));
+        assert!(is_well_formed(&[], Kind::Hash));
         for cut in 1..elements.len() {
-            assert!(!is_well_formed(&elements[..cut]), "{cut}");
+            assert!(!is_well_formed(&elements[..cut], Kind::Hash), "{cut}");
         }
         for tag in 0xE8..=0xEF {
-            assert!(!is_well_formed(&[tag, 0]));
+            assert!(!is_well_formed(&[tag, 0], Kind::Hash));
         }
-        assert!(!is_well_formed(&[TAG_LEN32, 0xFF, 0xFF, 0xFF, 0xFF, 0]));
+        assert!(!is_well_formed(
+            &[TAG_LEN32, 0xFF, 0xFF, 0xFF, 0xFF, 0],
+            Kind::Hash
+        ));
     }
 }

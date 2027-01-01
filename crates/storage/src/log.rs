@@ -1248,11 +1248,12 @@ impl Log {
     /// no two share one, and every counter equals a recount.
     pub(crate) fn check(&self, refs: &[ItemRef]) {
         use crate::item::Item;
-        use std::collections::HashMap;
 
         // Walk every segment: the entries, dead or alive, follow each other
-        // without gaps up to the bump pointer.
-        let mut entries: HashMap<u64, usize> = HashMap::new();
+        // without gaps up to the bump pointer. They are in the order of
+        // their references: no table to look them up in, which was most of
+        // the work under Miri. With each its size, and whether it was seen.
+        let mut entries: Vec<(u64, usize, bool)> = Vec::new();
         let mut held = 0;
         let mut closed = 0;
         let mut closed_used = 0;
@@ -1286,7 +1287,7 @@ impl Log {
                     at + size <= segment.mem.len(),
                     "segment {id}: the entry at {at} runs past the bump pointer"
                 );
-                entries.insert(((id as u64) << self.shift) | at as u64, size);
+                entries.push((((id as u64) << self.shift) | at as u64, size, false));
                 at += size;
             }
         }
@@ -1302,22 +1303,26 @@ impl Log {
         assert!(self.segments.len() <= self.addressable());
 
         let mut live = vec![0usize; self.segments.len()];
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = vec![false; self.large.len()];
         let mut large = 0;
         for &item in refs {
-            assert!(seen.insert(item.raw()), "two index entries share an item");
             if item.is_large() {
                 let index = (item.0 & !ItemRef::LARGE) as usize;
+                let seen = std::mem::replace(&mut seen[index], true);
+                assert!(!seen, "two index entries share an item");
                 let block = self.large[index].as_deref().expect("dangling large item");
                 assert_eq!(Item::parse(block).size(), block.len());
                 assert!(block.len() > self.max_item);
                 large += 1;
                 continue;
             }
-            let size = *entries
-                .get(&item.raw())
-                .unwrap_or_else(|| panic!("{item:?} does not point at an entry of the log"));
-            live[(item.0 >> self.shift) as usize] += size;
+            let at = entries
+                .binary_search_by_key(&item.raw(), |entry| entry.0)
+                .unwrap_or_else(|_| panic!("{item:?} does not point at an entry of the log"));
+            let (_, size, seen) = &mut entries[at];
+            assert!(!*seen, "two index entries share an item");
+            *seen = true;
+            live[(item.0 >> self.shift) as usize] += *size;
         }
         assert_eq!(large, self.large_count);
         assert_eq!(

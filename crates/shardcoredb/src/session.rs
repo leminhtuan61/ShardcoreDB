@@ -9,7 +9,7 @@
 //! are not being read is held back: its remaining requests stay here,
 //! unparsed, until there is room for their replies again.
 
-use shardcoredb_resp::{ParseError, Parsed, Parser, Request};
+use shardcoredb_resp::{ParseError, Parsed, Parser, Progress, Request};
 
 use crate::dispatch::PREFETCH_BATCH;
 
@@ -60,6 +60,10 @@ pub struct Session {
     /// attempted, so a large value arriving in many reads is not re-parsed
     /// on each of them.
     needed: usize,
+    /// How much of that request has been looked at, if it is known to be
+    /// incomplete: a command of many arguments that arrives in many reads
+    /// is not parsed from its first byte on each of them either.
+    progress: Progress,
 }
 
 impl Session {
@@ -87,7 +91,8 @@ impl Session {
     /// with no copy; only what is left over is copied into the session.
     ///
     /// The parser holds no per-connection state, so one `parser` serves all
-    /// sessions of a thread.
+    /// sessions of a thread. How far it got with a request that is not
+    /// complete is kept here.
     ///
     /// # Errors
     ///
@@ -159,12 +164,18 @@ impl Session {
             if self.buffered() < self.needed {
                 return self.check_limit();
             }
-            drain::<AHEAD>(&self.pending[self.head..], parser, &mut handle).map(
-                |(consumed, missing)| {
-                    self.head += consumed;
-                    missing
-                },
-            )
+            let input = &self.pending[self.head..];
+            match parser.missing(input, &mut self.progress) {
+                Ok(None) => {
+                    self.progress = Progress::default();
+                    drain::<AHEAD>(input, parser, &mut handle).map(|(consumed, missing)| {
+                        self.head += consumed;
+                        missing
+                    })
+                }
+                Ok(Some(missing)) => Ok(missing),
+                Err(error) => Err(error),
+            }
         };
         match result {
             Ok(missing) => {
@@ -195,6 +206,7 @@ impl Session {
         self.pending = Vec::new();
         self.head = 0;
         self.needed = 0;
+        self.progress = Progress::default();
     }
 
     fn append(&mut self, data: &[u8]) {
@@ -420,6 +432,55 @@ mod tests {
         let mut expected = b"+OK\r\n".to_vec();
         encode::bulk_string(&mut expected, &value);
         assert_eq!(out, expected);
+    }
+
+    /// A command of many arguments costs the same however many reads it
+    /// arrives in: what has been looked at is not looked at again. Here it
+    /// is destroyed in between, and put back for when the command is parsed.
+    #[test]
+    fn a_long_command_is_not_parsed_from_the_start_on_each_read() {
+        let mut request = Vec::new();
+        let args: Vec<Vec<u8>> = (0..5_000).map(|i| vec![b'k'; i % 9]).collect();
+        encode::command(
+            &mut request,
+            [vec![b"PING".to_vec()], args.clone()].concat(),
+        );
+        // In front of it a request that is complete, behind it another.
+        let input = [b"PING first\r\n", &request[..], b"PING last\r\n"].concat();
+
+        let (mut session, mut parser) = (Session::new(), Parser::new());
+        let mut seen = Vec::new();
+        for chunk in input.chunks(100) {
+            let mut handled = false;
+            session
+                .feed(chunk, &mut parser, |request, _| {
+                    handled = true;
+                    seen.push(
+                        request
+                            .args()
+                            .skip(1)
+                            .map(<[u8]>::to_vec)
+                            .collect::<Vec<_>>(),
+                    );
+                    Flow::Continue
+                })
+                .unwrap();
+            if !handled && session.buffered() > 200 && session.buffered() < request.len() - 200 {
+                let head = session.head;
+                let all = session.pending[head..].to_vec();
+                // Two arguments at the end at most are not done with.
+                session.pending[head + 1..][..all.len() - 30].fill(b'!');
+                session
+                    .feed(b"", &mut parser, |_, _| Flow::Continue)
+                    .unwrap();
+                session.pending[head..].copy_from_slice(&all);
+            }
+        }
+        assert_eq!(
+            seen,
+            [vec![b"first".to_vec()], args, vec![b"last".to_vec()]]
+        );
+        assert_eq!(session.progress, Progress::default());
     }
 
     #[test]

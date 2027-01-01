@@ -332,10 +332,7 @@ fn counters_and_deadlines_survive_their_own_writes() {
 #[test]
 fn a_multi_key_write_keeps_its_own_keys_or_is_refused() {
     const THREADS: usize = 2;
-    // Each shard makes room for its own part. With `atomic` a write across
-    // shards is refused instead, because nothing is evicted for it.
-    let split = ["--multi-key", "split"];
-    let Some(server) = start(THREADS, 16 * MIB, "allkeys-clock", &split) else {
+    let Some(server) = start(THREADS, 16 * MIB, "allkeys-clock", &[]) else {
         return;
     };
     let mut conn = Conn::new(&server);
@@ -634,6 +631,58 @@ fn a_snapshot_taken_while_keys_are_evicted_loads_again() {
     assert!(!output.status.success());
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(message.contains("cannot load the snapshot"), "{message}");
+}
+
+/// How long the threads of the server have run or waited for a processor.
+/// A thread that never sleeps gets on by a second per second, however busy
+/// the machine is.
+fn awake(server: &Server) -> Duration {
+    let tasks = std::fs::read_dir(format!("/proc/{}/task", server.pid())).unwrap();
+    let nanos = tasks.map(|task| {
+        let times = std::fs::read_to_string(task.unwrap().path().join("schedstat")).unwrap();
+        let times = times.split_whitespace().take(2);
+        times.map(|time| time.parse::<u64>().unwrap()).sum::<u64>()
+    });
+    Duration::from_nanos(nanos.sum())
+}
+
+/// The event loop does not sleep while the cleaner has something to do. Here
+/// the cleaner finds the last key with a time to live by itself, before the
+/// sweep, which has many keys to look at, and has nothing to look for after
+/// it.
+#[test]
+fn a_server_sleeps_when_the_last_deadline_has_passed() {
+    let Some(server) = start(1, 256 * MIB, "allkeys-clock", &[]) else {
+        return;
+    };
+    let mut conn = Conn::new(&server);
+    flood(&mut conn, "before", 200_000, 20, &[]);
+    flood(&mut conn, "short", 1_000, 3_000, &[b"PX", b"12000"]);
+    flood(&mut conn, "after", 50_000, 20, &[]);
+    // One is left, in a segment of its own.
+    let others = (0..1_000).filter(|&i| i != 500);
+    let dels: Vec<_> = others
+        .map(|i| request(&[b"DEL", format!("short:{i}").as_bytes()]))
+        .collect();
+    conn.pipeline(&dels);
+    let begun = Instant::now();
+    while conn.number(&[b"DBSIZE"]) > 250_000 {
+        assert!(begun.elapsed().as_secs() < 60, "a key stays");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let begun = Instant::now();
+    loop {
+        let before = awake(&server);
+        thread::sleep(Duration::from_secs(1));
+        let awake = awake(&server) - before;
+        if awake < Duration::from_millis(300) {
+            break;
+        }
+        assert!(
+            begun.elapsed().as_secs() < 30,
+            "awake for {awake:?} of a second with nothing to do"
+        );
+    }
 }
 
 /// `noeviction`, given or not, is the server there was: it refuses.

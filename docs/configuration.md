@@ -25,7 +25,7 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | `--ring-capacity N` | Capacity, in batches, of the ring between each pair of threads (default 64) |
 | `--spin-us MICROS` | How long a thread waiting for results from other threads polls before it sleeps (default 0). The poll ends early when the thread has I/O to handle |
 | `--output-buffer-limit BYTES` | Replies a connection may have waiting to be read by its client before the server stops taking requests from it; it resumes at half of this (default 1048576; 0 disables). With `--multi-key atomic`, the keys and values of its commands on keys of several threads count as well until these are answered |
-| `--output-buffer-hard-limit BYTES` | Replies waiting to be read above which a connection is closed (default 67108864; 0 disables; must not be below `--output-buffer-limit`). A single reply larger than this cannot be delivered; the commands that list a [hash](commands.md#hashes) answer with an error instead |
+| `--output-buffer-hard-limit BYTES` | Replies waiting to be read above which a connection is closed (default 67108864; 0 disables; must not be below `--output-buffer-limit`). A single reply larger than this cannot be delivered; the commands that list a [hash or a set](commands.md#collections) answer with an error instead |
 | `--max-memory BYTES` | Most memory the stored items may take up, divided evenly between the threads (default 0: no limit). See [Memory limit](#memory-limit) |
 | `--max-memory-policy POLICY` | What to do with a write that finds its shard full: `noeviction` answers it with `-OOM`, `allkeys-clock` and `volatile-clock` evict other keys for it (default `noeviction`). See [Eviction](#eviction) |
 | `--hot-keys on\|off` | Copy the keys that are read far more than others to every thread, which then answers reads of them itself (default `on`; `off` with `--peers`). See [Hot keys](#hot-keys) |
@@ -95,9 +95,8 @@ equal share, rounded down to whole megabytes, and at least 4 MiB per thread is r
   [keys of several threads](#commands-on-keys-of-several-threads), with `--multi-key
   atomic`) are stored whole or refused whole, so each shard has to be certain that it has
   room before any of them stores a pair. Such a command is answered with `-OOM` when one
-  of its shards has less than about 2 MiB left. With a policy that evicts that is so as
-  well, because no key is evicted to make this room: once a shard has become full, writes
-  across threads are refused (see [Limitations](limitations.md)).
+  of its shards has less than about 2 MiB left. With a policy that evicts, each shard makes
+  the room first; see [Eviction](#eviction).
 - **Shares are per shard.** Keys are spread over the shards by hash, so the shares fill
   evenly when there are many keys; a single shard can still be full, and refuse writes to
   its keys, while others have room.
@@ -112,7 +111,7 @@ fields ([INFO fields](commands.md#info-fields)).
 | Policy | Meaning |
 |---|---|
 | `noeviction` | The write is answered with `-OOM` (the default) |
-| `allkeys-clock` | Keys that have not been used lately are evicted for it, whichever they are; hashes are not |
+| `allkeys-clock` | Keys that have not been used lately are evicted for it, whichever they are; hashes and sets are not |
 | `volatile-clock` | The same, but only keys with a time to live are evicted; if there are none, the write is answered with `-OOM` |
 
 The option corresponds to `maxmemory-policy` of Redis, and the prefixes mean what they mean
@@ -132,8 +131,9 @@ shardcoredb --threads 4 --max-memory 1073741824 --max-memory-policy allkeys-cloc
   that is given less does not start.
 - **What counts as a use.** Reading the value (`GET`, `MGET`, the counters) and any write
   that finds the key. `EXISTS` and `TTL` do not count, as in Redis.
-- **Hashes stay.** Only keys that hold a string are evicted. A [hash](commands.md#hashes)
-  stays until it is deleted or expires, and writes to it make room by evicting strings.
+- **Hashes and sets stay.** Only keys that hold a string are evicted. A
+  [collection](commands.md#collections) stays until it is deleted or expires, and writes to it
+  make room by evicting strings.
 - **When a write is still refused.** If nothing more may be evicted, or if the value would not
   fit even then; in the second case nothing is evicted for it. The largest value is 3 MiB
   smaller than the share of a shard, less what may not be evicted. An
@@ -141,6 +141,12 @@ shardcoredb --threads 4 --max-memory 1073741824 --max-memory-policy allkeys-cloc
   keys it has written for the later ones. After the reply they are keys like any other new
   ones: if a command fills more than about a third of a shard, its first keys can be the next
   to go.
+- **Commands on keys of several threads.** With `--multi-key atomic` each thread evicts other
+  keys until it has room for its pairs of an `MSET` or `MSETNX`, and the command is refused
+  only if one of them may not evict enough. Once a thread has accepted its part, none of the
+  keys the command names there is evicted until the command has taken effect; what an `MSET`
+  is about to replace may go before that. Commands under way need their room at the same
+  time, so many large ones at once can be refused where one is not.
 - **Every shard evicts for itself**, when its own share is full. If values differ much in
   size, or [hash tags](commands.md#hash-tags) put many keys on one shard, a shard evicts while
   others have room.
@@ -184,6 +190,9 @@ server starts, and `INFO server` shows it as `multi_key`.
   time. Another client can see some keys of a `DEL` gone and others still there, an `MGET`
   can return values of different moments, and `MSETNX` on keys of several threads is
   refused with a `CROSSSLOT` error. Nothing is held and nothing waits.
+
+`--multi-key` also decides which keys a [transaction](architecture.md#transactions) can name:
+with `atomic` keys of any threads, with `split` only keys of one thread.
 
 Commands on one key, and commands whose keys are all on one thread (keys with one
 [hash tag](commands.md#hash-tags), or a server with one thread), are the same with both
@@ -549,6 +558,8 @@ shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcore
   available through the loss of no more nodes than a cluster of one node fewer.
 - `--multi-key atomic` is refused with `--peers`, and `--multi-key` is `split` with it:
   every shard carries out its part of a command through its own log.
+- There are no transactions with `--peers`: every command after `MULTI` is refused, and so
+  is `EXEC`.
 - `--hot-keys on` is refused with `--peers`, and `--hot-keys` is `off` by default with it:
   a thread would answer a read from its copy of a [hot key](#hot-keys) without asking the
   shard's group whether the copy is current.

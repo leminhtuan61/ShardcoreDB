@@ -1,4 +1,4 @@
-//! Collections: values that are more than one string. So far hashes.
+//! Collections: values that are more than one string. So far hashes and sets.
 //!
 //! A small collection is one item of the log, like a string, whose value is
 //! its elements one after the other (*packed*). A larger one is *split*:
@@ -6,9 +6,10 @@
 //! holds the number of the collection. See *Data types* in
 //! `docs/architecture.md` for the design and what it costs.
 //!
-//! * [`element`]: how fields and values are encoded.
+//! * [`element`]: how fields, values and members are encoded.
 //! * [`table`]: what is kept outside the log about split collections.
-//! * [`hash`]: the operations on hashes.
+//! * [`hash`]: the operations on hashes, and what they share with sets.
+//! * [`set`]: the operations on sets.
 //! * [`load`]: reading collections back from a snapshot.
 //! * [`need`]: how much of the memory limit a write can take.
 
@@ -16,6 +17,7 @@ mod element;
 mod hash;
 mod load;
 mod need;
+mod set;
 mod table;
 
 #[cfg(test)]
@@ -27,6 +29,7 @@ pub(crate) mod tests;
 
 use std::ops::ControlFlow;
 
+use crate::item::Tag;
 use crate::{ShardStore, StoreError};
 
 pub use element::{Element, ElementBuffer};
@@ -43,6 +46,57 @@ pub enum KeyType {
     String,
     /// A hash: fields with a value each.
     Hash,
+    /// A set of strings.
+    Set,
+}
+
+/// The collections whose entries are found by a hash, which share all code
+/// that does not look at what an entry is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// An entry is a field and its value.
+    #[default]
+    Hash,
+    /// An entry is a member.
+    Set,
+}
+
+impl Kind {
+    /// The collection the item of a key holds, if it holds one.
+    #[inline]
+    pub(crate) fn of(tag: Tag) -> Option<Self> {
+        match tag {
+            Tag::HASH | Tag::SPLIT_HASH => Some(Self::Hash),
+            Tag::SET | Tag::SPLIT_SET => Some(Self::Set),
+            _ => None,
+        }
+    }
+
+    /// The tag of a key whose item holds all entries.
+    #[inline]
+    pub(crate) fn packed(self) -> Tag {
+        match self {
+            Self::Hash => Tag::HASH,
+            Self::Set => Tag::SET,
+        }
+    }
+
+    /// The tag of a key whose entries are in chunks.
+    #[inline]
+    pub(crate) fn split(self) -> Tag {
+        match self {
+            Self::Hash => Tag::SPLIT_HASH,
+            Self::Set => Tag::SPLIT_SET,
+        }
+    }
+
+    /// Number of elements of an entry.
+    pub(crate) fn elements(self) -> usize {
+        match self {
+            Self::Hash => 2,
+            Self::Set => 1,
+        }
+    }
 }
 
 /// The key holds a value of another type than the operation is for.
@@ -100,7 +154,76 @@ pub struct HashSize {
     pub value_bytes: usize,
 }
 
-/// The operations on collections, next to those of [`ShardStore`].
+/// How much a set holds; see [`SetStore::set_size`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SetSize {
+    /// Number of members.
+    pub members: usize,
+    /// Sum of their lengths.
+    pub bytes: usize,
+}
+
+/// The operations on sets. What [`CollectionStore`] says about hashes goes
+/// for sets as well.
+pub trait SetStore: CollectionStore {
+    /// Adds members to a set, creating the set if the key is missing, and
+    /// returns how many of them are new.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectionError`]. Either all members are added or none is.
+    fn set_add(
+        &mut self,
+        key: &[u8],
+        members: &[&[u8]],
+        now_ms: u64,
+    ) -> Result<usize, CollectionError>;
+
+    /// Removes members of a set and returns how many of them it had. Like
+    /// [`ShardStore::del`] it never fails for want of memory.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else.
+    fn set_remove(
+        &mut self,
+        key: &[u8],
+        members: &[&[u8]],
+        now_ms: u64,
+    ) -> Result<usize, WrongType>;
+
+    /// Whether the set has this member.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else.
+    fn set_has(&mut self, key: &[u8], member: &[u8], now_ms: u64) -> Result<bool, WrongType>;
+
+    /// How many members the set has and how long they are together. Zeros
+    /// for a missing key.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else.
+    fn set_size(&mut self, key: &[u8], now_ms: u64) -> Result<SetSize, WrongType>;
+
+    /// Calls `visit` with every member, in no particular order, until
+    /// `visit` breaks.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else; `visit` has not been
+    /// called then.
+    fn set_each(
+        &mut self,
+        key: &[u8],
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>) -> ControlFlow<()>,
+    ) -> Result<(), WrongType>;
+}
+
+/// The operations on collections, next to those of [`ShardStore`]: what
+/// concerns all types, and hashes. Those on sets are in [`SetStore`].
 ///
 /// The rules of the [crate documentation](crate) on time and expiry apply:
 /// a collection expires as a whole, with its key. A key without elements
