@@ -111,6 +111,9 @@ impl ShardStore for Store {
     }
 }
 
+// Never used: a replicated shard refuses the commands on collections.
+common::collections::collections_of_field!(Store, engine);
+
 impl ServerStore for Store {
     fn clean(&mut self, budget: usize, now_ms: u64) -> bool {
         self.engine.clean(budget, now_ms).pending

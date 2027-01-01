@@ -141,7 +141,11 @@
 //! one gives it a small share of its time and otherwise sleeps at most
 //! until the next part is due ([`Shard::snapshot_wait`]). The file
 //! operations are requests on this ring like the socket operations, so the
-//! loop itself never waits for the disk. [`persist`] describes the one case
+//! loop itself never waits for the disk. When writes copy keys faster than
+//! the disk takes them, a connection is stopped in front of its next write,
+//! the way a client that does not read is paused (see below), and goes on
+//! when the disk has caught up ([`Worker::resume_writes`]); reads go on.
+//! [`persist`] describes that, the one case
 //! in which a thread does wait for writes of its own, and how the files
 //! come about; [`dispatch`](crate::dispatch) says what a snapshot contains.
 //!
@@ -208,6 +212,7 @@
 //! see the child module `replicated` (only with the feature
 //! `replication`). A server that is not replicated runs none of it.
 
+use std::collections::VecDeque;
 use std::io;
 use std::mem;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -218,9 +223,11 @@ use std::time::{Duration, Instant};
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use shardcoredb_resp::{Parser, Request, encode};
 use shardcoredb_spsc::{Consumer, Producer};
-use shardcoredb_storage::{Engine, SetCondition, SetExpiry, SetOptions, ShardStore};
+use shardcoredb_storage::snapshot::Entry;
+use shardcoredb_storage::{Engine, ShardStore};
 
 use crate::bufring::BufRing;
+use crate::command::Command;
 use crate::dispatch::{Batch, Dispatcher, SHARD_LAYOUT};
 use crate::info::{ServerState, unix_time_ms};
 use crate::persist::{Shard, SnapshotDir, is_retryable};
@@ -479,6 +486,18 @@ impl<T: Reusable> Spare<T> {
     }
 }
 
+/// Whether a connection is stopped because its next request is a write and
+/// the snapshot of a shard has too much waiting for the disk to take one: as
+/// if paused, until the disk has caught up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskHold {
+    No,
+    /// Stopped, and not in `Worker::disk_held` yet: `advance` puts it there.
+    New,
+    /// Stopped, and in `Worker::disk_held`.
+    Listed,
+}
+
 struct Conn {
     stream: TcpStream,
     session: Session,
@@ -507,6 +526,8 @@ struct Conn {
     paused: bool,
     /// The pause is counted in `INFO` (`clients_paused_for_output`).
     counted: bool,
+    /// Whether the connection is stopped in front of a write.
+    disk: DiskHold,
     /// The peer has closed its sending side. Seen while paused; the
     /// requests held are still to be answered.
     eof: bool,
@@ -545,6 +566,7 @@ impl Conn {
             recv_cancelling: false,
             paused: false,
             counted: false,
+            disk: DiskHold::No,
             eof: false,
             closing: false,
             dead: false,
@@ -579,7 +601,17 @@ impl Conn {
         self.dead = true;
     }
 
+    /// No requests are taken from this connection for now.
+    fn stopped(&self) -> bool {
+        self.paused || self.disk != DiskHold::No
+    }
+
+    /// Pauses the connection for its pending output, or lets it go on,
+    /// whatever it was stopped for.
     fn set_paused(&mut self, paused: bool, state: &ServerState) {
+        if !paused {
+            self.disk = DiskHold::No;
+        }
         if self.paused != paused {
             self.paused = paused;
             // One that only waits for the replies to its earlier commands
@@ -656,8 +688,16 @@ impl Conn {
     ) {
         let unsent = self.unsent();
         let replies = &mut self.replies;
+        // Only looked up now and then: the few writes that slip through
+        // right after a snapshot has begun do no harm.
+        let mut saving = AHEAD && state.saving();
+        let mut held = false;
         let handle = |input: Input<'_, '_, '_>| match input {
             Input::Request(request, raw) => {
+                if AHEAD && saving && writes_wait(dispatcher, state) && is_write(&request) {
+                    held = true;
+                    return Flow::Again;
+                }
                 dispatch(dispatcher, slot, replies, request, raw);
                 // Beyond the hard limit the connection is about to be closed
                 // (by `advance`): no point in taking more of its requests.
@@ -672,6 +712,7 @@ impl Conn {
                 }
             }
             Input::Ahead(keys) => {
+                saving = AHEAD && state.saving();
                 dispatcher.prefetch(keys);
                 Flow::Continue
             }
@@ -685,9 +726,10 @@ impl Conn {
             Ok(()) => {
                 let over = limits.is_over(&self.replies, unsent);
                 self.set_paused(over, state);
+                self.disk = if held { DiskHold::New } else { DiskHold::No };
                 // The end of the stream was seen while requests were held
                 // back, and now the last of them has been parsed.
-                if self.eof && !over {
+                if self.eof && !self.stopped() {
                     self.closing = true;
                 }
             }
@@ -700,6 +742,29 @@ impl Conn {
             }
         }
     }
+}
+
+/// `true` while no write is to be taken from a client, because the snapshot
+/// of a shard, this thread's or another's, has too much waiting for the
+/// disk.
+#[inline]
+fn writes_wait(dispatcher: &Dispatcher<Shard>, state: &ServerState) -> bool {
+    dispatcher.store().behind_disk() || state.any_shard_behind()
+}
+
+/// `true` if the request can change a key.
+#[cold]
+fn is_write(request: &Request<'_, '_>) -> bool {
+    request
+        .name()
+        .and_then(Command::parse)
+        .is_some_and(|command| {
+            !command.is_read()
+                && !matches!(
+                    command,
+                    Command::Ping | Command::Hello | Command::Introspect | Command::Client
+                )
+        })
 }
 
 pub(crate) struct Worker {
@@ -718,6 +783,12 @@ pub(crate) struct Worker {
     /// Connections whose ready replies are being held back for the rest of
     /// their pipeline.
     holding: Vec<u32>,
+    /// Connections held back with a write until the disk has caught up with
+    /// a snapshot, the one that has waited longest first.
+    disk_held: VecDeque<u32>,
+    /// What this thread has told the others about its shard:
+    /// [`Shard::behind_disk`].
+    behind_disk: bool,
     /// The time of this iteration, in milliseconds.
     now_ms: u64,
     /// Shared by all connections: the parser keeps no per-connection state.
@@ -841,21 +912,14 @@ impl Worker {
         if let (Some(dir), Some(manifest)) = (&setup.snapshot_dir, &setup.manifest) {
             let now_ms = unix_time_ms();
             let mut refused = None;
-            let insert = |key: &[u8], value: &[u8], deadline_ms: Option<u64>| {
-                let options = SetOptions {
-                    condition: SetCondition::Always,
-                    expiry: deadline_ms.map_or(SetExpiry::Never, SetExpiry::At),
-                };
+            let insert = |entry: Entry<'_>| {
                 // The reader has checked the lengths: what is left to go
                 // wrong is that there is no memory for the key. A server
                 // that evicts keeps what fits of a snapshot that does not.
-                let stored = if engine.evicts() {
-                    engine.set_evicting(key, value, options, now_ms)
-                } else {
-                    engine.set(key, value, options, now_ms)
-                };
-                if let Err(error) = stored {
-                    refused.get_or_insert(error);
+                if refused.is_none()
+                    && let Err(error) = engine.load(entry, now_ms)
+                {
+                    refused = Some(error);
                 }
             };
             loaded = snapshot::load_shard(
@@ -869,6 +933,7 @@ impl Worker {
             )
             .map_err(StartError::Snapshot)?;
             // A snapshot that is served in part is worse than none.
+            let refused = refused.or_else(|| engine.load_end(now_ms).err());
             if let Some(error) = refused {
                 return Err(StartError::Snapshot(SnapshotError::new(
                     dir.path(),
@@ -898,6 +963,7 @@ impl Worker {
         }
         let shard = Shard::new(engine, ring, setup.id, threads, snapshot_dir);
         let limits = OutputLimits::new(config.output_buffer_limit, config.output_buffer_hard_limit);
+        let reply_limit = config.output_buffer_hard_limit;
         let mut worker = Self {
             id: setup.id,
             listener: setup.listener,
@@ -907,6 +973,8 @@ impl Worker {
             live_conns: 0,
             dirty: Vec::new(),
             holding: Vec::new(),
+            disk_held: VecDeque::new(),
+            behind_disk: false,
             now_ms: 0,
             parser: Parser::new(),
             dispatcher: Dispatcher::with_state(setup.id, threads, shard, Arc::clone(&setup.state)),
@@ -936,6 +1004,7 @@ impl Worker {
         if !config.hot_keys {
             worker.dispatcher.set_hot_keys(None);
         }
+        worker.dispatcher.set_reply_limit(reply_limit);
         #[cfg(feature = "replication")]
         if let (Some(settings), Some(view), Some(restored)) =
             (&config.replication, setup.view, restored)
@@ -1003,6 +1072,7 @@ impl Worker {
                 Err(error) => return Err(error),
             }
             self.shard().reap();
+            self.publish_backlog();
             let work = !self.shard().completions.is_empty();
             self.shard().note_iteration(block, work);
             // A coarse clock: read once per iteration, so every command
@@ -1039,6 +1109,7 @@ impl Worker {
                 self.shard().completions = batch;
             }
 
+            self.publish_backlog();
             self.drain_inboxes();
             #[cfg(feature = "replication")]
             if self.replication.is_some() {
@@ -1047,7 +1118,9 @@ impl Worker {
             self.sweep(now_ms);
             self.clean(now_ms);
             self.snapshot();
+            self.publish_backlog();
 
+            self.resume_writes()?;
             self.release_held(true);
             let mut dirty = mem::take(&mut self.dirty);
             for slot in dirty.drain(..) {
@@ -1128,7 +1201,10 @@ impl Worker {
     /// replicated shard until the next tick of its replication is due.
     /// `None` if nothing sets a limit.
     fn wait_limit(&self) -> Option<Duration> {
-        let hold = (!self.holding.is_empty()).then_some(HOLD_WAIT);
+        // The disk of another thread's shard is looked at just as often: no
+        // completion on this ring says that it has caught up.
+        let disk = !self.disk_held.is_empty() && !self.behind_disk;
+        let hold = (disk || !self.holding.is_empty()).then_some(HOLD_WAIT);
         [
             self.sweep_wait(),
             hold,
@@ -1191,6 +1267,45 @@ impl Worker {
         self.holding = holding;
     }
 
+    /// Tells the other threads whether the snapshot of this thread's shard
+    /// has too much waiting for the disk to take a write.
+    fn publish_backlog(&mut self) {
+        let behind = self.dispatcher.store().behind_disk();
+        if behind != self.behind_disk {
+            self.behind_disk = behind;
+            self.state.shard_behind(behind);
+        }
+    }
+
+    /// Lets the connections that were held back with a write go on, one
+    /// after the other for as long as the disk keeps up; one that is held
+    /// back again queues behind the others.
+    fn resume_writes(&mut self) -> io::Result<()> {
+        for _ in 0..self.disk_held.len() {
+            if writes_wait(&self.dispatcher, &self.state) {
+                break;
+            }
+            let Some(slot) = self.disk_held.pop_front() else {
+                break;
+            };
+            // The connection may have been released, and its slot reused.
+            let Some(conn) = self.conns.get_mut(slot as usize).and_then(Option::as_mut) else {
+                continue;
+            };
+            if conn.disk != DiskHold::Listed {
+                continue;
+            }
+            // From here on it is like any connection that is paused:
+            // `advance` lets it go on as soon as its output allows.
+            conn.disk = DiskHold::No;
+            conn.set_paused(true, &self.state);
+            if !conn.dirty {
+                self.advance(slot)?;
+            }
+        }
+        Ok(())
+    }
+
     /// How long the thread may sleep before the next sweep step is due, or
     /// `None` if the shard holds no key with a deadline.
     fn sweep_wait(&self) -> Option<Duration> {
@@ -1210,6 +1325,8 @@ impl Worker {
     fn snapshot(&mut self) {
         self.shard().tick();
         if let Some(outcome) = self.shard().take_outcome() {
+            let parts = self.shard().take_parts();
+            self.state.add_snapshot_parts(parts);
             self.dispatcher.shard_saved(outcome);
         }
         // Only on the thread that received the `BGSAVE` or `SAVE`.
@@ -1239,8 +1356,10 @@ impl Worker {
         }
     }
 
+    /// Another thread has handed over work that this one takes.
     fn has_ring_work(&self) -> bool {
-        self.inboxes.iter().any(|(_, inbox)| !inbox.is_empty())
+        !self.dispatcher.store().near_last_resort()
+            && self.inboxes.iter().any(|(_, inbox)| !inbox.is_empty())
     }
 
     /// Queues a request; it is submitted by the next `io_uring_enter`.
@@ -1389,7 +1508,7 @@ impl Worker {
                     let data = unsafe { bufs.take(bid, result as usize) };
                     if conn.closing || conn.dead {
                         // Not wanted any more.
-                    } else if conn.paused {
+                    } else if conn.stopped() {
                         // Delivered before the cancellation of the receive
                         // took effect: kept for when the connection resumes.
                         if let Err(ProtocolError(message)) = conn.session.hold(data) {
@@ -1410,7 +1529,7 @@ impl Worker {
             // sent, since the peer may have closed only its sending side;
             // that includes the requests a paused connection has not parsed
             // yet.
-            if conn.paused {
+            if conn.stopped() {
                 conn.eof = true;
             } else {
                 conn.closing = true;
@@ -1472,6 +1591,11 @@ impl Worker {
             // At most a ring's worth per iteration, so that a thread that
             // keeps producing cannot keep this one away from its I/O.
             for _ in 0..inbox.capacity() {
+                // The writes in it must not make this thread wait for the
+                // disk with replies in its hands: they wait in the ring.
+                if dispatcher.store().near_last_resort() {
+                    break;
+                }
                 let Some(mut batch) = inbox.pop() else {
                     break;
                 };
@@ -1557,6 +1681,7 @@ impl Worker {
         let hold_ms = self.hold_ms;
         let Self {
             conns,
+            disk_held,
             dispatcher,
             parser,
             limits,
@@ -1569,6 +1694,7 @@ impl Worker {
         conn.dirty = false;
 
         if conn.paused
+            && conn.disk == DiskHold::No
             && !conn.dead
             && !conn.closing
             && limits.is_under(&conn.replies, conn.unsent())
@@ -1580,6 +1706,11 @@ impl Worker {
             {
                 *fed_late = true;
             }
+        }
+        if conn.disk == DiskHold::New {
+            conn.disk = DiskHold::Listed;
+            disk_held.push_back(slot);
+            state.write_held();
         }
         conn.give_up_over(limits, state);
         if conn.replies.is_aborted() && !conn.dead {
@@ -1611,7 +1742,7 @@ impl Worker {
             }
         } else if !conn.closing {
             // Read from the socket exactly while requests are wanted.
-            if conn.paused {
+            if conn.stopped() {
                 if conn.recv_armed && !conn.recv_cancelling {
                     self.cancel_recv(slot)?;
                 }
@@ -1727,7 +1858,7 @@ impl Worker {
         let conn = self.conns[slot as usize].take().expect("live connection");
         debug_assert!(!conn.send_in_flight && !conn.recv_armed && conn.replies.is_settled());
         debug_assert!(
-            !conn.paused,
+            !conn.stopped(),
             "a paused connection is neither closing nor dead"
         );
         self.live_conns -= 1;
@@ -1844,9 +1975,10 @@ mod tests {
     /// else is behind them. Of the rest, 256 bytes are what the engine keeps
     /// for eviction, whatever the policy, 56 bytes what `Spare` counts to
     /// hand batches back, 56 bytes what the dispatcher has for commands
-    /// across shards and for the hot keys whose copies they take back, and
-    /// 32 bytes the list of connections whose writes wait while the disk is
-    /// slow to take a snapshot.
+    /// across shards and for the hot keys whose copies they take back,
+    /// 40 bytes the list of connections whose writes wait while the disk is
+    /// slow to take a snapshot, and the size of the largest block of one,
+    /// and 248 bytes what it takes to hold collections.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn replication_adds_three_pointers_to_a_worker() {
@@ -1861,7 +1993,7 @@ mod tests {
             0
         };
         assert!(
-            size_of::<Worker>() <= 2544 + replication,
+            size_of::<Worker>() <= 2800 + replication,
             "{}",
             size_of::<Worker>()
         );

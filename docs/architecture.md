@@ -1203,13 +1203,14 @@ A command that needs room on several shards at once can use the same table
 (`Engine::hold`, `unhold`) for its keys, and `Engine::evict_until_free` to have the room
 before it says that it does. Nothing uses the second today.
 
-**Collections.** The walk decides about an entry in one place, from the mark, the deadline
-and the holds of the key it belongs to. For a value that is stored as several entries that
-place is asked for each of them, about their key. The store has to be able to say which key
-an entry belongs to, how many bytes the key takes up, and to take the key out of the index
-at once while its entries are given back by later walks, so that evicting a key with a
-million fields is not one long step. A collection that is not in the log would be visited by
-the second hand, like a large item. Strings are the only type today.
+**Collections are not evicted.** A large [hash](#data-types) is many entries of the log, and
+one of them must not go without the others, so a walk copies every entry of a collection,
+small ones too, whatever the policy and however long ago it was used. Each segment counts the
+bytes of such entries (4 bytes per segment), and the log their sum: a segment that holds
+little else is passed over, and a write that could not fit next to the collections is refused
+at once, without a walk. Writes to hashes take their room from strings like any other write.
+What a removed hash still takes up is released before a string is evicted. What is needed to
+evict a hash as one key is under [Data types](#data-types).
 
 **Snapshots.** Evicting a key is removing it: the key is serialized first if a snapshot in
 progress still needs it, as for an expired key. The snapshot holds the keys that were live
@@ -1233,7 +1234,7 @@ meant: what is free without removing a key. What eviction could free is
 
 **What it costs.** No memory per key. Per read with a policy: one test of a byte that is
 already loaded and, the first time after a visit of the clock, one byte written. Per segment:
-5 bytes and an entry of 16 bytes in a queue. Per write on a full shard: the walk above.
+9 bytes and an entry of 16 bytes in a queue. Per write on a full shard: the walk above.
 
 **Hit ratios, from a simulator.** `crates/storage/tests/eviction_sim.rs` replays traces
 against a model of the log and of other policies. The traces are synthetic and seeded: two
@@ -1353,6 +1354,280 @@ All Future:
 - A cleaner budget that follows the rate at which garbage is produced.
 - Tiering cold values to SSD.
 
+## Data types
+
+*Status: hashes are Implemented (`crates/storage/src/collection`, and
+`crates/shardcoredb/src/collections.rs` for the commands), without `--peers` only. Lists, sets
+and sorted sets are Planned; what this section says about them is their design.*
+
+A key holds a string or a collection. A collection is stored in the same log as the strings,
+in one of two forms, and both forms use one encoding of their elements.
+
+### The type of a key
+
+The `flags` byte of an item has bits that strings never set. Three of them hold the type
+(0 string, 1 hash, 2 list, 3 set, 4 sorted set; 7 marks a chunk, see below), one says that
+the value is not the collection itself but the number of a split collection. A string item
+is byte for byte what it was: no field is added, and a string command tests bits of a byte
+it has already read. `GET` and the counters answer `WRONGTYPE` on a collection; `SET`, `DEL`,
+`EXISTS`, the expiry commands, `TTL` and `PERSIST` act on the item whatever its type, as in
+Redis, and `MGET` gives nil. The deadline of a collection is that of its item, so lazy
+expiry, the sweep and the cleaner treat it like any key.
+
+### Elements
+
+Every collection is a sequence of *elements*, each a tag byte and its payload:
+
+```text
+0x00..0xDF   a byte string of that many bytes (0 to 223)
+0xE0..0xE7   an integer of 1 to 8 bytes, little-endian two's complement, the shortest
+             that holds it
+0xF0, 0xF1   a byte string whose length follows in 2 or 4 bytes
+```
+
+A string that is the decimal form of a 64-bit integer exactly as `INCR` would print it is
+stored as the integer, and is given back as that string. A hash is pairs of elements (field,
+value), a set single elements, a list its elements in order, a sorted set pairs (member,
+score). A field and a value of up to 223 bytes cost one byte each on top of their own:
+2 bytes per field.
+
+### Small collections: one packed item
+
+A collection of up to 64 entries (fields of a hash, members of a set) and 1024 bytes of
+elements is the value of its item:
+the elements one after the other, nothing else. A read scans it. A change writes the item
+anew, like a `SET` of a value of that size: in place when the size stays (a counter that
+keeps its width, a value of the same length), otherwise appended, which leaves the old
+version as garbage for the cleaner. That is why the form has a limit: the cost of a change
+and the garbage it leaves grow with the whole collection, not with the field. At 1024 bytes
+a change costs what a `SET` of a 1 KiB string costs, which the log and the cleaner are built
+for; the item also stays far below the 4096 bytes over which an item leaves the log for a
+heap block. Above the limit the cost would go on growing; the split form stops it there. A
+hash of a single field is packed whatever its size: there is nothing to divide.
+
+When the elements get shorter, the item keeps its size and the end of it is marked unused, as
+long as that is at most an eighth of it (or 16 bytes): a counter that loses a digit is
+written in place and gets the digit back in place. If there is no memory for a shorter copy,
+the item keeps the unused end whatever its length. So `HDEL` never needs memory, and never
+fails.
+
+### Large collections: chunks in the log
+
+A collection over the limit is *split*: its elements are in several items of the log, the
+*chunks*, each packed like a small collection. Three structures were compared for a hash of
+many fields (field of 8 bytes, value of 16, bytes per field with everything counted):
+
+| | Chunks in the log (chosen) | An item per field, an index per collection | A table of its own on the heap |
+|---|---|---|---|
+| Bytes per field | 27.4: the two elements, and 28 bytes per chunk of about 20 fields | 47: item header 8, collection number 4, index slot 11 | 60 to 100: one or two heap blocks per field and a slot |
+| A change | One chunk written anew, about 512 bytes; in place if the size stays or changes by little | One item of about 36 bytes | Allocate and free |
+| The cleaner | One comparison per chunk it meets: cheaper per byte than strings. A change that does move its chunk leaves about fifteen times the garbage of the second column | As for strings: a lookup per item of about 36 bytes | Nothing; the memory is the allocator's, outside the limit of the log and its bound on garbage |
+| A snapshot | Walks the chunks; a change copies one chunk first (about 512 bytes instead of 60) | Walks the collection's index; a change copies one field | Needs versions of its own, or copies the collection at its first change |
+| Deleting a million fields | The item goes at once; about 51,000 chunks are released in steps | A million items released in steps, each read first | A million blocks freed in steps |
+| A read | The chunk follows from the hash; half of it is scanned (about 10 fields, one after the other in memory) | One probe and one item | One probe and one or two blocks |
+
+The first is chosen for the memory: a large hash costs per field what a small one does,
+where the others pay 20 to 70 bytes more. Its price is the write:
+a change to a field of a large hash handles a chunk of about 512 bytes where the second
+column handles one item, and when the chunk moves it leaves that much garbage, so that a
+pipeline of such writes can reach the limit described under
+[Log and cleaner](#log-and-cleaner) (garbage faster than the cleaner's step) sooner than
+a pipeline of small `SET`s does. A field also shares its chunk with others: a small field
+next to a value of many kilobytes pays for copying that value when it changes (values over
+a size could get an item of their own later; the layout in memory can change without a new
+snapshot format).
+
+*Measured.* The bytes of a whole key, name included, for fields of 8 bytes, values of 16 and
+keys of 16: the items, the slots of the index and what is outside the log, divided by the
+number of hashes. Dead bytes and unused parts of segments are not in it, as for
+[strings](#bytes-per-key).
+
+| Fields | Bytes per hash | per field |
+|---|---|---|
+| 5 | 165 | 33.0 |
+| 100 | 2,973 | 29.7 |
+| 1,000 | 27,538 | 27.5 |
+| 100,000 | 2,723,308 | 27.2 |
+
+A hash is split from 65 fields on and then pays for the record and the table of its chunks,
+about 280 bytes, which shows at 100 fields. Changes leave a chunk with up to an eighth
+of unused space, which the table does not show: after five million changes of random fields to
+values of 8 to 24 bytes, the log held 27.9 bytes per field.
+
+*The size of a chunk* was chosen by measurement: the storage engine alone, one thread, two
+million fields in hashes of 1,000 or 100,000 fields, a cleaner's step after every 16
+commands, each figure the median of five runs of a million commands on random fields (one
+session on an Apple M1 Pro laptop, in the development container, with the other containers
+paused). Time per command, and in brackets the bytes of garbage it leaves:
+
+| Command | 1,000 fields: 512 | 1024 | 2048 | 100,000 fields: 512 | 1024 | 2048 |
+|---|---|---|---|---|---|---|
+| `HSET`, value of the same length | 443 ns (0) | 481 ns (0) | 524 ns (0) | 411 ns (0) | 453 ns (0) | 522 ns (0) |
+| `HSET`, value of 8 to 24 bytes | 788 ns (54) | 991 ns (46) | 1,190 ns (67) | 747 ns (42) | 957 ns (47) | 1,271 ns (274) |
+| `HSET` of a new field, then `HDEL` | 740 ns (295) | 1,166 ns (362) | 1,545 ns (438) | 1,006 ns (428) | 1,366 ns (492) | 1,866 ns (387) |
+| `HINCRBY` by 1 | 709 ns (0) | 807 ns (0) | 815 ns (0) | 686 ns (0) | 831 ns (0) | 827 ns (0) |
+| `HINCRBY` by up to 10^6 | 717 ns (3) | 818 ns (5) | 826 ns (5) | 694 ns (6) | 859 ns (24) | 848 ns (9) |
+| `HGET` | 404 ns | 450 ns | 493 ns | 364 ns | 419 ns | 459 ns |
+
+The garbage hardly depends on the size: most changes fit into the unused end of a chunk, and
+a larger chunk has a larger one. The time does. Chunks of 1024 bytes would save 0.6 bytes per
+field (26.6 instead of 27.2) and make these commands 9 to 58% slower, so a chunk aims at 512
+bytes.
+
+**A chunk** is an item whose type is 7 and whose key is 8 bytes: the number of its
+collection and its number within it. Chunks are not in the index of keys, so `DBSIZE` and
+the sweep do not see them. Each split collection has, outside the log, a small record
+(type, number of elements, their bytes) and a *chunk table*: one reference per chunk number,
+8 bytes. The item of the key holds only the number of the collection, so it does not change
+when elements do.
+
+**Liveness and the cleaner.** A chunk is live if and only if its collection's chunk table
+points at it. The cleaner reads the two numbers from the entry, compares, copies a live
+chunk to the survivor segment and sets the one reference. No key is hashed and no index
+probed.
+
+**Which chunk.** For hashes and sets the chunk is chosen by linear hashing (Litwin, *Linear
+Hashing: A New Tool for File and Table Addressing*, VLDB '80): with `n` chunks and
+`2^l <= n < 2^(l+1)`, an element with hash `h` is in chunk `h mod 2^(l+1)` if that is below
+`n`, else in `h mod 2^l`. The chunk table is the directory; there is nothing to double.
+When the elements exceed 512 bytes or 64 per chunk on average (an element counts for at
+most 512 bytes, so that large values spread over chunks instead of forcing splits no one
+gains from), chunk `n - 2^l` is divided between itself and a new chunk `n`: one chunk read,
+two written, whatever the size of the collection. Below 192 bytes and 24 elements per chunk
+the last chunk is merged back the same way. The small form is the case `n = 1` with the one
+chunk kept in the item of the key; the conversion in either direction is one such step. A
+command does at most two of these steps per element it adds or removes. A chunk without
+elements keeps an item (of 16 bytes), so that every entry of the chunk table points at one,
+and a split hash has at least two chunks.
+
+**What bounds a chunk.** The average is bounded by the rule above; a single chunk is bounded
+by how evenly the hash spreads the fields. Linear hashing adds an unevenness of its own:
+chunks that are not divided yet in the current round hold twice what the divided ones do. The
+hash is SipHash with a random key that every shard draws when it starts and that no command
+reveals, so a client cannot choose fields that fall into one chunk, however it chooses them,
+and chance alone does not put more than a few times the average there. If fields do collide,
+in all the bits that count, no number of chunks separates them, and nothing splits their
+chunk: it grows with them. The hash stays correct then; a read of such a field scans, and a
+change copies, all the fields that collide, and a chunk of more than 4096 bytes is a block of
+the heap instead of an entry in the log. One test chooses fields that a hash without a secret
+would put into one chunk and finds them spread; another gives all fields the same hash and
+checks every operation on the one chunk they share. Large values are the other way a chunk
+gets long: a chunk is never shorter than the longest pair in it. The elements of one chunk are
+limited to 3 GiB; a write beyond that (several values of hundreds of megabytes that meet in
+one chunk) is refused like one that finds no memory.
+
+**Nothing takes long.**
+
+| Event | Work |
+|---|---|
+| Growing, shrinking | One chunk divided or two merged per step, a bounded number of steps per element changed |
+| Small to split and back | One step of the above |
+| `DEL`, `SET` over it, expiry of a split collection | The item of the key is removed and the collection is marked as dying, at once. Its chunks are released by the cleaner's regular call, a bounded number per iteration; until then they count as live bytes. The cleaner drops a dying chunk it meets instead of copying it |
+| Snapshot | Bounded steps over the chunk tables; see below |
+
+**One command, all or nothing.** An `HSET` of several fields works out what it will append
+(the new packed item, or every chunk it changes, once each) and asks the log for the room for
+all of it before it writes the first. If the room is not there it has changed nothing, and
+the answer is `-OOM`. The division of chunks comes after the fields are stored; one that
+finds no room is left for a later change.
+
+**Memory.** Chunks are items of the log, so they are under `--max-memory` like strings and
+counted in `used_memory`, `log_live_bytes` and the rest without a change. The records and
+chunk tables outside the log (about 2% of the chunks' bytes) are counted in `used_memory`
+and, like the index, not in the limit.
+
+**What eviction would need.** [Eviction](#eviction) leaves collections alone today. To evict
+them it would treat a collection as one key, of any size, and need three things from the
+store:
+
+1. *The bytes of the whole collection, without a walk.* For a packed one they are the size of
+   the item. For a split one they are the size of the item of the key plus the bytes of its
+   chunks, a sum kept in the collection's record and brought up to date with every chunk
+   written.
+2. *One mark of use for the key.* It is in the flags of the item of the key, where a string
+   has it, also for a split collection: every command finds that item first, whichever chunk
+   it goes to then. Chunks carry no mark. A walk over the log passes over chunks, as it does
+   today: their key is a number, not a name, and what decides about them is the item of their
+   collection.
+3. *Freeing in bounded steps.* Removing the key removes its item at once and lets the
+   collection die, which is one step whatever its size; the chunks go a bounded number at a
+   time, in the same call that runs the cleaner. Their bytes are reported as *dying*: memory
+   that is on its way back. A policy counts them as freed already when it decides whether to
+   evict another key, or it would evict many keys for the room that one large hash is about
+   to give; and a write that waits for room goes on releasing them before it asks for another
+   victim.
+
+**What transactions will need.** `MULTI` / `EXEC` is not built. Three things are prepared for
+it, or have their place:
+
+1. *Which keys a command writes.* Every command on a hash has one key, its first argument,
+   and is found by it like `SET`; `HSET`, `HSETNX`, `HDEL` and `HINCRBY` say that they are
+   writes (`CollectionCommand::is_read`).
+2. *A bound on the memory of a write before it runs.* `Engine::hash_set_need` gives it, in
+   the unit of `Engine::set_need`: the new item of a packed hash, or the chunks it is split
+   into; for a split hash the chunks its fields belong to, and what is added by divisions.
+   Writes accepted together within what is free are stored, which a test checks against
+   random hashes in a nearly full log. The bound is that of the hash as it is; a write that
+   follows others to the same key in one transaction adds theirs. `HDEL` needs nothing. The
+   server does not ask for the bound yet, because replicated shards, which ask it for
+   strings, take no hashes.
+3. *One place to notice a change.* Every change of a key goes through one of three functions
+   of the engine: `mark` (an item of a key was written, in place or anew, or its deadline
+   changed), `remove` (the key is gone, also because it has expired) and `begin_change` (a
+   chunk of a split hash is about to change). Moving items, by the cleaner, goes through none
+   of them.
+
+**Sorted sets and lists** use the same chunks, chosen differently. A sorted set keeps
+member to score in hashed chunks like a hash, and the order in a counted B+ tree: its
+leaves are chunks of (score, member) in order, its inner nodes, outside the log, hold per
+child the first score and the number of elements below. Rank and range by rank descend by
+the counts, range by score by the scores; `ZADD` rewrites one chunk of each kind. A skip
+list is not used because it is a node of several pointers per element, 30 bytes and more,
+and its nodes would point at each other inside a log whose cleaner moves entries; a leaf is
+referenced from one place, its slot in the chunk table. A list is chunks in sequence with
+their counts in the same tree without scores; the chunk at either end is filled in place,
+so a push or a pop leaves no garbage until a chunk is full.
+
+### Snapshots of collections
+
+A snapshot is still a stream of records, and a string record is unchanged, so a file of
+the present format is a file of the new one and loads as before. A collection adds two
+kinds of record, told apart by bits of the record's flags that were required to be zero:
+
+- a *key record* of a collection: type, key, deadline, and the elements if the collection is
+  small;
+- a *part*: type, key and the elements of one chunk, to be added to that key.
+
+The file keeps format number 1: the reading of string records and of everything around the
+records does not change. A server from before this work refuses a file that holds a
+collection ("a record has unknown flags"), and reads every file without one.
+
+The key record of a split collection holds no elements but how many there are and their
+bytes. A loader makes room for the right number of chunks at once, and at the end it checks
+that every element has come: a file that lacks a part is refused.
+
+The walk goes through the index of keys as before and then through the chunk tables, a
+bounded number of chunks per step. The rule for changes is the one for keys: a chunk that
+the walk has not reached and that was not written since the snapshot began is serialised
+before it is changed, divided, merged or released, and every chunk written meanwhile carries
+the snapshot's number and is left out. The key record of a collection is always written
+before its first part. A loader adds the elements of each part to the collection its key
+record created; if the key record's deadline has passed, the parts are skipped with it.
+Parts carry the key, so a snapshot loads with another number of threads as before.
+
+A server with `--peers` stores no collections (the commands are refused there) and refuses
+a file that holds one.
+
+### Replies of large collections
+
+`HGETALL`, `HKEYS` and `HVALS` build their reply in one piece, on the thread of the shard:
+a hash of a million fields is a reply of tens of megabytes and a stall of that thread in
+proportion, as in Redis. The size is known before (the number and bytes of the elements are
+kept), so the buffer is reserved once, and a reply that would exceed
+`--output-buffer-hard-limit` is answered with an error instead of being built and then
+costing the client its connection. With the limit off there is no check. `HMGET` learns the
+size of its reply only while it builds it, and stops at the limit. A cursor over the chunk table is what `HSCAN` will use.
+
 ## TTL and expiry
 
 *Status: Implemented.*
@@ -1399,7 +1674,7 @@ sequenceDiagram
   W->>S: change to a key in a segment not yet walked
   S->>F: serialise that key first, unless it carries N
   S-->>W: then apply the change, the item now carries N
-  Note over F: blocks queued behind the write in flight, never waited for
+  Note over F: blocks queued behind the write in flight
   Note over F: end marker with counts, fsync, rename
   Note over F: all shards done: manifest written, fsync, rename (the commit)
 ```
@@ -1421,13 +1696,23 @@ sequenceDiagram
   in flight instead of being waited for. The walk only goes on when no block is queued, so
   it advances at the speed of the disk, and in an iteration that served clients it may take
   no more than a fortieth of the time since the snapshot began; an idle thread walks as
-  fast as the disk allows.
+  fast as the disk allows. A step is timed by the wall clock and charged with 5 ms at most,
+  so that a thread that loses its processor in the middle of one is not made to wait forty
+  times as long; and a thread whose walk is not due looks after 10 ms whether it is idle.
 - **Bounded extra memory.** What a snapshot holds is the records waiting for the disk: the
   keys writes copied meanwhile, some 60 bytes per write for small keys, plus about two
-  buffers. Only if a burst of writes makes the queued blocks exceed a 32nd of the store's
-  memory (at least 8 MiB per thread) does the thread wait in place for the disk, so that
-  such a burst is slowed down to the speed of the disk instead of memory growing. Nothing
-  else is served by that thread during that wait.
+  buffers. If a burst of writes makes the queued blocks exceed a 32nd of the store's
+  memory (at least 8 MiB per thread), no thread takes another write from a client until the
+  disk has caught up, so that such a burst is slowed down to the speed of the disk instead
+  of memory growing. A connection is stopped in front of the write like one that does not
+  read its replies: what it was owed is sent, the rest of its input waits in order, and
+  reads and other connections go on. The threads learn of it from one counter they share,
+  which is only read while a snapshot is being taken. What was already on its way between
+  threads, or one command that changes megabytes of keys, can still add to the queue: a
+  thread takes nothing from the others when it is at one and a half times the limit, and at
+  twice the limit it waits in place for the disk, serving nothing meanwhile. Those two
+  leave out the blocks of the walk, at most two at a time: each holds a whole index
+  segment, which with large values is more than the limit, and reads must not wait for it.
 - **No blocking file calls on the event loop.** Creating, writing, syncing, renaming and
   removing files are all io_uring requests on the shard's own ring. Every 8 MiB written, a
   `sync_file_range` request starts the writeback of the file, so that the final fsync does
@@ -1445,10 +1730,13 @@ sequenceDiagram
 
 Known costs: a walk step serialises up to one index segment (about 3,500 keys) in one
 iteration, which delays the requests of that iteration; under load a snapshot takes about
-forty times the CPU time of its walk; and a burst of writes beyond the backlog limit stalls
-the thread as before. Earlier versions serialised a whole index segment ahead of the first
-change to it, and a thread whose 1 MiB buffer was full waited for the disk: on a laptop VM
-at 10 million keys that stopped the server for most of a second or two.
+forty times the CPU time of its walk; and a burst of writes beyond the backlog limit waits
+for the disk. Earlier versions let the thread wait in place at that limit, in the middle of
+an iteration that can hold 16 MiB of requests, so that no client of the thread got a reply
+until the disk had taken what they copied: 10 to 20 seconds on a disk that takes 1 MiB per
+second. Before that they serialised a whole index segment ahead of the first change to it,
+and a thread whose 1 MiB buffer was full waited for the disk: on a laptop VM at 10 million
+keys that stopped the server for most of a second or two.
 
 ## Replication
 
@@ -1581,7 +1869,7 @@ Today the server takes its options from the command line (see
 
 | Feature | Detail | Status |
 |---|---|---|
-| `INFO`, `DBSIZE` | Totals over all shards: server description and uptime, connected clients, clients paused for output, connections closed for output overflow, memory by the engine's own accounting and the memory limit, live and dead bytes and segments of the item log (the dead bytes also by where they are: in closed segments, at the unused ends of closed segments, in open segments), what the log cleaner has done (segments cleaned, items and bytes copied, expired keys dropped), snapshot state (in progress, last result and duration, keys in the last snapshot, waits for the disk), number of keys and of keys with a time limit | Implemented |
+| `INFO`, `DBSIZE` | Totals over all shards: server description and uptime, connected clients, clients paused for output, connections closed for output overflow, memory by the engine's own accounting and the memory limit, live and dead bytes and segments of the item log (the dead bytes also by where they are: in closed segments, at the unused ends of closed segments, in open segments), what the log cleaner has done (segments cleaned, items and bytes copied, expired keys dropped), snapshot state (in progress, last result and duration, keys in the last snapshot, writes held back and waits for the disk), number of keys and of keys with a time limit | Implemented |
 | `INFO`, per core | Operations, connections, share of requests that hop cores, ring depth and ring-full events, log utilisation and cleaner activity, index load factor, expired and swept keys | Planned |
 | Configuration | Threads, port, bind address, snapshot path and schedule, maximum clients; a configuration file; `CONFIG GET` (threads, port, bind address, snapshot directory and output buffer limits are command-line flags today) | Planned |
 | Prometheus endpoint | The same counters over HTTP on a separate port | Future |
@@ -1597,7 +1885,7 @@ Today the server takes its options from the command line (see
 | Reply ordering | Out-of-order or lost replies under pipelining and disconnects | Model-based ordering test over many seeds and thread counts |
 | Bytes per key | The index load factor varies as segments grow and split, so memory per key varies with the number of keys | Segments grow in small steps; the test checks a range of key counts, not a single figure |
 | Sweeper CPU | Reading item headers to find expired keys costs cache misses | Per-segment earliest-deadline summary; budget per tick |
-| Snapshot tail latency | Copy-on-write of a whole segment stalled the write that triggered it, and a thread that filled its snapshot buffer waited for the disk | Measured on a laptop VM at 10M keys under a mixed load ([benchmarks](benchmarks.md#the-cost-of-a-snapshot-under-load)): the snapshot took about 2 s and the server answered 86% to 94% fewer requests in its worst second, with 89 to 458 waits for the disk; memory rose by 0.7%. **Changed since:** a change copies one key, blocks are queued instead of waited for, and the walk is paced to a fortieth of a busy thread ([Snapshot without fork](#snapshot-without-fork)); to be measured again. Open: a write burst beyond the backlog limit still waits for the disk |
+| Snapshot tail latency | Copy-on-write of a whole segment stalled the write that triggered it, and a thread that filled its snapshot buffer waited for the disk | Measured on a laptop VM at 10M keys under a mixed load ([benchmarks](benchmarks.md#the-cost-of-a-snapshot-under-load)): the snapshot took about 2 s and the server answered 86% to 94% fewer requests in its worst second, with 89 to 458 waits for the disk; memory rose by 0.7%. **Changed since:** a change copies one key, blocks are queued instead of waited for, and the walk is paced to a fortieth of a busy thread ([Snapshot without fork](#snapshot-without-fork)); to be measured again. A write burst beyond the backlog limit holds back writes, no longer the thread |
 | Snapshot consistency | A snapshot is exact per shard but not one instant across shards | Accepted for now, in exchange for never pausing all threads |
 | Wake-up policy | **Open.** Threads block by default and can poll first (`--spin-us`). Polling burns CPU while results are outstanding; blocking adds latency | Default for `--spin-us` to be decided with measurements on real hardware |
 | Output backpressure | The hard limit closes a connection at once, even one whose client is reading, when a single reply or a burst of large results from other threads exceeds it | **Open.** Alternatives: no hard limit by default, or closing only after a grace period over the limit |

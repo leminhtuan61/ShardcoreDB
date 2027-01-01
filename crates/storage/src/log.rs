@@ -99,7 +99,7 @@
 mod evict;
 
 use crate::StoreError;
-use crate::item::{self, Item};
+use crate::item;
 
 pub(crate) use evict::{Bytes, Evicts};
 
@@ -200,6 +200,9 @@ struct Segment {
     /// Of those, the bytes of entries with a deadline. Only counted if
     /// nothing else may be evicted ([`Evicts::Volatile`]).
     volatile: u32,
+    /// Of the live bytes, those of collections, which are never evicted.
+    /// Only counted if something else may be.
+    kept: u32,
     /// It was opened to take the entries the cleaner moves. Decides which
     /// of its two queues eviction finds the segment in.
     survivor: bool,
@@ -535,8 +538,11 @@ impl Log {
         survivor.live += size as u32;
         survivor.max_deadline = survivor.max_deadline.max(deadline_ms.unwrap_or(u64::MAX));
         self.live += size;
-        self.volatile_born(Some(id), size, deadline_ms.is_some());
-        Ok(ItemRef((u64::from(id) << self.shift) | at as u64))
+        let copy = ItemRef((u64::from(id) << self.shift) | at as u64);
+        if self.turn.evicts != Evicts::Nothing {
+            self.turn_born(copy);
+        }
+        Ok(copy)
     }
 
     /// The open segment of `target`, with room for `size` more bytes; a new
@@ -602,6 +608,63 @@ impl Log {
         used + bytes + reserve * self.segment_size <= self.max_segments * self.segment_size
     }
 
+    /// Whether items of these sizes can be appended at the head, one after
+    /// the other, within the limit. If not, the size of an item that has
+    /// [room](Self::has_room_for) as soon as these have: of one that the log
+    /// stores if it takes no more than a segment, and otherwise of a large
+    /// one, as large as the segments and blocks it takes. What it leaves out of
+    /// account is what a single [`append`](Self::append) falls back to when
+    /// it finds no segment: the rest of the survivor segment.
+    pub(crate) fn takes(&self, sizes: impl Iterator<Item = usize>) -> Result<(), usize> {
+        let mut left = match self.open[Target::Head as usize] {
+            NONE => 0,
+            head => self.segment_size - self.segments[head as usize].mem.len(),
+        };
+        let (mut bytes, mut sum, mut large) = (0, 0, false);
+        for size in sizes {
+            sum += size;
+            if size > self.max_item {
+                large = true;
+                bytes += size;
+            } else {
+                if size > left {
+                    bytes += self.segment_size;
+                    left = self.segment_size;
+                }
+                left -= size;
+            }
+        }
+        if bytes == 0 || self.has_room(bytes, 1) {
+            Ok(())
+        } else if !large && sum <= self.segment_size {
+            // One new segment holds them all, whatever becomes of the head
+            // until then.
+            Err(sum.min(self.max_item))
+        } else {
+            // A large item leaves a segment for the head as well: should
+            // the head be closed meanwhile, it takes one more.
+            Err(bytes)
+        }
+    }
+
+    /// Does what an append that is refused does for the cleaner, for a
+    /// caller that has asked [`takes`](Self::takes) and not tried. `bytes`
+    /// is what that has answered.
+    #[cold]
+    pub(crate) fn refuse(&mut self, bytes: usize) {
+        self.starved = true;
+        self.turn.wanted = bytes;
+        self.refused();
+        let head = self.open[Target::Head as usize];
+        if head != NONE {
+            let live = self.segments[head as usize].live as usize;
+            if self.segment_size - live >= self.max_item {
+                self.close(head);
+                self.open[Target::Head as usize] = NONE;
+            }
+        }
+    }
+
     fn open_segment(&mut self, target: Target) -> Result<u32, StoreError> {
         // The last segment is reserved for the cleaner: with it, the cleaner
         // can always empty one more segment, which gives the reserve back.
@@ -626,6 +689,7 @@ impl Log {
             mem,
             live: 0,
             volatile: 0,
+            kept: 0,
             survivor: target == Target::Survivor,
             state: State::Open,
             opened: self.opened,
@@ -735,9 +799,7 @@ impl Log {
     pub(crate) fn free(&mut self, item: ItemRef, size: usize) {
         if self.turn.evicts != Evicts::Nothing {
             self.turn.barren = false;
-            let has_deadline = Item::parse(self.bytes(item)).deadline_ms().is_some();
-            let id = (!item.is_large()).then_some((item.0 >> self.shift) as u32);
-            self.volatile_died(id, size, has_deadline);
+            self.turn_died(item);
         }
         if item.is_large() {
             let index = (item.0 & !ItemRef::LARGE) as usize;
@@ -809,15 +871,14 @@ impl Log {
         value: &[u8],
         deadline_ms: Option<u64>,
     ) {
-        if self.turn.evicts == Evicts::Volatile {
-            let old = Item::parse(self.bytes(item));
-            let (size, had_deadline) = (old.size(), old.deadline_ms().is_some());
-            let id = (!item.is_large()).then_some((item.0 >> self.shift) as u32);
-            self.volatile_died(id, size, had_deadline);
-            self.volatile_born(id, size, deadline_ms.is_some());
-            self.turn.barren = false;
+        if self.turn.evicts == Evicts::Nothing {
+            item::write(self.bytes_mut(item), key, value, deadline_ms);
+        } else {
+            self.turn_died(item);
+            item::write(self.bytes_mut(item), key, value, deadline_ms);
+            self.turn_born(item);
+            self.turn.barren &= self.turn.evicts == Evicts::All;
         }
-        item::write(self.bytes_mut(item), key, value, deadline_ms);
         self.note_deadline(item, deadline_ms);
     }
 
@@ -831,6 +892,25 @@ impl Log {
     #[inline]
     pub(crate) fn set_version(&mut self, item: ItemRef, version: u32) {
         item::set_version(self.bytes_mut(item), version);
+    }
+
+    /// Sets the tag of the item at `item`; see [`item::Tag`]. An item is a
+    /// string when it has been written.
+    #[inline]
+    pub(crate) fn set_tag(&mut self, item: ItemRef, tag: item::Tag) {
+        if self.turn.evicts == Evicts::Nothing {
+            item::set_tag(self.bytes_mut(item), tag);
+        } else {
+            self.turn_died(item);
+            item::set_tag(self.bytes_mut(item), tag);
+            self.turn_born(item);
+        }
+    }
+
+    /// Writes `bytes` over a part of the item at `item`, `at` bytes from
+    /// its start.
+    pub(crate) fn patch(&mut self, item: ItemRef, at: usize, bytes: &[u8]) {
+        self.bytes_mut(item)[at..at + bytes.len()].copy_from_slice(bytes);
     }
 
     fn bytes_mut(&mut self, item: ItemRef) -> &mut [u8] {
@@ -1109,6 +1189,12 @@ impl Log {
         }
     }
 
+    /// Bytes the segments and the large items take of the limit. When this
+    /// goes down there is room that was not there before.
+    pub(crate) fn taken(&self) -> usize {
+        self.held * self.segment_size + self.large_bytes
+    }
+
     /// Bytes held by the segments (including the spare one) and the table
     /// that describes them.
     pub(crate) fn segment_bytes(&self) -> usize {
@@ -1161,6 +1247,7 @@ impl Log {
     /// holds: every reference points at the start of a well-formed entry,
     /// no two share one, and every counter equals a recount.
     pub(crate) fn check(&self, refs: &[ItemRef]) {
+        use crate::item::Item;
         use std::collections::HashMap;
 
         // Walk every segment: the entries, dead or alive, follow each other
@@ -1288,7 +1375,7 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::item::item_size;
+    use crate::item::{Item, item_size};
 
     const SEGMENT: usize = 4096;
 

@@ -1623,9 +1623,18 @@ impl<S: ServerStore> Dispatcher<S> {
             | Command::Expireat
             | Command::Pexpireat
             | Command::Persist => {
-                let value = store.peek(key, self.engine.now_ms()).map_or(0, <[u8]>::len);
-                store.set_need(key.len(), value, SetExpiry::Keep)
+                let now_ms = self.engine.now_ms();
+                let value = store.peek(key, now_ms).map_or(0, <[u8]>::len);
+                // A collection has no value to peek at.
+                [SetExpiry::At(u64::MAX), SetExpiry::Never]
+                    .map(|expiry| store.set_expiry_need(key, expiry, now_ms))
+                    .into_iter()
+                    .fold(
+                        store.set_need(key.len(), value, SetExpiry::Keep),
+                        usize::max,
+                    )
             }
+            Command::Collection(command) => command.need(request, store, self.engine.now_ms()),
             _ => {
                 // A counter stores at most the 20 digits of an integer.
                 let value = request.args().skip(2).map(<[u8]>::len).max().unwrap_or(0);

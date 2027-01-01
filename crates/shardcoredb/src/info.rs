@@ -190,6 +190,9 @@ pub struct ServerState {
     last_duration_ms: AtomicU64,
     /// Number of keys in the last snapshot that succeeded.
     last_keys: AtomicU64,
+    /// Records of the snapshot in progress that are no keys but parts of
+    /// large collections, as far as its shards have reported them.
+    saving_parts: AtomicU64,
     /// Connections open, over all threads.
     clients: AtomicU64,
     /// Connections among them that are paused: no requests are taken from
@@ -200,6 +203,12 @@ pub struct ServerState {
     overflow_closed: AtomicU64,
     /// What the server does with commands on keys of several shards.
     multi_key: crate::dispatch::MultiKey,
+    /// Shards whose snapshot has more waiting for the disk than it may: no
+    /// thread takes a write from a client while there is one.
+    shards_behind: AtomicU32,
+    /// How often a connection was held back with a write for that reason,
+    /// since the server started.
+    write_holds: AtomicU64,
     /// How the threads' io_uring instances run their completion work; set
     /// by the threads when they create their rings.
     task_run: OnceLock<&'static str>,
@@ -250,8 +259,11 @@ impl ServerState {
             last_ok: AtomicBool::new(true),
             last_duration_ms: AtomicU64::new(u64::MAX),
             last_keys: AtomicU64::new(0),
+            saving_parts: AtomicU64::new(0),
             clients: AtomicU64::new(0),
             paused_clients: AtomicU64::new(0),
+            shards_behind: AtomicU32::new(0),
+            write_holds: AtomicU64::new(0),
             overflow_closed: AtomicU64::new(0),
             multi_key: crate::dispatch::MultiKey::DEFAULT,
             task_run: OnceLock::new(),
@@ -379,6 +391,28 @@ impl ServerState {
         }
     }
 
+    /// The snapshot of one more shard (`true`), or of one less (`false`),
+    /// has more waiting for the disk than it may.
+    pub fn shard_behind(&self, behind: bool) {
+        if behind {
+            self.shards_behind.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.shards_behind.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `true` while the snapshot of some shard has more waiting for the
+    /// disk than it may.
+    pub fn any_shard_behind(&self) -> bool {
+        self.shards_behind.load(Ordering::Relaxed) > 0
+    }
+
+    /// Counts a connection held back with a write until the disk has
+    /// caught up with a snapshot.
+    pub fn write_held(&self) {
+        self.write_holds.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Counts a connection closed for exceeding the hard limit of the
     /// output buffer.
     pub fn client_overflowed(&self) {
@@ -423,17 +457,26 @@ impl ServerState {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()?;
         self.save_started_ms.store(now_ms, Ordering::SeqCst);
+        self.saving_parts.store(0, Ordering::SeqCst);
         Some(self.generation.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
+    /// A shard has written its part of the snapshot in progress, and `parts`
+    /// of its records are no keys but parts of large collections. Called
+    /// before the shard reports that it is done.
+    pub fn add_snapshot_parts(&self, parts: u64) {
+        self.saving_parts.fetch_add(parts, Ordering::SeqCst);
+    }
+
     /// Records how the snapshot in progress ended. `committed` describes it
-    /// if it succeeded: generation, number of shards, number of keys.
+    /// if it succeeded: generation, number of shards, number of records.
     pub fn end_save(&self, committed: Option<(u64, usize, u64)>, now_ms: u64) {
         let started_ms = self.save_started_ms.load(Ordering::SeqCst);
         self.last_duration_ms
             .store(now_ms.saturating_sub(started_ms), Ordering::SeqCst);
         self.last_ok.store(committed.is_some(), Ordering::SeqCst);
-        if let Some((generation, shards, keys)) = committed {
+        if let Some((generation, shards, records)) = committed {
+            let keys = records.saturating_sub(self.saving_parts.load(Ordering::SeqCst));
             self.committed_generation
                 .store(generation, Ordering::SeqCst);
             self.committed_shards.store(shards as u32, Ordering::SeqCst);
@@ -518,7 +561,8 @@ impl ServerState {
              aof_enabled:0\r\n\
              snapshot_enabled:{}\r\n\
              snapshot_generation:{}\r\n\
-             snapshot_last_keys:{}\r\n",
+             snapshot_last_keys:{}\r\n\
+             snapshot_write_holds:{}\r\n",
             u8::from(saving),
             self.last_save_s(),
             if self.last_ok.load(Ordering::SeqCst) {
@@ -529,6 +573,7 @@ impl ServerState {
             u8::from(self.snapshots),
             self.committed_generation.load(Ordering::SeqCst),
             self.last_keys.load(Ordering::SeqCst),
+            self.write_holds.load(Ordering::Relaxed),
         );
         if let Some(shards) = &self.shard_snapshots {
             let _ = write!(

@@ -1,0 +1,1061 @@
+//! Tests of collections in the engine.
+//!
+//! The model tests run random operations on an [`Engine`] and on the
+//! [`HashMapStore`] model, whose hashes are maps of the standard library:
+//! strings and hashes share the keys, hashes grow over the limits of both
+//! forms and shrink back, and steps of the cleaner and of the sweep and
+//! snapshots at random moments come in between. Whatever the engine answers
+//! must be what the model answers, a snapshot must load as what the model
+//! held when it began, and every sum the engine keeps must equal a recount.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::ControlFlow;
+
+use super::element;
+use super::table::{Limits, Shape, chunk_of};
+use super::*;
+use crate::engine::{Config, Engine};
+use crate::index::IndexConfig;
+use crate::item::{Item, Tag};
+use crate::log::ItemRef;
+use crate::snapshot;
+use crate::snapshot_tests::Rng;
+use crate::{
+    HashMapStore, KeyExpiry, LoadError, SetExpiry, SetOptions, SetOutcome, SnapshotProgress,
+};
+
+/// The keys of a store: a string (`Ok`) or a hash (`Err`), and the deadline.
+pub(crate) type Contents = BTreeMap<Vec<u8>, (Value, Option<u64>)>;
+type Value = Result<Vec<u8>, BTreeMap<Vec<u8>, Vec<u8>>>;
+
+pub(super) const TINY: Config = Config {
+    segment_size: 4096,
+    max_segments: usize::MAX,
+    index: IndexConfig {
+        min_groups: 1,
+        max_groups: 2,
+        max_depth: 6,
+        max_rel_depth: 2,
+    },
+};
+
+/// Limits a few fields reach, with chunks that stay below the largest item
+/// of a [`TINY`] log.
+pub(super) const SMALL: Limits = Limits {
+    packed_bytes: 128,
+    packed_entries: 8,
+    chunk_bytes: 128,
+    chunk_entries: 8,
+};
+
+pub(super) fn engine(config: Config, limits: Limits) -> Engine {
+    let mut engine = Engine::with_config(config);
+    engine.collections.limits = limits;
+    engine.collections.fix_hash();
+    engine
+}
+
+impl Engine {
+    /// The part of `check_invariants` that is about collections. `items`
+    /// are the items of the index.
+    pub(crate) fn check_collections(&self, items: &[ItemRef]) {
+        self.collections.check();
+        let mut linked = HashSet::new();
+        for &item in items {
+            let item = Item::parse(self.log.bytes(item));
+            assert_ne!(item.tag(), Tag::CHUNK, "a chunk is in the index");
+            if item.tag() == Tag::HASH {
+                let count = element::entries(item.value()).count();
+                assert!(count > 0, "an empty hash");
+                let used = element::used(item.value()).len();
+                let limits = self.collections.limits;
+                assert!(
+                    count == 1 || (count <= limits.packed_entries && used <= limits.packed_bytes),
+                    "a packed hash of {count} fields and {used} bytes"
+                );
+                check_distinct(item.value());
+            }
+            if !item.tag().is_split() {
+                continue;
+            }
+            let id = split_id(&item);
+            assert!(linked.insert(id), "two keys hold collection {id}");
+            let collection = self.collections.get(id);
+            assert!(!collection.is_dying());
+            assert_eq!(collection.key_hash, crate::engine::hash_key(item.key()));
+            assert!(collection.len() >= 2);
+            let mut totals = super::table::Totals::default();
+            let mut stored = 0;
+            for number in 0..collection.len() {
+                let chunk = collection.chunk(number).expect("a chunk is missing");
+                let chunk = Item::parse(self.log.bytes(chunk));
+                assert_eq!(chunk.tag(), Tag::CHUNK);
+                assert_eq!(parse_chunk_key(chunk.key()), (id, number));
+                stored += chunk.size();
+                let elements = chunk.value();
+                totals += super::hash::totals_of(&self.collections, elements);
+                for entry in element::entries(elements) {
+                    let hash = self.collections.hash_field(entry.field(elements));
+                    assert_eq!(chunk_of(hash, collection.len()), number);
+                }
+                check_distinct(elements);
+            }
+            assert_eq!(totals, collection.totals);
+            assert_eq!(stored, collection.stored);
+        }
+        for id in 0..self.collections.end() {
+            if let Some(collection) = self.collections.find(id) {
+                assert_eq!(collection.is_dying(), !linked.contains(&id), "{id}");
+            }
+        }
+    }
+
+    /// The number of chunks of the hash `key` holds; 1 if it is packed.
+    fn chunks(&mut self, key: &[u8]) -> usize {
+        match self.split_hash_id(key, 0) {
+            Some(id) => self.collections.get(id).len(),
+            None => 1,
+        }
+    }
+}
+
+fn check_distinct(elements: &[u8]) {
+    let mut seen = HashSet::new();
+    for entry in element::entries(elements) {
+        assert!(seen.insert(entry.field(elements)), "a field is there twice");
+        for part in [entry.field(elements), entry.value(elements)] {
+            // Encoded as it would be now.
+            let mut buffer = ElementBuffer::default();
+            let element = element::decode(part);
+            let mut again = Vec::new();
+            element::encode(&mut again, element.bytes(&mut buffer));
+            assert_eq!(again, part);
+        }
+    }
+}
+
+fn text(element: Element<'_>) -> Vec<u8> {
+    element.bytes(&mut ElementBuffer::default()).to_vec()
+}
+
+/// All fields of a hash; an error if the key holds a string.
+pub(super) fn all(
+    store: &mut impl CollectionStore,
+    key: &[u8],
+    now: u64,
+) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, WrongType> {
+    let mut fields = BTreeMap::new();
+    let mut visit = |field: Element<'_>, value: Element<'_>| {
+        assert!(fields.insert(text(field), text(value)).is_none());
+        ControlFlow::Continue(())
+    };
+    store.hash_each(key, now, &mut visit)?;
+    Ok(fields)
+}
+
+pub(super) fn get(
+    store: &mut impl CollectionStore,
+    key: &[u8],
+    fields: &[&[u8]],
+    now: u64,
+) -> Result<Vec<Option<Vec<u8>>>, WrongType> {
+    let mut values = Vec::new();
+    store.hash_get(key, fields, now, &mut |value| {
+        values.push(value.map(text));
+        ControlFlow::Continue(())
+    })?;
+    Ok(values)
+}
+
+fn hset(store: &mut impl CollectionStore, key: &[u8], field: &[u8], value: &[u8]) -> usize {
+    store.hash_set(key, &[(field, value)], false, 0).unwrap()
+}
+
+/// Checks that `store` holds exactly `expected` at `now`.
+fn assert_holds(store: &mut Engine, expected: &Contents, now: u64, context: &str) {
+    for (key, (value, deadline_ms)) in expected {
+        match value {
+            Ok(value) => assert_eq!(
+                store.get_string(key, now),
+                Ok(Some(&value[..])),
+                "{context}"
+            ),
+            Err(fields) => assert_eq!(all(store, key, now).as_ref(), Ok(fields), "{context}"),
+        }
+        let expiry = deadline_ms.map_or(KeyExpiry::Never, KeyExpiry::At);
+        assert_eq!(store.expiry(key, now), expiry, "{context}");
+    }
+}
+
+/// A snapshot in progress and what it must hold.
+struct Taking {
+    expected: Contents,
+    began_at: u64,
+    stream: Vec<u8>,
+    complete: bool,
+}
+
+impl Taking {
+    fn begin(engine: &mut Engine, model: &HashMapStore, now: u64) -> Self {
+        engine.snapshot_begin(now);
+        Self {
+            expected: model.contents(now),
+            began_at: now,
+            stream: Vec::new(),
+            complete: false,
+        }
+    }
+
+    fn drain(&mut self, engine: &mut Engine) {
+        let mut buffer = Vec::new();
+        engine.snapshot_swap_buffer(&mut buffer);
+        self.stream.extend_from_slice(&buffer);
+    }
+
+    /// Finishes the walk and loads the stream into an engine with other
+    /// limits, which must then hold what the model held.
+    fn finish(mut self, engine: &mut Engine, config: Config, limits: Limits, context: &str) {
+        while !self.complete {
+            self.complete = engine.snapshot_step(64) == SnapshotProgress::Complete;
+        }
+        self.drain(engine);
+        let (records, parts) = (engine.snapshot_records(), engine.snapshot_parts());
+        engine.snapshot_end();
+
+        let entries: Vec<_> = snapshot::entries(&self.stream)
+            .map(|entry| entry.unwrap_or_else(|error| panic!("{context}: {error}")))
+            .collect();
+        assert_eq!(entries.len() as u64, records, "{context}");
+        assert_eq!(
+            entries.iter().filter(|entry| entry.is_part()).count() as u64,
+            parts,
+            "{context}"
+        );
+        let mut keys = HashSet::new();
+        let mut loaded = Engine::with_config(config);
+        loaded.collections.limits = limits;
+        for entry in entries {
+            // The record of a key is there once, and before its parts.
+            assert_eq!(keys.insert(entry.key()), !entry.is_part(), "{context}");
+            loaded.load(entry, self.began_at).unwrap();
+        }
+        loaded.load_end(self.began_at).unwrap();
+        loaded.check_invariants();
+        assert_eq!(keys.len(), self.expected.len(), "{context}");
+        assert_eq!(loaded.len(), self.expected.len(), "{context}");
+        assert_holds(&mut loaded, &self.expected, self.began_at, context);
+    }
+}
+
+/// What a run of the model test came across.
+#[derive(Debug, Default)]
+struct Seen {
+    snapshots: usize,
+    split: usize,
+    packed_again: usize,
+    refused: usize,
+    max_chunks: usize,
+}
+
+/// One random run; see the module documentation. With a limit on the
+/// segments the engine refuses writes at times, and must then be unchanged.
+fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen: &mut Seen) {
+    let mut rng = Rng(seed);
+    let mut engine = engine(config, limits);
+    if seed.is_multiple_of(7) {
+        engine.collections.collide(seed);
+    }
+    if seed.is_multiple_of(5) {
+        engine.set_snapshot_epoch(u16::MAX - 2);
+    }
+    let mut model = HashMapStore::new();
+    let mut now = 1_000u64;
+    let mut taking: Option<Taking> = None;
+    let step_one_in = [1, 3, 20, 400][rng.below(4) as usize];
+    let mut growing = true;
+    const KEYS: u64 = 12;
+
+    for step in 0..ops {
+        let context = format!("seed {seed}, operation {step}");
+        match &mut taking {
+            None => {
+                if rng.one_in(120) {
+                    taking = Some(Taking::begin(&mut engine, &model, now));
+                    seen.snapshots += 1;
+                }
+            }
+            Some(snapshot) => {
+                if !snapshot.complete && rng.one_in(step_one_in) {
+                    let budget = [1, 8, 64, 100_000][rng.below(4) as usize];
+                    snapshot.complete = engine.snapshot_step(budget) == SnapshotProgress::Complete;
+                }
+                if rng.one_in(7) {
+                    snapshot.drain(&mut engine);
+                }
+                if (snapshot.complete && rng.one_in(8)) || rng.one_in(800) {
+                    let other = [SMALL, Limits::default()][rng.below(2) as usize];
+                    let finished = taking.take().unwrap();
+                    finished.finish(&mut engine, config_of(config), other, &context);
+                }
+            }
+        }
+
+        // Runs of growth and of shrinking, so that hashes cross the limits
+        // of their form in both directions.
+        if rng.one_in(300) {
+            growing = !growing;
+        }
+        let key = format!("key{}", rng.below(KEYS)).into_bytes();
+        let key = &key[..];
+        let split = engine.split_hash_id(key, now).is_some();
+        let field = |rng: &mut Rng| match rng.below(fields) {
+            // Integers, short strings, and one longer than a tag can say.
+            id if id % 3 == 0 => (id as i64 - 40).to_string().into_bytes(),
+            id if id % 97 == 1 => vec![id as u8; 230 + id as usize % 40],
+            id => format!("field-{id}").into_bytes(),
+        };
+        let value = |rng: &mut Rng| match rng.below(40) {
+            0..15 => (rng.next() as i64 >> rng.below(64))
+                .to_string()
+                .into_bytes(),
+            38 => vec![7; rng.below(700) as usize],
+            39 => vec![9; rng.below(9_000) as usize],
+            _ => vec![b'v'; rng.below(24) as usize],
+        };
+        let count = match rng.below(12) {
+            0..8 => 1,
+            8..11 => 1 + rng.below(6),
+            _ => rng.below(fields / 2),
+        };
+        let choice = match rng.below(20) {
+            0..12 if growing => 0,
+            0..12 => 1,
+            other => other,
+        };
+        match choice {
+            0 => {
+                let pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..count)
+                    .map(|_| (field(&mut rng), value(&mut rng)))
+                    .collect();
+                let pairs: Vec<(&[u8], &[u8])> =
+                    pairs.iter().map(|(f, v)| (&f[..], &v[..])).collect();
+                let only_new = rng.one_in(6);
+                let answer = write(&mut engine, now, |engine| {
+                    engine.hash_set(key, &pairs, only_new, now)
+                });
+                if answer == Err(StoreError::OutOfMemory.into()) {
+                    assert_ne!(config.max_segments, usize::MAX);
+                    seen.refused += 1;
+                } else {
+                    let expected = model.hash_set(key, &pairs, only_new, now);
+                    assert_eq!(answer, expected, "{context}");
+                }
+            }
+            1 => {
+                let names: Vec<Vec<u8>> = (0..count).map(|_| field(&mut rng)).collect();
+                let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+                assert_eq!(
+                    engine.hash_del(key, &names, now),
+                    model.hash_del(key, &names, now),
+                    "{context}"
+                );
+            }
+            12 => {
+                let names: Vec<Vec<u8>> = (0..count).map(|_| field(&mut rng)).collect();
+                let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+                assert_eq!(
+                    get(&mut engine, key, &names, now),
+                    get(&mut model, key, &names, now),
+                    "{context}"
+                );
+                assert_eq!(
+                    engine.hash_size(key, now),
+                    model.hash_size(key, now),
+                    "{context}"
+                );
+            }
+            13 => {
+                let value = value(&mut rng);
+                let options = SetOptions {
+                    expiry: [SetExpiry::Never, SetExpiry::Keep][rng.below(2) as usize],
+                    ..SetOptions::new()
+                };
+                if rng.one_in(3) {
+                    let answer = write(&mut engine, now, |engine| {
+                        Ok(engine.set(key, &value, options, now)?)
+                    });
+                    match answer {
+                        Ok(SetOutcome::Stored) => {
+                            model.set(key, &value, options, now).unwrap();
+                        }
+                        _ => seen.refused += 1,
+                    }
+                }
+            }
+            14 => {
+                if rng.one_in(3) {
+                    assert_eq!(engine.del(key, now), model.del(key, now), "{context}");
+                }
+            }
+            15 => {
+                let expiry = match rng.below(6) {
+                    0..3 => SetExpiry::Never,
+                    3..5 => SetExpiry::At(now + 20 + rng.below(100)),
+                    _ => SetExpiry::At(now + rng.below(5)),
+                };
+                let answer = write(&mut engine, now, |engine| {
+                    Ok(engine.set_expiry(key, expiry, now)?)
+                });
+                match answer {
+                    Ok(answer) => {
+                        assert_eq!(Ok(answer), model.set_expiry(key, expiry, now), "{context}");
+                    }
+                    Err(_) => seen.refused += 1,
+                }
+            }
+            16 => {
+                engine.sweep([1, 30, 5_000][rng.below(3) as usize], now);
+            }
+            17 | 18 => {
+                engine.clean([1, 64, 600, 100_000][rng.below(4) as usize], now);
+            }
+            _ => {
+                now += rng.below(9);
+                assert_eq!(
+                    engine.key_type(key, now),
+                    model.key_type(key, now),
+                    "{context}"
+                );
+                assert_eq!(
+                    engine.get_string(key, now),
+                    model.get_string(key, now),
+                    "{context}"
+                );
+                assert_eq!(engine.get(key, now), model.get(key, now), "{context}");
+                assert_eq!(engine.expiry(key, now), model.expiry(key, now));
+            }
+        }
+        let chunks = engine.split_hash_id(key, now);
+        let chunks = chunks.map(|id| engine.collections.get(id).len());
+        seen.max_chunks = seen.max_chunks.max(chunks.unwrap_or(1));
+        seen.split += usize::from(!split && chunks.is_some());
+        let is_hash = engine.key_type(key, now) == Some(KeyType::Hash);
+        seen.packed_again += usize::from(split && chunks.is_none() && is_hash);
+        if step % 29 == 0 {
+            engine.check_invariants();
+            assert_holds(&mut engine, &model.contents(now), now, &context);
+        }
+    }
+    if let Some(snapshot) = taking {
+        snapshot.finish(&mut engine, config_of(config), limits, "at the end");
+    }
+    // Everything goes, and nothing stays behind.
+    let keys: Vec<Vec<u8>> = model.contents(now).into_keys().collect();
+    for key in keys {
+        assert!(engine.del(&key, now));
+    }
+    // The first call ends the pass that is under way.
+    for _ in 0..2 {
+        engine.sweep(usize::MAX, now);
+    }
+    engine.clean_to_quiescence(1_000, now);
+    engine.check_invariants();
+    assert_eq!(engine.len(), 0, "seed {seed}");
+    assert_eq!(engine.log_stats().live_bytes, 0, "seed {seed}");
+    assert_eq!(
+        (engine.dying_bytes(), engine.memory_usage().large),
+        (0, engine.log.large_bytes())
+    );
+    assert_eq!(
+        engine.memory_usage().collections,
+        engine.collections.memory_bytes()
+    );
+    assert!(engine.memory_usage().collections < 1_000);
+}
+
+/// A snapshot is loaded without the limit it was taken under.
+fn config_of(config: Config) -> Config {
+    Config {
+        max_segments: usize::MAX,
+        ..config
+    }
+}
+
+/// Runs a write as the server does: again after the cleaner has made room,
+/// until it finds none.
+fn write<T>(
+    engine: &mut Engine,
+    now: u64,
+    mut write: impl FnMut(&mut Engine) -> Result<T, CollectionError>,
+) -> Result<T, CollectionError> {
+    let mut tries = 0;
+    loop {
+        match write(engine) {
+            Err(CollectionError::Store(StoreError::OutOfMemory)) => {
+                engine.log.search_afresh();
+                loop {
+                    if !engine.room_pending(now) {
+                        return Err(StoreError::OutOfMemory.into());
+                    }
+                    if engine.clean(256, now).made_room() {
+                        break;
+                    }
+                }
+                tries += 1;
+                assert!(tries < 1_000, "making room does not come to an end");
+            }
+            result => return result,
+        }
+    }
+}
+
+/// How many times as many random runs as usual: `SCDB_MODEL_RUNS`, for a
+/// longer search in release mode.
+fn more_runs() -> u64 {
+    std::env::var("SCDB_MODEL_RUNS").map_or(1, |factor| factor.parse().unwrap())
+}
+
+#[test]
+fn hashes_behave_like_the_model() {
+    let mut seen = Seen::default();
+    let (seeds, ops) = if cfg!(miri) {
+        (2, 200)
+    } else {
+        (60 * more_runs(), 4_000)
+    };
+    for seed in 0..seeds {
+        let limits = if seed % 3 == 0 {
+            Limits::default()
+        } else {
+            SMALL
+        };
+        // With few fields a hash is around the limits of its form all the
+        // time, with many it gets large.
+        let fields = [400, 60, 400, 24][seed as usize % 4];
+        run(seed, TINY, limits, fields, ops, &mut seen);
+    }
+    if !cfg!(miri) {
+        assert!(seen.snapshots > 200, "{seen:?}");
+        assert!(seen.split > 400 && seen.packed_again > 150, "{seen:?}");
+        assert!(seen.max_chunks > 60, "{seen:?}");
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "many operations")]
+fn hashes_behave_like_the_model_with_large_segments() {
+    let mut seen = Seen::default();
+    for seed in 10_000..10_000 + 4 * more_runs() {
+        run(
+            seed,
+            Config::default(),
+            Limits::default(),
+            6_000,
+            6_000,
+            &mut seen,
+        );
+    }
+    assert!(seen.max_chunks > 40 && seen.snapshots > 8, "{seen:?}");
+}
+
+/// Under a limit that is reached all the time: a write is refused as a
+/// whole, removing fields never is.
+#[test]
+#[cfg_attr(miri, ignore = "many operations")]
+fn hashes_behave_like_the_model_when_memory_is_short() {
+    let mut seen = Seen::default();
+    for seed in 20_000..20_000 + 40 * more_runs() {
+        let config = Config {
+            max_segments: 6 + (seed % 5) as usize,
+            ..TINY
+        };
+        run(seed, config, SMALL, 400, 4_000, &mut seen);
+    }
+    assert!(seen.refused > 400 && seen.split > 120, "{seen:?}");
+}
+
+#[test]
+fn a_hash_changes_its_form_at_the_limits() {
+    let mut engine = Engine::new();
+    // 64 fields are packed, one more is not.
+    for i in 0..64 {
+        assert_eq!(hset(&mut engine, b"h", format!("{i}").as_bytes(), b"1"), 1);
+    }
+    assert_eq!(engine.split_hash_id(b"h", 0), None);
+    hset(&mut engine, b"h", b"0", b"2");
+    assert_eq!(engine.split_hash_id(b"h", 0), None);
+    hset(&mut engine, b"h", b"64", b"1");
+    assert_eq!(engine.chunks(b"h"), 2);
+    engine.check_invariants();
+    // Back at less than 3/8 of two chunks.
+    for i in 0..18 {
+        assert!(engine.split_hash_id(b"h", 0).is_some(), "{i}");
+        let field = format!("{i}");
+        assert_eq!(engine.hash_del(b"h", &[field.as_bytes()], 0), Ok(1));
+    }
+    assert_eq!(engine.split_hash_id(b"h", 0), None);
+    assert_eq!(engine.hash_size(b"h", 0).unwrap().fields, 47);
+
+    // By size: 1024 bytes of elements, tags included.
+    hset(&mut engine, b"s", b"a", &[b'v'; 509]);
+    hset(&mut engine, b"s", b"b", &[b'v'; 507]);
+    let bytes = 2 + 3 + 509 + 2 + 3 + 507;
+    assert_eq!(bytes, 1026);
+    assert!(engine.split_hash_id(b"s", 0).is_some());
+    hset(&mut engine, b"t", b"a", &[b'v'; 509]);
+    hset(&mut engine, b"t", b"b", &[b'v'; 505]);
+    assert_eq!(engine.split_hash_id(b"t", 0), None);
+    // A single field stays packed whatever its size.
+    hset(&mut engine, b"u", b"a", &[b'v'; 100_000]);
+    assert_eq!(engine.split_hash_id(b"u", 0), None);
+    engine.check_invariants();
+}
+
+#[test]
+fn values_of_the_same_size_are_changed_in_place() {
+    let mut engine = Engine::new();
+    for i in 0..1_000 {
+        hset(&mut engine, b"h", format!("field:{i}").as_bytes(), b"100");
+        hset(
+            &mut engine,
+            b"p",
+            format!("field:{}", i % 20).as_bytes(),
+            b"100",
+        );
+    }
+    let dead = engine.log_stats().dead_bytes;
+    for i in 0..1_000 {
+        hset(&mut engine, b"h", format!("field:{i}").as_bytes(), b"127");
+        hset(
+            &mut engine,
+            b"p",
+            format!("field:{}", i % 20).as_bytes(),
+            b"-9",
+        );
+    }
+    assert_eq!(engine.log_stats().dead_bytes, dead);
+    let size = engine.hash_size(b"h", 0).unwrap();
+    assert_eq!((size.fields, size.value_bytes), (1_000, 3_000));
+    assert_eq!(engine.hash_size(b"p", 0).unwrap().value_bytes, 40);
+    engine.check_invariants();
+}
+
+/// One command with many fields: the work is that of one pass over them,
+/// and the hash has the form it would have had field by field.
+#[test]
+fn many_fields_at_once() {
+    let n = if cfg!(miri) { 300 } else { 50_000 };
+    let names: Vec<Vec<u8>> = (0..n).map(|i| format!("f{i}").into_bytes()).collect();
+    let pairs: Vec<(&[u8], &[u8])> = names
+        .iter()
+        .map(|name| (&name[..], &b"value"[..]))
+        .collect();
+    let mut engine = Engine::new();
+    assert_eq!(engine.hash_set(b"new", &pairs, false, 0), Ok(n));
+    hset(&mut engine, b"packed", b"x", b"y");
+    assert_eq!(engine.hash_set(b"packed", &pairs, false, 0), Ok(n));
+    let few: Vec<_> = pairs[..100].to_vec();
+    assert_eq!(engine.hash_set(b"split", &few, false, 0), Ok(100));
+    assert_eq!(engine.hash_set(b"split", &pairs, false, 0), Ok(n - 100));
+    engine.check_invariants();
+    for key in [&b"new"[..], b"packed", b"split"] {
+        let id = engine.split_hash_id(key, 0).unwrap();
+        let collection = engine.collections.get(id);
+        let shape = engine
+            .collections
+            .limits
+            .shape(&collection.totals, collection.len());
+        assert_eq!(shape, Shape::Fits);
+    }
+    // The same field over and over does not leave chunks for each time.
+    let same: Vec<(&[u8], &[u8])> = (0..n).map(|_| (&b"same"[..], &b"value"[..])).collect();
+    let mut long = few.clone();
+    long.extend(&same);
+    assert_eq!(engine.hash_set(b"same", &long, false, 0), Ok(101));
+    assert!(engine.chunks(b"same") <= 4);
+    assert_eq!(engine.hash_set(b"split", &same, false, 0), Ok(1));
+    engine.check_invariants();
+    // All of them removed at once.
+    let fields: Vec<&[u8]> = pairs.iter().map(|(field, _)| *field).collect();
+    assert_eq!(engine.hash_del(b"new", &fields, 0), Ok(n));
+    assert_eq!(engine.key_type(b"new", 0), None);
+    assert_eq!(engine.hash_del(b"packed", &fields, 0), Ok(n));
+    assert_eq!(engine.split_hash_id(b"packed", 0), None);
+    engine.check_invariants();
+}
+
+/// A command that does not fit is refused before anything of it is stored,
+/// for a new hash, a packed one and a split one, and it leaves no garbage.
+#[test]
+fn a_refused_write_changes_nothing() {
+    let config = Config {
+        max_segments: 8,
+        ..TINY
+    };
+    let names: Vec<Vec<u8>> = (0..600).map(|i| format!("g{i}").into_bytes()).collect();
+    let too_many: Vec<(&[u8], &[u8])> = names
+        .iter()
+        .map(|name| (&name[..], &[b'v'; 40][..]))
+        .collect();
+    for before in [0usize, 5, 60] {
+        let mut engine = engine(config, SMALL);
+        let mut model = HashMapStore::new();
+        for i in 0..before {
+            let field = format!("f{i}");
+            hset(&mut engine, b"h", field.as_bytes(), b"old");
+            hset(&mut model, b"h", field.as_bytes(), b"old");
+        }
+        let live = engine.log_stats().live_bytes;
+        for _ in 0..3 {
+            let answer = write(&mut engine, 0, |engine| {
+                engine.hash_set(b"h", &too_many, false, 0)
+            });
+            assert_eq!(answer, Err(StoreError::OutOfMemory.into()));
+            assert_holds(&mut engine, &model.contents(0), 0, "refused");
+            assert_eq!(engine.len(), usize::from(before > 0));
+            engine.check_invariants();
+        }
+        if before < 60 {
+            // (A split hash may have been given more chunks.)
+            engine.clean_to_quiescence(1_000, 0);
+            assert_eq!(engine.log_stats().live_bytes, live);
+        }
+        // Less than that still fits.
+        let some = &too_many[..100];
+        let answer = write(&mut engine, 0, |engine| {
+            engine.hash_set(b"h", some, false, 0)
+        });
+        assert_eq!(answer, Ok(100));
+        engine.check_invariants();
+    }
+}
+
+/// What [`Engine::hash_set_need`] is for: writes accepted together because
+/// their needs are free are all stored, whatever the hashes look like and
+/// however full the log is, and take no more than that.
+#[test]
+fn writes_whose_need_is_free_are_stored() {
+    let (mut accepted, mut refused, mut grown, mut tight) = (0, 0, 0, 0);
+    let seeds = if cfg!(miri) { 2 } else { 24 * more_runs() };
+    for seed in 0..seeds {
+        let mut rng = Rng(seed);
+        let config = Config {
+            max_segments: 12 + 4 * (seed % 4) as usize,
+            ..TINY
+        };
+        let limits = if seed % 3 == 0 {
+            Limits::default()
+        } else {
+            SMALL
+        };
+        let mut engine = engine(config, limits);
+        let mut model = HashMapStore::new();
+        let fields = [6, 40, 200, 1_000][rng.below(4) as usize];
+        for round in 0..if cfg!(miri) { 20 } else { 300 } {
+            let context = format!("seed {seed}, round {round}");
+            // A batch of writes, accepted against what is free now.
+            let free = engine.free_bytes();
+            let mut left = free;
+            let mut needs: HashMap<Vec<u8>, usize> = HashMap::new();
+            let mut batch = Vec::new();
+            for _ in 0..1 + rng.below(4) {
+                let key = format!("key:{}", rng.below(4)).into_bytes();
+                let count = [1, 1, 1, 3, 12, 60][rng.below(6) as usize];
+                let pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..count)
+                    .map(|_| {
+                        let field = format!("f{}", rng.below(fields)).into_bytes();
+                        let len = match rng.below(40) {
+                            0 => 300 + rng.below(1_500),
+                            1..10 => 0,
+                            _ => rng.below(30),
+                        };
+                        (field, vec![b'a' + rng.below(26) as u8; len as usize])
+                    })
+                    .collect();
+                let borrowed: Vec<(&[u8], &[u8])> =
+                    pairs.iter().map(|(f, v)| (&f[..], &v[..])).collect();
+                let own = engine.hash_set_need(&key, &borrowed, 0);
+                let earlier = needs.entry(key.clone()).or_default();
+                if own + *earlier <= left {
+                    left -= own + *earlier;
+                    *earlier += own;
+                    batch.push((key, pairs));
+                    accepted += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+            for (key, pairs) in &batch {
+                let pairs: Vec<(&[u8], &[u8])> =
+                    pairs.iter().map(|(f, v)| (&f[..], &v[..])).collect();
+                let answer = write(&mut engine, 0, |engine| {
+                    engine.hash_set(key, &pairs, false, 0)
+                });
+                assert_eq!(answer, model.hash_set(key, &pairs, false, 0), "{context}");
+            }
+            engine.check_invariants();
+            // Chunks given up are released by the cleaner.
+            engine.clean_to_quiescence(1_000, 0);
+            let taken = free.saturating_sub(engine.free_bytes());
+            assert!(
+                taken <= free - left,
+                "{context}: {taken} of {}",
+                free - left
+            );
+            grown += usize::from(taken > 0);
+            tight += usize::from(taken > 0 && 3 * taken > free - left);
+
+            // Now and then something goes, so that there is garbage.
+            if rng.one_in(3) {
+                let key = format!("key:{}", rng.below(4)).into_bytes();
+                let names: Vec<Vec<u8>> = (0..rng.below(fields / 2 + 1))
+                    .map(|_| format!("f{}", rng.below(fields)).into_bytes())
+                    .collect();
+                let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+                if rng.one_in(8) {
+                    assert_eq!(engine.del(&key, 0), model.del(&key, 0));
+                } else {
+                    assert_eq!(
+                        engine.hash_del(&key, &names, 0),
+                        model.hash_del(&key, &names, 0)
+                    );
+                }
+            }
+        }
+        assert_holds(&mut engine, &model.contents(0), 0, "the end");
+    }
+    println!("{accepted} accepted, {refused} refused, {grown} grown, {tight} tight");
+    if !cfg!(miri) {
+        assert!(accepted > 10_000 && refused > 200 && tight > 100);
+    }
+}
+
+/// With the log full to the last byte and nothing to clean, fields can
+/// still be removed, until nothing is left.
+#[test]
+fn removing_fields_needs_no_memory() {
+    for fields in [6, 300] {
+        let config = Config {
+            max_segments: 8,
+            ..TINY
+        };
+        let mut engine = engine(config, SMALL);
+        for i in 0..fields {
+            hset(&mut engine, b"h", format!("f{i}").as_bytes(), b"0123456789");
+        }
+        let mut next = 0u32;
+        loop {
+            let key = next.to_le_bytes();
+            let answer = write(&mut engine, 0, |engine| {
+                Ok(engine.set(&key, b"filler", SetOptions::new(), 0)?)
+            });
+            if answer.is_err() {
+                break;
+            }
+            next += 1;
+        }
+        for i in 0..fields {
+            let field = format!("f{i}");
+            assert_eq!(engine.hash_del(b"h", &[field.as_bytes()], 0), Ok(1), "{i}");
+            assert_eq!(engine.hash_size(b"h", 0).unwrap().fields, fields - i - 1);
+            engine.check_invariants();
+        }
+        assert_eq!(engine.key_type(b"h", 0), None);
+    }
+}
+
+/// A client cannot bring its fields into one chunk by choosing them: the
+/// hash that decides is keyed. Fields that all collide under a hash without
+/// a key (here the one of the index) spread like any others.
+#[test]
+#[cfg_attr(miri, ignore = "looks for collisions")]
+fn chosen_fields_do_not_share_a_chunk() {
+    let mut engine = Engine::new();
+    let mut fields = Vec::new();
+    let mut i = 0u64;
+    while fields.len() < 4_000 {
+        let field = format!("{i:x}-").into_bytes();
+        if crate::engine::hash_key(&field) % 256 == 0 {
+            fields.push(field);
+        }
+        i += 1;
+    }
+    for field in &fields {
+        hset(&mut engine, b"h", field, b"0123456789");
+    }
+    let id = engine.split_hash_id(b"h", 0).unwrap();
+    let collection = engine.collections.get(id);
+    assert!(collection.len() > 60);
+    let longest = (0..collection.len())
+        .map(|chunk| {
+            let item = Item::parse(engine.log.bytes(collection.chunk(chunk).unwrap()));
+            element::entries(item.value()).count()
+        })
+        .max()
+        .unwrap();
+    // A chunk not divided yet has up to twice the average, about 48.
+    assert!(longest < 200, "{longest} fields in one chunk");
+}
+
+/// If fields do collide, all of them are in one chunk, however many chunks
+/// there are. Everything stays correct and the steps stay bounded; what it
+/// costs is that a change writes all of them anew.
+#[test]
+fn fields_that_collide_share_a_chunk() {
+    let n = if cfg!(miri) { 80 } else { 2_000 };
+    let mut engine = engine(Config::default(), Limits::default());
+    engine.collections.collide(0x5555_5555_5555_5555);
+    let mut model = HashMapStore::new();
+    for i in 0..n {
+        let field = format!("field-{i}");
+        let before = engine.chunks(b"h");
+        assert_eq!(hset(&mut engine, b"h", field.as_bytes(), b"value"), 1);
+        assert!(engine.chunks(b"h") <= before + 2);
+        hset(&mut model, b"h", field.as_bytes(), b"value");
+    }
+    engine.check_invariants();
+    assert_holds(&mut engine, &model.contents(0), 0, "collisions");
+    // Over the largest item of the log it is a block of its own, which the
+    // cleaner never has to copy.
+    if !cfg!(miri) {
+        assert!(engine.memory_usage().large > n * 12);
+    }
+    for i in 0..n {
+        let field = format!("field-{i}");
+        let before = engine.chunks(b"h");
+        assert_eq!(engine.hash_del(b"h", &[field.as_bytes()], 0), Ok(1));
+        assert!(engine.chunks(b"h") + 2 >= before);
+    }
+    engine.check_invariants();
+    assert_eq!(engine.len(), 0);
+}
+
+/// Removing a large hash is done at once; its items are released by the
+/// cleaner, a bounded number per step.
+#[test]
+fn a_removed_hash_is_released_in_steps() {
+    let n = if cfg!(miri) { 300 } else { 20_000 };
+    for how in 0..3 {
+        let mut engine = Engine::new();
+        for i in 0..n {
+            hset(
+                &mut engine,
+                b"h",
+                format!("field-{i}").as_bytes(),
+                b"0123456789",
+            );
+        }
+        let chunks = engine.chunks(b"h");
+        let live = engine.log_stats().live_bytes;
+        match how {
+            0 => assert!(engine.del(b"h", 0)),
+            1 => {
+                engine.set(b"h", b"v", SetOptions::new(), 0).unwrap();
+            }
+            _ => {
+                engine.set_expiry(b"h", SetExpiry::At(5), 0).unwrap();
+                assert_eq!(engine.key_type(b"h", 6), None);
+            }
+        }
+        assert!(engine.dying_bytes() > 0 && engine.clean_pending());
+        assert!(engine.log_stats().live_bytes + 100 > live);
+        engine.check_invariants();
+        let mut steps = 0;
+        while engine.dying_bytes() > 0 {
+            let before = engine.log_stats().live_bytes;
+            engine.clean(1_024, 6);
+            // 16 entries' worth of budget.
+            assert!(before - engine.log_stats().live_bytes < 16 * 5_000);
+            steps += 1;
+        }
+        assert!(steps >= chunks / 16, "{steps} steps for {chunks} chunks");
+        engine.clean(1_024, 6);
+        engine.check_invariants();
+        assert!(engine.log_stats().live_bytes < 100);
+    }
+}
+
+/// The record of a hash and the table of its chunks are small next to the
+/// chunks, and a small hash has neither.
+#[test]
+#[cfg_attr(miri, ignore = "many fields")]
+fn the_memory_outside_the_log_is_small() {
+    let mut engine = Engine::new();
+    for i in 0..1_000 {
+        hset(&mut engine, format!("h{i}").as_bytes(), b"f", b"v");
+    }
+    assert_eq!(engine.memory_usage().collections, 0);
+    for i in 0..100_000 {
+        hset(
+            &mut engine,
+            b"h",
+            format!("field-{i}").as_bytes(),
+            b"0123456789",
+        );
+    }
+    let outside = engine.memory_usage().collections;
+    let id = engine.split_hash_id(b"h", 0).unwrap();
+    let stored = engine.collections.get(id).stored;
+    assert!(outside * 60 < stored, "{outside} bytes next to {stored}");
+}
+
+#[test]
+fn a_reader_stops_when_it_is_told_to() {
+    for n in [10, 500] {
+        let mut engine = Engine::new();
+        for i in 0..n {
+            hset(&mut engine, b"h", format!("{i}").as_bytes(), b"v");
+        }
+        let mut left = 7;
+        engine
+            .hash_each(b"h", 0, &mut |_, _| {
+                left -= 1;
+                if left == 0 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap();
+        assert_eq!(left, 0);
+        let mut calls = 0;
+        engine
+            .hash_get(b"h", &[b"1", b"2", b"3"], 0, &mut |_| {
+                calls += 1;
+                ControlFlow::Break(())
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+    }
+}
+
+#[test]
+fn a_hash_that_is_not_complete_is_noticed() {
+    let mut engine = Engine::new();
+    for i in 0..500 {
+        hset(&mut engine, b"h", format!("{i}").as_bytes(), b"v");
+    }
+    engine.snapshot_begin(0);
+    while engine.snapshot_step(64) != SnapshotProgress::Complete {}
+    let mut stream = Vec::new();
+    engine.snapshot_swap_buffer(&mut stream);
+    let entries: Vec<_> = snapshot::entries(&stream).map(Result::unwrap).collect();
+    assert!(entries.len() > 3);
+    let load = |entries: &[snapshot::Entry<'_>]| -> Result<usize, LoadError> {
+        let mut engine = Engine::new();
+        for entry in entries {
+            engine.load(*entry, 0).unwrap();
+        }
+        engine.load_end(0)?;
+        engine.check_invariants();
+        Ok(engine.hash_size(b"h", 0).unwrap().fields)
+    };
+    assert_eq!(load(&entries), Ok(500));
+    for missing in 1..entries.len() {
+        let mut some = entries.clone();
+        some.remove(missing);
+        assert_eq!(load(&some), Err(LoadError::WrongCount));
+    }
+    // Without the record of the key, as if it had expired: nothing.
+    assert_eq!(load(&entries[1..]), Ok(0));
+}

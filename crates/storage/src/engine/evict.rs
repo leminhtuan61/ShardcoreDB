@@ -22,7 +22,8 @@
 //!
 //! # What is a use
 //!
-//! A read of the value ([`ShardStore::get`](crate::ShardStore::get)), and
+//! A read of the value ([`ShardStore::get`](crate::ShardStore::get),
+//! [`get_string`](crate::CollectionStore::get_string)), and
 //! every write that finds the key: a new value, a new deadline, and a `set`
 //! whose condition does not hold because the key exists. A key that is new
 //! starts without the mark. [`expiry`](crate::ShardStore::expiry) (`TTL`,
@@ -48,12 +49,17 @@
 //! the room, the keys an unfinished batch has written
 //! ([`Engine::begin_batch`]), and with [`EvictionPolicy::VolatileClock`]
 //! every key without a deadline.
+//!
+//! Nor is a collection (a hash), whatever its form: a large one is many
+//! entries, and one of them must not go without the others. The walk copies
+//! them all, and the log counts their bytes, so that it does not look for
+//! room where there are only collections.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::{CLEAN_ENTRY_COST, CleanStep, Engine, hash_key};
-use crate::item::Item;
+use crate::item::{Item, Tag};
 use crate::log::{Bytes, DEFAULT_SEGMENT_SIZE, Evicts, ItemRef, MAX_ITEM};
 use crate::{SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, is_expired};
 
@@ -328,12 +334,18 @@ impl Engine {
         self.eviction.on
     }
 
+    /// The policy given with [`set_eviction`](Self::set_eviction).
+    #[cfg(test)]
+    pub(crate) fn eviction_policy(&self) -> EvictionPolicy {
+        self.eviction.policy
+    }
+
     /// What eviction has done since the engine was created.
     pub fn eviction_stats(&self) -> EvictionStats {
         self.eviction.stats
     }
 
-    /// Bytes of the items that eviction may remove: all of them, or those
+    /// Bytes of the items that eviction may remove: all strings, or those
     /// with a deadline, or none, as the policy says. Items that are held are
     /// included. [`free_bytes`](Engine::free_bytes) does not count them: it
     /// is what is free without removing a key.
@@ -458,10 +470,11 @@ impl Engine {
 
     // ---- The part of the writes and reads ----
 
-    /// Called at the start of a `set` on an engine that evicts, before the
-    /// key is looked up: the walk can move or remove any other item.
+    /// Called at the start of a `set`, or of a write to a collection, on an
+    /// engine that evicts, before the key is looked up: the walk can move or
+    /// remove any other item.
     #[inline(never)]
-    pub(super) fn before_set(
+    pub(crate) fn before_set(
         &mut self,
         hash: u64,
         key: usize,
@@ -514,7 +527,7 @@ impl Engine {
 
     /// Notes a use of the item at `item_ref`.
     #[inline]
-    pub(super) fn note_use(&mut self, item_ref: ItemRef) {
+    pub(crate) fn note_use(&mut self, item_ref: ItemRef) {
         if self.eviction.on {
             self.log.note_use(item_ref);
         }
@@ -529,7 +542,11 @@ impl Engine {
     /// short of room, it evicts instead of cleaning segments for the last
     /// of their garbage.
     pub(super) fn clean_evicting(&mut self, budget: usize, now_ms: u64) -> CleanStep {
-        self.walk_ahead(budget.max(1), now_ms, true)
+        let mut left = budget.max(1);
+        let released = self.release_dying(&mut left);
+        let mut step = self.walk_ahead(left, now_ms, true);
+        step.released_bytes += released;
+        step
     }
 
     /// Walks about `left` bytes ahead of the writes. With `sweeping` it also
@@ -558,12 +575,17 @@ impl Engine {
             if !self.log.short_of_room() || self.log.is_barren() {
                 break;
             }
+            if self.collections.next_dying().is_some() {
+                // What a removed collection takes up goes first.
+                step.released_bytes += self.release_dying(&mut left);
+                continue;
+            }
             if !self.find_victim(&mut left, now_ms, Walk::Evict, u64::MAX, &mut step) {
                 self.log.set_barren();
                 break;
             }
         }
-        step.pending = self.log.pending();
+        step.pending = self.clean_pending();
         self.count(&step);
         step
     }
@@ -588,7 +610,8 @@ impl Engine {
     /// as many segments, or large items, as it needs, and up to 16 more. With
     /// [`EvictionPolicy::VolatileClock`] what a segment gives is what its
     /// items with a deadline take up, and a write walks as many segments as
-    /// it takes to add up to one, but not more than 256 MiB. A large item
+    /// it takes to add up to one, but not more than 256 MiB. The same goes
+    /// for strings between collections, which stay. A large item
     /// that is expected to take more than that beyond its own size is
     /// refused.
     ///
@@ -605,6 +628,9 @@ impl Engine {
     /// - if the limit has room for the item. Then it was the allocator that
     ///   refused it, and evicting keys for it would have no end.
     ///
+    /// What a collection that has been removed still takes up is released
+    /// before anything is evicted.
+    ///
     /// Otherwise it comes after everything has been looked at once without
     /// sparing anything, or the most a write may look at. It always comes:
     /// held keys do not make this go round in circles.
@@ -615,6 +641,16 @@ impl Engine {
         let size = self.log.wanted();
         if self.log.has_room_for(size) {
             return Room::Full;
+        }
+        if self.collections.next_dying().is_some() {
+            // What a removed collection takes up is on its way back: that
+            // comes before anything that is still in use.
+            self.release_dying(&mut { EVICT_STEP });
+            return if self.log.has_room_for(size) {
+                Room::Made
+            } else {
+                Room::Working
+            };
         }
         if !demand.begun {
             demand.begun = true;
@@ -668,6 +704,14 @@ impl Engine {
         }
         if !self.eviction.on {
             return Room::Full;
+        }
+        if self.collections.next_dying().is_some() {
+            self.release_dying(&mut { EVICT_STEP });
+            return if self.log.free_bytes() >= bytes {
+                Room::Made
+            } else {
+                Room::Working
+            };
         }
         if !demand.begun {
             demand.begun = true;
@@ -898,6 +942,17 @@ impl Engine {
             next += 1;
             let item = Item::parse(self.log.bytes(entry));
             let size = item.size();
+            if item.tag() == Tag::CHUNK {
+                // No key of the index: its collection says whether it lives.
+                if !self.clean_chunk(entry, step) {
+                    self.log.stall();
+                    self.log.set_barren();
+                    return false;
+                }
+                self.log.victim_advance(size);
+                *left = left.saturating_sub(size.max(CLEAN_ENTRY_COST));
+                continue;
+            }
             let deadline_ms = item.deadline_ms();
             let mut fate = self.fate(&item, hash);
             // The entry is live if the index points at it, and only then.
@@ -948,13 +1003,14 @@ impl Engine {
 
     /// What the walk does with `item`, if it is live and has not expired.
     ///
-    /// This is the one place that decides about an entry of the log. An
-    /// entry that is only a part of what a key holds would be decided about
-    /// here as well: by the mark, the deadline and the holds of its key.
+    /// This is the one place that decides about a key. Collections stay: to
+    /// evict one, its bytes would have to be known here and count as freed
+    /// before its chunks are.
     #[inline]
     fn fate(&self, item: &Item<'_>, hash: u64) -> Fate {
         let eviction = &self.eviction;
         if eviction.walk == Walk::Clean
+            || item.tag() != Tag::STRING
             || (eviction.policy == EvictionPolicy::VolatileClock && item.deadline_ms().is_none())
             || eviction.is_held(hash)
         {
@@ -985,6 +1041,10 @@ impl Engine {
         self.eviction.credit = self.eviction.credit.saturating_sub(item.size());
         self.eviction.passed += item.size();
         self.eviction.walk = walk;
+        if item.tag() == Tag::CHUNK {
+            // No key of the index, and not evicted.
+            return;
+        }
         let expired = item.deadline_ms().is_some_and(|d| is_expired(d, now_ms));
         let fate = self.fate(&item, hash);
         if fate == Fate::Spare && !expired {
@@ -1045,8 +1105,9 @@ impl Engine {
             hash_key(Item::parse(log.bytes(item)).key()) == hash
         })?;
         let item = Item::parse(log.bytes(self.index.item(pos)));
-        let evictable =
-            self.eviction.policy != EvictionPolicy::VolatileClock || item.deadline_ms().is_some();
+        let evictable = item.tag() == Tag::STRING
+            && (self.eviction.policy != EvictionPolicy::VolatileClock
+                || item.deadline_ms().is_some());
         Some((item.size(), evictable))
     }
 
@@ -1139,6 +1200,11 @@ impl Engine {
     /// What [`free_bytes`](Engine::free_bytes) can be made at most.
     pub(crate) fn log_free_bytes_at_most(&self) -> usize {
         self.log.free_bytes_at_most()
+    }
+
+    /// Bytes the log takes of the limit.
+    pub(crate) fn log_taken(&self) -> usize {
+        self.log.taken()
     }
 
     /// Bytes of the table of held keys and the list of the batch.
