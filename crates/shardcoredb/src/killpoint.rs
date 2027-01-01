@@ -17,6 +17,11 @@
 //! runs either. Without the variable this does nothing; the variable is
 //! read once.
 //!
+//! With `SHARDCOREDB_STOP_AT` in its place the server stands still there
+//! (`SIGSTOP`), for a test that has to wait for something before it ends
+//! the server: what the server has sent by then arrives. It goes on if it
+//! is told to (`SIGCONT`).
+//!
 //! The places are named `<what>-<operation>`:
 //!
 //! * `snapshot-create`, `snapshot-write`, `snapshot-sync`, `snapshot-rename`,
@@ -56,15 +61,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Armed {
     place: String,
-    /// How many more times the place is reached before the process ends.
+    /// How many more times the place is reached before the signal is sent.
     left: AtomicU64,
+    /// `SIGKILL` or `SIGSTOP`.
+    signal: libc::c_int,
 }
 
 fn armed_at() -> Option<&'static Armed> {
     static ARMED: OnceLock<Option<Armed>> = OnceLock::new();
     ARMED
         .get_or_init(|| {
-            let value = std::env::var("SHARDCOREDB_KILL_AT").ok()?;
+            let (value, signal) = match std::env::var("SHARDCOREDB_KILL_AT") {
+                Ok(value) => (value, libc::SIGKILL),
+                Err(_) => (std::env::var("SHARDCOREDB_STOP_AT").ok()?, libc::SIGSTOP),
+            };
             let (place, times) = match value.split_once(':') {
                 Some((place, times)) => (place, times.parse().ok()?),
                 None => (value.as_str(), 1),
@@ -72,6 +82,7 @@ fn armed_at() -> Option<&'static Armed> {
             Some(Armed {
                 place: place.to_owned(),
                 left: AtomicU64::new(times),
+                signal,
             })
         })
         .as_ref()
@@ -83,7 +94,8 @@ pub(crate) fn armed() -> bool {
     armed_at().is_some()
 }
 
-/// The server is at `place`. Does not return if this is where it ends.
+/// The server is at `place`. Does not return if this is where it ends, and
+/// returns late if it is where it stands still.
 pub(crate) fn reached(place: &str) {
     let Some(armed) = armed_at() else {
         return;
@@ -92,7 +104,10 @@ pub(crate) fn reached(place: &str) {
         // SAFETY: no pointers; the signal goes to this process, which does
         // not handle it.
         unsafe {
-            libc::kill(libc::getpid(), libc::SIGKILL);
+            libc::kill(libc::getpid(), armed.signal);
+        }
+        if armed.signal == libc::SIGSTOP {
+            return;
         }
         // The signal ends the process before or shortly after `kill`
         // returns; nothing of it may run on.
