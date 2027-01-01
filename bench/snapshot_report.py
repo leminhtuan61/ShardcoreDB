@@ -22,6 +22,12 @@ sample interval. Three windows are compared:
 * during: the seconds from that one to the one in which the snapshot ended;
 * after: the 30 seconds after that.
 
+The longest wait is memtier's highest latency of a single request: in the
+window before, and during the snapshot with the second after it, in which a
+wait that began during the snapshot can end. At pipeline 1 a connection always
+waits for exactly one reply, so this is the longest time in which one of the
+clients got nothing.
+
 Throughput is the mean of the per-second counts of a window. Latency is the
 median of the per-second p99 values before and after, and the highest
 per-second p99 during. Memory is the median of the samples before and after,
@@ -43,6 +49,9 @@ import sys
 from pathlib import Path
 
 WINDOW_S = 30
+# memtier's histogram ends here: a maximum at this value is an error of
+# memtier, not a wait (see report.py).
+MEMTIER_CEILING_MS = 603979.775
 
 
 def read_samples(path):
@@ -137,6 +146,10 @@ def analyse(step):
     def mean_ops(window):
         return statistics.mean(s["ops"] for s in window) if window else None
 
+    def longest_wait(window):
+        return max((s["max_ms"] for s in window if s["max_ms"] is not None and s["max_ms"] < MEMTIER_CEILING_MS),
+                   default=None)  # fmt: skip
+
     def median_p99(window):
         vals = [s["p99_ms"] for s in window if s["p99_ms"] is not None]
         return statistics.median(vals) if vals else None
@@ -159,6 +172,11 @@ def analyse(step):
         "p99_during_max_ms": max((s["p99_ms"] for s in during if s["p99_ms"] is not None), default=None),
         "p999_during_max_ms": max((s["p999_ms"] for s in during if s["p999_ms"] is not None), default=None),
         "p99_after_ms": median_p99(after),
+        "load": meta.get("snapshot_load", "mixed"),
+        "longest_wait_before_ms": longest_wait(before),
+        "longest_wait_during_ms": longest_wait(during + after[:1]),
+        "write_holds": server_seconds(step / "persistence.after", "snapshot_write_holds"),
+        "backpressure_waits": server_seconds(step / "persistence.after", "snapshot_backpressure_waits"),
         "rss_before_kb": mem(sent - WINDOW_S, sent, "rss_kb", statistics.median),
         "rss_during_max_kb": mem(sent, end, "rss_kb", max),
         "rss_after_kb": mem(end, end + WINDOW_S, "rss_kb", statistics.median),
@@ -302,6 +320,17 @@ def main(argv):
             f"{col('p99_before_ms', ms)} | {col('p99_during_max_ms', ms)} | {col('p99_after_ms', ms)} | "
             f"{col('rss_change_pct', pct)} | {col('anon_change_pct', pct)} |"
         )  # fmt: skip
+
+    print("\nLongest time a client got nothing, in ms: median over the runs [lowest..highest]. `write holds` and "
+          "`waits in place` are counted by ShardcoreDB (`INFO persistence`), since its start:\n")  # fmt: skip
+    print("| load | target | runs | snapshot s | before the snapshot | during it | write holds | waits in place |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|")
+    for load, target in sorted({(r["load"], r["target"]) for r in rows}):
+        rs = [r for r in rows if (r["load"], r["target"]) == (load, target)]
+        cells = [spread([r[key] for r in rs], fmt) for key, fmt in
+                 (("snapshot_s", s), ("longest_wait_before_ms", s), ("longest_wait_during_ms", s),
+                  ("write_holds", k), ("backpressure_waits", k))]  # fmt: skip
+        print(f"| {load} | `{target}` | {len(rs)} | " + " | ".join(cells) + " |")
     return 0
 
 
