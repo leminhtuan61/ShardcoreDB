@@ -19,15 +19,21 @@
 //! # Collections
 //!
 //! In the record of a key that holds a string all flags but the first are
-//! zero. For a hash, bits 4 to 6 are 1, and there are three kinds of record:
+//! zero. For a hash, bits 4 to 6 are 1, for a set they are 3, and there are
+//! three kinds of record:
 //!
 //! | Bit 1 | Bit 2 | The value is |
 //! |---|---|---|
-//! | 0 | 0 | all fields of the hash with their values |
-//! | 1 | 0 | the number of fields and the sum of their encoded sizes (none counted for more than the size the writer's chunks aim at), two `u64`, LE; the fields follow in parts |
-//! | 0 | 1 | a *part*: some of the fields of the key, which has a record of the kind before earlier in the stream |
+//! | 0 | 0 | all fields of the hash with their values, or all members of the set |
+//! | 1 | 0 | the number of fields or members and the number of parts they follow in, two `u64`, LE, and the 16 bytes the hash of the fields is keyed with |
+//! | 0 | 1 | a *part*: its number, from 0, a `u32`, LE, and those of the fields or members of the key that belong to it. The key has a record of the kind before earlier in the stream |
 //!
-//! Fields and values are encoded as in the engine (see the source of
+//! A part is a chunk of the engine, and is there even if it is empty. Which
+//! part a field belongs to follows from its hash, SipHash-1-3 of its
+//! encoding, and the number of parts (see `collection::table::chunk_of`). The
+//! parts of a key come in any order, and each once.
+//!
+//! They are encoded as in the engine (see the source of
 //! `collection::element`): a tag byte, then the bytes.
 //!
 //! [`records`] is for a reader that only stores strings: a collection is
@@ -45,7 +51,7 @@
 //! assert_eq!(records[1], Record { key: b"other", value: b"", deadline_ms: None });
 //! ```
 
-use crate::collection::is_well_formed;
+use crate::collection::{FIELD_KEY_LEN, Kind, is_well_formed};
 use crate::{MAX_KEY_LEN, MAX_VALUE_LEN};
 
 const FLAG_DEADLINE: u8 = 1 << 0;
@@ -54,12 +60,22 @@ const FLAG_PART: u8 = 1 << 2;
 /// The type of the key: zero for a string.
 const TYPE_MASK: u8 = 7 << 4;
 const TYPE_HASH: u8 = 1 << 4;
+const TYPE_SET: u8 = 3 << 4;
+
+fn type_of(kind: Kind) -> u8 {
+    match kind {
+        Kind::Hash => TYPE_HASH,
+        Kind::Set => TYPE_SET,
+    }
+}
 
 /// Bytes of a record before the optional deadline.
 const FIXED_LEN: usize = 9;
 const DEADLINE_LEN: usize = 8;
-/// Bytes of the value of the record of a key whose fields come in parts.
-const SPLIT_HASH_LEN: usize = 16;
+/// Bytes of the value of the record of a key whose entries come in parts.
+const SPLIT_LEN: usize = 16 + FIELD_KEY_LEN;
+/// Bytes of the value of a part before the entries.
+const PART_LEN: usize = 4;
 
 /// One key of a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,33 +107,42 @@ impl Record<'_> {
 pub enum Entry<'a> {
     /// A key that holds a string.
     String(Record<'a>),
-    /// A key that holds a hash, with all its fields.
-    Hash {
+    /// A key that holds a hash or a set, with all its entries: the fields
+    /// with their values, or the members.
+    Packed {
+        /// What it is.
+        kind: Kind,
         /// The key.
         key: &'a [u8],
-        /// The fields and values, encoded.
+        /// The entries, encoded.
         elements: &'a [u8],
         /// See [`Record::deadline_ms`].
         deadline_ms: Option<u64>,
     },
-    /// A key that holds a hash whose fields follow in parts.
-    SplitHash {
+    /// A key that holds a hash or a set whose entries follow in parts.
+    Split {
+        /// What it is.
+        kind: Kind,
         /// The key.
         key: &'a [u8],
-        /// How many fields it has.
-        fields: u64,
-        /// The sum of their encoded sizes, none counted for more than the
-        /// size the chunks of the writer aim at. The reader takes it as a
-        /// hint for how many chunks to begin with, nothing else.
-        load: u64,
+        /// How many entries it has.
+        entries: u64,
+        /// How many parts they come in.
+        parts: u64,
+        /// What the hash is keyed with that says which part a field is in.
+        field_key: [u8; FIELD_KEY_LEN],
         /// See [`Record::deadline_ms`].
         deadline_ms: Option<u64>,
     },
-    /// Some of the fields of a hash.
-    HashPart {
+    /// Some of the entries of a hash or a set.
+    Part {
+        /// What it is a part of.
+        kind: Kind,
         /// The key.
         key: &'a [u8],
-        /// The fields and values, encoded.
+        /// Which part it is, from 0.
+        number: u32,
+        /// The entries, encoded.
         elements: &'a [u8],
     },
 }
@@ -127,9 +152,7 @@ impl<'a> Entry<'a> {
     pub fn key(&self) -> &'a [u8] {
         match self {
             Self::String(record) => record.key,
-            Self::Hash { key, .. } | Self::SplitHash { key, .. } | Self::HashPart { key, .. } => {
-                key
-            }
+            Self::Packed { key, .. } | Self::Split { key, .. } | Self::Part { key, .. } => key,
         }
     }
 
@@ -137,8 +160,8 @@ impl<'a> Entry<'a> {
     pub fn deadline_ms(&self) -> Option<u64> {
         match self {
             Self::String(record) => record.deadline_ms,
-            Self::Hash { deadline_ms, .. } | Self::SplitHash { deadline_ms, .. } => *deadline_ms,
-            Self::HashPart { .. } => None,
+            Self::Packed { deadline_ms, .. } | Self::Split { deadline_ms, .. } => *deadline_ms,
+            Self::Part { .. } => None,
         }
     }
 
@@ -152,15 +175,16 @@ impl<'a> Entry<'a> {
     pub fn encoded_len(&self) -> usize {
         let value_len = match self {
             Self::String(record) => record.value.len(),
-            Self::Hash { elements, .. } | Self::HashPart { elements, .. } => elements.len(),
-            Self::SplitHash { .. } => SPLIT_HASH_LEN,
+            Self::Packed { elements, .. } => elements.len(),
+            Self::Part { elements, .. } => PART_LEN + elements.len(),
+            Self::Split { .. } => SPLIT_LEN,
         };
         record_len(self.key().len(), value_len, self.deadline_ms().is_some())
     }
 
     /// Whether the entry belongs to a key that has had a record before.
     pub fn is_part(&self) -> bool {
-        matches!(self, Self::HashPart { .. })
+        matches!(self, Self::Part { .. })
     }
 }
 
@@ -227,45 +251,66 @@ pub fn encode_record(out: &mut Vec<u8>, key: &[u8], value: &[u8], deadline_ms: O
 
 /// Appends a record that is not a string. Unlike that of a string, its
 /// value may be longer than [`MAX_VALUE_LEN`]: it can be several strings.
-fn encode_typed(out: &mut Vec<u8>, flags: u8, key: &[u8], value: &[u8], deadline_ms: Option<u64>) {
+/// It is `head` and then `rest`.
+fn encode_typed(
+    out: &mut Vec<u8>,
+    flags: u8,
+    key: &[u8],
+    (head, rest): (&[u8], &[u8]),
+    deadline_ms: Option<u64>,
+) {
     let start = out.len();
-    let value_len = u32::try_from(value.len()).expect("the elements of an item are too long");
-    out.reserve(record_len(key.len(), value.len(), deadline_ms.is_some()));
+    let len = head.len() + rest.len();
+    let value_len = u32::try_from(len).expect("the elements of an item are too long");
+    out.reserve(record_len(key.len(), len, deadline_ms.is_some()));
     encode_record(out, key, &[], deadline_ms);
     out[start] |= flags;
     out[start + 5..start + 9].copy_from_slice(&value_len.to_le_bytes());
-    out.extend_from_slice(value);
+    out.extend_from_slice(head);
+    out.extend_from_slice(rest);
 }
 
-/// Appends the record of a key that holds a hash of these encoded fields
-/// and values.
-pub(crate) fn encode_hash(
+/// Appends the record of a key that holds a hash or a set of these encoded
+/// entries.
+pub(crate) fn encode_packed(
     out: &mut Vec<u8>,
+    kind: Kind,
     key: &[u8],
     elements: &[u8],
     deadline_ms: Option<u64>,
 ) {
-    encode_typed(out, TYPE_HASH, key, elements, deadline_ms);
+    encode_typed(out, type_of(kind), key, (&[], elements), deadline_ms);
 }
 
-/// Appends the record of a key that holds a hash whose fields come in
-/// parts.
-pub(crate) fn encode_split_hash(
+/// Appends the record of a key that holds a hash or a set whose entries come
+/// in parts.
+pub(crate) fn encode_split(
     out: &mut Vec<u8>,
+    kind: Kind,
     key: &[u8],
-    fields: u64,
-    load: u64,
+    (entries, parts): (u64, u64),
+    field_key: [u8; FIELD_KEY_LEN],
     deadline_ms: Option<u64>,
 ) {
-    let mut value = [0; SPLIT_HASH_LEN];
-    value[..8].copy_from_slice(&fields.to_le_bytes());
-    value[8..].copy_from_slice(&load.to_le_bytes());
-    encode_typed(out, TYPE_HASH | FLAG_SPLIT, key, &value, deadline_ms);
+    let mut numbers = [0; 16];
+    numbers[..8].copy_from_slice(&entries.to_le_bytes());
+    numbers[8..].copy_from_slice(&parts.to_le_bytes());
+    let value = (&numbers[..], &field_key[..]);
+    encode_typed(out, type_of(kind) | FLAG_SPLIT, key, value, deadline_ms);
 }
 
-/// Appends some of the fields of the hash `key` holds.
-pub(crate) fn encode_hash_part(out: &mut Vec<u8>, key: &[u8], elements: &[u8]) {
-    encode_typed(out, TYPE_HASH | FLAG_PART, key, elements, None);
+/// Appends a part of the hash or set `key` holds: chunk `number` with its
+/// entries.
+pub(crate) fn encode_part(
+    out: &mut Vec<u8>,
+    kind: Kind,
+    key: &[u8],
+    number: usize,
+    elements: &[u8],
+) {
+    let number = u32::try_from(number).expect("the numbers of chunks have 32 bits");
+    let value = (&number.to_le_bytes()[..], elements);
+    encode_typed(out, type_of(kind) | FLAG_PART, key, value, None);
 }
 
 /// Reads the records of `stream`, which must consist of whole records and
@@ -304,12 +349,17 @@ impl<'a> Records<'a> {
         let buf = self.rest;
         let fixed = buf.get(..FIXED_LEN).ok_or(RecordError::Truncated)?;
         let flags = fixed[0];
-        let kind = flags & !FLAG_DEADLINE;
-        const SPLIT_HASH: u8 = TYPE_HASH | FLAG_SPLIT;
-        const HASH_PART: u8 = TYPE_HASH | FLAG_PART;
-        let is_string = kind & TYPE_MASK == 0;
-        if !matches!(kind, 0 | TYPE_HASH | SPLIT_HASH | HASH_PART)
-            || flags == HASH_PART | FLAG_DEADLINE
+        let collection = match flags & TYPE_MASK {
+            0 => None,
+            TYPE_HASH => Some(Kind::Hash),
+            TYPE_SET => Some(Kind::Set),
+            _ => return Err(RecordError::UnknownFlags(flags)),
+        };
+        let is_string = collection.is_none();
+        let form = flags & !(FLAG_DEADLINE | TYPE_MASK);
+        if !matches!(form, 0 | FLAG_SPLIT | FLAG_PART)
+            || (is_string && form != 0)
+            || (form == FLAG_PART && flags & FLAG_DEADLINE != 0)
         {
             return Err(RecordError::UnknownFlags(flags));
         }
@@ -334,33 +384,49 @@ impl<'a> Records<'a> {
         at += key_len;
         let value = buf.get(at..at + value_len).ok_or(RecordError::Truncated)?;
         at += value_len;
-        let entry = match kind {
-            0 => Entry::String(Record {
+        let entry = match (collection, form) {
+            (None, _) => Entry::String(Record {
                 key,
                 value,
                 deadline_ms,
             }),
-            SPLIT_HASH => {
-                let numbers: &[u8; SPLIT_HASH_LEN] =
+            (Some(kind), FLAG_SPLIT) => {
+                let value: &[u8; SPLIT_LEN] =
                     value.try_into().map_err(|_| RecordError::BadElements)?;
-                let [fields, load] = [0, 8].map(|at| {
+                let [entries, parts] = [0, 8].map(|at| {
                     let mut bytes = [0; 8];
-                    bytes.copy_from_slice(&numbers[at..at + 8]);
+                    bytes.copy_from_slice(&value[at..at + 8]);
                     u64::from_le_bytes(bytes)
                 });
-                Entry::SplitHash {
+                let mut field_key = [0; FIELD_KEY_LEN];
+                field_key.copy_from_slice(&value[16..]);
+                Entry::Split {
+                    kind,
                     key,
-                    fields,
-                    load,
+                    entries,
+                    parts,
+                    field_key,
                     deadline_ms,
                 }
             }
-            _ if !is_well_formed(value) => return Err(RecordError::BadElements),
-            HASH_PART => Entry::HashPart {
-                key,
-                elements: value,
-            },
-            _ => Entry::Hash {
+            (Some(kind), FLAG_PART) => {
+                let (number, elements) = value
+                    .split_first_chunk::<PART_LEN>()
+                    .filter(|(_, elements)| is_well_formed(elements, kind))
+                    .ok_or(RecordError::BadElements)?;
+                Entry::Part {
+                    kind,
+                    key,
+                    number: u32::from_le_bytes(*number),
+                    elements,
+                }
+            }
+            (Some(_), _) if value.is_empty() => return Err(RecordError::BadElements),
+            (Some(kind), _) if !is_well_formed(value, kind) => {
+                return Err(RecordError::BadElements);
+            }
+            (Some(kind), _) => Entry::Packed {
+                kind,
                 key,
                 elements: value,
                 deadline_ms,
@@ -523,17 +589,31 @@ mod tests {
         let mut stream = Vec::new();
         encode_record(&mut stream, b"s", b"v", Some(3));
         let first = stream.len();
-        encode_hash(&mut stream, b"h", elements, Some(9));
+        encode_packed(&mut stream, Kind::Hash, b"h", elements, Some(9));
         let second = stream.len();
         assert_eq!(
             second - first,
             record_len(1, elements.len(), true),
             "the length is the one of a string"
         );
-        encode_hash(&mut stream, b"", b"", None);
-        encode_split_hash(&mut stream, b"big", 70, 1 << 40, Some(5));
-        encode_split_hash(&mut stream, b"big2", 70, 1, None);
-        encode_hash_part(&mut stream, b"big", elements);
+        encode_packed(&mut stream, Kind::Hash, b"", elements, None);
+        let field_key = *b"0123456789abcdef";
+        encode_split(
+            &mut stream,
+            Kind::Hash,
+            b"big",
+            (70, 1 << 40),
+            field_key,
+            Some(5),
+        );
+        encode_split(&mut stream, Kind::Hash, b"big2", (70, 1), [0; 16], None);
+        encode_part(&mut stream, Kind::Hash, b"big", 1 << 31, elements);
+        // A set may have an odd number of elements.
+        let members = b"\x01f\x02vv\x00";
+        encode_packed(&mut stream, Kind::Set, b"m", members, Some(4));
+        encode_split(&mut stream, Kind::Set, b"many", (90, 2), field_key, None);
+        encode_part(&mut stream, Kind::Set, b"many", 1, members);
+        encode_part(&mut stream, Kind::Set, b"many", 0, b"");
         let read: Vec<_> = entries(&stream).map(Result::unwrap).collect();
         assert_eq!(
             read,
@@ -543,31 +623,65 @@ mod tests {
                     value: b"v",
                     deadline_ms: Some(3)
                 }),
-                Entry::Hash {
+                Entry::Packed {
+                    kind: Kind::Hash,
                     key: b"h",
                     elements,
                     deadline_ms: Some(9)
                 },
-                Entry::Hash {
+                Entry::Packed {
+                    kind: Kind::Hash,
                     key: b"",
-                    elements: b"",
+                    elements,
                     deadline_ms: None
                 },
-                Entry::SplitHash {
+                Entry::Split {
+                    kind: Kind::Hash,
                     key: b"big",
-                    fields: 70,
-                    load: 1 << 40,
+                    entries: 70,
+                    parts: 1 << 40,
+                    field_key,
                     deadline_ms: Some(5)
                 },
-                Entry::SplitHash {
+                Entry::Split {
+                    kind: Kind::Hash,
                     key: b"big2",
-                    fields: 70,
-                    load: 1,
+                    entries: 70,
+                    parts: 1,
+                    field_key: [0; 16],
                     deadline_ms: None
                 },
-                Entry::HashPart {
+                Entry::Part {
+                    kind: Kind::Hash,
                     key: b"big",
+                    number: 1 << 31,
                     elements
+                },
+                Entry::Packed {
+                    kind: Kind::Set,
+                    key: b"m",
+                    elements: members,
+                    deadline_ms: Some(4)
+                },
+                Entry::Split {
+                    kind: Kind::Set,
+                    key: b"many",
+                    entries: 90,
+                    parts: 2,
+                    field_key,
+                    deadline_ms: None
+                },
+                Entry::Part {
+                    kind: Kind::Set,
+                    key: b"many",
+                    number: 1,
+                    elements: members
+                },
+                Entry::Part {
+                    kind: Kind::Set,
+                    key: b"many",
+                    number: 0,
+                    elements: b""
                 },
             ]
         );
@@ -591,7 +705,9 @@ mod tests {
             TYPE_HASH | FLAG_SPLIT | FLAG_PART,
             TYPE_HASH | FLAG_PART | FLAG_DEADLINE,
             2 << 4,
-            3 << 4,
+            4 << 4,
+            TYPE_SET | FLAG_SPLIT | FLAG_PART,
+            TYPE_SET | FLAG_PART | FLAG_DEADLINE,
             TYPE_HASH | 1 << 3,
             TYPE_HASH | 1 << 7,
         ] {
@@ -600,6 +716,21 @@ mod tests {
             let error = Some(Err(RecordError::UnknownFlags(flags)));
             assert_eq!(entries(&damaged).next(), error);
         }
+        // Three elements are members, but no fields with their values.
+        let mut odd = Vec::new();
+        encode_packed(&mut odd, Kind::Hash, b"h", members, None);
+        let error = Some(Err(RecordError::BadElements));
+        assert_eq!(entries(&odd).next(), error);
+        // No elements, and a part without its number.
+        let mut empty = Vec::new();
+        encode_packed(&mut empty, Kind::Hash, b"h", b"", None);
+        assert_eq!(entries(&empty).next(), error);
+        let mut part = Vec::new();
+        encode_part(&mut part, Kind::Set, b"", 0, b"");
+        assert!(entries(&part).next().unwrap().is_ok());
+        part[5] -= 1;
+        part.pop();
+        assert_eq!(entries(&part).next(), error);
         // Elements that do not add up.
         let mut damaged = stream[first..second].to_vec();
         let at = damaged.len() - elements.len();

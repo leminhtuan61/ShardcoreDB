@@ -61,11 +61,11 @@ The test program is
   that share a hash tag, on one key, or on any keys, which a replicated node and a server
   with `--multi-key split` are not sent), `DEL`, `EXISTS`, `INCR`, `INCRBY`, `DECR`,
   `DECRBY`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL`, `PERSIST`,
-  `DBSIZE`, `TYPE` and the commands on hashes, well-formed and malformed, on 32 keys, so
+  `DBSIZE`, `TYPE` and the commands on hashes and sets, well-formed and malformed, on 32 keys, so
   that commands hit the same keys all the time. A quarter of the keys is mostly left to the
-  commands on hashes, so that these grow to hundreds of fields.
-- The replies to `HGETALL`, `HKEYS` and `HVALS` are compared without regard to order. A
-  replicated node (`REPLICATED=1`) refuses the commands on hashes, so none is sent to it.
+  commands on collections, so that these grow to hundreds of elements.
+- The replies to `HGETALL`, `HKEYS`, `HVALS` and `SMEMBERS` are compared without regard to order. A
+  replicated node (`REPLICATED=1`) refuses the commands on collections, so none is sent to it.
 - Commands go out in pipelines of random length over several connections, one pipeline at a
   time, so both servers execute the same sequence. ShardcoreDB runs with 4 threads: most
   commands cross to another thread and multi-key commands are gathered from several.

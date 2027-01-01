@@ -10,8 +10,8 @@ mod common;
 
 use std::ffi::CString;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::process::{IO_TIMEOUT, Server};
+use common::process::{IO_TIMEOUT, Server, try_info_text};
 use common::script::{Rng, request};
 use shardcoredb::dispatch::shard_of;
 use shardcoredb::snapshot::{MANIFEST_NAME, Manifest, shard_file_name};
@@ -87,6 +87,7 @@ enum Reply {
     Error(String),
     Integer(i64),
     Bulk(Option<Vec<u8>>),
+    Array(Vec<Reply>),
 }
 
 impl Reply {
@@ -103,10 +104,134 @@ impl Reply {
             other => panic!("expected a bulk string, got {other:?}"),
         }
     }
+
+    fn array(&self) -> &[Reply] {
+        match self {
+            Self::Array(replies) => replies,
+            other => panic!("expected an array, got {other:?}"),
+        }
+    }
+}
+
+/// How many times [`IO_TIMEOUT`] a client waits for the next bytes. Some
+/// replies come only when the disk has taken a whole snapshot, 90 MB in some
+/// tests, and that is up to the machine. A reply that never comes is found
+/// all the same.
+const PATIENCE: u32 = 6;
+
+/// The server as somebody sees it who waits for it: says what it is doing
+/// when that takes long.
+#[derive(Clone, Copy)]
+struct Watched {
+    pid: u32,
+    addr: SocketAddr,
+}
+
+impl Watched {
+    fn new(server: &Server, stream: &TcpStream) -> Self {
+        Self {
+            pid: server.pid(),
+            addr: stream.peer_addr().unwrap(),
+        }
+    }
+
+    /// Reads from `stream`, whose time limit is [`IO_TIMEOUT`], for
+    /// [`PATIENCE`] times as long, with a report each time it runs out.
+    fn read(self, stream: &mut TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+        for waited in 1.. {
+            match stream.read(buf) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    self.report(&format!("no reply for {:?}", waited * IO_TIMEOUT));
+                    if waited == PATIENCE {
+                        return Err(error);
+                    }
+                }
+                result => return result,
+            }
+        }
+        unreachable!("the last time is returned")
+    }
+
+    /// Fails with `what` once `deadline` has passed.
+    #[track_caller]
+    fn in_time(self, deadline: Instant, what: &str) {
+        if Instant::now() >= deadline {
+            self.report(what);
+            panic!("{what}");
+        }
+    }
+
+    /// Prints what tells a slow disk, a lack of processor time and a server
+    /// that has stopped from each other: what each of its threads waits for
+    /// (those that write its files are among them), what they get done in a
+    /// second, and what the server says of its snapshot.
+    fn report(self, what: &str) {
+        let read = |path: String| fs::read_to_string(path).unwrap_or_else(|e| format!("({e})"));
+        let line = |text: &str, name: &str| {
+            let found = text.lines().find(|line| line.starts_with(name));
+            let words = found.unwrap_or("(unknown)").split_whitespace();
+            words.collect::<Vec<_>>().join(" ")
+        };
+        let process = format!("/proc/{}", self.pid);
+        // What the server has handed to the page cache, and what of that and
+        // of everybody else's is not on the disk yet.
+        let written = || {
+            let memory = read("/proc/meminfo".to_owned());
+            format!(
+                "{}; on the whole machine {}, {}",
+                line(&read(format!("{process}/io")), "write_bytes"),
+                line(&memory, "Dirty:"),
+                line(&memory, "Writeback:")
+            )
+        };
+        // Nanoseconds a thread has run, and has waited for a processor.
+        let times = |task: &Path| {
+            let text = read(format!("{}/schedstat", task.display()));
+            let mut fields = text.split(' ').map(|field| field.parse().unwrap_or(0));
+            [fields.next().unwrap_or(0), fields.next().unwrap_or(0u64)]
+        };
+        let tasks: Vec<PathBuf> = fs::read_dir(format!("{process}/task"))
+            .map(|tasks| tasks.flatten().map(|task| task.path()).collect())
+            .unwrap_or_default();
+
+        let bytes = written();
+        let threads: Vec<_> = tasks
+            .iter()
+            .map(|task| {
+                let of = |name: &str| read(format!("{}/{name}", task.display()));
+                let state = line(&of("status"), "State:");
+                let name = of("comm").trim().to_owned();
+                (format!("{name}: {state}, in {}", of("wchan")), times(task))
+            })
+            .collect();
+        thread::sleep(Duration::from_secs(1));
+        let mut report = format!("{what}. The server, process {}:\n", self.pid);
+        for (task, (thread, before)) in tasks.iter().zip(threads) {
+            let after = times(task);
+            let [ran, waited] = [0, 1].map(|i| after[i].saturating_sub(before[i]) / 1_000_000);
+            report += &format!(
+                "  {thread}; in a second it ran {ran} ms and waited {waited} ms for a processor\n"
+            );
+        }
+        report += &format!("  {bytes}\n  a second later {}\n", written());
+        report += &format!("  load {}\n", read("/proc/loadavg".to_owned()).trim());
+        let limit = Duration::from_secs(5);
+        let said = TcpStream::connect_timeout(&self.addr, limit).and_then(|mut stream| {
+            stream.set_read_timeout(Some(limit))?;
+            stream.set_write_timeout(Some(limit))?;
+            try_info_text(&mut stream, "persistence")
+        });
+        report += &match said {
+            Ok(text) => text.replace("\r\n", "\n"),
+            Err(error) => format!("  INFO on a new connection: {error}\n"),
+        };
+        eprintln!("{}", report.trim_end());
+    }
 }
 
 /// A connection that reads replies one at a time.
 struct Client {
+    server: Watched,
     stream: TcpStream,
     buf: Vec<u8>,
     at: usize,
@@ -114,8 +239,15 @@ struct Client {
 
 impl Client {
     fn new(server: &Server) -> Self {
+        let stream = server.connect();
+        // Whoever writes for that long waits for replies as well, and it is
+        // the reader that reports.
+        stream
+            .set_write_timeout(Some(PATIENCE * IO_TIMEOUT))
+            .unwrap();
         Self {
-            stream: server.connect(),
+            server: Watched::new(server, &stream),
+            stream,
             buf: Vec::new(),
             at: 0,
         }
@@ -123,7 +255,8 @@ impl Client {
 
     fn fill(&mut self) {
         let mut chunk = [0u8; 64 * 1024];
-        let read = self.stream.read(&mut chunk).expect("read a reply");
+        let read = self.server.read(&mut self.stream, &mut chunk);
+        let read = read.expect("read a reply");
         assert!(read > 0, "the server closed the connection");
         self.buf.extend_from_slice(&chunk[..read]);
     }
@@ -156,6 +289,7 @@ impl Client {
                 self.at += len + 2;
                 Reply::Bulk(Some(bytes))
             }
+            "*" => Reply::Array((0..rest.parse().unwrap()).map(|_| self.reply()).collect()),
             _ => panic!("unexpected reply {line:?}"),
         };
         if self.at == self.buf.len() {
@@ -195,7 +329,7 @@ impl Client {
     fn wait_for_save(&mut self) -> u64 {
         let deadline = Instant::now() + 3 * IO_TIMEOUT;
         while self.info("persistence", "rdb_bgsave_in_progress") != "0" {
-            assert!(Instant::now() < deadline, "the snapshot does not end");
+            self.server.in_time(deadline, "the snapshot does not end");
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(self.info("persistence", "rdb_last_bgsave_status"), "ok");
@@ -835,10 +969,12 @@ fn heavy_writes_during_a_snapshot_copy_one_key_each() {
     // The writes were held back, if at all, before they were executed: the
     // thread never waited for the disk with replies in its hands.
     assert_eq!(waits, 0, "{holds} times held back");
-    // Every key is either walked or copied, never both; the overwrite came
-    // right behind `BGSAVE`, so most keys were copied.
+    // Every key is either walked or copied, never both. The first writes
+    // came right behind `BGSAVE`, so some keys were copied. How many is not
+    // for the test to say: the walk of a busy thread goes on by the clock,
+    // so the longer the writes take, the more keys it gets to first.
     assert!(
-        copied > KEYS as u64 / 2 && copied <= KEYS as u64,
+        copied > 0 && copied <= KEYS as u64,
         "{copied} keys copied ahead of a change"
     );
     // Some 40 MB of copies against a backlog limit of 8 MiB (the store is
@@ -889,7 +1025,7 @@ fn fifos_in_place_of_the_files(dir: &TempDir, shards: usize) -> Vec<PathBuf> {
 fn fails_and_works_again(client: &mut Client) {
     let deadline = Instant::now() + 3 * IO_TIMEOUT;
     while client.info("persistence", "rdb_bgsave_in_progress") != "0" {
-        assert!(Instant::now() < deadline, "the snapshot does not end");
+        client.server.in_time(deadline, "the snapshot does not end");
         thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(client.info("persistence", "rdb_last_bgsave_status"), "err");
@@ -937,7 +1073,8 @@ fn a_disk_that_stands_still(threads: usize) {
     // Once a write has to wait, it does for as long as the disk stands still.
     let deadline = Instant::now() + 3 * IO_TIMEOUT;
     while other.info("persistence", "snapshot_write_holds") == "0" {
-        assert!(Instant::now() < deadline, "{context}: no write has to wait");
+        let what = format!("{context}: no write has to wait");
+        other.server.in_time(deadline, &what);
         thread::sleep(Duration::from_millis(2));
     }
     if threads == 1 {
@@ -981,6 +1118,25 @@ fn a_disk_that_stands_still(threads: usize) {
         assert_eq!(client.reply().text().len(), VALUE, "{context}");
         assert_eq!(client.reply(), Reply::Bulk(None), "{context}");
     }
+    // Of a transaction only the `EXEC` can have to wait, and only if it has
+    // something to write.
+    let queued = Reply::Simple("QUEUED".to_owned());
+    for command in [&[&b"MULTI"[..]][..], &[b"GET", b"key:7"], &[b"EXEC"]] {
+        other.stream.write_all(&request(command)).unwrap();
+    }
+    assert_eq!(other.reply(), ok, "{context}");
+    assert_eq!(other.reply(), queued, "{context}");
+    assert_eq!(other.reply().array().len(), 1, "{context}");
+    let mut transaction = Client::new(&server);
+    assert_eq!(transaction.command(&[b"MULTI"]), ok, "{context}");
+    for command in [
+        &[&b"SET"[..], b"in:a", b"1"][..],
+        &[b"MSET", b"in:b", b"2", b"in:c", b"3"],
+        &[b"INCR", b"in:a"],
+    ] {
+        assert_eq!(transaction.command(command), queued, "{context}");
+    }
+    transaction.stream.write_all(&request(&[b"EXEC"])).unwrap();
     for key in 0..200 {
         let name = format!("key:{}", key * (KEYS / 200));
         assert_eq!(
@@ -991,7 +1147,8 @@ fn a_disk_that_stands_still(threads: usize) {
     }
     // None of the writes was executed: the store is as large as it was.
     assert_eq!(other.command(&[b"DBSIZE"]).integer(), KEYS as i64);
-    for (client, _) in &mut writers {
+    let waiting = writers.iter_mut().map(|(client, _)| client);
+    for client in waiting.chain([&mut transaction]) {
         client.stream.set_nonblocking(true).unwrap();
         let error = client.stream.read(&mut [0; 1]).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{context}");
@@ -1020,6 +1177,11 @@ fn a_disk_that_stands_still(threads: usize) {
             assert_eq!(client.reply(), expected, "{context}");
         }
     }
+    assert_eq!(
+        transaction.reply().array(),
+        [ok.clone(), ok.clone(), Reply::Integer(2)],
+        "{context}"
+    );
     while answered < KEYS {
         assert_eq!(client.reply(), ok, "{context}");
         answered += 1;
@@ -1037,6 +1199,86 @@ fn a_disk_that_stands_still_holds_back_no_reply() {
 #[test]
 fn a_disk_that_stands_still_holds_back_no_reply_of_other_threads() {
     a_disk_that_stands_still(3);
+}
+
+/// Connections that have sent many times what one of them may have handled
+/// at once are stopped for that again and again, and in front of a write
+/// while the disk stands still. When it moves, all of them go on where they
+/// stopped, for whichever of the two reasons that was.
+#[test]
+fn a_disk_that_stands_still_stops_long_pipelines_where_they_are() {
+    const CLIENTS: usize = 6;
+    const ROUNDS: usize = 5_000;
+    // Every key is written once, and together they are several times what
+    // may wait for the disk.
+    const KEYS: usize = CLIENTS * ROUNDS;
+    const VALUE: usize = 1_500;
+    for threads in [1, 3] {
+        let context = format!("{threads} threads");
+        let dir = TempDir::new("turns");
+        let Some(server) = start(threads, &dir) else {
+            return;
+        };
+        let mut client = Client::new(&server);
+        fill(&mut client, KEYS, "before", VALUE);
+        let fifos = fifos_in_place_of_the_files(&dir, threads);
+        assert_eq!(
+            client.command(&[b"BGSAVE"]),
+            Reply::Simple("Background saving started".to_owned())
+        );
+        let value = vec![b'.'; VALUE];
+        thread::scope(|scope| {
+            for id in 0..CLIENTS {
+                let mut stream = server.connect();
+                stream
+                    .set_write_timeout(Some(PATIENCE * IO_TIMEOUT))
+                    .unwrap();
+                let watched = Watched::new(&server, &stream);
+                let mut writer = stream.try_clone().unwrap();
+                let (value, context) = (&value, &context);
+                let mut requests = Vec::new();
+                let mut replies = Vec::new();
+                for round in 0..ROUNDS {
+                    let old = format!("key:{}", round * CLIENTS + id);
+                    let counter = format!("counter:{id}");
+                    requests.extend(request(&[b"EXISTS", old.as_bytes()]));
+                    requests.extend(request(&[b"SET", old.as_bytes(), value]));
+                    requests.extend(b"PING\r\nPING\r\n");
+                    requests.extend(request(&[b"INCR", counter.as_bytes()]));
+                    replies.extend(b":1\r\n+OK\r\n+PONG\r\n+PONG\r\n");
+                    replies.extend(format!(":{}\r\n", round + 1).into_bytes());
+                }
+                scope.spawn(move || {
+                    writer.write_all(&requests).unwrap();
+                    writer.shutdown(std::net::Shutdown::Write).unwrap();
+                });
+                scope.spawn(move || {
+                    let mut got = Vec::new();
+                    let mut chunk = [0; 64 * 1024];
+                    loop {
+                        match watched.read(&mut stream, &mut chunk).unwrap() {
+                            0 => break,
+                            read => got.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    assert!(got == replies, "{context}: client {id}");
+                });
+            }
+            let deadline = Instant::now() + 3 * IO_TIMEOUT;
+            while client.info("persistence", "snapshot_write_holds") == "0" {
+                let what = format!("{context}: no write has to wait");
+                client.server.in_time(deadline, &what);
+                thread::sleep(Duration::from_millis(2));
+            }
+            // The rest of their input arrives while they are stopped.
+            thread::sleep(Duration::from_millis(200));
+            for fifo in fifos {
+                let mut file = fs::File::open(fifo).unwrap();
+                assert!(file.read(&mut [0; 4096]).unwrap() > 0, "{context}");
+            }
+        });
+        fails_and_works_again(&mut client);
+    }
 }
 
 /// With large values the walk alone has more waiting for the disk than

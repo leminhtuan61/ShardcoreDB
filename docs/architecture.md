@@ -136,6 +136,7 @@ This is a sketch, not the code.
 | Wake-up through an eventfd read queued in each thread's io_uring | A thread blocked in the kernel sees a batch from another thread as an ordinary completion (see [Sharding and cross-core dispatch](#sharding-and-cross-core-dispatch)) | Implemented |
 | Stop on `SIGINT` / `SIGTERM`; a thread that fails stops the others | Clean exit | Implemented |
 | Output buffer limits: pausing a connection by cancelling its multishot receive, closing it at a hard limit | Bound memory per connection (see [Clients that do not read](#clients-that-do-not-read)) | Implemented |
+| Turns: a limit on what one connection has handled per iteration, and an order in which connections receive | No connection waits without limit because others send (see [Turns of connections](#turns-of-connections)) | Implemented |
 | Graceful shutdown: draining in-flight requests and replies before closing | Operability | Planned |
 | Registered (fixed) files for the sockets | Saves looking up the socket's file on every send (`fget`/`fput`). Measured at about 0.6% of the server's CPU time (profile of `get` on 2 cores); not worth it, because on the kernels the server supports a socket removed from the fixed table is only released once the requests that were issued before its removal have completed, so one send stuck on a client that does not read would keep closed sockets open | Not done |
 | Fixed (registered) buffers | A plain `send` cannot use them (only `SEND_ZC` can); receives already use the provided buffer ring | Not applicable |
@@ -161,8 +162,56 @@ after every reply and after every result of another thread, not once per iterati
 loop, which can bring all the replies of a connection at once (results of other threads for
 a connection that is not paused, or one turn of the log on a replicated node): a connection
 is closed holding the limit and one reply more at most. `INFO` reports
-`connected_clients`, `clients_paused_for_output` and
-`client_output_buffer_limit_disconnections`.
+`connected_clients`, `clients_paused_for_output`, `total_watched_keys` (the keys that some
+connection [watches](#watch)) and `client_output_buffer_limit_disconnections`.
+
+### Turns of connections
+
+A thread serves its connections in turns, one of each per iteration of the loop, and sends
+the replies of all of them at the end of it. Two things keep a connection that sends
+without end from holding up the others:
+
+- **The length of a turn.** In one iteration a connection has at most 1 MiB of input
+  handled, each command counted as 256 bytes more, so at most 4096 commands. The command
+  that reaches the limit is the last one and is executed whole. What is left is kept,
+  unparsed, the receive is cancelled, and the next iteration goes on with it.
+- **The order of the receives.** All connections of a thread, those between nodes included,
+  share its receive buffers (1024 of 16 KiB by default), and a multishot receive takes them
+  for as long as its socket has data. A receive that finds none free ends with `ENOBUFS`. A
+  connection that this happened to is the first to receive in the next iteration, in the
+  order of asking, and it receives one buffer only. So does one whose receive had to be
+  cancelled. Multishot receives are queued behind all of those. A connection returns to one
+  when a buffer comes back that is not full.
+
+*The bound.* A request that reaches its socket during one iteration can find no free buffer
+in the next, and is then received and executed in the one after that. Until its reply is
+sent, every other connection of the thread has three turns at most: **3 MiB of input or
+12,288 commands per other connection**, whichever is less, and the rest of the last command
+of each turn. Every further 1024 connections that were refused a buffer before it (as many
+as there are buffers) add one turn. Input that the kernel delivers beyond a turn, a full set
+of receive buffers at most, is copied in that time but not executed. The bound is on the
+work of the thread that the connection belongs to. Commands that other threads send to its
+shard come on top, and are limited in the same way by the turns on those threads.
+
+The bound is per connection, so the time it allows grows with the number of connections that
+send without end. A single command has no limit but that of its size (see
+[Limitations](limitations.md)).
+
+*What it costs.* A connection that sends less than a turn per iteration keeps its multishot
+receive and causes no request or system call that was not there before: a pipeline of a
+thousand small commands is far below the limit. One that sends more is received one buffer
+at a time, which takes one request per 16 KiB, submitted with the others of the iteration.
+
+*Going on.* A connection can be stopped for three reasons: its turn is over, its output is
+over the limit, or its next command is a write and the disk is behind with a snapshot. It
+is stopped for one of them at a time. The turn is over only until the next iteration, which
+begins with a list of these connections, and the thread does not sleep while there is one in
+the list. All three continue at the same place of the input and can end in one another.
+
+*Connections between nodes.* They run on the same loop and use the same receive buffers, but
+are not stopped and have no turns. Their receives are queued when their completions are
+handled, which is before those of any client, so one that found no buffer free gets one
+in the next iteration.
 
 `unsafe` is confined to the buffer-ring memory (tested under Miri), the event loop, the
 system-call wrappers and the SPSC ring (tested under Miri).
@@ -171,8 +220,12 @@ system-call wrappers and the SPSC ring (tested under Miri).
 
 *Status: Implemented.*
 
-[`shardcoredb-resp`](../crates/resp/README.md) is an incremental, stateless, zero-copy RESP2
-request parser plus a reply encoder.
+[`shardcoredb-resp`](../crates/resp/README.md) is an incremental, zero-copy RESP2
+request parser plus a reply encoder. It keeps no state of its own between calls. For a
+command that arrives in many reads the connection keeps two numbers, how far the command has
+been checked and how many arguments are left: each read goes on from there, and the command
+is parsed once when it is complete, so the time it takes grows with its length and not with
+the number of reads.
 
 - `parser.parse(&buf[pos..])` returns a complete `Request` whose arguments are slices of the
   input, `Incomplete { at_least }`, or a `ParseError`. On an error the server replies
@@ -226,8 +279,11 @@ struct CommandSpec {
 | Server | `INFO`, `DBSIZE`, `SAVE`, `BGSAVE`, `LASTSAVE` | Implemented |
 | Server | `FLUSHALL`, `CONFIG GET` | Planned |
 | More string commands | `SET ... GET`, `GETDEL`, `GETEX`, `APPEND`, `STRLEN` | Future |
-| Other types | Hash, List, Set, Sorted Set, Stream | Future |
-| Transactions and scripting | `MULTI` / `EXEC`, `WATCH`, Lua and functions | Future |
+| Other types | Hash, Set ([Data types](#data-types)) | Implemented |
+| Other types | List, Sorted Set | Planned |
+| Other types | Stream | Future |
+| Transactions | `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` (see [Transactions](#transactions)) | Implemented |
+| Scripting | Lua and functions | Future |
 
 ## Sharding and cross-core dispatch
 
@@ -553,13 +609,22 @@ from one small type so that it could be exchanged.
 **Memory limit.** A shard accepts a write only if its free memory covers the pairs it was
 sent, on top of what it has set aside for writes accepted earlier, and sets that much
 aside until the part has run; other writes on the shard are refused meanwhile if they
-would use it. If a shard cannot, it refuses with `-OOM`, the coordinator withdraws the
+would use it. With a [policy that evicts](#eviction) the shard first evicts other keys until
+that much is free, for the command and for the other writes alike, and refuses only if it may
+not evict enough. If a shard cannot, it refuses with `-OOM`, the coordinator withdraws the
 command everywhere, and nothing is stored. A part that runs therefore cannot fail, which
 is why the client can be answered at the decision point. What is free has to be known
 without trying, so it is the lower bound a replicated shard uses as well (see
 [Replication: memory](replication.md#memory)): a command across shards is refused up to
 two segments (2 MiB) and 1/256 of the live bytes before a shard is full, where a command
 on one shard is still stored.
+
+**Eviction.** From the moment a shard accepts a part until the part has run or is
+withdrawn, the store evicts none of the keys it names, read or written. So a key that an
+`MSETNX` has found missing or an `EXISTS` has counted is still so when the command takes
+effect, and no pair goes to make room for a later pair of the same command. Before that, keys
+are evicted as at any other time: a reservation that waits for its turn protects nothing, and
+what an `MSET` replaces may be evicted to make its room.
 
 **Copies of hot keys.** An `MGET` or `EXISTS` across shards reads on the shards that own
 the keys, never from a thread's copies. A shard that is about to accept a write to a key
@@ -688,6 +753,345 @@ it can contain commands received after the `BGSAVE`.
 | refused by one shard | | from each other shard one message more, its counter, if it had not accepted |
 | giving way | | 1 request, then a new reservation per shard |
 | A single-shard command that follows an undecided multi-shard command of its connection and names one of its keys | 0 or 2 | 4 if the shard is another thread's (reserve, accepted, run, result) |
+
+### Transactions
+
+*Status: implemented and tested, and not measured.*
+
+`MULTI`, `EXEC`, `DISCARD`, `WATCH` and `UNWATCH` with the semantics of Redis, on keys of
+any shards. What is said about Redis below was asked of a Redis 8.12.2 server; where a
+client can see a difference, it is in the [list at the end](#differences-from-redis).
+
+**In short.** Between `MULTI` and `EXEC` commands are checked and queued on the connection;
+no shard knows of them and no key is held. `EXEC` makes them one command of the kind
+described under [Atomic across shards](#atomic-across-shards): each shard gets one
+reservation with its share of the queue, holds the keys of the share, and carries the share
+out when every shard has accepted. `WATCH` notes a number per key on the shard that owns
+it, which changes whenever the key does, and the reservation is accepted only if the number
+is still the same. A transaction whose keys are all on one shard needs no reservation: it
+is one operation, executed in one go by that shard's thread.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Cl as Client
+  participant T as Thread 0 (owns a)
+  participant X as Thread 1 (owns b)
+  Cl->>T: WATCH b
+  T->>X: watch b
+  X-->>T: number of b
+  T-->>Cl: +OK
+  Cl->>T: MULTI, INCR a, SET b 1, GET a
+  T-->>Cl: +OK, +QUEUED, +QUEUED, +QUEUED
+  Cl->>T: EXEC
+  Note over T: reserve a here:<br/>INCR a, GET a
+  T->>X: reserve (age, b watched with its number, SET b 1)
+  Note over X: first in line, number unchanged,<br/>memory set aside: b is held
+  X-->>T: accepted
+  Note over T: decided, at this time
+  T->>X: run (time)
+  Note over T,X: each carries out its share in order,<br/>lets go of its keys
+  X-->>T: replies of the share
+  T-->>Cl: array of 3 replies
+```
+
+#### Queueing
+
+A connection in a transaction keeps the request bytes of the queued commands in one buffer.
+Each command is checked when it is queued, for its name and the number of its arguments,
+and for nothing else. A command outside a transaction pays one test of a flag.
+
+| Inside a transaction | Reply at once | `EXEC` afterwards |
+|---|---|---|
+| A known command with a valid number of arguments | `+QUEUED` | Carries it out |
+| An unknown command, or a wrong number of arguments (also of `MULTI`, `DISCARD`, `WATCH`, `UNWATCH`) | The error it has outside | `-EXECABORT Transaction discarded because of previous errors.`, nothing is carried out |
+| `EXEC` with an argument | `-EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command`; the transaction is over | |
+| `MULTI` | `-ERR MULTI calls can not be nested` | Not affected |
+| `WATCH` | `-ERR WATCH inside MULTI is not allowed` | Not affected |
+| `UNWATCH` | `+QUEUED` | Element `+OK`; a watched key that had changed still makes `EXEC` fail |
+| `SAVE` | `-ERR Command not allowed inside a transaction` | `-EXECABORT …` |
+| `MSETNX` on keys of several shards | The `CROSSSLOT` error; on keys of one shard it is queued | `-EXECABORT …` |
+| A command that is more than the transaction may hold | `-ERR transaction too large …`, and the queue is freed | `-EXECABORT …` |
+
+`EXEC` and `DISCARD` outside a transaction are errors (`-ERR EXEC without MULTI`), an empty
+transaction answers an empty array, and an error that shows only when a command is carried
+out (an option of `SET` that does not exist, a value that is not an integer, a key of
+another type, a last key of an `MSET` or field of an `HSET` without a value) is that
+command's element in the reply, while the other commands take effect. Nothing is rolled
+back.
+
+#### EXEC
+
+The coordinator goes through the queue once and gives each command to the shard of its key.
+A command on keys of several shards (`MGET`, `MSET`, `DEL`, `EXISTS`) is divided as it is
+outside. A shard's **share** is the list of what falls to it, in the order of the
+queue, each entry with its number in the queue: a whole command as request bytes, or one
+shard's part of a divided one. The share names the keys to hold, a key that is both read
+and written being held for writing, and the watched keys of the shard, held for reading,
+with their numbers.
+
+If one shard has everything, watched keys included, the share is sent to it as one plain
+operation. It waits like a single-key command for a key that is held, and is then executed
+from first entry to last. Otherwise:
+
+1. *Reserve* works as for an `MSET`, with the same ages, the same giving way and so the
+   same argument that there is no deadlock and no starvation.
+2. *Accepted.* A shard whose turn has come compares the numbers of the watched keys, sets
+   aside the memory of the share, and answers *accepted* with the earliest deadline among
+   its watched keys. If a number differs it sets nothing aside and the deadline is 0. The
+   numbers are compared again at the moment of the answer, which is later if copies of hot
+   keys have to be taken back first.
+3. *Decided.* When all have accepted, the coordinator reads the time. If a deadline of a
+   watched key has passed, the key has expired or has changed: the coordinator withdraws the
+   command, and the client gets the null array. Otherwise it sends *run* with that time, by
+   which every shard carries out its share.
+4. *Replies.* Each shard sends back the encoded reply of each entry, and the coordinator
+   puts the array together. **The client is answered now**, not at the decision as an
+   `MSET` is: one more message per shard, and a second round trip before the reply.
+
+**Why the replies come last.** An `MSET` is answered at the decision because its reply is
+known there. What `INCR a` or `GET a` answer in the middle of a transaction depends on the
+entries before them. A shard could find that out at step 2 by carrying the share out on
+copies of its keys and exchanging them for the keys at step 3; that saves the second round
+trip, but it copies every value that is changed, which for a large hash or list is out of
+proportion, and every command would need a form that works on copies. Carried out at step 3
+by the same function that executes them outside, commands behave the same, including those
+of data types to come. How long keys are held for others is the same either way: from
+"accepted" to "run".
+
+**Commands that depend on each other.** Entries on one key are on one shard and are
+executed in order, each seeing what the earlier ones did: `INCR n`, `GET n`, `SET n 9`,
+`INCR n`, `DEL n`, `EXISTS n` answers 6, 6, OK, 10, 1, 0 if `n` was 5. Entries on
+different shards do not see each other, and need not: all keys are held, so no order
+between them can be observed.
+
+**Why a changed key is not answered at once.** The first shard that finds one could end the
+transaction. But the null array tells the client that the change has happened, so the
+transaction needs a place in the order of all commands, behind what its connection has sent
+before. If it were answered while an earlier `MSET` of the connection still waits for its
+turn, a `GET` behind it in the pipeline could be carried out before that `MSET`, and find
+what was there before the change. When all shards have accepted, all keys are held at one
+moment, and that is the place. A refusal for want of memory says nothing about other
+commands, and is answered at once.
+
+*Not taken:* `MSETNX` on keys of several shards. It is the one command today whose effect
+on one shard depends on another one. The shares would have to stop there: each shard
+involved carries out its entries up to the `MSETNX`, reports whether one of its keys exists
+at that point, and goes on when the coordinator has told it the answer, still holding its
+keys. That is one more round trip per such command, and a new state of the protocol, a
+decided command that stands still halfway, for one rare command. It can come with the
+first command that needs it outside a transaction as well (`RENAME`, `SMOVE`).
+
+**Order on the connection.** As for commands on several shards today: a transaction is
+decided after the earlier commands of its connection, one on a single shard that names a
+key of an undecided earlier command is sent as a reservation, and replies leave in request
+order.
+
+**Memory.** A shard accepts a share only if its free memory covers every write in it, as if
+none of them released anything, and sets that much aside. If it does not, the whole
+transaction is refused with `-EXECABORT Transaction discarded because of: OOM command not
+allowed when used memory > 'maxmemory'.`; a share without writes is never refused. So no
+command fails for lack of memory halfway, as in Redis. The same is asked before a
+transaction on one shard. A command that writes a stored value anew (`EXPIRE`) is counted
+with the longest value the key has or an earlier entry gives it. A hash or a set is counted
+once for all writes of the transaction to it ([Data types](#data-types)). One case is not
+covered: when a transaction removes fields of a hash or members of a set and then writes to
+it, the chunks that were put together can need more for a moment; on a shard that is full to
+that point, this write fails with the `OOM` error and the others take effect. With eviction,
+the bytes are set aside by evicting keys that are not held. The keys the share names, read or
+written, are held until it has run. A command added to the server has to bring two things:
+which keys it writes, and an upper bound for the memory it takes.
+
+**Copies of hot keys** are taken back before a share that writes them is accepted, and
+entries never read from a copy, as for an `MSET` and `MGET` today.
+
+#### WATCH
+
+*Status: Implemented. The code is in
+[`engine/watch.rs`](../crates/storage/src/engine/watch.rs) and
+[`dispatch/transaction.rs`](../crates/shardcoredb/src/dispatch/transaction.rs).*
+
+Each shard has a table of the keys that are watched on it: the hash of the key, how many
+connections watch it, and a number that is another one after every change. (Two keys with
+the same 64-bit hash share an entry: a change of one then counts for the other as well, so
+a transaction can fail for nothing, and is never carried out wrongly.) `WATCH` sends each
+shard its keys; the shard enters them and answers with their numbers, which the connection
+keeps. The keys of one `WATCH` are entered shard by shard, not at one moment, but all of
+them before `+OK`, so no change made after the reply is missed. To find out whether a key
+has changed, `EXEC` looks it up, which removes it if it has expired, and compares the
+number.
+
+The number is raised where the storage engine changes a key, and only if it does: there are
+four such places (an item of a key written or its deadline changed, a chunk of a split
+collection, a removal, and the sweep, which removes expired keys by itself), and one test
+of a pointer in each while nothing is watched. A key that the shard itself removes, because
+it has expired or to make room, has its number raised in the same call that removes it,
+never later. That gives what Redis does:
+
+| Between `WATCH` and `EXEC` | `EXEC` |
+|---|---|
+| The key was written by anyone, also by this connection before `MULTI`, also with the same value; got, lost or changed a deadline; was created; was created and deleted again | Null array, nothing is carried out |
+| The key expired, whether or not anything has removed it yet | Null array |
+| The key was evicted | Null array |
+| A command changed nothing: `DEL` of a missing key, `SET NX` on an existing one, `SET` of a missing key with a deadline that is past, `INCR` of a text, `PERSIST` without a deadline, `SADD` of a member that is there, `SREM` or `HDEL` of one that is not | Carried out |
+| The key had already expired when `WATCH` was sent | Carried out |
+| Watched again after a change | Null array: the first number counts |
+
+`EXEC`, whatever its outcome, `DISCARD` and the end of the connection give up all watched
+keys, and so does `UNWATCH`. An `EXEC` after a queueing error answers `EXECABORT`, also if a
+watched key has changed. An `EXEC` with an empty queue still looks at the watched keys. The
+coordinator sends the shards a message for it, or, for an `EXEC` with everything on one
+shard, that shard does it when it has compared the numbers. `INFO` has the number of keys
+that are watched, `total_watched_keys`.
+
+A `WATCH` is like a read on the shard: if a key is held for a write, it waits until that
+has run, or a write answered earlier would count as a change. It is taken from the pipeline
+when the connection's earlier commands have been answered, for the same reason, and an
+`EXEC` when the `WATCH` before it has been.
+
+A client that reads a watched key after the `+OK` and finds a value sees the one that the
+number stands for, or a later one, also if the value comes from its thread's
+[copy of a hot key](#hot-keys): the numbers travel in the same queue as the updates of the
+copies, behind them.
+
+*Not taken:* a version in every stored item, which needs no table but costs bytes for every
+key in the store, and says nothing about a key that is missing; and holding the watched
+keys, with which one idle client could stop the others.
+
+#### Time
+
+The whole transaction has one time, so a key that a `SET … PX 1` in it has stored is there
+for all later entries. It is the time of the decision and not of the reservation as for
+other commands across shards, because deadlines are computed from it (`EXPIRE k 1`) and a
+reservation can have waited. The window described under *Deadlines* above stays: a key
+whose deadline lies between that time and the moment a shard runs its share may have been
+removed already.
+
+#### Limits
+
+| | Limit | Beyond it |
+|---|---|---|
+| Entries: queued commands, where each key of a command on several keys counts as one, plus watched keys | 16,384 per connection | The command is refused, `EXEC` answers `EXECABORT`; a `WATCH` is refused and watches nothing new |
+| Bytes of the queued requests and the watched keys | 16 MiB per connection | The same |
+| Time between `MULTI` and `EXEC` | None: an open transaction holds no key and keeps nobody waiting, only its bytes | |
+| Time a shard is taken up by one share | None of its own; at most 16,384 entries. Less than 10 ms with small values is the aim. To be measured: a share of 16,384 small writes, and the longest wait of another client of that thread meanwhile. If it takes longer, the limit is lowered or the time is stated here | |
+| Size of the reply | `--output-buffer-hard-limit`, as for every command. The transaction has been carried out when the connection is closed | |
+
+Libraries send ordinary pipelines as transactions (redis-py does by default), with
+thousands of commands, hence a limit in the thousands. With C connections the queues take
+at most C × 16 MiB. They do not count towards `--max-memory`, as input does not today. From
+`EXEC` to the decision the bytes exist twice, as those of an `MSET` do. For flow control an
+`EXEC` counts as many outstanding results as it has entries, so a connection is not read
+further while a large one is under way.
+
+#### Lost connections
+
+If a connection is lost before its `EXEC` has been received, the queue is dropped and
+nothing has happened. If it is lost afterwards, the transaction is carried out or fails as
+if the client were there, whole in either case, and the reply is dropped. A client that
+loses its connection while waiting for the reply cannot know which, as with Redis.
+
+#### Commands without a key, and blocking commands
+
+- `PING`, `HELLO`, `CLIENT`, `COMMAND`, `LASTSAVE` and `DEBUG` are carried out by the
+  coordinator when it puts the reply together.
+- `DBSIZE`, `INFO` and `BGSAVE` ask every shard, name no key that would order them, and are
+  carried out after the other entries have run and let go of their keys, as if they had
+  been sent right after the transaction. Their replies stand in their places. Carried out
+  in their place, they would have to wait, while keys are held, for the writes of others.
+- The server has no blocking command yet. One that is added has to have a form that does
+  not wait: in a transaction `BLPOP` takes an element if there is one and answers null
+  otherwise, whatever its timeout. Clients blocked elsewhere on a key that a transaction
+  fills are served when the share has run, not between its entries.
+
+#### With `--multi-key split` and with `--peers`
+
+*`--multi-key split`*: nothing is ordered across shards, so a transaction has to be on
+**one shard**, which it is with a hash tag. The first key that `WATCH` or a queued command
+names chooses the shard. A command that names a key of another one gets the `CROSSSLOT`
+error and `EXEC` answers `EXECABORT`, as in Redis Cluster; a `WATCH` gets the error and
+watches nothing new. Carrying such a transaction out in pieces is not offered: a client
+that sends `MULTI` asks for the opposite.
+
+*`--peers`*: refused, and nothing of a transaction reaches a log. It would have to be one
+entry in the log of its shard, and across shards an agreement between replication groups,
+which do not exist.
+
+- `MULTI` is answered `+OK`. Every command after it, also one without a key and `MEMBER`,
+  is refused with an error that says that transactions are not available with `--peers` and
+  that nothing was done, and `EXEC` answers `EXECABORT` with the same words. `DISCARD`
+  answers `+OK`. After `EXEC` or `DISCARD` commands work again.
+- `WATCH` is answered with the same error.
+- These replies take their places in the reply queue, so none of them overtakes the reply
+  of an earlier command of the connection that waits for the log.
+
+If `MULTI` itself were refused, a client that sends all in one pipeline would have its
+commands carried out one by one, without the protection it asked for.
+
+#### Cost in messages
+
+Per other shard that has a share:
+
+| | Messages | Round trips before the reply |
+|---|---|---|
+| Transaction on one shard | 0, or 2 if it is another thread's | 0 or 1 |
+| Transaction across shards | 4 (reserve, accepted, run, replies) | 2 |
+| With `DBSIZE` or `INFO` in it, however many | 2 more, for every other thread | 1 more |
+| `EXEC` that fails because a key changed | 3 (reserve, accepted, withdraw); 2 if everything is on that shard | 1 |
+| `WATCH` | 2 | 1 |
+| Giving up watched keys | 1 per shard with such keys, in the batch that is sent anyway; 0 after an `EXEC` with everything on one shard | |
+
+#### Differences from Redis
+
+1. A transaction has a limit of 16,384 entries and 16 MiB.
+2. A lack of memory is reported by `EXEC` only, not when a write is queued. It is judged
+   per shard and by an upper bound: a transaction with writes can be refused although it would
+   just have fitted (from about 2 MiB before its shard is full, as an `MSET` across shards
+   is), and one that deletes before it writes gets no credit for what it deletes.
+3. `DBSIZE` and `INFO` count all writes of their transaction, also those queued after them,
+   and like outside a transaction not at one moment across shards: writes of other clients
+   can be counted on some. `BGSAVE` is answered as outside (`Background saving started`,
+   or an error if one is running), not with `Background saving scheduled`.
+4. With `--multi-key split` all keys must be on one shard, as in a slot of Redis Cluster,
+   but what shares a shard is not what shares a slot, except by a hash tag.
+5. `MSETNX` on keys of several shards is refused in a transaction, with the `CROSSSLOT`
+   error.
+6. With `--peers` there are no transactions.
+7. A snapshot can hold the effect of a transaction on some shards and not on others, if it
+   starts while the transaction is under way. On one shard it holds the share whole or not
+   at all.
+8. A `GET` answered from a copy of a hot key can, for a transaction on one shard as for a
+   single write, be answered with the old value on one thread while another has the new
+   one (see [Hot keys](#hot-keys)). A transaction across shards does not have this window.
+9. The window of a key that expires just while a transaction runs, under *Time*. It is there
+   for a watched key as well: one that expires between the decision and the moment its shard
+   runs the share can be missing for a `GET` in a transaction that was carried out.
+10. `RESET` and `QUIT`, which end a transaction in Redis, are not commands of this server.
+    When they are added they have to.
+
+#### How it is tested
+
+- The model test of the ordering (`tests/ordering.rs`) has transactions with and without
+  watched keys among its commands: under every order of messages there must be one
+  sequential order of all commands that explains all replies, and a transaction must fail
+  if that order has a change between the `WATCH` and the `EXEC`, and must not otherwise.
+- The model test of the storage engine compares the number of a watched key with what the
+  random commands did to it, strings and hashes of both forms, with expiry, the sweep, the
+  cleaner and snapshots: another number after every change, the same one without any.
+- The differential test sends the same transactions to Redis, with wrong commands, watched
+  keys changed by a second connection, expiry, and every row of the tables above.
+- On a real server: transfers between accounts on several shards, by transactions and by
+  `WATCH` with retries, while others add up all accounts with `MGET`; the sum must never
+  differ, and no transfer may be lost. Connections cut at every stage; afterwards no key may be held or watched.
+- Faults put in on purpose, each of which a test has to find: no comparison of the numbers,
+  no number raised when the shard removes an expired key or evicts one, or raised only
+  later than the removal, a `WATCH` that does not wait for a held key, watched keys that are
+  not given up, a deadline judged by each shard's own time, a memory bound that ignores an
+  earlier entry.
+- With `--peers`: `SET`, `MULTI`, `SET`, `EXEC` in one write gives the four replies in that
+  order, and the second `SET` is not stored; after `EXEC` and after `DISCARD` commands work
+  again.
+- The benchmark of plain `GET` and `SET` must not become slower.
 
 ## Hot keys
 
@@ -1015,8 +1419,8 @@ and leaves the old entry dead.
   at most 1.25 times the live bytes plus that floor. A test deletes or expires a random
   90% of the keys and holds the engine to this bound.
 - *What is not bounded.* The step is fixed. If clients produce garbage faster than one step
-  per loop iteration collects it (a long pipeline of overwrites does: a thread executes
-  everything it has received before it cleans again), dead bytes grow. With a memory limit
+  per loop iteration collects it (long pipelines of overwrites do: a thread executes up to a
+  turn of every connection before it cleans again), dead bytes grow. With a memory limit
   (`--max-memory`) they grow until the shard is full; from then on every write that needs
   room cleans until it has some, which paces the writers to the cleaner, and the dead
   bytes can be nearly all of the limit that is not live data until the burst is over.
@@ -1197,19 +1601,19 @@ are held, and nothing while none is. Held are:
   more than the values they replace, the shard's part is answered with `-OOM` before anything
   is written or evicted for it;
 - the key of the write that needs the room, so that `INCR`, `SET ... KEEPTTL` and `EXPIRE`
-  do not evict what they are about to change.
-
-A command that needs room on several shards at once can use the same table
-(`Engine::hold`, `unhold`) for its keys, and `Engine::evict_until_free` to have the room
-before it says that it does. Nothing uses the second today.
+  do not evict what they are about to change;
+- the keys that a command across shards names, from when the shard has accepted its part until
+  the part has run ([Atomic across shards](#atomic-across-shards)). The room for its pairs is
+  made before the shard accepts (`Engine::evict_until_free`): as many bytes as the pairs
+  need on top of what is set aside already, and no more.
 
 **Collections are not evicted.** A large [hash](#data-types) is many entries of the log, and
 one of them must not go without the others, so a walk copies every entry of a collection,
 small ones too, whatever the policy and however long ago it was used. Each segment counts the
 bytes of such entries (4 bytes per segment), and the log their sum: a segment that holds
 little else is passed over, and a write that could not fit next to the collections is refused
-at once, without a walk. Writes to hashes take their room from strings like any other write.
-What a removed hash still takes up is released before a string is evicted. What is needed to
+at once, without a walk. Writes to collections take their room from strings like any other
+write. What a removed one still takes up is released before a string is evicted. What is needed to
 evict a hash as one key is under [Data types](#data-types).
 
 **Snapshots.** Evicting a key is removing it: the key is serialized first if a snapshot in
@@ -1356,9 +1760,9 @@ All Future:
 
 ## Data types
 
-*Status: hashes are Implemented (`crates/storage/src/collection`, and
-`crates/shardcoredb/src/collections.rs` for the commands), without `--peers` only. Lists, sets
-and sorted sets are Planned; what this section says about them is their design.*
+*Status: hashes and sets are Implemented (`crates/storage/src/collection`, and
+`crates/shardcoredb/src/collections.rs` for the commands), without `--peers` only. Lists and
+sorted sets are Planned; what this section says about them is their design.*
 
 A key holds a string or a collection. A collection is stored in the same log as the strings,
 in one of two forms, and both forms use one encoding of their elements.
@@ -1403,13 +1807,13 @@ and the garbage it leaves grow with the whole collection, not with the field. At
 a change costs what a `SET` of a 1 KiB string costs, which the log and the cleaner are built
 for; the item also stays far below the 4096 bytes over which an item leaves the log for a
 heap block. Above the limit the cost would go on growing; the split form stops it there. A
-hash of a single field is packed whatever its size: there is nothing to divide.
+collection of a single entry is packed whatever its size: there is nothing to divide.
 
 When the elements get shorter, the item keeps its size and the end of it is marked unused, as
 long as that is at most an eighth of it (or 16 bytes): a counter that loses a digit is
 written in place and gets the digit back in place. If there is no memory for a shorter copy,
-the item keeps the unused end whatever its length. So `HDEL` never needs memory, and never
-fails.
+the item keeps the unused end whatever its length. So `HDEL` and `SREM` never need memory, and
+never fail.
 
 ### Large collections: chunks in the log
 
@@ -1452,7 +1856,8 @@ number of hashes. Dead bytes and unused parts of segments are not in it, as for
 A hash is split from 65 fields on and then pays for the record and the table of its chunks,
 about 280 bytes, which shows at 100 fields. Changes leave a chunk with up to an eighth
 of unused space, which the table does not show: after five million changes of random fields to
-values of 8 to 24 bytes, the log held 27.9 bytes per field.
+values of 8 to 24 bytes, the log held 27.9 bytes per field. A set is stored the same way
+without the values; its bytes per member have not been measured.
 
 *The size of a chunk* was chosen by measurement: the storage engine alone, one thread, two
 million fields in hashes of 1,000 or 100,000 fields, a cleaner's step after every 16
@@ -1503,8 +1908,8 @@ and a split hash has at least two chunks.
 **What bounds a chunk.** The average is bounded by the rule above; a single chunk is bounded
 by how evenly the hash spreads the fields. Linear hashing adds an unevenness of its own:
 chunks that are not divided yet in the current round hold twice what the divided ones do. The
-hash is SipHash with a random key that every shard draws when it starts and that no command
-reveals, so a client cannot choose fields that fall into one chunk, however it chooses them,
+hash is SipHash with a random key, one for each collection, drawn when it is split, which no
+command reveals, so a client cannot choose fields that fall into one chunk, however it chooses them,
 and chance alone does not put more than a few times the average there. If fields do collide,
 in all the bits that count, no number of chunks separates them, and nothing splits their
 chunk: it grows with them. The hash stays correct then; a read of such a field scans, and a
@@ -1525,11 +1930,15 @@ one chunk) is refused like one that finds no memory.
 | `DEL`, `SET` over it, expiry of a split collection | The item of the key is removed and the collection is marked as dying, at once. Its chunks are released by the cleaner's regular call, a bounded number per iteration; until then they count as live bytes. The cleaner drops a dying chunk it meets instead of copying it |
 | Snapshot | Bounded steps over the chunk tables; see below |
 
-**One command, all or nothing.** An `HSET` of several fields works out what it will append
-(the new packed item, or every chunk it changes, once each) and asks the log for the room for
-all of it before it writes the first. If the room is not there it has changed nothing, and
-the answer is `-OOM`. The division of chunks comes after the fields are stored; one that
-finds no room is left for a later change.
+**One command, all or nothing.** An `HSET` of several fields, or an `SADD` of several members,
+works out what it will append (the new packed item, or every chunk it changes, once each) and
+asks the log for the room for all of it before it writes the first. What is there already
+counts as such: an `SADD` of members the set has changes nothing, and makes no room for them.
+If the room is not there it has changed nothing, and the answer is `-OOM`; a shard that has
+garbage to clean first makes room for all of it, and tries again then. So many fields that the
+chunks there are would get long (more than eight new ones for each) are written together with
+the chunks they need, the whole collection anew. Otherwise the division of
+chunks comes after the fields are stored; one that finds no room is left for a later change.
 
 **Memory.** Chunks are items of the log, so they are under `--max-memory` like strings and
 counted in `used_memory`, `log_live_bytes` and the rest without a change. The records and
@@ -1557,25 +1966,26 @@ store:
    to give; and a write that waits for room goes on releasing them before it asks for another
    victim.
 
-**What transactions will need.** `MULTI` / `EXEC` is not built. Three things are prepared for
-it, or have their place:
+**In a transaction** every command on a collection can take part. Three things are there for it:
 
-1. *Which keys a command writes.* Every command on a hash has one key, its first argument,
-   and is found by it like `SET`; `HSET`, `HSETNX`, `HDEL` and `HINCRBY` say that they are
-   writes (`CollectionCommand::is_read`).
-2. *A bound on the memory of a write before it runs.* `Engine::hash_set_need` gives it, in
-   the unit of `Engine::set_need`: the new item of a packed hash, or the chunks it is split
-   into; for a split hash the chunks its fields belong to, and what is added by divisions.
-   Writes accepted together within what is free are stored, which a test checks against
-   random hashes in a nearly full log. The bound is that of the hash as it is; a write that
-   follows others to the same key in one transaction adds theirs. `HDEL` needs nothing. The
-   server does not ask for the bound yet, because replicated shards, which ask it for
-   strings, take no hashes.
-3. *One place to notice a change.* Every change of a key goes through one of three functions
-   of the engine: `mark` (an item of a key was written, in place or anew, or its deadline
-   changed), `remove` (the key is gone, also because it has expired) and `begin_change` (a
-   chunk of a split hash is about to change). Moving items, by the cleaner, goes through none
-   of them.
+1. *Which keys a command writes.* Every command on a collection has one key, its first argument,
+   and is found by it like `SET`; `HSET`, `HSETNX`, `HDEL`, `HINCRBY`, `SADD` and `SREM` say
+   that they are writes (`CollectionCommand::is_read`).
+2. *A bound on the memory of a write before it runs.* `Engine::hash_set_need` and
+   `Engine::set_add_need` give it, in the unit of `Engine::set_need`: the new item of a packed
+   hash, or the chunks it is split into; for a split hash the chunks its fields belong to, and
+   what is added by divisions. Writes accepted together within what is free are stored, which a
+   test checks against random hashes in a nearly full log. That bound is for the hash as it is.
+   For a transaction that writes to one hash or set several times,
+   `Engine::hash_changes_need` and `Engine::set_changes_need` count all of its fields or
+   members once: what one write replaces is free for the next, so the collection takes what it
+   grows by, and once more the part that is there twice while it is written. `HDEL` and `SREM`
+   need nothing.
+3. *One place to notice a change*, for [`WATCH`](#watch). Every change of a key goes through
+   one of four functions of the engine: `mark` (an item of a key was written, in place or
+   anew, or its deadline changed), `remove` (the key is gone, also because it has expired),
+   `sweep` (which removes expired keys by itself) and `begin_change` (a chunk of a split
+   collection is about to change). Moving items, by the cleaner, goes through none of them.
 
 **Sorted sets and lists** use the same chunks, chosen differently. A sorted set keeps
 member to score in hashed chunks like a hash, and the order in a counted B+ tree: its
@@ -1602,17 +2012,25 @@ The file keeps format number 1: the reading of string records and of everything 
 records does not change. A server from before this work refuses a file that holds a
 collection ("a record has unknown flags"), and reads every file without one.
 
-The key record of a split collection holds no elements but how many there are and their
-bytes. A loader makes room for the right number of chunks at once, and at the end it checks
-that every element has come: a file that lacks a part is refused.
+The key record of a split collection holds no elements but how many there are, how many parts
+they come in, and the key of the hash that says which chunk a field is in. Each part begins
+with the number of its chunk, and a chunk without elements has a part as well. So the loader
+writes every chunk once, as it was: loading takes no more room than the collection took, and
+what fitted under a limit fits under it again. Hashing the fields anew instead would change
+nearly every chunk with every part, for which there would have to be room twice.
+
+The file decides about the layout then, so the loader takes nothing in it on trust. A chunk is
+made when its part has been read, not when the key record claims it. Every field is hashed and
+has to belong to the chunk it is in, and to be there once; every part has to come once, and
+at the end the parts and the elements have to be as many as the key record says. Anything else
+is refused.
 
 The walk goes through the index of keys as before and then through the chunk tables, a
 bounded number of chunks per step. The rule for changes is the one for keys: a chunk that
 the walk has not reached and that was not written since the snapshot began is serialised
 before it is changed, divided, merged or released, and every chunk written meanwhile carries
 the snapshot's number and is left out. The key record of a collection is always written
-before its first part. A loader adds the elements of each part to the collection its key
-record created; if the key record's deadline has passed, the parts are skipped with it.
+before its first part. If the key record's deadline has passed, the parts are skipped with it.
 Parts carry the key, so a snapshot loads with another number of threads as before.
 
 A server with `--peers` stores no collections (the commands are refused there) and refuses
@@ -1620,13 +2038,14 @@ a file that holds one.
 
 ### Replies of large collections
 
-`HGETALL`, `HKEYS` and `HVALS` build their reply in one piece, on the thread of the shard:
-a hash of a million fields is a reply of tens of megabytes and a stall of that thread in
+`HGETALL`, `HKEYS`, `HVALS` and `SMEMBERS` build their reply in one piece, on the thread of the
+shard: a hash of a million fields is a reply of tens of megabytes and a stall of that thread in
 proportion, as in Redis. The size is known before (the number and bytes of the elements are
 kept), so the buffer is reserved once, and a reply that would exceed
-`--output-buffer-hard-limit` is answered with an error instead of being built and then
-costing the client its connection. With the limit off there is no check. `HMGET` learns the
-size of its reply only while it builds it, and stops at the limit. A cursor over the chunk table is what `HSCAN` will use.
+`--output-buffer-hard-limit` is answered with an error instead of being built and then costing
+the client its connection. With the limit off there is no check. `HMGET` learns the size of its
+reply only while it builds it, and stops at the limit. A cursor over the chunk table is what
+`HSCAN` and `SSCAN` will use.
 
 ## TTL and expiry
 
@@ -1732,7 +2151,7 @@ Known costs: a walk step serialises up to one index segment (about 3,500 keys) i
 iteration, which delays the requests of that iteration; under load a snapshot takes about
 forty times the CPU time of its walk; and a burst of writes beyond the backlog limit waits
 for the disk. Earlier versions let the thread wait in place at that limit, in the middle of
-an iteration that can hold 16 MiB of requests, so that no client of the thread got a reply
+an iteration that could hold 16 MiB of requests, so that no client of the thread got a reply
 until the disk had taken what they copied: 10 to 20 seconds on a disk that takes 1 MiB per
 second. Before that they serialised a whole index segment ahead of the first change to it,
 and a thread whose 1 MiB buffer was full waited for the disk: on a laptop VM at 10 million

@@ -9,6 +9,7 @@ on:
       - crates/spsc/**
       - crates/storage/**
       - docker/dev/redis-diff.sh
+      - Makefile
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/server.yml
@@ -19,6 +20,7 @@ on:
       - crates/spsc/**
       - crates/storage/**
       - docker/dev/redis-diff.sh
+      - Makefile
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/server.yml
@@ -47,7 +49,7 @@ jobs:
       - name: Unit and integration tests
         run: cargo test --package shardcoredb --package shardcoredb-spsc --locked
       - name: Integration tests (release build)
-        run: cargo test --package shardcoredb --locked --release --test server --test multicore --test snapshot --test backpressure --test memory_limit
+        run: cargo test --package shardcoredb --locked --release --test server --test multicore --test snapshot --test backpressure --test turns --test memory_limit
         env:
           # More random pipelines per server configuration than the default.
           SHARDCOREDB_ORDERING_SEEDS: "100"
@@ -81,6 +83,30 @@ jobs:
         env:
           COMMANDS: "100000"
           SERVER_ARGS: "--output-buffer-limit 64"
+
+  split-commands:
+    # The suites of the server once more, against a server that splits
+    # commands on keys of several shards (`--multi-key split`): the part
+    # `check-split` of `make check`. The limit is that of the step, since a
+    # job that runs out of time is cancelled and keeps nothing.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SHARDCOREDB_REQUIRE_IO_URING: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: The suites of the server with commands split between shards
+        timeout-minutes: 20
+        shell: bash
+        run: make check-split TEST_FLAGS="--locked --no-fail-fast" 2>&1 | tee "$RUNNER_TEMP/output.txt"
+      - name: Keep the output of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: split-commands-output
+          path: ${{ runner.temp }}/output.txt
 
   miri:
     # The two places with pointer arithmetic that can be exercised without a

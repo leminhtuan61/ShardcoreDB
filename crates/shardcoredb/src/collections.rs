@@ -1,6 +1,7 @@
-//! The commands on collections, so far hashes: `HSET`, `HSETNX`, `HGET`,
+//! The commands on collections, so far hashes (`HSET`, `HSETNX`, `HGET`,
 //! `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`,
-//! `HSTRLEN` and `HINCRBY`; and `TYPE`.
+//! `HSTRLEN` and `HINCRBY`) and sets (`SADD`, `SREM`, `SISMEMBER`, `SCARD`
+//! and `SMEMBERS`); and `TYPE`.
 //!
 //! Each of them has one key, so each is executed as a whole by the shard
 //! that owns it, like the commands in [`command`](crate::command), from
@@ -8,7 +9,7 @@
 //! errors are those of Redis in RESP2. Where they differ:
 //!
 //! * `HSET` stores all of its fields or, if there is no memory for all of
-//!   them, none.
+//!   them, none; and so does `SADD` with its members.
 //! * A reply that alone exceeds the hard limit of the output buffer is an
 //!   error instead ([`Engine::set_reply_limit`]): it would cost the client
 //!   its connection, and the server the work and the memory of building it.
@@ -43,11 +44,16 @@ pub(crate) enum CollectionCommand {
     Hvals,
     Hstrlen,
     Hincrby,
+    Sadd,
+    Srem,
+    Sismember,
+    Scard,
+    Smembers,
 }
 
 impl CollectionCommand {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 13] = [
+    pub(crate) const ALL: [Self; 18] = [
         Self::Type,
         Self::Hset,
         Self::Hsetnx,
@@ -61,6 +67,11 @@ impl CollectionCommand {
         Self::Hvals,
         Self::Hstrlen,
         Self::Hincrby,
+        Self::Sadd,
+        Self::Srem,
+        Self::Sismember,
+        Self::Scard,
+        Self::Smembers,
     ];
 
     /// Looks a command up by its name in upper case.
@@ -79,6 +90,11 @@ impl CollectionCommand {
             b"HVALS" => Self::Hvals,
             b"HSTRLEN" => Self::Hstrlen,
             b"HINCRBY" => Self::Hincrby,
+            b"SADD" => Self::Sadd,
+            b"SREM" => Self::Srem,
+            b"SISMEMBER" => Self::Sismember,
+            b"SCARD" => Self::Scard,
+            b"SMEMBERS" => Self::Smembers,
             _ => return None,
         })
     }
@@ -99,11 +115,19 @@ impl CollectionCommand {
             Self::Hvals => "hvals",
             Self::Hstrlen => "hstrlen",
             Self::Hincrby => "hincrby",
+            Self::Sadd => "sadd",
+            Self::Srem => "srem",
+            Self::Sismember => "sismember",
+            Self::Scard => "scard",
+            Self::Smembers => "smembers",
         }
     }
 
     pub(crate) fn is_read(self) -> bool {
-        !matches!(self, Self::Hset | Self::Hsetnx | Self::Hdel | Self::Hincrby)
+        !matches!(
+            self,
+            Self::Hset | Self::Hsetnx | Self::Hdel | Self::Hincrby | Self::Sadd | Self::Srem
+        )
     }
 
     /// `true` if a request of `args` arguments (the name included) has an
@@ -111,9 +135,10 @@ impl CollectionCommand {
     pub(crate) fn arity_ok(self, args: usize) -> bool {
         match self {
             Self::Type | Self::Hgetall | Self::Hlen | Self::Hkeys | Self::Hvals => args == 2,
-            Self::Hget | Self::Hexists | Self::Hstrlen => args == 3,
+            Self::Scard | Self::Smembers => args == 2,
+            Self::Hget | Self::Hexists | Self::Hstrlen | Self::Sismember => args == 3,
             Self::Hsetnx | Self::Hincrby => args == 4,
-            Self::Hmget | Self::Hdel => args >= 3,
+            Self::Hmget | Self::Hdel | Self::Sadd | Self::Srem => args >= 3,
             // The key, and pairs of field and value.
             Self::Hset => args >= 4 && args.is_multiple_of(2),
         }
@@ -140,9 +165,38 @@ impl CollectionCommand {
             }
             // It stores at most the 20 digits of an integer.
             Self::Hincrby => store.hash_set_need(arg(1), &[(arg(2), &[b'0'; 20])], now_ms),
-            // Removing fields takes nothing.
+            Self::Sadd => {
+                let members = (2..request.len()).map(arg);
+                with_slice(members, Default::default(), |members| {
+                    store.set_add_need(arg(1), members, now_ms)
+                })
+            }
+            // Removing fields or members takes nothing.
             _ => 0,
         }
+    }
+
+    /// The pairs of field and value the command stores at most, if it is one
+    /// that stores any.
+    pub(crate) fn stored<'a>(
+        self,
+        request: Request<'_, 'a>,
+    ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+        let pairs = match self {
+            Self::Hset | Self::Hsetnx => request.len() / 2 - 1,
+            Self::Hincrby => 1,
+            _ => 0,
+        };
+        let number = (self == Self::Hincrby).then_some(&[b'0'; 20][..]);
+        pairs_of(request)
+            .take(pairs)
+            .map(move |(field, value)| (field, number.unwrap_or(value)))
+    }
+
+    /// The members the command adds to a set, if it is one that adds any.
+    pub(crate) fn added<'a>(self, request: Request<'_, 'a>) -> impl Iterator<Item = &'a [u8]> {
+        let members = if self == Self::Sadd { usize::MAX } else { 0 };
+        request.args().skip(2).take(members)
     }
 
     /// The reply on a server that replicates its shards: neither its log
@@ -226,6 +280,7 @@ impl<S: ServerStore> Engine<S> {
                     None => "none",
                     Some(KeyType::String) => "string",
                     Some(KeyType::Hash) => "hash",
+                    Some(KeyType::Set) => "set",
                 };
                 encode::simple_string(out, name);
             }
@@ -294,6 +349,37 @@ impl<S: ServerStore> Engine<S> {
                 Err(_) => encode::error(out, WRONG_TYPE),
             },
             CollectionCommand::Hincrby => self.hincrby(key, arg(2), arg(3), out),
+            CollectionCommand::Sadd => {
+                let members = (2..request.len()).map(arg);
+                let store = &mut self.store;
+                let answer = with_slice(members, Default::default(), |members| {
+                    store.set_add(key, members, now_ms)
+                });
+                match answer {
+                    Ok(added) => encode::integer(out, added as i64),
+                    Err(error) => collection_error(out, error),
+                }
+            }
+            CollectionCommand::Srem => {
+                let members = (2..request.len()).map(arg);
+                let store = &mut self.store;
+                let answer = with_slice(members, Default::default(), |members| {
+                    store.set_remove(key, members, now_ms)
+                });
+                match answer {
+                    Ok(removed) => encode::integer(out, removed as i64),
+                    Err(_) => encode::error(out, WRONG_TYPE),
+                }
+            }
+            CollectionCommand::Sismember => match self.store.set_has(key, arg(2), now_ms) {
+                Ok(there) => encode::integer(out, i64::from(there)),
+                Err(_) => encode::error(out, WRONG_TYPE),
+            },
+            CollectionCommand::Scard => match self.store.set_size(key, now_ms) {
+                Ok(size) => encode::integer(out, size.members as i64),
+                Err(_) => encode::error(out, WRONG_TYPE),
+            },
+            CollectionCommand::Smembers => self.smembers(key, out),
         }
     }
 
@@ -333,15 +419,9 @@ impl<S: ServerStore> Engine<S> {
             Listed::Values => (size.fields, size.value_bytes),
             Listed::Both => (2 * size.fields, size.field_bytes + size.value_bytes),
         };
-        // The least the reply can take. It takes a digit or more on top for
-        // each element of ten bytes or more; what that amounts to shows
-        // while it is built.
-        let least = bytes + BULK_OVERHEAD * elements;
-        if least > limit {
-            return self.too_long(start, out);
+        if !self.begin_list(elements, bytes, out) {
+            return;
         }
-        out.reserve(least + elements);
-        encode::array_header(out, elements);
         // It is a hash or nothing: the size has just been asked for.
         let _ = self.store.hash_each(key, self.now_ms, &mut |field, value| {
             if listed != Listed::Values {
@@ -355,6 +435,43 @@ impl<S: ServerStore> Engine<S> {
         if out.len() - start > limit {
             self.too_long(start, out);
         }
+    }
+
+    /// `SMEMBERS key`.
+    fn smembers(&mut self, key: &[u8], out: &mut Vec<u8>) {
+        let start = out.len();
+        let limit = self.limit();
+        let Ok(size) = self.store.set_size(key, self.now_ms) else {
+            return encode::error(out, WRONG_TYPE);
+        };
+        if !self.begin_list(size.members, size.bytes, out) {
+            return;
+        }
+        // It is a set or nothing: the size has just been asked for.
+        let _ = self.store.set_each(key, self.now_ms, &mut |member| {
+            bulk(out, member);
+            within(out.len() - start, limit)
+        });
+        if out.len() - start > limit {
+            self.too_long(start, out);
+        }
+    }
+
+    /// Begins a reply of `elements` strings of `bytes` bytes in all, or
+    /// answers with an error, and returns `false`, if it is sure to exceed
+    /// the limit.
+    fn begin_list(&self, elements: usize, bytes: usize, out: &mut Vec<u8>) -> bool {
+        // The least the reply can take. It takes a digit or more on top for
+        // each element of ten bytes or more; what that amounts to shows
+        // while it is built.
+        let least = bytes + BULK_OVERHEAD * elements;
+        if least > self.limit() {
+            self.too_long(out.len(), out);
+            return false;
+        }
+        out.reserve(least + elements);
+        encode::array_header(out, elements);
+        true
     }
 
     fn limit(&self) -> usize {
@@ -563,11 +680,59 @@ mod tests {
     }
 
     #[test]
+    fn members_are_added_looked_up_and_removed() {
+        let mut e = Both::new();
+        assert_eq!(e.run("SADD s a 1 b a"), ":3\r\n");
+        assert_eq!(e.run("sadd s b 2"), ":1\r\n");
+        assert_eq!(e.run("SADD s a b"), ":0\r\n");
+        assert_eq!(e.run("TYPE s"), "+set\r\n");
+        assert_eq!(e.run("SCARD s"), ":4\r\n");
+        assert_eq!(e.run("SCARD none"), ":0\r\n");
+        assert_eq!(e.run("SISMEMBER s 1"), ":1\r\n");
+        assert_eq!(e.run("SISMEMBER s 01"), ":0\r\n");
+        assert_eq!(e.run("SISMEMBER none a"), ":0\r\n");
+        assert_eq!(
+            e.run("SMEMBERS s"),
+            "*4\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\na\r\n$1\r\nb\r\n"
+        );
+        assert_eq!(e.run("SMEMBERS none"), "*0\r\n");
+        assert_eq!(e.run("PEXPIRE s 100"), ":1\r\n");
+        // Changes of the members leave the deadline alone.
+        assert_eq!(e.run("SREM s a x a 1"), ":2\r\n");
+        assert_eq!(e.run("SADD s c"), ":1\r\n");
+        assert_eq!(e.run("PTTL s"), ":100\r\n");
+        assert_eq!(e.run("SREM none a"), ":0\r\n");
+        // The last member takes the key with it.
+        assert_eq!(e.run("SREM s b c 2"), ":3\r\n");
+        assert_eq!(e.run("EXISTS s"), ":0\r\n");
+        e.run("SADD s a");
+        e.run("PEXPIRE s 100");
+        e.at(NOW + 101);
+        assert_eq!(e.run("SMEMBERS s"), "*0\r\n");
+        assert_eq!(e.run("TYPE s"), "+none\r\n");
+    }
+
+    #[test]
     fn a_key_of_the_other_type_is_refused() {
         let mut e = Both::new();
         e.run("SET s 1");
         e.run("HSET h f 1");
+        e.run("SADD m f");
         for command in [
+            "SADD s f",
+            "SADD h f",
+            "SREM h f",
+            "SISMEMBER s f",
+            "SISMEMBER h f",
+            "SCARD h",
+            "SMEMBERS h",
+            "HSET m f v",
+            "HGET m f",
+            "HLEN m",
+            "HGETALL m",
+            "HINCRBY m f 1",
+            "GET m",
+            "INCR m",
             "HSET s f v",
             "HSETNX s f v",
             "HGET s f",
@@ -643,6 +808,13 @@ mod tests {
             "HSTRLEN h",
             "HINCRBY h f",
             "HINCRBY h f 1 2",
+            "SADD s",
+            "SREM s",
+            "SISMEMBER s",
+            "SISMEMBER s a b",
+            "SCARD",
+            "SCARD s a",
+            "SMEMBERS s a",
         ] {
             let name = command.split(' ').next().unwrap().to_lowercase();
             assert_eq!(
@@ -673,9 +845,11 @@ mod tests {
                 run(&mut e, &[b"HSET", b"h", field.as_bytes(), b"0123456789"]),
                 ":1\r\n"
             );
+            run(&mut e, &[b"SADD", b"s", field.as_bytes()]);
         }
         for argv in [
-            &[&b"HGETALL"[..], b"h"][..],
+            &[&b"SMEMBERS"[..], b"s"][..],
+            &[b"HGETALL", b"h"],
             &[b"HKEYS", b"h"],
             &[b"HVALS", b"h"],
             &[b"HMGET", b"h", b"field-1", b"field-2", b"field-3"],

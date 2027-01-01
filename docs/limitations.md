@@ -6,12 +6,12 @@ of the code on `main`, then those of a [replicated cluster](#replication).
 
 ## Out of scope for the first release
 
-- `MULTI`/`EXEC`, Lua scripting, and a cluster mode in the sense of Redis
-  Cluster (slots, `-MOVED`, keys spread over nodes).
+- Lua scripting, and a cluster mode in the sense of Redis Cluster (slots, `-MOVED`, keys
+  spread over nodes).
 - Replication in the default build. It exists behind the cargo feature `replication`, to
   be tested and measured, with limits of its own ([below](#replication)).
-- Data types other than strings and hashes: no lists, sets, sorted sets or streams. Time
-  limits on the fields of a hash, and `HSCAN`.
+- Data types other than strings, hashes and sets: no lists, sorted sets or streams. Time
+  limits on the fields of a hash, `HSCAN` and `SSCAN`, and the commands on several sets.
 - RESP3.
 - Durability beyond point-in-time snapshots, without `--peers` (no append-only file; the
   write-ahead log belongs to replication).
@@ -33,17 +33,11 @@ of the code on `main`, then those of a [replicated cluster](#replication).
     reach the shard and get its turn there. The other way round, an `MGET` that has to wait
     on one shard can return a value of another shard whose time limit has run out since the
     `MGET` was sent, although a `GET` in between has already found that key gone.
-  - With `--max-memory`, a write across shards is refused with `-OOM` when one of its
-    shards has less than about 2 MiB left, although a write on one shard still fits:
-    whether there is room has to be certain before any shard stores anything.
-  - With a [policy that evicts](configuration.md#eviction) that is so as well: no key is
-    evicted to make the room for a write across shards. A shard that has become full once
-    stays near its limit with such a policy, so writes across shards are refused with
-    `-OOM` from then on, while writes on one shard evict other keys and go on working.
-    `--multi-key split` evicts for both.
-  - With such a policy a key that a command across shards has reserved is not protected
-    either: it can be evicted for another write before the command has run, and the
-    command then finds it missing.
+  - With `--max-memory` and no [policy that evicts](configuration.md#eviction), a write
+    across shards is refused with `-OOM` when one of its shards has less than about 2 MiB
+    left, although a write on one shard still fits: whether there is room has to be certain
+    before any shard stores anything. With a policy each shard evicts other keys for it. If
+    one shard then refuses, the others have evicted for nothing.
   - A `GET` of a [hot key](configuration.md#hot-keys) answered from a thread's copy has
     the window described below, as before: the owner takes the copies back before it
     accepts a multi-key write, which closes the window for those writes only.
@@ -64,6 +58,25 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   - The keys and values of such a command count towards `--output-buffer-limit` until it is
     answered, so a pipeline of large `MSET`s is paused earlier than with `split` (16
     commands of 16 values of 4096 bytes, not 85, with the default).
+- **Transactions** (`MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`) can have keys of any shards with
+  `--multi-key atomic`. They differ from those of Redis
+  ([all differences](architecture.md#differences-from-redis)):
+  - A transaction holds at most 16,384 commands, where each key of a command on several keys
+    and each watched key counts as one, and 16 MiB. A connection can watch as many keys.
+  - A watched key that expires just while its transaction is carried out can be missing for a
+    `GET` in it.
+  - With `--max-memory`, `EXEC` is refused with `-EXECABORT` when one of its shards may not
+    have the memory for all its writes: when it has less than about 2 MiB left, and with no
+    credit for what the transaction deletes or writes over. With a policy that evicts it
+    evicts other keys first, and refuses only if it may not evict enough.
+  - `MSETNX` on keys of several shards is refused in one.
+  - `DBSIZE` and `INFO` in one count all its writes, also those that come after them.
+  - A snapshot can hold what a transaction wrote on some shards and not what it wrote on
+    others, if it starts while the transaction is under way.
+  - A shard carries out its share without a break, and other clients of that thread wait
+    meanwhile. How long that takes at the limit has not been measured.
+  - With `--multi-key split` all keys, the watched ones included, have to be on one shard. With `--peers` there are no
+    transactions: every command after `MULTI` is refused, and so is `WATCH`.
 - **With `--multi-key split`** these commands are split by shard and are **not atomic
   across shards**, only within each shard: another client can see some keys of a `DEL`
   gone and others still present, and an `MGET` can return values from different moments.
@@ -82,6 +95,12 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   [cluster](configuration.md#a-cluster-of-nodes), does keep a write-ahead log and
   replicates it, and snapshots each shard on its own to cut the log short; it is there to
   be tested and measured.)
+- A command is executed whole, and its thread serves nobody else meanwhile, on any of its
+  connections or for other threads. For most commands that is microseconds, but one command
+  can be large: an `MSET` of 16 MiB with 400,000 short pairs takes the time of 400,000
+  writes, and a `SET` of 16 MiB that of copying the value. Receiving such a command does not
+  hold up the others for that long, since they are served between its parts; only the check
+  of its arguments when the last part has arrived goes through the whole command once.
 - `SAVE` does not block other clients, unlike in Redis: it only delays its own reply until
   the snapshot is complete.
 - A snapshot is not one instant across shards (see [Snapshots](snapshots.md#what-a-snapshot-contains)).
@@ -159,17 +178,19 @@ of the code on `main`, then those of a [replicated cluster](#replication).
     256 MiB beyond its own size would have to be looked at is refused.
   - With `volatile-clock` a full shard also refuses writes if less than 2 MiB of keys with a
     time to live are left in it and they are spread thinly, less than 4096 bytes in each
-    1 MiB segment. With both policies the same holds for strings between hashes.
+    1 MiB segment. With both policies the same holds for strings between collections.
   - A large value needs 3 MiB of a shard's share next to it, so with a share of 64 MiB the
-    largest is 61 MiB. Without a policy it is 62 MiB.
+    largest is 61 MiB. Without a policy it is 62 MiB. What may not be evicted counts as next
+    to it: with `volatile-clock` a large value can be refused while up to about 2 MiB of other
+    values with a time to live are left.
   - Keys are evicted a segment at a time and ahead of need, so `evicted_keys` grows in steps,
     and a full shard has up to a segment free.
   - A `SET` with `KEEPTTL` or `XX` of a value over 4096 bytes needs room for the old value and
     the new one. Without these options the old value may be evicted for the new one.
-  - Hashes are never evicted, whatever the policy and also if they have a time to live. They
-    take up their part of the limit until they are deleted or expire: a shard full of hashes
-    answers writes with `-OOM` under every policy, and a server does not start with a snapshot
-    whose hashes do not fit. Redis evicts them like any other key.
+  - Hashes and sets are never evicted, whatever the policy and also if they have a time to
+    live. They take up their part of the limit until they are deleted or expire: a shard full
+    of them answers writes with `-OOM` under every policy, and a server does not start with a
+    snapshot whose hashes and sets do not fit. Redis evicts them like any other key.
   - With `--peers` nothing is evicted, and a policy that evicts is refused at startup.
 - On a node started with `--peers` the memory
   limit refuses a write before it is logged, by an estimate that errs on the side of
@@ -179,18 +200,22 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   the size of the largest of them. Keys that have run out are removed up to a second
   later than on a server without `--peers`, and count until then. A shard that executes
   its log again holds what the log says even if that is more than the limit.
-- **Hashes.** The commands on them are not available on a node started with `--peers`.
-  - Changing one field of a large hash writes the part of the hash the field is in anew,
-    about 512 bytes, unless the new value has the length of the old one or nearly so: more
+- **Hashes and sets.** The commands on them are not available on a node started with
+  `--peers`.
+  - Adding or removing a member of a large set, and changing one field of a large hash, writes the part it is in anew,
+    about 512 bytes, unless the new value of a field has the length of the old one or nearly so: more
     work, and when the part moves more dead bytes, than a `SET` of the same value
     ([Data types](architecture.md#large-collections-chunks-in-the-log)).
   - A field shares such a part with other fields, so a change of a small field next to a
-    value of many kilobytes copies that value.
-  - `HGETALL`, `HKEYS`, `HVALS`, and `HMGET`, `HSET` and `HDEL` with many fields run in one
-    piece on the thread of the shard, which serves nothing else meanwhile, as in Redis.
-  - The memory of a large hash that was deleted, replaced or has expired is released in steps
+    value of many kilobytes copies that value. So do the members of a set.
+  - One command that adds or changes fields in most parts of a large hash needs room for a second
+    copy of those parts while it runs. Near the memory limit it is refused, or strings are evicted
+    for it, where commands with a few fields each are not.
+  - `HGETALL`, `HKEYS`, `HVALS`, `SMEMBERS`, and `HMGET`, `HSET`, `HDEL`, `SADD` and `SREM`
+    with many fields or members run in one piece on the thread of the shard, which serves nothing else meanwhile, as in Redis.
+  - The memory of a large hash or set that was deleted, replaced or has expired is released in steps
     afterwards. Until then it counts as used, and a write that needs it waits for it.
-  - What a large hash keeps outside the log (8 bytes for every 512 or so) is not limited
+  - What a large hash or set keeps outside the log (8 bytes for every 512 or so) is not limited
     by `--max-memory`, like the index.
 - A value that changes its length, even by one byte, is written to a new place in the log;
   only a value of exactly the same encoded size is updated in place.
@@ -199,8 +224,8 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   nothing; the server does not otherwise handle running out of memory.
 - A single reply larger than `--output-buffer-hard-limit` (64 MiB by default) closes the
   connection; raise the limit to read values or `MGET` results of that size. The commands
-  that list a hash are answered with an error instead
-  ([Hashes](commands.md#hashes)).
+  that list a hash or a set are answered with an error instead
+  ([Collections](commands.md#collections)).
 - The size of a result produced by another thread is only known when it arrives, so a
   connection that switches from small to large values within one pipeline can exceed the
   output buffer limit by the results then outstanding (at most 1024). On a replicated
@@ -242,8 +267,8 @@ account, with what was run, is in
   error, and after
   a change of leader in the middle of one the reply can be an error although some shards
   have done their part.
-- **Strings only.** The commands on hashes and `TYPE` are answered with an error, and a node
-  does not load a snapshot file that holds a hash.
+- **Strings only.** The commands on hashes and sets and `TYPE` are answered with an error, and
+  a node does not load a snapshot file that holds a hash or a set.
 - **Hot keys are off**, and `--hot-keys on` is refused.
 - **A request longer than 4,128,768 bytes (about 3.9 MiB) is refused** with an error.
 - **`--wal-sync interval:MS` is refused.** With `never`, writes that were answered can be

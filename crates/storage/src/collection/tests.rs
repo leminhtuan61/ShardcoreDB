@@ -1,14 +1,14 @@
 //! Tests of collections in the engine.
 //!
 //! The model tests run random operations on an [`Engine`] and on the
-//! [`HashMapStore`] model, whose hashes are maps of the standard library:
-//! strings and hashes share the keys, hashes grow over the limits of both
-//! forms and shrink back, and steps of the cleaner and of the sweep and
+//! [`HashMapStore`] model, whose hashes and sets are those of the standard
+//! library: strings, hashes and sets share the keys, collections grow over
+//! the limits of both forms and shrink back, and steps of the cleaner and of the sweep and
 //! snapshots at random moments come in between. Whatever the engine answers
 //! must be what the model answers, a snapshot must load as what the model
 //! held when it began, and every sum the engine keeps must equal a recount.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use super::element;
@@ -24,9 +24,15 @@ use crate::{
     HashMapStore, KeyExpiry, LoadError, SetExpiry, SetOptions, SetOutcome, SnapshotProgress,
 };
 
-/// The keys of a store: a string (`Ok`) or a hash (`Err`), and the deadline.
-pub(crate) type Contents = BTreeMap<Vec<u8>, (Value, Option<u64>)>;
-type Value = Result<Vec<u8>, BTreeMap<Vec<u8>, Vec<u8>>>;
+/// The keys of a store, with what each holds and its deadline.
+pub(crate) type Contents = BTreeMap<Vec<u8>, (Held, Option<u64>)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    String(Vec<u8>),
+    Hash(BTreeMap<Vec<u8>, Vec<u8>>),
+    Set(BTreeSet<Vec<u8>>),
+}
 
 pub(super) const TINY: Config = Config {
     segment_size: 4096,
@@ -64,24 +70,27 @@ impl Engine {
         for &item in items {
             let item = Item::parse(self.log.bytes(item));
             assert_ne!(item.tag(), Tag::CHUNK, "a chunk is in the index");
-            if item.tag() == Tag::HASH {
-                let count = element::entries(item.value()).count();
-                assert!(count > 0, "an empty hash");
+            let Some(kind) = Kind::of(item.tag()) else {
+                assert_eq!(item.tag(), Tag::STRING);
+                continue;
+            };
+            if !item.tag().is_split() {
+                let count = element::entries(item.value(), kind).count();
+                assert!(count > 0, "an empty collection");
                 let used = element::used(item.value()).len();
                 let limits = self.collections.limits;
                 assert!(
                     count == 1 || (count <= limits.packed_entries && used <= limits.packed_bytes),
-                    "a packed hash of {count} fields and {used} bytes"
+                    "a packed collection of {count} entries and {used} bytes"
                 );
-                check_distinct(item.value());
-            }
-            if !item.tag().is_split() {
+                check_distinct(item.value(), kind);
                 continue;
             }
             let id = split_id(&item);
             assert!(linked.insert(id), "two keys hold collection {id}");
             let collection = self.collections.get(id);
             assert!(!collection.is_dying());
+            assert_eq!(collection.kind, kind);
             assert_eq!(collection.key_hash, crate::engine::hash_key(item.key()));
             assert!(collection.len() >= 2);
             let mut totals = super::table::Totals::default();
@@ -93,12 +102,14 @@ impl Engine {
                 assert_eq!(parse_chunk_key(chunk.key()), (id, number));
                 stored += chunk.size();
                 let elements = chunk.value();
-                totals += super::hash::totals_of(&self.collections, elements);
-                for entry in element::entries(elements) {
-                    let hash = self.collections.hash_field(entry.field(elements));
+                totals += super::hash::totals_of(&self.collections, elements, kind);
+                for entry in element::entries(elements, kind) {
+                    let hash = self
+                        .collections
+                        .hash_field(collection.field_key, entry.field(elements));
                     assert_eq!(chunk_of(hash, collection.len()), number);
                 }
-                check_distinct(elements);
+                check_distinct(elements, kind);
             }
             assert_eq!(totals, collection.totals);
             assert_eq!(stored, collection.stored);
@@ -119,17 +130,18 @@ impl Engine {
     }
 }
 
-fn check_distinct(elements: &[u8]) {
+fn check_distinct(elements: &[u8], kind: Kind) {
     let mut seen = HashSet::new();
-    for entry in element::entries(elements) {
+    for entry in element::entries(elements, kind) {
         assert!(seen.insert(entry.field(elements)), "a field is there twice");
-        for part in [entry.field(elements), entry.value(elements)] {
+        let parts = [entry.field(elements), entry.value(elements)];
+        for part in &parts[..kind.elements()] {
             // Encoded as it would be now.
             let mut buffer = ElementBuffer::default();
             let element = element::decode(part);
             let mut again = Vec::new();
             element::encode(&mut again, element.bytes(&mut buffer));
-            assert_eq!(again, part);
+            assert_eq!(again, *part);
         }
     }
 }
@@ -151,6 +163,20 @@ pub(super) fn all(
     };
     store.hash_each(key, now, &mut visit)?;
     Ok(fields)
+}
+
+/// All members of a set; an error if the key holds something else.
+pub(super) fn members(
+    store: &mut impl SetStore,
+    key: &[u8],
+    now: u64,
+) -> Result<BTreeSet<Vec<u8>>, WrongType> {
+    let mut members = BTreeSet::new();
+    store.set_each(key, now, &mut |member| {
+        assert!(members.insert(text(member)));
+        ControlFlow::Continue(())
+    })?;
+    Ok(members)
 }
 
 pub(super) fn get(
@@ -175,12 +201,17 @@ fn hset(store: &mut impl CollectionStore, key: &[u8], field: &[u8], value: &[u8]
 fn assert_holds(store: &mut Engine, expected: &Contents, now: u64, context: &str) {
     for (key, (value, deadline_ms)) in expected {
         match value {
-            Ok(value) => assert_eq!(
+            Held::String(value) => assert_eq!(
                 store.get_string(key, now),
                 Ok(Some(&value[..])),
                 "{context}"
             ),
-            Err(fields) => assert_eq!(all(store, key, now).as_ref(), Ok(fields), "{context}"),
+            Held::Hash(fields) => {
+                assert_eq!(all(store, key, now).as_ref(), Ok(fields), "{context}");
+            }
+            Held::Set(expected) => {
+                assert_eq!(members(store, key, now).as_ref(), Ok(expected), "{context}");
+            }
         }
         let expiry = deadline_ms.map_or(KeyExpiry::Never, KeyExpiry::At);
         assert_eq!(store.expiry(key, now), expiry, "{context}");
@@ -234,12 +265,13 @@ impl Taking {
         let mut keys = HashSet::new();
         let mut loaded = Engine::with_config(config);
         loaded.collections.limits = limits;
+        loaded.collections.hash_like(&engine.collections);
         for entry in entries {
             // The record of a key is there once, and before its parts.
             assert_eq!(keys.insert(entry.key()), !entry.is_part(), "{context}");
             loaded.load(entry, self.began_at).unwrap();
         }
-        loaded.load_end(self.began_at).unwrap();
+        loaded.load_end().unwrap();
         loaded.check_invariants();
         assert_eq!(keys.len(), self.expected.len(), "{context}");
         assert_eq!(loaded.len(), self.expected.len(), "{context}");
@@ -247,12 +279,92 @@ impl Taking {
     }
 }
 
+/// The keys of a run that are watched, each with what there is to compare
+/// at the next look.
+#[derive(Default)]
+struct Watching {
+    keys: BTreeMap<Vec<u8>, Look>,
+}
+
+struct Look {
+    number: u64,
+    expiry: KeyExpiry,
+    /// A command has changed the key since.
+    changed: bool,
+    /// A command has written to the key since, maybe what it held before.
+    written: bool,
+}
+
+impl Watching {
+    fn look(engine: &mut Engine, model: &mut HashMapStore, key: &[u8], now: u64) -> Look {
+        Look {
+            number: engine.watched_number(key, now),
+            expiry: model.expiry(key, now),
+            changed: false,
+            written: false,
+        }
+    }
+
+    /// Begins or ends the watch of `key`.
+    fn toggle(&mut self, engine: &mut Engine, model: &mut HashMapStore, key: &[u8], now: u64) {
+        if self.keys.remove(key).is_some() {
+            engine.unwatch(key);
+        } else {
+            engine.watch(key);
+            let look = Self::look(engine, model, key, now);
+            self.keys.insert(key.to_vec(), look);
+        }
+        assert_eq!(engine.watched_keys(), self.keys.len());
+    }
+
+    fn wrote(&mut self, key: &[u8], changed: bool) {
+        if let Some(look) = self.keys.get_mut(key) {
+            look.changed |= changed;
+            look.written = true;
+        }
+    }
+
+    /// The number of `key` is another one if and only if the key has
+    /// changed since the last look.
+    fn check(
+        &mut self,
+        engine: &mut Engine,
+        model: &mut HashMapStore,
+        key: &[u8],
+        now: u64,
+        seen: &mut Seen,
+        context: &str,
+    ) {
+        let Some(before) = self.keys.get_mut(key) else {
+            return;
+        };
+        let look = Self::look(engine, model, key, now);
+        let expired = before.expiry != KeyExpiry::Missing && look.expiry == KeyExpiry::Missing;
+        if before.changed || before.expiry != look.expiry {
+            assert_ne!(before.number, look.number, "{context}");
+            seen.watched_changes += 1;
+            seen.watched_expired += usize::from(expired && !before.written);
+        } else if !before.written {
+            assert_eq!(before.number, look.number, "{context}");
+            seen.watched_unchanged += 1;
+        }
+        *before = look;
+    }
+}
+
 /// What a run of the model test came across.
 #[derive(Debug, Default)]
 struct Seen {
+    watched_changes: usize,
+    watched_expired: usize,
+    watched_unchanged: usize,
     snapshots: usize,
     split: usize,
     packed_again: usize,
+    /// Of the collections split, those that were sets, and the same for the
+    /// other way.
+    split_sets: usize,
+    sets_packed_again: usize,
     refused: usize,
     max_chunks: usize,
 }
@@ -273,6 +385,7 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
     let mut taking: Option<Taking> = None;
     let step_one_in = [1, 3, 20, 400][rng.below(4) as usize];
     let mut growing = true;
+    let mut watching = Watching::default();
     const KEYS: u64 = 12;
 
     for step in 0..ops {
@@ -305,8 +418,15 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
         if rng.one_in(300) {
             growing = !growing;
         }
-        let key = format!("key{}", rng.below(KEYS)).into_bytes();
+        let number = rng.below(KEYS);
+        let key = format!("key{number}").into_bytes();
         let key = &key[..];
+        // Every other key is mostly a set, and now and then either is
+        // taken for the other.
+        let on_set = number.is_multiple_of(2) != rng.one_in(40);
+        if rng.one_in(40) {
+            watching.toggle(&mut engine, &mut model, key, now);
+        }
         let split = engine.split_hash_id(key, now).is_some();
         let field = |rng: &mut Rng| match rng.below(fields) {
             // Integers, short strings, and one longer than a tag can say.
@@ -333,6 +453,54 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
             other => other,
         };
         match choice {
+            0 if on_set => {
+                let names: Vec<Vec<u8>> = (0..count)
+                    .map(|_| match rng.one_in(60) {
+                        true => value(&mut rng),
+                        false => field(&mut rng),
+                    })
+                    .collect();
+                let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+                let answer = write(&mut engine, now, |engine| engine.set_add(key, &names, now));
+                if answer == Err(StoreError::OutOfMemory.into()) {
+                    assert_ne!(config.max_segments, usize::MAX);
+                    seen.refused += 1;
+                    watching.wrote(key, false);
+                } else {
+                    assert_eq!(answer, model.set_add(key, &names, now), "{context}");
+                    if answer.is_ok_and(|added| added > 0) {
+                        watching.wrote(key, true);
+                    }
+                }
+            }
+            1 if on_set => {
+                let mut names: Vec<Vec<u8>> = (0..count).map(|_| field(&mut rng)).collect();
+                // Members that are long, which no field is, go this way.
+                if let Ok(all) = members(&mut model, key, now) {
+                    names.extend(all.into_iter().filter(|member| member.len() > 300));
+                }
+                let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+                let answer = engine.set_remove(key, &names, now);
+                assert_eq!(answer, model.set_remove(key, &names, now), "{context}");
+                if answer.is_ok_and(|removed| removed > 0) {
+                    watching.wrote(key, true);
+                }
+            }
+            12 if on_set => {
+                for _ in 0..count {
+                    let name = field(&mut rng);
+                    assert_eq!(
+                        engine.set_has(key, &name, now),
+                        model.set_has(key, &name, now),
+                        "{context}"
+                    );
+                }
+                assert_eq!(
+                    engine.set_size(key, now),
+                    model.set_size(key, now),
+                    "{context}"
+                );
+            }
             0 => {
                 let pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..count)
                     .map(|_| (field(&mut rng), value(&mut rng)))
@@ -346,19 +514,25 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                 if answer == Err(StoreError::OutOfMemory.into()) {
                     assert_ne!(config.max_segments, usize::MAX);
                     seen.refused += 1;
+                    watching.wrote(key, false);
                 } else {
                     let expected = model.hash_set(key, &pairs, only_new, now);
                     assert_eq!(answer, expected, "{context}");
+                    // A hash that gets a pair it holds is written as well.
+                    let writes = !(only_new || pairs.is_empty());
+                    if answer.is_ok_and(|added| added > 0 || writes) {
+                        watching.wrote(key, true);
+                    }
                 }
             }
             1 => {
                 let names: Vec<Vec<u8>> = (0..count).map(|_| field(&mut rng)).collect();
                 let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
-                assert_eq!(
-                    engine.hash_del(key, &names, now),
-                    model.hash_del(key, &names, now),
-                    "{context}"
-                );
+                let answer = engine.hash_del(key, &names, now);
+                assert_eq!(answer, model.hash_del(key, &names, now), "{context}");
+                if answer.is_ok_and(|removed| removed > 0) {
+                    watching.wrote(key, true);
+                }
             }
             12 => {
                 let names: Vec<Vec<u8>> = (0..count).map(|_| field(&mut rng)).collect();
@@ -387,6 +561,7 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                     match answer {
                         Ok(SetOutcome::Stored) => {
                             model.set(key, &value, options, now).unwrap();
+                            watching.wrote(key, true);
                         }
                         _ => seen.refused += 1,
                     }
@@ -394,7 +569,11 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
             }
             14 => {
                 if rng.one_in(3) {
-                    assert_eq!(engine.del(key, now), model.del(key, now), "{context}");
+                    let removed = engine.del(key, now);
+                    assert_eq!(removed, model.del(key, now), "{context}");
+                    if removed {
+                        watching.wrote(key, true);
+                    }
                 }
             }
             15 => {
@@ -409,6 +588,9 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                 match answer {
                     Ok(answer) => {
                         assert_eq!(Ok(answer), model.set_expiry(key, expiry, now), "{context}");
+                        if answer {
+                            watching.wrote(key, false);
+                        }
                     }
                     Err(_) => seen.refused += 1,
                 }
@@ -435,12 +617,18 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                 assert_eq!(engine.expiry(key, now), model.expiry(key, now));
             }
         }
+        let other = format!("key{}", rng.below(KEYS)).into_bytes();
+        watching.check(&mut engine, &mut model, &other, now, seen, &context);
         let chunks = engine.split_hash_id(key, now);
         let chunks = chunks.map(|id| engine.collections.get(id).len());
         seen.max_chunks = seen.max_chunks.max(chunks.unwrap_or(1));
         seen.split += usize::from(!split && chunks.is_some());
-        let is_hash = engine.key_type(key, now) == Some(KeyType::Hash);
-        seen.packed_again += usize::from(split && chunks.is_none() && is_hash);
+        let key_type = engine.key_type(key, now);
+        let packed_again = split && chunks.is_none();
+        seen.packed_again += usize::from(packed_again && key_type == Some(KeyType::Hash));
+        seen.sets_packed_again += usize::from(packed_again && key_type == Some(KeyType::Set));
+        seen.split_sets +=
+            usize::from(!split && chunks.is_some() && key_type == Some(KeyType::Set));
         if step % 29 == 0 {
             engine.check_invariants();
             assert_holds(&mut engine, &model.contents(now), now, &context);
@@ -449,6 +637,10 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
     if let Some(snapshot) = taking {
         snapshot.finish(&mut engine, config_of(config), limits, "at the end");
     }
+    for key in watching.keys.into_keys() {
+        engine.unwatch(&key);
+    }
+    assert_eq!(engine.watched_keys(), 0);
     // Everything goes, and nothing stays behind.
     let keys: Vec<Vec<u8>> = model.contents(now).into_keys().collect();
     for key in keys {
@@ -511,17 +703,17 @@ fn write<T>(
 
 /// How many times as many random runs as usual: `SCDB_MODEL_RUNS`, for a
 /// longer search in release mode.
-fn more_runs() -> u64 {
+pub(super) fn more_runs() -> u64 {
     std::env::var("SCDB_MODEL_RUNS").map_or(1, |factor| factor.parse().unwrap())
 }
 
 #[test]
-fn hashes_behave_like_the_model() {
+fn collections_behave_like_the_model() {
     let mut seen = Seen::default();
     let (seeds, ops) = if cfg!(miri) {
-        (2, 200)
+        (2, 80)
     } else {
-        (60 * more_runs(), 4_000)
+        (72 * more_runs(), 4_000)
     };
     for seed in 0..seeds {
         let limits = if seed % 3 == 0 {
@@ -536,14 +728,21 @@ fn hashes_behave_like_the_model() {
     }
     if !cfg!(miri) {
         assert!(seen.snapshots > 200, "{seen:?}");
-        assert!(seen.split > 400 && seen.packed_again > 150, "{seen:?}");
+        assert!(seen.split > 400 && seen.packed_again > 60, "{seen:?}");
+        assert!(
+            seen.split_sets > 400 && seen.sets_packed_again > 30,
+            "{seen:?}"
+        );
         assert!(seen.max_chunks > 60, "{seen:?}");
+        assert!(seen.watched_expired > 100, "{seen:?}");
+        assert!(seen.watched_changes > 4_000, "{seen:?}");
+        assert!(seen.watched_unchanged > 4_000, "{seen:?}");
     }
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "many operations")]
-fn hashes_behave_like_the_model_with_large_segments() {
+fn collections_behave_like_the_model_with_large_segments() {
     let mut seen = Seen::default();
     for seed in 10_000..10_000 + 4 * more_runs() {
         run(
@@ -562,7 +761,7 @@ fn hashes_behave_like_the_model_with_large_segments() {
 /// whole, removing fields never is.
 #[test]
 #[cfg_attr(miri, ignore = "many operations")]
-fn hashes_behave_like_the_model_when_memory_is_short() {
+fn collections_behave_like_the_model_when_memory_is_short() {
     let mut seen = Seen::default();
     for seed in 20_000..20_000 + 40 * more_runs() {
         let config = Config {
@@ -613,8 +812,9 @@ fn a_hash_changes_its_form_at_the_limits() {
 
 #[test]
 fn values_of_the_same_size_are_changed_in_place() {
+    let n = if cfg!(miri) { 200 } else { 1_000 };
     let mut engine = Engine::new();
-    for i in 0..1_000 {
+    for i in 0..n {
         hset(&mut engine, b"h", format!("field:{i}").as_bytes(), b"100");
         hset(
             &mut engine,
@@ -624,7 +824,7 @@ fn values_of_the_same_size_are_changed_in_place() {
         );
     }
     let dead = engine.log_stats().dead_bytes;
-    for i in 0..1_000 {
+    for i in 0..n {
         hset(&mut engine, b"h", format!("field:{i}").as_bytes(), b"127");
         hset(
             &mut engine,
@@ -635,8 +835,146 @@ fn values_of_the_same_size_are_changed_in_place() {
     }
     assert_eq!(engine.log_stats().dead_bytes, dead);
     let size = engine.hash_size(b"h", 0).unwrap();
-    assert_eq!((size.fields, size.value_bytes), (1_000, 3_000));
+    assert_eq!((size.fields, size.value_bytes), (n, 3 * n));
     assert_eq!(engine.hash_size(b"p", 0).unwrap().value_bytes, 40);
+    engine.check_invariants();
+}
+
+fn sadd(store: &mut impl SetStore, key: &[u8], member: &[u8]) -> usize {
+    store.set_add(key, &[member], 0).unwrap()
+}
+
+#[test]
+fn a_set_changes_its_form_at_the_limits() {
+    let mut engine = Engine::new();
+    for i in 0..64 {
+        assert_eq!(sadd(&mut engine, b"s", format!("{i}").as_bytes()), 1);
+    }
+    assert_eq!(engine.split_hash_id(b"s", 0), None);
+    assert_eq!(sadd(&mut engine, b"s", b"64"), 1);
+    assert_eq!(engine.chunks(b"s"), 2);
+    assert_eq!(engine.key_type(b"s", 0), Some(KeyType::Set));
+    engine.check_invariants();
+    // Back at less than 3/8 of two chunks.
+    for i in 0..18 {
+        assert!(engine.split_hash_id(b"s", 0).is_some(), "{i}");
+        let member = format!("{i}");
+        assert_eq!(engine.set_remove(b"s", &[member.as_bytes()], 0), Ok(1));
+    }
+    assert_eq!(engine.split_hash_id(b"s", 0), None);
+    assert_eq!(engine.key_type(b"s", 0), Some(KeyType::Set));
+    let size = engine.set_size(b"s", 0).unwrap();
+    assert_eq!((size.members, size.bytes), (47, 2 * 47));
+
+    // By size: 1024 bytes, tags and lengths included.
+    for (key, second, split) in [(&b"t"[..], 509, false), (b"u", 510, true)] {
+        sadd(&mut engine, key, &[b'a'; 509]);
+        sadd(&mut engine, key, &vec![b'b'; second]);
+        assert_eq!(engine.split_hash_id(key, 0).is_some(), split);
+    }
+    // A single member stays packed whatever its size.
+    sadd(&mut engine, b"v", &[b'm'; 100_000]);
+    assert_eq!(engine.split_hash_id(b"v", 0), None);
+    engine.check_invariants();
+    // The last member takes the key with it.
+    assert_eq!(engine.set_remove(b"v", &[&[b'm'; 100_000]], 0), Ok(1));
+    assert_eq!(engine.key_type(b"v", 0), None);
+}
+
+/// Adding members that are all there writes nothing: no garbage, no copy
+/// for a snapshot, and no room is needed for it.
+#[test]
+fn adding_what_is_there_changes_nothing() {
+    for count in [5, if cfg!(miri) { 120 } else { 500 }] {
+        let mut engine = engine(TINY, SMALL);
+        let names: Vec<Vec<u8>> = (0..count).map(|i| format!("m{i}").into_bytes()).collect();
+        let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+        assert_eq!(engine.set_add(b"s", &names, 0), Ok(count));
+        let before = engine.log_stats();
+        engine.snapshot_begin(0);
+        for some in [&names[..1], &names[1..4], &names[..]] {
+            assert_eq!(engine.set_add(b"s", some, 0), Ok(0));
+        }
+        assert_eq!(engine.snapshot_copied(), 0);
+        let after = engine.log_stats();
+        assert_eq!(after.dead_bytes, before.dead_bytes);
+        assert_eq!(after.live_bytes, before.live_bytes);
+        // One that is new among them is added.
+        let mut more = names.clone();
+        more.push(b"new");
+        assert_eq!(engine.set_add(b"s", &more, 0), Ok(1));
+        assert!(engine.snapshot_copied() > 0);
+        engine.snapshot_end();
+        assert_eq!(engine.set_has(b"s", b"new", 0), Ok(true));
+        assert_eq!(engine.set_has(b"s", b"newer", 0), Ok(false));
+        engine.check_invariants();
+    }
+}
+
+#[test]
+fn many_members_at_once() {
+    let n = if cfg!(miri) { 200 } else { 50_000 };
+    let names: Vec<Vec<u8>> = (0..n).map(|i| format!("m{i}").into_bytes()).collect();
+    let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+    let mut engine = Engine::new();
+    assert_eq!(engine.set_add(b"new", &names, 0), Ok(n));
+    assert_eq!(engine.set_add(b"split", &names[..100], 0), Ok(100));
+    assert_eq!(engine.set_add(b"split", &names, 0), Ok(n - 100));
+    for key in [&b"new"[..], b"split"] {
+        let id = engine.split_hash_id(key, 0).unwrap();
+        let collection = engine.collections.get(id);
+        let shape = engine
+            .collections
+            .limits
+            .shape(&collection.totals, collection.len());
+        assert_eq!(shape, Shape::Fits);
+    }
+    let chunks = engine.chunks(b"new");
+    engine.watch(b"new");
+    let number = engine.watched_number(b"new", 0);
+    assert_eq!(engine.set_add(b"new", &names, 0), Ok(0));
+    assert_eq!(engine.chunks(b"new"), chunks);
+    assert_eq!(engine.watched_number(b"new", 0), number);
+    // The same member over and over does not leave chunks for each time.
+    let mut long = names[..100].to_vec();
+    long.extend((0..n).map(|_| &b"same"[..]));
+    assert_eq!(engine.set_add(b"same", &long, 0), Ok(101));
+    assert!(engine.chunks(b"same") <= 4);
+    engine.check_invariants();
+    assert_eq!(engine.set_remove(b"new", &names, 0), Ok(n));
+    assert_eq!(engine.key_type(b"new", 0), None);
+    engine.check_invariants();
+}
+
+/// Each type has its own operations, and the others refuse the key.
+#[test]
+fn a_collection_of_another_kind_is_refused() {
+    let mut engine = Engine::new();
+    for count in [3, if cfg!(miri) { 120 } else { 300 }] {
+        for i in 0..count {
+            let name = format!("{i}");
+            hset(&mut engine, b"h", name.as_bytes(), b"v");
+            sadd(&mut engine, b"s", name.as_bytes());
+        }
+        let wrong = Err(CollectionError::WrongType);
+        assert_eq!(engine.hash_set(b"s", &[(b"1", b"v")], false, 0), wrong);
+        assert_eq!(engine.set_add(b"h", &[b"1"], 0), wrong);
+        assert_eq!(engine.hash_set(b"s", &[], false, 0), wrong);
+        assert_eq!(engine.set_add(b"h", &[], 0), wrong);
+        assert_eq!(engine.hash_del(b"s", &[b"1"], 0), Err(WrongType));
+        assert_eq!(engine.set_remove(b"h", &[b"1"], 0), Err(WrongType));
+        assert_eq!(get(&mut engine, b"s", &[b"1"], 0), Err(WrongType));
+        assert_eq!(engine.set_has(b"h", b"1", 0), Err(WrongType));
+        assert_eq!(engine.hash_size(b"s", 0), Err(WrongType));
+        assert_eq!(engine.set_size(b"h", 0), Err(WrongType));
+        assert_eq!(all(&mut engine, b"s", 0), Err(WrongType));
+        assert_eq!(members(&mut engine, b"h", 0), Err(WrongType));
+        assert_eq!(engine.get_string(b"s", 0), Err(WrongType));
+        assert_eq!(engine.hash_set_need(b"s", &[(b"1", b"v")], 0), 0);
+        assert_eq!(engine.set_add_need(b"h", &[b"1"], 0), 0);
+        assert_eq!(all(&mut engine, b"h", 0).unwrap().len(), count);
+        assert_eq!(members(&mut engine, b"s", 0).unwrap().len(), count);
+    }
     engine.check_invariants();
 }
 
@@ -644,7 +982,7 @@ fn values_of_the_same_size_are_changed_in_place() {
 /// and the hash has the form it would have had field by field.
 #[test]
 fn many_fields_at_once() {
-    let n = if cfg!(miri) { 300 } else { 50_000 };
+    let n = if cfg!(miri) { 200 } else { 50_000 };
     let names: Vec<Vec<u8>> = (0..n).map(|i| format!("f{i}").into_bytes()).collect();
     let pairs: Vec<(&[u8], &[u8])> = names
         .iter()
@@ -675,6 +1013,15 @@ fn many_fields_at_once() {
     assert!(engine.chunks(b"same") <= 4);
     assert_eq!(engine.hash_set(b"split", &same, false, 0), Ok(1));
     engine.check_invariants();
+    // All of them once more, with values of another length: no more chunks.
+    let chunks = engine.chunks(b"new");
+    let again: Vec<(&[u8], &[u8])> = names
+        .iter()
+        .map(|name| (&name[..], &b"values"[..]))
+        .collect();
+    assert_eq!(engine.hash_set(b"new", &again, false, 0), Ok(0));
+    assert!(engine.chunks(b"new") <= chunks + chunks / 8);
+    engine.check_invariants();
     // All of them removed at once.
     let fields: Vec<&[u8]> = pairs.iter().map(|(field, _)| *field).collect();
     assert_eq!(engine.hash_del(b"new", &fields, 0), Ok(n));
@@ -682,6 +1029,96 @@ fn many_fields_at_once() {
     assert_eq!(engine.hash_del(b"packed", &fields, 0), Ok(n));
     assert_eq!(engine.split_hash_id(b"packed", 0), None);
     engine.check_invariants();
+}
+
+/// The ways to write to a large hash or set differ in what they touch. Who
+/// watches the key learns of each, and of none that leaves it as it was.
+#[test]
+fn every_change_of_a_large_collection_is_noted() {
+    fn step(
+        engine: &mut Engine,
+        key: &[u8],
+        changes: bool,
+        what: &str,
+        command: impl FnOnce(&mut Engine),
+    ) {
+        let before = engine.watched_number(key, 0);
+        command(engine);
+        let changed = engine.watched_number(key, 0) != before;
+        assert_eq!(changed, changes, "{}: {what}", key.escape_ascii());
+    }
+    let names: Vec<Vec<u8>> = (0..300).map(|i| format!("f{i}").into_bytes()).collect();
+    let pairs: Vec<(&[u8], &[u8])> = names.iter().map(|name| (&name[..], &b"v"[..])).collect();
+    let members: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+    for snapshot in [false, true] {
+        let mut engine = engine(TINY, SMALL);
+        engine.hash_set(b"h", &pairs[..40], false, 0).unwrap();
+        engine.set_add(b"s", &members[..40], 0).unwrap();
+        engine.watch(b"h");
+        engine.watch(b"s");
+        if snapshot {
+            engine.snapshot_begin(0);
+        }
+        type Write<'a> = (&'a str, bool, &'a [(&'a [u8], &'a [u8])], bool);
+        let writes: [Write<'_>; 7] = [
+            ("the same length, in place", true, &[(b"f3", b"w")], false),
+            ("another length", true, &[(b"f3", b"longer")], false),
+            ("a new field", true, &[(b"new", b"v")], true),
+            ("one that is there", false, &[(b"new", b"w")], true),
+            ("some that are there", true, &pairs[..30], false),
+            ("so many that the chunks get more", true, &pairs, false),
+            ("nothing", false, &[], false),
+        ];
+        for (what, changes, pairs, only_new) in writes {
+            step(&mut engine, b"h", changes, what, |engine| {
+                engine.hash_set(b"h", pairs, only_new, 0).unwrap();
+            });
+        }
+        let adds: [(&str, bool, &[&[u8]]); 5] = [
+            ("a new member", true, &[b"new"]),
+            ("one that is there", false, &[b"new"]),
+            ("some that are there", false, &members[..30]),
+            ("so many that the chunks get more", true, &members),
+            ("very many that are there", false, &members),
+        ];
+        for (what, changes, members) in adds {
+            step(&mut engine, b"s", changes, what, |engine| {
+                engine.set_add(b"s", members, 0).unwrap();
+            });
+        }
+        // Until the chunks are fewer, the collection is packed, and gone.
+        let parts = [1, 30, 250, 290, 300];
+        for (from, to) in std::iter::once(0).chain(parts).zip(parts) {
+            let what = format!("{from} to {to} are removed");
+            for key in [b"h", b"s"] {
+                let (fields, kind) = (&members[from..to], key == b"s");
+                for changes in [true, false] {
+                    step(&mut engine, key, changes, &what, |engine| {
+                        let removed = match kind {
+                            true => engine.set_remove(key, fields, 0),
+                            false => engine.hash_del(key, fields, 0),
+                        };
+                        assert_eq!(removed, Ok(if changes { to - from } else { 0 }));
+                    });
+                }
+            }
+            engine.check_invariants();
+        }
+        for key in [b"h", b"s"] {
+            step(&mut engine, key, true, "the last one", |engine| {
+                let last = [&b"new"[..]];
+                let gone = match key {
+                    b"s" => engine.set_remove(key, &last, 0),
+                    _ => engine.hash_del(key, &last, 0),
+                };
+                assert_eq!(gone, Ok(1));
+            });
+        }
+        assert_eq!(engine.len(), 0);
+        if snapshot {
+            engine.snapshot_end();
+        }
+    }
 }
 
 /// A command that does not fit is refused before anything of it is stored,
@@ -706,7 +1143,7 @@ fn a_refused_write_changes_nothing() {
             hset(&mut model, b"h", field.as_bytes(), b"old");
         }
         let live = engine.log_stats().live_bytes;
-        for _ in 0..3 {
+        for _ in 0..if cfg!(miri) { 1 } else { 3 } {
             let answer = write(&mut engine, 0, |engine| {
                 engine.hash_set(b"h", &too_many, false, 0)
             });
@@ -735,6 +1172,10 @@ fn a_refused_write_changes_nothing() {
 /// however full the log is, and take no more than that.
 #[test]
 fn writes_whose_need_is_free_are_stored() {
+    /// One key in four, named `key:0` to `key:3`.
+    fn is_set(key: &[u8]) -> bool {
+        key.ends_with(b"1")
+    }
     let (mut accepted, mut refused, mut grown, mut tight) = (0, 0, 0, 0);
     let seeds = if cfg!(miri) { 2 } else { 24 * more_runs() };
     for seed in 0..seeds {
@@ -751,7 +1192,7 @@ fn writes_whose_need_is_free_are_stored() {
         let mut engine = engine(config, limits);
         let mut model = HashMapStore::new();
         let fields = [6, 40, 200, 1_000][rng.below(4) as usize];
-        for round in 0..if cfg!(miri) { 20 } else { 300 } {
+        for round in 0..if cfg!(miri) { 12 } else { 300 } {
             let context = format!("seed {seed}, round {round}");
             // A batch of writes, accepted against what is free now.
             let free = engine.free_bytes();
@@ -774,7 +1215,12 @@ fn writes_whose_need_is_free_are_stored() {
                     .collect();
                 let borrowed: Vec<(&[u8], &[u8])> =
                     pairs.iter().map(|(f, v)| (&f[..], &v[..])).collect();
-                let own = engine.hash_set_need(&key, &borrowed, 0);
+                let own = if is_set(&key) {
+                    let members: Vec<&[u8]> = borrowed.iter().map(|(field, _)| *field).collect();
+                    engine.set_add_need(&key, &members, 0)
+                } else {
+                    engine.hash_set_need(&key, &borrowed, 0)
+                };
                 let earlier = needs.entry(key.clone()).or_default();
                 if own + *earlier <= left {
                     left -= own + *earlier;
@@ -788,10 +1234,16 @@ fn writes_whose_need_is_free_are_stored() {
             for (key, pairs) in &batch {
                 let pairs: Vec<(&[u8], &[u8])> =
                     pairs.iter().map(|(f, v)| (&f[..], &v[..])).collect();
-                let answer = write(&mut engine, 0, |engine| {
-                    engine.hash_set(key, &pairs, false, 0)
+                let members: Vec<&[u8]> = pairs.iter().map(|(field, _)| *field).collect();
+                let answer = write(&mut engine, 0, |engine| match is_set(key) {
+                    true => engine.set_add(key, &members, 0),
+                    false => engine.hash_set(key, &pairs, false, 0),
                 });
-                assert_eq!(answer, model.hash_set(key, &pairs, false, 0), "{context}");
+                let expected = match is_set(key) {
+                    true => model.set_add(key, &members, 0),
+                    false => model.hash_set(key, &pairs, false, 0),
+                };
+                assert_eq!(answer, expected, "{context}");
             }
             engine.check_invariants();
             // Chunks given up are released by the cleaner.
@@ -814,6 +1266,11 @@ fn writes_whose_need_is_free_are_stored() {
                 let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
                 if rng.one_in(8) {
                     assert_eq!(engine.del(&key, 0), model.del(&key, 0));
+                } else if is_set(&key) {
+                    assert_eq!(
+                        engine.set_remove(&key, &names, 0),
+                        model.set_remove(&key, &names, 0)
+                    );
                 } else {
                     assert_eq!(
                         engine.hash_del(&key, &names, 0),
@@ -830,13 +1287,150 @@ fn writes_whose_need_is_free_are_stored() {
     }
 }
 
+/// [`Engine::hash_changes_need`] and [`Engine::set_changes_need`]: before
+/// each of many changes of one hash or set that are made one after the
+/// other, what the ones before it have taken and what it needs itself are no
+/// more than was said for all of them.
+#[test]
+fn many_changes_of_a_collection_take_no_more_than_their_need() {
+    /// A set has members without a value, which differ in length instead.
+    enum Change {
+        Set(Vec<(Vec<u8>, Vec<u8>)>),
+        Remove(Vec<Vec<u8>>),
+        Expiry(SetExpiry),
+        Del,
+    }
+    let (mut most, mut changes_made) = ([0.0f64; 2], 0);
+    let seeds = if cfg!(miri) { 2 } else { 24 * more_runs() };
+    for seed in 0..seeds {
+        let mut rng = Rng(seed);
+        let limits = if seed % 3 == 0 {
+            Limits::default()
+        } else {
+            SMALL
+        };
+        let config = Config {
+            max_segments: 4_000,
+            ..TINY
+        };
+        let mut engine = engine(config, limits);
+        let fields = [6, 40, 200, 1_000][rng.below(4) as usize];
+        for round in 0..if cfg!(miri) { 4 } else { 60 } {
+            let is_set = rng.one_in(2);
+            let key = format!("{}:{}", if is_set { "set" } else { "key" }, rng.below(3));
+            let key = key.into_bytes();
+            let longest = [1, 12, 30, 2_000][rng.below(4) as usize];
+            let count = [3, 30, 200][rng.below(3) as usize];
+            let removes = rng.one_in(2);
+            let name = |n: u64| {
+                let padding = if is_set { n * 7 % longest } else { 0 };
+                format!("f{n}{}", "m".repeat(padding as usize)).into_bytes()
+            };
+            let changes: Vec<Change> = (0..1 + rng.below(count))
+                .map(|_| match rng.below(40) {
+                    0 => Change::Del,
+                    1..4 => Change::Expiry(SetExpiry::At(1_000)),
+                    4..7 => Change::Expiry(SetExpiry::Never),
+                    7..12 if removes => Change::Remove(
+                        (0..1 + rng.below(fields))
+                            .map(|_| name(rng.below(fields)))
+                            .collect(),
+                    ),
+                    _ => Change::Set(
+                        (0..[1, 1, 1, 3, 12, 60][rng.below(6) as usize])
+                            .map(|_| {
+                                let field = name(rng.below(fields));
+                                let length = if is_set { 0 } else { rng.below(longest) };
+                                (field, vec![b'v'; length as usize])
+                            })
+                            .collect(),
+                    ),
+                })
+                .collect();
+            let all: Vec<(&[u8], &[u8])> = changes
+                .iter()
+                .flat_map(|change| match change {
+                    Change::Set(pairs) => &pairs[..],
+                    _ => &[],
+                })
+                .map(|(field, value)| (&field[..], &value[..]))
+                .collect();
+            let members: Vec<&[u8]> = all.iter().map(|pair| pair.0).collect();
+            let need = if is_set {
+                engine.set_changes_need(&key, &members, 0)
+            } else {
+                engine.hash_changes_need(&key, &all, 0)
+            };
+            let free = engine.free_bytes();
+            let mut removed = false;
+            for (nth, change) in changes.iter().enumerate() {
+                // As a write does that finds the log full.
+                engine.clean_to_quiescence(10_000, 0);
+                let taken = free.saturating_sub(engine.free_bytes());
+                let own = match change {
+                    Change::Set(pairs) if is_set => {
+                        let members: Vec<&[u8]> = pairs.iter().map(|pair| &pair.0[..]).collect();
+                        let own = engine.set_add_need(&key, &members, 0);
+                        engine.set_add(&key, &members, 0).unwrap();
+                        own
+                    }
+                    Change::Set(pairs) => {
+                        let pairs: Vec<(&[u8], &[u8])> =
+                            pairs.iter().map(|(f, v)| (&f[..], &v[..])).collect();
+                        let own = engine.hash_set_need(&key, &pairs, 0);
+                        engine.hash_set(&key, &pairs, false, 0).unwrap();
+                        own
+                    }
+                    Change::Remove(names) => {
+                        let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+                        if is_set {
+                            engine.set_remove(&key, &names, 0).unwrap();
+                        } else {
+                            engine.hash_del(&key, &names, 0).unwrap();
+                        }
+                        removed = true;
+                        0
+                    }
+                    Change::Expiry(expiry) => {
+                        let own = engine.set_expiry_need(&key, *expiry, 0);
+                        engine.set_expiry(&key, *expiry, 0).unwrap();
+                        own
+                    }
+                    Change::Del => {
+                        engine.del(&key, 0);
+                        0
+                    }
+                };
+                // A deadline for a collection that no write here has made larger
+                // is not in the need of the writes.
+                if !all.is_empty() {
+                    // Chunks put together are not foreseen.
+                    let own = if removed { 0 } else { own };
+                    assert!(
+                        taken + own <= need,
+                        "seed {seed}, round {round}, change {nth}: {taken} + {own} of {need}"
+                    );
+                    let most = &mut most[usize::from(is_set)];
+                    *most = most.max((taken + own) as f64 / need as f64);
+                }
+                changes_made += 1;
+            }
+            engine.check_invariants();
+        }
+    }
+    println!("{changes_made} changes, at most {most:.2?} of the need");
+    if !cfg!(miri) {
+        assert!(changes_made > 10_000 && most.iter().all(|&most| most > 0.4));
+    }
+}
+
 /// With the log full to the last byte and nothing to clean, fields can
 /// still be removed, until nothing is left.
 #[test]
 fn removing_fields_needs_no_memory() {
-    for fields in [6, 300] {
+    for fields in [6, if cfg!(miri) { 80 } else { 300 }] {
         let config = Config {
-            max_segments: 8,
+            max_segments: if cfg!(miri) { 5 } else { 8 },
             ..TINY
         };
         let mut engine = engine(config, SMALL);
@@ -858,7 +1452,10 @@ fn removing_fields_needs_no_memory() {
             let field = format!("f{i}");
             assert_eq!(engine.hash_del(b"h", &[field.as_bytes()], 0), Ok(1), "{i}");
             assert_eq!(engine.hash_size(b"h", 0).unwrap().fields, fields - i - 1);
-            engine.check_invariants();
+            // Looks at every item there is.
+            if !cfg!(miri) || i % 20 == 0 || i + 1 == fields {
+                engine.check_invariants();
+            }
         }
         assert_eq!(engine.key_type(b"h", 0), None);
     }
@@ -875,7 +1472,7 @@ fn chosen_fields_do_not_share_a_chunk() {
     let mut i = 0u64;
     while fields.len() < 4_000 {
         let field = format!("{i:x}-").into_bytes();
-        if crate::engine::hash_key(&field) % 256 == 0 {
+        if crate::engine::hash_key(&field).is_multiple_of(256) {
             fields.push(field);
         }
         i += 1;
@@ -889,7 +1486,7 @@ fn chosen_fields_do_not_share_a_chunk() {
     let longest = (0..collection.len())
         .map(|chunk| {
             let item = Item::parse(engine.log.bytes(collection.chunk(chunk).unwrap()));
-            element::entries(item.value()).count()
+            element::entries(item.value(), Kind::Hash).count()
         })
         .max()
         .unwrap();
@@ -934,7 +1531,7 @@ fn fields_that_collide_share_a_chunk() {
 /// cleaner, a bounded number per step.
 #[test]
 fn a_removed_hash_is_released_in_steps() {
-    let n = if cfg!(miri) { 300 } else { 20_000 };
+    let n = if cfg!(miri) { 200 } else { 20_000 };
     for how in 0..3 {
         let mut engine = Engine::new();
         for i in 0..n {
@@ -1001,7 +1598,7 @@ fn the_memory_outside_the_log_is_small() {
 
 #[test]
 fn a_reader_stops_when_it_is_told_to() {
-    for n in [10, 500] {
+    for n in [10, if cfg!(miri) { 150 } else { 500 }] {
         let mut engine = Engine::new();
         for i in 0..n {
             hset(&mut engine, b"h", format!("{i}").as_bytes(), b"v");
@@ -1032,7 +1629,8 @@ fn a_reader_stops_when_it_is_told_to() {
 #[test]
 fn a_hash_that_is_not_complete_is_noticed() {
     let mut engine = Engine::new();
-    for i in 0..500 {
+    let n = if cfg!(miri) { 300 } else { 500 };
+    for i in 0..n {
         hset(&mut engine, b"h", format!("{i}").as_bytes(), b"v");
     }
     engine.snapshot_begin(0);
@@ -1046,15 +1644,15 @@ fn a_hash_that_is_not_complete_is_noticed() {
         for entry in entries {
             engine.load(*entry, 0).unwrap();
         }
-        engine.load_end(0)?;
+        engine.load_end()?;
         engine.check_invariants();
         Ok(engine.hash_size(b"h", 0).unwrap().fields)
     };
-    assert_eq!(load(&entries), Ok(500));
-    for missing in 1..entries.len() {
+    assert_eq!(load(&entries), Ok(n));
+    for missing in (1..entries.len()).step_by(if cfg!(miri) { 4 } else { 1 }) {
         let mut some = entries.clone();
         some.remove(missing);
-        assert_eq!(load(&some), Err(LoadError::WrongCount));
+        assert_eq!(load(&some), Err(LoadError::Inconsistent));
     }
     // Without the record of the key, as if it had expired: nothing.
     assert_eq!(load(&entries[1..]), Ok(0));

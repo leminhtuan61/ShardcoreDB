@@ -1,10 +1,11 @@
 //! Structured round trip: encode arbitrary commands as arrays of bulk strings, cut the bytes
-//! into arbitrary reads, parse, and expect the same commands back.
+//! into arbitrary reads, parse, and expect the same commands back. An incomplete command is
+//! only parsed once `Parser::missing`, going on where the last read ended, finds it complete.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use shardcoredb_resp::{Parsed, Parser, encode};
+use shardcoredb_resp::{Parsed, Parser, Progress, encode};
 
 fuzz_target!(|input: (Vec<Vec<Vec<u8>>>, Vec<u8>)| {
     let (commands, read_sizes) = input;
@@ -17,6 +18,7 @@ fuzz_target!(|input: (Vec<Vec<Vec<u8>>>, Vec<u8>)| {
     let mut parser = Parser::new();
     let mut parsed: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
+    let mut progress = Progress::default();
     let mut remaining = &bytes[..];
     // Read sizes come from the fuzzer; once they run out, the rest arrives in one read.
     let mut read_sizes = read_sizes.into_iter();
@@ -30,6 +32,18 @@ fuzz_target!(|input: (Vec<Vec<Vec<u8>>>, Vec<u8>)| {
 
         let mut pos = 0;
         while pos < buf.len() {
+            let missing = parser
+                .missing(&buf[pos..], &mut progress)
+                .expect("encoded commands are valid");
+            if let Some(at_least) = missing {
+                assert!(
+                    at_least <= remaining.len(),
+                    "asked for {at_least} more bytes but only {} are left",
+                    remaining.len()
+                );
+                break;
+            }
+            progress = Progress::default();
             match parser
                 .parse(&buf[pos..])
                 .expect("encoded commands are valid")
@@ -38,14 +52,7 @@ fuzz_target!(|input: (Vec<Vec<Vec<u8>>>, Vec<u8>)| {
                     parsed.push(request.args().map(<[u8]>::to_vec).collect());
                     pos += request.consumed();
                 }
-                Parsed::Incomplete { at_least } => {
-                    assert!(
-                        at_least <= remaining.len(),
-                        "asked for {at_least} more bytes but only {} are left",
-                        remaining.len()
-                    );
-                    break;
-                }
+                Parsed::Incomplete { .. } => panic!("nothing was missing"),
             }
         }
         buf.drain(..pos);

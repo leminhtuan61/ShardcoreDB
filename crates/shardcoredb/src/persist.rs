@@ -127,7 +127,7 @@ use io_uring::{IoUring, squeue};
 use shardcoredb_storage::{
     ApplyError, CleanerStats, CollectionError, CollectionStore, Demand, Element, Engine,
     EvictionStats, HashSize, KeyExpiry, KeyType, LogStats, Room, SetExpiry, SetOptions, SetOutcome,
-    ShardStore, SnapshotProgress, StoreError, Sweep, WrongType,
+    SetSize, SetStore, ShardStore, SnapshotProgress, StoreError, Sweep, WrongType,
 };
 
 use crate::dispatch::{FinishedSave, SHARD_LAYOUT, ServerStore, ShardOutcome};
@@ -812,10 +812,10 @@ impl Shard {
 
     /// A write found no room in the log. If the log holds garbage that the
     /// cleaner has not got to yet, there is room after all: runs the
-    /// cleaner, here and now, until it has released a segment. Returns
-    /// `true` if it has, and the write is worth trying again; `false` if
-    /// there is nothing left to reclaim, and the shard is full (of what
-    /// exactly, see [`Engine::room_pending`]).
+    /// cleaner, here and now, until it has made the room the write asked for,
+    /// or has made some and can make no more. Returns `true` then: the write is
+    /// worth trying again; `false` if there is nothing left to reclaim, and the
+    /// shard is full (of what exactly, see [`Engine::room_pending`]).
     ///
     /// The cleaner otherwise does one small step per iteration of the event
     /// loop, which a burst of writes can outrun. Without this such a burst
@@ -861,13 +861,15 @@ impl Shard {
     /// released and none is being cleaned.)
     #[cold]
     fn make_room(&mut self, now_ms: u64) -> bool {
+        let mut made = false;
         loop {
             if !self.engine.room_pending(now_ms) {
-                return false;
+                return made;
             }
             // A step can copy keys for a snapshot in progress.
             self.relieve();
-            if self.engine.clean(ROOM_STEP_BYTES, now_ms).made_room() {
+            made |= self.engine.clean(ROOM_STEP_BYTES, now_ms).made_room();
+            if made && self.engine.refused_fits() {
                 return true;
             }
         }
@@ -918,6 +920,48 @@ impl Shard {
                 Room::Full => return false,
             }
         }
+    }
+
+    /// Runs a write to a collection, and again for as long as it finds no
+    /// memory and room can be made for it.
+    fn write_collection<T>(
+        &mut self,
+        now_ms: u64,
+        mut write: impl FnMut(&mut Engine) -> Result<T, CollectionError>,
+    ) -> Result<T, CollectionError> {
+        // A replicated log holds no such write.
+        debug_assert!(!self.applies);
+        let mut demand = Demand::default();
+        for _ in 0..ROOM_TRIES {
+            self.relieve();
+            match write(&mut self.engine) {
+                Err(CollectionError::Store(StoreError::OutOfMemory))
+                    if self.room_for_collection(&mut demand, now_ms) => {}
+                result => return result,
+            }
+        }
+        Err(StoreError::OutOfMemory.into())
+    }
+
+    /// Runs `remove` for `entries` of a collection and returns how many it
+    /// has removed. While a snapshot is being taken each entry can bring a
+    /// part of the collection into its buffer: then it is run for one after
+    /// the other, so that the buffer is bounded in between.
+    fn remove_entries(
+        &mut self,
+        entries: &[&[u8]],
+        mut remove: impl FnMut(&mut Engine, &[&[u8]]) -> Result<usize, WrongType>,
+    ) -> Result<usize, WrongType> {
+        self.relieve();
+        if !self.engine.snapshot_active() {
+            return remove(&mut self.engine, entries);
+        }
+        let mut removed = 0;
+        for entry in entries {
+            self.relieve();
+            removed += remove(&mut self.engine, &[entry])?;
+        }
+        Ok(removed)
     }
 
     /// The result of a write of a replicated log, which was not refused
@@ -1361,33 +1405,15 @@ impl CollectionStore for Shard {
         only_new: bool,
         now_ms: u64,
     ) -> Result<usize, CollectionError> {
-        // A replicated log holds no such write.
-        debug_assert!(!self.applies);
-        let mut demand = Demand::default();
-        for _ in 0..ROOM_TRIES {
-            self.relieve();
-            match self.engine.hash_set(key, pairs, only_new, now_ms) {
-                Err(CollectionError::Store(StoreError::OutOfMemory))
-                    if self.room_for_collection(&mut demand, now_ms) => {}
-                result => return result,
-            }
-        }
-        Err(StoreError::OutOfMemory.into())
+        self.write_collection(now_ms, |engine| {
+            engine.hash_set(key, pairs, only_new, now_ms)
+        })
     }
 
     fn hash_del(&mut self, key: &[u8], fields: &[&[u8]], now_ms: u64) -> Result<usize, WrongType> {
-        self.relieve();
-        if !self.engine.snapshot_active() {
-            return self.engine.hash_del(key, fields, now_ms);
-        }
-        // Each field can bring a part of the hash into the buffer of the
-        // snapshot: one after the other, so that it is bounded in between.
-        let mut removed = 0;
-        for field in fields {
-            self.relieve();
-            removed += self.engine.hash_del(key, &[field], now_ms)?;
-        }
-        Ok(removed)
+        self.remove_entries(fields, |engine, fields| {
+            engine.hash_del(key, fields, now_ms)
+        })
     }
 
     fn hash_get(
@@ -1414,6 +1440,48 @@ impl CollectionStore for Shard {
     ) -> Result<(), WrongType> {
         self.relieve();
         self.engine.hash_each(key, now_ms, visit)
+    }
+}
+
+impl SetStore for Shard {
+    fn set_add(
+        &mut self,
+        key: &[u8],
+        members: &[&[u8]],
+        now_ms: u64,
+    ) -> Result<usize, CollectionError> {
+        self.write_collection(now_ms, |engine| engine.set_add(key, members, now_ms))
+    }
+
+    fn set_remove(
+        &mut self,
+        key: &[u8],
+        members: &[&[u8]],
+        now_ms: u64,
+    ) -> Result<usize, WrongType> {
+        self.remove_entries(members, |engine, members| {
+            engine.set_remove(key, members, now_ms)
+        })
+    }
+
+    fn set_has(&mut self, key: &[u8], member: &[u8], now_ms: u64) -> Result<bool, WrongType> {
+        self.relieve();
+        self.engine.set_has(key, member, now_ms)
+    }
+
+    fn set_size(&mut self, key: &[u8], now_ms: u64) -> Result<SetSize, WrongType> {
+        self.relieve();
+        self.engine.set_size(key, now_ms)
+    }
+
+    fn set_each(
+        &mut self,
+        key: &[u8],
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>) -> ControlFlow<()>,
+    ) -> Result<(), WrongType> {
+        self.relieve();
+        self.engine.set_each(key, now_ms, visit)
     }
 }
 
@@ -1466,12 +1534,44 @@ impl ServerStore for Shard {
         self.engine.eviction_stats()
     }
 
+    fn evicts(&self) -> bool {
+        self.engine.evicts()
+    }
+
+    fn make_free(&mut self, bytes: usize, now_ms: u64) -> bool {
+        let mut demand = Demand::default();
+        loop {
+            // A step can copy keys for a snapshot in progress.
+            self.relieve();
+            match self.engine.evict_until_free(bytes, &mut demand, now_ms) {
+                Room::Working => {}
+                room => return room == Room::Made,
+            }
+        }
+    }
+
     fn hold(&mut self, key: &[u8]) {
         self.engine.hold(key);
     }
 
     fn unhold(&mut self, key: &[u8]) {
         self.engine.unhold(key);
+    }
+
+    fn watch(&mut self, key: &[u8]) {
+        self.engine.watch(key);
+    }
+
+    fn unwatch(&mut self, key: &[u8]) {
+        self.engine.unwatch(key);
+    }
+
+    fn watched_keys(&self) -> usize {
+        self.engine.watched_keys()
+    }
+
+    fn watched_number(&mut self, key: &[u8], now_ms: u64) -> u64 {
+        self.engine.watched_number(key, now_ms)
     }
 
     fn begin_batch<'k>(
@@ -1510,6 +1610,18 @@ impl ServerStore for Shard {
 
     fn hash_set_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
         self.engine.hash_set_need(key, pairs, now_ms)
+    }
+
+    fn set_add_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        self.engine.set_add_need(key, members, now_ms)
+    }
+
+    fn hash_changes_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
+        self.engine.hash_changes_need(key, pairs, now_ms)
+    }
+
+    fn set_changes_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        self.engine.set_changes_need(key, members, now_ms)
     }
 
     fn begin_snapshot(&mut self, generation: u64, now_ms: u64) {

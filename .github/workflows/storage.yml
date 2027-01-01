@@ -9,12 +9,14 @@ on:
       - crates/storage/**
       - Cargo.toml
       - Cargo.lock
+      - .config/nextest.toml
       - .github/workflows/storage.yml
   pull_request:
     paths:
       - crates/storage/**
       - Cargo.toml
       - Cargo.lock
+      - .config/nextest.toml
       - .github/workflows/storage.yml
 
 concurrency:
@@ -28,15 +30,25 @@ jobs:
   miri:
     # Runs the unit, conformance and property tests under Miri. The tests
     # shrink themselves with cfg!(miri); the multi-million-key memory tests
-    # are skipped.
+    # are skipped. Miri uses one processor, so nextest runs the tests as
+    # processes of their own, one per processor. .config/nextest.toml has the
+    # limit for one test: a test that was not made small for Miri fails, by
+    # name, and the others run to their end.
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - uses: Swatinem/rust-cache@v2
-      - run: cargo miri test -p shardcoredb-storage --locked
+      - run: cargo miri nextest run -p shardcoredb-storage --locked
+      # nextest does not run the examples in the documentation.
+      - if: ${{ !cancelled() }}
+        run: cargo miri test -p shardcoredb-storage --locked --doc
 
   bytes-per-key:
     # The full 1M-16M key sweep is too slow for a debug build, so it is an

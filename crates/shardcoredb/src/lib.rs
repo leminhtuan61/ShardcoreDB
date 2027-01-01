@@ -75,6 +75,7 @@ pub mod shardsnap;
 pub mod snapshot;
 #[cfg(target_os = "linux")]
 mod sys;
+mod transaction;
 #[cfg(all(target_os = "linux", feature = "replication"))]
 mod walfile;
 #[cfg(target_os = "linux")]

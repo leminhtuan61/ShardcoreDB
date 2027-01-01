@@ -833,7 +833,11 @@ brought up to date from the log). The snapshot goes in pieces
 of 64 KiB between its other messages, read through the thread's io_uring so that the disk
 does not hold the thread up; the node gives up what it holds of the shard, loads the keys
 as the pieces come, one piece per iteration of its loop, and goes on from the snapshot
-once its file is on the disk. With `--raft-snapshot-bytes 1048576` on every node, node 3
+once its file is on the disk. A thread of its own writes that file, so a disk that is busy
+with something else makes the transfer slower and does not keep the node from answering
+the leader. While about 4 MiB of a shard's snapshot wait for the disk, the thread of that
+shard reads nothing more from the other nodes; it goes on telling the leader that it is
+there, but a request for its vote is answered only when the disk has taken enough. With `--raft-snapshot-bytes 1048576` on every node, node 3
 down, and 40,000 writes of 1 KiB on the other two (42 snapshots and log cuts on the
 leader), node 3 came back like this:
 
@@ -1231,9 +1235,9 @@ Limits:
 - **Linux only, feature `replication`, off by default.**
 - **One node is added, promoted or removed at a time**, by hand
   ([above](#changing-the-members)).
-- **Strings only.** The commands on [hashes](commands.md#hashes) and `TYPE` are answered
-  with an error on every node, before anything reaches a log. A node refuses a snapshot file
-  that holds a hash, with an error that says so.
+- **Strings only.** The commands on [hashes and sets](commands.md#collections) and `TYPE` are
+  answered with an error on every node, before anything reaches a log. A node refuses a
+  snapshot file that holds a hash or a set, with an error that says so.
 - **Hot keys are off** with `--peers`.
 - **A request longer than 4,128,768 bytes (about 3.9 MiB) is refused**, since a log entry
   has to fit into a message to another node:

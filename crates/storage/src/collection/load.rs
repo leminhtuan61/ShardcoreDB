@@ -1,36 +1,33 @@
 //! Loading collections, and everything else, from a snapshot.
 //!
-//! A split hash comes as the record of its key and then in parts, one per
-//! chunk it had, anywhere behind that record. The hash of a field is keyed
-//! with a number of the engine that wrote the snapshot, so the fields of a
-//! part go to many chunks here. Writing each of these anew for one field
-//! would cost far more than reading the file; so the parts of a key, which
-//! mostly follow each other, are collected and stored a megabyte at a time.
+//! A split collection comes as the record of its key and then in parts, one per
+//! chunk it had, anywhere behind that record. The record says how many there
+//! are and what the hash of the fields is keyed with, so each part becomes the
+//! chunk it was: loading writes every chunk once, and takes no more room than
+//! the collection had.
+//!
+//! A file can be damaged or made up. What it says about the layout is checked,
+//! since a field in the wrong chunk would not be found, and no memory is taken
+//! for what has not been read.
 
-use std::collections::HashMap;
-
-use super::hash::Work;
-use super::table::Totals;
-use super::{CollectionError, element};
+use super::field_key::FieldKey;
+use super::hash::totals_of;
+use super::table::{CHUNK_KEY_LEN, chunk_of};
+use super::{Kind, element, split_id};
 use crate::engine::{Engine, hash_key};
-use crate::item::{Item, Tag};
+use crate::item::{Item, item_size};
 use crate::snapshot::Entry;
 use crate::{Demand, Room, SetCondition, SetExpiry, SetOptions, ShardStore, StoreError};
-
-/// Bytes of parts collected before they are stored.
-const BATCH: usize = 1 << 20;
-
-/// The most chunks a hash is created with because the record of its key
-/// says that it is large. Beyond this it grows as its parts arrive.
-const MAX_PREPARED: usize = 1 << 20;
 
 /// Why an entry of a snapshot could not be loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadError {
     /// The store cannot take it.
     Store(StoreError),
-    /// A hash has more or fewer fields than the record of its key says.
-    WrongCount,
+    /// A collection is not what the record of its key says: it lacks parts or
+    /// entries or has too many, or holds a field twice or where it does not
+    /// belong.
+    Inconsistent,
 }
 
 impl From<StoreError> for LoadError {
@@ -43,21 +40,30 @@ impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Store(error) => error.fmt(f),
-            Self::WrongCount => write!(f, "a hash does not have the number of fields it should"),
+            Self::Inconsistent => {
+                write!(f, "a collection is not what the record of its key says")
+            }
         }
     }
 }
 
 impl std::error::Error for LoadError {}
 
-/// What is kept between the calls of [`Engine::load`].
-#[derive(Default)]
-pub(crate) struct Loading {
-    /// The key of the parts collected.
-    key: Vec<u8>,
-    elements: Vec<u8>,
-    /// The number of fields each split hash should have in the end.
-    expected: HashMap<u32, u64>,
+/// Whether `elements` are encoded in the one way in which the engine writes them
+/// and looks for them, and no field is there twice.
+fn entries_are_sound(elements: &[u8], kind: Kind) -> bool {
+    let mut fields = Vec::new();
+    for entry in element::entries(elements, kind) {
+        let value = entry.value(elements);
+        fields.push(entry.field(elements));
+        if !element::is_canonical(entry.field(elements))
+            || !(value.is_empty() || element::is_canonical(value))
+        {
+            return false;
+        }
+    }
+    fields.sort_unstable();
+    fields.windows(2).all(|pair| pair[0] != pair[1])
 }
 
 impl Engine {
@@ -65,15 +71,14 @@ impl Engine {
     /// [`snapshot::entries`](crate::snapshot::entries)). The entries of a
     /// snapshot are loaded in their order, into an engine that holds none
     /// of their keys, and [`load_end`](Self::load_end) is called after the
-    /// last one: until then the last parts of a hash may be missing.
+    /// last one: until then the last parts of a collection may be missing.
     ///
     /// A caller may leave keys out, for instance those that have expired.
-    /// The parts of a hash that is not there are ignored.
+    /// The parts of a collection that is not there are ignored.
     ///
-    /// Storing the parts of a hash leaves garbage. If the memory limit is
-    /// reached, the cleaner is run until there is room or nothing left to
-    /// reclaim. An engine that evicts keeps what fits: it evicts strings it
-    /// has loaded, but no hash.
+    /// If the memory limit is reached, the cleaner is run until there is room
+    /// or nothing left to reclaim. An engine that evicts keeps what fits: it
+    /// evicts strings it has loaded, but no collection.
     ///
     /// # Errors
     ///
@@ -89,68 +94,58 @@ impl Engine {
                     engine.set(record.key, record.value, options, now_ms)
                 })?;
             }
-            Entry::Hash {
+            Entry::Packed {
+                kind,
                 key,
                 elements,
                 deadline_ms,
-            } => self.load_packed(key, elements, deadline_ms, now_ms)?,
-            Entry::SplitHash {
+            } => self.load_packed(kind, key, elements, deadline_ms, now_ms)?,
+            Entry::Split {
+                kind,
                 key,
-                fields,
-                load,
+                entries,
+                parts,
+                field_key,
                 deadline_ms,
             } => {
-                self.del(key, now_ms);
-                let id = self.with_room(now_ms, |engine| {
-                    engine.prepare_split(key, fields, load, deadline_ms)
-                })?;
-                self.loading
-                    .get_or_insert_default()
-                    .expected
-                    .insert(id, fields);
-            }
-            Entry::HashPart { key, elements } => {
-                let loading = self.loading.get_or_insert_default();
-                if loading.key != key || loading.elements.len() + elements.len() > BATCH {
-                    self.store_parts(now_ms)?;
-                    let loading = self.loading.get_or_insert_default();
-                    loading.key.clear();
-                    loading.key.extend_from_slice(key);
+                // A split collection has two chunks at least, and their numbers
+                // have 32 bits.
+                if entries == 0 || !(2..=1 << 32).contains(&parts) {
+                    return Err(LoadError::Inconsistent);
                 }
-                self.loading
-                    .get_or_insert_default()
-                    .elements
-                    .extend_from_slice(elements);
+                self.del(key, now_ms);
+                let field_key = FieldKey::from_bytes(field_key);
+                self.with_room(now_ms, |engine| {
+                    let expected = (parts as usize, entries);
+                    engine.create_split(kind, key, field_key, expected, deadline_ms)
+                })?;
             }
+            Entry::Part {
+                kind,
+                key,
+                number,
+                elements,
+            } => self.load_part(kind, key, number as usize, elements, now_ms)?,
         }
         Ok(())
     }
 
-    /// Finishes what [`load`](Self::load) has begun: stores the parts not
-    /// stored yet and checks that every hash is complete.
+    /// Finishes what [`load`](Self::load) has begun: checks that every
+    /// collection is complete.
     ///
     /// # Errors
     ///
     /// [`LoadError`]. The engine is then not to be used.
-    pub fn load_end(&mut self, now_ms: u64) -> Result<(), LoadError> {
-        self.store_parts(now_ms)?;
-        let Some(loading) = self.loading.take() else {
-            return Ok(());
-        };
-        for (id, fields) in loading.expected {
-            // A hash that has expired meanwhile is gone or on its way.
-            if let Some(collection) = self.collections.find(id)
-                && !collection.is_dying()
-                && collection.totals.entries as u64 != fields
-            {
-                return Err(LoadError::WrongCount);
-            }
+    pub fn load_end(&mut self) -> Result<(), LoadError> {
+        if self.collections.any_incomplete() {
+            return Err(LoadError::Inconsistent);
         }
         Ok(())
     }
 
     fn load_packed(
         &mut self,
+        kind: Kind,
         key: &[u8],
         elements: &[u8],
         deadline_ms: Option<u64>,
@@ -158,22 +153,22 @@ impl Engine {
     ) -> Result<(), LoadError> {
         self.del(key, now_ms);
         let limits = self.collections.limits;
-        let entries = element::entries(elements).count();
-        if entries == 0 {
-            return Ok(());
+        let entries = element::entries(elements, kind).count();
+        if entries == 0 || !entries_are_sound(elements, kind) {
+            return Err(LoadError::Inconsistent);
         }
         let hash = hash_key(key);
         if entries == 1
             || (elements.len() <= limits.packed_bytes && entries <= limits.packed_entries)
         {
             self.with_room(now_ms, |engine| {
-                engine.insert_key(key, hash, elements, deadline_ms, Tag::HASH)
+                engine.insert_key(key, hash, elements, deadline_ms, kind.packed())
             })?;
             return Ok(());
         }
         // Written by an engine with a higher limit for this form.
         self.with_room(now_ms, |engine| {
-            engine.with_work(|engine, work| {
+            engine.with_work(kind, |engine, work| {
                 work.push_elements(elements);
                 engine.set_in_packed(None, key, hash, work, false)
             })
@@ -186,59 +181,45 @@ impl Engine {
         Ok(())
     }
 
-    /// Creates a split hash without fields, with the chunks it will need.
-    fn prepare_split(
+    /// Makes `elements` chunk `number` of the collection `key` holds.
+    fn load_part(
         &mut self,
+        kind: Kind,
         key: &[u8],
-        fields: u64,
-        load: u64,
-        deadline_ms: Option<u64>,
-    ) -> Result<u32, StoreError> {
-        let limits = self.collections.limits;
-        let chunks = limits
-            .chunks_for(&Totals {
-                entries: usize::try_from(fields).unwrap_or(usize::MAX),
-                load: usize::try_from(load).unwrap_or(usize::MAX),
-                ..Totals::default()
-            })
-            .min(MAX_PREPARED);
-        self.create_split(key, chunks, deadline_ms)
-    }
-
-    /// Stores the parts collected.
-    fn store_parts(&mut self, now_ms: u64) -> Result<(), LoadError> {
-        let Some(loading) = &mut self.loading else {
-            return Ok(());
-        };
-        if loading.elements.is_empty() {
-            return Ok(());
-        }
-        let key = std::mem::take(&mut loading.key);
-        let mut elements = std::mem::take(&mut loading.elements);
-        let result = self.with_room(now_ms, |engine| {
-            engine.with_work(|engine, work| {
-                work.push_elements(&elements);
-                engine.add_parts(&key, work, now_ms)
-            })
-        });
-        elements.clear();
-        if let Some(loading) = &mut self.loading {
-            (loading.key, loading.elements) = (key, elements);
-        }
-        Ok(result?)
-    }
-
-    fn add_parts(&mut self, key: &[u8], work: &mut Work, now_ms: u64) -> Result<(), StoreError> {
+        number: usize,
+        elements: &[u8],
+        now_ms: u64,
+    ) -> Result<(), LoadError> {
         let Some((_, item)) = self.lookup(key, hash_key(key), now_ms) else {
             return Ok(());
         };
-        if Item::parse(self.log.bytes(item)).tag() != Tag::SPLIT_HASH {
-            return Ok(());
+        let item = Item::parse(self.log.bytes(item));
+        if item.tag() != kind.split() {
+            return Err(LoadError::Inconsistent);
         }
-        match self.set_pairs(key, work, false, now_ms) {
-            Ok(_) => Ok(()),
-            Err(CollectionError::Store(error)) => Err(error),
-            Err(CollectionError::WrongType) => unreachable!("the key holds a hash"),
+        let id = split_id(&item);
+        let collection = self.collections.get(id);
+        let field_key = collection.field_key;
+        // Without a number of chunks to come it has them all.
+        let chunks = collection.expected_chunks().unwrap_or(0);
+        let belongs = |entry: element::Entry| {
+            let hash = (self.collections).hash_field(field_key, entry.field(elements));
+            chunk_of(hash, chunks) == number
+        };
+        if number >= chunks
+            || collection.chunk(number).is_some()
+            || !element::entries(elements, kind).all(belongs)
+            || !entries_are_sound(elements, kind)
+        {
+            return Err(LoadError::Inconsistent);
+        }
+        let chunk = self.with_room(now_ms, |engine| engine.append_chunk(id, number, elements))?;
+        let totals = totals_of(&self.collections, elements, kind);
+        let size = item_size(CHUNK_KEY_LEN, elements.len(), false);
+        if self.collections.take_in(id, number, chunk, size, totals) {
+            Ok(())
+        } else {
+            Err(LoadError::Inconsistent)
         }
     }
 
@@ -265,11 +246,11 @@ impl Engine {
         }
     }
 
-    /// The number of the split hash `key` holds.
+    /// The number of the split collection `key` holds.
     #[cfg(test)]
     pub(crate) fn split_hash_id(&mut self, key: &[u8], now_ms: u64) -> Option<u32> {
         let (_, item) = self.lookup(key, hash_key(key), now_ms)?;
         let item = Item::parse(self.log.bytes(item));
-        (item.tag() == Tag::SPLIT_HASH).then(|| super::split_id(&item))
+        item.tag().is_split().then(|| super::split_id(&item))
     }
 }

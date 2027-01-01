@@ -19,15 +19,29 @@ use crate::{
 
 /// What is refused, and with what left; what one write costs.
 mod bounds;
+/// The steps of the event loop come to an end.
+pub(crate) mod idle;
 
-/// 4 KiB log segments, so the largest item of the log is 512 bytes.
-const SEGMENT: usize = 4096;
-/// Items of [`put`] are 64 bytes: 64 of them fill a segment.
+/// 4 KiB log segments, so the largest item of the log is 512 bytes. Under
+/// Miri a quarter of that, as what these tests cost is the number of items it
+/// takes to fill an engine: each write takes Miri some tens of milliseconds.
+const SEGMENT: usize = if cfg!(miri) { 1024 } else { 4096 };
+/// Items of [`put`] are 64 bytes: 64 of them fill a segment, or 16.
 const ITEM: usize = 64;
 const PER_SEGMENT: u32 = (SEGMENT / ITEM) as u32;
 const VALUE: [u8; 40] = [7; 40];
 /// Far more steps than any demand for room can take here.
 const MAX_STEPS: usize = 10_000;
+
+/// How often a test does something: less under Miri.
+const fn or_miri(times: u32, miri: u32) -> u32 {
+    if cfg!(miri) { miri } else { times }
+}
+
+/// The same for the segments of an engine.
+const fn segments(of: usize, miri: usize) -> usize {
+    if cfg!(miri) { miri } else { of }
+}
 
 fn config(max_segments: usize) -> Config {
     Config {
@@ -56,9 +70,16 @@ fn volatile(max_segments: usize) -> Engine {
     engine(max_segments, EvictionPolicy::VolatileClock)
 }
 
-fn key(i: u32) -> [u8; 16] {
+/// `key:` and twelve digits. Not with `format!`, which was most of what these
+/// tests cost under Miri.
+fn key(mut i: u32) -> [u8; 16] {
     let mut key = *b"key:000000000000";
-    key[4..].copy_from_slice(format!("{i:012}").as_bytes());
+    let mut at = key.len();
+    while i > 0 {
+        at -= 1;
+        key[at] += (i % 10) as u8;
+        i /= 10;
+    }
     key
 }
 
@@ -145,11 +166,12 @@ const PLAIN: SetOptions = SetOptions::new();
 
 #[test]
 fn a_full_engine_accepts_every_write_and_stays_within_its_limit() {
-    for max in [4, 5, 8, 16, 64] {
+    let sizes: &[usize] = if cfg!(miri) { &[5] } else { &[4, 5, 8, 16, 64] };
+    for &max in sizes {
         // With and without the steps of the event loop in between.
         for step_every in [0, 16] {
             let mut engine = allkeys(max);
-            let writes = 20 * max as u32 * PER_SEGMENT;
+            let writes = or_miri(20, 5) * max as u32 * PER_SEGMENT;
             for i in 0..writes {
                 assert_eq!(put(&mut engine, i), Ok(SetOutcome::Stored));
                 assert_eq!(engine.peek(&key(i), 0), Some(&VALUE[..]));
@@ -193,7 +215,7 @@ fn garbage_goes_before_keys() {
         put(&mut engine, i).unwrap();
     }
     let mut rng = Rng(1);
-    for n in 0..40 * keys {
+    for n in 0..or_miri(40, 4) * keys {
         let i = rng.below(u64::from(keys)) as u32;
         // Another length each time, so the value is not replaced in place.
         let value = vec![1; 30 + (n % 9) as usize];
@@ -209,8 +231,9 @@ fn garbage_goes_before_keys() {
 
 #[test]
 fn keys_in_use_survive_a_scan() {
-    let mut engine = allkeys(32);
-    let hot = 8 * PER_SEGMENT;
+    const SEGMENTS: usize = segments(32, 8);
+    let mut engine = allkeys(SEGMENTS);
+    let hot = SEGMENTS as u32 / 4 * PER_SEGMENT;
     for i in 0..hot {
         put(&mut engine, i).unwrap();
     }
@@ -219,7 +242,7 @@ fn keys_in_use_survive_a_scan() {
     // reads of the hot set for each.
     let mut lost = 0u64;
     let mut reads = 0u64;
-    for i in 0..10 * 32 * PER_SEGMENT {
+    for i in 0..or_miri(10, 2) * SEGMENTS as u32 * PER_SEGMENT {
         put(&mut engine, 1_000_000 + i).unwrap();
         for _ in 0..4 {
             let i = rng.below(u64::from(hot)) as u32;
@@ -377,12 +400,12 @@ fn keys_kept_once_stay_until_others_are_used() {
         put(&mut engine, i).unwrap();
         engine.get(&key(i), 0);
     }
-    for i in 0..50 * 16 * PER_SEGMENT {
+    for i in 0..or_miri(50, 2) * 16 * PER_SEGMENT {
         put(&mut engine, 1_000_000 + i).unwrap();
     }
     assert!((0..4 * PER_SEGMENT).all(|i| has(&engine, i)));
     assert_eq!(engine.eviction_stats().evicted_used_keys, 0);
-    replace_what_is_kept(&mut engine, 2_000_000, 10 * 16 * PER_SEGMENT);
+    replace_what_is_kept(&mut engine, 2_000_000, or_miri(10, 3) * 16 * PER_SEGMENT);
     assert!((0..4 * PER_SEGMENT).all(|i| !has(&engine, i)));
 }
 
@@ -391,7 +414,7 @@ fn keys_kept_once_stay_until_others_are_used() {
 #[test]
 fn keys_in_use_go_when_there_is_nothing_else() {
     let mut engine = allkeys(16);
-    for i in 0..200 * PER_SEGMENT {
+    for i in 0..or_miri(200, 30) * PER_SEGMENT {
         put(&mut engine, i).unwrap();
         engine.get(&key(i), 0);
     }
@@ -416,10 +439,10 @@ fn a_write_does_not_evict_its_own_key() {
             expiry: SetExpiry::Keep,
         };
         let mut next = 0;
-        for round in 0..20_000u32 {
+        for round in 0..or_miri(20_000, 300) {
             put_until(&mut engine, next, 1_000 + u64::from(next), 0);
             next += 1;
-            let i = next - 1 - rng.below(u64::from(next.min(300))) as u32;
+            let i = next - 1 - rng.below(u64::from(next.min(5 * PER_SEGMENT))) as u32;
             if !has(&engine, i) {
                 continue;
             }
@@ -432,14 +455,14 @@ fn a_write_does_not_evict_its_own_key() {
             );
         }
         engine.check_invariants();
-        assert!(evicted(&engine) > 1_000);
+        assert!(evicted(&engine) > or_miri(1_000, 100).into());
     }
 }
 
 #[test]
 fn a_deadline_put_on_a_full_engine_does_not_lose_the_key() {
     let mut engine = allkeys(8);
-    for next in 0..5_000 {
+    for next in 0..or_miri(5_000, 250) {
         put(&mut engine, next).unwrap();
         let mut demand = Demand::default();
         // Adding a deadline writes the item anew.
@@ -461,9 +484,11 @@ fn a_deadline_put_on_a_full_engine_does_not_lose_the_key() {
 
 #[test]
 fn held_keys_stay() {
-    let mut engine = allkeys(32);
+    const SEGMENTS: usize = segments(32, 8);
+    let mut engine = allkeys(SEGMENTS);
+    let all = SEGMENTS as u32 * PER_SEGMENT;
     // Far more than a server holds at a time.
-    let held = 10 * PER_SEGMENT;
+    let held = all / 16 * 5;
     for i in 0..held {
         put(&mut engine, i).unwrap();
         engine.hold(&key(i));
@@ -471,7 +496,7 @@ fn held_keys_stay() {
     // Twice, once taken back: still held.
     engine.hold(&key(0));
     engine.unhold(&key(0));
-    for i in 0..50 * 32 * PER_SEGMENT {
+    for i in 0..or_miri(50, 3) * all {
         put(&mut engine, 1_000_000 + i).unwrap();
         if i % 16 == 0 {
             engine.clean(4096, 0);
@@ -484,7 +509,7 @@ fn held_keys_stay() {
         engine.unhold(&key(i));
     }
     assert_eq!(engine.held_keys(), 0);
-    replace_what_is_kept(&mut engine, 2_000_000, 10 * 32 * PER_SEGMENT);
+    replace_what_is_kept(&mut engine, 2_000_000, or_miri(10, 4) * all);
     assert!((0..held).all(|i| !has(&engine, i)));
 }
 
@@ -512,7 +537,7 @@ fn a_write_is_refused_if_every_key_is_held() {
         assert!(stored >= 5 * PER_SEGMENT, "refused at {stored}");
         assert!((0..stored).all(|i| has(&engine, i)));
         // Every further one as well, in bounded work.
-        for i in 0..50 {
+        for i in 0..or_miri(50, 5) {
             let (outcome, steps) =
                 write_with(&mut engine, &key(9_999), &VALUE, PLAIN, 0, &mut |_| {});
             assert_eq!(outcome, Err(StoreError::OutOfMemory), "{i}");
@@ -547,7 +572,7 @@ fn begin(engine: &mut Engine, keys: std::ops::Range<u32>) -> Result<(), StoreErr
 fn a_batch_does_not_evict_its_own_keys() {
     let mut engine = allkeys(16);
     let batch = 11 * PER_SEGMENT;
-    for round in 0..20 {
+    for round in 0..or_miri(20, 3) {
         let keys = round * batch..(round + 1) * batch;
         begin(&mut engine, keys.clone()).unwrap();
         for i in keys.clone() {
@@ -568,7 +593,8 @@ fn a_batch_larger_than_the_engine_is_refused_before_it_evicts() {
         put(&mut engine, i).unwrap();
     }
     let (keys, gone) = (engine.len(), evicted(&engine));
-    for size in [14 * PER_SEGMENT, 100 * PER_SEGMENT] {
+    let many = or_miri(100, 20) * PER_SEGMENT;
+    for size in [14 * PER_SEGMENT, many] {
         assert_eq!(begin(&mut engine, 0..size), Err(StoreError::OutOfMemory));
     }
     assert_eq!(
@@ -592,7 +618,7 @@ fn a_batch_larger_than_the_engine_is_refused_before_it_evicts() {
     engine.check_invariants();
     // Without a policy it does nothing.
     let mut engine = Engine::with_config(config(16));
-    assert_eq!(begin(&mut engine, 0..100 * PER_SEGMENT), Ok(()));
+    assert_eq!(begin(&mut engine, 0..many), Ok(()));
     engine.end_batch();
 }
 
@@ -604,14 +630,15 @@ fn large_items_are_evicted_like_others() {
     let value = vec![3; 3 * SEGMENT];
     // One that is used all the time among many that are not.
     write(&mut engine, b"hot", &value, PLAIN, 0).unwrap();
-    for i in 0..2_000 {
+    let writes = or_miri(2_000, 80);
+    for i in 0..writes {
         write(&mut engine, &key(i), &value, PLAIN, 0).unwrap();
         assert!(engine.get(b"hot", 0).is_some(), "gone after {i} writes");
         assert!(used(&engine) <= 64 * SEGMENT);
         engine.clean(4096, 0);
     }
     engine.check_invariants();
-    assert!(evicted(&engine) >= 1_900);
+    assert!(evicted(&engine) + 64 / 3 >= writes.into());
     assert_eq!(engine.eviction_stats().evicted_used_keys, 0);
     // The other way round: small items that are read next to large ones
     // that are not, and small ones written once. Both kinds give way.
@@ -620,7 +647,8 @@ fn large_items_are_evicted_like_others() {
         put(&mut engine, i).unwrap();
     }
     let mut lost = 0;
-    for round in 0..3_000u32 {
+    let rounds = or_miri(3_000, 30);
+    for round in 0..rounds {
         write(&mut engine, &key(10_000 + round), &value, PLAIN, 0).unwrap();
         for i in 0..PER_SEGMENT / 2 {
             put(&mut engine, 100_000 + round * PER_SEGMENT + i).unwrap();
@@ -635,7 +663,8 @@ fn large_items_are_evicted_like_others() {
         engine.clean(4 * 4096, 0);
     }
     engine.check_invariants();
-    assert!(lost < 3_000, "{lost} of 768000 reads missed");
+    let reads = rounds * PER_SEGMENT / 2 * 8;
+    assert!(lost < reads / 256, "{lost} of {reads} reads missed");
 }
 
 #[test]
@@ -691,10 +720,13 @@ fn an_item_that_cannot_fit_evicts_nothing() {
 
 #[test]
 fn a_value_near_the_whole_limit_is_stored_or_refused_and_never_loops() {
-    for max in [8, 9, 16] {
-        for size in (0..=max * SEGMENT).step_by(SEGMENT / 3) {
+    // Under Miri a few sizes, on an engine that is full and no more.
+    let limits: &[usize] = if cfg!(miri) { &[8] } else { &[8, 9, 16] };
+    let step = or_miri(1, 5) as usize * SEGMENT / 3;
+    for &max in limits {
+        for size in (0..=max * SEGMENT).step_by(step) {
             let mut engine = allkeys(max);
-            for i in 0..2 * max as u32 * PER_SEGMENT {
+            for i in 0..or_miri(2, 1) * max as u32 * PER_SEGMENT {
                 put(&mut engine, i).unwrap();
             }
             let value = vec![8; size];
@@ -713,12 +745,14 @@ fn a_value_near_the_whole_limit_is_stored_or_refused_and_never_loops() {
 
 #[test]
 fn volatile_keeps_every_key_without_a_deadline() {
-    let mut engine = volatile(32);
+    const SEGMENTS: usize = segments(32, 8);
+    let all = SEGMENTS as u32 * PER_SEGMENT;
+    let mut engine = volatile(SEGMENTS);
     let mut next = 0;
     // A mix in every segment: one key in three has no deadline, until those
     // keys take up half of the log.
-    let lasting = |i: u32| i.is_multiple_of(3) && i < 16 * PER_SEGMENT * 3;
-    for _ in 0..60 * 32 * PER_SEGMENT {
+    let lasting = |i: u32| i.is_multiple_of(3) && i < all / 2 * 3;
+    for _ in 0..or_miri(60, 5) * all {
         if lasting(next) {
             put(&mut engine, next).unwrap();
         } else {
@@ -737,7 +771,7 @@ fn volatile_keeps_every_key_without_a_deadline() {
     assert!(evicted(&engine) > 0);
     assert_eq!(
         engine.evictable_bytes(),
-        (engine.len() - 16 * PER_SEGMENT as usize) * (ITEM + 8)
+        (engine.len() - all as usize / 2) * (ITEM + 8)
     );
 }
 
@@ -807,9 +841,11 @@ fn volatile_goes_by_the_deadline_a_key_has_now() {
             ),
             _ => {}
         }
-        engine.check_invariants();
+        if i % or_miri(1, 7) == 0 {
+            engine.check_invariants();
+        }
     }
-    for i in 0..40 * 16 * PER_SEGMENT {
+    for i in 0..or_miri(40, 3) * 16 * PER_SEGMENT {
         put_until(&mut engine, 100_000 + i, 1 << 40, 0);
         engine.get(&key(100_000 + i), 0);
     }
@@ -847,13 +883,14 @@ fn expired_keys_make_room_and_are_not_counted_as_evicted() {
 fn writes_go_on_while_nearly_everything_is_held() {
     for free in [2 * PER_SEGMENT, 4 * PER_SEGMENT] {
         let mut engine = allkeys(16);
-        replace_what_is_kept(&mut engine, 0, 40 * PER_SEGMENT);
-        let here: Vec<u32> = (0..40 * PER_SEGMENT).filter(|&i| has(&engine, i)).collect();
+        let count = or_miri(40, 24) * PER_SEGMENT;
+        replace_what_is_kept(&mut engine, 0, count);
+        let here: Vec<u32> = (0..count).filter(|&i| has(&engine, i)).collect();
         let held = &here[..here.len() - free as usize];
         for &i in held {
             engine.hold(&key(i));
         }
-        for i in 0..20 * PER_SEGMENT {
+        for i in 0..or_miri(20, 8) * PER_SEGMENT {
             assert!(put(&mut engine, 100_000 + i).is_ok(), "write {i}");
             if i % 64 == 0 {
                 engine.check_invariants();
@@ -883,11 +920,12 @@ fn free_up(engine: &mut Engine, bytes: usize, now_ms: u64) -> bool {
 
 #[test]
 fn room_is_freed_for_writes_to_come_and_no_more_than_that() {
+    const SEGMENTS: usize = segments(32, 12);
+    let most = (SEGMENTS as u32 / 4 + 1) * PER_SEGMENT;
     for policy in [EvictionPolicy::AllKeysClock, EvictionPolicy::VolatileClock] {
         for used_too in [false, true] {
-            let mut engine = Engine::with_config(config(32));
-            engine.set_eviction(policy);
-            for i in 0..40 * PER_SEGMENT {
+            let mut engine = engine(SEGMENTS, policy);
+            for i in 0..SEGMENTS as u32 * 5 / 4 * PER_SEGMENT {
                 put_until(&mut engine, i, 1 << 40, 0);
                 if used_too {
                     engine.get(&key(i), 0);
@@ -895,16 +933,16 @@ fn room_is_freed_for_writes_to_come_and_no_more_than_that() {
             }
             assert_eq!(engine.free_bytes(), 0);
             let mut first = 1_000_000;
-            for count in [1, 100, PER_SEGMENT, 9 * PER_SEGMENT] {
+            for count in [1, 100 / or_miri(1, 4), PER_SEGMENT, most] {
                 let need = count as usize
                     * engine.set_need(key(0).len(), VALUE.len(), crate::SetExpiry::Never);
                 let before = engine.eviction_stats().evicted_bytes;
                 // What is over the line at which bytes are free at all: each
-                // segment is counted as having lost one item, here 511 bytes.
+                // segment is counted as having lost one item of the largest size.
                 let over = engine
                     .log_stats()
                     .live_bytes
-                    .saturating_sub(29 * (SEGMENT - 511));
+                    .saturating_sub((SEGMENTS - 3) * (SEGMENT - (SEGMENT / 8 - 1)));
                 assert!(free_up(&mut engine, need, 0));
                 let gone = engine.eviction_stats().evicted_bytes - before;
                 assert!(
@@ -915,7 +953,7 @@ fn room_is_freed_for_writes_to_come_and_no_more_than_that() {
                 for i in first..first + count {
                     let item = (&key(i), &VALUE);
                     assert!(write(&mut engine, item.0, item.1, PLAIN, 0).is_ok());
-                    assert!(used(&engine) <= 32 * SEGMENT);
+                    assert!(used(&engine) <= SEGMENTS * SEGMENT);
                 }
                 first += count;
                 engine.check_invariants();
@@ -999,7 +1037,11 @@ enum Promise {
 
 fn promise() -> impl Strategy<Value = Promise> {
     // In the log, close to the largest item it takes, and outside it.
-    let len = prop_oneof![8 => 0..100usize, 4 => 300..480usize, 1 => 480..5_000usize];
+    let len = prop_oneof![
+        8 => 0..100usize,
+        4 => SEGMENT / 16..SEGMENT / 8 - 32,
+        1 => SEGMENT / 8 - 32..SEGMENT * 5 / 4,
+    ];
     prop_oneof![
         3 => (any::<u8>(), 1..12u8, len.clone())
             .prop_map(|(first, count, len)| Promise::Accept { first, count, len }),
@@ -1116,6 +1158,8 @@ fn keep_promises(policy: EvictionPolicy, max: usize, ops: &[Promise]) -> Result<
     }
     prop_assert!(held.iter().all(|key| engine.peek(key, 0).is_some()));
     engine.check_invariants();
+    idle::comes_to_rest(&mut engine, 0);
+    prop_assert!(held.iter().all(|key| engine.peek(key, 0).is_some()));
     Ok(())
 }
 
@@ -1126,10 +1170,10 @@ fn keep_promises(policy: EvictionPolicy, max: usize, ops: &[Promise]) -> Result<
 #[test]
 fn a_write_walks_two_segments_at_most() {
     // Everything in use, no step of the event loop: the worst case.
-    let mut engine = allkeys(64);
+    let mut engine = allkeys(segments(64, 16));
     let mut worst = (0, 0);
     let mut on_demand = 0;
-    for i in 0..300 * PER_SEGMENT {
+    for i in 0..or_miri(300, 24) * PER_SEGMENT {
         let before = engine.cleaner_stats();
         let gone = evicted(&engine);
         let (outcome, steps) = write_with(&mut engine, &key(i), &VALUE, PLAIN, 0, &mut |_| {});
@@ -1160,9 +1204,10 @@ fn a_write_walks_two_segments_at_most() {
 /// With steps of the event loop between the writes, no write waits.
 #[test]
 fn writes_do_not_wait_while_the_walk_keeps_up() {
-    let mut engine = allkeys(64);
+    const SEGMENTS: usize = segments(64, 16);
+    let mut engine = allkeys(SEGMENTS);
     let mut rng = Rng(5);
-    for i in 0..500 * PER_SEGMENT {
+    for i in 0..or_miri(500, 30) * PER_SEGMENT {
         let gone = engine.eviction_stats();
         let (outcome, steps) = write_with(&mut engine, &key(i), &VALUE, PLAIN, 0, &mut |_| {});
         outcome.unwrap();
@@ -1171,9 +1216,9 @@ fn writes_do_not_wait_while_the_walk_keeps_up() {
             engine.eviction_stats().evicted_used_keys,
             gone.evicted_used_keys
         );
-        // Four keys in ten are used within the next thousand writes.
+        // Four keys in ten are used while the next quarter is written.
         if rng.one_in(2) {
-            let back = rng.below(u64::from(i.min(1_000)) + 1) as u32;
+            let back = rng.below(u64::from(i.min(SEGMENTS as u32 * PER_SEGMENT / 4)) + 1) as u32;
             engine.get(&key(i - back), 0);
         }
         if i % 32 == 0 {
@@ -1222,14 +1267,14 @@ fn a_snapshot_holds_the_keys_that_were_there_when_it_began() {
                 model.del(&key, 0);
             }
         };
-        for _ in 0..40 * PER_SEGMENT {
+        for _ in 0..or_miri(40, 28) * PER_SEGMENT {
             write_one(&mut engine, &mut model, &mut |_| {});
         }
-        for round in 0..12 {
+        for round in 0..or_miri(12, 1) {
             reconcile(&engine, &mut model);
             let mut taking = Taking::begin(&mut engine, &model, 0);
             let gone = evicted(&engine);
-            for n in 0..(round + 1) * 200 {
+            for n in 0..(round + 1) * or_miri(200, 120) {
                 write_one(&mut engine, &mut model, &mut |engine| taking.drain(engine));
                 if n % 8 == 0 {
                     engine.clean(4096, 0);
@@ -1251,12 +1296,13 @@ fn a_snapshot_holds_the_keys_that_were_there_when_it_began() {
 /// they did: the same results, and the same bytes at the same places.
 #[test]
 fn noeviction_refuses_as_before() {
-    let mut plain = Engine::with_config(config(16));
-    let mut told = engine(16, EvictionPolicy::NoEviction);
+    const SEGMENTS: usize = segments(16, 5);
+    let mut plain = Engine::with_config(config(SEGMENTS));
+    let mut told = engine(SEGMENTS, EvictionPolicy::NoEviction);
     let mut rng = Rng(7);
     let mut refused = 0;
-    for step in 0..60_000 {
-        let i = rng.below(1_200) as u32;
+    for step in 0..or_miri(60_000, 500).into() {
+        let i = rng.below(or_miri(1_200, 120).into()) as u32;
         let value = vec![1; rng.below(90) as usize];
         let now = step / 100;
         let options = if rng.one_in(3) {
@@ -1277,7 +1323,7 @@ fn noeviction_refuses_as_before() {
         assert_eq!(plain.free_bytes(), told.free_bytes());
         assert_eq!(plain.memory_usage(), told.memory_usage());
     }
-    assert!(refused > 100, "{refused}");
+    assert!(refused > or_miri(100, 5) as usize, "{refused}");
     assert_eq!(told.eviction_stats(), crate::EvictionStats::default());
     assert_eq!(told.evictable_bytes(), 0);
     assert!(!told.evicts());
@@ -1308,7 +1354,7 @@ fn eviction_switched_off_keeps_every_key() {
         engine.check_invariants();
         let before: Vec<u32> = (0..12 * PER_SEGMENT).filter(|&i| has(&engine, i)).collect();
         let gone = evicted(&engine);
-        let more = 100_000..100_000 + 40 * PER_SEGMENT;
+        let more = 100_000..100_000 + or_miri(40, 8) * PER_SEGMENT;
         for i in more.clone() {
             engine.apply_set(&key(i), &VALUE, PLAIN, 0, |_| {}).unwrap();
             engine.clean(4096, 0);
@@ -1385,8 +1431,8 @@ fn op() -> impl Strategy<Value = Op> {
     let key = prop_oneof![1 => 0..24u16, 3 => 0..KEYS];
     let len = prop_oneof![
         12 => 0..96usize,
-        2 => 440..576usize,
-        1 => 576..3 * SEGMENT,
+        2 => SEGMENT / 8 - 72..SEGMENT / 8 + 64,
+        1 => SEGMENT / 8 + 64..3 * SEGMENT,
     ];
     let condition = prop_oneof![
         4 => Just(SetCondition::Always),
@@ -1411,7 +1457,7 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-const KEYS: u16 = 900;
+const KEYS: u16 = if cfg!(miri) { 100 } else { 900 };
 
 /// The engine does what the model does, but for the keys it evicts. After
 /// every operation the keys the engine has lost are taken out of the model,
@@ -1568,6 +1614,11 @@ fn run(policy: EvictionPolicy, max_segments: usize, ops: &[Op]) -> Result<(), Te
         prop_assert_eq!(engine.expiry(&key, now), expiry);
         prop_assert_eq!(engine.get(&key, now), model.get(&key, now));
     }
+    // Now, when some have run out, and when all have.
+    for later in [0, 200, 1_000] {
+        idle::comes_to_rest(&mut engine, now + later);
+    }
+    engine.check_invariants();
     Ok(())
 }
 

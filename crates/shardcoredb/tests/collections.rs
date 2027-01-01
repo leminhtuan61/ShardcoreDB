@@ -1,4 +1,4 @@
-//! Collections against the real server: hashes read and written over every
+//! Collections against the real server: hashes and sets read and written over every
 //! thread, in snapshots taken while they change and loaded by another
 //! number of threads, under a memory limit, and next to the limits on
 //! replies.
@@ -11,7 +11,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +54,17 @@ impl Reply {
         }
         assert_eq!(2 * pairs.len(), count, "a field was listed twice");
         pairs
+    }
+
+    /// The reply to `SMEMBERS` as a set. No member may come twice.
+    fn members(self) -> BTreeSet<Vec<u8>> {
+        let Self::Array(elements) = self else {
+            panic!("not an array: {self:?}");
+        };
+        let count = elements.len();
+        let members: BTreeSet<Vec<u8>> = elements.into_iter().map(Self::bytes).collect();
+        assert_eq!(members.len(), count, "a member was listed twice");
+        members
     }
 }
 
@@ -206,6 +217,110 @@ fn hashes_are_shared_by_all_threads() {
     }
     let live = model.iter().filter(|hash| !hash.is_empty()).count();
     assert_eq!(client.say("DBSIZE"), Reply::Integer(live as i64));
+}
+
+/// Random commands on sets over several connections and threads against a
+/// model, under a memory limit that a full server would meet and with
+/// snapshots in between. What was there at the end is there after a restart
+/// with another number of threads.
+#[test]
+fn sets_are_shared_by_all_threads_and_survive_a_restart() {
+    if replicated() {
+        return;
+    }
+    const KEYS: usize = 20;
+    let dir = TempDir::new("sets");
+    let path = dir.path().to_str().unwrap().to_owned();
+    let start = |threads: &str| {
+        let limit = [
+            "--max-memory",
+            "100000000",
+            "--max-memory-policy",
+            "allkeys-clock",
+        ];
+        Server::start(&[&["--threads", threads, "--snapshot-dir", &path], &limit[..]].concat())
+    };
+    let Some(server) = start("4") else {
+        return;
+    };
+    let mut clients: Vec<Client> = (0..8).map(|_| Client::new(&server)).collect();
+    let mut rng = Rng::new(0x5e75);
+    let mut model: Vec<BTreeSet<Vec<u8>>> = vec![BTreeSet::new(); KEYS];
+    let member = |rng: &mut Rng| match rng.below(8) {
+        // A number, a name, and one that takes a chunk of its own.
+        0..4 => rng.below(900).to_string().into_bytes(),
+        4..7 => format!("member:{}", rng.below(900)).into_bytes(),
+        _ => vec![b'm'; 2_000 + rng.below(20)],
+    };
+    for round in 0..500 {
+        let client = &mut clients[round % 8];
+        if round % 100 == 50 {
+            client.wait_for_save();
+            assert!(matches!(client.say("BGSAVE"), Reply::Simple(_)));
+        }
+        let mut requests = Vec::new();
+        let mut expected = Vec::new();
+        for _ in 0..rng.between(1, 20) {
+            let at = rng.below(KEYS);
+            let key = format!("set:{at}").into_bytes();
+            let set = &mut model[at];
+            // A few keys stay small.
+            let members: Vec<Vec<u8>> = (0..rng.between(1, if at < 5 { 2 } else { 40 }))
+                .map(|_| member(&mut rng))
+                .collect();
+            let (name, count) = match rng.below(10) {
+                0..5 if at >= 5 || set.len() < 20 => {
+                    let added = members.iter().filter(|&m| set.insert(m.clone())).count();
+                    (&b"SADD"[..], added)
+                }
+                0..7 => (
+                    "SREM".as_bytes(),
+                    members.iter().filter(|m| set.remove(*m)).count(),
+                ),
+                7 => {
+                    requests.extend(request(&[b"SCARD", &key]));
+                    expected.push(Reply::Integer(set.len() as i64));
+                    continue;
+                }
+                _ => {
+                    requests.extend(request(&[b"SISMEMBER", &key, &members[0]]));
+                    expected.push(Reply::Integer(i64::from(set.contains(&members[0]))));
+                    continue;
+                }
+            };
+            let mut args: Vec<&[u8]> = vec![name, &key];
+            args.extend(members.iter().map(Vec::as_slice));
+            requests.extend(request(&args));
+            expected.push(Reply::Integer(count as i64));
+        }
+        client.stream.write_all(&requests).unwrap();
+        for (at, expected) in expected.into_iter().enumerate() {
+            assert_eq!(client.reply(), expected, "round {round}, command {at}");
+        }
+    }
+    let check = |client: &mut Client, context: &str| {
+        for (at, set) in model.iter().enumerate() {
+            let read = client.say(&format!("SMEMBERS set:{at}")).members();
+            assert_eq!(read, *set, "{context}: set:{at}");
+            let name = if set.is_empty() { "none" } else { "set" };
+            let of = client.say(&format!("TYPE set:{at}"));
+            assert_eq!(of, Reply::Simple(name.to_owned()));
+        }
+        let live = model.iter().filter(|set| !set.is_empty()).count();
+        assert_eq!(
+            client.say("DBSIZE"),
+            Reply::Integer(live as i64),
+            "{context}"
+        );
+    };
+    let mut client = clients.swap_remove(0);
+    check(&mut client, "at the end");
+    client.wait_for_save();
+    assert_eq!(client.say("SAVE"), Reply::Simple("OK".to_owned()));
+    drop((client, clients));
+    assert!(server.stop(libc::SIGTERM).success());
+    let server = start("3").unwrap();
+    check(&mut Client::new(&server), "after a restart");
 }
 
 /// A key that every thread has a copy of (see `hotkeys.rs`) and that then
@@ -508,6 +623,83 @@ fn hashes_under_a_memory_limit() {
     }
 }
 
+/// A server starts again with its own snapshot and the same limit, also if
+/// one hash takes up most of it; and with a policy no string is evicted for
+/// it.
+#[test]
+fn a_hash_that_fills_a_shard_is_there_after_a_restart() {
+    const LIMIT: usize = 8 << 20;
+    if replicated() {
+        return;
+    }
+    for policy in ["noeviction", "allkeys-clock"] {
+        let dir = TempDir::new("collections-full");
+        let limit = LIMIT.to_string();
+        let args = [
+            "--threads",
+            "1",
+            "--max-memory",
+            &limit,
+            "--max-memory-policy",
+            policy,
+            "--snapshot-dir",
+            dir.path().to_str().unwrap(),
+        ];
+        let Some(server) = Server::start(&args) else {
+            return;
+        };
+        let mut client = Client::new(&server);
+        let live = |client: &mut Client| -> usize {
+            client.info("memory", "log_live_bytes").parse().unwrap()
+        };
+        // The hash comes first: changes of it leave garbage, and a server that
+        // evicts would let strings go for that.
+        let mut fields = 0;
+        while live(&mut client) < LIMIT / 2 {
+            for _ in 0..50 {
+                let names: Vec<String> = (fields..fields + 20)
+                    .map(|i| format!("field:{i:08}"))
+                    .collect();
+                let mut args: Vec<&[u8]> = vec![b"HSET", b"large"];
+                for name in &names {
+                    args.extend([name.as_bytes(), b"value of 16 byte"]);
+                }
+                client.send(&args);
+                fields += 20;
+            }
+            for _ in 0..50 {
+                assert_eq!(client.reply(), Reply::Integer(20));
+            }
+        }
+        let mut strings = 0;
+        while live(&mut client) < LIMIT / 10 * 7 {
+            for _ in 0..1_000 {
+                client.send(&[b"SET", format!("s:{strings}").as_bytes(), &[b's'; 100]]);
+                strings += 1;
+            }
+            for _ in 0..1_000 {
+                assert_eq!(client.reply(), Reply::Simple("OK".to_owned()));
+            }
+        }
+        let keys = client.say("DBSIZE");
+        assert!(
+            matches!(keys, Reply::Integer(keys) if keys > strings / 2),
+            "{keys:?} keys with {policy}"
+        );
+        assert!(matches!(client.say("BGSAVE"), Reply::Simple(_)));
+        client.wait_for_save();
+        drop((client, server));
+
+        let server = Server::start(&args).expect("the server starts again");
+        let mut client = Client::new(&server);
+        assert_eq!(client.say("HLEN large"), Reply::Integer(fields), "{policy}");
+        assert_eq!(client.say("DBSIZE"), keys, "{policy}");
+        let last = format!("HGET large field:{:08}", fields - 1);
+        let value = Reply::Bulk(b"value of 16 byte".to_vec());
+        assert_eq!(client.say(&last), value, "{policy}");
+    }
+}
+
 /// A full server that evicts any key: hashes, packed and split, stay whole
 /// and can be changed while four times the limit in strings goes through.
 /// When they have taken all there is, a write is refused, and a removed hash
@@ -687,6 +879,11 @@ fn a_replicated_server_refuses_collections() {
         "HVALS key",
         "HSTRLEN key f",
         "HINCRBY new f 1",
+        "SADD new m",
+        "SREM key m",
+        "SISMEMBER key m",
+        "SCARD key",
+        "SMEMBERS key",
     ] {
         let name = command.split(' ').next().unwrap().to_lowercase();
         assert_eq!(

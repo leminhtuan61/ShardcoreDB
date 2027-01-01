@@ -45,6 +45,15 @@
 //! part's error, sent when the last part is in, and the parts that arrive
 //! in between are only counted.
 //!
+//! # Transactions
+//!
+//! An `EXEC` occupies one slot, and the replies of its commands are put
+//! together in a [`ReplyQueue`] of their own in that slot
+//! ([`ReplyQueue::transaction`]), by the same rules: a command in it opens a
+//! slot there and gathers parts like one outside. What a shard sends back
+//! for the commands it had is one result ([`Body::Share`]), a list of the
+//! results of each ([`Results`]).
+//!
 //! # A result that closes the connection
 //!
 //! When it is not known whether a command was carried out, no reply is
@@ -78,6 +87,7 @@ use std::ops::Range;
 use shardcoredb_resp::encode;
 
 use crate::info::{ShardStats, StatsReply};
+use crate::transaction::{Queued, Watching, numbers_in};
 
 /// The result of one remote operation, as delivered to a [`ReplyQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +127,12 @@ pub enum Body<'a> {
     /// The elements of an ordered `MGET` have all arrived and are its
     /// reply.
     Decided,
+    /// The results of the commands of a transaction that one shard carried
+    /// out; see [`Results`].
+    Share(&'a [u8]),
+    /// A shard has entered keys the connection watches: the index and the
+    /// number of each; see [`Watching`].
+    Watched(&'a [u8]),
 }
 
 impl Body<'_> {
@@ -127,6 +143,8 @@ impl Body<'_> {
             Body::Bytes(_) | Body::Stats(_) | Body::Decided => 1,
             Body::Uncharge(_) | Body::Restart => 0,
             Body::Elements(elements) => Elements::new(elements).count(),
+            Body::Share(results) => Results::new(results).map(|(_, body)| body.results()).sum(),
+            Body::Watched(numbers) => numbers_in(numbers).len(),
             Body::Count { keys, .. }
             | Body::Status { keys, .. }
             | Body::Failed { keys, .. }
@@ -184,6 +202,15 @@ enum Slot {
         total: Box<ShardStats>,
         reply: StatsReply,
     },
+    /// An `EXEC` of `commands` commands. Their replies are put together in
+    /// `inner`, a queue of its own. `missing` counts the results still to
+    /// arrive, where the figures of one shard are one result however many
+    /// commands in the transaction want them.
+    Transaction {
+        missing: usize,
+        commands: usize,
+        inner: Box<ReplyQueue>,
+    },
     /// A slot that gathers parts, after a part that failed
     /// ([`Body::Failed`]): `error` is the reply, and `missing` counts the
     /// results still to arrive, which change nothing any more.
@@ -210,6 +237,7 @@ impl Slot {
             | Slot::Count { missing, .. }
             | Slot::Status { missing, .. }
             | Slot::Stats { missing, .. }
+            | Slot::Transaction { missing, .. }
             | Slot::Failed { missing, .. }
             | Slot::Aborted { missing } => *missing,
         }
@@ -220,6 +248,7 @@ impl Slot {
         match self {
             Slot::Mget { data, .. } => data.len(),
             Slot::Status { error, .. } | Slot::Failed { error, .. } => error.len(),
+            Slot::Transaction { inner, .. } => inner.buffered(),
             Slot::Ready(_)
             | Slot::Pending
             | Slot::Count { .. }
@@ -273,6 +302,88 @@ impl<'a> Iterator for Elements<'a> {
         let (element, rest) = rest.split_at(len.min(rest.len()));
         self.rest = rest;
         Some((key, element))
+    }
+}
+
+/// The results of the commands of a transaction that one shard carried out,
+/// as they travel between threads: for each command the number of its slot
+/// in the queue of the transaction (4 bytes), the kind of result (1 byte),
+/// for how many keys it stands and how many of them count (4 bytes each),
+/// the length of its bytes (4 bytes), and the bytes. Numbers are
+/// little-endian.
+///
+/// Written with [`Results::begin`] and [`Results::end`], read by iterating.
+#[derive(Debug, Clone)]
+pub struct Results<'a> {
+    rest: &'a [u8],
+}
+
+/// What [`Results::end`] says about the bytes appended since
+/// [`Results::begin`]; see the variants of [`Body`] of the same names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultKind {
+    Bytes,
+    Elements,
+    Count { found: u32, keys: u32 },
+    Status { keys: u32 },
+}
+
+impl<'a> Results<'a> {
+    const HEAD: usize = 17;
+
+    /// In place of the slot of a command: the shard has compared watched
+    /// keys, which is a result without a reply.
+    pub const NO_SLOT: u32 = u32::MAX;
+
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { rest: bytes }
+    }
+
+    /// Starts the result of the command whose slot is `slot`; the caller
+    /// appends its bytes to `out` and then calls [`end`](Self::end) with the
+    /// value returned here.
+    pub fn begin(out: &mut Vec<u8>, slot: u32) -> usize {
+        out.extend_from_slice(&slot.to_le_bytes());
+        out.extend_from_slice(&[0; Self::HEAD - 4]);
+        out.len()
+    }
+
+    /// Ends a result started with [`begin`](Self::begin) at `start`.
+    pub fn end(out: &mut [u8], start: usize, kind: ResultKind) {
+        let len = u32::try_from(out.len() - start).expect("a result of 4 GiB or more");
+        let (kind, keys, found) = match kind {
+            ResultKind::Bytes => (0, 1, 0),
+            ResultKind::Elements => (1, 0, 0),
+            ResultKind::Count { found, keys } => (2, keys, found),
+            ResultKind::Status { keys } => (3, keys, 0),
+        };
+        let head = &mut out[start - Self::HEAD + 4..start];
+        head[0] = kind;
+        head[1..5].copy_from_slice(&u32::to_le_bytes(keys));
+        head[5..9].copy_from_slice(&u32::to_le_bytes(found));
+        head[9..13].copy_from_slice(&len.to_le_bytes());
+    }
+}
+
+impl<'a> Iterator for Results<'a> {
+    /// The slot of the command and its result.
+    type Item = (u32, Body<'a>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (head, rest) = self.rest.split_first_chunk::<{ Results::HEAD }>()?;
+        let number =
+            |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+        let (slot, keys, found, len) = (number(0), number(5), number(9), number(13) as usize);
+        debug_assert!(len <= rest.len(), "a result runs past its buffer");
+        let (bytes, rest) = rest.split_at(len.min(rest.len()));
+        self.rest = rest;
+        let body = match head[4] {
+            0 => Body::Bytes(bytes),
+            1 => Body::Elements(bytes),
+            2 => Body::Count { found, keys },
+            _ => Body::Status { error: bytes, keys },
+        };
+        Some((slot, body))
     }
 }
 
@@ -340,6 +451,13 @@ pub struct ReplyQueue {
     /// takes its buffer from here, so that a connection whose replies keep
     /// arriving out of order does not allocate one per reply.
     spare: Vec<Vec<u8>>,
+    /// The commands the connection has sent since its `MULTI`, if it is in
+    /// a transaction. Here because this is what the dispatcher keeps for a
+    /// connection; it has nothing to do with the replies.
+    queued: Option<Box<Queued>>,
+    /// The keys the connection watches, if there are any. They stay here
+    /// when the replies are given up: their shards have to be told.
+    watching: Option<Box<Watching>>,
 }
 
 impl Default for ReplyQueue {
@@ -358,6 +476,8 @@ impl Default for ReplyQueue {
             charged: 0,
             waits: Waits::No,
             spare: Vec::new(),
+            queued: None,
+            watching: None,
         }
     }
 }
@@ -437,6 +557,17 @@ impl ReplyQueue {
     /// caller sends the ready replies now.
     pub fn send_now(&mut self) {
         self.wait_for = None;
+    }
+
+    /// The transaction the connection has open: the commands it has sent
+    /// since its `MULTI`.
+    pub(crate) fn queued(&mut self) -> &mut Option<Box<Queued>> {
+        &mut self.queued
+    }
+
+    /// The keys the connection watches.
+    pub(crate) fn watching(&mut self) -> &mut Option<Box<Watching>> {
+        &mut self.watching
     }
 
     /// `true` if no result is outstanding. Everything requested so far is
@@ -540,11 +671,13 @@ impl ReplyQueue {
         self.abandoned = true;
         self.ready = Vec::new();
         self.spare = Vec::new();
+        self.queued = None;
         for slot in &mut self.slots {
             match slot {
                 Slot::Ready(reply) => *reply = Vec::new(),
                 Slot::Mget { data, .. } => *data = Vec::new(),
                 Slot::Status { error, .. } | Slot::Failed { error, .. } => *error = Vec::new(),
+                Slot::Transaction { inner, .. } => inner.abandon(),
                 Slot::Pending | Slot::Count { .. } | Slot::Stats { .. } | Slot::Aborted { .. } => {}
             }
         }
@@ -704,6 +837,36 @@ impl ReplyQueue {
         self.open(slot, shards)
     }
 
+    /// Opens a slot for an `EXEC` of `commands` commands whose replies come
+    /// together in `inner`, where every command has its slot already or its
+    /// reply. It waits for `results` results: those `inner` waits for, but
+    /// one for the figures of a shard however many of its slots want them.
+    pub fn transaction(&mut self, commands: usize, results: usize, inner: ReplyQueue) -> u64 {
+        debug_assert!(results > 0, "nothing to wait for");
+        let held = inner.buffered();
+        let slot = Slot::Transaction {
+            missing: results,
+            commands,
+            inner: Box::new(inner),
+        };
+        let slot = self.open(slot, results);
+        self.held += held;
+        slot
+    }
+
+    /// The figures of one shard, for every slot that adds them up.
+    fn complete_stats(&mut self, stats: ShardStats) {
+        let first = self.first;
+        let waiting: Vec<u64> = (first..)
+            .zip(&self.slots)
+            .filter(|(_, slot)| matches!(slot, Slot::Stats { .. }))
+            .map(|(number, _)| number)
+            .collect();
+        for slot in waiting {
+            self.complete(slot, Body::Stats(stats));
+        }
+    }
+
     /// Appends a slot that waits for `results` results.
     fn open(&mut self, slot: Slot, results: usize) -> u64 {
         // The slot that was last until now gets no more replies appended.
@@ -729,6 +892,19 @@ impl ReplyQueue {
         if let Body::Restart = body {
             return self.restart(slot);
         }
+        let body = match body {
+            Body::Watched(numbers) => {
+                // They are gone if the connection has sent `UNWATCH` since.
+                if let Some(watching) = &mut self.watching {
+                    watching.learn(numbers);
+                }
+                Body::Status {
+                    error: &[],
+                    keys: numbers_in(numbers).len() as u32,
+                }
+            }
+            body => body,
+        };
         let index = slot
             .checked_sub(self.first)
             .and_then(|index| usize::try_from(index).ok());
@@ -907,6 +1083,37 @@ impl ReplyQueue {
                 }
                 *missing == 0
             }
+            (
+                Slot::Transaction {
+                    missing,
+                    commands,
+                    inner,
+                },
+                Body::Share(_) | Body::Stats(_),
+            ) if *missing > 0 => {
+                let before = inner.buffered();
+                if let Body::Share(received) = body {
+                    results = 0;
+                    for (slot, body) in Results::new(received) {
+                        results += body.results();
+                        if slot != Results::NO_SLOT {
+                            inner.complete(u64::from(slot), body);
+                        }
+                    }
+                } else if let Body::Stats(stats) = body {
+                    inner.complete_stats(stats);
+                }
+                self.held = self.held + inner.buffered() - before;
+                debug_assert!(results <= *missing, "more results than commands");
+                *missing = missing.saturating_sub(results);
+                if *missing == 0 && keep {
+                    debug_assert!(inner.is_settled(), "a command without a result");
+                    encode::array_header(out, *commands);
+                    self.held -= inner.buffered();
+                    out.append(inner.ready_mut());
+                }
+                *missing == 0
+            }
             // No reply is true any more. The slot stays where it is for
             // good, whatever else arrives for it, and holds back everything
             // behind it.
@@ -927,7 +1134,8 @@ impl ReplyQueue {
                 slot @ (Slot::Mget { .. }
                 | Slot::Count { .. }
                 | Slot::Status { .. }
-                | Slot::Stats { .. }),
+                | Slot::Stats { .. }
+                | Slot::Transaction { .. }),
                 Body::Failed {
                     error: failed,
                     keys,
@@ -972,6 +1180,7 @@ impl ReplyQueue {
                 | Body::Count { .. }
                 | Body::Status { .. }
                 | Body::Stats(_)
+                | Body::Share(_)
                 | Body::Failed { .. }),
             ) if *missing > 0 => {
                 results = body.results();
@@ -989,6 +1198,7 @@ impl ReplyQueue {
                 | Body::Count { .. }
                 | Body::Status { .. }
                 | Body::Stats(_)
+                | Body::Share(_)
                 | Body::Failed { .. }),
             ) if *missing > 0 => {
                 results = body.results();
@@ -1007,11 +1217,15 @@ impl ReplyQueue {
         }
         let decided = matches!(body, Body::Decided);
         let size = match body {
-            Body::Bytes(bytes) | Body::Elements(bytes) => bytes.len(),
+            Body::Bytes(bytes) | Body::Elements(bytes) | Body::Share(bytes) => bytes.len(),
             Body::Status { error, .. } => error.len(),
             Body::Count { .. } | Body::Stats(_) => 0,
             Body::Failed { error, .. } => error.len(),
-            Body::Abort { .. } | Body::Uncharge(_) | Body::Restart | Body::Decided => 0,
+            Body::Abort { .. }
+            | Body::Uncharge(_)
+            | Body::Restart
+            | Body::Decided
+            | Body::Watched(_) => 0,
         };
         // A peak that decays: see `pending_output`. A part of a multi-key
         // command counts as that many results of its average size.
@@ -1097,6 +1311,10 @@ impl ReplyQueue {
                     outstanding += missing;
                 }
                 Slot::Count { missing, .. } | Slot::Stats { missing, .. } => {
+                    outstanding += missing;
+                }
+                Slot::Transaction { missing, inner, .. } => {
+                    held += inner.ready.len() + inner.recount().0;
                     outstanding += missing;
                 }
                 Slot::Failed { missing, error, .. } => {

@@ -254,6 +254,11 @@ pub enum HeldBody {
     Uncharge(usize),
     /// See [`crate::replies::Body::Decided`].
     Decided,
+    /// The results of a shard's share of a transaction; see
+    /// [`crate::replies::Results`].
+    Share(Vec<u8>),
+    /// The numbers of watched keys; see [`crate::replies::Body::Watched`].
+    Watched(Vec<u8>),
 }
 
 #[derive(Debug, Default)]

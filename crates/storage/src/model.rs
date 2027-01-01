@@ -1,12 +1,12 @@
 //! [`HashMapStore`]: the reference implementation of [`ShardStore`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
 use crate::{
     CollectionError, CollectionStore, Element, HashSize, KeyExpiry, KeyType, SetCondition,
-    SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep, WrongType, check_lengths,
-    is_expired,
+    SetExpiry, SetOptions, SetOutcome, SetSize, SetStore, ShardStore, StoreError, Sweep, WrongType,
+    check_lengths, is_expired,
 };
 
 /// A [`ShardStore`] backed by a standard `HashMap`.
@@ -22,18 +22,20 @@ pub struct HashMapStore {
 }
 
 type Fields = BTreeMap<Box<[u8]>, Box<[u8]>>;
+type Members = BTreeSet<Box<[u8]>>;
 
 #[derive(Debug)]
 enum Value {
     String(Box<[u8]>),
     Hash(Fields),
+    Set(Members),
 }
 
 impl Value {
     fn string(&self) -> Option<&[u8]> {
         match self {
             Self::String(value) => Some(value),
-            Self::Hash(_) => None,
+            Self::Hash(_) | Self::Set(_) => None,
         }
     }
 }
@@ -88,7 +90,17 @@ impl HashMapStore {
         match self.map.get_mut(key).map(|entry| &mut entry.value) {
             None => Ok(None),
             Some(Value::Hash(fields)) => Ok(Some(fields)),
-            Some(Value::String(_)) => Err(WrongType),
+            Some(_) => Err(WrongType),
+        }
+    }
+
+    /// The set `key` holds, `None` if the key is missing or expired.
+    fn members(&mut self, key: &[u8], now_ms: u64) -> Result<Option<&mut Members>, WrongType> {
+        self.purge_if_expired(key, now_ms);
+        match self.map.get_mut(key).map(|entry| &mut entry.value) {
+            None => Ok(None),
+            Some(Value::Set(members)) => Ok(Some(members)),
+            Some(_) => Err(WrongType),
         }
     }
 
@@ -101,12 +113,15 @@ impl HashMapStore {
 }
 
 #[cfg(test)]
+use crate::collection::tests::Held;
+
+#[cfg(test)]
 impl HashMapStore {
     /// Every key the model holds, expired or not, with its value and
     /// deadline. The keys must hold strings.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&[u8], &[u8], Option<u64>)> {
         self.map.iter().map(|(key, entry)| {
-            let value = entry.value.string().expect("the key holds a hash");
+            let value = entry.value.string().expect("the key holds a collection");
             (&**key, value, entry.deadline_ms)
         })
     }
@@ -119,11 +134,16 @@ impl HashMapStore {
             .filter(|(_, entry)| !entry.is_expired(now_ms))
             .map(|(key, entry)| {
                 let value = match &entry.value {
-                    Value::String(value) => Ok(value.to_vec()),
-                    Value::Hash(fields) => Err(fields
-                        .iter()
-                        .map(|(field, value)| (field.to_vec(), value.to_vec()))
-                        .collect()),
+                    Value::String(value) => Held::String(value.to_vec()),
+                    Value::Hash(fields) => Held::Hash(
+                        fields
+                            .iter()
+                            .map(|(field, value)| (field.to_vec(), value.to_vec()))
+                            .collect(),
+                    ),
+                    Value::Set(members) => {
+                        Held::Set(members.iter().map(|member| member.to_vec()).collect())
+                    }
                 };
                 (key.to_vec(), (value, entry.deadline_ms))
             })
@@ -173,7 +193,10 @@ impl ShardStore for HashMapStore {
                 SetExpiry::Keep => self.map.get(key).and_then(|e| e.deadline_ms),
             },
         };
-        self.map.insert(key.into(), entry);
+        // Like the engine, which stores nothing if the key stays missing.
+        if exists || !entry.is_expired(now_ms) {
+            self.map.insert(key.into(), entry);
+        }
         Ok(SetOutcome::Stored)
     }
 
@@ -243,6 +266,7 @@ impl CollectionStore for HashMapStore {
         Some(match self.map.get(key)?.value {
             Value::String(_) => KeyType::String,
             Value::Hash(_) => KeyType::Hash,
+            Value::Set(_) => KeyType::Set,
         })
     }
 
@@ -251,7 +275,7 @@ impl CollectionStore for HashMapStore {
         match self.map.get(key).map(|entry| &entry.value) {
             None => Ok(None),
             Some(Value::String(value)) => Ok(Some(value)),
-            Some(Value::Hash(_)) => Err(WrongType),
+            Some(_) => Err(WrongType),
         }
     }
 
@@ -336,6 +360,80 @@ impl CollectionStore for HashMapStore {
     ) -> Result<(), WrongType> {
         for (field, value) in self.hash(key, now_ms)?.into_iter().flatten() {
             if visit(Element::new(field), Element::new(value)).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SetStore for HashMapStore {
+    fn set_add(
+        &mut self,
+        key: &[u8],
+        members: &[&[u8]],
+        now_ms: u64,
+    ) -> Result<usize, CollectionError> {
+        check_lengths(key, &[])?;
+        for member in members {
+            check_lengths(&[], member)?;
+        }
+        if self.members(key, now_ms)?.is_none() && !members.is_empty() {
+            let entry = Entry {
+                value: Value::Set(Members::new()),
+                deadline_ms: None,
+            };
+            self.map.insert(key.into(), entry);
+        }
+        let Some(set) = self.members(key, now_ms)? else {
+            return Ok(0);
+        };
+        let added = members
+            .iter()
+            .filter(|member| set.insert((**member).into()));
+        Ok(added.count())
+    }
+
+    fn set_remove(
+        &mut self,
+        key: &[u8],
+        members: &[&[u8]],
+        now_ms: u64,
+    ) -> Result<usize, WrongType> {
+        let Some(set) = self.members(key, now_ms)? else {
+            return Ok(0);
+        };
+        let removed = members.iter().filter(|member| set.remove(**member)).count();
+        if set.is_empty() {
+            self.map.remove(key);
+        }
+        Ok(removed)
+    }
+
+    fn set_has(&mut self, key: &[u8], member: &[u8], now_ms: u64) -> Result<bool, WrongType> {
+        let set = self.members(key, now_ms)?;
+        Ok(set.is_some_and(|set| set.contains(member)))
+    }
+
+    fn set_size(&mut self, key: &[u8], now_ms: u64) -> Result<SetSize, WrongType> {
+        let Some(set) = self.members(key, now_ms)? else {
+            return Ok(SetSize::default());
+        };
+        Ok(SetSize {
+            members: set.len(),
+            bytes: set.iter().map(|member| member.len()).sum(),
+        })
+    }
+
+    fn set_each(
+        &mut self,
+        key: &[u8],
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>) -> ControlFlow<()>,
+    ) -> Result<(), WrongType> {
+        let set = self.members(key, now_ms)?;
+        for member in set.iter().flat_map(|set| set.iter()) {
+            if visit(Element::new(member)).is_break() {
                 break;
             }
         }

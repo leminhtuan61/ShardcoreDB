@@ -62,14 +62,13 @@ impl Tag {
     pub(crate) const HASH: Self = Self(1 << 4);
     /// A split hash.
     pub(crate) const SPLIT_HASH: Self = Self(1 << 4 | 1 << 3);
+    /// A packed set.
+    pub(crate) const SET: Self = Self(3 << 4);
+    /// A split set.
+    pub(crate) const SPLIT_SET: Self = Self(3 << 4 | 1 << 3);
     /// A chunk of a split collection. Not in the index: the key is not that
     /// of a user but says whose chunk it is.
     pub(crate) const CHUNK: Self = Self(7 << 4);
-
-    #[inline]
-    pub(crate) const fn is_hash(self) -> bool {
-        self.0 | 1 << 3 == Self::SPLIT_HASH.0
-    }
 
     /// The value is the number of a split collection.
     #[inline]
@@ -314,12 +313,18 @@ mod tests {
         write(&mut buf, key, value, deadline_ms);
         assert!(!item_used(&buf));
         // Neither does the tag.
-        for tag in [Tag::HASH, Tag::SPLIT_HASH, Tag::CHUNK] {
+        for tag in [
+            Tag::HASH,
+            Tag::SPLIT_HASH,
+            Tag::SET,
+            Tag::SPLIT_SET,
+            Tag::CHUNK,
+        ] {
             set_tag(&mut buf, tag);
             let item = Item::parse(&buf);
             assert_eq!(item.tag(), tag);
-            assert_eq!(tag.is_hash(), tag != Tag::CHUNK);
-            assert_eq!(tag.is_split(), tag == Tag::SPLIT_HASH);
+            let split = [Tag::SPLIT_HASH, Tag::SPLIT_SET].contains(&tag);
+            assert_eq!(tag.is_split(), split);
             assert_eq!((item.key(), item.value()), (key, value));
             assert_eq!((item.deadline_ms(), item.size()), (deadline_ms, size));
             // The mark of use is apart from it.
