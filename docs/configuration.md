@@ -132,8 +132,9 @@ shardcoredb --threads 4 --max-memory 1073741824 --max-memory-policy allkeys-cloc
   that is given less does not start.
 - **What counts as a use.** Reading the value (`GET`, `MGET`, the counters) and any write
   that finds the key. `EXISTS` and `TTL` do not count, as in Redis.
-- **When a write is still refused.** If nothing more may be evicted, or if the value does not
-  fit into the shard at all. Replacing a value needs room for the old one and the new one. An
+- **When a write is still refused.** If nothing more may be evicted, or if the value would not
+  fit even then; in the second case nothing is evicted for it. The largest value is 3 MiB
+  smaller than the share of a shard, less what may not be evicted. An
   `MSET` whose pairs do not all fit into a shard is answered with `-OOM`; it never evicts the
   keys it has written for the later ones. After the reply they are keys like any other new
   ones: if a command fills more than about a third of a shard, its first keys can be the next

@@ -715,7 +715,7 @@ impl ShardStore for Engine {
         check_lengths(key, value)?;
         let hash = hash_key(key);
         if self.eviction.on {
-            self.before_set(hash, key.len(), value.len(), now_ms);
+            self.before_set(hash, key.len(), value.len(), options, now_ms);
         }
         let existing = self.lookup(key, hash, now_ms);
 
@@ -728,6 +728,7 @@ impl ShardStore for Engine {
             if let Some((_, item_ref)) = existing {
                 self.note_use(item_ref);
             }
+            self.after_set(hash);
             return Ok(SetOutcome::ConditionNotMet);
         }
 
@@ -752,6 +753,7 @@ impl ShardStore for Engine {
                 });
             }
         }
+        self.after_set(hash);
         Ok(SetOutcome::Stored)
     }
 

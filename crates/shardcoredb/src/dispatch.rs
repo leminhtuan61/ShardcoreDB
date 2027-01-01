@@ -277,9 +277,9 @@ pub trait ServerStore: ShardStore {
     /// has written is evicted for a later one. Fails, with nothing begun and
     /// nothing evicted, if a store that evicts could not hold them all even
     /// if it held nothing else. Does nothing in a store that does not evict.
-    fn begin_batch(
+    fn begin_batch<'k>(
         &mut self,
-        pairs: impl Iterator<Item = (usize, usize)>,
+        pairs: impl Iterator<Item = (&'k [u8], usize)> + Clone,
     ) -> Result<(), StoreError> {
         let _ = pairs;
         Ok(())
@@ -384,9 +384,9 @@ impl ServerStore for shardcoredb_storage::Engine {
         shardcoredb_storage::Engine::unhold(self, key);
     }
 
-    fn begin_batch(
+    fn begin_batch<'k>(
         &mut self,
-        pairs: impl Iterator<Item = (usize, usize)>,
+        pairs: impl Iterator<Item = (&'k [u8], usize)> + Clone,
     ) -> Result<(), StoreError> {
         shardcoredb_storage::Engine::begin_batch(self, pairs)
     }
@@ -636,6 +636,7 @@ impl Multi {
 /// command: each preceded by its length (4 bytes, little-endian), and for
 /// `MGET` each key also by its position in the command (4 bytes,
 /// little-endian), before the length.
+#[derive(Clone)]
 struct KeyList<'a> {
     rest: &'a [u8],
 }
@@ -668,11 +669,11 @@ impl<'a> KeyList<'a> {
         self.rest.is_empty()
     }
 
-    /// The lengths of the keys and values of the list of an `MSET`.
-    fn pair_lengths(&self) -> impl Iterator<Item = (usize, usize)> + use<'a> {
-        let mut list = KeyList { rest: self.rest };
-        std::iter::from_fn(move || {
-            (!list.is_empty()).then(|| (list.bytes().len(), list.bytes().len()))
+    /// The keys of the list of an `MSET` and the lengths of their values.
+    fn pair_sizes(&self) -> impl Iterator<Item = (&'a [u8], usize)> + Clone + use<'a> {
+        let list = KeyList { rest: self.rest };
+        std::iter::repeat(()).scan(list, |list, ()| {
+            (!list.is_empty()).then(|| (list.bytes(), list.bytes().len()))
         })
     }
 
@@ -1462,7 +1463,7 @@ impl<S: ServerStore> Dispatcher<S> {
         self.element.clear();
         if multi == Multi::Mset {
             let id = self.id as u32;
-            let own = command::pair_lengths(request)
+            let own = command::pair_sizes(request)
                 .zip(&self.owners)
                 .filter(|&(_, &owner)| owner == id)
                 .map(|(lengths, _)| lengths);
@@ -1582,7 +1583,7 @@ impl<S: ServerStore> Dispatcher<S> {
         let start = out.len();
         let (mut handled, mut found) = (0u32, 0u32);
         if multi == Multi::Mset
-            && let Err(error) = engine.store_mut().begin_batch(keys.pair_lengths())
+            && let Err(error) = engine.store_mut().begin_batch(keys.pair_sizes())
         {
             command::store_error(out, error);
         }

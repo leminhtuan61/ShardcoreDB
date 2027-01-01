@@ -137,15 +137,25 @@ of the code on `main`, then those of a [replicated cluster](#replication).
     ([Architecture](architecture.md#eviction)). In some of them it is behind an exact LRU:
     with many writes that change the size of a value, with some moving hot sets, and with a
     share of less than 16 MiB per thread.
-  - A write that finds no room waits while up to two 1 MiB segments are walked, of which
-    what is in use is copied. With `volatile-clock` it can be more: if few keys have a time
-    to live, a write walks as many segments as it takes until those keys add up to a segment,
-    the whole shard in the worst case.
+  - A write that finds no room waits until there is some, and its thread serves nobody else
+    meanwhile. For a small value that is a few milliseconds. For a large one it is the time
+    to evict as many bytes of other keys, about a quarter of a microsecond per key and more
+    with long keys and values. On a laptop that was busy with other work, a `SET` of 16 MiB
+    into a full shard of 1 GiB took 0.33 s where the others had values of 8 bytes, 0.06 s with
+    64 bytes and 0.01 s with 1,000 bytes; one of 128 MiB took 1.8 s, 0.4 s and 0.14 s, and one
+    of 512 MiB 7 s, 2.1 s and 0.8 s. With `volatile-clock` the keys without a time to live in
+    between are copied as well: with one key in five that has one, 16 MiB took 0.8 s, 0.4 s
+    and 0.07 s, and 60 MiB took 2.2 s with values of 8 bytes. A value for which more than
+    256 MiB beyond its own size would have to be looked at is refused.
+  - With `volatile-clock` a full shard also refuses writes if less than 2 MiB of keys with a
+    time to live are left in it and they are spread thinly, less than 4096 bytes in each
+    1 MiB segment.
+  - A large value needs 3 MiB of a shard's share next to it, so with a share of 64 MiB the
+    largest is 61 MiB. Without a policy it is 62 MiB.
   - Keys are evicted a segment at a time and ahead of need, so `evicted_keys` grows in steps,
     and a full shard has up to a segment free.
-  - A value over 4096 bytes is stored on its own, and replacing it needs room for the old one
-    and the new one. A value of more than about half a shard's share can therefore be stored
-    but not replaced.
+  - A `SET` with `KEEPTTL` or `XX` of a value over 4096 bytes needs room for the old value and
+    the new one. Without these options the old value may be evicted for the new one.
   - With `--peers` nothing is evicted, and a policy that evicts is refused at startup.
 - On a node started with `--peers` the memory
   limit refuses a write before it is logged, by an estimate that errs on the side of

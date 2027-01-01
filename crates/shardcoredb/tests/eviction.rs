@@ -415,6 +415,50 @@ fn a_multi_key_write_keeps_its_own_keys_or_is_refused() {
     assert_eq!(conn.line_of(&[b"SET", b"after", b"v"]), "+OK");
 }
 
+/// What is refused has cost no other key, and what was stored without a
+/// policy is with one.
+#[test]
+fn a_refused_write_leaves_the_other_keys_alone() {
+    for policy in ["noeviction", "allkeys-clock", "volatile-clock"] {
+        let Some(server) = start(1, 16 * MIB, policy, &[]) else {
+            return;
+        };
+        let mut conn = Conn::new(&server);
+        // 12 MiB, written over by one command.
+        let value = vec![b'v'; 4_000];
+        let keys: Vec<_> = (0..3_000).map(|i| format!("k:{i:04}")).collect();
+        for some in keys.chunks(8) {
+            let commands: Vec<_> = some
+                .iter()
+                .map(|key| request(&[b"SET", key.as_bytes(), &value]))
+                .collect();
+            for reply in conn.pipeline(&commands) {
+                assert_eq!(reply, Reply::Line("+OK".to_owned()), "{policy}");
+            }
+        }
+        let mut args: Vec<&[u8]> = vec![b"MSET"];
+        for key in &keys {
+            args.extend([key.as_bytes(), &value]);
+        }
+        assert_eq!(conn.line_of(&args), "+OK", "{policy}");
+        assert_eq!(conn.number(&[b"DBSIZE"]), 3_000, "{policy}");
+
+        // A value for which there is no room next to what the cleaner and
+        // the head need, in place of a small one.
+        assert_eq!(conn.line_of(&[b"SET", b"big", b"small"]), "+OK");
+        let (_, evicted) = conn.keys_and_evicted();
+        let big = vec![b'b'; 14 * MIB + 1];
+        for _ in 0..3 {
+            assert_eq!(conn.line_of(&[b"SET", b"big", &big]), OOM, "{policy}");
+        }
+        assert_eq!(conn.get(b"big"), Some(b"small".to_vec()), "{policy}");
+        // The event loop may evict a segment's worth ahead.
+        let (left, now_evicted) = conn.keys_and_evicted();
+        assert!(now_evicted - evicted <= 600, "{evicted}, {now_evicted}");
+        assert_eq!(left + now_evicted, 3_001, "{policy}");
+    }
+}
+
 /// A key with copies on the other threads is not evicted, though the reads
 /// the copies answer never reach its owner: a copy would outlive it.
 #[test]
