@@ -166,10 +166,10 @@ class FeaturesTargetTest(unittest.TestCase):
 
     def test_run_sh_knows_the_target(self):
         run = (BENCH / "run.sh").read_text()
-        self.assertIn("shardcoredb|shardcoredb-base|shardcoredb-features) echo 7383 ;;", run)
-        self.assertIn('shardcoredb|shardcoredb-base|shardcoredb-features) echo "$SHARDCOREDB_THREADS" ;;', run)
+        self.assertIn("shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features) echo 7383 ;;", run)
+        self.assertIn('shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features) echo "$SHARDCOREDB_THREADS" ;;', run)
         self.assertIn('echo "shardcoredb-features: features=$SHARDCOREDB_FEATURES"', run)
-        self.assertIn("    shardcoredb|shardcoredb-base|shardcoredb-features)\n      sum=", run)
+        self.assertIn("    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features)\n      sum=", run)
 
     def test_run_sh_refuses_the_target_without_features(self):
         # Before anything is written: no results directory is left behind.
@@ -200,11 +200,42 @@ class ComposeTest(unittest.TestCase):
         self.assertIn("      dockerfile: shardcoredb.Dockerfile", base)
         self.assertIn("    container_name: scbench-shardcoredb-base", base)
 
+    def test_the_further_base_images_are_built_like_the_first(self):
+        compose = (BENCH / "docker-compose.yml").read_text()
+        for n in ("2", "3"):
+            with self.subTest(target=f"shardcoredb-base{n}"):
+                base = service(compose, f"shardcoredb-base{n}")
+                self.assertIn(
+                    f'      context: "${{SHARDCOREDB_BASE{n}_CONTEXT:-./results/base-src/unset}}"', base
+                )
+                self.assertIn("      dockerfile: shardcoredb.Dockerfile", base)
+                self.assertIn(f"    image: scbench-shardcoredb-base{n}:local", base)
+                self.assertIn(f"    container_name: scbench-shardcoredb-base{n}", base)
+                self.assertIn("    command: *shardcoredb-command", base)
+
+    def test_run_sh_refuses_a_further_base_target_without_its_commit(self):
+        # Before anything is written: no results directory is left behind.
+        for n in ("2", "3"):
+            run_id = f"test-base{n}-refused"
+            env = {
+                "PATH": os.environ["PATH"],
+                "TARGETS": f"shardcoredb shardcoredb-base{n}",
+                "TESTS": "get",
+                "RUN_ID": run_id,
+            }
+            result = subprocess.run(
+                [str(BENCH / "run.sh")], env=env, capture_output=True, text=True, check=False
+            )
+            with self.subTest(target=f"shardcoredb-base{n}"):
+                self.assertFalse((BENCH / "results" / run_id).exists())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"needs SHARDCOREDB_BASE{n}_REF", result.stderr)
+
     def test_run_sh_gives_the_base_target_the_port_and_threads_of_shardcoredb(self):
         run = (BENCH / "run.sh").read_text()
-        self.assertIn("    shardcoredb|shardcoredb-base|shardcoredb-features) echo 7383 ;;", run)
+        self.assertIn("    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features) echo 7383 ;;", run)
         self.assertIn(
-            '    shardcoredb|shardcoredb-base|shardcoredb-features) echo "$SHARDCOREDB_THREADS" ;;', run
+            '    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features) echo "$SHARDCOREDB_THREADS" ;;', run
         )
 
 

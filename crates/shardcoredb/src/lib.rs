@@ -17,6 +17,8 @@
 //!   client does not read is paused or closed.
 //! - [`dispatch`]: decides which shard executes a request, batches what is
 //!   bound for other threads, and splits multi-key commands.
+//! - [`eviction`]: the names of the policies for a full server, and what
+//!   they need.
 //! - [`info`]: the state all threads share for `INFO`, `DBSIZE`, `LASTSAVE`
 //!   and the snapshot commands.
 //! - [`snapshot`]: the format of snapshot files, and loading them.
@@ -53,6 +55,7 @@ pub mod bufring;
 pub mod cluster;
 pub mod command;
 pub mod dispatch;
+pub mod eviction;
 #[cfg(target_os = "linux")]
 mod filejob;
 pub mod hot;

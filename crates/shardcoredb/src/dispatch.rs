@@ -106,7 +106,8 @@ use std::sync::Arc;
 
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
 use shardcoredb_storage::{
-    CleanerStats, HashMapStore, KeyExpiry, LogStats, SetExpiry, ShardStore, Sweep,
+    CleanerStats, EvictionStats, HashMapStore, KeyExpiry, LogStats, SetExpiry, ShardStore,
+    StoreError, Sweep,
 };
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -233,6 +234,40 @@ pub trait ServerStore: ShardStore {
         false
     }
 
+    /// What the store has evicted since it was created; all zero for a
+    /// store that does not evict.
+    fn eviction_stats(&self) -> EvictionStats {
+        EvictionStats::default()
+    }
+
+    /// Keeps `key` from being evicted until [`unhold`](Self::unhold) has
+    /// been called as often as this.
+    fn hold(&mut self, key: &[u8]) {
+        let _ = key;
+    }
+
+    /// Takes back one [`hold`](Self::hold) of `key`.
+    fn unhold(&mut self, key: &[u8]) {
+        let _ = key;
+    }
+
+    /// Begins the writes of one command, of keys and values of the lengths
+    /// `pairs`: until [`end_batch`](Self::end_batch) none of the keys it
+    /// has written is evicted for a later one. Fails, with nothing begun and
+    /// nothing evicted, if a store that evicts could not hold them all even
+    /// if it held nothing else. Does nothing in a store that does not evict.
+    fn begin_batch(
+        &mut self,
+        pairs: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<(), StoreError> {
+        let _ = pairs;
+        Ok(())
+    }
+
+    /// Ends the writes of a command begun with
+    /// [`begin_batch`](Self::begin_batch).
+    fn end_batch(&mut self) {}
+
     /// Starts a snapshot of the store as it is at this moment, `now_ms`, as
     /// part of the snapshot of this generation. The store goes on serving
     /// operations; whoever drives it writes the image out and reports the
@@ -314,6 +349,29 @@ impl ServerStore for shardcoredb_storage::Engine {
 
     fn clean(&mut self, budget: usize, now_ms: u64) -> bool {
         shardcoredb_storage::Engine::clean(self, budget, now_ms).pending
+    }
+
+    fn eviction_stats(&self) -> EvictionStats {
+        shardcoredb_storage::Engine::eviction_stats(self)
+    }
+
+    fn hold(&mut self, key: &[u8]) {
+        shardcoredb_storage::Engine::hold(self, key);
+    }
+
+    fn unhold(&mut self, key: &[u8]) {
+        shardcoredb_storage::Engine::unhold(self, key);
+    }
+
+    fn begin_batch(
+        &mut self,
+        pairs: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<(), StoreError> {
+        shardcoredb_storage::Engine::begin_batch(self, pairs)
+    }
+
+    fn end_batch(&mut self) {
+        shardcoredb_storage::Engine::end_batch(self);
     }
 
     fn peek(&self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
@@ -418,6 +476,7 @@ impl ServerCommand {
 fn stats_of(store: &impl ServerStore) -> ShardStats {
     let log = store.log_stats();
     let cleaner = store.cleaner_stats();
+    let eviction = store.eviction_stats();
     ShardStats {
         keys: store.len() as u64,
         expiring: store.expiring() as u64,
@@ -434,6 +493,8 @@ fn stats_of(store: &impl ServerStore) -> ShardStats {
         cleaner_copied_items: cleaner.copied_items,
         cleaner_copied_bytes: cleaner.copied_bytes,
         cleaner_expired_keys: cleaner.expired_keys,
+        evicted_keys: eviction.evicted_keys,
+        evicted_used_keys: eviction.evicted_used_keys,
         ..ShardStats::default()
     }
 }
@@ -538,6 +599,14 @@ impl<'a> KeyList<'a> {
         self.rest.is_empty()
     }
 
+    /// The lengths of the keys and values of the list of an `MSET`.
+    fn pair_lengths(&self) -> impl Iterator<Item = (usize, usize)> + use<'a> {
+        let mut list = KeyList { rest: self.rest };
+        std::iter::from_fn(move || {
+            (!list.is_empty()).then(|| (list.bytes().len(), list.bytes().len()))
+        })
+    }
+
     /// The keys of the list `rest` of a `multi` command (without the
     /// positions of `MGET` and the values of `MSET`).
     fn keys(multi: Multi, rest: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
@@ -613,6 +682,11 @@ pub struct Batch {
     /// Snapshot files the sending thread has finished, for the thread that
     /// coordinates the snapshot.
     saved: Vec<ShardOutcome>,
+    /// Emptied batches for the receiving thread to use again, put in by the
+    /// thread that hands the batch over (see "Work from other threads" in
+    /// [`worker`](crate::worker)). They are no content: a batch that holds
+    /// nothing else is empty, and [`clear`](Self::clear) leaves them.
+    returned: Vec<Batch>,
 }
 
 impl Batch {
@@ -635,6 +709,18 @@ impl Batch {
             + self.ops.capacity() * size_of::<Op>()
             + self.replies.capacity() * size_of::<Reply>()
             + self.saved.capacity() * size_of::<ShardOutcome>()
+            + self.returned.capacity() * size_of::<Batch>()
+            + self
+                .returned
+                .iter()
+                .map(Batch::allocated_bytes)
+                .sum::<usize>()
+    }
+
+    /// The emptied batches that travel with this one, for the thread that
+    /// receives it.
+    pub fn returned_mut(&mut self) -> &mut Vec<Batch> {
+        &mut self.returned
     }
 
     /// Empties the batch, keeping its memory for reuse.
@@ -1027,6 +1113,8 @@ impl<S: ServerStore> Dispatcher<S> {
             return;
         }
         let round = hot.begin_round(vec![hash], Vec::new());
+        // Until `receive` finds the copies given up.
+        self.engine.store_mut().hold(key);
         self.send_copy_update(round, key, Some((&value, deadline)));
     }
 
@@ -1215,6 +1303,16 @@ impl<S: ServerStore> Dispatcher<S> {
         // The keys of this shard that are copied out, if the command writes.
         let mut copied: Vec<(u64, &[u8])> = Vec::new();
         self.element.clear();
+        if multi == Multi::Mset {
+            let id = self.id as u32;
+            let own = command::pair_lengths(request)
+                .zip(&self.owners)
+                .filter(|&(_, &owner)| owner == id)
+                .map(|(lengths, _)| lengths);
+            if let Err(error) = self.engine.store_mut().begin_batch(own) {
+                command::store_error(&mut self.element, error);
+            }
+        }
         let mut args = request.args().skip(1);
         for (position, &shard) in self.owners.iter().enumerate() {
             let key = args.next().unwrap_or_default();
@@ -1267,6 +1365,10 @@ impl<S: ServerStore> Dispatcher<S> {
             if multi == Multi::Mset {
                 KeyList::push(data, value);
             }
+        }
+
+        if multi == Multi::Mset {
+            self.engine.store_mut().end_batch();
         }
 
         let keys = self.owners.len();
@@ -1322,6 +1424,11 @@ impl<S: ServerStore> Dispatcher<S> {
         let mut keys = KeyList { rest: keys };
         let start = out.len();
         let (mut handled, mut found) = (0u32, 0u32);
+        if multi == Multi::Mset
+            && let Err(error) = engine.store_mut().begin_batch(keys.pair_lengths())
+        {
+            command::store_error(out, error);
+        }
         while !keys.is_empty() {
             handled += 1;
             match multi {
@@ -1345,6 +1452,9 @@ impl<S: ServerStore> Dispatcher<S> {
                     }
                 }
             }
+        }
+        if multi == Multi::Mset {
+            engine.store_mut().end_batch();
         }
         match multi {
             Multi::Mget => Outcome::Elements(start..out.len()),
@@ -1588,7 +1698,10 @@ impl<S: ServerStore> Dispatcher<S> {
                 Outcome::Stats(stats) => Body::Stats(**stats),
                 Outcome::Ack => {
                     if let Some(hot) = &mut self.hot {
-                        hot.acknowledge(reply.ticket.slot, &mut self.released);
+                        let store = self.engine.store_mut();
+                        hot.acknowledge(reply.ticket.slot, &mut self.released, |key| {
+                            store.unhold(key);
+                        });
                     }
                     continue;
                 }
@@ -2515,6 +2628,25 @@ mod tests {
         batch.clear();
         assert!(batch.is_empty());
         assert_eq!(batch.allocated_bytes(), allocated);
+    }
+
+    #[test]
+    fn emptied_batches_that_travel_with_a_batch_are_not_its_content() {
+        let mut spare = Batch::new();
+        let ticket = Ticket { conn: 0, slot: 0 };
+        spare.push_op(OpKind::Keys(Multi::Del), ticket, b"some key");
+        spare.clear();
+        let allocated = spare.allocated_bytes();
+
+        let mut batch = Batch::new();
+        batch.returned_mut().push(spare);
+        assert!(batch.is_empty());
+        assert_eq!(batch.len(), 0);
+        // Their memory is the batch's for as long as it has them.
+        assert!(batch.allocated_bytes() >= allocated + size_of::<Batch>());
+        batch.clear();
+        assert_eq!(batch.returned_mut().len(), 1);
+        assert_eq!(batch.returned_mut()[0].allocated_bytes(), allocated);
     }
 
     /// Detection that copies a key after a few reads, for tests.

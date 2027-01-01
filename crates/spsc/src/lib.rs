@@ -181,6 +181,19 @@ impl<T> Producer<T> {
         true
     }
 
+    /// `true` if the consumer has taken every value pushed so far.
+    ///
+    /// This reads the consumer's counter, so the answer can be out of date
+    /// in one direction only: a ring reported as not drained may have been
+    /// emptied since, one reported as drained stays so until the next
+    /// [`push`](Self::push).
+    pub fn is_drained(&mut self) -> bool {
+        if self.head != self.tail {
+            self.head = self.shared.head.0.load(Ordering::Acquire);
+        }
+        self.head == self.tail
+    }
+
     /// [`push`](Self::push) followed by [`publish`](Self::publish).
     ///
     /// # Errors
@@ -324,6 +337,25 @@ mod tests {
         assert_eq!(rx.pop(), Some("b"));
         assert_eq!(rx.pop(), Some("c"));
         assert_eq!(rx.pop(), None);
+    }
+
+    #[test]
+    fn the_producer_sees_when_everything_was_taken() {
+        let (mut tx, mut rx) = channel(4);
+        assert!(tx.is_drained());
+        tx.push(1).unwrap();
+        // Not published yet, and not taken either.
+        assert!(!tx.is_drained());
+        tx.publish();
+        tx.send(2).unwrap();
+        assert!(!tx.is_drained());
+        assert_eq!(rx.pop(), Some(1));
+        assert!(!tx.is_drained());
+        assert_eq!(rx.pop(), Some(2));
+        assert!(tx.is_drained());
+        assert!(tx.is_drained());
+        tx.send(3).unwrap();
+        assert!(!tx.is_drained());
     }
 
     #[test]

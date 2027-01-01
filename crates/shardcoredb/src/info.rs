@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use shardcoredb_resp::encode;
+use shardcoredb_storage::EvictionPolicy;
 
 use crate::shardsnap::SnapshotSlots;
 
@@ -109,6 +110,11 @@ pub struct ShardStats {
     pub cleaner_copied_bytes: u64,
     /// Expired keys the cleaner has removed instead of copying them.
     pub cleaner_expired_keys: u64,
+    /// Keys evicted to make room for others, since the server started.
+    pub evicted_keys: u64,
+    /// Keys among them that had been used since the eviction last came by:
+    /// they went because a write could not wait.
+    pub evicted_used_keys: u64,
     /// Keys of the shard copied to the other threads as hot keys.
     pub hot_keys: u64,
     /// Copies of other shards' hot keys the thread holds, and their bytes
@@ -139,6 +145,8 @@ impl ShardStats {
         self.cleaner_copied_items += other.cleaner_copied_items;
         self.cleaner_copied_bytes += other.cleaner_copied_bytes;
         self.cleaner_expired_keys += other.cleaner_expired_keys;
+        self.evicted_keys += other.evicted_keys;
+        self.evicted_used_keys += other.evicted_used_keys;
         self.hot_keys += other.hot_keys;
         self.hot_copies += other.hot_copies;
         self.hot_copy_bytes += other.hot_copy_bytes;
@@ -159,6 +167,8 @@ pub struct ServerState {
     snapshots: bool,
     /// The memory limit of the server in bytes, 0 if it has none.
     max_memory: u64,
+    /// What the server does when a write finds its shard full.
+    policy: EvictionPolicy,
     /// A snapshot is being taken. Set by the thread that starts one, which
     /// from then on coordinates it, and cleared by that thread at the end.
     saving: AtomicBool,
@@ -228,6 +238,7 @@ impl ServerState {
             port,
             snapshots,
             max_memory: 0,
+            policy: EvictionPolicy::NoEviction,
             saving: AtomicBool::new(false),
             save_started_ms: AtomicU64::new(0),
             generation: AtomicU64::new(generation),
@@ -316,6 +327,12 @@ impl ServerState {
     /// Sets the memory limit that `INFO` reports; 0 means none.
     pub fn with_max_memory(mut self, bytes: u64) -> Self {
         self.max_memory = bytes;
+        self
+    }
+
+    /// Sets the policy for a full server that `INFO` reports.
+    pub fn with_max_memory_policy(mut self, policy: EvictionPolicy) -> Self {
+        self.policy = policy;
         self
     }
 
@@ -521,9 +538,9 @@ pub enum Section {
     /// `# Persistence`: text that was complete when the command was
     /// received, and a figure from the shards.
     Persistence(String),
-    /// `# Memory`, from the sum of the shards' figures and the memory
-    /// limit of the server (0: none).
-    Memory(u64),
+    /// `# Memory`, from the sum of the shards' figures, the memory limit
+    /// of the server (0: none), and what it does when it is full.
+    Memory(u64, EvictionPolicy),
     /// `# Stats`: text that was complete when the command was received,
     /// and figures from the shards.
     Stats(String),
@@ -588,7 +605,7 @@ impl StatsReply {
             sections.push(Section::Text(text));
         }
         if memory {
-            sections.push(Section::Memory(state.max_memory));
+            sections.push(Section::Memory(state.max_memory, state.policy));
         }
         if persistence {
             let mut text = String::new();
@@ -627,7 +644,7 @@ impl StatsReply {
                         total.snapshot_copied, total.snapshot_waits
                     );
                 }
-                Section::Memory(max_memory) => {
+                Section::Memory(max_memory, policy) => {
                     let _ = write!(
                         text,
                         "# Memory\r\n\
@@ -635,7 +652,7 @@ impl StatsReply {
                          used_memory_human:{}\r\n\
                          maxmemory:{max_memory}\r\n\
                          maxmemory_human:{}\r\n\
-                         maxmemory_policy:noeviction\r\n\
+                         maxmemory_policy:{}\r\n\
                          log_live_bytes:{}\r\n\
                          log_dead_bytes:{}\r\n\
                          log_dead_closed_bytes:{}\r\n\
@@ -645,6 +662,7 @@ impl StatsReply {
                         total.memory,
                         human(total.memory),
                         human(*max_memory),
+                        policy.name(),
                         total.log_live,
                         total.log_dead,
                         total.log_dead_closed,
@@ -657,6 +675,8 @@ impl StatsReply {
                     let _ = write!(
                         text,
                         "{section}\
+                         evicted_keys:{}\r\n\
+                         evicted_used_keys:{}\r\n\
                          log_cleaner_segments:{}\r\n\
                          log_cleaner_copied_items:{}\r\n\
                          log_cleaner_copied_bytes:{}\r\n\
@@ -666,6 +686,8 @@ impl StatsReply {
                          hotkeys_copy_bytes:{}\r\n\
                          hotkeys_copy_hits:{}\r\n\
                          hotkeys_held_writes:{}\r\n",
+                        total.evicted_keys,
+                        total.evicted_used_keys,
                         total.cleaner_segments,
                         total.cleaner_copied_items,
                         total.cleaner_copied_bytes,
@@ -738,6 +760,8 @@ mod tests {
         cleaner_copied_items: 6_000,
         cleaner_copied_bytes: 600_000,
         cleaner_expired_keys: 12,
+        evicted_keys: 800,
+        evicted_used_keys: 3,
         hot_keys: 2,
         hot_copies: 6,
         hot_copy_bytes: 300,
@@ -798,6 +822,8 @@ mod tests {
             "snapshot_backpressure_waits:4",
             "# Stats",
             "client_output_buffer_limit_disconnections:1",
+            "evicted_keys:800",
+            "evicted_used_keys:3",
             "log_cleaner_segments:7",
             "log_cleaner_copied_items:6000",
             "log_cleaner_copied_bytes:600000",
@@ -827,6 +853,16 @@ mod tests {
                 &TOTAL
             )
         );
+    }
+
+    #[test]
+    fn info_names_the_policy() {
+        for policy in EvictionPolicy::ALL {
+            let state = ServerState::new(1, false, None).with_max_memory_policy(policy);
+            let reply = StatsReply::info(&state, 1, 0, [&b"memory"[..]].into_iter());
+            let line = format!("maxmemory_policy:{}\r\n", policy.name());
+            assert!(text(&reply, &ShardStats::default()).contains(&line));
+        }
     }
 
     #[test]

@@ -42,9 +42,16 @@ Options:
                                  delivered. 0 disables the limit [default: 67108864]
       --max-memory <BYTES>       Most memory the stored items may take up, divided
                                  evenly between the threads; at least 4194304 per
-                                 thread. Writes that would exceed it are answered
-                                 with an OOM error; nothing is evicted. 0 means no
-                                 limit [default: 0]
+                                 thread. What happens to a write that would exceed
+                                 it is up to --max-memory-policy. 0 means no limit
+                                 [default: 0]
+      --max-memory-policy <noeviction|allkeys-clock|volatile-clock>
+                                 What to do with a write that would exceed the memory
+                                 limit: answer it with an OOM error, or evict keys
+                                 that have not been used lately, among all keys or
+                                 among those with a time to live. A policy that evicts
+                                 needs --max-memory with at least 8388608 per thread,
+                                 and cannot be used with --peers [default: noeviction]
       --hot-keys <on|off>        Copy the keys that are read far more than others to
                                  every thread, which then answers reads of them itself;
                                  a write to such a key is answered once every copy has
@@ -215,6 +222,10 @@ fn parse_args(
                 config.output_buffer_hard_limit = value(&option, args.next())?;
             }
             "--max-memory" => config.max_memory = value(&option, args.next())?,
+            "--max-memory-policy" => {
+                let name: String = value(&option, args.next())?;
+                config.max_memory_policy = shardcoredb::eviction::parse_policy(&name)?;
+            }
             "--exact-queue-size" => config.exact_queue_size = true,
             "--hot-keys" => {
                 hot_keys = Some(match args.next().as_deref() {

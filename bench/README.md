@@ -175,6 +175,7 @@ every flag is in [`docker-compose.yml`](docker-compose.yml). Defaults for an 8-C
 |---|---|---|---|---|
 | `shardcoredb` | built from this checkout ([`shardcoredb.Dockerfile`](shardcoredb.Dockerfile), release profile) | `0-1` (2 cores) | `--threads 2` (= cores), `--exact-queue-size` | the server in this repository |
 | `shardcoredb-base` (not in the default `TARGETS`) | built from the commit `SHARDCOREDB_BASE_REF` (default `main`) with the same Dockerfile ([`base_source.sh`](base_source.sh) extracts its committed crates into `bench/results/base-src/<commit>`, and the build gets a cargo target cache of that commit's own) | `0-1` (2 cores) | as `shardcoredb` | a change measured before and after in one invocation: `TARGETS="shardcoredb shardcoredb-base valkey-io2"` runs both builds, interleaved, with the same flags and port; `env.txt` names the commit |
+| `shardcoredb-base2`, `shardcoredb-base3` (not in the default `TARGETS`) | built like `shardcoredb-base`, from the commits `SHARDCOREDB_BASE2_REF` and `SHARDCOREDB_BASE3_REF` (required, no default) | `0-1` (2 cores) | as `shardcoredb` | more than two builds in one invocation, interleaved: a change next to the commit before it and to another way of making it; `env.txt` names each commit |
 | `shardcoredb-features` (not in the default `TARGETS`) | built from this checkout with the cargo features `SHARDCOREDB_FEATURES` (required), in a cargo target directory of its own | `0-1` (2 cores) | as `shardcoredb` | what compiling a feature in costs a server that does not use it: `SHARDCOREDB_FEATURES=replication TARGETS="shardcoredb shardcoredb-features"` runs the default build and the one with replication compiled in, both started without `--peers`; `env.txt` names the features and both binaries |
 | `redis-1t` | `redis:8.12.2` | `0` (1 core) | `io-threads 1` (Redis default) | stock single-threaded Redis; the single-core reference |
 | `redis` | `redis:8.12.2` | `0-1` (2 cores) | `io-threads 3` (cores + 1) | Redis tuned for the same core budget as the others |
@@ -230,6 +231,7 @@ for a run.
 | `REDIS_IO_THREADS` / `VALKEY_IO_THREADS` / `DRAGONFLY_THREADS` | cores + 1 / cores / cores | see "Tuning the incumbents" |
 | `SHARDCOREDB_THREADS` / `KEVY_THREADS` | cores / cores | one shard thread per core |
 | `SHARDCOREDB_BASE_REF` | `main` | the git commit the `shardcoredb-base` target is built from |
+| `SHARDCOREDB_BASE2_REF`, `SHARDCOREDB_BASE3_REF` | none | the git commits the `shardcoredb-base2` and `shardcoredb-base3` targets are built from |
 | `SHARDCOREDB_FEATURES` | none | the cargo features the `shardcoredb-features` target is built with, comma separated |
 
 To add a target: add a service to `docker-compose.yml` (with a `build:` section if there is
@@ -1124,6 +1126,26 @@ the load is the one of `run.sh`, with a TTL of one day so that nothing expires b
 the load and the last restart. It writes `restart.csv`, `summary.md` (median [min..max]
 per server and cache state, the snapshot's size and how long `SAVE` took), `env.txt` and,
 per restart, the server's log and `INFO`.
+
+## The server as a cache
+
+`cache.sh` measures a data set larger than `--max-memory`: reads drawn from a Zipf
+distribution, every miss followed by a `SET` of the key. memtier does not write what it
+missed, so the load comes from a program of this repository,
+`crates/shardcoredb/examples/cache_load.rs`. The script compares `noeviction` with a data
+set that fits against a policy that evicts with one that does not. Every key is written once
+before the warm-up, so the server that evicts is full from the start:
+
+```sh
+docker/dev/run.sh bench/cache.sh                      # RUNS=3, 256 MiB, two server threads
+TTL=3600 POLICIES="allkeys-clock volatile-clock" bench/cache.sh   # on Linux; knobs are environment variables
+```
+
+It prints the hit ratio, the throughput, p50, p99 and p99.9 of the reads and of the writes,
+and the `INFO` fields about memory and eviction. The loop is closed and the script runs none
+of the checks of `run.sh`, so the state of the machine has to be seen to separately.
+`volatile-clock` needs keys with a time to live (`TTL`); without it the writes are refused
+once the server is full. No results are committed yet.
 
 ## Replicated nodes
 

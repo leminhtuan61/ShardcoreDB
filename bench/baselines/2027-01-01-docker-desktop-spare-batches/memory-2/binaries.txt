@@ -1,0 +1,3 @@
+const16 scdb-spare-shardcoredb:local 4129bdb2cf7a520f07e21ce610f50ac5c85bfa7565d40d056f5d0b21b68d69d9
+main scdb-spare-shardcoredb-base:local 572523f955769ce568d629b3afc78f20f8ba83b86f30f325a75e2fc5cd0f3040
+old scdb-spare-shardcoredb-base2:local 35ac127675d9800b48d092d830c4810db232cc01d6c96d5d006b4620b32a64a1

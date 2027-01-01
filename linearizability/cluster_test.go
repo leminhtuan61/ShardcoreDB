@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -287,13 +288,39 @@ func (s *scripted) isolate(node int) []int {
 	return others
 }
 
+// unexpected is why a script did not play out: a step ended in another way
+// than the script needs. The history then says nothing either way.
+func unexpected(step string, op Op) string {
+	return fmt.Sprintf("%s ended with %s %s%s", step, op.Outcome, op.Reply, op.Error)
+}
+
+// writeReplicated writes the value at the leader and returns once a majority
+// has it, so that whoever is elected next has it too; or it returns why that
+// did not happen. The reply to the write does not say so much: a stand-in
+// that acknowledges early gives it before any other node has the value, and
+// a leader that is cut off right then takes the value with it. The reply to
+// a read does, in every mode in which a read waits for a majority: it
+// confirms the state the leader has at the read, the value included.
+func (s *scripted) writeReplicated(leader int, value string) string {
+	s.t.Helper()
+	if op := s.at(leader, opSet, value); op.Outcome != outcomeOK {
+		return unexpected("the write of "+value+" at the leader", op)
+	}
+	if op := s.at(leader, opGet, ""); op.Outcome != outcomeOK || op.Reply != "$"+value {
+		return unexpected("the read of "+value+" at the leader", op)
+	}
+	return ""
+}
+
 // A leader that is cut off keeps taking writes, and the others elect a new
-// leader that does not have them. It returns whether the steps went as the
-// script needs them to; if not, the history says nothing either way.
-func ackEarlyScript(s *scripted, unsafe bool) bool {
+// leader that does not have them. It returns why the steps did not go as the
+// script needs them to, or nothing if they did.
+func ackEarlyScript(s *scripted, unsafe bool) string {
 	leader, _ := s.leaderAmong(1, 2, 3)
-	if s.at(leader, opSet, "1").Outcome != outcomeOK {
-		return false
+	// The new leader is to have this write and to lack the next one, or its
+	// read would not tell a write that was lost from one that never was.
+	if spoiled := s.writeReplicated(leader, "1"); spoiled != "" {
+		return spoiled
 	}
 	others := s.isolate(leader)
 	// In the unsafe mode this write is acknowledged although only the old
@@ -301,32 +328,36 @@ func ackEarlyScript(s *scripted, unsafe bool) bool {
 	lost := s.at(leader, opSet, "2")
 	_, read := s.leaderAmong(others...)
 	s.servers.network.HealAll()
-	if unsafe {
-		return lost.Outcome == outcomeOK && read.Reply == "$1"
+	if want := map[bool]string{true: outcomeOK, false: outcomeUnknown}[unsafe]; lost.Outcome != want {
+		return unexpected("the write at the leader that was cut off", lost)
 	}
-	return lost.Outcome == outcomeUnknown
+	if read.Reply != "$1" {
+		return unexpected("the read at the new leader", read)
+	}
+	return ""
 }
 
 // A leader that is cut off answers a read from what it has, after the
 // others have elected a new leader and that one has taken a write.
-func staleReadScript(s *scripted, unsafe bool) bool {
+func staleReadScript(s *scripted, unsafe bool) string {
 	leader, _ := s.leaderAmong(1, 2, 3)
-	if s.at(leader, opSet, "1").Outcome != outcomeOK {
-		return false
+	// In this mode a write is acknowledged when a majority has it.
+	if op := s.at(leader, opSet, "1"); op.Outcome != outcomeOK {
+		return unexpected("the first write", op)
 	}
 	others := s.isolate(leader)
 	successor, _ := s.leaderAmong(others...)
-	if s.at(successor, opSet, "2").Outcome != outcomeOK {
-		return false
+	if op := s.at(successor, opSet, "2"); op.Outcome != outcomeOK {
+		return unexpected("the write at the new leader", op)
 	}
 	// In the unsafe mode the old leader still answers, with the old value.
 	// Otherwise it finds that it cannot reach a majority and stays silent.
 	stale := s.at(leader, opGet, "")
 	s.servers.network.HealAll()
-	if unsafe {
-		return stale.Outcome == outcomeOK && stale.Reply == "$1"
+	if unsafe && (stale.Outcome != outcomeOK || stale.Reply != "$1") || !unsafe && stale.Outcome != outcomeUnknown {
+		return unexpected("the read at the leader that was cut off", stale)
 	}
-	return stale.Outcome == outcomeUnknown
+	return ""
 }
 
 // Each unsafe mode of the fake produces a history that the checker rejects,
@@ -334,7 +365,7 @@ func staleReadScript(s *scripted, unsafe bool) bool {
 func TestUnsafeFakeIsRejected(t *testing.T) {
 	cases := []struct {
 		mode   string
-		script func(*scripted, bool) bool
+		script func(*scripted, bool) string
 	}{
 		{unsafeAckEarly, ackEarlyScript},
 		{unsafeStaleRead, staleReadScript},
@@ -348,14 +379,17 @@ func TestUnsafeFakeIsRejected(t *testing.T) {
 				nodeOptions = []string{"--unsafe", c.mode}
 			}
 			t.Run(name, func(t *testing.T) {
-				// A leader change at the wrong moment (the machine may be
-				// busy) spoils the script; it is then played again.
+				// A leader change that the script did not ask for (the
+				// machine may be busy) spoils it; it is then played again.
+				// That is for leader changes only: what a step needs from
+				// the steps before it, the script waits for.
 				for attempt := 1; ; attempt++ {
 					s := startScripted(t, name, nodeOptions...)
-					played := c.script(s, unsafe)
+					spoiled := c.script(s, unsafe)
 					ops := s.history.Ops()
 					s.servers.Close()
-					if !played {
+					if spoiled != "" {
+						t.Logf("attempt %d: %s", attempt, spoiled)
 						if attempt == 5 {
 							t.Fatalf("the script did not play out in %d attempts; last history: %+v", attempt, ops)
 						}

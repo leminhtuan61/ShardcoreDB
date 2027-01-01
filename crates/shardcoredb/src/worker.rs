@@ -48,11 +48,21 @@
 //!
 //! A batch that has been emptied keeps its memory, and the thread keeps
 //! such batches to hand over again, so that steady traffic allocates
-//! nothing. What it keeps that way is bounded in number and in bytes
-//! ([`MAX_SPARE_BATCHES`], [`MAX_SPARE_BYTES`]): a batch has room for the
-//! most it has carried, which for results is everything one iteration had
-//! for the connections of one thread, and on a replicated shard everything
-//! one turn of the log released for them.
+//! nothing. A thread that goes round more often than another hands it more
+//! batches than it is handed, one per iteration against one for several, so
+//! the batches would all end up with the slower thread, which frees what
+//! it has no room for, while the faster one allocates new ones and grows
+//! them again. So a thread counts, for every other thread, the batches it
+//! was handed and has not handed one back for, and puts that many emptied
+//! ones into the next batch for that thread ([`Batch::returned_mut`]),
+//! once the thread has taken everything handed to it before.
+//!
+//! What a thread holds of emptied batches is bounded in number and in
+//! bytes ([`MAX_SPARE_BATCHES`], [`MAX_SPARE_BYTES`]), counting the ones
+//! it has put into a batch until it sees that batch taken: a batch has
+//! room for the most it has carried, which for results is everything one
+//! iteration had for the connections of one thread, and on a replicated
+//! shard everything one turn of the log released for them.
 //!
 //! # Sleeping and waking
 //!
@@ -240,12 +250,17 @@ const RECV_GROUP: u16 = 0;
 const MAX_IDLE_CAPACITY: usize = 1024 * 1024;
 /// Emptied batches kept for reuse.
 const MAX_SPARE_BATCHES: usize = 64;
-/// What the emptied batches kept for reuse may have allocated together:
-/// room for four of the largest that are kept, or for all 64 if they are of
-/// 64 KiB. A batch keeps the size of the most it has carried, and one
+/// What the emptied batches of a thread may have allocated together, those
+/// it keeps and those it is handing back: room for sixteen of the largest
+/// that are kept. A batch keeps the size of the most it has carried, and one
 /// iteration can put hundreds of kilobytes of results into one, so the
-/// number alone would let a thread keep 64 MiB that it has no use for.
-const MAX_SPARE_BYTES: usize = 4 * MAX_IDLE_CAPACITY;
+/// number alone would let a thread keep 64 MiB that it has no use for. It
+/// is not less because a thread needs, between taking what the others
+/// handed it and handing over its own, a batch for every one it takes, and
+/// with values of a few kilobytes and a hundred pipelines those are of half
+/// a megabyte each: with room for four of them, batches were freed and
+/// grown again all the time.
+const MAX_SPARE_BYTES: usize = 16 * MAX_IDLE_CAPACITY;
 
 /// Slots of the shard's index one sweep step looks at.
 ///
@@ -362,25 +377,47 @@ impl Reusable for Batch {
 
 /// Emptied batches, kept so that steady traffic allocates nothing: a thread
 /// takes one for every batch it hands over and puts back the ones it is
-/// handed. What is kept is bounded in number and in bytes
-/// ([`MAX_SPARE_BATCHES`], [`MAX_SPARE_BYTES`]); a batch beyond either is
-/// freed.
-#[derive(Default)]
+/// handed. Those it was handed by a thread beyond the ones it handed that
+/// thread go back to it, inside the next batch for it.
+///
+/// What is kept and what is on its way back is bounded together, in number
+/// and in bytes ([`MAX_SPARE_BATCHES`], [`MAX_SPARE_BYTES`]); a batch
+/// beyond either is freed.
 struct Spare<T = Batch> {
     kept: Vec<T>,
     /// What `kept` have allocated together.
     bytes: usize,
+    /// For each thread, the batches it has handed this one for which it has
+    /// not been handed one in return.
+    owed: Vec<usize>,
+    /// For each thread, what the emptied batches have allocated that were
+    /// put into a batch for it which it is not known to have taken.
+    lent: Vec<usize>,
+    /// The sum of `lent`.
+    lent_bytes: usize,
 }
 
 impl<T: Reusable> Spare<T> {
+    /// For a server of `threads` threads.
+    fn new(threads: usize) -> Self {
+        Self {
+            kept: Vec::new(),
+            bytes: 0,
+            owed: vec![0; threads],
+            lent: vec![0; threads],
+            lent_bytes: 0,
+        }
+    }
+
     /// Keeps an emptied batch for reuse, or frees it: if it is larger than
     /// [`MAX_IDLE_CAPACITY`], if there are [`MAX_SPARE_BATCHES`] already, or
-    /// if those kept would hold more than [`MAX_SPARE_BYTES`] with it.
+    /// if those kept and those on their way back would hold more than
+    /// [`MAX_SPARE_BYTES`] with it.
     fn put(&mut self, batch: T) {
         let allocated = batch.allocated();
         if allocated <= MAX_IDLE_CAPACITY
             && self.kept.len() < MAX_SPARE_BATCHES
-            && self.bytes + allocated <= MAX_SPARE_BYTES
+            && self.bytes + self.lent_bytes + allocated <= MAX_SPARE_BYTES
         {
             self.bytes += allocated;
             self.kept.push(batch);
@@ -392,6 +429,49 @@ impl<T: Reusable> Spare<T> {
         let batch = self.kept.pop().unwrap_or_default();
         self.bytes -= batch.allocated();
         batch
+    }
+
+    /// Thread `from` has handed this one a batch.
+    fn handed_by(&mut self, from: usize) {
+        // No more than can be kept: a thread that is never handed anything
+        // in return is not owed without end.
+        self.owed[from] = (self.owed[from] + 1).min(MAX_SPARE_BATCHES);
+    }
+
+    /// This thread has handed thread `to` a batch.
+    fn handed_to(&mut self, to: usize) {
+        self.owed[to] = self.owed[to].saturating_sub(1);
+    }
+
+    /// `true` if it matters whether thread `to` has taken everything that
+    /// was handed to it: batches are on their way back to it, or it is owed
+    /// more than the batch that is handed to it next.
+    fn asks_about(&self, to: usize) -> bool {
+        self.lent[to] > 0 || self.owed[to] > 1
+    }
+
+    /// Thread `to` has taken everything that was handed to it, and with it
+    /// the batches that were on their way back: they are its own now.
+    fn taken_by(&mut self, to: usize) {
+        self.lent_bytes -= self.lent[to];
+        self.lent[to] = 0;
+    }
+
+    /// Moves into `returned`, which travels with the batch handed to thread
+    /// `to` next, the kept batches that `to` is owed beyond that one. Only
+    /// once `to` has taken what was on its way before
+    /// ([`taken_by`](Self::taken_by)), so that at most one batch for each
+    /// thread carries some.
+    fn give_back(&mut self, to: usize, returned: &mut Vec<T>) {
+        debug_assert_eq!(self.lent[to], 0);
+        while self.owed[to] > 1 && !self.kept.is_empty() {
+            let batch = self.take();
+            let allocated = batch.allocated();
+            self.lent[to] += allocated;
+            self.lent_bytes += allocated;
+            self.owed[to] -= 1;
+            returned.push(batch);
+        }
     }
 }
 
@@ -630,7 +710,8 @@ pub(crate) struct Worker {
     dispatcher: Dispatcher<Shard>,
     inboxes: Vec<(usize, Consumer<Batch>)>,
     outboxes: Vec<Option<Producer<Batch>>>,
-    /// Emptied batches, kept so that steady traffic allocates nothing.
+    /// Emptied batches, kept so that steady traffic allocates nothing, and
+    /// the count of those to hand back to each thread.
     spare: Spare,
     /// A batch could not be handed over because its ring was full.
     backlog: bool,
@@ -737,6 +818,7 @@ impl Worker {
             // keys turns out to be.
             max_memory => Engine::with_memory_limit(max_memory / threads),
         };
+        engine.set_eviction(config.max_memory_policy);
         let mut loaded = Loaded::default();
         if let (Some(dir), Some(manifest)) = (&setup.snapshot_dir, &setup.manifest) {
             let now_ms = unix_time_ms();
@@ -747,8 +829,14 @@ impl Worker {
                     expiry: deadline_ms.map_or(SetExpiry::Never, SetExpiry::At),
                 };
                 // The reader has checked the lengths: what is left to go
-                // wrong is that there is no memory for the key.
-                if let Err(error) = engine.set(key, value, options, now_ms) {
+                // wrong is that there is no memory for the key. A server
+                // that evicts keeps what fits of a snapshot that does not.
+                let stored = if engine.evicts() {
+                    engine.set_evicting(key, value, options, now_ms)
+                } else {
+                    engine.set(key, value, options, now_ms)
+                };
+                if let Err(error) = stored {
                     refused.get_or_insert(error);
                 }
             };
@@ -768,6 +856,14 @@ impl Worker {
                     dir.path(),
                     format!("cannot load shard {}: {error}", setup.id),
                 )));
+            }
+            let evicted = engine.eviction_stats().evicted_keys;
+            if evicted > 0 {
+                eprintln!(
+                    "shardcoredb: thread {}: the snapshot does not fit into the memory limit: \
+                     {evicted} of the {} keys of the shard were evicted while it was loaded",
+                    setup.id, loaded.keys,
+                );
             }
         }
         #[cfg_attr(not(feature = "replication"), allow(unused_mut))]
@@ -798,7 +894,7 @@ impl Worker {
             dispatcher: Dispatcher::with_state(setup.id, threads, shard, Arc::clone(&setup.state)),
             inboxes: setup.inboxes,
             outboxes: setup.outboxes,
-            spare: Spare::default(),
+            spare: Spare::new(threads),
             backlog: false,
             shared: setup.shared,
             state: setup.state,
@@ -1381,6 +1477,10 @@ impl Worker {
                         dirty.push(ticket.conn);
                     }
                 });
+                spare.handed_by(*from);
+                for returned in batch.returned_mut().drain(..) {
+                    spare.put(returned);
+                }
                 spare.put(batch);
             }
         }
@@ -1394,16 +1494,32 @@ impl Worker {
             let Some(outbox) = outbox else {
                 continue;
             };
+            // Looking at the other end of the ring costs a cache line that
+            // the other thread writes, so only when something depends on
+            // it.
+            let drained = self.spare.asks_about(to) && outbox.is_drained();
+            if drained {
+                self.spare.taken_by(to);
+            }
             let open = self.dispatcher.outgoing_mut(to);
             if open.is_empty() {
                 continue;
             }
-            let batch = mem::replace(open, self.spare.take());
+            let mut batch = mem::replace(open, self.spare.take());
+            if drained {
+                self.spare.give_back(to, batch.returned_mut());
+            }
             match outbox.send(batch) {
-                Ok(()) => self.shared.wakers[to].wake_if_sleeping(),
-                Err(batch) => {
+                Ok(()) => {
+                    self.spare.handed_to(to);
+                    self.shared.wakers[to].wake_if_sleeping();
+                }
+                Err(mut batch) => {
                     // Put it back; the empty replacement goes back to the
                     // pool. The loop does not block while this is pending.
+                    // Nothing travels with it: the ring is full, so it was
+                    // not found drained.
+                    debug_assert!(batch.returned_mut().is_empty());
                     let replacement = mem::replace(self.dispatcher.outgoing_mut(to), batch);
                     self.spare.put(replacement);
                     self.backlog = true;
@@ -1704,8 +1820,11 @@ mod tests {
     }
 
     /// There is one `Worker` per thread. Replication adds a pointer to it,
-    /// one to its dispatcher and one to its shard, whether or not the
-    /// server is replicated; everything else is behind them.
+    /// one to its dispatcher and one to its shard, and to the shard a list
+    /// that stays empty, whether or not the server is replicated; everything
+    /// else is behind them. Of the rest, 256 bytes are what the engine keeps
+    /// for eviction, whatever the policy, and 56 bytes what `Spare` counts to
+    /// hand batches back.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn replication_adds_three_pointers_to_a_worker() {
@@ -1714,9 +1833,13 @@ mod tests {
             size_of::<Option<Box<replicated::Replication>>>(),
             size_of::<usize>()
         );
-        let pointers = if cfg!(feature = "replication") { 3 } else { 0 };
+        let replication = if cfg!(feature = "replication") {
+            3 * size_of::<usize>() + size_of::<Vec<usize>>()
+        } else {
+            0
+        };
         assert!(
-            size_of::<Worker>() <= 2368 + pointers * size_of::<usize>(),
+            size_of::<Worker>() <= 2456 + replication,
             "{}",
             size_of::<Worker>()
         );
@@ -1735,7 +1858,7 @@ mod tests {
 
     #[test]
     fn small_batches_are_kept_for_reuse_up_to_their_number() {
-        let mut spare = Spare::default();
+        let mut spare = Spare::new(2);
         for _ in 0..2 * MAX_SPARE_BATCHES {
             spare.put(Vec::<u8>::with_capacity(1024));
         }
@@ -1755,14 +1878,16 @@ mod tests {
     /// leave 32 MiB behind on its own.
     #[test]
     fn large_batches_are_kept_for_reuse_up_to_their_bytes() {
-        let mut spare = Spare::default();
+        let mut spare = Spare::new(2);
         for _ in 0..MAX_SPARE_BATCHES {
             spare.put(Vec::<u8>::with_capacity(512 * 1024));
         }
         assert_eq!(spare.bytes, kept_bytes(&spare));
-        assert!(spare.bytes <= MAX_SPARE_BYTES, "{} bytes", spare.bytes);
+        // The figure itself, not the constant: it is what the documentation
+        // promises for a thread.
+        assert!(spare.bytes <= 16 * 1024 * 1024, "{} bytes", spare.bytes);
         // There is use for some of them.
-        assert!(spare.kept.len() >= 4, "{} batches", spare.kept.len());
+        assert!(spare.kept.len() >= 16, "{} batches", spare.kept.len());
 
         // One more does not fit, until one is taken.
         let full = spare.kept.len();
@@ -1778,11 +1903,158 @@ mod tests {
 
     #[test]
     fn a_batch_larger_than_an_idle_buffer_is_not_kept() {
-        let mut spare = Spare::default();
+        let mut spare = Spare::new(2);
         spare.put(Vec::<u8>::with_capacity(MAX_IDLE_CAPACITY + 1));
         assert_eq!((spare.kept.len(), spare.bytes), (0, 0));
         spare.put(Vec::<u8>::with_capacity(MAX_IDLE_CAPACITY));
         assert_eq!(spare.kept.len(), 1);
+    }
+
+    /// What `spare` answers for: what it keeps and what is on its way
+    /// back.
+    fn held_bytes(spare: &Spare<Vec<u8>>) -> usize {
+        assert_eq!(spare.bytes, kept_bytes(spare));
+        assert_eq!(spare.lent_bytes, spare.lent.iter().sum::<usize>());
+        spare.bytes + spare.lent_bytes
+    }
+
+    /// A thread that is handed three batches by another for every one it
+    /// hands back, as it is by a thread that goes round three times as
+    /// often, gives the other two back with the one it hands over.
+    #[test]
+    fn batches_handed_over_beyond_those_handed_back_are_returned() {
+        const OTHER: usize = 1;
+        let mut spare = Spare::new(2);
+        for round in 0..100 {
+            for _ in 0..3 {
+                spare.handed_by(OTHER);
+                spare.put(Vec::<u8>::with_capacity(64 * 1024));
+            }
+            // The other thread took the batch of the round before.
+            assert!(spare.asks_about(OTHER), "round {round}");
+            spare.taken_by(OTHER);
+            let _handed_over = spare.take();
+            let mut returned = Vec::new();
+            spare.give_back(OTHER, &mut returned);
+            spare.handed_to(OTHER);
+            assert_eq!(returned.len(), 2, "round {round}");
+            assert!(returned.iter().all(|batch| batch.capacity() >= 64 * 1024));
+            // Nothing piles up here.
+            assert_eq!((spare.kept.len(), spare.owed[OTHER]), (0, 0));
+            assert_eq!(held_bytes(&spare), spare.lent[OTHER]);
+        }
+    }
+
+    /// Two threads that hand each other one batch at a time return
+    /// nothing, and neither looks at the other end of the ring.
+    #[test]
+    fn nothing_is_returned_between_threads_that_take_turns() {
+        let mut spare = Spare::new(2);
+        spare.put(Vec::<u8>::with_capacity(1024));
+        for _ in 0..100 {
+            spare.handed_by(1);
+            spare.put(Vec::<u8>::with_capacity(1024));
+            assert!(!spare.asks_about(1));
+            let _handed_over = spare.take();
+            spare.handed_to(1);
+            assert_eq!(spare.owed[1], 0);
+        }
+        assert_eq!(spare.kept.len(), 1);
+    }
+
+    /// The batches on their way back count towards the bound until the
+    /// other thread is seen to have taken them, and no more are sent after
+    /// them before that.
+    #[test]
+    fn batches_on_their_way_back_count_towards_the_bound() {
+        const LARGE: usize = 1024 * 1024;
+        let mut spare = Spare::new(3);
+        let full = MAX_SPARE_BYTES / LARGE;
+        for _ in 0..full {
+            spare.handed_by(1);
+            spare.put(Vec::<u8>::with_capacity(LARGE));
+        }
+        assert_eq!(held_bytes(&spare), MAX_SPARE_BYTES);
+
+        // All but the one that is handed over go back.
+        let handed_over = spare.take();
+        let mut returned = Vec::new();
+        spare.give_back(1, &mut returned);
+        spare.handed_to(1);
+        assert_eq!(returned.len(), full - 1);
+        assert_eq!(spare.kept.len(), 0);
+        assert_eq!(held_bytes(&spare), MAX_SPARE_BYTES - LARGE);
+        drop(handed_over);
+
+        // There is room for the one that was handed over, and for no more,
+        // whichever thread they come from.
+        for _ in 0..4 {
+            spare.handed_by(2);
+            spare.put(Vec::<u8>::with_capacity(LARGE));
+        }
+        assert_eq!(spare.kept.len(), 1);
+        assert_eq!(held_bytes(&spare), MAX_SPARE_BYTES);
+        // While the others are under way the first thread is still asked
+        // about, though it is owed nothing.
+        assert_eq!(spare.owed[1], 0);
+        assert!(spare.asks_about(1));
+
+        // Once it has taken them they are its own.
+        spare.taken_by(1);
+        assert!(!spare.asks_about(1));
+        assert_eq!(held_bytes(&spare), LARGE);
+        for _ in 0..2 * full {
+            spare.put(Vec::<u8>::with_capacity(LARGE));
+        }
+        assert_eq!(held_bytes(&spare), MAX_SPARE_BYTES);
+    }
+
+    /// Whatever threads hand over and take, in whatever order, what a
+    /// thread keeps and has on its way back stays within the bound.
+    #[test]
+    fn the_bound_holds_for_any_order_of_handing_over() {
+        const THREADS: usize = 4;
+        let mut spare = Spare::new(THREADS);
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below) as usize
+        };
+        let mut most = 0;
+        for _ in 0..200_000 {
+            let other = 1 + next(THREADS as u64 - 1);
+            match next(4) {
+                0 | 1 => {
+                    spare.handed_by(other);
+                    spare.put(Vec::<u8>::with_capacity(next(1200 * 1024)));
+                }
+                2 => {
+                    let drained = spare.asks_about(other) && next(2) == 0;
+                    if drained {
+                        spare.taken_by(other);
+                    }
+                    let _handed_over = spare.take();
+                    if drained {
+                        spare.give_back(other, &mut Vec::new());
+                    }
+                    spare.handed_to(other);
+                }
+                _ => {
+                    if spare.asks_about(other) {
+                        spare.taken_by(other);
+                    }
+                }
+            }
+            let held = held_bytes(&spare);
+            assert!(held <= MAX_SPARE_BYTES, "{held} bytes");
+            assert!(spare.kept.len() <= MAX_SPARE_BATCHES);
+            assert!(spare.owed.iter().all(|&owed| owed <= MAX_SPARE_BATCHES));
+            most = most.max(held);
+        }
+        // The bound was reached, not merely stayed below.
+        assert!(most > MAX_SPARE_BYTES - 1200 * 1024, "{most} bytes");
     }
 
     fn out_of_memory() -> io::Error {

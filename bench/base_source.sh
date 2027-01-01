@@ -29,9 +29,11 @@ if [ ! -f "$out/.prepared-v3" ]; then
   sed -e "s#--mount=type=cache,target=/src/target #--mount=type=cache,id=shardcoredb-base-target-$commit,target=/src/target #" \
       -e "s#&& cargo build #\&\& echo shardcoredb-base $commit \&\& cargo build #" \
     "$bench/shardcoredb.Dockerfile" > "$out/shardcoredb.Dockerfile"
-  grep -q "id=shardcoredb-base-target-$commit," "$out/shardcoredb.Dockerfile" \
-    && grep -q "echo shardcoredb-base $commit && cargo build" "$out/shardcoredb.Dockerfile" \
-    || { echo "base_source.sh: shardcoredb.Dockerfile has no cargo build step to adapt" >&2; exit 1; }
+  if ! grep -q "id=shardcoredb-base-target-$commit," "$out/shardcoredb.Dockerfile" \
+    || ! grep -q "echo shardcoredb-base $commit && cargo build" "$out/shardcoredb.Dockerfile"; then
+    echo "base_source.sh: shardcoredb.Dockerfile has no cargo build step to adapt" >&2
+    exit 1
+  fi
   touch "$out/.prepared-v3"
 fi
 echo "$commit $out"
