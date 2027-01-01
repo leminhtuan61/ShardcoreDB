@@ -1,0 +1,48 @@
+start: 2027-01-01 03:55:19
+macOS load average: { 7.71 12.48 12.90 }
+macOS swap: total = 16384.00M  used = 15095.06M  free = 1288.94M  (encrypted)
+power: Now drawing from 'AC Power'
+lid: No
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+scdb-evict-dev shardcoredb-dev Up 34 minutes (Paused)
+scdb-dtypes-dev shardcoredb-dev Up 2 hours (Paused)
+leader-stall shardcoredb-dev Up 4 hours (Paused)
+scdb-spare-dev shardcoredb-dev Up 7 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  scdb-evict-dev 219.9MiB / 7.667GiB
+  scdb-dtypes-dev 323.1MiB / 7.667GiB
+  leader-stall 529.6MiB / 7.667GiB
+  scdb-spare-dev 878.7MiB / 7.667GiB
+docker VM: memavailable_mb=6395 loadavg=2.43/6.10/8.10 pswpin=6032521 pswpout=9785473
+end: 2027-01-01 04:06:04
+macOS load average: { 15.30 16.09 14.73 }
+macOS swap: total = 16384.00M  used = 15231.50M  free = 1152.50M  (encrypted)
+power: Now drawing from 'AC Power'
+lid: No
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+scdb-evict-dev shardcoredb-dev Up 45 minutes (Paused)
+scdb-dtypes-dev shardcoredb-dev Up 3 hours (Paused)
+leader-stall shardcoredb-dev Up 4 hours (Paused)
+scdb-spare-dev shardcoredb-dev Up 7 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  scdb-evict-dev 219.8MiB / 7.667GiB
+  scdb-dtypes-dev 322.6MiB / 7.667GiB
+  leader-stall 529.4MiB / 7.667GiB
+  scdb-spare-dev 877.3MiB / 7.667GiB
+docker VM: memavailable_mb=6387 loadavg=5.67/6.60/7.44 pswpin=6032527 pswpout=9785473
+pmset -g log from 2027-01-01 03:55:27 to 2027-01-01 04:06:13: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (11 samples):
+  macOS load average (1 min): lowest 7.33, mean 15.19, highest 31.10
+  containers of other work seen running:  
+  containers of other work seen paused:  leader-stall scdb-dtypes-dev scdb-evict-dev scdb-spare-dev 
+server binaries in the images after the invocation (sha256):
+  scdb-spare-shardcoredb:local 4129bdb2cf7a520f07e21ce610f50ac5c85bfa7565d40d056f5d0b21b68d69d9
+  scdb-spare-shardcoredb-base:local 572523f955769ce568d629b3afc78f20f8ba83b86f30f325a75e2fc5cd0f3040
+  scdb-spare-shardcoredb-base2:local 35ac127675d9800b48d092d830c4810db232cc01d6c96d5d006b4620b32a64a1
+  scdb-spare-shardcoredb-base3:local f6444a00900438b0c15d2c21650c4a79d0a3891a388e7a6ce2cf479339fbc12a
+exit status: 0

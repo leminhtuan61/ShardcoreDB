@@ -11,7 +11,7 @@ make baseline
 Published results, with the raw CSV behind every number, are in
 [`bench/baselines/`](../bench/baselines/).
 
-Fourteen sets of results are published. All come from one laptop, not from real Linux hardware:
+Fifteen sets of results are published. All come from one laptop, not from real Linux hardware:
 
 | Results | Section |
 |---|---|
@@ -29,6 +29,7 @@ Fourteen sets of results are published. All come from one laptop, not from real 
 | A plain server before and after the output-buffer check of replicated nodes, with replication compiled in, and before and after the bound on spare batches | [A plain server before and after three changes, 2026-12-31](#a-plain-server-before-and-after-three-changes-2026-12-31) |
 | A plain server before and after the hard output limit is looked at after every reply | [The hard output limit looked at after every reply, 2026-12-31](#the-hard-output-limit-looked-at-after-every-reply-2026-12-31) |
 | Both of the two rows above at 4 cores again, with 5 runs per build, and the bound on spare batches with 32-byte values | [Two of these measurements repeated, 2026-12-31](#two-of-these-measurements-repeated-2026-12-31) |
+| Why the bound on spare batches cost a plain server throughput with 4096-byte values, and the repair: the old limit, 4, 8 and 16 MiB, and surplus batches handed back | [The bound on spare batches: cause and repair, 2027-01-01](#the-bound-on-spare-batches-cause-and-repair-2027-01-01) |
 | Memory per key and after deletes, against Valkey and Dragonfly | [Memory](#memory) |
 
 Earlier throughput runs (2026-12-20 to 2026-12-22, on 2 cores, with an older harness and an
@@ -2670,7 +2671,9 @@ With 4096-byte values at 1 core all four tests overlap, with spreads of 5% to 17
 spreads of 15% to 113% and of 17% to 83%, and a loss as large as the one at 4 cores would
 not show in either.
 
-Why the loss appears with large values at 4 cores was not investigated.
+Why the loss appears with large values at 4 cores was not investigated here. The cause and
+the repair are in
+[The bound on spare batches: cause and repair, 2027-01-01](#the-bound-on-spare-batches-cause-and-repair-2027-01-01).
 
 ### The hard output limit, again
 
@@ -2701,6 +2704,139 @@ hide behind it.
   A 4-core cell brings it there by itself.
 - Nothing about a replicated node, nothing beyond 4 cores, and nothing about real Linux
   hardware.
+
+## The bound on spare batches: cause and repair, 2027-01-01
+
+A thread keeps the batches it has emptied to hand them over again. #97 bounded what it
+keeps to 4 MiB, and that costs a plain server throughput with 4096-byte values at 4 cores
+([measured twice](#the-bound-on-spare-batches-again)). This section says why, and compares
+two repairs. Laptop VM figures (Apple M1 Pro, Docker Desktop, 8 vCPUs); they say nothing
+about more than 4 cores or about real Linux hardware. Every server ran without `--peers`,
+150 connections, pipeline 16, 30 s per test, builds interleaved, a fresh server per run.
+Binaries, conditions, commands and all tables are in
+[`2027-01-01-docker-desktop-spare-batches/`](../bench/baselines/2027-01-01-docker-desktop-spare-batches/README.md).
+
+The builds differ only in what a thread may keep of emptied batches:
+
+- **old**: 64 batches of up to 1 MiB and no bound in bytes, as before #97;
+- **main**: 4 MiB, `63641ef`, before the change;
+- **8 MiB** and **16 MiB**: main with only the constant raised;
+- **hand-back**: 16 MiB, and a thread gives the batches it was handed beyond those it
+  handed over back to the thread they came from. This is the change that was made.
+
+### The cause
+
+A batch keeps the size of the most it has carried, and with 4096-byte values many are of
+256 KiB to 1 MiB. A thread that goes round its loop more often than another hands it more
+batches than it gets back, so they pile up with the slower thread, which frees what it has
+no room for, while the faster one allocates new ones and grows them again. That happens
+under every limit, and under 4 MiB more often than under the old one. Each batch that is
+grown again is made of pages the kernel has to clear. Counted with an instrumented build on
+a machine in use, per 1,000 requests (medians of 5 runs of 8 s, of 2 for hand-back; the
+ranges are in the README):
+
+| 4096-byte values | old | main | 16 MiB | hand-back |
+|---|---:|---:|---:|---:|
+| get: batches freed | 7.4 | 10.0 | 11.0 | 2.9 |
+| get: MiB freed with them | 2.2 | 3.0 | 2.6 | 1.5 |
+| get: page faults of the server | 240 | 307 | 287 | 200 |
+| mixed: batches freed | 7.8 | 9.8 | 9.3 | 2.2 |
+| mixed: MiB freed with them | 2.0 | 2.8 | 2.3 | 1.1 |
+| mixed: page faults of the server | 113 | 188 | 108 | 98 |
+
+The page faults are higher on main than with the old limit in every run of `get` and
+`mixed`; the ranges of the batches freed overlap. The hand-back frees fewer batches and
+fewer MiB than main in every run. The counts do not tell main from 16 MiB for `get`, where
+the runs of 16 MiB range from 156 to 299 page faults; for that the throughput below is the
+evidence. The kernel time of the server, recorded with the
+throughput, agrees: per `get` it is 2.75 µs for old, 2.99 µs for main, 2.84 µs for 16 MiB and
+2.77 µs for the hand-back in the first invocation, and 2.87 µs for old, 3.20 µs for main,
+3.15 µs for 8 MiB and 2.87 µs for the hand-back in the third. The user time differs less and
+in no fixed order.
+
+With 32-byte values the bound in bytes is not reached by `get`, `set` and `mixed`: what is
+freed there is freed by the number of 64, batches are of under 64 KiB, and the server takes
+less than one page fault per 1,000 requests. That is why no loss was seen with them.
+
+### Throughput with 4096-byte values at 4 cores
+
+Three invocations, 250,000 keys. A ratio is the ratio of the medians over main; the
+percentages are the spreads of the build and of main. By the rule of the sections above
+(every run of one build above every run of the other, and a ratio that differs from 1 by
+more than the larger spread) **every one of these comparisons reads "overlap"**: the laptop
+was in use, and the spreads are 3% to 57%. In brackets is the number of rounds in which the
+build was above main; the runs of one round follow each other within a few minutes, so a
+busy quarter of an hour disturbs them alike.
+
+| 4096-byte values, over main | main, ops/s | old | 8 MiB | 16 MiB | hand-back |
+|---|---:|---:|---:|---:|---:|
+| first, get | 471,586 | 1.099 † (5 of 5) | | 1.085 † (5 of 5) | 1.126 † (5 of 5) |
+| first, mixed | 498,893 † | 1.101 † (5 of 5) | | 1.119 † (5 of 5) | 1.071 † (5 of 5) |
+| first, set | 515,871 | 1.052 (3 of 5) | | 1.093 (5 of 5) | 1.082 (4 of 5) |
+| second, get | 498,810 † | | 1.009 † (3 of 5) | 1.065 † (4 of 5) | |
+| second, mixed | 528,998 † | | 1.017 † (5 of 5) | 1.052 † (4 of 5) | |
+| second, set | 538,576 | | 1.043 (5 of 5) | 1.010 (2 of 5) | |
+| third, get | 447,767 | 1.083 † (6 of 6) | 1.004 † (3 of 6) | | 1.093 † (5 of 6) |
+| third, mixed | 463,439 | 1.078 † (6 of 6) | 1.055 † (4 of 6) | | 1.124 † (6 of 6) |
+
+† memtier used 70% or more of its vCPUs in at least one run of the build: client-bound.
+
+- **The loss is there again**: main is below the old limit in all 22 rounds of `get` and
+  `mixed`.
+- **The bound is the cause.** The build that differs from main only in the constant, at
+  16 MiB, is above main in every round of the first invocation and level with the old
+  limit there (0.987 for `get`, 1.016 for `mixed`, 1.039 for `set`). In the second it is
+  above main in `get` and `mixed` in every round but the first, in which the load of the
+  Mac went from 8 to 35 while that build was measured.
+- **8 MiB is not enough**: `get` stays at 1.009 and 1.004 of main.
+- **The hand-back brings the throughput back**: it is above main in 21 of 22 rounds of
+  `get` and `mixed`, and at 0.973 to 1.043 of the old limit.
+
+How large the loss of the server was stays open, as before: the faster builds are
+client-bound in `get` and `mixed`.
+
+### Why not only the constant
+
+On a plain server the constant alone would do. On a replicated node it does not: a
+connection is handed the replies that one turn of the log releases in one batch per thread,
+and these pile up on the connection's thread. The two memory tests of
+`crates/shardcoredb/tests/backpressure.rs` on a replicated node of 4 threads, 8 rounds per
+build, interleaved, on a busy machine; resident memory grew by:
+
+| MiB, lowest to highest | main | 8 MiB | 16 MiB | hand-back | allowed |
+|---|---:|---:|---:|---:|---:|
+| clients that did not read have read everything | 13 to 16 | 16 to 18 | 20 to 32 | 13 to 18 | 36 |
+| batches kept after clients read large replies | 16 to 19 | 19 to 25 | 30 to 41 | 16 to 19 | 24 |
+
+With 16 MiB alone the first test also failed in a run of the whole suite (39 MiB where 36
+were allowed). With the hand-back both hold with the bounds they had.
+
+### Memory
+
+What a thread holds of emptied batches, kept or on their way back, is at most 16 MiB and 64
+batches, so **64 MiB at most for a server of 4 threads**, where it was 16 MiB since #97 and
+256 MiB before it. It does not grow with the connections or with time. What is kept is not
+given back while the server is idle. Resident size of the plain server with 250,000 keys of
+4096 bytes, in MiB, the highest under `mixed` and 10 s after the load ended:
+
+| | old | main | 8 MiB | 16 MiB | hand-back |
+|---|---:|---:|---:|---:|---:|
+| under `mixed` | 1,181 to 1,191 | 1,123 to 1,126 | 1,146 | 1,171 | 1,154 and 1,159 |
+| 10 s after the load | 1,166 to 1,177 | 1,120 | 1,140 | 1,160 and 1,166 | 1,151 and 1,156 |
+
+So in this load the repair takes back about 30 to 36 MiB of the 46 to 57 MiB that #97 had
+saved for the whole process. (One to three rounds per build, over three sets.)
+
+### What these results do not show
+
+- The size of the loss, or of the gain, with a load generator that has room to spare.
+- **Throughput of the repair with 32-byte values: not measured.** Counted, it frees fewer
+  batches there than before (0.1 to 0.2 per 1,000 requests), and [no loss was seen from the
+  bound itself](#the-bound-on-spare-batches-again).
+- 2 cores with 4096-byte values: [two attempts](#the-bound-on-spare-batches-again) had
+  spreads of 15% to 113%, and it was not measured again.
+- Value sizes between 32 and 4096 bytes, and other pipeline depths than 16.
+- The throughput of a replicated node, anything beyond 4 cores, and real Linux hardware.
 
 ## Memory
 

@@ -1,0 +1,40 @@
+start: 2027-01-01 00:38:30
+macOS load average: { 6.18 11.87 11.88 }
+macOS swap: total = 15360.00M  used = 14791.31M  free = 568.69M  (encrypted)
+power: Now drawing from 'AC Power'
+lid: No
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+leader-stall shardcoredb-dev Up 59 minutes (Paused)
+scdb-spare-dev shardcoredb-dev Up 3 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  leader-stall 550.5MiB / 7.667GiB
+  scdb-spare-dev 601.4MiB / 7.667GiB
+docker VM: memavailable_mb=6762 loadavg=3.55/8.71/7.19 pswpin=6029177 pswpout=9775991
+end: 2027-01-01 01:16:32
+macOS load average: { 16.15 17.47 18.05 }
+macOS swap: total = 15360.00M  used = 14831.44M  free = 528.56M  (encrypted)
+power: Now drawing from 'AC Power'
+lid: No
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+leader-stall shardcoredb-dev Up 2 hours (Paused)
+scdb-spare-dev shardcoredb-dev Up 4 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  leader-stall 548.5MiB / 7.667GiB
+  scdb-spare-dev 597.8MiB / 7.667GiB
+docker VM: memavailable_mb=6780 loadavg=5.84/7.24/7.25 pswpin=6029198 pswpout=9776001
+pmset -g log from 2027-01-01 00:38:35 to 2027-01-01 01:16:37: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (38 samples):
+  macOS load average (1 min): lowest 5.16, mean 19.05, highest 29.82
+  containers of other work seen running:  
+  containers of other work seen paused:  leader-stall scdb-spare-dev 
+server binaries in the images after the invocation (sha256):
+  scdb-spare-shardcoredb:local c6b540a9279d55d3543cbacd57687c9a760288091e61acd15bb97394cf43befa
+  scdb-spare-shardcoredb-base:local 572523f955769ce568d629b3afc78f20f8ba83b86f30f325a75e2fc5cd0f3040
+  scdb-spare-shardcoredb-base2:local 35ac127675d9800b48d092d830c4810db232cc01d6c96d5d006b4620b32a64a1
+  scdb-spare-shardcoredb-base3:local cd392429f1a12fe3271fc71d5ca7b23bc260d4742adb6edfc8f12d4845bf4d89
+exit status: 0
