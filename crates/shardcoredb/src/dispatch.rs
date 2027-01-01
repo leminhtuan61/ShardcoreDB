@@ -571,6 +571,10 @@ const CROSS_SHARD: &str = "CROSSSLOT Keys in request don't hash to the same shar
 const NO_MEMBERS: &str = "ERR MEMBER is about the members of a cluster, and this server is not a \
      node of one: it runs without replication";
 
+/// A thread does not keep a buffer larger than this for the values it reads
+/// for an `MGET`.
+const MAX_IDLE_ELEMENTS: usize = 1024 * 1024;
+
 /// The reply to a `BGSAVE` that has started a snapshot.
 const SAVE_STARTED: &str = "Background saving started";
 
@@ -979,7 +983,8 @@ pub struct Dispatcher<S> {
     atomic: bool,
     /// Not 0 while this thread coordinates an ordered command or its
     /// shard has a reservation: the one thing every other command tests.
-    /// Always 0 if `atomic` is not set.
+    /// Without `atomic` a transaction that looks at all shards (with a
+    /// `DBSIZE`, for example) is the one thing that makes it so.
     busy: usize,
     /// The commands ordered across shards; see the child module `ordered`.
     ordered: Box<Ordered>,
@@ -1596,6 +1601,8 @@ impl<S: ServerStore> Dispatcher<S> {
         // all be open at the same time.
         // The keys of this shard, and how many of them count.
         let (mut local, mut found) = (0u32, 0u32);
+        // The bytes of the values of this shard, for an `MGET`.
+        let mut kept = 0;
         // The keys of this shard that are copied out, if the command writes.
         let mut copied: Vec<(u64, &[u8])> = Vec::new();
         self.element.clear();
@@ -1633,8 +1640,11 @@ impl<S: ServerStore> Dispatcher<S> {
                 match multi {
                     Multi::Mget => {
                         let start = Elements::begin(&mut self.element, position as u32);
-                        self.engine.mget_element(key, &mut self.element);
-                        Elements::end(&mut self.element, start);
+                        // See `Elements`.
+                        if kept <= self.engine.limit() {
+                            self.engine.mget_element(key, &mut self.element);
+                        }
+                        kept += Elements::end(&mut self.element, start);
                     }
                     Multi::Del => found += u32::from(self.engine.del_key(key)),
                     Multi::Exists => found += u32::from(self.engine.exists_key(key)),
@@ -1707,14 +1717,19 @@ impl<S: ServerStore> Dispatcher<S> {
             };
             queue.complete(slot, body);
         }
+        if self.element.capacity() > MAX_IDLE_ELEMENTS {
+            self.element = Vec::new();
+        }
     }
 
     /// Executes the keys of one shard of a multi-key command, listed in
-    /// `keys`, and appends the result to `out`.
+    /// `keys`, and appends the result to `out`. `kept` bytes of values are
+    /// in the reply already that an `MGET` is part of; see [`Elements`].
     fn execute_keys(
         engine: &mut Engine<S>,
         multi: Multi,
         keys: &[u8],
+        mut kept: usize,
         out: &mut Vec<u8>,
     ) -> Outcome {
         let mut keys = KeyList { rest: keys };
@@ -1732,8 +1747,10 @@ impl<S: ServerStore> Dispatcher<S> {
                     let position = keys.u32();
                     let key = keys.bytes();
                     let element = Elements::begin(out, position);
-                    engine.mget_element(key, out);
-                    Elements::end(out, element);
+                    if kept <= engine.limit() {
+                        engine.mget_element(key, out);
+                    }
+                    kept += Elements::end(out, element);
                 }
                 Multi::Del => found += u32::from(engine.del_key(keys.bytes())),
                 Multi::Exists => found += u32::from(engine.exists_key(keys.bytes())),
@@ -1776,10 +1793,11 @@ impl<S: ServerStore> Dispatcher<S> {
         let args = request.len();
         // These look at all shards and name no key that would keep them in
         // order with the other commands of the connection: they wait for
-        // the replies to those before them. Without ordered commands that
-        // is not needed, since everything sent before them has then been
-        // carried out when they reach a shard.
-        if self.atomic
+        // the replies to those before them. What was sent before them can
+        // still be waiting for a held key when they reach a shard, also on
+        // a server that splits commands on several keys: a transaction that
+        // looks at all shards holds its keys there too.
+        if self.can_hold_keys()
             && queue.outstanding() > 0
             && matches!(
                 command,
@@ -1821,6 +1839,16 @@ impl<S: ServerStore> Dispatcher<S> {
         }
     }
 
+    /// Whether a shard can hold keys for a command that is ordered across
+    /// shards, so that other commands wait for them: everywhere but on a
+    /// replicated server, which has no such commands and no transactions.
+    fn can_hold_keys(&self) -> bool {
+        #[cfg(feature = "replication")]
+        return self.replicated.is_none();
+        #[cfg(not(feature = "replication"))]
+        true
+    }
+
     /// `DBSIZE` and `INFO`: asks every shard for its figures; `reply` turns
     /// their sum into the reply. Like a multi-key command, this is not one
     /// instant across shards: each shard answers when the question reaches
@@ -1843,7 +1871,7 @@ impl<S: ServerStore> Dispatcher<S> {
                 self.release_all(&mut |ticket, body| queue.complete(ticket.slot, body));
             }
         }
-        if self.atomic {
+        if self.can_hold_keys() {
             // A shard may have to wait for a write another client has the
             // reply to, and must not count what this connection sends next.
             queue.wait_for_replies(false);
@@ -2195,6 +2223,7 @@ impl<S: ServerStore> Dispatcher<S> {
                 &mut self.engine,
                 multi,
                 bytes,
+                0,
                 &mut self.outgoing[from].data,
             );
             self.outgoing[from].replies.push(Reply { ticket, outcome });
@@ -2203,7 +2232,7 @@ impl<S: ServerStore> Dispatcher<S> {
         // The part of this shard waits for the copies.
         let mut out = std::mem::take(&mut self.held_reply);
         out.clear();
-        let body = match Self::execute_keys(&mut self.engine, multi, bytes, &mut out) {
+        let body = match Self::execute_keys(&mut self.engine, multi, bytes, 0, &mut out) {
             Outcome::Count { found, keys } => HeldBody::Count { found, keys },
             Outcome::Status { error, keys } => HeldBody::Status {
                 error: out[error].to_vec(),
@@ -2912,10 +2941,17 @@ mod tests {
     /// and those after it wait for its own.
     #[test]
     fn dbsize_keeps_its_place_in_a_pipeline() {
+        for multi_key in [MultiKey::Atomic, MultiKey::Split] {
+            dbsize_keeps_its_place(multi_key);
+        }
+    }
+
+    fn dbsize_keeps_its_place(multi_key: MultiKey) {
         let keys = keys_by_shard(2);
         let mut d: Vec<_> = (0..2)
             .map(|id| Dispatcher::new(id, 2, HashMapStore::new()))
             .collect();
+        d.iter_mut().for_each(|d| d.set_multi_key(multi_key));
         let mut queue = ReplyQueue::new();
         let [a, b] = [&keys[0][0], &keys[1][0]].map(|key| key.as_bytes());
         dispatch(&mut d[0], &mut queue, &[b"MSET", a, b"1", b, b"2"]);
@@ -2932,14 +2968,108 @@ mod tests {
         hand_around(&mut d, &mut queue);
         assert_eq!(ready(&mut queue), ":2\r\n");
         assert!(!queue.waits_for_replies());
+    }
 
-        // A server that splits commands sends everything on at once.
-        let mut d = [split(0, 2), split(1, 2)];
-        dispatch(&mut d[0], &mut queue, &[b"MSET", a, b"1", b, b"2"]);
-        dispatch(&mut d[0], &mut queue, &[b"DBSIZE"]);
-        assert!(!queue.waits_for_replies() && !queue.take_again());
-        hand_around(&mut d, &mut queue);
-        assert_eq!(ready(&mut queue), "+OK\r\n:2\r\n");
+    /// Also on a server that splits commands on several keys, a transaction
+    /// that looks at all shards holds its keys. A `SET` can wait for it
+    /// there, and the `DBSIZE`, `INFO`, `BGSAVE` or `SAVE` sent behind it
+    /// has to wait as well.
+    #[test]
+    fn dbsize_comes_after_a_write_that_waits_for_a_transaction() {
+        for multi_key in [MultiKey::Atomic, MultiKey::Split] {
+            let keys = keys_by_shard(3);
+            let b = keys[1][0].as_bytes();
+            let state = Arc::new(ServerState::new(0, true, None));
+            let mut d: Vec<_> = (0..3)
+                .map(|id| Dispatcher::with_state(id, 3, HashMapStore::new(), Arc::clone(&state)))
+                .collect();
+            d.iter_mut().for_each(|d| d.set_multi_key(multi_key));
+            let (mut queue, mut other) = (ReplyQueue::new(), ReplyQueue::new());
+            let [d0, d1, d2] = &mut d[..] else {
+                unreachable!()
+            };
+            for command in [&[b"MULTI" as &[u8]][..], &[b"GET", b], &[b"DBSIZE"]] {
+                dispatch(d2, &mut other, command);
+            }
+            dispatch(d2, &mut other, &[b"EXEC"]);
+            // The key is held, and the transaction is not decided.
+            hand_over(d2, d1, &mut other);
+            dispatch(d0, &mut queue, &[b"SET", b, b"v"]);
+            hand_over(d0, d1, &mut queue);
+            assert!(d1.outgoing_mut(0).is_empty(), "the write waits");
+            for command in [&b"DBSIZE"[..], b"INFO", b"BGSAVE", b"SAVE"] {
+                dispatch(d0, &mut queue, &[command]);
+                assert!(queue.take_again(), "{multi_key:?}");
+                assert_eq!(queue.outstanding(), 1);
+            }
+            assert!(!state.saving());
+
+            // What hands a batch to another thread delivers for one queue.
+            hand_over(d1, d2, &mut other);
+            hand_over(d2, d1, &mut other);
+            hand_over(d2, d0, &mut other);
+            hand_over(d0, d2, &mut other);
+            hand_over(d1, d2, &mut other);
+            // The write has run before its `DBSIZE` got there.
+            assert!(ready(&mut other).ends_with("*2\r\n$-1\r\n:1\r\n"));
+            hand_over(d1, d0, &mut queue);
+            assert_eq!(ready(&mut queue), "+OK\r\n");
+            dispatch(d0, &mut queue, &[b"DBSIZE"]);
+            assert!(!queue.take_again());
+            hand_around(&mut d, &mut queue);
+            assert_eq!(ready(&mut queue), ":1\r\n");
+        }
+    }
+
+    /// Of an `MGET` whose reply is longer than a connection may hold, each
+    /// shard keeps the limit and one value more, wherever the keys are, and
+    /// so much that the connection is closed.
+    #[test]
+    fn an_mget_keeps_no_more_than_the_limit() {
+        const LIMIT: usize = 10_000;
+        const VALUE: usize = 1_000;
+        let keys = keys_by_shard(3);
+        let value = vec![b'v'; VALUE];
+        for multi_key in [MultiKey::Atomic, MultiKey::Split] {
+            for shards in [1, 3] {
+                // Of this thread, of another one, and of all.
+                for of in [&[0][..], &[1], &[0, 1, 2]] {
+                    let mut d: Vec<_> = (0..shards)
+                        .map(|id| Dispatcher::new(id, shards, HashMapStore::new()))
+                        .collect();
+                    for d in &mut d {
+                        d.set_multi_key(multi_key);
+                        d.set_reply_limit(LIMIT);
+                    }
+                    let mut queue = ReplyQueue::new();
+                    let keys: Vec<&[u8]> = of.iter().map(|&at| keys[at][0].as_bytes()).collect();
+                    for key in &keys {
+                        dispatch(&mut d[0], &mut queue, &[b"SET", key, &value]);
+                    }
+                    hand_around(&mut d, &mut queue);
+                    ready(&mut queue);
+                    for (rounds, fits) in [(9, true), (200, false)] {
+                        let mut mget: Vec<&[u8]> = vec![b"MGET"];
+                        mget.extend(keys.iter().cycle().take(rounds * keys.len().min(shards)));
+                        let asked = mget.len() - 1;
+                        dispatch(&mut d[0], &mut queue, &mget);
+                        hand_around(&mut d, &mut queue);
+                        assert_eq!(queue.outstanding(), 0);
+                        let reply = ready(&mut queue);
+                        let context = format!("{multi_key:?}, {shards} shards, {of:?}");
+                        if fits {
+                            let whole = "*".len() + 4 + asked * (VALUE + 9);
+                            assert!(reply.len().abs_diff(whole) < 4, "{context}");
+                            continue;
+                        }
+                        let parts = keys.len().min(shards);
+                        assert!(reply.len() > LIMIT, "{context}");
+                        let most = parts * (LIMIT + VALUE + 9) + 6;
+                        assert!(reply.len() <= most, "{context}: {}", reply.len());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -3066,6 +3196,24 @@ mod tests {
         );
     }
 
+    /// The next request of a pipeline on thread 0 of two, which is taken when
+    /// the connection takes requests.
+    fn in_pipeline(
+        d0: &mut Dispatcher<HashMapStore>,
+        d1: &mut Dispatcher<HashMapStore>,
+        queue: &mut ReplyQueue,
+        argv: &[&[u8]],
+    ) {
+        while queue.waits_for_replies() {
+            hand_over(d0, d1, queue);
+            hand_over(d1, d0, queue);
+        }
+        dispatch(d0, queue, argv);
+        if queue.take_again() {
+            in_pipeline(d0, d1, queue, argv);
+        }
+    }
+
     #[test]
     fn dbsize_adds_up_the_shards_in_the_order_of_the_pipeline() {
         let keys = keys_by_shard(2);
@@ -3074,18 +3222,19 @@ mod tests {
         let mut queue = ReplyQueue::new();
 
         dispatch(&mut d0, &mut queue, &[b"DBSIZE"]);
-        dispatch(&mut d0, &mut queue, &[b"SET", keys[1][0].as_bytes(), b"v"]);
-        dispatch(&mut d0, &mut queue, &[b"SET", keys[0][0].as_bytes(), b"v"]);
-        dispatch(&mut d0, &mut queue, &[b"SET", keys[0][1].as_bytes(), b"v"]);
-        dispatch(&mut d0, &mut queue, &[b"DBSIZE"]);
-        dispatch(&mut d0, &mut queue, &[b"SET", keys[1][1].as_bytes(), b"v"]);
-        dispatch(&mut d0, &mut queue, &[b"dbsize"]);
-        dispatch(&mut d0, &mut queue, &[b"DBSIZE", b"now"]);
         // Nothing is answered before the other shard has been asked.
         assert_eq!(ready(&mut queue), "");
-
-        hand_over(&mut d0, &mut d1, &mut queue);
-        hand_over(&mut d1, &mut d0, &mut queue);
+        for command in [
+            &[b"SET", keys[1][0].as_bytes(), b"v"][..],
+            &[b"SET", keys[0][0].as_bytes(), b"v"],
+            &[b"SET", keys[0][1].as_bytes(), b"v"],
+            &[b"DBSIZE"],
+            &[b"SET", keys[1][1].as_bytes(), b"v"],
+            &[b"dbsize"],
+            &[b"DBSIZE", b"now"],
+        ] {
+            in_pipeline(&mut d0, &mut d1, &mut queue, command);
+        }
         assert_eq!(
             ready(&mut queue),
             ":0\r\n+OK\r\n+OK\r\n+OK\r\n:3\r\n+OK\r\n:4\r\n\
@@ -3114,8 +3263,8 @@ mod tests {
             &[b"SET", keys[1][0].as_bytes(), b"v", b"EX", b"1000"],
         );
         dispatch(&mut d0, &mut queue, &[b"SET", keys[1][1].as_bytes(), b"v"]);
-        dispatch(&mut d0, &mut queue, &[b"INFO"]);
-        dispatch(&mut d0, &mut queue, &[b"INFO", b"keyspace"]);
+        in_pipeline(&mut d0, &mut d1, &mut queue, &[b"INFO"]);
+        in_pipeline(&mut d0, &mut d1, &mut queue, &[b"INFO", b"keyspace"]);
         hand_over(&mut d0, &mut d1, &mut queue);
         hand_over(&mut d1, &mut d0, &mut queue);
 
@@ -3172,9 +3321,7 @@ mod tests {
     #[test]
     fn a_snapshot_is_started_in_order_and_ends_when_every_shard_has_reported() {
         let keys = keys_by_shard(2);
-        // Not a server that orders commands: there a `BGSAVE` waits for the
-        // replies before it, and this looks at what is sent without a wait.
-        let state = Arc::new(ServerState::new(0, true, None).with_multi_key(MultiKey::Split));
+        let state = Arc::new(ServerState::new(0, true, None));
         let mut d0 = Dispatcher::with_state(0, 2, HashMapStore::new(), state.clone());
         let mut d1 = Dispatcher::with_state(1, 2, HashMapStore::new(), state.clone());
         let mut queue = ReplyQueue::new();
@@ -3185,19 +3332,20 @@ mod tests {
             &mut queue,
             &[b"SET", keys[1][0].as_bytes(), b"before"],
         );
-        dispatch(&mut d0, &mut queue, &[b"BGSAVE"]);
+        in_pipeline(&mut d0, &mut d1, &mut queue, &[b"BGSAVE"]);
         dispatch(
             &mut d0,
             &mut queue,
             &[b"SET", keys[1][1].as_bytes(), b"after"],
         );
         assert!(state.saving());
-        // The request to start is between the two writes.
+        // The first write has been answered, and the second is sent behind
+        // the request to start.
         let kinds: Vec<OpKind> = d0.outgoing_mut(1).ops.iter().map(|op| op.kind).collect();
-        assert_eq!(kinds, [OpKind::Command, OpKind::Snapshot, OpKind::Command]);
+        assert_eq!(kinds, [OpKind::Snapshot, OpKind::Command]);
 
         // A second one is refused, from any thread, waiting or not.
-        dispatch(&mut d0, &mut queue, &[b"BGSAVE"]);
+        in_pipeline(&mut d0, &mut d1, &mut queue, &[b"BGSAVE"]);
         dispatch(&mut d1, &mut other, &[b"BGSAVE", b"SCHEDULE"]);
         dispatch(&mut d1, &mut other, &[b"SAVE"]);
         let busy = "-ERR Background save already in progress\r\n";
