@@ -25,8 +25,13 @@
 //! | Bit 1 | Bit 2 | The value is |
 //! |---|---|---|
 //! | 0 | 0 | all fields of the hash with their values, or all members of the set |
-//! | 1 | 0 | the number of fields or members and the sum of their encoded sizes (none counted for more than the size the writer's chunks aim at), two `u64`, LE; they follow in parts |
-//! | 0 | 1 | a *part*: some of the fields or members of the key, which has a record of the kind before earlier in the stream |
+//! | 1 | 0 | the number of fields or members and the number of parts they follow in, two `u64`, LE, and the 16 bytes the hash of the fields is keyed with |
+//! | 0 | 1 | a *part*: its number, from 0, a `u32`, LE, and those of the fields or members of the key that belong to it. The key has a record of the kind before earlier in the stream |
+//!
+//! A part is a chunk of the engine, and is there even if it is empty. Which
+//! part a field belongs to follows from its hash, SipHash-1-3 of its
+//! encoding, and the number of parts (see `collection::table::chunk_of`). The
+//! parts of a key come in any order, and each once.
 //!
 //! They are encoded as in the engine (see the source of
 //! `collection::element`): a tag byte, then the bytes.
@@ -46,7 +51,7 @@
 //! assert_eq!(records[1], Record { key: b"other", value: b"", deadline_ms: None });
 //! ```
 
-use crate::collection::{Kind, is_well_formed};
+use crate::collection::{FIELD_KEY_LEN, Kind, is_well_formed};
 use crate::{MAX_KEY_LEN, MAX_VALUE_LEN};
 
 const FLAG_DEADLINE: u8 = 1 << 0;
@@ -68,7 +73,9 @@ fn type_of(kind: Kind) -> u8 {
 const FIXED_LEN: usize = 9;
 const DEADLINE_LEN: usize = 8;
 /// Bytes of the value of the record of a key whose entries come in parts.
-const SPLIT_LEN: usize = 16;
+const SPLIT_LEN: usize = 16 + FIELD_KEY_LEN;
+/// Bytes of the value of a part before the entries.
+const PART_LEN: usize = 4;
 
 /// One key of a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,10 +127,10 @@ pub enum Entry<'a> {
         key: &'a [u8],
         /// How many entries it has.
         entries: u64,
-        /// The sum of their encoded sizes, none counted for more than the
-        /// size the chunks of the writer aim at. The reader takes it as a
-        /// hint for how many chunks to begin with, nothing else.
-        load: u64,
+        /// How many parts they come in.
+        parts: u64,
+        /// What the hash is keyed with that says which part a field is in.
+        field_key: [u8; FIELD_KEY_LEN],
         /// See [`Record::deadline_ms`].
         deadline_ms: Option<u64>,
     },
@@ -133,6 +140,8 @@ pub enum Entry<'a> {
         kind: Kind,
         /// The key.
         key: &'a [u8],
+        /// Which part it is, from 0.
+        number: u32,
         /// The entries, encoded.
         elements: &'a [u8],
     },
@@ -166,7 +175,8 @@ impl<'a> Entry<'a> {
     pub fn encoded_len(&self) -> usize {
         let value_len = match self {
             Self::String(record) => record.value.len(),
-            Self::Packed { elements, .. } | Self::Part { elements, .. } => elements.len(),
+            Self::Packed { elements, .. } => elements.len(),
+            Self::Part { elements, .. } => PART_LEN + elements.len(),
             Self::Split { .. } => SPLIT_LEN,
         };
         record_len(self.key().len(), value_len, self.deadline_ms().is_some())
@@ -241,14 +251,23 @@ pub fn encode_record(out: &mut Vec<u8>, key: &[u8], value: &[u8], deadline_ms: O
 
 /// Appends a record that is not a string. Unlike that of a string, its
 /// value may be longer than [`MAX_VALUE_LEN`]: it can be several strings.
-fn encode_typed(out: &mut Vec<u8>, flags: u8, key: &[u8], value: &[u8], deadline_ms: Option<u64>) {
+/// It is `head` and then `rest`.
+fn encode_typed(
+    out: &mut Vec<u8>,
+    flags: u8,
+    key: &[u8],
+    (head, rest): (&[u8], &[u8]),
+    deadline_ms: Option<u64>,
+) {
     let start = out.len();
-    let value_len = u32::try_from(value.len()).expect("the elements of an item are too long");
-    out.reserve(record_len(key.len(), value.len(), deadline_ms.is_some()));
+    let len = head.len() + rest.len();
+    let value_len = u32::try_from(len).expect("the elements of an item are too long");
+    out.reserve(record_len(key.len(), len, deadline_ms.is_some()));
     encode_record(out, key, &[], deadline_ms);
     out[start] |= flags;
     out[start + 5..start + 9].copy_from_slice(&value_len.to_le_bytes());
-    out.extend_from_slice(value);
+    out.extend_from_slice(head);
+    out.extend_from_slice(rest);
 }
 
 /// Appends the record of a key that holds a hash or a set of these encoded
@@ -260,7 +279,7 @@ pub(crate) fn encode_packed(
     elements: &[u8],
     deadline_ms: Option<u64>,
 ) {
-    encode_typed(out, type_of(kind), key, elements, deadline_ms);
+    encode_typed(out, type_of(kind), key, (&[], elements), deadline_ms);
 }
 
 /// Appends the record of a key that holds a hash or a set whose entries come
@@ -269,19 +288,29 @@ pub(crate) fn encode_split(
     out: &mut Vec<u8>,
     kind: Kind,
     key: &[u8],
-    entries: u64,
-    load: u64,
+    (entries, parts): (u64, u64),
+    field_key: [u8; FIELD_KEY_LEN],
     deadline_ms: Option<u64>,
 ) {
-    let mut value = [0; SPLIT_LEN];
-    value[..8].copy_from_slice(&entries.to_le_bytes());
-    value[8..].copy_from_slice(&load.to_le_bytes());
-    encode_typed(out, type_of(kind) | FLAG_SPLIT, key, &value, deadline_ms);
+    let mut numbers = [0; 16];
+    numbers[..8].copy_from_slice(&entries.to_le_bytes());
+    numbers[8..].copy_from_slice(&parts.to_le_bytes());
+    let value = (&numbers[..], &field_key[..]);
+    encode_typed(out, type_of(kind) | FLAG_SPLIT, key, value, deadline_ms);
 }
 
-/// Appends some of the entries of the hash or set `key` holds.
-pub(crate) fn encode_part(out: &mut Vec<u8>, kind: Kind, key: &[u8], elements: &[u8]) {
-    encode_typed(out, type_of(kind) | FLAG_PART, key, elements, None);
+/// Appends a part of the hash or set `key` holds: chunk `number` with its
+/// entries.
+pub(crate) fn encode_part(
+    out: &mut Vec<u8>,
+    kind: Kind,
+    key: &[u8],
+    number: usize,
+    elements: &[u8],
+) {
+    let number = u32::try_from(number).expect("the numbers of chunks have 32 bits");
+    let value = (&number.to_le_bytes()[..], elements);
+    encode_typed(out, type_of(kind) | FLAG_PART, key, value, None);
 }
 
 /// Reads the records of `stream`, which must consist of whole records and
@@ -362,29 +391,40 @@ impl<'a> Records<'a> {
                 deadline_ms,
             }),
             (Some(kind), FLAG_SPLIT) => {
-                let numbers: &[u8; SPLIT_LEN] =
+                let value: &[u8; SPLIT_LEN] =
                     value.try_into().map_err(|_| RecordError::BadElements)?;
-                let [entries, load] = [0, 8].map(|at| {
+                let [entries, parts] = [0, 8].map(|at| {
                     let mut bytes = [0; 8];
-                    bytes.copy_from_slice(&numbers[at..at + 8]);
+                    bytes.copy_from_slice(&value[at..at + 8]);
                     u64::from_le_bytes(bytes)
                 });
+                let mut field_key = [0; FIELD_KEY_LEN];
+                field_key.copy_from_slice(&value[16..]);
                 Entry::Split {
                     kind,
                     key,
                     entries,
-                    load,
+                    parts,
+                    field_key,
                     deadline_ms,
                 }
             }
+            (Some(kind), FLAG_PART) => {
+                let (number, elements) = value
+                    .split_first_chunk::<PART_LEN>()
+                    .filter(|(_, elements)| is_well_formed(elements, kind))
+                    .ok_or(RecordError::BadElements)?;
+                Entry::Part {
+                    kind,
+                    key,
+                    number: u32::from_le_bytes(*number),
+                    elements,
+                }
+            }
+            (Some(_), _) if value.is_empty() => return Err(RecordError::BadElements),
             (Some(kind), _) if !is_well_formed(value, kind) => {
                 return Err(RecordError::BadElements);
             }
-            (Some(kind), FLAG_PART) => Entry::Part {
-                kind,
-                key,
-                elements: value,
-            },
             (Some(kind), _) => Entry::Packed {
                 kind,
                 key,
@@ -556,15 +596,24 @@ mod tests {
             record_len(1, elements.len(), true),
             "the length is the one of a string"
         );
-        encode_packed(&mut stream, Kind::Hash, b"", b"", None);
-        encode_split(&mut stream, Kind::Hash, b"big", 70, 1 << 40, Some(5));
-        encode_split(&mut stream, Kind::Hash, b"big2", 70, 1, None);
-        encode_part(&mut stream, Kind::Hash, b"big", elements);
+        encode_packed(&mut stream, Kind::Hash, b"", elements, None);
+        let field_key = *b"0123456789abcdef";
+        encode_split(
+            &mut stream,
+            Kind::Hash,
+            b"big",
+            (70, 1 << 40),
+            field_key,
+            Some(5),
+        );
+        encode_split(&mut stream, Kind::Hash, b"big2", (70, 1), [0; 16], None);
+        encode_part(&mut stream, Kind::Hash, b"big", 1 << 31, elements);
         // A set may have an odd number of elements.
         let members = b"\x01f\x02vv\x00";
         encode_packed(&mut stream, Kind::Set, b"m", members, Some(4));
-        encode_split(&mut stream, Kind::Set, b"many", 90, 2, None);
-        encode_part(&mut stream, Kind::Set, b"many", members);
+        encode_split(&mut stream, Kind::Set, b"many", (90, 2), field_key, None);
+        encode_part(&mut stream, Kind::Set, b"many", 1, members);
+        encode_part(&mut stream, Kind::Set, b"many", 0, b"");
         let read: Vec<_> = entries(&stream).map(Result::unwrap).collect();
         assert_eq!(
             read,
@@ -583,26 +632,29 @@ mod tests {
                 Entry::Packed {
                     kind: Kind::Hash,
                     key: b"",
-                    elements: b"",
+                    elements,
                     deadline_ms: None
                 },
                 Entry::Split {
                     kind: Kind::Hash,
                     key: b"big",
                     entries: 70,
-                    load: 1 << 40,
+                    parts: 1 << 40,
+                    field_key,
                     deadline_ms: Some(5)
                 },
                 Entry::Split {
                     kind: Kind::Hash,
                     key: b"big2",
                     entries: 70,
-                    load: 1,
+                    parts: 1,
+                    field_key: [0; 16],
                     deadline_ms: None
                 },
                 Entry::Part {
                     kind: Kind::Hash,
                     key: b"big",
+                    number: 1 << 31,
                     elements
                 },
                 Entry::Packed {
@@ -615,13 +667,21 @@ mod tests {
                     kind: Kind::Set,
                     key: b"many",
                     entries: 90,
-                    load: 2,
+                    parts: 2,
+                    field_key,
                     deadline_ms: None
                 },
                 Entry::Part {
                     kind: Kind::Set,
                     key: b"many",
+                    number: 1,
                     elements: members
+                },
+                Entry::Part {
+                    kind: Kind::Set,
+                    key: b"many",
+                    number: 0,
+                    elements: b""
                 },
             ]
         );
@@ -661,6 +721,16 @@ mod tests {
         encode_packed(&mut odd, Kind::Hash, b"h", members, None);
         let error = Some(Err(RecordError::BadElements));
         assert_eq!(entries(&odd).next(), error);
+        // No elements, and a part without its number.
+        let mut empty = Vec::new();
+        encode_packed(&mut empty, Kind::Hash, b"h", b"", None);
+        assert_eq!(entries(&empty).next(), error);
+        let mut part = Vec::new();
+        encode_part(&mut part, Kind::Set, b"", 0, b"");
+        assert!(entries(&part).next().unwrap().is_ok());
+        part[5] -= 1;
+        part.pop();
+        assert_eq!(entries(&part).next(), error);
         // Elements that do not add up.
         let mut damaged = stream[first..second].to_vec();
         let at = damaged.len() - elements.len();

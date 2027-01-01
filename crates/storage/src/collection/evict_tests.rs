@@ -266,7 +266,7 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
                 for entry in snapshot::entries(&stream) {
                     loaded.load(entry.unwrap(), began).unwrap();
                 }
-                loaded.load_end(began).unwrap();
+                loaded.load_end().unwrap();
                 assert_holds(&mut loaded, &expected, began, &context);
                 seen.snapshots += 1;
             }
@@ -574,7 +574,7 @@ fn a_snapshot_that_does_not_fit_keeps_its_hashes() {
     for entry in snapshot::entries(&stream) {
         loaded.load(entry.unwrap(), 0).unwrap();
     }
-    loaded.load_end(0).unwrap();
+    loaded.load_end().unwrap();
     loaded.check_invariants();
     let evicted = loaded.eviction_stats().evicted_keys;
     assert!(evicted > 0 && evicted < 3_000, "{evicted}");
@@ -586,6 +586,6 @@ fn a_snapshot_that_does_not_fit_keeps_its_hashes() {
     let mut small = engine(20, SMALL, EvictionPolicy::AllKeysClock);
     let result = snapshot::entries(&stream)
         .try_for_each(|entry| small.load(entry.unwrap(), 0))
-        .and_then(|()| small.load_end(0));
+        .and_then(|()| small.load_end());
     assert_eq!(result, Err(StoreError::OutOfMemory.into()));
 }
