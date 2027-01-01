@@ -62,8 +62,19 @@ fn set(
 }
 
 /// Takes the strings that were evicted out of `model` and checks that
-/// nothing else is gone.
-fn follow(engine: &mut Engine, model: &mut HashMapStore, now: u64, context: &str) {
+/// nothing else is gone. `evicted` is how many there were the last time.
+fn follow(
+    engine: &mut Engine,
+    model: &mut HashMapStore,
+    now: u64,
+    evicted: &mut u64,
+    context: &str,
+) {
+    let before = std::mem::replace(evicted, engine.eviction_stats().evicted_keys);
+    if cfg!(miri) && *evicted == before {
+        // To look for every key after every operation takes too long there.
+        return;
+    }
     for (key, (value, deadline)) in model.contents(now) {
         if engine.key_type(&key, now).is_some() {
             continue;
@@ -117,11 +128,18 @@ struct Seen {
 /// between.
 fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
     let mut rng = Rng(seed);
-    let mut engine = engine(10 + (seed % 3) as usize * 6, SMALL, policy);
+    // The few operations under Miri have to fill a small one.
+    let segments = if cfg!(miri) {
+        5
+    } else {
+        10 + (seed % 3) as usize * 6
+    };
+    let mut engine = engine(segments, SMALL, policy);
     let mut model = HashMapStore::new();
     let mut now = 1_000;
     let mut taking: Option<(Contents, u64, Vec<u8>)> = None;
-    for op in 0..if cfg!(miri) { 300 } else { 4_000 } {
+    let mut evicted = 0;
+    for op in 0..if cfg!(miri) { 200 } else { 4_000 } {
         let context = format!("{policy:?}, seed {seed}, op {op}");
         let hash = format!("hash:{}", rng.below(8)).into_bytes();
         let string = format!("string:{}", rng.below(400)).into_bytes();
@@ -140,7 +158,7 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
                     SetOptions::new()
                 };
                 let answer = set(&mut engine, key, &value, options, now);
-                follow(&mut engine, &mut model, now, &context);
+                follow(&mut engine, &mut model, now, &mut evicted, &context);
                 if answer.is_ok() {
                     model.set(key, &value, options, now).unwrap();
                 } else {
@@ -165,7 +183,7 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
                 let (answer, _) = write(&mut engine, now, |engine| {
                     engine.hash_set(&hash, &pairs, false, now)
                 });
-                follow(&mut engine, &mut model, now, &context);
+                follow(&mut engine, &mut model, now, &mut evicted, &context);
                 if answer == Err(StoreError::OutOfMemory.into()) {
                     seen.refused += 1;
                 } else {
@@ -189,7 +207,7 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
                 } else {
                     let (answer, _) =
                         write(&mut engine, now, |engine| engine.set_add(&set, &names, now));
-                    follow(&mut engine, &mut model, now, &context);
+                    follow(&mut engine, &mut model, now, &mut evicted, &context);
                     if answer == Err(StoreError::OutOfMemory.into()) {
                         seen.refused += 1;
                     } else {
@@ -219,7 +237,7 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
                 let (answer, _) = write(&mut engine, now, |engine| {
                     Ok(engine.set_expiry(key, expiry, now)?)
                 });
-                follow(&mut engine, &mut model, now, &context);
+                follow(&mut engine, &mut model, now, &mut evicted, &context);
                 match answer {
                     Ok(found) => assert_eq!(Ok(found), model.set_expiry(key, expiry, now)),
                     Err(_) => seen.refused += 1,
@@ -231,7 +249,7 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
             }
             _ => {
                 engine.clean(1 + rng.below(6_000) as usize, now);
-                follow(&mut engine, &mut model, now, &context);
+                follow(&mut engine, &mut model, now, &mut evicted, &context);
             }
         }
         // A snapshot holds what there was, evicted since or not.
@@ -251,7 +269,7 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
                 assert_holds(&mut loaded, &expected, began, &context);
                 seen.snapshots += 1;
             }
-        } else if rng.one_in(200) {
+        } else if rng.one_in(200) || (cfg!(miri) && op == 50) {
             engine.snapshot_begin(now);
             taking = Some((model.contents(now), now, Vec::new()));
         }
@@ -278,7 +296,11 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
 fn collections_stay_whole_while_strings_are_evicted() {
     for policy in POLICIES {
         let mut seen = Seen::default();
-        for seed in 0..if cfg!(miri) { 1 } else { 16 * more_runs() } {
+        for seed in if cfg!(miri) {
+            1..2
+        } else {
+            0..16 * more_runs()
+        } {
             run(seed, policy, &mut seen);
         }
         println!("{policy:?}: {seen:?}");
@@ -289,6 +311,9 @@ fn collections_stay_whole_while_strings_are_evicted() {
                 "{seen:?}"
             );
             assert!(seen.large > 100 && seen.snapshots > 20, "{seen:?}");
+        } else {
+            assert!(seen.evicted > 0 && seen.split > 0, "{seen:?}");
+            assert!(seen.snapshots > 0, "{seen:?}");
         }
     }
 }
