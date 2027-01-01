@@ -185,6 +185,13 @@ of the code on `main`, then those of a [replicated cluster](#replication).
     values with a time to live are left.
   - Keys are evicted a segment at a time and ahead of need, so `evicted_keys` grows in steps,
     and a full shard has up to a segment free.
+  - Next to large collections strings are evicted before the limit is used in full. Garbage
+    that is spread thinly over the segments of collections is not collected: the cleaner starts
+    when a fifth of the log is garbage, and eviction passes over a segment with less than an
+    eighth to gain. With a hash that took half of the limit, about 8% of the limit stayed unused,
+    at 64 MiB and at 256 MiB (release builds), and more writes did not raise that; the most that was found in the
+    storage engine is a tenth of the limit, after a fifth of the fields of a very large hash had
+    been deleted at random.
   - A `SET` with `KEEPTTL` or `XX` of a value over 4096 bytes needs room for the old value and
     the new one. Without these options the old value may be evicted for the new one.
   - Hashes and sets are never evicted, whatever the policy and also if they have a time to
