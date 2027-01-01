@@ -478,15 +478,22 @@ fn clients_that_are_lost_leave_no_key_held() {
     }
     let mut control = server.connect();
     let mut wait_for = |section: &str, field: &str, value: &str| {
-        let begun = std::time::Instant::now();
+        // How long the server takes to get there is up to the machine. It is
+        // stuck if the figure stands still.
+        let mut last = String::new();
+        let mut changed = std::time::Instant::now();
         loop {
             let now = common::process::info(&mut control, section, field);
             if now == value {
                 return;
             }
+            if now != last {
+                last.clone_from(&now);
+                changed = std::time::Instant::now();
+            }
             assert!(
-                begun.elapsed().as_secs() < 30,
-                "{field} is {now} and not {value}"
+                changed.elapsed().as_secs() < 30,
+                "{field} stays at {now} and is not {value}"
             );
             thread::sleep(std::time::Duration::from_millis(10));
         }
