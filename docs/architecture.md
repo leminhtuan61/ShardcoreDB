@@ -1613,7 +1613,9 @@ small ones too, whatever the policy and however long ago it was used. Each segme
 bytes of such entries (4 bytes per segment), and the log their sum: a segment that holds
 little else is passed over, and a write that could not fit next to the collections is refused
 at once, without a walk. Writes to collections take their room from strings like any other
-write. What a removed one still takes up is released before a string is evicted. What is needed to
+write. One that makes several entries asks for the room of all of them before the first, and
+for no more than what the write [needs](#data-types) at most: bytes that were made free for
+it beforehand are enough. What a removed one still takes up is released before a string is evicted. What is needed to
 evict a hash as one key is under [Data types](#data-types).
 
 **Snapshots.** Evicting a key is removing it: the key is serialized first if a snapshot in
