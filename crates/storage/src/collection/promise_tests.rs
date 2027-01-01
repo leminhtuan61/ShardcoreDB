@@ -347,14 +347,16 @@ fn promised(config: Config, limits: Limits, policy: EvictionPolicy, seed: u64, s
         engine,
         rng: Rng(seed),
         collections: 4 + seed % 3 * 8,
-        strings: 2_000,
+        // Few under Miri, or most of those that are to be removed below are
+        // not there, and each costs a call.
+        strings: if cfg!(miri) { 150 } else { 2_000 },
         now: 1_000,
     };
     // How much of the shard collections take, in percent: what no policy
     // evicts, and what is removed here before it takes more.
     let share = [30, 60, 80, 90][seed as usize % 4];
     let all = segments * segment_size;
-    let rounds = if cfg!(miri) { 60 } else { 400 };
+    let rounds = if cfg!(miri) { 6 } else { 400 };
     for round in 0..rounds {
         // Others fill what is free.
         for _ in 0..shard.rng.below(12) {
@@ -375,7 +377,7 @@ fn promised(config: Config, limits: Limits, policy: EvictionPolicy, seed: u64, s
             shard.engine.clean(64 * 1024, shard.now);
         }
 
-        if shard.rng.one_in(20) {
+        if shard.rng.one_in(20) || (cfg!(miri) && round == 3) {
             shard.engine = restarted(&mut shard.engine, empty(), shard.now);
             // Or after that of a shard that was full, with items that leave
             // long ends of segments unused. A key can be longer than an item.
