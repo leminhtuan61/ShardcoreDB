@@ -327,7 +327,9 @@ directory than the one the table is kept in, for instance on the container's own
 instead of a directory mounted from the host, and `-hold FILE` starts no run while the file
 exists.
 
-`make check-linux` at the top of the repository ends with the short campaign.
+`make check-linux` at the top of the repository ends with the short campaign, and the
+workflow `Linearizability` runs it on every pull request that touches the server or the
+test, in a job of its own.
 
 ## The long run
 
@@ -534,7 +536,10 @@ Linux.
     and answering a read without checking that the node is still the leader. For each, a
     fixed sequence of steps (cut the leader off, write, wait for a new leader, read)
     produces a history that the checker must reject, and the same steps against the safe
-    stand-in produce one that it must accept.
+    stand-in produce one that it must accept. The steps wait for what they need: the write
+    that the new leader is to have is read back before the leader is cut off, since the
+    reply to it does not say that another node has it. Only an election that the steps did
+    not ask for spoils them, and they are then played again.
 - **Changes of the members** (`member_test.go`). The stand-in has the `MEMBER` commands:
   its table of members is part of the state it replicates, one member changes at a time,
   a learner neither votes nor counts, a node started with `--cluster-state join` takes
