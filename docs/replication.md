@@ -895,6 +895,15 @@ loop during which a shard wrote a snapshot or one travelled, `snapshot_longest_i
 thread used in that iteration: far less than the first means the thread was kept off the
 processor) and `snapshot_longest_work_usec` (the most processor time any such iteration used).
 
+A snapshot names the members of the cluster. A node that joins, or that came back without
+its disk, can hold a part of the log before it has reached the entry that names them. Until
+it has, its shards take no snapshot, however long their logs get; they take one as soon as
+they have the members, without waiting for another write. `SAVE` on such a node is answered
+with the error `ERR the snapshot could not be written; see the server's error output`, and
+`BGSAVE` with `Background saving started`, after which the shards without members save
+nothing; for both, each of these shards says so on the error output. Ask again once the
+node has caught up.
+
 A node that was down gets what it missed from the leader's log, up to a megabyte per
 message. Until the node has answered the first of them the leader does not know where the
 node's log ends; it sends that message again when the node answers a heartbeat, but at

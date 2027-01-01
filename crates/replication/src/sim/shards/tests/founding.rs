@@ -527,6 +527,10 @@ fn three(seed: u64, unmarked: bool) -> Cluster {
         unmarked,
         ..connected(Fault::None)
     };
+    three_of(seed, node)
+}
+
+fn three_of(seed: u64, node: ShardNodeConfig) -> Cluster {
     let settings = Config {
         record_trace: true,
         ..quiet(seed, 3, node)
@@ -676,6 +680,65 @@ fn a_node_back_with_some_peers_makes_no_group_of_its_own() {
         let stays = result.unwrap_or_else(|violation| panic!("seed {seed}: {violation}"));
         assert!(stays, "seed {seed}");
     }
+}
+
+/// A voter loses its disk and is told of the cluster by a node that joined,
+/// which cannot name the first members. It begins without members and gets
+/// the log from its first entry, which is long enough for a snapshot before
+/// it comes to the first change of the members.
+#[test]
+fn a_node_back_without_members_takes_its_first_snapshot_when_it_has_them() {
+    let mut long = 0;
+    for seed in 0..8 {
+        let node = ShardNodeConfig {
+            unmarked: true,
+            snapshot_bytes: 300,
+            keep_bytes: 1 << 30,
+            apply_entries: 1,
+            ..connected(Fault::None)
+        };
+        let mut cluster = three_of(seed, node);
+        let result = (|| {
+            cluster.world.run_for(4 * SECOND)?;
+            let joined = cluster.add()?;
+            cluster.promote(joined)?;
+            assert!(cluster.until(20 * SECOND, |world| all_caught_up(world, 0..4))?);
+            // Another leader than one that counted on the node.
+            let old = cluster.leader()?;
+            let lost = (0..3).find(|node| *node != old).expect("three nodes");
+            cluster.operator.wipe(&mut cluster.world, lost);
+            cluster.world.crash(old, Crash::Process);
+            cluster.world.run_for(3 * SECOND)?;
+            cluster.world.restart(old)?;
+            cluster.leader()?;
+            let others: Vec<NodeId> = (0..3).filter(|node| *node != lost).collect();
+            for &other in &others {
+                cluster.world.block(lost, other);
+                cluster.world.block(other, lost);
+            }
+            cluster.world.enlist_among(lost, vec![1, 2, 3])?;
+            let met = |world: &World<ShardNode>| {
+                founding_record(world.disk(lost)).is_some_and(|record| record.mark().is_some())
+            };
+            assert!(cluster.until(20 * SECOND, met)?, "seed {seed}");
+            cluster.world.heal();
+            let seen = cluster.until(5 * SECOND, |world| {
+                world
+                    .node(lost)
+                    .is_some_and(ShardNode::long_without_members)
+            })?;
+            long += u32::from(seen);
+            let taken = |world: &World<ShardNode>| {
+                world.node(lost).is_none_or(|up| {
+                    up.snapshot_members_of(0) == world.node(joined).map(|up| up.members_of(0))
+                })
+            };
+            assert!(cluster.until(20 * SECOND, taken)?, "seed {seed}");
+            Ok(())
+        })();
+        result.unwrap_or_else(|violation: Violation| panic!("seed {seed}: {violation}"));
+    }
+    assert!(long >= 3, "{long} nodes had a long log and no members");
 }
 
 /// A cluster without a mark has nodes that can name the founders and one
