@@ -1020,7 +1020,7 @@ impl Worker {
             )
             .map_err(StartError::Snapshot)?;
             // A snapshot that is served in part is worse than none.
-            let refused = refused.or_else(|| engine.load_end(now_ms).err());
+            let refused = refused.or_else(|| engine.load_end().err());
             if let Some(error) = refused {
                 return Err(StartError::Snapshot(SnapshotError::new(
                     dir.path(),
@@ -2039,7 +2039,8 @@ impl Worker {
 
     /// Releases a slot; dropping the connection closes its socket.
     fn remove(&mut self, slot: u32) {
-        let conn = self.conns[slot as usize].take().expect("live connection");
+        let mut conn = self.conns[slot as usize].take().expect("live connection");
+        self.dispatcher.unwatch_all(&mut conn.replies);
         debug_assert!(!conn.send_in_flight && !conn.recv_armed && conn.replies.is_settled());
         debug_assert!(
             !conn.stopped(),
@@ -2146,11 +2147,12 @@ mod tests {
     use super::*;
 
     /// A server holds one `Conn` per connection: what a replicated shard
-    /// needs is kept out of it, and of a transaction there is a pointer.
+    /// needs is kept out of it, and of a transaction there is a pointer, and
+    /// one of the keys that are watched for it.
     #[cfg(target_pointer_width = "64")]
     #[test]
-    fn a_connection_is_272_bytes() {
-        assert_eq!(size_of::<Conn>(), 272);
+    fn a_connection_is_280_bytes() {
+        assert_eq!(size_of::<Conn>(), 280);
     }
 
     /// There is one `Worker` per thread. Replication adds a pointer to it,
@@ -2163,8 +2165,8 @@ mod tests {
     /// 40 bytes the list of connections whose writes wait while the disk is
     /// slow to take a snapshot, and the size of the largest block of one,
     /// 48 bytes the lists of connections whose turn was over and of those
-    /// that are to receive again, and 256 bytes what it takes to hold
-    /// collections.
+    /// that are to receive again, 256 bytes what it takes to hold
+    /// collections, and 8 bytes the pointer to the table of watched keys.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn replication_adds_three_pointers_to_a_worker() {
@@ -2179,7 +2181,7 @@ mod tests {
             0
         };
         assert!(
-            size_of::<Worker>() <= 2856 + replication,
+            size_of::<Worker>() <= 2864 + replication,
             "{}",
             size_of::<Worker>()
         );

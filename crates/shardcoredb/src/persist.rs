@@ -812,10 +812,10 @@ impl Shard {
 
     /// A write found no room in the log. If the log holds garbage that the
     /// cleaner has not got to yet, there is room after all: runs the
-    /// cleaner, here and now, until it has released a segment. Returns
-    /// `true` if it has, and the write is worth trying again; `false` if
-    /// there is nothing left to reclaim, and the shard is full (of what
-    /// exactly, see [`Engine::room_pending`]).
+    /// cleaner, here and now, until it has made the room the write asked for,
+    /// or has made some and can make no more. Returns `true` then: the write is
+    /// worth trying again; `false` if there is nothing left to reclaim, and the
+    /// shard is full (of what exactly, see [`Engine::room_pending`]).
     ///
     /// The cleaner otherwise does one small step per iteration of the event
     /// loop, which a burst of writes can outrun. Without this such a burst
@@ -861,13 +861,15 @@ impl Shard {
     /// released and none is being cleaned.)
     #[cold]
     fn make_room(&mut self, now_ms: u64) -> bool {
+        let mut made = false;
         loop {
             if !self.engine.room_pending(now_ms) {
-                return false;
+                return made;
             }
             // A step can copy keys for a snapshot in progress.
             self.relieve();
-            if self.engine.clean(ROOM_STEP_BYTES, now_ms).made_room() {
+            made |= self.engine.clean(ROOM_STEP_BYTES, now_ms).made_room();
+            if made && self.engine.refused_fits() {
                 return true;
             }
         }
@@ -1554,6 +1556,22 @@ impl ServerStore for Shard {
 
     fn unhold(&mut self, key: &[u8]) {
         self.engine.unhold(key);
+    }
+
+    fn watch(&mut self, key: &[u8]) {
+        self.engine.watch(key);
+    }
+
+    fn unwatch(&mut self, key: &[u8]) {
+        self.engine.unwatch(key);
+    }
+
+    fn watched_keys(&self) -> usize {
+        self.engine.watched_keys()
+    }
+
+    fn watched_number(&mut self, key: &[u8], now_ms: u64) -> u64 {
+        self.engine.watched_number(key, now_ms)
     }
 
     fn begin_batch<'k>(

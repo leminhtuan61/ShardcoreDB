@@ -1,10 +1,11 @@
 //! [`Engine`]: the log-and-segments implementation of [`ShardStore`].
 
 pub(crate) mod evict;
+mod watch;
 
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::collection::{self, Collections, Kind, Loading, Owner, Work, parse_chunk_key};
+use crate::collection::{self, Collections, Kind, Owner, Work, parse_chunk_key};
 use crate::index::{Cursor, Index, IndexConfig, Pos};
 use crate::item::{self, Item, Tag};
 use crate::log::{ALLOC_OVERHEAD, DEFAULT_SEGMENT_SIZE, ItemRef, Log, LogStats, Target};
@@ -61,7 +62,6 @@ pub struct Engine {
     /// Buffers of the operations on collections.
     pub(crate) work: Work,
     /// Set while collections are being loaded; see [`Engine::load`].
-    pub(crate) loading: Option<Box<Loading>>,
     /// Holds a copy of a value while its item is rewritten.
     scratch: Vec<u8>,
     /// The snapshot being taken, if any.
@@ -70,6 +70,9 @@ pub struct Engine {
     /// one that walked them, and items the number of the one during which
     /// they were last written.
     epoch: u16,
+    /// The keys that are watched, if there are any; see
+    /// [`watch`](Engine::watch).
+    watched: Option<Box<watch::Watched>>,
     /// What the cleaner has done since the engine was created.
     cleaned: CleanerStats,
     /// What eviction keeps, switched off unless
@@ -279,10 +282,10 @@ impl Engine {
             expiring: 0,
             collections: Collections::new(),
             work: Work::default(),
-            loading: None,
             scratch: Vec::new(),
             snapshot: None,
             epoch: 0,
+            watched: None,
             cleaned: CleanerStats::default(),
             eviction: evict::Eviction::default(),
         }
@@ -302,6 +305,7 @@ impl Engine {
                 + size_of::<Self>()
                 + self.scratch.capacity()
                 + self.eviction.memory_bytes()
+                + self.watched_bytes()
                 + self.work.memory_bytes(),
             collections: self.collections.memory_bytes(),
             snapshot: self.snapshot.as_ref().map_or(0, |snapshot| {
@@ -477,10 +481,10 @@ impl Engine {
         while *budget > 0
             && let Some(id) = self.collections.next_dying()
         {
-            match self.collections.get(id).len() {
-                0 => self.collections.finish_dying(),
-                len => {
-                    self.release_chunk(id, len - 1);
+            match self.collections.get(id).last() {
+                None => self.collections.finish_dying(),
+                Some(last) => {
+                    self.release_chunk(id, last);
                     self.collections.drop_released(id);
                 }
             }
@@ -508,6 +512,7 @@ impl Engine {
                 &mut snapshot.buffer,
                 collection.kind,
                 key.expect("the key is kept for the snapshot"),
+                chunk,
                 collection::used(item.value()),
             );
         }
@@ -561,6 +566,15 @@ impl Engine {
     ///   such an item.
     pub fn room_pending(&self, now_ms: u64) -> bool {
         self.clean_pending() || (self.expiring > 0 && self.log.has_expired_segment(now_ms))
+    }
+
+    /// Whether there is room now for what the last write that was refused
+    /// with [`StoreError::OutOfMemory`] asked for. A write of many items
+    /// asks for all of them at once, and prepares all before it asks: while
+    /// this is `false` it is better not tried again. It can be `false` for a
+    /// write that would just fit.
+    pub fn refused_fits(&self) -> bool {
+        self.log.has_room_for(self.log.wanted())
     }
 
     /// Starts a snapshot: a consistent image of every key that is live at
@@ -809,9 +823,11 @@ impl Engine {
 
     /// Called after the item at `item_ref` has been written or changed:
     /// marks it as written during the snapshot in progress, if there is
-    /// one, so that the walk leaves it out.
+    /// one, so that the walk leaves it out, and notes the change if its key
+    /// is watched.
     #[inline]
     pub(crate) fn mark(&mut self, item_ref: ItemRef) {
+        self.note_change(item_ref);
         if let Some(snapshot) = &self.snapshot {
             self.log.set_version(item_ref, u32::from(snapshot.epoch));
         }
@@ -820,6 +836,7 @@ impl Engine {
     /// Removes the entry at `pos` and releases its item. The items of a
     /// split collection are released by the cleaner.
     pub(crate) fn remove(&mut self, pos: Pos, item_ref: ItemRef) {
+        self.note_change(item_ref);
         self.preserve(pos.segment(), item_ref);
         let item = Item::parse(self.log.bytes(item_ref));
         if item.tag().is_split() {
@@ -952,6 +969,9 @@ impl ShardStore for Engine {
                         .retire_from(id, key, self.snapshot.as_deref());
                 }
             }
+            // The key was missing and still is, so for who watches it nothing
+            // has changed.
+            None if deadline_ms.is_some_and(|deadline| is_expired(deadline, now_ms)) => {}
             None => {
                 let new_ref = self.log.append(Target::Head, key, value, deadline_ms)?;
                 self.expiring += usize::from(deadline_ms.is_some());
@@ -1048,6 +1068,7 @@ impl ShardStore for Engine {
                 expiring,
                 snapshot,
                 collections,
+                watched,
                 ..
             } = self;
             let mut snapshot = snapshot.as_deref_mut();
@@ -1066,6 +1087,9 @@ impl ShardStore for Engine {
                     }
                     if item.tag().is_split() {
                         retire(collections, snapshot.as_deref(), &item);
+                    }
+                    if let Some(watched) = watched {
+                        watched.note_change(&item);
                     }
                     let size = item.size();
                     log.free(item_ref, size);
@@ -1469,9 +1493,9 @@ fn encode_item(collections: &mut Collections, snapshot: &mut Snapshot, item: Ite
         Some(kind) if item.tag().is_split() => {
             let collection = collections.get_mut(collection::split_id(&item));
             collection.recorded = snapshot.epoch;
-            let totals = &collection.totals;
-            let (entries, load) = (totals.entries as u64, totals.load as u64);
-            encode_split(buffer, kind, key, entries, load, deadline_ms);
+            let counts = (collection.totals.entries as u64, collection.len() as u64);
+            let field_key = collection.field_key.to_bytes();
+            encode_split(buffer, kind, key, counts, field_key, deadline_ms);
         }
         Some(kind) => {
             let elements = collection::used(item.value());
@@ -1527,7 +1551,7 @@ fn serialize_chunks(
         };
         let elements = collection::used(item.value());
         left = left.saturating_sub(elements.len() / SNAPSHOT_SLOT_BYTES);
-        encode_part(&mut snapshot.buffer, collection.kind, key, elements);
+        encode_part(&mut snapshot.buffer, collection.kind, key, chunk, elements);
         snapshot.records += 1;
         snapshot.parts += 1;
         log.set_version(item_ref, u32::from(snapshot.epoch));

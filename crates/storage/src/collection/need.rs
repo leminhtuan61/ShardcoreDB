@@ -4,7 +4,7 @@
 
 use super::element;
 use super::hash::{PAIRS_PER_CHUNK, chunk_item, totals_of};
-use super::table::{CHUNK_KEY_LEN, Totals, chunk_of, partner};
+use super::table::{CHUNK_KEY_LEN, Totals, partner};
 use super::{Kind, split_id};
 use crate::engine::Engine;
 use crate::item::{Item, MAX_HEADER, item_size};
@@ -193,7 +193,7 @@ impl Engine {
         let touched = distinct(entries.iter().map(|(name, _)| {
             field.clear();
             element::encode(&mut field, name);
-            chunk_of(self.collections.hash_field(&field), chunks)
+            self.collections.chunk_for(id, &field)
         }));
 
         // Chunks are divided until their number suits the hash; one more
@@ -213,20 +213,18 @@ impl Engine {
         let rounds = ((chunks + more).ilog2() - chunks.ilog2() + 1) as usize;
         let unused = rounds * (divided.iter().map(|&at| size_of(at)).sum::<usize>() + added) / 8;
 
-        // Before many pairs are written the chunks are divided, and the
-        // write cannot go on without room for the two halves.
-        let halves = if entries.len() > PAIRS_PER_CHUNK * chunks {
-            divided.iter().map(|&at| size_of(at)).max().unwrap_or(0) + 2 * CHUNK_OVERHEAD
+        // Very many pairs are written with all chunks at once.
+        let written = if entries.len() > PAIRS_PER_CHUNK * chunks {
+            collection.stored
         } else {
-            0
+            touched.iter().map(|&at| size_of(at)).sum()
         };
 
-        touched.iter().map(|&at| size_of(at)).sum::<usize>()
+        written
             + added
             + entries.len().min(chunks + more) * CHUNK_OVERHEAD
             + more * (CHUNK_OVERHEAD + UNUSED)
             + unused
-            + halves
     }
 }
 

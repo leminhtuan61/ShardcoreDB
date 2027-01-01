@@ -104,7 +104,9 @@ impl Engine {
                 let elements = chunk.value();
                 totals += super::hash::totals_of(&self.collections, elements, kind);
                 for entry in element::entries(elements, kind) {
-                    let hash = self.collections.hash_field(entry.field(elements));
+                    let hash = self
+                        .collections
+                        .hash_field(collection.field_key, entry.field(elements));
                     assert_eq!(chunk_of(hash, collection.len()), number);
                 }
                 check_distinct(elements, kind);
@@ -263,12 +265,13 @@ impl Taking {
         let mut keys = HashSet::new();
         let mut loaded = Engine::with_config(config);
         loaded.collections.limits = limits;
+        loaded.collections.hash_like(&engine.collections);
         for entry in entries {
             // The record of a key is there once, and before its parts.
             assert_eq!(keys.insert(entry.key()), !entry.is_part(), "{context}");
             loaded.load(entry, self.began_at).unwrap();
         }
-        loaded.load_end(self.began_at).unwrap();
+        loaded.load_end().unwrap();
         loaded.check_invariants();
         assert_eq!(keys.len(), self.expected.len(), "{context}");
         assert_eq!(loaded.len(), self.expected.len(), "{context}");
@@ -276,9 +279,85 @@ impl Taking {
     }
 }
 
+/// The keys of a run that are watched, each with what there is to compare
+/// at the next look.
+#[derive(Default)]
+struct Watching {
+    keys: BTreeMap<Vec<u8>, Look>,
+}
+
+struct Look {
+    number: u64,
+    expiry: KeyExpiry,
+    /// A command has changed the key since.
+    changed: bool,
+    /// A command has written to the key since, maybe what it held before.
+    written: bool,
+}
+
+impl Watching {
+    fn look(engine: &mut Engine, model: &mut HashMapStore, key: &[u8], now: u64) -> Look {
+        Look {
+            number: engine.watched_number(key, now),
+            expiry: model.expiry(key, now),
+            changed: false,
+            written: false,
+        }
+    }
+
+    /// Begins or ends the watch of `key`.
+    fn toggle(&mut self, engine: &mut Engine, model: &mut HashMapStore, key: &[u8], now: u64) {
+        if self.keys.remove(key).is_some() {
+            engine.unwatch(key);
+        } else {
+            engine.watch(key);
+            let look = Self::look(engine, model, key, now);
+            self.keys.insert(key.to_vec(), look);
+        }
+        assert_eq!(engine.watched_keys(), self.keys.len());
+    }
+
+    fn wrote(&mut self, key: &[u8], changed: bool) {
+        if let Some(look) = self.keys.get_mut(key) {
+            look.changed |= changed;
+            look.written = true;
+        }
+    }
+
+    /// The number of `key` is another one if and only if the key has
+    /// changed since the last look.
+    fn check(
+        &mut self,
+        engine: &mut Engine,
+        model: &mut HashMapStore,
+        key: &[u8],
+        now: u64,
+        seen: &mut Seen,
+        context: &str,
+    ) {
+        let Some(before) = self.keys.get_mut(key) else {
+            return;
+        };
+        let look = Self::look(engine, model, key, now);
+        let expired = before.expiry != KeyExpiry::Missing && look.expiry == KeyExpiry::Missing;
+        if before.changed || before.expiry != look.expiry {
+            assert_ne!(before.number, look.number, "{context}");
+            seen.watched_changes += 1;
+            seen.watched_expired += usize::from(expired && !before.written);
+        } else if !before.written {
+            assert_eq!(before.number, look.number, "{context}");
+            seen.watched_unchanged += 1;
+        }
+        *before = look;
+    }
+}
+
 /// What a run of the model test came across.
 #[derive(Debug, Default)]
 struct Seen {
+    watched_changes: usize,
+    watched_expired: usize,
+    watched_unchanged: usize,
     snapshots: usize,
     split: usize,
     packed_again: usize,
@@ -306,6 +385,7 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
     let mut taking: Option<Taking> = None;
     let step_one_in = [1, 3, 20, 400][rng.below(4) as usize];
     let mut growing = true;
+    let mut watching = Watching::default();
     const KEYS: u64 = 12;
 
     for step in 0..ops {
@@ -344,6 +424,9 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
         // Every other key is mostly a set, and now and then either is
         // taken for the other.
         let on_set = number.is_multiple_of(2) != rng.one_in(40);
+        if rng.one_in(40) {
+            watching.toggle(&mut engine, &mut model, key, now);
+        }
         let split = engine.split_hash_id(key, now).is_some();
         let field = |rng: &mut Rng| match rng.below(fields) {
             // Integers, short strings, and one longer than a tag can say.
@@ -382,8 +465,12 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                 if answer == Err(StoreError::OutOfMemory.into()) {
                     assert_ne!(config.max_segments, usize::MAX);
                     seen.refused += 1;
+                    watching.wrote(key, false);
                 } else {
                     assert_eq!(answer, model.set_add(key, &names, now), "{context}");
+                    if answer.is_ok_and(|added| added > 0) {
+                        watching.wrote(key, true);
+                    }
                 }
             }
             1 if on_set => {
@@ -393,11 +480,11 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                     names.extend(all.into_iter().filter(|member| member.len() > 300));
                 }
                 let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
-                assert_eq!(
-                    engine.set_remove(key, &names, now),
-                    model.set_remove(key, &names, now),
-                    "{context}"
-                );
+                let answer = engine.set_remove(key, &names, now);
+                assert_eq!(answer, model.set_remove(key, &names, now), "{context}");
+                if answer.is_ok_and(|removed| removed > 0) {
+                    watching.wrote(key, true);
+                }
             }
             12 if on_set => {
                 for _ in 0..count {
@@ -427,19 +514,25 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                 if answer == Err(StoreError::OutOfMemory.into()) {
                     assert_ne!(config.max_segments, usize::MAX);
                     seen.refused += 1;
+                    watching.wrote(key, false);
                 } else {
                     let expected = model.hash_set(key, &pairs, only_new, now);
                     assert_eq!(answer, expected, "{context}");
+                    // A hash that gets a pair it holds is written as well.
+                    let writes = !(only_new || pairs.is_empty());
+                    if answer.is_ok_and(|added| added > 0 || writes) {
+                        watching.wrote(key, true);
+                    }
                 }
             }
             1 => {
                 let names: Vec<Vec<u8>> = (0..count).map(|_| field(&mut rng)).collect();
                 let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
-                assert_eq!(
-                    engine.hash_del(key, &names, now),
-                    model.hash_del(key, &names, now),
-                    "{context}"
-                );
+                let answer = engine.hash_del(key, &names, now);
+                assert_eq!(answer, model.hash_del(key, &names, now), "{context}");
+                if answer.is_ok_and(|removed| removed > 0) {
+                    watching.wrote(key, true);
+                }
             }
             12 => {
                 let names: Vec<Vec<u8>> = (0..count).map(|_| field(&mut rng)).collect();
@@ -468,6 +561,7 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                     match answer {
                         Ok(SetOutcome::Stored) => {
                             model.set(key, &value, options, now).unwrap();
+                            watching.wrote(key, true);
                         }
                         _ => seen.refused += 1,
                     }
@@ -475,7 +569,11 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
             }
             14 => {
                 if rng.one_in(3) {
-                    assert_eq!(engine.del(key, now), model.del(key, now), "{context}");
+                    let removed = engine.del(key, now);
+                    assert_eq!(removed, model.del(key, now), "{context}");
+                    if removed {
+                        watching.wrote(key, true);
+                    }
                 }
             }
             15 => {
@@ -490,6 +588,9 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                 match answer {
                     Ok(answer) => {
                         assert_eq!(Ok(answer), model.set_expiry(key, expiry, now), "{context}");
+                        if answer {
+                            watching.wrote(key, false);
+                        }
                     }
                     Err(_) => seen.refused += 1,
                 }
@@ -516,6 +617,8 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
                 assert_eq!(engine.expiry(key, now), model.expiry(key, now));
             }
         }
+        let other = format!("key{}", rng.below(KEYS)).into_bytes();
+        watching.check(&mut engine, &mut model, &other, now, seen, &context);
         let chunks = engine.split_hash_id(key, now);
         let chunks = chunks.map(|id| engine.collections.get(id).len());
         seen.max_chunks = seen.max_chunks.max(chunks.unwrap_or(1));
@@ -534,6 +637,10 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
     if let Some(snapshot) = taking {
         snapshot.finish(&mut engine, config_of(config), limits, "at the end");
     }
+    for key in watching.keys.into_keys() {
+        engine.unwatch(&key);
+    }
+    assert_eq!(engine.watched_keys(), 0);
     // Everything goes, and nothing stays behind.
     let keys: Vec<Vec<u8>> = model.contents(now).into_keys().collect();
     for key in keys {
@@ -627,6 +734,9 @@ fn collections_behave_like_the_model() {
             "{seen:?}"
         );
         assert!(seen.max_chunks > 60, "{seen:?}");
+        assert!(seen.watched_expired > 100, "{seen:?}");
+        assert!(seen.watched_changes > 4_000, "{seen:?}");
+        assert!(seen.watched_unchanged > 4_000, "{seen:?}");
     }
 }
 
@@ -820,8 +930,11 @@ fn many_members_at_once() {
         assert_eq!(shape, Shape::Fits);
     }
     let chunks = engine.chunks(b"new");
+    engine.watch(b"new");
+    let number = engine.watched_number(b"new", 0);
     assert_eq!(engine.set_add(b"new", &names, 0), Ok(0));
     assert_eq!(engine.chunks(b"new"), chunks);
+    assert_eq!(engine.watched_number(b"new", 0), number);
     // The same member over and over does not leave chunks for each time.
     let mut long = names[..100].to_vec();
     long.extend((0..n).map(|_| &b"same"[..]));
@@ -916,6 +1029,96 @@ fn many_fields_at_once() {
     assert_eq!(engine.hash_del(b"packed", &fields, 0), Ok(n));
     assert_eq!(engine.split_hash_id(b"packed", 0), None);
     engine.check_invariants();
+}
+
+/// The ways to write to a large hash or set differ in what they touch. Who
+/// watches the key learns of each, and of none that leaves it as it was.
+#[test]
+fn every_change_of_a_large_collection_is_noted() {
+    fn step(
+        engine: &mut Engine,
+        key: &[u8],
+        changes: bool,
+        what: &str,
+        command: impl FnOnce(&mut Engine),
+    ) {
+        let before = engine.watched_number(key, 0);
+        command(engine);
+        let changed = engine.watched_number(key, 0) != before;
+        assert_eq!(changed, changes, "{}: {what}", key.escape_ascii());
+    }
+    let names: Vec<Vec<u8>> = (0..300).map(|i| format!("f{i}").into_bytes()).collect();
+    let pairs: Vec<(&[u8], &[u8])> = names.iter().map(|name| (&name[..], &b"v"[..])).collect();
+    let members: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+    for snapshot in [false, true] {
+        let mut engine = engine(TINY, SMALL);
+        engine.hash_set(b"h", &pairs[..40], false, 0).unwrap();
+        engine.set_add(b"s", &members[..40], 0).unwrap();
+        engine.watch(b"h");
+        engine.watch(b"s");
+        if snapshot {
+            engine.snapshot_begin(0);
+        }
+        type Write<'a> = (&'a str, bool, &'a [(&'a [u8], &'a [u8])], bool);
+        let writes: [Write<'_>; 7] = [
+            ("the same length, in place", true, &[(b"f3", b"w")], false),
+            ("another length", true, &[(b"f3", b"longer")], false),
+            ("a new field", true, &[(b"new", b"v")], true),
+            ("one that is there", false, &[(b"new", b"w")], true),
+            ("some that are there", true, &pairs[..30], false),
+            ("so many that the chunks get more", true, &pairs, false),
+            ("nothing", false, &[], false),
+        ];
+        for (what, changes, pairs, only_new) in writes {
+            step(&mut engine, b"h", changes, what, |engine| {
+                engine.hash_set(b"h", pairs, only_new, 0).unwrap();
+            });
+        }
+        let adds: [(&str, bool, &[&[u8]]); 5] = [
+            ("a new member", true, &[b"new"]),
+            ("one that is there", false, &[b"new"]),
+            ("some that are there", false, &members[..30]),
+            ("so many that the chunks get more", true, &members),
+            ("very many that are there", false, &members),
+        ];
+        for (what, changes, members) in adds {
+            step(&mut engine, b"s", changes, what, |engine| {
+                engine.set_add(b"s", members, 0).unwrap();
+            });
+        }
+        // Until the chunks are fewer, the collection is packed, and gone.
+        let parts = [1, 30, 250, 290, 300];
+        for (from, to) in std::iter::once(0).chain(parts).zip(parts) {
+            let what = format!("{from} to {to} are removed");
+            for key in [b"h", b"s"] {
+                let (fields, kind) = (&members[from..to], key == b"s");
+                for changes in [true, false] {
+                    step(&mut engine, key, changes, &what, |engine| {
+                        let removed = match kind {
+                            true => engine.set_remove(key, fields, 0),
+                            false => engine.hash_del(key, fields, 0),
+                        };
+                        assert_eq!(removed, Ok(if changes { to - from } else { 0 }));
+                    });
+                }
+            }
+            engine.check_invariants();
+        }
+        for key in [b"h", b"s"] {
+            step(&mut engine, key, true, "the last one", |engine| {
+                let last = [&b"new"[..]];
+                let gone = match key {
+                    b"s" => engine.set_remove(key, &last, 0),
+                    _ => engine.hash_del(key, &last, 0),
+                };
+                assert_eq!(gone, Ok(1));
+            });
+        }
+        assert_eq!(engine.len(), 0);
+        if snapshot {
+            engine.snapshot_end();
+        }
+    }
 }
 
 /// A command that does not fit is refused before anything of it is stored,
@@ -1441,7 +1644,7 @@ fn a_hash_that_is_not_complete_is_noticed() {
         for entry in entries {
             engine.load(*entry, 0).unwrap();
         }
-        engine.load_end(0)?;
+        engine.load_end()?;
         engine.check_invariants();
         Ok(engine.hash_size(b"h", 0).unwrap().fields)
     };
@@ -1449,7 +1652,7 @@ fn a_hash_that_is_not_complete_is_noticed() {
     for missing in (1..entries.len()).step_by(if cfg!(miri) { 4 } else { 1 }) {
         let mut some = entries.clone();
         some.remove(missing);
-        assert_eq!(load(&some), Err(LoadError::WrongCount));
+        assert_eq!(load(&some), Err(LoadError::Inconsistent));
     }
     // Without the record of the key, as if it had expired: nothing.
     assert_eq!(load(&entries[1..]), Ok(0));
