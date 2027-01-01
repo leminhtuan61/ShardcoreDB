@@ -1049,22 +1049,39 @@ fn a_node_with_data_meets_a_node_that_differs(name: &str, other: [&str; 2], rest
     cluster.write("b", 100);
 
     let peers = cluster.peers(&[1, 2]);
-    let started = cluster.try_start_with(2, &peers, &other, Start::Join);
-    if started == Ok(true) {
-        let status = cluster.exited(2);
-        assert!(!status.success(), "{status}");
-    }
-    // The node that joins is the one that is wrong, and leaves nothing.
-    let said = cluster.logged(2);
-    assert!(said.contains("this node cannot join its cluster"), "{said}");
-    assert!(!cluster.data(2).exists(), "the directory is left behind");
+    let meet = |cluster: &mut Cluster| {
+        let started = cluster.try_start_with(2, &peers, &other, Start::Join);
+        if started == Ok(true) {
+            let status = cluster.exited(2);
+            assert!(!status.success(), "{status}");
+        }
+        // The node that joins is the one that is wrong, and leaves nothing.
+        let said = cluster.logged(2);
+        assert!(said.contains("this node cannot join its cluster"), "{said}");
+        assert!(!cluster.data(2).exists(), "the directory is left behind");
+    };
+    meet(&mut cluster);
 
-    // The node with the data has refused it, and is there.
-    eventually("node 1 does not say that it refused the other", || {
-        cluster
-            .logged(1)
-            .contains("This node goes on without that node")
-    });
+    // The node with the data has refused it, and is there. It may not have
+    // heard from the other at all: a node that listens and is then held up
+    // for longer than a handshake may take finds a connection that node 1
+    // has given up, reads the handshake in it, and is gone before node 1
+    // dials again. Then it is started once more.
+    let deadline = Instant::now() + SETTLE;
+    let refused = |cluster: &Cluster| {
+        (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            let said = cluster.logged(1);
+            said.contains("This node goes on without that node")
+        })
+    };
+    while !refused(&cluster) {
+        assert!(
+            Instant::now() < deadline,
+            "node 1 does not say that it refused the other"
+        );
+        meet(&mut cluster);
+    }
     thread::sleep(Duration::from_secs(1));
     let said = cluster.logged(1);
     assert!(cluster.info_of(1).is_some(), "node 1 is gone: {said}");
