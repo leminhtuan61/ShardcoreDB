@@ -5,6 +5,7 @@ use super::CollectionStore;
 use super::table::Limits;
 use super::tests::{Contents, Held, SMALL, TINY, all, engine as engine_with, members, more_runs};
 use crate::engine::{Config, Engine};
+use crate::evict_tests::idle::comes_to_rest;
 use crate::snapshot;
 use crate::snapshot_tests::Rng;
 use crate::{
@@ -290,6 +291,10 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
         }
     }
     seen.evicted += engine.eviction_stats().evicted_keys;
+    for later in [0, 1_000, 1 << 40] {
+        comes_to_rest(&mut engine, now + later);
+    }
+    engine.check_invariants();
 }
 
 #[test]
