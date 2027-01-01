@@ -712,6 +712,8 @@ make -C linearizability soak-linux SOAK_ARGS=30m     # in the development contai
   snapshot files of every node, and throughput and latency of the load. Each series is
   judged by its trend after a warm-up (the last third against the first, and the slope),
   not by its maximum.
+  Throughput and latency depend on the machine as well, so a load that
+  became slower is compared with a new cluster, in turns, before it counts as a failure.
 - **The logs of the servers** must hold no line but those a healthy node writes.
 - **A machine that stands still** (a container that is paused) is recognised and noted;
   no time limit counts that time.
@@ -739,15 +741,49 @@ Desktop on an Apple M1 Pro, 8 vCPUs, the data directories on the bind-mounted ma
   at 36, log files at 4 MiB and snapshot files at 5 MiB per node. Throughput was 650 and
   645 commands a second. The 99th percentile of the latency rose from 27 to 57 ms, close
   to what the verdict allows (twice the first third and 5 ms).
-- **Resident memory rose, within what the verdict allows:** the highest of the nodes from
-  58 to 67 MiB. In two runs of the same length before, on `main` at 7bc82f0, it went from
-  68 to 70 and from 63 to 69. A process rises fast after its start and ever slower after
-  that, and few lived for more than 15 minutes before a fault ended them; 30 minutes do
-  not tell whether it levels off. The memory of the storage engine did not rise.
+- Resident memory of the highest node rose from 58 to 67 MiB. The runs of three hours below
+  show where that ends.
 
-**Not run yet: hours.** Thirty minutes show that the run and its checks work, and nothing
-about what hours of writes, log cuts and snapshots do to a cluster. The nodes were on one
-machine, with other jobs beside them.
+**Three hours, twice.** On 2027-01-01, on `main` at 7a2d634, the same cluster and machine,
+two runs at the same time: one without faults that asked for 650 commands a second, one
+with faults that asked for 206. Measurements of others stopped both as a whole six times,
+for 4 hours and 17 minutes in all, which no limit counts.
+
+- No acknowledged write was lost and no counter was off. 2,004,973 and 1,483,133 commands
+  were answered; the nodes were equal at all 37 and 35 checks; 680 and 687 windows of the
+  linearizability test had no violation, two of each without a verdict because the clock
+  jumped; 77 faults, ten of them a node that came back by a snapshot and ten a node
+  replaced.
+- **Resident memory levels off.** Without restarts every node was at 53 to 59 MiB in its
+  first ten minutes, and from the twentieth minute to the end at 60 to 66 MiB (medians of
+  ten minutes, highest sample 68.0). What rises at first is the receive buffers: each
+  thread has 1024 of 16 KiB (`--recv-buffers`, `--recv-buffer-size`), which take memory
+  when they are first filled. They reached 31.9 of the 32 MiB that two threads have, and
+  stopped; the rest of the process stayed at 26 to 31 MiB. A node that is started again
+  begins low and fills them again, faster the more it receives.
+- Open files, log files and snapshot files were the same in the last third as in the first.
+- **Throughput and latency followed the machine, not the age of the cluster.** Without
+  faults the 99th percentile went from 259 to 416 ms and throughput from 168 to 107
+  commands a second, at a load average of up to 50 on 8 vCPUs. Twice a new cluster with the
+  same options ran beside the old one for 20 minutes:
+
+  | Age of the old cluster | Pairs of intervals | 99th percentile, old to new | Throughput, old to new |
+  |---|---|---|---|
+  | 40 minutes | 30 | 1.15 (0.94 to 1.27) | 0.88 (0.86 to 0.98) |
+  | 2.5 hours | 26 | 1.02 (0.95 to 1.30) | 0.91 (0.86 to 1.08) |
+
+  These are medians with their 95% intervals. Two clusters of nearly the same age, 8
+  minutes and new, differed as much when they took turns: 1.10 and 0.81.
+- Both runs ended as failed, for two things that are no fault of the server and that the
+  run judges differently since. Throughput had fallen by more than a fifth, which failed a
+  run by itself; now it leads to a comparison with a new cluster. And a leader wrote that
+  it gave up because it did not hear from a majority in time, twice without faults and
+  seven times with them; a new cluster on the same busy machine wrote it too. That line is
+  now expected, and counted in the summary.
+
+**Not shown.** More than three hours, a quiet machine, and nodes on machines of their own.
+The comparison in turns has been run on real servers once, for a cluster of 8 minutes; that
+it finds a cluster that did become slow is shown only against the stand-in.
 
 ## What is tested
 
