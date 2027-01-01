@@ -139,7 +139,7 @@ mod ordered;
 pub mod replicated;
 
 pub use ordered::OrderedStats;
-use ordered::{Look, Ordered, Plain, Step, What};
+use ordered::{Look, Ordered, Step, What};
 
 /// Seed of the hash that assigns keys to shards.
 ///
@@ -1961,18 +1961,6 @@ impl<S: ServerStore> Dispatcher<S> {
         let mut parser = std::mem::take(&mut self.parser);
         for op in ops {
             let bytes = &data[op.bytes.clone()];
-            if self.busy != 0 {
-                let plain = match op.kind {
-                    OpKind::Command => Some(Plain::Command),
-                    OpKind::Keys(multi) => Some(Plain::Keys(multi)),
-                    _ => None,
-                };
-                if let Some(plain) = plain
-                    && self.receive_busy(from, op.ticket, plain, bytes)
-                {
-                    continue;
-                }
-            }
             let start = self.outgoing[from].data.len();
             let outcome = match op.kind {
                 OpKind::Ordered(step) => {
@@ -1983,7 +1971,10 @@ impl<S: ServerStore> Dispatcher<S> {
                 OpKind::Command => {
                     match parser.parse(bytes) {
                         Ok(Parsed::Request(request)) => {
-                            self.execute_for(from, op.ticket, request);
+                            if self.busy == 0 || !self.receive_busy(from, op.ticket, request, bytes)
+                            {
+                                self.execute_for(from, op.ticket, request);
+                            }
                             continue;
                         }
                         // The sending thread parsed these very bytes.
@@ -1995,7 +1986,9 @@ impl<S: ServerStore> Dispatcher<S> {
                     Outcome::Bytes(start..self.outgoing[from].data.len())
                 }
                 OpKind::Keys(multi) => {
-                    self.execute_keys_for(from, op.ticket, multi, bytes);
+                    if self.busy == 0 || !self.receive_keys_busy(from, op.ticket, multi, bytes) {
+                        self.execute_keys_for(from, op.ticket, multi, bytes);
+                    }
                     continue;
                 }
                 OpKind::Stats => {
@@ -2217,7 +2210,7 @@ mod tests {
         } else {
             0
         };
-        assert_eq!(own, 576 + pointer);
+        assert_eq!(own, 608 + pointer);
     }
 
     #[test]

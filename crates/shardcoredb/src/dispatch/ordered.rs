@@ -36,8 +36,11 @@
 //! A shard on which an older reservation arrives while a conflicting
 //! younger one holds the keys asks the coordinator of the younger one to
 //! give way ([`Step::GiveWay`]). If that command is not decided yet, it is
-//! withdrawn from every shard and reserved again with the same age; if it
-//! is, its `Run` is on the way and the request is ignored.
+//! reserved again on every shard with the same age, which takes the place of
+//! the reservation that is there: the shard lets go of the keys and puts the
+//! command behind the older one in one step, so no younger one gets in
+//! between. If it is decided, its `Run` is on the way and the request is
+//! ignored.
 //!
 //! # Why a command is seen whole
 //!
@@ -67,10 +70,24 @@
 //!   keep it waiting.
 //!
 //! None of these waits for it, so it waits for messages only, and is
-//! decided. Ages never change and grow on every thread, so every command is
-//! the oldest one after finitely many others. A plain command waits for the
+//! decided. Ages never change, and every thread gives out growing ones, so
+//! every command becomes the oldest. A plain command waits for the
 //! reservations that had arrived on its shard before it did, and for no
 //! others.
+//!
+//! How many commands can go first: only older ones that arrive later. Every
+//! answer of a shard carries the highest counter the shard has seen
+//! ([`answer_head`]), and the coordinator goes on from there ([`Ages`]). So
+//! once a command has reached a shard, another thread gives out ages older
+//! than that of the command only until it hears from that shard. All it has
+//! sent there by then, or sends until then, is undecided at that moment,
+//! since the answer is missing. A command is therefore overtaken, for each
+//! other thread, by no more commands than that thread has under way at one
+//! moment: what each of its connections has sent and not been answered,
+//! however far apart the counters of the threads were before. Commands that
+//! another shard refuses for want of memory come on top, for as long as one
+//! message and its answer take: a shard that is told to drop one answers
+//! with its counter too ([`Step::Cancel`]).
 //!
 //! All of this is plain data and function calls, like the rest of the
 //! dispatcher: messages to another thread go into its batch, and messages
@@ -88,14 +105,15 @@ use super::{
     shard_of, shard_of_hashed,
 };
 use crate::command::{self, Command, Routing};
-use crate::hot::{ByHash, Held, HeldBody, HotKeys};
+use crate::hot::{Held, HeldBody, HotKeys};
 use crate::replies::{Body, Elements, ReplyQueue};
 
 /// The messages of an ordered command, between its coordinator and the
 /// shards that own its keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
-    /// Coordinator to shard: place this reservation.
+    /// Coordinator to shard: place this reservation, in the place of the
+    /// one the command has there if it gave way.
     Reserve,
     /// Shard to coordinator: the keys are held for the command.
     Accepted,
@@ -108,6 +126,12 @@ pub(super) enum Step {
     Run,
     /// Coordinator to shard: let go of the keys.
     Withdraw,
+    /// Coordinator to shard: let go of the keys of a command that another
+    /// shard has refused.
+    Cancel,
+    /// Shard to coordinator: the answer to [`Step::Cancel`] if the shard had
+    /// not given one before. It is only about the counter it carries.
+    Counter,
 }
 
 /// What an ordered command does.
@@ -162,11 +186,16 @@ impl What {
     }
 }
 
-/// Gives out the ages of this thread's commands: a counter that is raised
-/// past every age the thread sees, with the number of the thread below it,
-/// so that no two commands of a server have the same age and no thread
-/// falls behind the others for long. The age of a command is also its name
-/// in every message about it.
+/// Gives out the ages of this thread's commands: a counter with the number
+/// of the thread below it, so that no two commands of a server have the
+/// same age. The age of a command is also its name in every message about
+/// it.
+///
+/// The counter is raised past every age that reaches the shard of this
+/// thread and to the counter of every shard that answers a command of this
+/// thread. The second is what keeps a thread whose own shard is not asked
+/// for anything from giving out ages older than everybody else's for as
+/// many commands as the others are ahead.
 ///
 /// Nothing is shared between threads. The order of ages is only used to
 /// decide who waits, so a counter shared by all threads (one `fetch_add`
@@ -187,7 +216,12 @@ impl Ages {
     }
 
     fn see(&mut self, age: u64) {
-        self.counter = self.counter.max(age >> Self::THREAD_BITS);
+        self.raise(age >> Self::THREAD_BITS);
+    }
+
+    /// Goes on from `counter`, that of another thread, if it is ahead.
+    fn raise(&mut self, counter: u64) {
+        self.counter = self.counter.max(counter);
     }
 
     /// The thread that gave out `age`: the coordinator of the command.
@@ -197,7 +231,9 @@ impl Ages {
 }
 
 /// A hasher for ages and other counters, which come from this server and
-/// need no protection from chosen keys.
+/// need no protection from chosen keys, and for the hashes of keys: those of
+/// one shard are equal modulo the number of shards, so with a power of two
+/// they have their low bits in common, where a hash table looks first.
 #[derive(Debug, Default)]
 struct CounterHasher(u64);
 
@@ -222,6 +258,19 @@ impl Hasher for CounterHasher {
 }
 
 type ByCounter<V> = HashMap<u64, V, BuildHasherDefault<CounterHasher>>;
+
+/// How many entries a table or list keeps room for when it has become
+/// small again.
+const KEPT: usize = 1024;
+
+/// Gives back most of the memory of a table that has room for far more than
+/// it holds: one command can name millions of keys. What this costs has
+/// been paid for by the entries that were removed since the table was full.
+fn trim<V>(table: &mut ByCounter<V>) {
+    if table.capacity() > 2 * KEPT && table.len() < table.capacity() / 8 {
+        table.shrink_to(KEPT.max(2 * table.len()));
+    }
+}
 
 /// One shard's share of an undecided command.
 #[derive(Debug)]
@@ -249,13 +298,27 @@ struct Undecided {
     /// Bytes counted for the connection while the command is undecided.
     charge: usize,
     parts: Vec<Part>,
-    /// The [`key_hash`] of every key.
+    /// The [`key_hash`] of every key; sorted if there are more than
+    /// [`Self::FEW`].
     hashes: Vec<u64>,
     /// What the shards that accepted have sent for the reply. (The
     /// elements of an `MGET` go to the reply slot as they arrive, where
     /// they count as output of the connection.)
     found: u32,
     exists: bool,
+}
+
+impl Undecided {
+    /// So few hashes are gone through one by one.
+    const FEW: usize = 32;
+
+    fn names(&self, hash: u64) -> bool {
+        if self.hashes.len() <= Self::FEW {
+            self.hashes.contains(&hash)
+        } else {
+            self.hashes.binary_search(&hash).is_ok()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +349,9 @@ struct Reservation {
     writes: bool,
     payload: Vec<u8>,
     state: Placed,
+    /// The index in `keys` of the one that kept it waiting when it was
+    /// looked at last; see [`Ordered::can_hold`].
+    stuck_at: usize,
     /// Its coordinator has been asked to give way.
     asked: bool,
     /// Bytes set aside for it.
@@ -294,16 +360,24 @@ struct Reservation {
     accepted_at: u64,
 }
 
-/// What wants a key of this shard, for each key that is wanted.
+/// What wants a key of this shard, for each key that is wanted. A command
+/// can name very many keys that nobody else wants, so one that is held once
+/// takes no more than this.
 #[derive(Debug, Default)]
 struct KeyState {
     /// The reservation that holds the key is a write.
     written: bool,
-    /// The ages of the reservations that hold the key: one that writes it,
-    /// or any number that read it. The first is kept here (0: none), so
-    /// that a key held once needs no memory of its own.
+    /// The ages of the reservations that hold the key, one that writes it or
+    /// any number that read it: the first is here (0: none), the others in
+    /// [`Crowd::holders`].
     holder: u64,
-    more_holders: Vec<u64>,
+    /// Everybody else who wants the key.
+    crowd: Option<Box<Crowd>>,
+}
+
+#[derive(Debug, Default)]
+struct Crowd {
+    holders: Vec<u64>,
     /// The reservations that wait and name the key: their ages, oldest
     /// first, and whether they write it.
     waiting: Vec<(u64, bool)>,
@@ -324,7 +398,26 @@ impl KeyState {
 
     fn holders(&self) -> impl Iterator<Item = u64> + '_ {
         let first = (self.holder != 0).then_some(self.holder);
-        first.into_iter().chain(self.more_holders.iter().copied())
+        let others = self.crowd.iter().flat_map(|crowd| &crowd.holders);
+        first.into_iter().chain(others.copied())
+    }
+
+    /// See [`Crowd::waiting`].
+    fn waiting(&self) -> &[(u64, bool)] {
+        self.crowd.as_ref().map_or(&[], |crowd| &crowd.waiting)
+    }
+
+    /// The first of the plain commands that wait for the key.
+    fn first_plain(&self) -> Option<u64> {
+        self.crowd.as_ref()?.plain.front().copied()
+    }
+
+    fn last_plain(&self) -> Option<u64> {
+        self.crowd.as_ref()?.plain.back().copied()
+    }
+
+    fn crowd(&mut self) -> &mut Crowd {
+        self.crowd.get_or_insert_default()
     }
 
     fn hold(&mut self, age: u64, write: bool) {
@@ -333,29 +426,44 @@ impl KeyState {
         if self.holder == 0 {
             self.holder = age;
         } else {
-            self.more_holders.push(age);
+            self.crowd().holders.push(age);
         }
     }
 
     fn let_go(&mut self, age: u64) {
         self.written = false;
+        let others = self.crowd.as_mut().map(|crowd| &mut crowd.holders);
         if self.holder == age {
-            self.holder = self.more_holders.pop().unwrap_or(0);
-        } else if let Some(at) = self.more_holders.iter().position(|&other| other == age) {
-            self.more_holders.swap_remove(at);
+            self.holder = others.and_then(Vec::pop).unwrap_or(0);
+        } else if let Some(others) = others
+            && let Some(at) = others.iter().position(|&other| other == age)
+        {
+            others.swap_remove(at);
         } else {
             debug_assert!(false, "a key that was held is not");
         }
     }
 
+    /// Takes the reservation `age` out of those that wait, if it is there.
+    fn stop_waiting(&mut self, age: u64) {
+        if let Some(crowd) = &mut self.crowd
+            && let Ok(at) = crowd.waiting.binary_search_by_key(&age, |other| other.0)
+        {
+            crowd.waiting.remove(at);
+        }
+    }
+
     fn is_unused(&self) -> bool {
-        !self.is_held() && self.waiting.is_empty() && self.plain.is_empty()
+        !self.is_held()
+            && self.crowd.as_ref().is_none_or(|crowd| {
+                crowd.holders.is_empty() && crowd.waiting.is_empty() && crowd.plain.is_empty()
+            })
     }
 }
 
 /// A command that is not ordered, as it reaches the shard that executes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Plain {
+enum Plain {
     /// The bytes of a request.
     Command,
     /// The keys of a multi-key command that are all on this shard.
@@ -370,6 +478,8 @@ struct Waiter {
     plain: Plain,
     bytes: Vec<u8>,
     keys: Vec<(u64, bool)>,
+    /// As in [`Reservation`].
+    stuck_at: usize,
     /// The age of the oldest reservation that waits for it, `u64::MAX` if
     /// none does. A younger reservation does not get a key of it first.
     inherited: u64,
@@ -440,7 +550,7 @@ pub(super) struct Ordered {
     /// Plain commands waiting for a held key, by arrival.
     plain: ByCounter<Waiter>,
     /// Every key that is named by one of `placed` or `plain`.
-    keys: ByHash<KeyState>,
+    keys: ByCounter<KeyState>,
     /// Keys that were let go and that something may be waiting for; see
     /// [`Dispatcher::shard_settle`].
     freed: Vec<u64>,
@@ -498,6 +608,18 @@ fn head(age: u64, attempt: u32) -> [u8; 12] {
     head
 }
 
+/// Length of the head of an answer: the common head and a counter.
+const ANSWER_HEAD: usize = 12 + 8;
+
+/// The head of every message from a shard to a coordinator, which also
+/// carries the counter of the ages of the thread that sends it.
+fn answer_head(age: u64, attempt: u32, ages: &Ages) -> [u8; ANSWER_HEAD] {
+    let mut bytes = [0; ANSWER_HEAD];
+    bytes[..12].copy_from_slice(&head(age, attempt));
+    bytes[12..].copy_from_slice(&ages.counter.to_le_bytes());
+    bytes
+}
+
 /// Length of the head of a [`Step::Reserve`]: the common head, the time and
 /// the kind of command. The keys of the shard follow.
 const RESERVE_HEAD: usize = 12 + 8 + 1;
@@ -533,6 +655,20 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// The index of the first of `keys` that `keeps_waiting`, from `start` on and
+/// then from the front.
+fn next_stuck(
+    keys: &[(u64, bool)],
+    start: usize,
+    keeps_waiting: impl Fn(&(u64, bool)) -> bool,
+) -> Option<usize> {
+    let (before, from) = keys.split_at(start.min(keys.len()));
+    let after = from.iter().position(&keeps_waiting);
+    after
+        .map(|at| before.len() + at)
+        .or_else(|| before.iter().position(&keeps_waiting))
+}
+
 impl Ordered {
     /// `true` if a plain command on `keys` has to wait: a reservation holds
     /// one of the keys in a way that conflicts, or a plain command that
@@ -546,7 +682,7 @@ impl Ordered {
             && keys.iter().any(|&(hash, write)| {
                 self.keys
                     .get(&hash)
-                    .is_some_and(|key| !key.plain.is_empty() || key.is_held_against(write))
+                    .is_some_and(|key| key.first_plain().is_some() || key.is_held_against(write))
             })
     }
 
@@ -558,28 +694,46 @@ impl Ordered {
     /// - no plain command waits for it that arrived earlier (it may be of
     ///   the same connection, and it must not wait for ever) or that has
     ///   inherited an older age.
-    fn can_hold(&self, age: u64) -> bool {
+    ///
+    /// The key that keeps it waiting is remembered and looked at first the
+    /// next time. So while its keys are let go one after another, each time
+    /// with a look at who can have them, a command of many keys goes through
+    /// all of them about once, and not once for each of them.
+    fn can_hold(&mut self, age: u64) -> bool {
         let Some(placed) = self.placed.get(&age) else {
             return false;
         };
-        placed.keys.iter().all(|&(hash, write)| {
+        let is_new = placed.state == Placed::New;
+        if is_new && self.keys.is_empty() {
+            return true;
+        }
+        let keeps_waiting = |&(hash, write): &(u64, bool)| {
             let Some(key) = self.keys.get(&hash) else {
-                return placed.state == Placed::New;
+                return !is_new;
             };
-            !key.is_held_against(write)
-                && key
-                    .waiting
+            key.is_held_against(write)
+                || key
+                    .waiting()
                     .iter()
                     .take_while(|other| other.0 < age)
-                    .all(|other| !write && !other.1)
+                    .any(|other| write || other.1)
                 // The first one arrived first, and has inherited the
                 // oldest age of them all: whoever waits for a later one
                 // waits for it too.
-                && key.plain.front().is_none_or(|first| {
-                    placed.arrival < *first
-                        && self.plain.get(first).is_none_or(|plain| plain.inherited > age)
+                || key.first_plain().is_some_and(|first| {
+                    placed.arrival > first
+                        || self.plain.get(&first).is_some_and(|plain| plain.inherited <= age)
                 })
-        })
+        };
+        match next_stuck(&placed.keys, placed.stuck_at, keeps_waiting) {
+            None => true,
+            Some(at) => {
+                if let Some(placed) = self.placed.get_mut(&age) {
+                    placed.stuck_at = at;
+                }
+                false
+            }
+        }
     }
 
     /// Marks the reservations younger than `age` that hold one of `keys`
@@ -624,7 +778,8 @@ impl Ordered {
             let keys = plain.keys.clone();
             self.ask_holders(&keys, age, ask);
             for (hash, _) in keys {
-                let queue = self.keys.get(&hash).map(|key| &key.plain);
+                let key = self.keys.get(&hash).and_then(|key| key.crowd.as_ref());
+                let queue = key.map(|crowd| &crowd.plain);
                 let before = queue.and_then(|queue| {
                     let at = queue.binary_search(&arrival).ok()?;
                     at.checked_sub(1).map(|at| queue[at])
@@ -645,14 +800,14 @@ impl Ordered {
         // Taken out while the lists of the keys are worked on.
         let keys = std::mem::take(&mut placed.keys);
         for &(hash, write) in &keys {
-            let waiting = &mut self.keys.entry(hash).or_default().waiting;
+            let waiting = &mut self.keys.entry(hash).or_default().crowd().waiting;
             let at = waiting.partition_point(|other| other.0 < age);
             waiting.insert(at, (age, write));
         }
         self.ask_holders(&keys, age, &mut ask);
         for (hash, _) in &keys {
-            let last = self.keys.get(hash).and_then(|key| key.plain.back());
-            if let Some(&last) = last {
+            let last = self.keys.get(hash).and_then(KeyState::last_plain);
+            if let Some(last) = last {
                 self.inherit(last, age, &mut ask);
             }
         }
@@ -674,8 +829,8 @@ impl Ordered {
         self.set_aside += need;
         for &(hash, write) in &placed.keys {
             let key = self.keys.entry(hash).or_default();
-            if waited && let Some(at) = key.waiting.iter().position(|other| other.0 == age) {
-                key.waiting.remove(at);
+            if waited {
+                key.stop_waiting(age);
             }
             key.hold(age, write);
         }
@@ -696,9 +851,7 @@ impl Ordered {
             };
             let key = entry.get_mut();
             if placed.state == Placed::Waiting {
-                if let Some(at) = key.waiting.iter().position(|other| other.0 == age) {
-                    key.waiting.remove(at);
-                }
+                key.stop_waiting(age);
             } else {
                 key.let_go(age);
             }
@@ -717,20 +870,21 @@ impl Ordered {
     /// `hash`: the one that arrived first, if nothing keeps it waiting any
     /// more. It is taken off the shard.
     fn next_plain(&mut self, hash: u64) -> Option<Waiter> {
-        let arrival = *self.keys.get(&hash)?.plain.front()?;
-        let waiter = self.plain.get(&arrival)?;
-        let ready = waiter.keys.iter().all(|&(hash, write)| {
-            self.keys.get(&hash).is_some_and(|key| {
-                key.plain.front() == Some(&arrival) && !key.is_held_against(write)
-            })
+        let arrival = self.keys.get(&hash)?.first_plain()?;
+        let waiter = self.plain.get_mut(&arrival)?;
+        let stuck = next_stuck(&waiter.keys, waiter.stuck_at, |&(hash, write)| {
+            self.keys
+                .get(&hash)
+                .is_none_or(|key| key.first_plain() != Some(arrival) || key.is_held_against(write))
         });
-        if !ready {
+        if let Some(at) = stuck {
+            waiter.stuck_at = at;
             return None;
         }
         let waiter = self.plain.remove(&arrival)?;
         for &(hash, _) in &waiter.keys {
             if let Entry::Occupied(mut entry) = self.keys.entry(hash) {
-                entry.get_mut().plain.pop_front();
+                entry.get_mut().crowd().plain.pop_front();
                 if entry.get().is_unused() {
                     entry.remove();
                 } else {
@@ -748,10 +902,10 @@ impl Ordered {
         let Some(key) = self.keys.get(&hash) else {
             return;
         };
-        match key.waiting.first() {
+        match key.waiting().first() {
             Some(&(age, true)) => ages.push(age),
             Some(_) => ages.extend(
-                key.waiting
+                key.waiting()
                     .iter()
                     .take_while(|other| !other.1)
                     .map(|other| other.0),
@@ -766,7 +920,7 @@ impl Ordered {
         self.by_conn.get(&u64::from(conn)).is_some_and(|sent| {
             sent.iter()
                 .filter_map(|age| self.undecided.get(age))
-                .any(|command| command.hashes.contains(&hash))
+                .any(|command| command.names(hash))
         })
     }
 }
@@ -839,7 +993,13 @@ impl<S: ServerStore> Dispatcher<S> {
         match step {
             Step::Reserve => self.shard_reserve(ticket, bytes),
             Step::Run => self.shard_run(bytes),
-            Step::Withdraw => self.shard_withdraw(bytes),
+            Step::Withdraw => {
+                self.shard_withdraw(bytes);
+            }
+            Step::Cancel => self.shard_cancel(ticket, bytes),
+            Step::Counter => {
+                self.read_answer(bytes);
+            }
             Step::Accepted => self.accepted(from, bytes, deliver),
             Step::Refused => self.refused(from, bytes),
             Step::GiveWay => self.give_way(bytes, deliver),
@@ -906,9 +1066,13 @@ impl<S: ServerStore> Dispatcher<S> {
         slot: u64,
         what: What,
         parts: Vec<Part>,
-        hashes: Vec<u64>,
+        mut hashes: Vec<u64>,
         charge: usize,
     ) {
+        let keys = hashes.len() as u32;
+        if hashes.len() > Undecided::FEW {
+            hashes.sort_unstable();
+        }
         let ordered = &mut *self.ordered;
         let age = ordered.ages.next(self.id);
         ordered.stats.commands += 1;
@@ -920,7 +1084,7 @@ impl<S: ServerStore> Dispatcher<S> {
                 slot,
                 attempt: 0,
                 what,
-                keys: hashes.len() as u32,
+                keys,
                 charge,
                 parts,
                 hashes,
@@ -976,9 +1140,10 @@ impl<S: ServerStore> Dispatcher<S> {
         }
     }
 
-    /// Tells every shard but `except` to let go of the command `age`.
-    fn withdraw(&mut self, age: u64, except: Option<usize>) {
-        let own = self.id;
+    /// Tells every shard but `refused`, which has refused it, to let go of
+    /// the command `age`.
+    fn cancel(&mut self, age: u64, refused: usize) {
+        self.expect_nothing(age);
         let Some(command) = self.ordered.undecided.get_mut(&age) else {
             return;
         };
@@ -986,28 +1151,42 @@ impl<S: ServerStore> Dispatcher<S> {
             conn: command.conn,
             slot: command.slot,
         };
-        let mut shards = Vec::with_capacity(command.parts.len());
+        let shards: Vec<usize> = command.parts.iter().map(|part| part.shard).collect();
+        for shard in shards.into_iter().filter(|&shard| shard != refused) {
+            self.post(shard, Step::Cancel, ticket, &head(age, 0));
+        }
+    }
+
+    /// The shards that have not answered the last reservation of `age` are
+    /// not waited for any more.
+    fn expect_nothing(&mut self, age: u64) {
+        let Some(command) = self.ordered.undecided.get_mut(&age) else {
+            return;
+        };
         for part in &mut command.parts {
-            if !part.answered && part.shard != own {
+            if !part.answered && part.shard != self.id {
                 self.awaiting = self.awaiting.saturating_sub(1);
             }
             part.answered = true;
             part.accepted = false;
-            if Some(part.shard) != except {
-                shards.push(part.shard);
-            }
         }
-        for shard in shards {
-            self.post(shard, Step::Withdraw, ticket, &head(age, 0));
-        }
+    }
+
+    /// The command and attempt an answer of a shard is about, and the rest
+    /// of the message. The ages of this thread go on from the counter it
+    /// carries, whatever becomes of the answer.
+    fn read_answer<'b>(&mut self, bytes: &'b [u8]) -> (u64, u32, Fields<'b>) {
+        let mut fields = Fields(bytes);
+        let (age, attempt) = (fields.u64(), fields.u32());
+        self.ordered.ages.raise(fields.u64());
+        (age, attempt, fields)
     }
 
     /// The undecided command of this thread that the message `bytes` from
     /// `from` answers, with the rest of the message; `None` if it answers
     /// an earlier attempt.
     fn answered<'b>(&mut self, from: usize, bytes: &'b [u8]) -> Option<(u64, Fields<'b>)> {
-        let mut fields = Fields(bytes);
-        let (age, attempt) = (fields.u64(), fields.u32());
+        let (age, attempt, fields) = self.read_answer(bytes);
         let command = self.ordered.undecided.get_mut(&age)?;
         if command.attempt != attempt {
             return None;
@@ -1052,7 +1231,7 @@ impl<S: ServerStore> Dispatcher<S> {
         let Some((age, fields)) = self.answered(from, bytes) else {
             return;
         };
-        self.withdraw(age, Some(from));
+        self.cancel(age, from);
         let Some(command) = self.forget(age) else {
             return;
         };
@@ -1070,13 +1249,12 @@ impl<S: ServerStore> Dispatcher<S> {
 
     /// A shard asks a command of this thread to give way to an older one.
     fn give_way(&mut self, bytes: &[u8], deliver: &mut impl FnMut(Ticket, Body<'_>)) {
-        let mut fields = Fields(bytes);
-        let (age, attempt) = (fields.u64(), fields.u32());
+        let (age, attempt, _) = self.read_answer(bytes);
         let current = self.ordered.undecided.get(&age);
         match current.map(|command| command.attempt) {
             Some(current) if current == attempt => {
                 self.ordered.stats.gave_way += 1;
-                self.withdraw(age, None);
+                self.expect_nothing(age);
                 if let Some(command) = self.ordered.undecided.get_mut(&age) {
                     command.attempt += 1;
                     if command.what == What::Mget {
@@ -1115,6 +1293,8 @@ impl<S: ServerStore> Dispatcher<S> {
                 sent.remove();
             }
         }
+        trim(&mut ordered.undecided);
+        trim(&mut ordered.by_conn);
         Some(command)
     }
 
@@ -1215,7 +1395,14 @@ impl<S: ServerStore> Dispatcher<S> {
         if keys.any(|key| shard_of(key, self.shards) != shard) {
             return false;
         }
-        let keys = hashed(keys_of(command, routing, &request), write);
+        let (one, all);
+        let keys: &[(u64, bool)] = if matches!(routing, Routing::Key) {
+            one = [(first_hash, write)];
+            &one
+        } else {
+            all = hashed(keys_of(command, routing, &request), write);
+            &all
+        };
         if keys
             .iter()
             .any(|key| self.ordered.follows_undecided(conn, key.0))
@@ -1232,12 +1419,12 @@ impl<S: ServerStore> Dispatcher<S> {
         if shard != self.id {
             return false;
         }
-        if self.ordered.must_wait(&keys) {
+        if self.ordered.must_wait(keys) {
             let ticket = Ticket {
                 conn,
                 slot: queue.pending(),
             };
-            self.wait(self.id, ticket, Plain::Command, raw, keys);
+            self.wait(self.id, ticket, Plain::Command, raw, keys.to_vec());
             return true;
         }
         if self.short_of(self.plain_need(command, request)) {
@@ -1249,37 +1436,65 @@ impl<S: ServerStore> Dispatcher<S> {
 
     // The shard.
 
-    /// A plain operation from thread `from`, while this shard has
-    /// reservations. Returns `true` if it has been dealt with here: it
-    /// waits for a held key, or it is refused for memory that is set
-    /// aside.
+    /// The request `request`, whose bytes are `raw`, from thread `from`,
+    /// while this shard has reservations. Returns `true` if it has been
+    /// dealt with here: it waits for a held key, or it is refused for memory
+    /// that is set aside. Of a command on one key that does not wait, which
+    /// is nearly every one, only the key is hashed and looked up.
     pub(super) fn receive_busy(
         &mut self,
         from: usize,
         ticket: Ticket,
-        plain: Plain,
-        bytes: &[u8],
+        request: Request<'_, '_>,
+        raw: &[u8],
     ) -> bool {
         if self.ordered.keys.is_empty() {
             // This thread only coordinates, or its shard only has figures
             // to send: nothing is held and nothing is set aside.
             return false;
         }
-        let keys = match plain {
-            Plain::Keys(multi) => hashed(
-                KeyList::keys(multi, bytes),
-                matches!(multi, Multi::Del | Multi::Mset),
-            ),
-            Plain::Command => match parse_whole(bytes) {
-                Some((command, keys)) => hashed(keys, !command.is_read()),
-                None => return false,
-            },
+        let Some(command) = request.name().and_then(Command::parse) else {
+            return false;
         };
-        if self.ordered.must_wait(&keys) {
-            self.wait(from, ticket, plain, bytes, keys);
+        let routing = command.routing(request.len());
+        let write = !command.is_read();
+        let (one, all);
+        let keys: &[(u64, bool)] = match routing {
+            Routing::Key => {
+                one = [(key_hash(request.get(1).unwrap_or_default()), write)];
+                &one
+            }
+            _ => {
+                all = hashed(keys_of(command, routing, &request), write);
+                &all
+            }
+        };
+        if self.ordered.must_wait(keys) {
+            self.wait(from, ticket, Plain::Command, raw, keys.to_vec());
             return true;
         }
-        self.refuse_if_short(from, ticket, plain, bytes)
+        self.refuse_if_short(from, ticket, self.plain_need(command, request), None)
+    }
+
+    /// [`receive_busy`](Self::receive_busy) for the keys of a multi-key
+    /// command that are all on this shard.
+    pub(super) fn receive_keys_busy(
+        &mut self,
+        from: usize,
+        ticket: Ticket,
+        multi: Multi,
+        bytes: &[u8],
+    ) -> bool {
+        if self.ordered.keys.is_empty() {
+            return false;
+        }
+        let write = matches!(multi, Multi::Del | Multi::Mset);
+        let keys = hashed(KeyList::keys(multi, bytes), write);
+        if self.ordered.must_wait(&keys) {
+            self.wait(from, ticket, Plain::Keys(multi), bytes, keys);
+            return true;
+        }
+        self.refuse_keys_if_short(from, ticket, multi, bytes)
     }
 
     fn wait(
@@ -1295,7 +1510,7 @@ impl<S: ServerStore> Dispatcher<S> {
         ordered.arrivals += 1;
         for &(hash, _) in &keys {
             let key = ordered.keys.entry(hash).or_default();
-            key.plain.push_back(ordered.arrivals);
+            key.crowd().plain.push_back(ordered.arrivals);
         }
         ordered.plain.insert(
             ordered.arrivals,
@@ -1305,6 +1520,7 @@ impl<S: ServerStore> Dispatcher<S> {
                 plain,
                 bytes: bytes.to_vec(),
                 keys,
+                stuck_at: 0,
                 inherited: u64::MAX,
             },
         );
@@ -1314,19 +1530,27 @@ impl<S: ServerStore> Dispatcher<S> {
     /// Executes a plain command for thread `from` (this thread: for one
     /// of its own connections) and sends the reply to `ticket`.
     fn run_plain(&mut self, from: usize, ticket: Ticket, plain: Plain, bytes: &[u8]) {
-        if self.refuse_if_short(from, ticket, plain, bytes) {
-            return;
-        }
         match plain {
-            Plain::Keys(multi) => self.execute_keys_for(from, ticket, multi, bytes),
+            Plain::Keys(multi) => {
+                if !self.refuse_keys_if_short(from, ticket, multi, bytes) {
+                    self.execute_keys_for(from, ticket, multi, bytes);
+                }
+            }
             Plain::Command => {
                 let mut parser = Parser::new();
-                match parser.parse(bytes) {
-                    Ok(Parsed::Request(request)) if from == self.id => {
-                        self.execute_ticket(ticket, request);
-                    }
-                    Ok(Parsed::Request(request)) => self.execute_for(from, ticket, request),
-                    _ => debug_assert!(false, "a request that was parsed before is malformed"),
+                let Ok(Parsed::Request(request)) = parser.parse(bytes) else {
+                    debug_assert!(false, "a request that was parsed before is malformed");
+                    return;
+                };
+                let command = request.name().and_then(Command::parse);
+                let need = command.map_or(0, |command| self.plain_need(command, request));
+                if self.refuse_if_short(from, ticket, need, None) {
+                    return;
+                }
+                if from == self.id {
+                    self.execute_ticket(ticket, request);
+                } else {
+                    self.execute_for(from, ticket, request);
                 }
             }
         }
@@ -1410,29 +1634,33 @@ impl<S: ServerStore> Dispatcher<S> {
         }
     }
 
-    /// Answers a plain write with the out-of-memory error if it would use
-    /// memory that is set aside; `true` if it did.
-    fn refuse_if_short(&mut self, from: usize, ticket: Ticket, plain: Plain, bytes: &[u8]) -> bool {
-        if self.ordered.set_aside == 0 {
+    /// [`refuse_if_short`](Self::refuse_if_short) for the keys of a
+    /// multi-key command.
+    fn refuse_keys_if_short(
+        &mut self,
+        from: usize,
+        ticket: Ticket,
+        multi: Multi,
+        bytes: &[u8],
+    ) -> bool {
+        if self.ordered.set_aside == 0 || multi != Multi::Mset {
             return false;
         }
-        let (need, keys) = match plain {
-            Plain::Keys(Multi::Mset) => (
-                self.pairs_need(bytes),
-                KeyList::keys(Multi::Mset, bytes).count() as u32,
-            ),
-            Plain::Keys(_) => return false,
-            Plain::Command => {
-                let mut parser = Parser::new();
-                let Ok(Parsed::Request(request)) = parser.parse(bytes) else {
-                    return false;
-                };
-                let Some(command) = request.name().and_then(Command::parse) else {
-                    return false;
-                };
-                (self.plain_need(command, request), 1)
-            }
-        };
+        let keys = KeyList::keys(multi, bytes).count() as u32;
+        self.refuse_if_short(from, ticket, self.pairs_need(bytes), Some(keys))
+    }
+
+    /// Answers a plain write that stores `need` bytes with the
+    /// out-of-memory error if it would use memory that is set aside; `true`
+    /// if it did. `keys` is how many pairs it has if it is the part of this
+    /// shard of an `MSET`.
+    fn refuse_if_short(
+        &mut self,
+        from: usize,
+        ticket: Ticket,
+        need: usize,
+        keys: Option<u32>,
+    ) -> bool {
         if !self.short_of(need) {
             return false;
         }
@@ -1447,9 +1675,9 @@ impl<S: ServerStore> Dispatcher<S> {
         let start = back.data.len();
         back.data.extend_from_slice(&error);
         let range = start..back.data.len();
-        let outcome = match plain {
-            Plain::Keys(_) => Outcome::Status { error: range, keys },
-            Plain::Command => Outcome::Bytes(range),
+        let outcome = match keys {
+            Some(keys) => Outcome::Status { error: range, keys },
+            None => Outcome::Bytes(range),
         };
         back.replies.push(Reply { ticket, outcome });
         true
@@ -1458,6 +1686,10 @@ impl<S: ServerStore> Dispatcher<S> {
     /// Step 1, on a shard: accepts the reservation if its turn has come
     /// already, or else puts it in the lists of its keys, and asks the
     /// younger commands it waits for to give way.
+    ///
+    /// A command that gave way is reserved again in place of what it has
+    /// here. Who can have its keys now is only looked at when it is in its
+    /// new place: it is at no moment missing on a shard it has reached.
     fn shard_reserve(&mut self, ticket: Ticket, bytes: &[u8]) {
         let mut fields = Fields(bytes);
         let (age, attempt) = (fields.u64(), fields.u32());
@@ -1478,10 +1710,16 @@ impl<S: ServerStore> Dispatcher<S> {
                 hashed(KeyList::keys(what.list(), payload), true)
             }
         };
+        let before = self.ordered.take(age);
+        if let Some(before) = &before {
+            debug_assert!(before.attempt < attempt, "a command is reserved twice");
+            self.passed(before);
+        }
         let ordered = &mut *self.ordered;
         ordered.ages.see(age);
         ordered.arrivals += 1;
-        let before = ordered.placed.insert(
+        ordered.keys.reserve(keys.len());
+        ordered.placed.insert(
             age,
             Reservation {
                 attempt,
@@ -1493,19 +1731,24 @@ impl<S: ServerStore> Dispatcher<S> {
                 keys,
                 payload: payload.to_vec(),
                 state: Placed::New,
+                stuck_at: 0,
                 asked: false,
                 need: 0,
                 accepted_at: 0,
             },
         );
-        debug_assert!(before.is_none(), "a command is reserved twice");
         if ordered.can_hold(age) {
-            return self.shard_hold(age);
+            self.shard_hold(age);
+        } else {
+            ordered.stats.queued += 1;
+            for (younger, attempt, ticket) in ordered.queue(age) {
+                let to = Ages::thread(younger);
+                let bytes = answer_head(younger, attempt, &self.ordered.ages);
+                self.post(to, Step::GiveWay, ticket, &bytes);
+            }
         }
-        ordered.stats.queued += 1;
-        for (younger, attempt, ticket) in ordered.queue(age) {
-            let to = Ages::thread(younger);
-            self.post(to, Step::GiveWay, ticket, &head(younger, attempt));
+        if before.is_some() {
+            self.shard_settle();
         }
     }
 
@@ -1534,7 +1777,12 @@ impl<S: ServerStore> Dispatcher<S> {
                 }
             }
         }
-        self.ordered.freed.clear();
+        let ordered = &mut *self.ordered;
+        ordered.freed.clear();
+        ordered.freed.shrink_to(KEPT);
+        trim(&mut ordered.keys);
+        trim(&mut ordered.placed);
+        trim(&mut ordered.plain);
     }
 
     /// The turn of the reservation `age` has come: its keys are held from
@@ -1557,7 +1805,7 @@ impl<S: ServerStore> Dispatcher<S> {
         {
             self.ordered.stats.refused += 1;
             self.ordered.take(age);
-            let mut bytes = head(age, attempt).to_vec();
+            let mut bytes = answer_head(age, attempt, &self.ordered.ages).to_vec();
             command::store_error(&mut bytes, StoreError::OutOfMemory);
             return self.post(Ages::thread(age), Step::Refused, ticket, &bytes);
         }
@@ -1591,7 +1839,7 @@ impl<S: ServerStore> Dispatcher<S> {
         for key in keys {
             let hash = key_hash(key);
             if hot.is_replicated(hash, key) && !copied.iter().any(|found| found.0 == hash) {
-                hot.mark_dropping(hash);
+                hot.take_back(hash);
                 copied.push((hash, key.to_vec()));
             }
         }
@@ -1629,6 +1877,7 @@ impl<S: ServerStore> Dispatcher<S> {
         }
         placed.state = Placed::Accepted;
         placed.accepted_at = ordered.arrivals;
+        let head = answer_head(age, attempt, &ordered.ages);
         let time_ms = placed.time_ms;
         let store = self.engine.store_mut();
         let mut exists = |key: &[u8]| store.expiry(key, time_ms) != KeyExpiry::Missing;
@@ -1642,7 +1891,9 @@ impl<S: ServerStore> Dispatcher<S> {
             &mut self.outgoing[to].data
         };
         let begin = bytes.len();
-        bytes.extend_from_slice(&head(age, attempt));
+        bytes.extend_from_slice(&head);
+        // `found` and `any`, which are known at the end.
+        let results = bytes.len();
         bytes.extend_from_slice(&[0; 5]);
         match placed.what {
             What::Mget => {
@@ -1664,21 +1915,21 @@ impl<S: ServerStore> Dispatcher<S> {
                 found = keys.filter(|key| exists(key)).count() as u32;
             }
             What::Del => {
-                // A key named twice is removed once.
-                let mut seen: Vec<&[u8]> = Vec::new();
-                for key in KeyList::keys(Multi::Del, &placed.payload) {
-                    if !seen.contains(&key) {
-                        seen.push(key);
-                        found += u32::from(exists(key));
-                    }
+                // A key named twice is removed once. There is none if there
+                // are as many hashes, each of which is listed once.
+                let mut keys: Vec<&[u8]> = KeyList::keys(Multi::Del, &placed.payload).collect();
+                if keys.len() != placed.keys.len() {
+                    keys.sort_unstable();
+                    keys.dedup();
                 }
+                found = keys.into_iter().filter(|key| exists(key)).count() as u32;
             }
             What::Msetnx => any = KeyList::keys(Multi::Mset, &placed.payload).any(exists),
             What::Mset | What::Whole => {}
         }
         let ticket = placed.ticket;
-        bytes[begin + 12..begin + 16].copy_from_slice(&found.to_le_bytes());
-        bytes[begin + 16] = u8::from(any);
+        bytes[results..results + 4].copy_from_slice(&found.to_le_bytes());
+        bytes[results + 4] = u8::from(any);
         if to == self.id {
             self.ordered.local.push_back((Step::Accepted, ticket, own));
         } else {
@@ -1732,14 +1983,30 @@ impl<S: ServerStore> Dispatcher<S> {
         self.shard_settle();
     }
 
-    /// Lets go of the keys of a command that only read, found that it has
-    /// nothing to do, or gave way.
-    fn shard_withdraw(&mut self, bytes: &[u8]) {
+    /// Lets go of the keys of a command that only read, or found that it has
+    /// nothing to do.
+    /// Returns in which state it was.
+    fn shard_withdraw(&mut self, bytes: &[u8]) -> Option<Placed> {
         let age = Fields(bytes).u64();
         // A shard that refused has dropped the reservation itself.
-        if let Some(placed) = self.ordered.take(age) {
-            self.passed(&placed);
-            self.shard_settle();
+        let placed = self.ordered.take(age)?;
+        self.passed(&placed);
+        self.shard_settle();
+        Some(placed.state)
+    }
+
+    /// Lets go of the keys of a command that another shard has refused. If
+    /// this shard has not accepted it, the coordinator has not heard from
+    /// it, and need not ever: it could go on with commands that are refused
+    /// and are older than one that waits here, which would be asked to give
+    /// way to each of them. So it is told the counter.
+    fn shard_cancel(&mut self, ticket: Ticket, bytes: &[u8]) {
+        let state = self.shard_withdraw(bytes);
+        let age = Fields(bytes).u64();
+        let to = Ages::thread(age);
+        if to != self.id && state.is_some_and(|state| state != Placed::Accepted) {
+            let bytes = answer_head(age, 0, &self.ordered.ages);
+            self.post(to, Step::Counter, ticket, &bytes);
         }
     }
 
@@ -1858,6 +2125,7 @@ mod tests {
             writes: keys.iter().any(|key| key.1),
             payload: Vec::new(),
             state: Placed::New,
+            stuck_at: 0,
             asked: false,
             need: 0,
             accepted_at: 0,
@@ -1877,7 +2145,7 @@ mod tests {
         ordered.arrivals += 1;
         for (hash, _) in keys {
             let key = ordered.keys.entry(*hash).or_default();
-            key.plain.push_back(ordered.arrivals);
+            key.crowd().plain.push_back(ordered.arrivals);
         }
         let waiter = Waiter {
             from: 0,
@@ -1885,6 +2153,7 @@ mod tests {
             plain: Plain::Command,
             bytes: Vec::new(),
             keys: keys.to_vec(),
+            stuck_at: 0,
             inherited: u64::MAX,
         };
         ordered.plain.insert(ordered.arrivals, waiter);
