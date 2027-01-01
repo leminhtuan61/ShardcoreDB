@@ -82,7 +82,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-mix=all runs=30 duration=60s threads=1,2,4 workloads=register,multikey,counter,expiry first=1 out= scratch= hold=
+mix=all runs=30 duration=60s threads=1,2,4 workloads=register,multikey,counter,expiry first=1 out='' scratch='' hold=''
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -mix) mix="$2"; shift 2 ;;
