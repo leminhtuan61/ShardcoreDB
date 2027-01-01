@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "shardcoredb"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "core_affinity",
  "io-uring",
@@ -908,14 +908,14 @@ dependencies = [
 
 [[package]]
 name = "shardcoredb-loadgen"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "shardcoredb-replication"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "proptest",
@@ -926,18 +926,18 @@ dependencies = [
 
 [[package]]
 name = "shardcoredb-resp"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "shardcoredb-spsc"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "shardcoredb-storage"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "criterion",
  "proptest",

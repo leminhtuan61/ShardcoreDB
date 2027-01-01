@@ -1,10 +1,10 @@
 # Limitations
 
 ShardcoreDB is in early development and is not ready for production. This page lists what it
-does not do: first what is deliberately left out of the first release, then the known limits
+does not do: first what is deliberately left out of version 0.1.0, then the known limits
 of the code on `main`, then those of a [replicated cluster](#replication).
 
-## Out of scope for the first release
+## Not in version 0.1.0
 
 - Lua scripting, and a cluster mode in the sense of Redis Cluster (slots, `-MOVED`, keys
   spread over nodes).

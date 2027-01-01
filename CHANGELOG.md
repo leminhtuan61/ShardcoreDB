@@ -1,0 +1,60 @@
+# Changelog
+
+## 0.1.0
+
+The first release: an in-memory key-value store for Linux that speaks a
+subset of the Redis protocol (RESP2). One process runs one thread per
+core; each thread has its own io_uring event loop and its own shard of
+the keys. It is in early development and not ready for production.
+
+### What it can do
+
+- Strings (`GET`, `MGET`, `SET` with its options, `SETEX`, `PSETEX`,
+  `MSET`, `MSETNX`, `DEL`, `EXISTS`), counters (`INCR`, `INCRBY`,
+  `DECR`, `DECRBY`) and time limits on keys (the `EXPIRE` family,
+  `TTL`, `PTTL`, `PERSIST`).
+- Hashes, lists, sets and sorted sets, and `TYPE`.
+- `MGET`, `MSET`, `MSETNX`, `DEL` and `EXISTS` are atomic on keys of any
+  shards (`--multi-key atomic`, the default), or split by shard
+  (`--multi-key split`).
+- Transactions on keys of any shards: `MULTI`, `EXEC`, `DISCARD`,
+  `WATCH`, `UNWATCH`.
+- A memory limit (`--max-memory`), and eviction of strings that have not
+  been used lately (`--max-memory-policy allkeys-clock` or
+  `volatile-clock`).
+- Snapshots without `fork` on request (`BGSAVE`, `SAVE`), loaded at
+  startup.
+- Limits for clients that do not read their replies.
+- Replication with the cargo feature `replication`, which is off by
+  default: a write-ahead log and a Raft group per shard, one leader node
+  at a time, snapshots sent to a node that is far behind, and nodes
+  added, promoted and removed with the `MEMBER` commands. An answered
+  write is kept through the loss of one of three nodes.
+
+The commands and their options are in [docs/commands.md](docs/commands.md).
+
+### Known limits
+
+- Without replication, writes made after the last snapshot are lost when
+  the server stops. There is no automatic snapshot and no append-only
+  log.
+- On a replicated node (`--peers`) there are strings, counters and time
+  limits only: no hashes, lists, sets or sorted sets, no transactions, no
+  eviction, and commands on keys of several shards are not atomic.
+- Replication has only run on one arm64 machine, with the nodes reaching
+  each other over loopback. Power loss, real disks, x86-64, nodes on
+  several hosts and runs of more than 30 minutes have not been tested.
+  One node serves all clients, and a client has to find the leader
+  itself.
+- Hashes, lists, sets and sorted sets are never evicted.
+- A snapshot is exact per shard, but the shards start it at different
+  moments.
+- No authentication, no TLS, no RESP3, no scripting, no pub/sub, no
+  streams, no blocking commands, no cluster mode, no configuration file.
+- Shutdown is not graceful: requests in progress are abandoned.
+- Linux with kernel 6.0 or later, at most 256 threads.
+- All performance figures come from one laptop (a Docker Desktop VM on an
+  Apple M1 Pro) and say nothing about more than 4 cores.
+
+The full lists are in [docs/limitations.md](docs/limitations.md) and
+[docs/replication.md](docs/replication.md#limits-and-what-has-not-been-verified).

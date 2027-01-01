@@ -1,7 +1,8 @@
 # Status and roadmap
 
-**Early development — not ready for production.** There is no released version; interfaces,
-the on-disk format and the command set can all change.
+**Early development — not ready for production.** Version 0.1.0 is the first release
+([changelog](../CHANGELOG.md)); interfaces, the on-disk format and the command set can still
+change between versions.
 
 ## Status labels
 
@@ -9,8 +10,8 @@ the on-disk format and the command set can all change.
 |---|---|
 | **Implemented** | In the code on `main` |
 | **In progress** | Being built; not on `main` yet, or only partly |
-| **Planned** | Designed for the first release; not started |
-| **Future** | A direction after the first release; no commitment |
+| **Planned** | Designed; not started, and not in version 0.1.0 |
+| **Future** | A direction for later; no commitment |
 
 ## Component status
 
@@ -39,7 +40,7 @@ the on-disk format and the command set can all change.
 
 ## Roadmap
 
-Directions after the first release. These are planned designs, not commitments. Of them
+Directions after version 0.1.0. These are planned designs, not commitments. Of them
 only replication is started, and it took another form than the one drawn here: every shard
 is replicated synchronously by Raft, with a write-ahead log of its own, behind the cargo
 feature `replication` ([Replication](replication.md)). The durability and replication

@@ -115,7 +115,7 @@ shardcoredb: cluster 7 is founded, with the mark 4410d9c1e07f2b68
 Each node prints its client address on standard output and the rest on standard error:
 
 ```text
-shardcoredb 0.0.0 with 2 threads listening on 127.0.0.1:6381
+shardcoredb 0.1.0 with 2 threads listening on 127.0.0.1:6381
 shardcoredb: node 1 of cluster 7, one of 3 nodes, with its snapshots and logs in /data/n1: it serves clients once it leads, and answers -READONLY or -TRYAGAIN until then
 shardcoredb: shard 0: connected to node 2
 shardcoredb: shard 1: connected to node 2
@@ -150,7 +150,7 @@ answer a read from its copy of a key without asking the shard's group whether th
 current. `--snapshot-dir` is refused too; a replicated node keeps its snapshots in the
 data directory. `--multi-key` is `split` on a replicated node and `--multi-key atomic` is
 refused: every shard carries out its part of a command through its own log
-([below](#multi-key-commands)).
+([below](#commands-on-several-keys)).
 
 ### A cluster id of its own for every cluster
 
