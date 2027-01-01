@@ -23,6 +23,7 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 | `TTL key`, `PTTL key` | |
 | `PERSIST key` | |
 | `INCR key`, `INCRBY key increment`, `DECR key`, `DECRBY key decrement` | 64-bit signed integers. The key keeps its time limit. |
+| The commands on [hashes](#hashes), and `TYPE key` | Not on a node started with `--peers`. |
 | `DBSIZE` | Keys on all shards, added up; each shard counts at its own moment, after every command that has been answered. Can include expired keys that have not been removed yet. On a node started with `--peers` it is a read of every shard, answered by the node that leads; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
 | `INFO [section ...]` | Sections `Server`, `Clients`, `Memory`, `Persistence`, `Stats` and `Keyspace`, added up over all shards; see [INFO fields](#info-fields). `redis_version` is reported for clients that choose their commands by it. A node started with `--peers` has a `Replication` section as well; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
 | `BGSAVE`, `SAVE`, `LASTSAVE` | See [Snapshots](snapshots.md). They need `--snapshot-dir`; without it `BGSAVE` and `SAVE` are answered with an error. On a node started with `--peers` they ask every shard of that node for its own snapshot, and `LASTSAVE` is the oldest of the shards' last ones; see [A single replicated node](configuration.md#a-single-replicated-node). |
@@ -36,6 +37,50 @@ nobody touches again are removed by a background sweep on each thread. The serve
 clock once per event-loop iteration, so expiry is accurate to about a millisecond under load.
 On a node started with `--peers` a read removes nothing, and expired keys are removed by
 the time of the shard's log; see [Expiry and time](replication.md#expiry-and-time).
+
+## Hashes
+
+A key can hold a hash, a map from fields to values, instead of a string.
+
+| Command | Reply |
+|---|---|
+| `HSET key field value [field value ...]` | How many of the fields are new. All of the fields are stored or, if there is no memory for all of them, none |
+| `HSETNX key field value` | `1` if the field was stored, `0` if it was there |
+| `HGET key field` | The value, or nil |
+| `HMGET key field [field ...]` | One value or nil for each field |
+| `HGETALL key` | Fields and values in turn, in no particular order |
+| `HKEYS key`, `HVALS key` | The fields, the values |
+| `HDEL key field [field ...]` | How many of the fields were there. The key goes with its last field |
+| `HEXISTS key field` | `1` or `0` |
+| `HLEN key` | The number of fields |
+| `HSTRLEN key field` | The length of the value, `0` if there is none |
+| `HINCRBY key field increment` | The new value. 64-bit signed integers; a missing field counts as 0 |
+| `TYPE key` | `string`, `hash` or `none` |
+
+A command on hashes that meets a string, and `GET` or one of the `INCR` family that meets a
+hash, is answered with `WRONGTYPE Operation against a key holding the wrong kind of value`.
+`SET`, `MSET`, `DEL`, `EXISTS`, the `EXPIRE` family, `TTL` and `PERSIST` work on a key of
+either type, and `MGET` gives nil for a hash, as in Redis. The time limit belongs to the key;
+fields have none.
+
+Differences from Redis:
+
+- **An `HSET` that runs out of memory stores nothing.** The room for the whole command is
+  checked first; the reply is `-OOM the shard is out of memory`. (An `MSET` can store some of
+  its pairs.) `HDEL` and `DEL` work whether or not there is memory left.
+- **A reply that could not be delivered is an error.** When the reply to `HGETALL`, `HKEYS`,
+  `HVALS` or `HMGET` alone would be longer than `--output-buffer-hard-limit`, the reply is
+  `-ERR the reply is longer than the hard limit of the output buffer, <n> bytes`, and the
+  connection stays open. Redis builds the reply and then closes the connection, if it has such
+  a limit for the client. With the limit off (`0`) there is no such check.
+- The order of the fields is not that of Redis, and it changes when fields are added or
+  removed. Small hashes list their fields in no promised order either.
+- Hashes are not [evicted](configuration.md#eviction), whatever the policy.
+- `HSCAN`, `HINCRBYFLOAT`, `HRANDFIELD`, `HMSET`, time limits on fields (`HEXPIRE` and
+  others), `OBJECT` and `MEMORY` are not supported.
+
+How hashes are stored, and what a field costs, is under
+[Data types](architecture.md#data-types).
 
 ## Hash tags
 
@@ -60,8 +105,9 @@ then still loads correctly, each key going to the shard that owns it now (see
 
 ## On a replicated node
 
-On a node started with `--peers` ([Replication](replication.md)) the commands are the same,
-and who answers them differs. One node of the cluster, the leader node, executes commands
+On a node started with `--peers` ([Replication](replication.md)) the commands are the same
+but for those on [hashes](#hashes) and `TYPE`, which every node refuses (`-ERR 'hset' is not
+supported on a server started with --peers`), and who answers them differs. One node of the cluster, the leader node, executes commands
 on keys; the others refuse them.
 
 | Commands | On the leader node | On the other nodes |
@@ -104,7 +150,7 @@ All figures are sums over the shards.
 
 | Field | Meaning |
 |---|---|
-| `used_memory` | Memory of the storage engine by its own accounting: the log segments it holds (with their dead and unused bytes), the items too large for the log, the index, and the buffer of a snapshot in progress. Not process memory |
+| `used_memory` | Memory of the storage engine by its own accounting: the log segments it holds (with their dead and unused bytes), the items too large for the log, the index, what large hashes keep outside the log, and the buffer of a snapshot in progress. Not process memory |
 | `maxmemory` | The memory limit (`--max-memory`), `0` if there is none. It limits the log segments and the large items; see [Server options](configuration.md) |
 | `maxmemory_policy` | What happens to a write that finds no room (`--max-memory-policy`): `noeviction`, `allkeys-clock` or `volatile-clock`. See [Eviction](configuration.md#eviction) |
 | `log_live_bytes` | Bytes of the items in the log that are in use. Items over 4096 bytes are not in the log and not counted here |

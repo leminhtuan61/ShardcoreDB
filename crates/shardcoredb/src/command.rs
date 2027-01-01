@@ -7,6 +7,7 @@
 //! - counters: `INCR`, `DECR`, `INCRBY`, `DECRBY`;
 //! - expiry: `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT` (with
 //!   `NX`/`XX`/`GT`/`LT`), `TTL`, `PTTL`, `PERSIST`;
+//! - hashes, and `TYPE`: in the module `collections`;
 //! - `PING`, and minimal `HELLO`, `COMMAND` and `CLIENT SETINFO`/`SETNAME` so
 //!   that clients can complete their connection handshake.
 //!
@@ -48,6 +49,7 @@ use shardcoredb_storage::{
     KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, StoreError, Sweep,
 };
 
+use crate::collections::{CollectionCommand, WRONG_TYPE};
 use crate::dispatch::ServerStore;
 
 const SYNTAX: &str = "ERR syntax error";
@@ -61,7 +63,7 @@ pub(crate) fn store_error(out: &mut Vec<u8>, error: StoreError) {
         _ => encode::error(out, &format!("ERR {error}")),
     }
 }
-const NOT_AN_INTEGER: &str = "ERR value is not an integer or out of range";
+pub(crate) const NOT_AN_INTEGER: &str = "ERR value is not an integer or out of range";
 
 /// The commands the server knows by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +92,8 @@ pub(crate) enum Command {
     Hello,
     Introspect,
     Client,
+    /// A command on a hash, or `TYPE`.
+    Collection(CollectionCommand),
 }
 
 /// How a request is spread over shards.
@@ -140,16 +144,20 @@ impl Command {
             b"HELLO" => Self::Hello,
             b"COMMAND" => Self::Introspect,
             b"CLIENT" => Self::Client,
-            _ => return None,
+            upper => match CollectionCommand::parse(upper) {
+                Some(command) => Self::Collection(command),
+                _ => return None,
+            },
         })
     }
 
     /// `true` if the command never changes its keys.
     pub(crate) fn is_read(self) -> bool {
-        matches!(
-            self,
-            Self::Get | Self::Mget | Self::Exists | Self::Ttl | Self::Pttl
-        )
+        match self {
+            Self::Get | Self::Mget | Self::Exists | Self::Ttl | Self::Pttl => true,
+            Self::Collection(command) => command.is_read(),
+            _ => false,
+        }
     }
 
     /// The name used in error messages.
@@ -179,6 +187,7 @@ impl Command {
             Self::Hello => "hello",
             Self::Introspect => "command",
             Self::Client => "client",
+            Self::Collection(command) => command.name(),
         }
     }
 
@@ -200,6 +209,7 @@ impl Command {
             Self::Ping => args <= 2,
             Self::Client => args >= 2,
             Self::Hello | Self::Introspect => true,
+            Self::Collection(command) => command.arity_ok(args),
         }
     }
 
@@ -227,8 +237,10 @@ impl Command {
 /// executed in that iteration sees the same time.
 #[derive(Debug, Default)]
 pub struct Engine<S> {
-    store: S,
-    now_ms: u64,
+    pub(crate) store: S,
+    pub(crate) now_ms: u64,
+    /// See [`set_reply_limit`](Self::set_reply_limit).
+    pub(crate) reply_limit: usize,
 }
 
 /// The keys of an `MSET` or `MSETNX` and the lengths of their values.
@@ -246,7 +258,11 @@ const MAX_INTEGER_LEN: usize = 20;
 
 impl<S: ServerStore> Engine<S> {
     pub fn new(store: S) -> Self {
-        Self { store, now_ms: 0 }
+        Self {
+            store,
+            now_ms: 0,
+            reply_limit: 0,
+        }
     }
 
     /// Executes a read (`GET`, `MGET`, `EXISTS`, `TTL`, `PTTL`) and
@@ -416,7 +432,11 @@ impl<S: ServerStore> Engine<S> {
         // The arity was checked, so the arguments read below exist.
         let arg = |index| request.get(index).unwrap_or_default();
         match command {
-            Command::Get => self.mget_element(arg(1), out),
+            Command::Get => match self.store.get_string(arg(1), self.now_ms) {
+                Ok(Some(value)) => encode::bulk_string(out, value),
+                Ok(None) => encode::null(out),
+                Err(_) => encode::error(out, WRONG_TYPE),
+            },
             Command::Set => self.set(request, out),
             Command::Setex => self.set_with_ttl(command, arg(1), arg(2), arg(3), 1000, out),
             Command::Psetex => self.set_with_ttl(command, arg(1), arg(2), arg(3), 1, out),
@@ -490,6 +510,7 @@ impl<S: ServerStore> Engine<S> {
             Command::Hello => hello(request, out),
             Command::Introspect => self::command(request, out),
             Command::Client => client(request, out),
+            Command::Collection(command) => self.execute_collection(command, request, out),
         }
     }
 
@@ -635,8 +656,9 @@ impl<S: ServerStore> Engine<S> {
         self.store.expiry(key, self.now_ms) != KeyExpiry::Missing
     }
 
-    /// Appends the value of `key` as a bulk string, or null: the reply to a
-    /// `GET` and one element of an `MGET` reply.
+    /// Appends the value of `key` as a bulk string, or null if it is missing
+    /// or holds something else than a string: one element of an `MGET`
+    /// reply.
     pub fn mget_element(&mut self, key: &[u8], out: &mut Vec<u8>) {
         match self.store.get(key, self.now_ms) {
             Some(value) => encode::bulk_string(out, value),
@@ -648,12 +670,13 @@ impl<S: ServerStore> Engine<S> {
     /// signed integer stored at `key`, which counts as 0 if it is missing.
     /// The key keeps its deadline.
     fn incr_by(&mut self, key: &[u8], delta: i64, out: &mut Vec<u8>) {
-        let current = match self.store.get(key, self.now_ms) {
-            None => 0,
-            Some(value) => match parse_i64(value) {
+        let current = match self.store.get_string(key, self.now_ms) {
+            Ok(None) => 0,
+            Ok(Some(value)) => match parse_i64(value) {
                 Some(current) => current,
                 None => return encode::error(out, NOT_AN_INTEGER),
             },
+            Err(_) => return encode::error(out, WRONG_TYPE),
         };
         let Some(sum) = current.checked_add(delta) else {
             return encode::error(out, "ERR increment or decrement would overflow");
@@ -958,7 +981,7 @@ fn push_sanitised(message: &mut String, bytes: &[u8], budget: &mut usize) {
 /// Parses a decimal integer the way Redis does: the one spelling a number
 /// has when printed. An optional `-`, then digits; no `+`, no blanks, no
 /// leading zeros and no `-0`.
-fn parse_i64(digits: &[u8]) -> Option<i64> {
+pub(crate) fn parse_i64(digits: &[u8]) -> Option<i64> {
     if digits == b"0" {
         return Some(0);
     }

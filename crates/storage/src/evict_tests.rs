@@ -13,8 +13,8 @@ use crate::engine::{Config, Engine};
 use crate::index::IndexConfig;
 use crate::snapshot_tests::{Rng, Taking};
 use crate::{
-    Demand, EvictionPolicy, HashMapStore, KeyExpiry, Room, SetCondition, SetExpiry, SetOptions,
-    SetOutcome, ShardStore, StoreError,
+    CollectionStore, Demand, EvictionPolicy, HashMapStore, KeyExpiry, KeyType, Room, SetCondition,
+    SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError,
 };
 
 /// What is refused, and with what left; what one write costs.
@@ -252,9 +252,12 @@ fn what_counts_as_a_use() {
         engine
     };
     type Use = fn(&mut Engine);
-    let uses: [(&str, Use); 7] = [
+    let uses: [(&str, Use); 8] = [
         ("get", |e| {
             e.get(b"k", 0).unwrap();
+        }),
+        ("get, of a store that also holds hashes", |e| {
+            e.get_string(b"k", 0).unwrap().unwrap();
         }),
         ("overwrite in place", |e| {
             e.set(b"k", b"other", PLAIN, 0).unwrap();
@@ -294,6 +297,7 @@ fn what_counts_as_a_use() {
     assert_eq!(engine.expiry(b"k", 0), KeyExpiry::Never);
     assert!(engine.peek(b"k", 0).is_some());
     engine.peek_expiry(b"k", 0);
+    assert_eq!(engine.key_type(b"k", 0), Some(KeyType::String));
     engine.prefetch_index(b"k");
     engine.prefetch_item(b"k");
     assert_eq!(

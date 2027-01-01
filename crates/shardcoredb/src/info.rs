@@ -190,6 +190,9 @@ pub struct ServerState {
     last_duration_ms: AtomicU64,
     /// Number of keys in the last snapshot that succeeded.
     last_keys: AtomicU64,
+    /// Records of the snapshot in progress that are no keys but parts of
+    /// large collections, as far as its shards have reported them.
+    saving_parts: AtomicU64,
     /// Connections open, over all threads.
     clients: AtomicU64,
     /// Connections among them that are paused: no requests are taken from
@@ -256,6 +259,7 @@ impl ServerState {
             last_ok: AtomicBool::new(true),
             last_duration_ms: AtomicU64::new(u64::MAX),
             last_keys: AtomicU64::new(0),
+            saving_parts: AtomicU64::new(0),
             clients: AtomicU64::new(0),
             paused_clients: AtomicU64::new(0),
             shards_behind: AtomicU32::new(0),
@@ -453,17 +457,26 @@ impl ServerState {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()?;
         self.save_started_ms.store(now_ms, Ordering::SeqCst);
+        self.saving_parts.store(0, Ordering::SeqCst);
         Some(self.generation.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
+    /// A shard has written its part of the snapshot in progress, and `parts`
+    /// of its records are no keys but parts of large collections. Called
+    /// before the shard reports that it is done.
+    pub fn add_snapshot_parts(&self, parts: u64) {
+        self.saving_parts.fetch_add(parts, Ordering::SeqCst);
+    }
+
     /// Records how the snapshot in progress ended. `committed` describes it
-    /// if it succeeded: generation, number of shards, number of keys.
+    /// if it succeeded: generation, number of shards, number of records.
     pub fn end_save(&self, committed: Option<(u64, usize, u64)>, now_ms: u64) {
         let started_ms = self.save_started_ms.load(Ordering::SeqCst);
         self.last_duration_ms
             .store(now_ms.saturating_sub(started_ms), Ordering::SeqCst);
         self.last_ok.store(committed.is_some(), Ordering::SeqCst);
-        if let Some((generation, shards, keys)) = committed {
+        if let Some((generation, shards, records)) = committed {
+            let keys = records.saturating_sub(self.saving_parts.load(Ordering::SeqCst));
             self.committed_generation
                 .store(generation, Ordering::SeqCst);
             self.committed_shards.store(shards as u32, Ordering::SeqCst);

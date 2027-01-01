@@ -740,6 +740,11 @@ impl<S: ServerStore> Dispatcher<S> {
                 None => (Command::Ping, Routing::Anywhere),
             },
         };
+        // Before anything that could bring it to the log, here and for a
+        // command from another thread in `receive_replicated`.
+        if let Command::Collection(refused) = command {
+            return refused.refuse(queue.local());
+        }
         match routing {
             Routing::Anywhere if command == Command::Hello => self.hello(queue, request),
             // Includes arity errors and unknown commands.
@@ -1143,6 +1148,18 @@ impl<S: ServerStore> Dispatcher<S> {
                     let ticket = Waiting::new(sender, op.ticket);
                     let state = self.replicated.as_deref_mut().expect(NOT_REPLICATED);
                     match (command, request) {
+                        // Never sent: the thread that received it from the
+                        // client has refused it. The log and the reads
+                        // from it must not get it in any case.
+                        (Some(Command::Collection(refused)), _) => {
+                            let back = &mut self.outgoing[from];
+                            let start = back.data.len();
+                            refused.refuse(&mut back.data);
+                            back.replies.push(Reply {
+                                ticket: op.ticket,
+                                outcome: Outcome::Bytes(start..back.data.len()),
+                            });
+                        }
                         (Some(command), _) if command.is_read() => state.read(ticket, bytes),
                         (Some(command), Some(request)) => {
                             let need = self.engine.write_need(command, request, state.largest);
@@ -1562,13 +1579,14 @@ impl<S: ServerStore> Dispatcher<S> {
 
 #[cfg(test)]
 mod tests {
-    use shardcoredb_replication::commit::class::{COMMANDS, Class};
+    use shardcoredb_replication::commit::class::{COMMANDS, Class, classify};
     use shardcoredb_replication::group::silent;
     use shardcoredb_replication::node::{NodeConfig, NodeView, ShardState};
     use shardcoredb_replication::shard::{Shard, ShardConfig};
 
     use super::super::tests::{Recording, hints, keys_of_shard};
     use super::*;
+    use crate::collections::CollectionCommand;
 
     #[test]
     fn a_ticket_is_three_words() {
@@ -1630,6 +1648,8 @@ mod tests {
             | Command::Hello
             | Command::Introspect
             | Command::Client => KNOWN.contains(&command),
+            // Refused before it gets anywhere, so without a class.
+            Command::Collection(_) => false,
         }
     }
 
@@ -1671,6 +1691,10 @@ mod tests {
             assert!(listed.contains(&command), "{command:?} has no class");
         }
         assert_eq!(listed.len(), KNOWN.len(), "a command is listed twice");
+        for refused in CollectionCommand::ALL {
+            assert_eq!(classify(refused.name().as_bytes()), None);
+            assert!(!is_known(Command::Collection(refused)));
+        }
     }
 
     #[test]
@@ -2108,6 +2132,69 @@ mod tests {
         });
         assert_eq!(stopped, Err(Stop::Memory));
         assert!(stopped.unwrap_err().to_string().contains("--max-memory"));
+    }
+
+    /// On every way in: from a client of this thread, for a key of any
+    /// shard, and from another thread, which never sends one.
+    #[test]
+    fn commands_on_collections_do_not_reach_the_log_or_another_thread() {
+        let config = ShardConfig::new(NodeConfig::new(1, &[1], 2), 0);
+        let (mut replica, start) = Shard::open(config, None, &[], &silent()).unwrap();
+        replica.wal_synced(start.segment, start.end);
+        let mut dispatcher = Dispatcher::new(0, 2, Recording::default());
+        dispatcher.replicate(replica);
+        let view = NodeView::new(2);
+        let mut queue = ReplyQueue::new();
+        for _ in 0..200 {
+            if dispatcher.replica().unwrap().status() == ShardStatus::Serving {
+                break;
+            }
+            dispatcher.replica_mut().unwrap().tick(&view);
+            finish(&mut dispatcher, &mut queue);
+        }
+        assert_eq!(dispatcher.replica().unwrap().status(), ShardStatus::Serving);
+
+        for refused in CollectionCommand::ALL {
+            let name = refused.name().to_ascii_uppercase();
+            let expected = format!(
+                "-ERR '{}' is not supported on a server started with --peers\r\n",
+                refused.name()
+            );
+            for shard in 0..2 {
+                let key = &keys_of_shard(shard, 2, 1)[0];
+                // With a number of arguments that is right for it, or not.
+                for count in 0..4 {
+                    let mut argv: Vec<&[u8]> = vec![name.as_bytes(), key.as_bytes()];
+                    argv.extend([&b"1"[..]; 4].iter().take(count));
+                    send(&mut dispatcher, &mut queue, &argv);
+                    assert_eq!(ready(&mut queue), expected);
+                    assert!(queue.is_settled());
+
+                    let mut raw = Vec::new();
+                    encode::command(&mut raw, argv.iter().copied());
+                    let ticket = Ticket { conn: 3, slot: 9 };
+                    let mut batch = Batch::new();
+                    batch.ops.push(Op {
+                        ticket,
+                        kind: OpKind::Command,
+                        bytes: 0..raw.len(),
+                    });
+                    batch.data = raw;
+                    dispatcher.receive(1, &mut batch, |_, _| panic!("no reply was sent"));
+                    let back = std::mem::take(dispatcher.outgoing_mut(1));
+                    assert!(back.ops.is_empty() && back.replies.len() == 1);
+                    assert_eq!(back.replies[0].ticket, ticket);
+                    let Outcome::Bytes(bytes) = &back.replies[0].outcome else {
+                        panic!("not a reply: {:?}", back.replies[0].outcome);
+                    };
+                    assert_eq!(back.data[bytes.clone()], *expected.as_bytes());
+                }
+            }
+        }
+        assert_eq!(dispatcher.replica().unwrap().queued(), 0);
+        assert_eq!(dispatcher.parked_reads(), 0);
+        assert!(dispatcher.outgoing_mut(1).is_empty());
+        assert_eq!(finish(&mut dispatcher, &mut queue), 0);
     }
 
     #[test]

@@ -4,10 +4,11 @@ pub(crate) mod evict;
 
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::collection::{self, Collections, Loading, Owner, Work, parse_chunk_key};
 use crate::index::{Cursor, Index, IndexConfig, Pos};
-use crate::item::{self, Item};
+use crate::item::{self, Item, Tag};
 use crate::log::{ALLOC_OVERHEAD, DEFAULT_SEGMENT_SIZE, ItemRef, Log, LogStats, Target};
-use crate::snapshot::encode_record;
+use crate::snapshot::{encode_hash, encode_hash_part, encode_record, encode_split_hash};
 use crate::{
     ApplyError, KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError,
     Sweep, check_lengths, is_expired,
@@ -20,6 +21,14 @@ const MAX_SCRATCH: usize = 64 * 1024;
 /// its budget: the work per entry (hashing the key, probing the index) does
 /// not shrink with the entry.
 const CLEAN_ENTRY_COST: usize = 64;
+
+/// Bytes of the chunks of a split hash that count for one slot of the
+/// budget of a snapshot step: what a slot of the index stands for, about.
+const SNAPSHOT_SLOT_BYTES: usize = 64;
+
+/// The least a snapshot step that has come to the split hashes does, in
+/// slots: as much as a segment of the index, which is never divided.
+const SNAPSHOT_CHUNK_SLOTS: usize = 4096;
 
 /// Bytes of the log one cleaner step looks at when an
 /// [`apply_set`](Engine::apply_set) or
@@ -40,17 +49,23 @@ const APPLY_ROOM_STEP: usize = 64 * 1024;
 /// assert_eq!(shard.get(b"k", 0), Some(&b"v"[..]));
 /// ```
 pub struct Engine {
-    index: Index,
-    log: Log,
+    pub(crate) index: Index,
+    pub(crate) log: Log,
     /// Where the next [`ShardStore::sweep`] continues.
     cursor: Cursor,
     /// Number of stored keys that have a deadline. While it is zero there is
     /// nothing for a sweep to find.
-    expiring: usize,
+    pub(crate) expiring: usize,
+    /// The split collections: what is outside the log about them.
+    pub(crate) collections: Collections,
+    /// Buffers of the operations on collections.
+    pub(crate) work: Work,
+    /// Set while collections are being loaded; see [`Engine::load`].
+    pub(crate) loading: Option<Box<Loading>>,
     /// Holds a copy of a value while its item is rewritten.
     scratch: Vec<u8>,
     /// The snapshot being taken, if any.
-    snapshot: Option<Box<Snapshot>>,
+    pub(crate) snapshot: Option<Box<Snapshot>>,
     /// Number of the last snapshot; segments carry the number of the last
     /// one that walked them, and items the number of the one during which
     /// they were last written.
@@ -63,19 +78,40 @@ pub struct Engine {
 }
 
 /// A snapshot in progress; see [`Engine::snapshot_begin`].
-struct Snapshot {
+pub(crate) struct Snapshot {
     /// A segment whose epoch equals this has been serialized.
-    epoch: u16,
+    pub(crate) epoch: u16,
     /// The moment the snapshot shows. Keys expired by then are left out.
     start_ms: u64,
     /// The walk has dealt with every segment below this one.
     next: u32,
+    /// The walk through the chunks of split collections, which follows the
+    /// one through the index: the collection and the chunk it is at. The
+    /// collections from `end` on are younger than the snapshot.
+    collection: u32,
+    chunk: usize,
+    end: u32,
     /// Records serialized and not yet taken by the caller.
-    buffer: Vec<u8>,
+    pub(crate) buffer: Vec<u8>,
     /// Records serialized so far.
-    records: u64,
-    /// Of those, the records of keys copied ahead of a change.
-    copied: u64,
+    pub(crate) records: u64,
+    /// Of those, the parts of split collections.
+    pub(crate) parts: u64,
+    /// Of the records, those written ahead of a change.
+    pub(crate) copied: u64,
+}
+
+impl Snapshot {
+    /// Whether the snapshot still needs a chunk of a collection: the record
+    /// of its key is part of it, and the chunk has neither been serialized
+    /// nor written since the snapshot began.
+    pub(crate) fn needs_chunk(
+        &self,
+        collection: &collection::Collection,
+        chunk: &Item<'_>,
+    ) -> bool {
+        collection.recorded == self.epoch && chunk.version() != u32::from(self.epoch)
+    }
 }
 
 /// What one [`Engine::clean`] call did.
@@ -92,8 +128,20 @@ pub struct CleanStep {
     pub evicted: usize,
     /// Segments emptied and released.
     pub segments_freed: usize,
+    /// Bytes of the memory limit given back by releasing the items of
+    /// collections that were removed: whole segments, and blocks of large
+    /// items.
+    pub released_bytes: usize,
     /// The cleaner has more to do right away: call again soon.
     pub pending: bool,
+}
+
+impl CleanStep {
+    /// Whether the step has given back memory that a write can use, so that
+    /// one that was refused is worth trying again.
+    pub fn made_room(&self) -> bool {
+        self.segments_freed > 0 || self.released_bytes > 0
+    }
 }
 
 /// What the cleaner of an [`Engine`] has done since the engine was created;
@@ -138,6 +186,9 @@ pub struct MemoryUsage {
     pub large: usize,
     /// The hash index: directory and segments.
     pub index: usize,
+    /// What is kept outside the log about collections too large for one
+    /// item: a record of each and the table of its chunks.
+    pub collections: usize,
     /// The buffer of a snapshot in progress: records serialized and not yet
     /// taken with [`Engine::snapshot_swap_buffer`]. Zero when no snapshot
     /// is being taken.
@@ -147,7 +198,7 @@ pub struct MemoryUsage {
 impl MemoryUsage {
     /// Sum of all parts.
     pub const fn total(&self) -> usize {
-        self.log + self.large + self.index + self.snapshot
+        self.log + self.large + self.index + self.collections + self.snapshot
     }
 }
 
@@ -188,7 +239,7 @@ impl std::fmt::Debug for Engine {
 }
 
 #[inline]
-fn hash_key(key: &[u8]) -> u64 {
+pub(crate) fn hash_key(key: &[u8]) -> u64 {
     xxh3_64(key)
 }
 
@@ -226,6 +277,9 @@ impl Engine {
             log: Log::new(config.segment_size, config.max_segments),
             cursor: Cursor::default(),
             expiring: 0,
+            collections: Collections::new(),
+            work: Work::default(),
+            loading: None,
             scratch: Vec::new(),
             snapshot: None,
             epoch: 0,
@@ -247,7 +301,9 @@ impl Engine {
             index: self.index.memory_bytes()
                 + size_of::<Self>()
                 + self.scratch.capacity()
-                + self.eviction.memory_bytes(),
+                + self.eviction.memory_bytes()
+                + self.work.memory_bytes(),
+            collections: self.collections.memory_bytes(),
             snapshot: self.snapshot.as_ref().map_or(0, |snapshot| {
                 size_of::<Snapshot>() + snapshot.buffer.capacity() + 2 * ALLOC_OVERHEAD
             }),
@@ -321,12 +377,19 @@ impl Engine {
     /// On an engine that evicts ([`set_eviction`](Self::set_eviction)) the
     /// step also evicts keys while the log could not open another segment,
     /// instead of cleaning segments below the threshold.
+    ///
+    /// # Collections that were removed
+    ///
+    /// Removing a key whose collection is in many items leaves them to the
+    /// cleaner: a step first releases such items, each for the price of an
+    /// entry, and looks at the log with what is left of the budget.
     pub fn clean(&mut self, budget: usize, now_ms: u64) -> CleanStep {
         if self.eviction.on {
             return self.clean_evicting(budget, now_ms);
         }
         let mut step = CleanStep::default();
         let mut left = budget.max(1);
+        step.released_bytes = self.release_dying(&mut left);
         'step: while left > 0 {
             if !self.log.cleaning() && !self.log.select(now_ms, self.expiring > 0, &mut left) {
                 break;
@@ -337,6 +400,15 @@ impl Engine {
                 };
                 let item = Item::parse(self.log.bytes(entry));
                 let size = item.size();
+                if item.tag() == Tag::CHUNK {
+                    if !self.clean_chunk(entry, &mut step) {
+                        self.log.stall();
+                        break 'step;
+                    }
+                    self.log.victim_advance(size);
+                    left = left.saturating_sub(size.max(CLEAN_ENTRY_COST));
+                    continue;
+                }
                 let deadline_ms = item.deadline_ms();
                 let hash = hash_key(item.key());
                 // The entry is live if the index points at it, and only then.
@@ -366,7 +438,7 @@ impl Engine {
             }
             step.segments_freed += 1;
         }
-        step.pending = self.log.pending();
+        step.pending = self.clean_pending();
         self.cleaned.segments += step.segments_freed as u64;
         self.cleaned.copied_items += step.relocated as u64;
         self.cleaned.copied_bytes += step.relocated_bytes as u64;
@@ -374,9 +446,86 @@ impl Engine {
         step
     }
 
+    /// Deals with an entry of the segment being cleaned that is a chunk of a
+    /// collection. It is live if the chunk table points at it. Returns
+    /// `false`, with nothing changed, if there is no memory to copy it to.
+    fn clean_chunk(&mut self, entry: ItemRef, step: &mut CleanStep) -> bool {
+        let item = Item::parse(self.log.bytes(entry));
+        let size = item.size();
+        let (id, chunk) = parse_chunk_key(item.key());
+        match self.collections.owner(id, chunk, entry) {
+            Owner::Nobody => {}
+            Owner::Dying => self.release_chunk(id, chunk),
+            Owner::Key => {
+                let Ok(copy) = self.log.relocate(entry, size, None) else {
+                    return false;
+                };
+                self.collections.move_chunk(id, chunk, copy);
+                self.log.free(entry, size);
+                step.relocated += 1;
+                step.relocated_bytes += size;
+            }
+        }
+        true
+    }
+
+    /// Releases chunks of collections whose key is gone, as many as
+    /// `budget` allows, and returns by how much that has lowered what the
+    /// log takes of the memory limit.
+    fn release_dying(&mut self, budget: &mut usize) -> usize {
+        let before = self.log.taken();
+        while *budget > 0
+            && let Some(id) = self.collections.next_dying()
+        {
+            match self.collections.get(id).len() {
+                0 => self.collections.finish_dying(),
+                len => {
+                    self.release_chunk(id, len - 1);
+                    self.collections.drop_released(id);
+                }
+            }
+            *budget = budget.saturating_sub(CLEAN_ENTRY_COST);
+        }
+        before - self.log.taken()
+    }
+
+    /// Releases a chunk of a dying collection, if that has not been done.
+    /// A snapshot in progress gets it first if it still needs it.
+    fn release_chunk(&mut self, id: u32, chunk: usize) {
+        let collection = self.collections.get(id);
+        let Some(item_ref) = collection.chunk(chunk) else {
+            return;
+        };
+        let item = Item::parse(self.log.bytes(item_ref));
+        if let Some(snapshot) = &mut self.snapshot
+            && snapshot.needs_chunk(collection, &item)
+        {
+            snapshot.records += 1;
+            snapshot.parts += 1;
+            snapshot.copied += 1;
+            let key = collection.key.as_deref();
+            encode_hash_part(
+                &mut snapshot.buffer,
+                key.expect("the key is kept for the snapshot"),
+                collection::used(item.value()),
+            );
+        }
+        let size = item.size();
+        self.log.free(item_ref, size);
+        self.collections.chunk_released(id, chunk, size);
+    }
+
+    /// Bytes of the items of collections that have been removed and that
+    /// the cleaner has yet to release. They count as live bytes of the log
+    /// until then.
+    pub fn dying_bytes(&self) -> usize {
+        self.collections.dying_bytes()
+    }
+
     /// `true` if the cleaner has work that is worth doing now: it is in the
     /// middle of a segment or of a search for one, or there is enough
-    /// garbage to pick one. Cheap.
+    /// garbage to pick one, or a collection that was removed is yet to be
+    /// released. Cheap.
     ///
     /// Segments whose items have all expired are found by
     /// [`clean`](Self::clean) when it goes over the segment table, which it
@@ -384,7 +533,7 @@ impl Engine {
     /// they do not make this `true` before the search has begun. So call
     /// `clean` from time to time even while this is `false`.
     pub fn clean_pending(&self) -> bool {
-        self.log.pending()
+        self.log.pending() || self.collections.next_dying().is_some()
     }
 
     /// `true` if the cleaner can still make room for a write that has just
@@ -410,7 +559,7 @@ impl Engine {
     ///   dead or unwritten in the two open segments, which is no room for
     ///   such an item.
     pub fn room_pending(&self, now_ms: u64) -> bool {
-        self.log.pending() || (self.expiring > 0 && self.log.has_expired_segment(now_ms))
+        self.clean_pending() || (self.expiring > 0 && self.log.has_expired_segment(now_ms))
     }
 
     /// Starts a snapshot: a consistent image of every key that is live at
@@ -440,6 +589,12 @@ impl Engine {
     /// deadline it had at that moment**, whatever happens to them while the
     /// snapshot is under way. A key whose deadline had passed at `now_ms` is
     /// left out.
+    ///
+    /// A collection too large for one item is a record of its key and one
+    /// *part* for each of its items. The rule is the same: before one of
+    /// them is changed, moved into another, or released because the key is
+    /// gone, it is serialized as it is, after the record of the key. The
+    /// walk goes through these items after it has been through the index.
     ///
     /// Nothing is kept on the side for this: the numbers live in the
     /// padding of the segment header and in the reserved field of the item
@@ -485,21 +640,34 @@ impl Engine {
             // snapshot.
             self.index.reset_epochs(0);
             self.reset_versions();
+            self.collections.reset_recorded();
             self.epoch = 1;
         }
         self.snapshot = Some(Box::new(Snapshot {
             epoch: self.epoch,
             start_ms: now_ms,
             next: 0,
+            collection: 0,
+            chunk: 0,
+            end: self.collections.end(),
             buffer: Vec::new(),
             records: 0,
+            parts: 0,
             copied: 0,
         }));
     }
 
     /// Sets the version of every item to 0.
     fn reset_versions(&mut self) {
-        let Self { index, log, .. } = self;
+        let Self {
+            index,
+            log,
+            collections,
+            ..
+        } = self;
+        for item_ref in collections.chunk_items() {
+            log.set_version(item_ref, 0);
+        }
         for segment in 0..index.segment_count() as u32 {
             for item_ref in index.segment_items(segment) {
                 log.set_version(item_ref, 0);
@@ -518,7 +686,8 @@ impl Engine {
     /// keys in them that the snapshot still needs. At least one segment is
     /// walked per call, and a segment is never split between calls, so a
     /// call can exceed the budget by one segment (4096 slots with the
-    /// default configuration).
+    /// default configuration). After the index it goes on with the items of
+    /// large collections, at least 4096 slots' worth (256 KiB) per call.
     ///
     /// # Panics
     ///
@@ -528,6 +697,7 @@ impl Engine {
             index,
             log,
             snapshot,
+            collections,
             ..
         } = self;
         let snapshot = snapshot.as_mut().expect("no snapshot is in progress");
@@ -540,7 +710,7 @@ impl Engine {
                 left -= 1;
             } else {
                 left = left.saturating_sub(index.segment_slots(segment));
-                serialize_segment(index, log, snapshot, segment);
+                serialize_segment(index, log, collections, snapshot, segment);
             }
             snapshot.next += 1;
         }
@@ -548,10 +718,25 @@ impl Engine {
         // the number of the segment they were split from: a segment split
         // off one that has been walked is skipped, one split off a segment
         // that has not is walked when the walk gets to the end.
-        if snapshot.next as usize == index.segment_count() {
-            SnapshotProgress::Complete
-        } else {
+        if (snapshot.next as usize) < index.segment_count() {
+            return SnapshotProgress::Walking;
+        }
+        // Every key that the snapshot holds has its record now, so its
+        // parts can follow. A split of the index from here on adds only
+        // segments that have been walked.
+        if snapshot.collection < snapshot.end {
+            serialize_chunks(
+                index,
+                log,
+                collections,
+                snapshot,
+                left.max(SNAPSHOT_CHUNK_SLOTS),
+            );
+        }
+        if snapshot.collection < snapshot.end {
             SnapshotProgress::Walking
+        } else {
+            SnapshotProgress::Complete
         }
     }
 
@@ -572,7 +757,13 @@ impl Engine {
             .map_or(0, |snapshot| snapshot.records)
     }
 
-    /// Of [`snapshot_records`](Self::snapshot_records), the keys that were
+    /// Of [`snapshot_records`](Self::snapshot_records), those that are not
+    /// the record of a key but a part of a large collection.
+    pub fn snapshot_parts(&self) -> u64 {
+        self.snapshot.as_ref().map_or(0, |snapshot| snapshot.parts)
+    }
+
+    /// Of [`snapshot_records`](Self::snapshot_records), those that were
     /// serialized ahead of a change rather than by the walk.
     pub fn snapshot_copied(&self) -> u64 {
         self.snapshot.as_ref().map_or(0, |snapshot| snapshot.copied)
@@ -607,11 +798,11 @@ impl Engine {
     /// is in progress and still needs it. See
     /// [`snapshot_begin`](Self::snapshot_begin).
     #[inline]
-    fn preserve(&mut self, segment: u32, item_ref: ItemRef) {
+    pub(crate) fn preserve(&mut self, segment: u32, item_ref: ItemRef) {
         if let Some(snapshot) = &mut self.snapshot
             && self.index.segment_epoch(segment) != snapshot.epoch
         {
-            preserve_item(&self.log, snapshot, item_ref);
+            preserve_item(&self.log, &mut self.collections, snapshot, item_ref);
         }
     }
 
@@ -619,16 +810,20 @@ impl Engine {
     /// marks it as written during the snapshot in progress, if there is
     /// one, so that the walk leaves it out.
     #[inline]
-    fn mark(&mut self, item_ref: ItemRef) {
+    pub(crate) fn mark(&mut self, item_ref: ItemRef) {
         if let Some(snapshot) = &self.snapshot {
             self.log.set_version(item_ref, u32::from(snapshot.epoch));
         }
     }
 
-    /// Removes the entry at `pos` and releases its item.
-    fn remove(&mut self, pos: Pos, item_ref: ItemRef) {
+    /// Removes the entry at `pos` and releases its item. The items of a
+    /// split collection are released by the cleaner.
+    pub(crate) fn remove(&mut self, pos: Pos, item_ref: ItemRef) {
         self.preserve(pos.segment(), item_ref);
         let item = Item::parse(self.log.bytes(item_ref));
+        if item.tag().is_split() {
+            retire(&mut self.collections, self.snapshot.as_deref(), &item);
+        }
         let size = item.size();
         self.expiring -= usize::from(item.deadline_ms().is_some());
         self.index.remove(pos);
@@ -643,7 +838,11 @@ impl Engine {
     ///
     /// [`StoreError::OutOfMemory`] if the item has to be appended and the
     /// log has no room. Nothing has changed in that case.
-    fn rewrite(
+    ///
+    /// The item is a string afterwards. If it was a collection the caller
+    /// gives it its tag back, or has to deal with what a split one leaves
+    /// behind.
+    pub(crate) fn rewrite(
         &mut self,
         pos: Pos,
         old_ref: ItemRef,
@@ -683,7 +882,8 @@ impl Engine {
 
     /// Finds the live item stored under `key`. An expired item is removed on
     /// the way (lazy expiry) and reported as absent.
-    fn lookup(&mut self, key: &[u8], hash: u64, now_ms: u64) -> Option<(Pos, ItemRef)> {
+    #[inline]
+    pub(crate) fn lookup(&mut self, key: &[u8], hash: u64, now_ms: u64) -> Option<(Pos, ItemRef)> {
         let log = &self.log;
         let pos = self
             .index
@@ -702,7 +902,8 @@ impl ShardStore for Engine {
     fn get(&mut self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
         let (_, item_ref) = self.lookup(key, hash_key(key), now_ms)?;
         self.note_use(item_ref);
-        Some(Item::parse(self.log.bytes(item_ref)).value())
+        let item = Item::parse(self.log.bytes(item_ref));
+        (item.tag() == Tag::STRING).then(|| item.value())
     }
 
     fn set(
@@ -741,7 +942,15 @@ impl ShardStore for Engine {
         };
 
         match existing {
-            Some((pos, old_ref)) => self.rewrite(pos, old_ref, key, value, deadline_ms)?,
+            Some((pos, old_ref)) => {
+                let old = Item::parse(self.log.bytes(old_ref));
+                let split = old.tag().is_split().then(|| collection::split_id(&old));
+                self.rewrite(pos, old_ref, key, value, deadline_ms)?;
+                if let Some(id) = split {
+                    self.collections
+                        .retire_from(id, key, self.snapshot.as_deref());
+                }
+            }
             None => {
                 let new_ref = self.log.append(Target::Head, key, value, deadline_ms)?;
                 self.expiring += usize::from(deadline_ms.is_some());
@@ -796,6 +1005,7 @@ impl ShardStore for Engine {
             _ => {
                 // The deadline field appears or goes away, which changes the
                 // size of the item: write it anew from a copy.
+                let tag = item.tag();
                 let mut scratch = std::mem::take(&mut self.scratch);
                 scratch.clear();
                 scratch.extend_from_slice(item.key());
@@ -806,6 +1016,9 @@ impl ShardStore for Engine {
                     self.scratch = scratch;
                 }
                 result?;
+                if tag != Tag::STRING {
+                    self.log.set_tag(self.index.item(pos), tag);
+                }
             }
         }
         Ok(true)
@@ -833,18 +1046,25 @@ impl ShardStore for Engine {
                 cursor,
                 expiring,
                 snapshot,
+                collections,
                 ..
             } = self;
+            let mut snapshot = snapshot.as_deref_mut();
             let segment = index.sweep_segment(cursor);
-            let mut preserving = snapshot
-                .as_mut()
-                .filter(|snapshot| index.segment_epoch(segment) != snapshot.epoch);
+            let preserving = snapshot
+                .as_ref()
+                .is_some_and(|snapshot| index.segment_epoch(segment) != snapshot.epoch);
             let step = index.sweep(cursor, left, by_segment, |item_ref| {
                 let item = Item::parse(log.bytes(item_ref));
                 let expired = item.deadline_ms().is_some_and(|d| is_expired(d, now_ms));
                 if expired {
-                    if let Some(snapshot) = preserving.as_mut() {
-                        preserve_item(log, snapshot, item_ref);
+                    if let Some(snapshot) = snapshot.as_mut()
+                        && preserving
+                    {
+                        preserve_item(log, collections, snapshot, item_ref);
+                    }
+                    if item.tag().is_split() {
+                        retire(collections, snapshot.as_deref(), &item);
                     }
                     let size = item.size();
                     log.free(item_ref, size);
@@ -922,7 +1142,8 @@ impl Engine {
     /// assert_eq!(shard.peek(b"k", 10), Some(&b"v"[..]));
     /// ```
     pub fn peek(&self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
-        Some(self.live_item(key, now_ms)?.value())
+        let item = self.live_item(key, now_ms)?;
+        (item.tag() == Tag::STRING).then(|| item.value())
     }
 
     /// Reports whether `key` exists at `now_ms` and, if so, when it
@@ -1153,7 +1374,7 @@ impl Engine {
 
     /// The item stored under `key`, if it is live at `now_ms`. Unlike
     /// [`lookup`](Self::lookup) it changes nothing: an expired item stays.
-    fn live_item(&self, key: &[u8], now_ms: u64) -> Option<Item<'_>> {
+    pub(crate) fn live_item(&self, key: &[u8], now_ms: u64) -> Option<Item<'_>> {
         let log = &self.log;
         let pos = self.index.find(hash_key(key), |item| {
             Item::parse(log.bytes(item)).key() == key
@@ -1176,14 +1397,14 @@ impl Engine {
     /// a segment although one it had already passed has garbage by now,
     /// and the write would go beyond the limit with room still to be made.
     #[cold]
-    fn apply_room(&mut self, now_ms: u64, relieve: &mut dyn FnMut(&mut Self)) -> bool {
+    pub(crate) fn apply_room(&mut self, now_ms: u64, relieve: &mut dyn FnMut(&mut Self)) -> bool {
         self.log.search_afresh();
         loop {
             if !self.room_pending(now_ms) {
                 return false;
             }
             relieve(self);
-            if self.clean(APPLY_ROOM_STEP, now_ms).segments_freed > 0 {
+            if self.clean(APPLY_ROOM_STEP, now_ms).made_room() {
                 return true;
             }
         }
@@ -1207,11 +1428,16 @@ impl Engine {
 
 /// Appends the keys of `segment` that the snapshot still needs to its
 /// buffer and marks the segment as walked.
-fn serialize_segment(index: &mut Index, log: &Log, snapshot: &mut Snapshot, segment: u32) {
+fn serialize_segment(
+    index: &mut Index,
+    log: &Log,
+    collections: &mut Collections,
+    snapshot: &mut Snapshot,
+    segment: u32,
+) {
     for item_ref in index.segment_items(segment) {
         if let Some(record) = needed(log, snapshot, item_ref) {
-            snapshot.records += 1;
-            encode_item(&mut snapshot.buffer, record);
+            encode_item(collections, snapshot, record);
         }
     }
     index.set_segment_epoch(segment, snapshot.epoch);
@@ -1220,16 +1446,94 @@ fn serialize_segment(index: &mut Index, log: &Log, snapshot: &mut Snapshot, segm
 /// Appends the item at `item_ref` to the snapshot's buffer if the snapshot
 /// still needs it, ahead of a change. Its index segment has not been
 /// walked yet.
-fn preserve_item(log: &Log, snapshot: &mut Snapshot, item_ref: ItemRef) {
+fn preserve_item(
+    log: &Log,
+    collections: &mut Collections,
+    snapshot: &mut Snapshot,
+    item_ref: ItemRef,
+) {
     if let Some(record) = needed(log, snapshot, item_ref) {
-        snapshot.records += 1;
         snapshot.copied += 1;
-        encode_item(&mut snapshot.buffer, record);
+        encode_item(collections, snapshot, record);
     }
 }
 
-fn encode_item(buffer: &mut Vec<u8>, item: Item<'_>) {
-    encode_record(buffer, item.key(), item.value(), item.deadline_ms());
+/// Appends the record of a key. From then on the snapshot needs the chunks
+/// of the collection it holds, if it is a split one.
+fn encode_item(collections: &mut Collections, snapshot: &mut Snapshot, item: Item<'_>) {
+    snapshot.records += 1;
+    let buffer = &mut snapshot.buffer;
+    let (key, deadline_ms) = (item.key(), item.deadline_ms());
+    match item.tag() {
+        Tag::SPLIT_HASH => {
+            let collection = collections.get_mut(collection::split_id(&item));
+            collection.recorded = snapshot.epoch;
+            let totals = &collection.totals;
+            let (fields, load) = (totals.entries as u64, totals.load as u64);
+            encode_split_hash(buffer, key, fields, load, deadline_ms);
+        }
+        Tag::HASH => encode_hash(buffer, key, collection::used(item.value()), deadline_ms),
+        _ => encode_record(buffer, key, item.value(), deadline_ms),
+    }
+}
+
+/// Goes on with the walk through the chunks of split collections for about
+/// `budget` slots' worth.
+fn serialize_chunks(
+    index: &Index,
+    log: &mut Log,
+    collections: &Collections,
+    snapshot: &mut Snapshot,
+    budget: usize,
+) {
+    let mut left = budget;
+    while left > 0 && snapshot.collection < snapshot.end {
+        left -= 1;
+        let id = snapshot.collection;
+        let collection = collections
+            .find(id)
+            .filter(|collection| collection.recorded == snapshot.epoch);
+        let Some(collection) = collection.filter(|collection| snapshot.chunk < collection.len())
+        else {
+            snapshot.collection += 1;
+            snapshot.chunk = 0;
+            continue;
+        };
+        let chunk = snapshot.chunk;
+        snapshot.chunk += 1;
+        // The chunks of a collection that is dying may have been released,
+        // and serialized before that.
+        let Some(item_ref) = collection.chunk(chunk) else {
+            continue;
+        };
+        let item = Item::parse(log.bytes(item_ref));
+        if !snapshot.needs_chunk(collection, &item) {
+            continue;
+        }
+        let key = match &collection.key {
+            Some(key) => key,
+            None => {
+                let pos = index.find(collection.key_hash, |candidate| {
+                    let item = Item::parse(log.bytes(candidate));
+                    item.tag().is_split() && collection::split_id(&item) == id
+                });
+                let pos = pos.expect("a split collection has a key");
+                Item::parse(log.bytes(index.item(pos))).key()
+            }
+        };
+        let elements = collection::used(item.value());
+        left = left.saturating_sub(elements.len() / SNAPSHOT_SLOT_BYTES);
+        encode_hash_part(&mut snapshot.buffer, key, elements);
+        snapshot.records += 1;
+        snapshot.parts += 1;
+        log.set_version(item_ref, u32::from(snapshot.epoch));
+    }
+}
+
+/// Leaves the chunks of the split collection that `item` holds to the
+/// cleaner; the key is about to go.
+fn retire(collections: &mut Collections, snapshot: Option<&Snapshot>, item: &Item<'_>) {
+    collections.retire_from(collection::split_id(item), item.key(), snapshot);
 }
 
 /// The item at `item_ref`, if the snapshot needs it: it has not been
@@ -1263,7 +1567,10 @@ impl Engine {
         let items = self
             .index
             .check(|item| hash_key(Item::parse(log.bytes(item)).key()));
-        self.log.check(&items);
+        let mut all = items.clone();
+        all.extend(self.collections.chunk_items());
+        self.log.check(&all);
+        self.check_collections(&items);
         let expiring = items
             .iter()
             .filter(|&&item| Item::parse(log.bytes(item)).deadline_ms().is_some())
@@ -1299,6 +1606,7 @@ impl Engine {
             total.relocated_bytes += step.relocated_bytes;
             total.expired += step.expired;
             total.segments_freed += step.segments_freed;
+            total.released_bytes += step.released_bytes;
             if !step.pending {
                 return total;
             }
