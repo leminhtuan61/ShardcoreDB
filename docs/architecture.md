@@ -733,8 +733,9 @@ expired items counts as something to reclaim. Only when there is nothing left to
 does it fail, and then it changes nothing: `SET`, `INCR` and friends, and
 `EXPIRE`/`PERSIST` when they have to add or drop the deadline field. The client gets
 `-OOM`. Writes of the same size, deletes and reads go on working, and so does the cleaner,
-whose room is reserved. Nothing is evicted: only deleting keys, or their expiry, makes
-room in a shard that is full of live data. "Full" is exact up to what is not worth
+whose room is reserved. Unless a policy says otherwise ([Eviction](#eviction)) nothing is
+evicted: only deleting keys, or their expiry, makes room in a shard that is full of live
+data. "Full" is exact up to what is not worth
 cleaning: a write of an item the log stores is refused only when the shard holds all the
 segments of its share but the cleaner's, and every one of them has less than 4096 bytes
 (the largest item of the log, which a copy can lose at the end of a survivor segment) that
@@ -770,6 +771,209 @@ garbage.
   exists there so that pages can be written to disk; this log is never written to disk, so
   every entry is mutable wherever it is, as long as its size stays the same.
 
+### Eviction
+
+*Status: Implemented.*
+
+With `--max-memory` and a `--max-memory-policy` other than `noeviction`, a shard that is
+full makes room by removing keys that are used little, instead of answering `-OOM`.
+`noeviction` is the default, and with it nothing of this section runs: the only trace of it
+is one predictable branch per read and write.
+
+**In one paragraph.** Eviction is a clock over the order of the log, with a class on
+probation. It is part of the cleaner: an *evicting walk* goes through a segment as a
+cleaning one does, but copies only the items that have been used since a walk last saw
+them, takes their mark of use off, and removes the others from the index. The mark is one
+bit in the item header, so nothing is kept per key, and there is no list to maintain when a
+key is read or written. Segments of new keys go first while they are 30% of the log or
+more, so keys that are written once and never used pass through a part of the memory and do
+not push out the rest.
+
+**The mark of use.** It is bit 7 of the flags byte of the item. A read of the value (`GET`,
+`MGET`, `INCR` and friends) sets it if it is not set, and a read of an item that has it
+writes nothing: at most one byte is written between two visits of the clock, on the cache
+line the read has just loaded. What counts as a use:
+
+| Sets the mark | Does not |
+|---|---|
+| `GET`, `MGET`, the counters | `EXISTS`, `TTL`, `PTTL`, as in Redis |
+| A write that finds the key: a new value, a new or removed deadline | A key that is new: it starts without the mark |
+| `SET ... NX` on a key that exists, and so is refused | `SET ... XX` on a key that does not exist |
+
+A write that replaces a value is a use, so the new version of a key carries the mark. The
+mark is not part of a snapshot, and a cleaning walk copies it with the item.
+
+**Which segment goes next.** Closed segments wait in two queues, in the order in which they
+were closed: segments filled at the head hold new keys, survivor segments hold what a walk
+has kept. While the first are at least 30% of the segments held, the oldest of them is the
+victim, otherwise the oldest of the second. So what has been kept once stays for as long as
+no other key is used: keys that are only written do not push it out. A segment is only taken if an eighth of it is
+dead or may be evicted, or, when none has that much, 4096 bytes. Garbage comes before keys:
+while the dead bytes are over the threshold of the cleaner (a fifth of the log), segments
+are cleaned by benefit and cost as without a policy, and nothing is evicted. Below it a full
+shard evicts instead of cleaning segments for the last of their garbage.
+
+**What it is taken from, and what it is not.** A small queue for new keys in front of the
+main one is the idea of S3-FIFO (Yang, Zhang, Qiu, Yue and Rashmi, *FIFO Queues are All You
+Need for Cache Eviction*, SOSP 2023), and evicting while segments are merged that of
+Segcache (Yang, Yue and Rashmi, NSDI 2021). S3-FIFO as published gives new keys 10% of the
+memory and remembers the keys it evicted last in a third queue. That queue would cost memory
+per evicted key; without it 10% was too little when the hot set moves, and 30% was the best
+compromise. Segcache ranks the items of several segments by a counter of several bits.
+
+**When, and how much at once.**
+
+| | |
+|---|---|
+| Ahead, on the event loop | The cleaner step of an iteration (64 KiB of log) runs an evicting walk while the head could not open another segment. |
+| Ahead, on a write | In the same state a write first walks 8 times the size of its item, at least 256 bytes and at most 32 KiB. That paces the writers to the walk. |
+| On demand | A write that finds no room all the same finishes the segment being walked, or walks one, sparing the items that carry the mark, and then one more of which it keeps nothing that may go. |
+
+For an item the log stores, a write that finds no room therefore walks two segments at most
+under `allkeys-clock`, plus what is held (below), which is copied. A larger item takes as many
+segments, or large items, as it needs. The last step is the only one that evicts keys that
+carry the mark; `INFO` counts them as `evicted_used_keys`.
+
+**`-OOM` with a policy.** A write is refused if nothing more may be evicted for it, or if
+its item could not fit even then; in the second case nothing is evicted for it. Replacing a
+value needs room for the old and the new one, as without a policy. The search always ends:
+everything is looked at once without sparing anything, held keys included, and then the
+write is refused.
+
+**`volatile-clock`** evicts only keys with a time to live, chosen the same way. Each segment
+counts the live bytes of such items (4 bytes per segment). What a walk gives back is what
+they take up in the segment, so with few of them a write can walk as many segments as it
+takes to add up to one, the whole log in the worst case, and copies nearly all it sees. If no
+key has a time to live, a full shard answers `-OOM` at once.
+
+**Items over 4096 bytes** are not in a segment. The clock has a second hand over their
+table, which turns as fast as the one over the log: after each segment it visits large items
+worth the same share of the large bytes. A marked one loses its mark, and nothing is copied;
+an unmarked one is freed.
+
+**Keys that stay.** The engine keeps a table of the hashes of keys that are *held*. A walk
+copies them whatever their mark. It pays one lookup by hash per item for that, however many
+are held, and nothing while none is. Held are:
+
+- the keys of which other threads have [copies](#hot-keys). The reads that the copies answer
+  never reach the owner, so its most read keys would look unused to it, and a copy would
+  outlive its key;
+- the keys that an `MSET` or `MSETNX` has written so far, until its last pair is stored. If
+  the pairs of a shard would not fit into it even if everything else were evicted, the
+  shard's part is answered with `-OOM` before anything is written or evicted for it;
+- the key of the write that needs the room, so that `INCR`, `SET ... KEEPTTL` and `EXPIRE`
+  do not evict what they are about to change.
+
+A command that reserves room on several shards at once can use the same table
+(`Engine::hold`, `unhold`) for its keys and set bytes aside (`Engine::set_aside`), which the
+log then counts as used before it lets the head or a large item take more. Nothing sets
+bytes aside today.
+
+**Collections.** The walk decides about an entry in one place, from the mark, the deadline
+and the holds of the key it belongs to. For a value that is stored as several entries that
+place is asked for each of them, about their key. The store has to be able to say which key
+an entry belongs to, how many bytes the key takes up, and to take the key out of the index
+at once while its entries are given back by later walks, so that evicting a key with a
+million fields is not one long step. A collection that is not in the log would be visited by
+the second hand, like a large item. Strings are the only type today.
+
+**Snapshots.** Evicting a key is removing it: the key is serialized first if a snapshot in
+progress still needs it, as for an expired key. The snapshot holds the keys that were live
+when it began, evicted since or not, and its format is unchanged. A snapshot that does not
+fit into the memory limit is loaded as far as it fits, by evicting while it loads (a line on
+standard error says how many keys went); with `noeviction` the server does not start, as
+before.
+
+**Per shard.** Each shard has `--max-memory` divided by the number of threads, and evicts
+when its own share is full, whatever room the others have. Keys are spread by hash, so their
+number per shard is even, but their bytes need not be: with large values, or with hash tags
+that put many keys on one shard, one shard evicts while the server as a whole is below its
+limit. The nodes of a Redis Cluster behave the same way.
+
+**With `--peers`** a policy that evicts is refused at startup, because every copy of a shard
+has to hold the same keys. The store of a replicated shard also switches eviction off itself
+when it begins to apply the writes of its log, so nothing evicts there whatever the options
+say. `Engine::free_bytes`, the estimate by which such a node refuses writes, means what it
+meant: what is free without removing a key. What eviction could free is
+`Engine::evictable_bytes`.
+
+**What it costs.** No memory per key. Per read with a policy: one test of a byte that is
+already loaded and, the first time after a visit of the clock, one byte written. Per segment:
+5 bytes and an entry of 16 bytes in a queue. Per write on a full shard: the walk above.
+
+**Hit ratios, from a simulator.** `crates/storage/tests/eviction_sim.rs` replays traces
+against a model of the log and of other policies. The traces are synthetic and seeded: two
+million requests for 100,000 keys of one size, drawn from a Zipf distribution (in the traces
+with new keys more are added). No trace of a real system has been replayed. A miss is
+followed by a write of the key. *Exact LRU* is a simulated one that orders all keys by their
+last use, not the sampled LRU of Redis. Hit ratio in percent, exact LRU / this policy, for a
+cache of the given number of keys in a log of 64 segments:
+
+| Trace | 1,000 keys | 3,000 keys | 10,000 keys | 30,000 keys |
+|---|---|---|---|---|
+| Zipf 0.6 | 5.2 / 11.6 | 11.4 / 18.9 | 25.3 / 32.3 | 49.9 / 53.4 |
+| Zipf 0.8 | 20.1 / 29.3 | 30.6 / 39.3 | 46.8 / 53.5 | 67.8 / 70.6 |
+| Zipf 1 | 50.2 / 57.6 | 61.2 / 67.0 | 73.7 / 77.4 | 85.8 / 87.0 |
+| Zipf 1.2 | 79.2 / 82.6 | 85.9 / 88.1 | 91.7 / 92.9 | 95.9 / 96.1 |
+| Zipf 1, with scans | 50.2 / 57.6 | 60.9 / 67.0 | 72.6 / 77.4 | 80.5 / 86.7 |
+| Zipf 1, hot set moves in jumps | 50.1 / 55.7 | 60.8 / 63.1 | 72.8 / 73.0 | 84.6 / 84.1 |
+| Zipf 1, hot set moves steadily | 49.5 / 51.0 | 60.1 / 60.9 | 72.5 / 72.6 | 84.5 / 84.0 |
+| Zipf 0.8, hot set moves in jumps | 20.1 / 26.5 | 30.4 / 34.7 | 46.3 / 48.7 | 66.8 / 67.6 |
+| Newest keys most popular, Zipf 1 | 43.6 / 48.2 | 54.2 / 58.0 | 66.2 / 68.6 | 77.4 / 78.3 |
+| Newest keys most popular, Zipf 0.8 | 11.7 / 11.4 | 19.6 / 19.4 | 32.6 / 32.4 | 49.9 / 49.1 |
+| Zipf 1, 10% writes | 50.2 / 55.4 | 61.1 / 65.0 | 73.7 / 75.7 | 85.7 / 85.3 |
+| Zipf 1, 50% writes | 50.2 / 53.5 | 61.1 / 61.4 | 73.6 / 71.8 | 85.8 / 83.3 |
+
+It is ahead of exact LRU where the popular keys stay the same, by most in small caches. It is
+about level when the hot set moves or the newest keys are the popular ones, and behind in
+some of those cells. With half of the requests being writes it is behind by about two points
+in the larger caches: an overwrite of another size leaves garbage, which takes room from the
+keys. Which of these a real workload resembles has to be measured there.
+
+The same traces with room for 10,000 keys, against the alternatives (percentages: the share
+of the log for new keys; "ghost": with a queue of the keys evicted last; "merge of 4": in the
+manner of Segcache, with counters of 8 bits; S3-FIFO per item, as published):
+
+| Trace | LRU, exact | FIFO | S3-FIFO | clock over the log | 10% | 20% | **30%** | 40% | 10%, ghost | merge of 4 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Zipf 0.6 | 25.3 | 22.9 | 34.5 | 25.5 | 34.4 | 33.5 | 32.3 | 31.1 | 31.9 | 25.4 |
+| Zipf 0.8 | 46.8 | 42.8 | 55.6 | 47.3 | 55.6 | 54.7 | 53.5 | 52.3 | 53.5 | 47.7 |
+| Zipf 1 | 73.7 | 70.1 | 78.8 | 74.1 | 78.7 | 78.2 | 77.4 | 76.6 | 77.6 | 73.8 |
+| Zipf 1.2 | 91.7 | 90.0 | 93.3 | 91.9 | 93.2 | 93.1 | 92.9 | 92.6 | 93.0 | 91.5 |
+| Zipf 1, with scans | 72.6 | 69.4 | 78.9 | 72.9 | 78.7 | 78.2 | 77.4 | 76.6 | 77.7 | 72.4 |
+| Zipf 1, hot set moves in jumps | 72.8 | 69.7 | 73.4 | 72.9 | 68.1 | 71.4 | 73.0 | 73.5 | 74.7 | 71.8 |
+| Zipf 1, hot set moves steadily | 72.5 | 69.5 | 72.9 | 72.6 | 66.6 | 70.7 | 72.6 | 73.1 | 74.4 | 70.3 |
+| Zipf 0.8, hot set moves in jumps | 46.3 | 42.6 | 49.9 | 46.5 | 43.2 | 47.2 | 48.7 | 49.0 | 50.8 | 46.4 |
+| Newest keys most popular, Zipf 1 | 66.2 | 64.9 | 68.5 | 67.0 | 69.4 | 69.1 | 68.6 | 68.2 | 68.9 | 66.5 |
+| Newest keys most popular, Zipf 0.8 | 32.6 | 31.9 | 27.7 | 32.9 | 27.4 | 30.7 | 32.4 | 33.1 | 30.9 | 33.0 |
+| Zipf 1, 10% writes | 73.7 | 70.0 | 78.7 | 72.8 | 76.5 | 76.2 | 75.7 | 75.4 | 76.0 | 73.1 |
+| Zipf 1, 50% writes | 73.6 | 70.0 | 78.7 | 71.5 | 72.3 | 72.0 | 71.8 | 71.5 | 72.2 | 69.2 |
+
+A shard with few segments has less of its share to work with, since two are being filled and
+one is kept for the cleaner. The policy with room for 10,000 keys, in a log of 4 to 64
+segments:
+
+| Trace | LRU, exact | 4 segments | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|
+| Zipf 1 | 73.7 | 68.7 | 73.1 | 76.1 | 77.0 | 77.4 |
+| Zipf 1, with scans | 72.6 | 68.8 | 73.1 | 76.1 | 77.0 | 77.4 |
+| Zipf 1, hot set moves in jumps | 72.8 | 64.3 | 70.3 | 71.8 | 72.6 | 73.0 |
+| Zipf 1, 50% writes | 73.7 | 59.5 | 67.6 | 70.3 | 71.3 | 71.8 |
+
+A test replays four such traces (the same popular keys, with scans, with a hot set that
+moves, and with 50% writes; 0.33 and 0.66 million requests) against the engine itself, with 8
+and 16 segments. Its hit ratio is within 0.1 points of the model's, and with 50% writes 0.7
+and 1.2 points above it.
+
+With 4 segments, and in some traces with 8, it is behind exact LRU. That is why a policy that
+evicts needs at least 8 MiB per thread, and 32 MiB or more is better.
+
+In all the traces above no key was evicted that carried the mark. That takes bursts of
+writes of new keys with no read between them while everything in the cache is in use: in such
+a trace up to 10% of the evictions were of marked keys with the steps of the event loop in
+between, and up to 48% of the few evictions of a short burst without any; the hit ratio of
+the keys in use stayed above 98%.
+
 ### Bytes per key
 
 Memory per key follows from the layout:
@@ -799,8 +1003,7 @@ measures the engine's own structures, not process memory.
 
 ### Not implemented yet
 
-- No eviction, and without a memory limit nothing that slows writers down when they
-  outrun the cleaner (Future).
+- Without a memory limit nothing slows writers down when they outrun the cleaner (Future).
 - An item that shrinks or grows is appended, even by one byte (in-place updates within the
   space of the old entry: Future).
 - Emptied segments shrink in place but are not merged, and the directory does not shrink
@@ -814,7 +1017,6 @@ All Future:
 - Storing very small values in the slot itself, avoiding the lookup in the log.
 - Integer encoding for counters.
 - A cleaner budget that follows the rate at which garbage is produced.
-- Eviction under the memory limit: sampled LRU/LFU per segment, using spare flag bits.
 - Tiering cold values to SSD.
 
 ## TTL and expiry

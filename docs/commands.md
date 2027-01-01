@@ -106,7 +106,7 @@ All figures are sums over the shards.
 |---|---|
 | `used_memory` | Memory of the storage engine by its own accounting: the log segments it holds (with their dead and unused bytes), the items too large for the log, the index, and the buffer of a snapshot in progress. Not process memory |
 | `maxmemory` | The memory limit (`--max-memory`), `0` if there is none. It limits the log segments and the large items; see [Server options](configuration.md) |
-| `maxmemory_policy` | Always `noeviction`: a write that finds no room is answered with `-OOM` |
+| `maxmemory_policy` | What happens to a write that finds no room (`--max-memory-policy`): `noeviction`, `allkeys-clock` or `volatile-clock`. See [Eviction](configuration.md#eviction) |
 | `log_live_bytes` | Bytes of the items in the log that are in use. Items over 4096 bytes are not in the log and not counted here |
 | `log_dead_bytes` | Bytes of the log that hold no live item: the sum of the three fields that follow. Not zero after a plain load, because of the second of them |
 | `log_dead_closed_bytes` | Dead items in full (closed) segments: what deletes, overwrites of another size and expiry left behind. **This is what the cleaner reclaims**; it starts when this and the next field together exceed a fifth of the log (and one segment per shard) |
@@ -121,6 +121,8 @@ the open segments that has not been written yet, and the spare segments.
 
 | Field | Meaning |
 |---|---|
+| `evicted_keys` | Keys evicted to make room for others since the server started, over all shards; always 0 with `noeviction`. Keys that expired are not counted. See [Eviction](configuration.md#eviction) |
+| `evicted_used_keys` | Keys among them that had been used since the clock last came by, and went because a write could not wait. If this is more than a small part of `evicted_keys`, writes outrun the eviction or nearly everything is in use |
 | `log_cleaner_segments` | Segments the cleaner has emptied and released since the server started. Segments that became empty by themselves (the last live item was deleted, replaced or expired) are not counted: they cost nothing |
 | `log_cleaner_copied_items`, `log_cleaner_copied_bytes` | Live items the cleaner has copied out of those segments, and their bytes: what cleaning has cost. Divided by `log_cleaner_segments` it is the live part of an average cleaned segment |
 | `log_cleaner_expired_keys` | Expired keys the cleaner came across and removed instead of copying |

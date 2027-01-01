@@ -689,6 +689,9 @@ rules on top:
   shardcoredb: node 3 runs with --max-memory 67108864, this node with --max-memory 0 (no limit): writes are refused with -OOM by the limit of the node that leads, so the limit of the cluster changes with its leader, and a node stores what the log holds beyond its own limit. Give every node the same --max-memory
   ```
 - **The share is per shard**: one shard can refuse writes while another has room.
+- **Nothing is evicted.** A `--max-memory-policy` that evicts is refused at startup: every
+  copy of a shard has to hold the same keys, and what is evicted depends on the reads a node
+  has seen. `noeviction`, the default, can be given.
 - If a node gets no memory at all for a write of its log, it stops with a message that
   names the shard.
 

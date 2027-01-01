@@ -58,6 +58,12 @@
 //!
 //! Copies are not part of the shard: snapshots, `DBSIZE`, `INFO keyspace`
 //! and the memory limit do not see them.
+//!
+//! # Eviction
+//!
+//! The owner does not see the reads that the copies answer, so a key that is
+//! read more than any other could look unused to it. It is held in the store
+//! while there are copies of it, and is not evicted.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -485,8 +491,16 @@ impl HotKeys {
     }
 
     /// An acknowledgement of a message of round `round`. Returns the
-    /// replies released by the rounds that are now complete.
-    pub fn acknowledge(&mut self, round: u64, released: &mut Vec<Held>) {
+    /// replies released by the rounds that are now complete, and calls
+    /// `gone` once with each key that
+    /// [`add_replicated`](Self::add_replicated) recorded and of which no
+    /// thread has a copy any more.
+    pub fn acknowledge(
+        &mut self,
+        round: u64,
+        released: &mut Vec<Held>,
+        mut gone: impl FnMut(&[u8]),
+    ) {
         let Some(index) = round
             .checked_sub(self.first_round)
             .and_then(|index| usize::try_from(index).ok())
@@ -502,8 +516,11 @@ impl HotKeys {
             for hash in round.keys {
                 if let Some(entry) = self.replicated.get_mut(&hash) {
                     entry.inflight -= 1;
-                    if entry.dropping && entry.inflight == 0 {
-                        self.replicated.remove(&hash);
+                    if entry.dropping
+                        && entry.inflight == 0
+                        && let Some(entry) = self.replicated.remove(&hash)
+                    {
+                        gone(&entry.key);
                     }
                 }
             }
@@ -652,7 +669,9 @@ mod tests {
         assert_eq!(cold.len(), 1);
         let round = hot.begin_round(vec![7], Vec::new());
         let mut released = Vec::new();
-        hot.acknowledge(round, &mut released);
+        let mut gone = Vec::new();
+        hot.acknowledge(round, &mut released, |key| gone.push(key.to_vec()));
+        assert_eq!(gone, [b"k"]);
         assert!(!hot.has_replicated());
         // Read as much as ever, it is not copied for 3 windows.
         let mut promoted_in = None;
@@ -680,14 +699,17 @@ mod tests {
         let second = hot.begin_round(vec![1], vec![reply(2)]);
         hot.mark_dropping(1);
         let mut released = Vec::new();
+        let mut gone = Vec::new();
         // Two other threads per round.
-        hot.acknowledge(second, &mut released);
-        hot.acknowledge(second, &mut released);
+        hot.acknowledge(second, &mut released, |key| gone.push(key.to_vec()));
+        hot.acknowledge(second, &mut released, |key| gone.push(key.to_vec()));
         assert!(released.is_empty(), "the first round is not complete");
-        hot.acknowledge(first, &mut released);
+        hot.acknowledge(first, &mut released, |key| gone.push(key.to_vec()));
         assert!(hot.is_replicated(1, b"a"));
-        hot.acknowledge(first, &mut released);
+        assert!(gone.is_empty());
+        hot.acknowledge(first, &mut released, |key| gone.push(key.to_vec()));
         assert_eq!(released.len(), 2);
+        assert_eq!(gone, [b"a"]);
         assert!(
             !hot.is_replicated(1, b"a"),
             "dropped once nothing is in flight"

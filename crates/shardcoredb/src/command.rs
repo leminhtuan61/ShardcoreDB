@@ -231,6 +231,12 @@ pub struct Engine<S> {
     now_ms: u64,
 }
 
+/// The lengths of the keys and values of an `MSET` or `MSETNX`.
+pub(crate) fn pair_lengths(request: Request<'_, '_>) -> impl Iterator<Item = (usize, usize)> {
+    let mut args = request.args().skip(1);
+    std::iter::from_fn(move || Some((args.next()?.len(), args.next()?.len())))
+}
+
 /// The longest value a counter command stores: `i64::MIN` in decimal.
 #[cfg(feature = "replication")]
 const MAX_INTEGER_LEN: usize = 20;
@@ -425,27 +431,19 @@ impl<S: ServerStore> Engine<S> {
                     self.mget_element(key, out);
                 }
             }
-            Command::Mset => {
-                let mut args = request.args().skip(1);
-                while let (Some(key), Some(value)) = (args.next(), args.next()) {
-                    if let Err(error) = self.mset_pair(key, value) {
-                        return store_error(out, error);
-                    }
-                }
-                encode::simple_string(out, "OK");
-            }
+            Command::Mset => match self.mset_pairs(request) {
+                Ok(()) => encode::simple_string(out, "OK"),
+                Err(error) => store_error(out, error),
+            },
             Command::Msetnx => {
                 let mut keys = request.args().skip(1).step_by(2);
                 if keys.any(|key| self.exists_key(key)) {
                     return encode::integer(out, 0);
                 }
-                let mut args = request.args().skip(1);
-                while let (Some(key), Some(value)) = (args.next(), args.next()) {
-                    if let Err(error) = self.mset_pair(key, value) {
-                        return store_error(out, error);
-                    }
+                match self.mset_pairs(request) {
+                    Ok(()) => encode::integer(out, 1),
+                    Err(error) => store_error(out, error),
                 }
-                encode::integer(out, 1);
             }
             Command::Exists => {
                 let found = request
@@ -605,6 +603,20 @@ impl<S: ServerStore> Engine<S> {
     /// `DEL`.
     pub fn del_key(&mut self, key: &[u8]) -> bool {
         self.store.del(key, self.now_ms)
+    }
+
+    /// Stores the pairs of an `MSET` or `MSETNX` whose keys are all of this
+    /// shard, up to the first that cannot be stored. None of them is
+    /// evicted for a later one.
+    fn mset_pairs(&mut self, request: Request<'_, '_>) -> Result<(), StoreError> {
+        self.store.begin_batch(pair_lengths(request))?;
+        let mut stored = Ok(());
+        let mut args = request.args().skip(1);
+        while let (Ok(()), Some(key), Some(value)) = (stored, args.next(), args.next()) {
+            stored = self.mset_pair(key, value);
+        }
+        self.store.end_batch();
+        stored
     }
 
     /// Stores `value` at `key` without a deadline, whatever was there: one

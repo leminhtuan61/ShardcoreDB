@@ -97,6 +97,9 @@ pub struct Config {
     /// 0 means no limit. Every shard gets an equal share. See
     /// [`MIN_MEMORY_PER_THREAD`].
     pub max_memory: usize,
+    /// What a shard does with a write that finds it full: refuse it, or
+    /// evict other keys for it. See [`crate::eviction`].
+    pub max_memory_policy: shardcoredb_storage::EvictionPolicy,
     /// Copy the keys that are read far more than others to every thread
     /// (see [`crate::hot`]).
     pub hot_keys: bool,
@@ -124,6 +127,7 @@ impl Default for Config {
             output_buffer_limit: OutputLimits::DEFAULT_SOFT,
             output_buffer_hard_limit: OutputLimits::DEFAULT_HARD,
             max_memory: 0,
+            max_memory_policy: shardcoredb_storage::EvictionPolicy::NoEviction,
             hot_keys: true,
             replication: None,
         }
@@ -314,6 +318,13 @@ impl Server {
                 "the memory limit must be at least 4 MiB (4194304 bytes) per thread",
             ));
         }
+        crate::eviction::check(
+            config.max_memory_policy,
+            config.max_memory,
+            threads,
+            config.replication.is_some(),
+        )
+        .map_err(StartError::InvalidConfig)?;
 
         #[cfg(feature = "replication")]
         let mut claim = None;
@@ -494,7 +505,8 @@ impl Server {
                 .as_ref()
                 .map(|manifest| (manifest.generation, manifest.shards())),
         )
-        .with_max_memory(config.max_memory as u64);
+        .with_max_memory(config.max_memory as u64)
+        .with_max_memory_policy(config.max_memory_policy);
         if config.replication.is_some() {
             // Every shard keeps its own snapshots, in the data directory.
             state = state.with_shard_snapshots(threads);

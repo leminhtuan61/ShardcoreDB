@@ -1,0 +1,858 @@
+//! Eviction: a full engine removes keys that are used little instead of
+//! refusing writes, if it has been told to
+//! ([`Engine::set_eviction`]).
+//!
+//! # The policy
+//!
+//! A clock over the order of the log, with a class on probation. Eviction is
+//! part of the cleaner: an *evicting walk* goes through a segment like a
+//! cleaning one, but copies only the items that have been used since a walk
+//! last saw them, takes their mark of use off, and removes the others. The
+//! mark is one bit of the item's header, so nothing is kept per key, and
+//! there is no list to maintain when a key is read or written. Segments
+//! filled with new keys go first while they are a certain share of the log
+//! (`log/evict.rs`), so a key that is written and never used again is gone
+//! before it has pushed out much else.
+//!
+//! The idea of a small queue for new keys in front of the main one is that
+//! of S3-FIFO (Yang, Zhang, Qiu, Yue and Rashmi, *FIFO Queues are All You
+//! Need for Cache Eviction*, SOSP 2023); that an evicting merge of log
+//! segments needs no order among the items, that of Segcache (Yang, Yue and
+//! Rashmi, NSDI 2021). `tests/eviction_sim.rs` compares them.
+//!
+//! # What is a use
+//!
+//! A read of the value ([`ShardStore::get`](crate::ShardStore::get)), and
+//! every write that finds the key: a new value, a new deadline, and a `set`
+//! whose condition does not hold because the key exists. A key that is new
+//! starts without the mark. [`expiry`](crate::ShardStore::expiry) (`TTL`,
+//! `EXISTS`) and [`peek`](Engine::peek) are no use.
+//!
+//! # Where the work is done
+//!
+//! * [`Engine::clean`], the step of the event loop, runs an evicting walk
+//!   while the head of the log could not open another segment.
+//! * [`Engine::set`](crate::ShardStore::set) and `set_expiry` first walk a
+//!   few entries themselves in that state ([`PACE`]), so that writers cannot
+//!   get far ahead of the walk.
+//! * A write that finds no room all the same fails with
+//!   [`StoreError::OutOfMemory`], and its caller asks for room with
+//!   [`Engine::evict_step`] until there is some. That is the one place where
+//!   items go that carry the mark.
+//!
+//! None of it does anything on an engine without a policy.
+//!
+//! # What is never evicted
+//!
+//! A key that is held ([`Engine::hold`]), the key of the write that needs
+//! the room, the keys an unfinished batch has written
+//! ([`Engine::begin_batch`]), and with [`EvictionPolicy::VolatileClock`]
+//! every key without a deadline.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+use super::{CLEAN_ENTRY_COST, CleanStep, Engine, hash_key};
+use crate::item::Item;
+use crate::log::{DEFAULT_SEGMENT_SIZE, Evicts, ItemRef, MAX_ITEM};
+use crate::{SetOptions, SetOutcome, ShardStore, StoreError, is_expired};
+
+/// While the log is short of room, a write walks this many times the size of
+/// its item before it stores it. The walk keeps up with the writes as long
+/// as it frees more than one byte in this many.
+const PACE: usize = 8;
+
+/// The least such a walk looks at, in bytes: four small entries.
+const MIN_PACE: usize = 4 * CLEAN_ENTRY_COST;
+
+/// Bytes of the log one [`Engine::evict_step`] looks at.
+const EVICT_STEP: usize = 64 * 1024;
+
+/// Which keys a full engine evicts; see [`Engine::set_eviction`].
+///
+/// The names are those of Redis' `maxmemory-policy` where the meaning is
+/// the same. `clock` stands for what Redis has no name for: the policy keeps
+/// neither the order of the last uses (LRU) nor a count of them (LFU), but
+/// one bit per key that says whether it has been used lately.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EvictionPolicy {
+    /// None: a write that finds no room is refused.
+    #[default]
+    NoEviction,
+    /// Any key, chosen by a clock with a class on probation.
+    AllKeysClock,
+    /// Only keys with a deadline, chosen the same way.
+    VolatileClock,
+}
+
+impl EvictionPolicy {
+    /// All policies.
+    pub const ALL: [Self; 3] = [Self::NoEviction, Self::AllKeysClock, Self::VolatileClock];
+
+    /// The name of the policy.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NoEviction => "noeviction",
+            Self::AllKeysClock => "allkeys-clock",
+            Self::VolatileClock => "volatile-clock",
+        }
+    }
+
+    /// The policy called `name`.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|policy| policy.name() == name)
+    }
+
+    /// `false` for [`NoEviction`](Self::NoEviction).
+    pub const fn evicts(self) -> bool {
+        !matches!(self, Self::NoEviction)
+    }
+}
+
+/// What eviction has done since the engine was created; see
+/// [`Engine::eviction_stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvictionStats {
+    /// Keys evicted.
+    pub evicted_keys: u64,
+    /// Bytes of their items.
+    pub evicted_bytes: u64,
+    /// Of the keys, those that carried the mark of use and went because a
+    /// write could not wait.
+    pub evicted_used_keys: u64,
+}
+
+/// What an [`Engine::evict_step`] has come to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room {
+    /// There may be room now: try the write again.
+    Made,
+    /// The step has used up its budget: call again.
+    Working,
+    /// Nothing more can be evicted for this write.
+    Full,
+}
+
+/// The state of one write's demand for room, from its first refusal to the
+/// end; see [`Engine::evict_step`]. Start each write with a new one.
+#[derive(Debug, Default)]
+pub struct Demand {
+    begun: bool,
+    /// Segments walked for the write.
+    walks: usize,
+    /// While the walks, and the large items looked at in segments' worth,
+    /// are fewer than this, they spare the items that carry the mark.
+    sparing: usize,
+    /// [`Eviction::passed`] when the demand began.
+    passed: usize,
+    /// The most it may walk: after that, everything has been looked at.
+    limit: usize,
+    /// The open segments have been closed so that a walk can have them.
+    closed_open: bool,
+    /// A segment has been released since the write was last tried.
+    released: bool,
+}
+
+/// How a walk treats the live items of its segment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Walk {
+    /// It copies them: the segment was taken for its dead bytes.
+    #[default]
+    Clean,
+    /// It evicts those without the mark of use, and takes the mark off the
+    /// others.
+    Evict,
+    /// It evicts whatever may go, used or not.
+    Force,
+}
+
+/// What a walk does with one live item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    /// Keep it as it is.
+    Keep,
+    /// Keep it this time, and take the mark of use off.
+    Spare,
+    Evict,
+}
+
+/// A hasher for keys that are hashes already.
+#[derive(Default)]
+pub(super) struct Identity(u64);
+
+impl Hasher for Identity {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only hashes are looked up");
+    }
+
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
+}
+
+/// What an [`Engine`] keeps for eviction: a fixed number of words, and the
+/// hashes of the keys held.
+#[derive(Default)]
+pub(super) struct Eviction {
+    /// There is a policy, and it evicts.
+    pub(super) on: bool,
+    policy: EvictionPolicy,
+    /// The hash of the key of the last write: it is not evicted to make
+    /// room for that write, which may go on from what the key holds
+    /// (`KEEPTTL`, `XX`, a counter). It stays set until the next write.
+    writing: u64,
+    /// How often each key is held, by hash. Two keys with one hash are held
+    /// together, which costs an eviction and nothing else.
+    held: HashMap<u64, u32, BuildHasherDefault<Identity>>,
+    /// The keys written by the batch in progress, all of them held.
+    batch: Vec<u64>,
+    in_batch: bool,
+    /// How the segment being cleaned is walked.
+    walk: Walk,
+    /// The clock's hand over the table of large items, and the bytes of
+    /// them it has yet to pass to keep up with the hand over the log.
+    hand: usize,
+    credit: usize,
+    /// Bytes of large items the hand has passed since the engine was
+    /// created.
+    passed: usize,
+    /// Walks in a row that have evicted nothing.
+    vain: usize,
+    stats: EvictionStats,
+}
+
+impl Engine {
+    /// The smallest [limit](Engine::with_memory_limit) an engine that evicts
+    /// works well with: eight segments. With fewer, the two open segments
+    /// and the one kept for the cleaner are so much of the log that the keys
+    /// do not stay long enough to show whether they are used (see
+    /// `tests/eviction_sim.rs`).
+    pub const MIN_EVICTION_LIMIT: usize = 8 * DEFAULT_SEGMENT_SIZE;
+
+    /// Says what the engine does when a write finds it full; the default is
+    /// [`EvictionPolicy::NoEviction`]. Only on an engine that is empty.
+    ///
+    /// With a policy that evicts, a write that needs room gets it by
+    /// removing keys that are used little; see [`evict_step`] for the part
+    /// of the caller. On an engine without a
+    /// [memory limit](Engine::with_memory_limit) that only happens at what
+    /// an item reference can address.
+    ///
+    /// Not for a shard whose contents have to be the same as those of other
+    /// copies ([*Replicated apply*](crate#replicated-apply)): what is
+    /// evicted depends on the reads and on the timing.
+    ///
+    /// ```
+    /// use shardcoredb_storage::{Engine, EvictionPolicy, SetOptions, ShardStore};
+    ///
+    /// let mut shard = Engine::with_memory_limit(8 << 20);
+    /// shard.set_eviction(EvictionPolicy::AllKeysClock);
+    /// for i in 0..100_000u32 {
+    ///     shard.set_evicting(&i.to_le_bytes(), &[0; 200], SetOptions::new(), 0).unwrap();
+    /// }
+    /// assert!(shard.eviction_stats().evicted_keys > 0);
+    /// assert_eq!(shard.len() as u64, 100_000 - shard.eviction_stats().evicted_keys);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If the engine holds a key.
+    ///
+    /// [`evict_step`]: Engine::evict_step
+    pub fn set_eviction(&mut self, policy: EvictionPolicy) {
+        self.log.set_evicts(match policy {
+            EvictionPolicy::NoEviction => Evicts::Nothing,
+            EvictionPolicy::AllKeysClock => Evicts::All,
+            EvictionPolicy::VolatileClock => Evicts::Volatile,
+        });
+        self.eviction.policy = policy;
+        self.eviction.on = policy.evicts();
+    }
+
+    /// Switches eviction off for good, whatever the engine holds: from here
+    /// on nothing is evicted, by no call.
+    pub fn disable_eviction(&mut self) {
+        self.log.stop_evicting();
+        self.eviction = Eviction {
+            stats: self.eviction.stats,
+            ..Eviction::default()
+        };
+    }
+
+    /// `true` if the engine has a policy that evicts.
+    #[inline]
+    pub fn evicts(&self) -> bool {
+        self.eviction.on
+    }
+
+    /// What eviction has done since the engine was created.
+    pub fn eviction_stats(&self) -> EvictionStats {
+        self.eviction.stats
+    }
+
+    /// Bytes of the items that eviction may remove: all of them, or those
+    /// with a deadline, or none, as the policy says. Items that are held are
+    /// included. [`free_bytes`](Engine::free_bytes) does not count them: it
+    /// is what is free without removing a key.
+    pub fn evictable_bytes(&self) -> usize {
+        self.log.evictable_bytes()
+    }
+
+    // ---- Keys that must stay ----
+
+    /// Keeps `key` from being evicted until [`unhold`](Self::unhold) has
+    /// been called as often as this. It need not exist. Any number of keys
+    /// can be held, and what a walk pays for it, one lookup by hash per
+    /// item, does not depend on how many there are. Does nothing on an
+    /// engine that does not evict.
+    ///
+    /// Being held does not keep a key from being deleted, replaced or
+    /// expiring. If everything that could be evicted is held, a write that
+    /// needs room is refused.
+    pub fn hold(&mut self, key: &[u8]) {
+        if self.eviction.on {
+            self.eviction.hold(hash_key(key));
+        }
+    }
+
+    /// Takes back one [`hold`](Self::hold) of `key`.
+    pub fn unhold(&mut self, key: &[u8]) {
+        if self.eviction.on {
+            self.eviction.unhold(hash_key(key));
+        }
+    }
+
+    /// Keeps `bytes` of the memory limit for writes to come: the engine
+    /// counts them as used when it decides whether it may take more memory,
+    /// for the walk as for other writes. The caller lowers the figure when
+    /// it makes the writes. Without a call it is 0.
+    ///
+    /// [`free_bytes`](Self::free_bytes) does not know of it: whoever sets
+    /// bytes aside subtracts them itself.
+    pub fn set_aside(&mut self, bytes: usize) {
+        self.log.set_aside(bytes);
+    }
+
+    /// Begins a batch: writes of which none may be undone by the eviction
+    /// for a later one. Until [`end_batch`](Self::end_batch), every key that
+    /// is written is held. `items` are the lengths of the keys and values.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::OutOfMemory`] if there are several items and they would
+    /// not fit even if everything else were evicted (next to the two
+    /// segments being filled and the one of the cleaner, of which nothing is
+    /// counted on): then the batch has not begun, and nothing has been
+    /// evicted for it. A batch that has begun can still
+    /// find no room for one of its items, which is up to the `set`. On an
+    /// engine that does not evict this does nothing and does not fail.
+    pub fn begin_batch(
+        &mut self,
+        items: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<(), StoreError> {
+        if !self.eviction.on {
+            return Ok(());
+        }
+        let (count, bytes) = items.fold((0, 0usize), |(count, sum), (key, value)| {
+            // Not `item_size`: the lengths have not been checked yet.
+            let sum = sum.saturating_add(crate::item::item_size(0, 0, false));
+            (count + 1, sum.saturating_add(key).saturating_add(value))
+        });
+        if count > 1 && !self.log.could_hold(bytes) {
+            return Err(StoreError::OutOfMemory);
+        }
+        self.eviction.in_batch = true;
+        Ok(())
+    }
+
+    /// Ends the batch begun last, if there is one: its keys are no longer
+    /// held.
+    pub fn end_batch(&mut self) {
+        self.eviction.in_batch = false;
+        let mut batch = std::mem::take(&mut self.eviction.batch);
+        for hash in batch.drain(..) {
+            self.eviction.unhold(hash);
+        }
+        self.eviction.batch = batch;
+    }
+
+    // ---- The part of the writes and reads ----
+
+    /// Called at the start of a `set` on an engine that evicts, before the
+    /// key is looked up: the walk can move or remove any other item.
+    #[inline(never)]
+    pub(super) fn before_set(&mut self, hash: u64, key: usize, value: usize, now_ms: u64) {
+        self.eviction.writing = hash;
+        if self.eviction.in_batch {
+            self.eviction.hold(hash);
+            self.eviction.batch.push(hash);
+        }
+        if self.log.short_of_room() {
+            self.pace(crate::item::item_size(key, value, true), now_ms);
+        }
+    }
+
+    /// [`before_set`](Self::before_set) for a `set_expiry`, which may have
+    /// to write the item anew.
+    #[inline(never)]
+    pub(super) fn before_set_expiry(&mut self, hash: u64, key: &[u8], now_ms: u64) {
+        self.eviction.writing = hash;
+        if self.log.short_of_room() {
+            let size = self.live_item(key, now_ms).map_or(0, |item| item.size());
+            self.pace(size, now_ms);
+        }
+    }
+
+    /// Walks a little, in proportion to what a write of `size` bytes is
+    /// going to take.
+    fn pace(&mut self, size: usize, now_ms: u64) {
+        let left = (PACE * size.min(MAX_ITEM)).max(MIN_PACE);
+        self.walk_ahead(left, now_ms, false);
+    }
+
+    /// Notes a use of the item at `item_ref`.
+    #[inline]
+    pub(super) fn note_use(&mut self, item_ref: ItemRef) {
+        if self.eviction.on {
+            self.log.note_use(item_ref);
+        }
+    }
+
+    // ---- The walks ----
+
+    /// [`Engine::clean`] of an engine that evicts.
+    ///
+    /// Garbage comes first, as it costs no key: over the threshold the
+    /// cleaner cleans by benefit and cost. Under it, and while the log is
+    /// short of room, it evicts instead of cleaning segments for the last
+    /// of their garbage.
+    pub(super) fn clean_evicting(&mut self, budget: usize, now_ms: u64) -> CleanStep {
+        self.walk_ahead(budget.max(1), now_ms, true)
+    }
+
+    /// Walks about `left` bytes ahead of the writes. With `sweeping` it also
+    /// looks for segments in which everything has expired.
+    fn walk_ahead(&mut self, mut left: usize, now_ms: u64, sweeping: bool) -> CleanStep {
+        let mut step = CleanStep::default();
+        while left > 0 {
+            if self.log.cleaning() {
+                if !self.walk_victim(&mut left, now_ms, &mut step) {
+                    break;
+                }
+                continue;
+            }
+            if self.log.wants_cleaning() || (sweeping && self.expiring > 0) {
+                if self.log.select(now_ms, self.expiring > 0, &mut left) {
+                    self.eviction.walk = Walk::Clean;
+                    continue;
+                }
+                if self.log.searching() {
+                    break;
+                }
+                // A search that has just used up the budget must not keep
+                // the walk from its turn every time.
+                left = left.max(1);
+            }
+            if !self.log.short_of_room() || self.log.is_barren() {
+                break;
+            }
+            if !self.find_victim(&mut left, now_ms, Walk::Evict, &mut step) {
+                self.log.set_barren();
+                break;
+            }
+        }
+        step.pending = self.log.pending();
+        self.count(&step);
+        step
+    }
+
+    /// One step towards room for a write that has just failed with
+    /// [`StoreError::OutOfMemory`], on an engine that evicts. The caller
+    /// starts with a new [`Demand`] for the write and calls this until it
+    /// returns [`Room::Made`], then tries the write again, and so on until
+    /// the write succeeds or this returns [`Room::Full`].
+    ///
+    /// A step looks at about 64 KiB of the log. It can copy one record per
+    /// item it looks at into the buffer of a snapshot in progress, which the
+    /// caller can empty between the steps.
+    ///
+    /// # The bound
+    ///
+    /// For an item the log stores, a write walks two segments at most (one
+    /// of which it copies in part) unless keys are held: first the segment
+    /// a walk has already begun, or the next one, sparing the items that
+    /// carry the mark of use; then one more, of which it keeps nothing that
+    /// may go. Held keys are copied once each at most. A larger item takes
+    /// as many segments, or large items, as it needs. With
+    /// [`EvictionPolicy::VolatileClock`] what a segment gives is what its
+    /// items with a deadline take up, and a write walks as many segments as
+    /// it takes to add up to one; if hardly any key has a deadline that can
+    /// be the whole log.
+    ///
+    /// [`Room::Full`] comes after everything has been looked at once
+    /// without sparing anything, or at once if the item is larger than all
+    /// that could be evicted; then nothing has been evicted for it. It
+    /// always comes: held keys do not make this go round in circles.
+    pub fn evict_step(&mut self, demand: &mut Demand, now_ms: u64) -> Room {
+        if !self.eviction.on {
+            return Room::Full;
+        }
+        let size = self.log.wanted();
+        if !demand.begun {
+            demand.begun = true;
+            // The key the write is for stays while there is no room for the
+            // new version next to the old one.
+            if !self.log.could_fit(size, self.size_of_writing()) {
+                return Room::Full;
+            }
+            demand.sparing = 1 + size / self.log.segment_size();
+            demand.passed = self.eviction.passed;
+            demand.limit = demand.sparing + self.log.closed_segments() + 2;
+            self.log.search_afresh();
+            self.log.turn_afresh();
+            self.eviction.vain = 0;
+        }
+        let mut step = CleanStep::default();
+        let room = self.demand_room(demand, size, now_ms, &mut step);
+        self.count(&step);
+        room
+    }
+
+    fn demand_room(
+        &mut self,
+        demand: &mut Demand,
+        size: usize,
+        now_ms: u64,
+        step: &mut CleanStep,
+    ) -> Room {
+        let mut left = EVICT_STEP;
+        loop {
+            if self.log.has_room_for(size) {
+                return Room::Made;
+            }
+            if left == 0 {
+                return Room::Working;
+            }
+            if self.log.cleaning() {
+                let freed = step.segments_freed;
+                let went_on = self.walk_victim(&mut left, now_ms, step);
+                if step.segments_freed > freed {
+                    demand.walks += 1;
+                    demand.released = true;
+                }
+                if went_on {
+                    continue;
+                }
+                // There is no memory to copy to.
+                return demand.give_up();
+            }
+            let passed = (self.eviction.passed - demand.passed) / self.log.segment_size();
+            let spare = demand.walks + passed < demand.sparing;
+            if spare && self.log.wants_cleaning() {
+                if self.log.select(now_ms, self.expiring > 0, &mut left) {
+                    self.eviction.walk = Walk::Clean;
+                    continue;
+                }
+                if self.log.searching() {
+                    continue;
+                }
+                left = left.max(1);
+            }
+            let walk = if spare { Walk::Evict } else { Walk::Force };
+            if demand.walks < demand.limit && self.find_victim(&mut left, now_ms, walk, step) {
+                continue;
+            }
+            if !demand.closed_open {
+                // What is left is in the segments being filled.
+                demand.closed_open = true;
+                demand.limit = demand.walks + 3;
+                self.log.close_open_segments();
+                self.log.turn_afresh();
+                self.eviction.vain = 0;
+                continue;
+            }
+            return demand.give_up();
+        }
+    }
+
+    /// Finds something for a walk to go on with, when no segment is being
+    /// cleaned: visits one large item if their turn has come, or makes the
+    /// next segment the victim. `false` if there is nothing (more) to evict.
+    /// `true` with `left` at 0 can mean that the search goes on.
+    fn find_victim(
+        &mut self,
+        left: &mut usize,
+        now_ms: u64,
+        walk: Walk,
+        step: &mut CleanStep,
+    ) -> bool {
+        // Two rounds take off every mark and find every item without one.
+        // More, all in vain, means that what is left is held (or used again
+        // faster than the walk comes round).
+        if self.eviction.vain > 2 * (self.log.closed_segments() + 1) {
+            self.eviction.vain = 0;
+            return false;
+        }
+        if self.eviction.credit > 0 && self.log.large_item_bytes() > 0 {
+            self.visit_large(left, now_ms, walk, step);
+            return true;
+        }
+        self.eviction.credit = 0;
+        if self.log.take_oldest(left) {
+            self.eviction.walk = walk;
+            self.eviction.vain += 1;
+            return true;
+        }
+        if *left == 0 {
+            return true;
+        }
+        // No segment is worth a walk. If there are large items, the clock
+        // has only them: one round.
+        if self.log.large_item_bytes() > 0 {
+            self.eviction.credit = self.log.large_item_bytes();
+            self.eviction.vain += self.log.closed_segments() + 1;
+            return true;
+        }
+        false
+    }
+
+    /// Walks the segment being cleaned until about `left` bytes have been
+    /// looked at, and releases it when it is through. `false` if the walk
+    /// cannot go on because there is no memory to copy to; the segment is
+    /// given up then.
+    fn walk_victim(&mut self, left: &mut usize, now_ms: u64, step: &mut CleanStep) -> bool {
+        while *left > 0 {
+            let Some(entry) = self.log.victim_entry() else {
+                break;
+            };
+            let item = Item::parse(self.log.bytes(entry));
+            let size = item.size();
+            let deadline_ms = item.deadline_ms();
+            let hash = hash_key(item.key());
+            let mut fate = self.fate(&item, hash);
+            // The entry is live if the index points at it, and only then.
+            if let Some(pos) = self.index.find(hash, |candidate| candidate == entry) {
+                if deadline_ms.is_some_and(|d| is_expired(d, now_ms)) {
+                    self.remove(pos, entry);
+                    step.expired += 1;
+                } else {
+                    if fate != Fate::Evict {
+                        match self.log.relocate(entry, size, deadline_ms) {
+                            Ok(copy) => {
+                                if fate == Fate::Spare {
+                                    self.log.clear_use(copy);
+                                }
+                                self.index.set_item(pos, copy);
+                                self.log.free(entry, size);
+                                step.relocated += 1;
+                                step.relocated_bytes += size;
+                            }
+                            // The allocator has no memory for a survivor
+                            // segment. An item that may go goes.
+                            Err(_) if fate == Fate::Spare => fate = Fate::Evict,
+                            Err(_) => {
+                                self.log.stall();
+                                self.log.set_barren();
+                                return false;
+                            }
+                        }
+                    }
+                    if fate == Fate::Evict {
+                        self.evict(pos, entry);
+                        step.evicted += 1;
+                    }
+                }
+            }
+            self.log.victim_advance(size);
+            *left = left.saturating_sub(size.max(CLEAN_ENTRY_COST));
+        }
+        if self.log.finish_victim() {
+            step.segments_freed += 1;
+            // The hand over the large items turns as fast as the one over
+            // the log: a round of the one is a round of the other.
+            let round = self.log.closed_segments().max(1);
+            self.eviction.credit += self.log.large_item_bytes().div_ceil(round);
+        }
+        true
+    }
+
+    /// What the walk does with `item`, if it is live and has not expired.
+    ///
+    /// This is the one place that decides about an entry of the log. An
+    /// entry that is only a part of what a key holds would be decided about
+    /// here as well: by the mark, the deadline and the holds of its key.
+    #[inline]
+    fn fate(&self, item: &Item<'_>, hash: u64) -> Fate {
+        let eviction = &self.eviction;
+        if eviction.walk == Walk::Clean
+            || (eviction.policy == EvictionPolicy::VolatileClock && item.deadline_ms().is_none())
+            || eviction.is_held(hash)
+        {
+            Fate::Keep
+        } else if item.used() && eviction.walk == Walk::Evict {
+            Fate::Spare
+        } else {
+            Fate::Evict
+        }
+    }
+
+    /// Moves the hand over the table of large items by one entry, and
+    /// decides about the item there as a walk does about an entry of the
+    /// log. Nothing is copied.
+    fn visit_large(&mut self, left: &mut usize, now_ms: u64, walk: Walk, step: &mut CleanStep) {
+        *left = left.saturating_sub(CLEAN_ENTRY_COST);
+        if self.eviction.hand >= self.log.large_slots() {
+            self.eviction.hand = 0;
+        }
+        let slot = self.eviction.hand;
+        self.eviction.hand += 1;
+        let Some(entry) = self.log.large_item(slot) else {
+            return;
+        };
+        let item = Item::parse(self.log.bytes(entry));
+        let hash = hash_key(item.key());
+        self.eviction.credit = self.eviction.credit.saturating_sub(item.size());
+        self.eviction.passed += item.size();
+        self.eviction.walk = walk;
+        let expired = item.deadline_ms().is_some_and(|d| is_expired(d, now_ms));
+        let fate = self.fate(&item, hash);
+        if fate == Fate::Spare && !expired {
+            self.log.clear_use(entry);
+        } else if fate == Fate::Evict || expired {
+            let pos = self
+                .index
+                .find(hash, |candidate| candidate == entry)
+                .expect("a large item that no key points at");
+            if expired {
+                self.remove(pos, entry);
+                step.expired += 1;
+            } else {
+                self.evict(pos, entry);
+                step.evicted += 1;
+            }
+        }
+    }
+
+    /// Removes a key for good: like an expired one, it is serialized first
+    /// if a snapshot in progress still needs it.
+    fn evict(&mut self, pos: crate::index::Pos, entry: ItemRef) {
+        let item = Item::parse(self.log.bytes(entry));
+        let stats = &mut self.eviction.stats;
+        stats.evicted_keys += 1;
+        stats.evicted_bytes += item.size() as u64;
+        stats.evicted_used_keys += u64::from(item.used());
+        self.eviction.vain = 0;
+        self.remove(pos, entry);
+    }
+
+    /// The size of the item the key of the last write holds, if that item
+    /// could be evicted but for the write; 0 otherwise.
+    fn size_of_writing(&self) -> usize {
+        let log = &self.log;
+        let hash = self.eviction.writing;
+        let found = self.index.find(hash, |item| {
+            hash_key(Item::parse(log.bytes(item)).key()) == hash
+        });
+        found.map_or(0, |pos| {
+            let item = Item::parse(log.bytes(self.index.item(pos)));
+            let stays = self.eviction.policy == EvictionPolicy::VolatileClock
+                && item.deadline_ms().is_none();
+            if stays { 0 } else { item.size() }
+        })
+    }
+
+    fn count(&mut self, step: &CleanStep) {
+        self.cleaned.segments += step.segments_freed as u64;
+        self.cleaned.copied_items += step.relocated as u64;
+        self.cleaned.copied_bytes += step.relocated_bytes as u64;
+        self.cleaned.expired_keys += step.expired as u64;
+    }
+
+    /// [`set`](ShardStore::set) that makes room by eviction, here and now,
+    /// for as long as [`evict_step`](Self::evict_step) finds something to
+    /// evict: for a caller that has no buffer of a snapshot to look after.
+    ///
+    /// # Errors
+    ///
+    /// Those of `set`.
+    pub fn set_evicting(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        options: SetOptions,
+        now_ms: u64,
+    ) -> Result<SetOutcome, StoreError> {
+        let mut demand = Demand::default();
+        loop {
+            match self.set(key, value, options, now_ms) {
+                Err(StoreError::OutOfMemory) => loop {
+                    match self.evict_step(&mut demand, now_ms) {
+                        Room::Made => break,
+                        Room::Working => {}
+                        Room::Full => return Err(StoreError::OutOfMemory),
+                    }
+                },
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Demand {
+    /// Everything has been looked at. If a segment has been released since
+    /// the last attempt, the write may find room in what the walks have left
+    /// of a survivor segment, though not a segment of its own.
+    fn give_up(&mut self) -> Room {
+        if std::mem::take(&mut self.released) {
+            Room::Made
+        } else {
+            Room::Full
+        }
+    }
+}
+
+impl Eviction {
+    fn hold(&mut self, hash: u64) {
+        *self.held.entry(hash).or_insert(0) += 1;
+    }
+
+    fn unhold(&mut self, hash: u64) {
+        let std::collections::hash_map::Entry::Occupied(mut held) = self.held.entry(hash) else {
+            debug_assert!(false, "a key is let go that is not held");
+            return;
+        };
+        *held.get_mut() -= 1;
+        if *held.get() == 0 {
+            held.remove();
+        }
+    }
+
+    /// Bytes of what is kept on the heap. The size of an entry of the table
+    /// of held keys is an estimate.
+    pub(super) fn memory_bytes(&self) -> usize {
+        self.held.capacity() * (size_of::<(u64, u32)>() + 1)
+            + self.batch.capacity() * size_of::<u64>()
+    }
+
+    #[inline]
+    fn is_held(&self, hash: u64) -> bool {
+        hash == self.writing || (!self.held.is_empty() && self.held.contains_key(&hash))
+    }
+}
+
+#[cfg(test)]
+impl Engine {
+    /// Number of keys held.
+    pub(crate) fn held_keys(&self) -> usize {
+        self.eviction.held.len()
+    }
+
+    /// `true` if the item of `key` carries the mark of use.
+    pub(crate) fn is_marked(&self, key: &[u8], now_ms: u64) -> bool {
+        self.live_item(key, now_ms).is_some_and(|item| item.used())
+    }
+}

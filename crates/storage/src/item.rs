@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! offset  size  field
-//!      0     1  flags      bit 0: HAS_DEADLINE, bit 1: WIDE
+//!      0     1  flags      bit 0: HAS_DEADLINE, bit 1: WIDE, bit 7: USED
 //!      1     1  klen       key length            (0 when WIDE)
 //!      2     2  vlen       value length, LE      (0 when WIDE)
 //!      4     4  version    number of the snapshot during which the item
@@ -23,6 +23,10 @@
 //! * `WIDE` items carry 32-bit lengths. They only exist for keys or values that
 //!   do not fit the compact fields, where 8 more bytes are noise.
 //!
+//! * `USED` is the mark of use of the clock that chooses what to evict. It is
+//!   only ever set on a shard that evicts, says nothing about the contents of
+//!   the item, and is not part of a snapshot. Writing an item clears it.
+//!
 //! All multi-byte fields are little-endian and are read with safe, unaligned
 //! byte copies, so an item can start at any byte offset: log entries are
 //! packed one after the other without padding.
@@ -32,6 +36,7 @@
 
 const FLAG_DEADLINE: u8 = 1 << 0;
 const FLAG_WIDE: u8 = 1 << 1;
+const FLAG_USED: u8 = 1 << 7;
 
 const BASE_HEADER: usize = 8;
 const DEADLINE_LEN: usize = 8;
@@ -125,6 +130,15 @@ pub(crate) fn set_version(buf: &mut [u8], version: u32) {
     buf[4..BASE_HEADER].copy_from_slice(&version.to_le_bytes());
 }
 
+/// Sets the mark of use of the item at the start of `buf`, or takes it off.
+/// Writes only if that changes it.
+#[inline]
+pub(crate) fn set_used(buf: &mut [u8], used: bool) {
+    if (buf[0] & FLAG_USED != 0) != used {
+        buf[0] ^= FLAG_USED;
+    }
+}
+
 /// A parsed view of an item.
 #[derive(Clone, Copy)]
 pub(crate) struct Item<'a> {
@@ -193,6 +207,12 @@ impl<'a> Item<'a> {
         u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]])
     }
 
+    /// See [`set_used`].
+    #[inline]
+    pub(crate) fn used(&self) -> bool {
+        self.buf[0] & FLAG_USED != 0
+    }
+
     /// Total size of the item in bytes; equals [`item_size`] of its parts.
     #[inline]
     pub(crate) fn size(&self) -> usize {
@@ -203,6 +223,10 @@ impl<'a> Item<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item_used(buf: &[u8]) -> bool {
+        Item::parse(buf).used()
+    }
 
     fn roundtrip(key: &[u8], value: &[u8], deadline_ms: Option<u64>) -> usize {
         let size = item_size(key.len(), value.len(), deadline_ms.is_some());
@@ -224,6 +248,18 @@ mod tests {
         assert_eq!(item.deadline_ms(), deadline_ms);
         assert_eq!(item.size(), size);
         set_version(&mut buf, 0);
+        // Neither does the mark of use, and writing the item clears it.
+        assert!(!item_used(&buf));
+        for used in [true, true, false, false, true] {
+            set_used(&mut buf, used);
+            let item = Item::parse(&buf);
+            assert_eq!(item.used(), used);
+            assert_eq!((item.key(), item.value()), (key, value));
+            assert_eq!(item.deadline_ms(), deadline_ms);
+            assert_eq!((item.size(), item.version()), (size, 0));
+        }
+        write(&mut buf, key, value, deadline_ms);
+        assert!(!item_used(&buf));
         assert!(
             buf[size..].iter().all(|&b| b == 0xAA),
             "wrote past the item"
