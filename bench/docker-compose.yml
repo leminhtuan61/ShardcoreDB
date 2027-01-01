@@ -306,6 +306,19 @@ services:
     volumes:
       - "${RESULTS_DIR:-./results}:/out"
 
+  # The load client of the test `hotkey` (crates/loadgen). Never started as a
+  # service: run.sh runs it with `docker run` once per step.
+  hotkey-client:
+    build:
+      context: ..
+      dockerfile: bench/hotkey.Dockerfile
+    image: scbench-hotkey:local
+    container_name: scbench-hotkey
+    network_mode: host
+    cpuset: "${CLIENT_CPUS:-2-7}"
+    entrypoint: ["sleep", "infinity"]
+    stop_grace_period: 1s
+
   # Host inspection and perf(1). Never started as a service: preflight.sh and
   # run.sh run it with `docker run` on the host they want to look at.
   tools:

@@ -57,6 +57,7 @@ container):
    | `overwrite` (not in the default `TESTS`) | `SET key value EX 3600`, the value size changing from one write of a key to the next | the loaded keys, each connection walking its own slice in order |
    | `overwrite-random` (not in the default `TESTS`) | the same command and sizes | the loaded keys in random order |
    | `get-zipf`, `set-zipf`, `mixed-zipf` (not in the default `TESTS`) | as `get`, `set` and `mixed` | a second key set, `KEYS` keys, drawn from a Zipf distribution |
+| `hotkey` (not in the default `TESTS`) | a fixed total rate, of which a share goes to one key, from a client of its own; see [Latency with a hot key](#latency-with-a-hot-key) | the loaded keys |
 | `snapshot` (not in the default `TESTS`) | as `mixed`, with one `BGSAVE` in the middle; see [Snapshot under load](#snapshot-under-load) | the loaded keys |
 | `get-zipf-e<X>`, `set-zipf-e<X>`, `mixed-zipf-e<X>` (not in the default `TESTS`) | as the `*-zipf` tests, with exponent X | the Zipf key set |
 | `get-hot`, `set-hot`, `mixed-hot` (not in the default `TESTS`) | as `get`, `set` and `mixed` | `HOT_KEYS` keys of their own (1 by default), loaded before the first of them |
@@ -205,7 +206,7 @@ for a run.
 | `TARGETS` | `shardcoredb redis-1t redis valkey dragonfly kevy` | which targets to run |
 | `RUNS` | `2` | full repetitions; ≥ 2 is needed for a spread |
 | `PROFILE` | none | `hw` = the defaults for a run on real hardware, see [Running on real hardware](#running-on-real-hardware) |
-| `TESTS` | `get set mixed incr setnx` | `none` = load only; `overwrite`, `overwrite-random`, `get-zipf`, `set-zipf`, `mixed-zipf`, `snapshot` and the tests of [Other workloads](#other-workloads) are available and not in the default |
+| `TESTS` | `get set mixed incr setnx` | `none` = load only; `overwrite`, `overwrite-random`, `get-zipf`, `set-zipf`, `mixed-zipf`, `snapshot`, `hotkey` and the tests of [Other workloads](#other-workloads) are available and not in the default |
 | `HOT_KEYS` | `1` | keys of the `*-hot` tests |
 | `DEL_KEYS` | `4800000` | keys loaded for each `del<N>` test, rounded down to a multiple of N x connections |
 | `CHURN_REQUESTS` | `4` | requests per connection of `get-churn` before it is closed and opened again |
@@ -968,7 +969,7 @@ tested here. Treat "Valkey is 40% slower than Redis" as unconfirmed: it is speci
 ## Snapshot under load
 
 `TESTS=snapshot` measures what one snapshot costs a server that is under load. It is the
-`mixed` load (1 `SET` : 10 `GET`, closed loop) for `SNAPSHOT_BEFORE + SNAPSHOT_WINDOW +
+`mixed` load (1 `SET` : 10 `GET`, closed loop; `SNAPSHOT_LOAD` names another) for `SNAPSHOT_BEFORE + SNAPSHOT_WINDOW +
 SNAPSHOT_AFTER + 5` seconds, with one `BGSAVE` sent `SNAPSHOT_BEFORE` seconds in. Only
 `shardcoredb` and `valkey` (or `valkey-io<N>`) can run it. The published round:
 
@@ -1008,6 +1009,13 @@ seconds before `BGSAVE`, every second that overlaps the snapshot, and the 30 who
 after it. It writes `snapshot.csv` (one row per second) and `snapshot-summary.csv` (one row
 per run and target) and prints the tables.
 
+One table gives **the longest time a client got nothing**: the highest latency of a single
+request that memtier saw in the seconds of the snapshot and the one after it, beside the same
+figure for the seconds before. At pipeline 1 a connection waits for its reply before it sends
+again, so for as long as that request took, its client got no reply at all; with more than one
+request in flight the figure is only an upper limit. For ShardcoreDB the table also shows how
+often writes were held back while the snapshot ran (`INFO persistence`).
+
 Limits of the method:
 
 - **memtier reports whole seconds.** A snapshot shorter than a second shares its seconds
@@ -1026,6 +1034,69 @@ Limits of the method:
 | `SNAPSHOT_BEFORE` / `SNAPSHOT_AFTER` | `35` / `35` | seconds of load before `BGSAVE` / after the longest snapshot allowed; the report uses 30 of each |
 | `SNAPSHOT_WINDOW` | `60` | seconds the snapshot may take |
 | `SNAPSHOT_SAMPLE_MS` | `200` | interval of the sampler |
+| `SNAPSHOT_LOAD` | `mixed` | the load: `mixed`, `set` or `get` |
+
+## Latency with a hot key
+
+`TESTS=hotkey` measures what one very busy key does to the latency of the others: a fixed
+total rate, of which `HOTKEY_SHARES` percent go to one key, and the latency of the requests
+for that key and for all other keys apart.
+
+memtier cannot do this. It can count two kinds of command apart
+(`--command-stats-breakdown=line`), but it does not know on which shard a key is or which
+thread serves a connection, every connection carries both kinds, and it measures from the
+moment a request is sent, which hides the time a request waited because the connection was
+still busy. So this test has a client of its own, `hotkey-load` in
+[`crates/loadgen`](../crates/loadgen), in an image of its own
+([`hotkey.Dockerfile`](hotkey.Dockerfile)). It uses memtier for nothing but the load of the keys.
+
+**The groups.** For ShardcoreDB there are four:
+
+1. requests for the hot key;
+2. requests for other keys of the shard that owns it;
+3. requests for keys of other shards, on connections of other threads than that shard's;
+4. requests for keys of other shards, on connections of the thread that owns the hot key.
+
+Every connection carries one group only, so that no request of one group waits behind one of
+another group on its own connection. The rate is divided over the connections of the groups so that
+every thread gets the same number of connections, and every key but the hot one the same
+rate. A server that does not say where its keys are (Valkey) has two groups: the hot key, and
+all others. For ShardcoreDB the groups 2 to 4 are also given together as "all other keys": this
+figure and that of the hot key are the two that can be compared between the servers.
+
+**Where the groups come from.** ShardcoreDB says both things itself: `DEBUG SHARD <key>` is
+the shard of a key, and `DEBUG CORE` is the thread that serves the connection it is sent on.
+The client cannot choose that thread, the kernel does. So it opens connections, asks each one
+with `DEBUG CORE`, keeps those it needs and closes the rest, until every thread has the
+planned number; `connections_opened` in `hotkey.json` says how many that took. A connection
+stays on its thread for as long as it is open.
+
+**The load.** Open loop: requests are due at random times (a Poisson process per connection,
+fixed by `--seed`) and are sent when they are due, also when earlier replies are still
+outstanding. Latency counts **from the moment a request was due** to its reply. What part of
+that is the client's own delay is reported as "sent late"; where it is not small against the
+latency, the figure is an upper limit. A step whose rate was not reached is marked **not held**. Other
+keys are always read. The hot key is read (`GET`) or written (`SET ... EX`), one step each.
+The client runs in the server container's process namespace and reads the processor time of
+every server thread, so the table also says how busy the busiest one was.
+
+```sh
+PROFILE=hw STRICT=1 THREADS=6 CLIENTS=25 FIXED_RATE=0 SERVER_CPUS=0-1 CLIENT_CPUS=2-7 PIPELINE=1 \
+  RUNS=3 TARGETS="shardcoredb valkey-io2" TESTS=hotkey HOTKEY_RATES="100000" ./bench/run.sh
+python3 bench/hotkey_report.py bench/results/<run-id>
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HOTKEY_RATES` | none, required | total requests per second, one or more values |
+| `HOTKEY_SHARES` | `0 25 50 75 90` | percent of the requests that go to the hot key |
+| `HOTKEY_MODES` | `read write` | what is done with the hot key |
+| `HOTKEY_SECONDS` / `HOTKEY_WARMUP` | `15` / `2` | measured seconds per step, and seconds of the same load before them |
+| `HOTKEY_THREADS` | `4` | threads of the client |
+
+Limits: the client shares the VM with the server like memtier does; a percentile of a step
+holds for this rate only; and `DEBUG` is a command for tests, so nothing here can be asked of
+a server that has it switched off.
 
 ## Other workloads
 
@@ -1203,7 +1274,7 @@ docker host dropped and not, and so far behind that it is sent a snapshot for ev
 Its three nodes keep their data in docker volumes, so there is no tmpfs variant. It writes
 `start.csv` and `summary.md`.
 
-### The measurements of a release
+### The replicated measurements of a commit
 
 [`verify.sh`](verify.sh) runs these on the commit that is checked out, one command each,
 into `bench/results/verify-<commit>/` (`RUN_ID` names another directory):
@@ -1230,6 +1301,80 @@ with the least and the greatest, the ratios against the plain server and the sin
 with the word `ahead` or `behind` only where no repeat of the one reaches a repeat of the
 other, and marks a cell **client-bound** when the load generator used 70% or more of its
 cores in a repeat.
+
+## The measurement of a release
+
+[`release.py`](release.py) makes every figure that is measured again for a release, with one
+command that needs nobody to look at it:
+
+```sh
+python3 bench/release.py --plan      # the cells and the estimated time of every part
+python3 bench/release.py --dry-run   # every part once, a few seconds per cell: does it work here?
+python3 bench/release.py             # the measurement of the commit that is checked out
+python3 bench/release.py --report    # only the tables again
+```
+
+It calls [`run.sh`](run.sh) and [`memory.sh`](memory.sh), so a cell of it is an ordinary run
+of this harness, under the conditions of the published ones: 150 connections, 1,000,000 keys
+of 16 bytes with values of 32 bytes and a TTL, the server on CPUs `0`, `0-1` or `0-3` and the
+load generator on the others.
+
+| Part | What | Cells | Minutes |
+|---|---|---:|---:|
+| `build` | Builds | 2 | 11 |
+| `before-after` | e782384 against this commit, atomic and split | 12 | 70 |
+| `headline` | Against Valkey, and memory per key | 12 | 51 |
+| `hotkey-50` | Latency with a hot key at 50% of the peak | 6 | 40 |
+| `snapshot` | A snapshot under load | 6 | 26 |
+| `hotkey-80` | Latency with a hot key at 80% of the peak | 6 | 40 |
+| | together, without waiting | 44 | 238 |
+
+**Before and after** takes commit `e782384`, the last one whose commands over several keys are not
+atomic across shards, this commit, and this commit with `--multi-key split`: `get`, `set`,
+`mixed`, `mget16` and `mset16` on 2 and 4 cores without pipelining, `get` and `set` on 2 cores
+at pipeline 16; 4 passes of 20 s, and each pass begins with another build. **Against Valkey**
+is `get`, `set` and `mixed` on 1, 2 and 4 cores, 3 runs of 30 s, Valkey as one process with
+the `io-threads` that were fastest at that core count, and the memory per key of ShardcoreDB,
+Valkey and Dragonfly at five value sizes. **Latency with a hot key** is the test
+[above](#latency-with-a-hot-key) on 2 and 4 cores at 50% and at 80% of the lowest median of
+`get` and `set` of both servers in the part before, for 0, 25, 50, 75 and 90% of the requests
+on one key. **A snapshot under load** is the [snapshot test](#snapshot-under-load) with
+10,000,000 keys on 2 cores, with the `mixed` and with the `set` load, for ShardcoreDB only.
+
+**What it enforces.** Each part takes the lock `/tmp/scdb-bench.lock` (a directory; the file
+`owner` in it says who has it), waits for it if somebody else does, and gives it back at the
+end. A part starts only with a 1-minute load average of the host below 8; a part and each of
+its cells only on AC power with the lid open, with 5 GB free on the disk of the docker host,
+and while no container runs that is not the harness's. Containers of other work are listed
+and never stopped. They can be paused by whoever they belong to, which is recorded too. It
+waits up to 45 minutes for these conditions (`--wait`) and then leaves the part out.
+During a cell it looks again every minute, and a cell in which a condition broke is not a
+result. Neither is one in which `pmset -g log` shows that the Mac slept, or in which the
+commit, the files of `crates/` or `bench/`, or the sha256 of a server's binary is another
+than before. `caffeinate` runs throughout. A dry run only records all this, and it does not
+take the lock: it can run beside other work, as its figures mean nothing. It does not start,
+and it ends the cell that runs, while somebody else has the lock.
+
+**When something fails.** A cell that fails is tried once more; its first attempt stays beside it
+as `<cell>.failed1`. Then the next cell runs. The end of the output, `summary.md` and
+the exit status (1) say what is missing. **The same command again** runs only what is missing.
+The same is true after it was interrupted. No cell starts that would end later than 5 hours
+after the start (`--max-hours`), and `--parts` runs only the parts named.
+
+**Results** are in `bench/results/release-<commit>/`: `<part>/<cell>/` with everything
+`run.sh` writes, `log.txt` and `cell.json` (the state of the machine, the commit, the
+binaries); `summary.md` with every table; and `publish/`, the part of it that can be
+committed. There the names of other containers, of the user and of the host are left out, and
+the script says so if an email address or a home path is still in it.
+
+**What it cannot measure.** Nothing about more than 4 cores or about a network: server and
+load generator share one laptop VM, and on 4 cores memtier is the limit in most cells (marked
+†), so a change of the server can be hidden there. With three or four runs per cell only a
+difference larger than the spread of the runs is reported; "overlap" does not mean "equal".
+The hot-key groups 2 to 4 exist for ShardcoreDB only. The "longest time a client got nothing"
+is memtier's highest latency of a request, not a measurement inside the server. The tables of
+[`docs/benchmarks.md`](../docs/benchmarks.md) that are not named here are not measured again;
+they hold for the date and the commit they name.
 
 ## Storage microbenchmarks
 

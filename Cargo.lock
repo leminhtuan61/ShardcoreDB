@@ -907,6 +907,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "shardcoredb-loadgen"
+version = "0.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "shardcoredb-replication"
 version = "0.0.0"
 dependencies = [

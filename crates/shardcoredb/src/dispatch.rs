@@ -124,7 +124,7 @@ use std::sync::Arc;
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
 use shardcoredb_storage::{
     CleanerStats, Demand, End, EvictionStats, HashMapStore, KeyExpiry, ListStore, LogStats, Room,
-    SetExpiry, SetStore, StoreError, Sweep,
+    SetExpiry, SetStore, SortedSetStore, StoreError, Sweep,
 };
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -219,7 +219,7 @@ pub fn shard_of_hashed(key: &[u8], hash: u64, shards: usize) -> usize {
 
 /// What the server needs from the store of a shard on top of the data
 /// operations.
-pub trait ServerStore: SetStore + ListStore {
+pub trait ServerStore: SetStore + ListStore + SortedSetStore {
     /// Bytes of memory the store uses, by its own accounting.
     fn used_memory(&self) -> usize {
         0
@@ -425,6 +425,25 @@ pub trait ServerStore: SetStore + ListStore {
         let _ = (key, elements, now_ms);
         0
     }
+
+    /// The same as [`hash_set_need`](Self::hash_set_need) for adding these
+    /// members to the sorted set `key` holds, each with its score unless that
+    /// is not known yet.
+    fn sorted_add_need(&self, key: &[u8], members: &[(&[u8], Option<f64>)], now_ms: u64) -> usize {
+        let _ = (key, members, now_ms);
+        0
+    }
+
+    /// The same for several writes one after the other.
+    fn sorted_changes_need(
+        &self,
+        key: &[u8],
+        members: &[(&[u8], Option<f64>)],
+        now_ms: u64,
+    ) -> usize {
+        let _ = (key, members, now_ms);
+        0
+    }
 }
 
 impl ServerStore for HashMapStore {
@@ -550,6 +569,19 @@ impl ServerStore for shardcoredb_storage::Engine {
     fn list_changes_need(&self, key: &[u8], elements: &[&[u8]], now_ms: u64) -> usize {
         shardcoredb_storage::Engine::list_changes_need(self, key, elements, now_ms)
     }
+
+    fn sorted_add_need(&self, key: &[u8], members: &[(&[u8], Option<f64>)], now_ms: u64) -> usize {
+        shardcoredb_storage::Engine::sorted_add_need(self, key, members, now_ms)
+    }
+
+    fn sorted_changes_need(
+        &self,
+        key: &[u8],
+        members: &[(&[u8], Option<f64>)],
+        now_ms: u64,
+    ) -> usize {
+        shardcoredb_storage::Engine::sorted_changes_need(self, key, members, now_ms)
+    }
 }
 
 /// How writing the snapshot file of one shard ended.
@@ -635,6 +667,14 @@ impl ServerCommand {
             return None;
         })
     }
+}
+
+/// `true` for `DEBUG CONNECTIONS`.
+fn is_debug_connections(request: Request<'_, '_>) -> bool {
+    request.len() == 2
+        && request
+            .get(1)
+            .is_some_and(|sub| sub.eq_ignore_ascii_case(b"CONNECTIONS"))
 }
 
 /// The figures of one shard.
@@ -989,6 +1029,9 @@ pub struct Dispatcher<S> {
     state: Arc<ServerState>,
     /// The snapshot this thread coordinates, if any.
     saving: Option<Saving>,
+    /// The `DEBUG CONNECTIONS` that the owner of the connections has still
+    /// to answer; see [`take_asked`](Self::take_asked).
+    asked: Vec<Ticket>,
     /// The thread that coordinates the snapshot this thread's shard is part
     /// of.
     coordinator: usize,
@@ -1055,6 +1098,7 @@ impl<S: ServerStore> Dispatcher<S> {
             starts: vec![None; shards],
             state,
             saving: None,
+            asked: Vec::new(),
             coordinator: id,
             hot: (shards > 1).then(|| HotKeys::new(HotConfig::default(), shards)),
             held_reply: Vec::new(),
@@ -1832,6 +1876,10 @@ impl<S: ServerStore> Dispatcher<S> {
             return queue.wait_for_replies(true);
         }
         match command {
+            ServerCommand::Debug if is_debug_connections(request) => {
+                let slot = queue.pending();
+                self.asked.push(Ticket { conn, slot });
+            }
             ServerCommand::Debug => self.debug(queue.local(), request),
             ServerCommand::Dbsize if args == 1 => self.gather(conn, queue, StatsReply::Dbsize),
             ServerCommand::Dbsize => command::wrong_arity(queue.local(), "dbsize"),
@@ -2021,6 +2069,30 @@ impl<S: ServerStore> Dispatcher<S> {
     /// `DEBUG SHARD key`: the number of the shard (and thread) that owns
     /// `key`. Tools use the two to choose keys that are, or are not, local to
     /// a connection.
+    /// `true` if a `DEBUG CONNECTIONS` waits for its answer.
+    pub fn is_asked(&self) -> bool {
+        !self.asked.is_empty()
+    }
+
+    /// The `DEBUG CONNECTIONS` that wait for their answer: what the thread
+    /// holds for its connections, which the dispatcher does not know.
+    pub fn take_asked(&mut self) -> Vec<Ticket> {
+        std::mem::take(&mut self.asked)
+    }
+
+    /// Writes of copied keys whose copies have not all been acknowledged
+    /// yet, and rounds that bring out or take back copies.
+    pub fn hot_rounds(&self) -> usize {
+        self.hot.as_ref().map_or(0, HotKeys::open_rounds)
+    }
+
+    /// Operations and results for thread `to` that have not been handed
+    /// over yet.
+    pub fn not_handed_over(&self, to: usize) -> (usize, usize) {
+        let batch = &self.outgoing[to];
+        (batch.ops.len(), batch.replies.len())
+    }
+
     /// `DEBUG KEYS`: the number of keys stored in the shard of the thread
     /// serving this connection, including expired keys that have not been
     /// removed yet. Tests use it to watch the expiry sweep.
@@ -2032,6 +2104,10 @@ impl<S: ServerStore> Dispatcher<S> {
             }
             (Some(sub), 2) if sub.eq_ignore_ascii_case(b"KEYS") => {
                 encode::integer(out, self.engine.store().len() as i64);
+            }
+            // Elsewhere it is not handled here.
+            (Some(sub), 2) if sub.eq_ignore_ascii_case(b"CONNECTIONS") => {
+                encode::error(out, "ERR Command not allowed inside a transaction");
             }
             (Some(sub), 3) if sub.eq_ignore_ascii_case(b"SHARD") => {
                 let key = request.get(2).unwrap_or_default();
@@ -2316,7 +2392,7 @@ mod tests {
 
     use shardcoredb_storage::{
         CollectionError, CollectionStore, Element, HashMapStore, HashSize, KeyType, ListSize,
-        SetSize, ShardStore, WrongType,
+        ScoreBound, SetSize, ShardStore, SortedAddRule, SortedAdded, SortedSetSize, WrongType,
     };
 
     use super::*;
@@ -2412,7 +2488,7 @@ mod tests {
         } else {
             0
         };
-        assert_eq!(own, 616 + pointer);
+        assert_eq!(own, 640 + pointer);
     }
 
     #[test]
@@ -4157,6 +4233,70 @@ mod tests {
             visit: &mut dyn FnMut(Element<'_>) -> ControlFlow<()>,
         ) -> Result<(), WrongType> {
             self.store.list_range(key, from, count, now_ms, visit)
+        }
+    }
+
+    impl SortedSetStore for Recording {
+        fn sorted_add(
+            &mut self,
+            key: &[u8],
+            members: &[(&[u8], f64)],
+            rule: SortedAddRule,
+            now_ms: u64,
+        ) -> Result<SortedAdded, CollectionError> {
+            self.store.sorted_add(key, members, rule, now_ms)
+        }
+
+        fn sorted_remove(
+            &mut self,
+            key: &[u8],
+            members: &[&[u8]],
+            now_ms: u64,
+        ) -> Result<usize, WrongType> {
+            self.store.sorted_remove(key, members, now_ms)
+        }
+
+        fn sorted_score(
+            &mut self,
+            key: &[u8],
+            member: &[u8],
+            now_ms: u64,
+        ) -> Result<Option<f64>, WrongType> {
+            self.store.sorted_score(key, member, now_ms)
+        }
+
+        fn sorted_rank(
+            &mut self,
+            key: &[u8],
+            member: &[u8],
+            now_ms: u64,
+        ) -> Result<Option<(usize, f64)>, WrongType> {
+            self.store.sorted_rank(key, member, now_ms)
+        }
+
+        fn sorted_before(
+            &mut self,
+            key: &[u8],
+            bound: ScoreBound,
+            now_ms: u64,
+        ) -> Result<usize, WrongType> {
+            self.store.sorted_before(key, bound, now_ms)
+        }
+
+        fn sorted_size(&mut self, key: &[u8], now_ms: u64) -> Result<SortedSetSize, WrongType> {
+            self.store.sorted_size(key, now_ms)
+        }
+
+        fn sorted_range(
+            &mut self,
+            key: &[u8],
+            from_and_count: (usize, usize),
+            reversed: bool,
+            now_ms: u64,
+            visit: &mut dyn FnMut(Element<'_>, f64) -> ControlFlow<()>,
+        ) -> Result<(), WrongType> {
+            self.store
+                .sorted_range(key, from_and_count, reversed, now_ms, visit)
         }
     }
 

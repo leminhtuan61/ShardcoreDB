@@ -1,0 +1,17 @@
+[package]
+name = "shardcoredb-loadgen"
+description = "Load client of the benchmark harness: latency at a fixed total rate with one hot key"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hotkey-load"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

@@ -8,11 +8,13 @@
 //! The chunk of a field follows from a hash of the field and the number of
 //! chunks (linear hashing), so the chunk table is all the directory there
 //! is, and it grows by one entry at a time. The chunks of a list are in a
-//! [`Sequence`] instead, in their order.
+//! [`Sequence`] instead, in their order. A sorted set has the table and more
+//! chunks besides, which its [`Order`] knows.
 
 use std::collections::BTreeMap;
 
 use super::field_key::FieldKey;
+use super::order::{FIRST_LEAF, Order};
 use super::sequence::Sequence;
 use super::{End, Kind, element};
 use crate::engine::Snapshot;
@@ -152,14 +154,18 @@ const PAGE: usize = 512;
 /// it the table grows by whole pages: nothing is copied then, and one more
 /// chunk costs the same whatever the size of the collection.
 #[derive(Default)]
-struct ChunkTable {
+pub(super) struct ChunkTable {
     first: Vec<ItemRef>,
     rest: Vec<Vec<ItemRef>>,
     len: usize,
 }
 
 impl ChunkTable {
-    fn slot(&mut self, at: usize) -> &mut ItemRef {
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn slot(&mut self, at: usize) -> &mut ItemRef {
         if at < PAGE {
             &mut self.first[at]
         } else {
@@ -168,7 +174,7 @@ impl ChunkTable {
     }
 
     #[inline]
-    fn get(&self, at: usize) -> ItemRef {
+    pub(super) fn get(&self, at: usize) -> ItemRef {
         if at < PAGE {
             self.first[at]
         } else {
@@ -176,7 +182,7 @@ impl ChunkTable {
         }
     }
 
-    fn push(&mut self, item: ItemRef) {
+    pub(super) fn push(&mut self, item: ItemRef) {
         if self.len < PAGE {
             self.first.push(item);
         } else {
@@ -191,7 +197,7 @@ impl ChunkTable {
         self.len += 1;
     }
 
-    fn pop(&mut self) -> Option<ItemRef> {
+    pub(super) fn pop(&mut self) -> Option<ItemRef> {
         let item = if self.len <= PAGE {
             let item = self.first.pop()?;
             if self.first.len() * 4 <= self.first.capacity() {
@@ -211,7 +217,7 @@ impl ChunkTable {
     }
 
     /// Bytes held on the heap.
-    fn memory_bytes(&self) -> usize {
+    pub(super) fn memory_bytes(&self) -> usize {
         let mut bytes = self.first.capacity() * size_of::<ItemRef>() + ALLOC_OVERHEAD;
         if self.rest.capacity() > 0 {
             bytes += self.rest.capacity() * size_of::<Vec<ItemRef>>() + ALLOC_OVERHEAD;
@@ -233,11 +239,12 @@ struct Incoming {
 
 /// The chunks of a collection.
 enum Chunks {
-    /// Of a hash or a set: the number of a chunk is its place.
+    /// Of a hash or a set, or those of a sorted set in which a member is found:
+    /// the number of a chunk is its place.
     Hashed(ChunkTable),
     /// Of a list.
     Listed(Sequence),
-    /// Of any, which is being loaded.
+    /// The same of any collection that is being loaded.
     Incoming(Incoming),
 }
 
@@ -261,10 +268,13 @@ pub(crate) struct Collection {
     /// The key of a dying collection that a snapshot still needs.
     pub(crate) key: Option<Box<[u8]>>,
     chunks: Chunks,
+    /// The order of a sorted set, with the chunks from [`FIRST_LEAF`] on.
+    order: Option<Box<Order>>,
 }
 
 impl Collection {
-    /// Number of chunks.
+    /// Number of chunks, without those that only keep the order of a sorted
+    /// set.
     #[inline]
     pub(crate) fn len(&self) -> usize {
         match &self.chunks {
@@ -274,8 +284,18 @@ impl Collection {
         }
     }
 
-    /// The number of the last chunk.
+    /// Number of all chunks.
+    pub(crate) fn parts(&self) -> usize {
+        self.len() + self.order.as_ref().map_or(0, |order| order.leaves())
+    }
+
+    /// The highest number of a chunk.
     pub(crate) fn last(&self) -> Option<usize> {
+        if let Some(order) = &self.order
+            && order.end() > 0
+        {
+            return Some(FIRST_LEAF + order.end() - 1);
+        }
         match &self.chunks {
             Chunks::Hashed(table) => table.len.checked_sub(1),
             Chunks::Listed(sequence) => {
@@ -311,16 +331,29 @@ impl Collection {
     /// collection.
     #[inline]
     pub(crate) fn chunk(&self, number: usize) -> Option<ItemRef> {
-        let item = match &self.chunks {
-            Chunks::Hashed(table) => (number < table.len).then(|| table.get(number)),
-            Chunks::Listed(sequence) => sequence.item(number),
-            Chunks::Incoming(incoming) => incoming.chunks.get(&number).map(|&(item, _)| item),
+        let item = match (self.leaf_of(number), &self.chunks) {
+            (Some((order, leaf)), _) => order.item(leaf),
+            (_, Chunks::Hashed(table)) => (number < table.len).then(|| table.get(number)),
+            (_, Chunks::Listed(sequence)) => sequence.item(number),
+            (_, Chunks::Incoming(incoming)) => incoming.chunks.get(&number).map(|&(item, _)| item),
         };
         item.filter(|&item| item != RELEASED)
     }
 
+    /// The order, and which leaf of it chunk `number` is, if it is one.
+    #[inline]
+    fn leaf_of(&self, number: usize) -> Option<(&Order, usize)> {
+        let order = self.order.as_deref()?;
+        Some((order, number.checked_sub(FIRST_LEAF)?))
+    }
+
     /// Points at another item for a chunk there is.
     fn set_chunk(&mut self, number: usize, item: ItemRef) {
+        if let Some(order) = &mut self.order
+            && number >= FIRST_LEAF
+        {
+            return order.set_item(number - FIRST_LEAF, item);
+        }
         match &mut self.chunks {
             Chunks::Hashed(table) => *table.slot(number) = item,
             Chunks::Listed(sequence) => sequence.set_item(number, item),
@@ -346,10 +379,27 @@ impl Collection {
         }
     }
 
+    /// The order of a sorted set.
+    pub(super) fn order(&self) -> &Order {
+        self.order
+            .as_deref()
+            .expect("the collection is not a sorted set")
+    }
+
+    pub(super) fn order_mut(&mut self) -> &mut Order {
+        self.order
+            .as_deref_mut()
+            .expect("the collection is not a sorted set")
+    }
+
     /// The record of the key is written to snapshot `epoch`, which from
     /// then on needs the chunks.
     pub(crate) fn record(&mut self, epoch: u16) {
         self.recorded = epoch;
+        let len = self.len();
+        if let Some(order) = &mut self.order {
+            order.recorded = (len, order.end());
+        }
         if let Chunks::Listed(sequence) = &mut self.chunks {
             sequence.record();
         }
@@ -359,6 +409,14 @@ impl Collection {
     /// `walked` others, `None` after the last. There may be no such chunk
     /// any more: then it has been written to the snapshot before it went.
     pub(crate) fn walk(&self, walked: usize) -> Option<usize> {
+        if let Some(order) = &self.order {
+            let (chunks, leaves) = order.recorded;
+            let number = match walked.checked_sub(chunks) {
+                None => walked,
+                Some(leaf) => FIRST_LEAF + leaf,
+            };
+            return (walked < chunks + leaves).then_some(number);
+        }
         match &self.chunks {
             // The last chunk goes into another one, which is written first.
             Chunks::Hashed(table) => (walked < table.len).then_some(walked),
@@ -396,7 +454,8 @@ impl Collection {
                 2 * incoming.chunks.len() * size_of::<(usize, (ItemRef, usize))>() + ALLOC_OVERHEAD
             }
         };
-        size_of::<Self>() + ALLOC_OVERHEAD + chunks
+        let order = self.order.as_ref().map_or(0, |order| order.memory_bytes());
+        size_of::<Self>() + ALLOC_OVERHEAD + chunks + order
     }
 }
 
@@ -516,9 +575,10 @@ impl Collections {
             dying: false,
             key: None,
             chunks: match kind {
-                Kind::Hash | Kind::Set => Chunks::Hashed(ChunkTable::default()),
                 Kind::List => Chunks::Listed(Sequence::default()),
+                _ => Chunks::Hashed(ChunkTable::default()),
             },
+            order: (kind == Kind::SortedSet).then(Box::default),
         });
         self.record_bytes += collection.memory_bytes();
         match self.vacant.pop() {
@@ -593,6 +653,28 @@ impl Collections {
         });
     }
 
+    /// Changes the order of a sorted set.
+    pub(super) fn change_order(&mut self, id: u32, change: impl FnOnce(&mut Order)) {
+        self.resize(id, |collection| change(collection.order_mut()));
+    }
+
+    /// Takes over a leaf of a sorted set, an item of `size` bytes, and
+    /// returns its number.
+    pub(super) fn add_leaf(&mut self, id: u32, item: ItemRef, size: usize) -> u32 {
+        self.resize(id, |collection| {
+            collection.stored += size;
+            collection.order_mut().add(item) as u32
+        })
+    }
+
+    /// Forgets leaf `number` of a sorted set, which had `size` bytes.
+    pub(super) fn drop_leaf(&mut self, id: u32, number: u32, size: usize) {
+        self.resize(id, |collection| {
+            collection.stored -= size;
+            collection.order_mut().free(number as usize);
+        });
+    }
+
     /// Takes the last chunk, of `size` bytes, off a collection.
     pub(crate) fn pop_chunk(&mut self, id: u32, size: usize) {
         self.pop_chunk_at(id, End::Back, size);
@@ -647,15 +729,29 @@ impl Collections {
             let Chunks::Incoming(incoming) = &mut collection.chunks else {
                 unreachable!("the collection is not being loaded");
             };
-            incoming.chunks.insert(number, (item, totals.entries));
-            debug_assert!(number < incoming.expected);
-            if incoming.chunks.len() < incoming.expected {
+            let leaves = match &mut collection.order {
+                Some(order) if number >= FIRST_LEAF => {
+                    let given = order.add(item);
+                    debug_assert_eq!(FIRST_LEAF + given, number);
+                    order.leaves()
+                }
+                order => {
+                    debug_assert!(number < incoming.expected);
+                    incoming.chunks.insert(number, (item, totals.entries));
+                    order.as_ref().map_or(0, |order| order.leaves())
+                }
+            };
+            if incoming.chunks.len() + leaves < incoming.expected {
                 return true;
             }
-            let complete = collection.totals.entries as u64 == incoming.entries;
+            // Of a sorted set it is not known before how many of them are
+            // chunks of this table.
+            let last = incoming.chunks.keys().next_back().copied();
+            let complete = collection.totals.entries as u64 == incoming.entries
+                && incoming.chunks.len() == last.map_or(0, |last| last + 1);
             let chunks = incoming.chunks.values();
             collection.chunks = match collection.kind {
-                Kind::Hash | Kind::Set => {
+                Kind::Hash | Kind::Set | Kind::SortedSet => {
                     let mut table = ChunkTable::default();
                     chunks.for_each(|&(item, _)| table.push(item));
                     Chunks::Hashed(table)
@@ -758,7 +854,12 @@ impl Collections {
                 .is_some_and(|last| self.get(id).chunk(last).is_none()),
             "a chunk is dropped before it is released"
         );
-        self.pop_chunk(id, 0);
+        let order = self.get_mut(id).order.as_mut();
+        if order.is_some_and(|order| order.end() > 0) {
+            self.resize(id, |collection| collection.order_mut().pop());
+        } else {
+            self.pop_chunk(id, 0);
+        }
     }
 
     /// Forgets the collection [`next_dying`](Self::next_dying) names, which
@@ -768,7 +869,7 @@ impl Collections {
         let collection = self.slots[id as usize]
             .take()
             .expect("a dying collection has a record");
-        debug_assert_eq!((collection.len(), collection.stored), (0, 0));
+        debug_assert_eq!((collection.last(), collection.stored), (None, 0));
         self.record_bytes -= collection.memory_bytes();
         self.vacant.push(id);
         if self.vacant.len() == self.slots.len() {
@@ -798,7 +899,10 @@ impl Collections {
                 Chunks::Incoming(incoming) => Box::new(incoming.chunks.keys().copied()),
                 _ => Box::new((0..collection.len()).map(|at| collection.number(at))),
             };
-            numbers.filter_map(|number| collection.chunk(number))
+            let leaves = collection.order.as_ref().map_or(0, |order| order.end());
+            numbers
+                .chain((0..leaves).map(|leaf| FIRST_LEAF + leaf))
+                .filter_map(|number| collection.chunk(number))
         })
     }
 }

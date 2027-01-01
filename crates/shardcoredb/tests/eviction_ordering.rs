@@ -248,6 +248,19 @@ impl ServerStore for Checked {
     fn list_changes_need(&self, key: &[u8], elements: &[&[u8]], now_ms: u64) -> usize {
         ServerStore::list_changes_need(&self.engine, key, elements, now_ms)
     }
+
+    fn sorted_add_need(&self, key: &[u8], members: &[(&[u8], Option<f64>)], now_ms: u64) -> usize {
+        ServerStore::sorted_add_need(&self.engine, key, members, now_ms)
+    }
+
+    fn sorted_changes_need(
+        &self,
+        key: &[u8],
+        members: &[(&[u8], Option<f64>)],
+        now_ms: u64,
+    ) -> usize {
+        ServerStore::sorted_changes_need(&self.engine, key, members, now_ms)
+    }
 }
 
 /// Dispatchers, the batches between them, and clients with one connection
@@ -834,6 +847,41 @@ fn a_full_shard_makes_room_for_a_list_that_grows_in_a_transaction() {
         assert_eq!(
             net.call(client, &[b"LLEN", &list]),
             format!(":{}\r\n", 2 * ROUNDS)
+        );
+        let after = net.store(1).len();
+        assert!(after > before / 2, "{after} of {before} keys are left");
+        net.assert_idle();
+    }
+}
+
+/// The same for a sorted set whose members get their scores by increments, in
+/// no order, so that what it writes is all over the set.
+#[test]
+fn a_full_shard_makes_room_for_a_sorted_set_that_grows_in_a_transaction() {
+    const MEMBERS: usize = 3_000;
+    let set = key_on(1, "sorted");
+    let names: Vec<String> = (0..MEMBERS).map(|n| format!("member:{n}")).collect();
+    let scores: Vec<String> = (0..MEMBERS)
+        .map(|n| (n * 7919 % 1009).to_string())
+        .collect();
+    for client in 0..2 {
+        let mut net = full(EvictionPolicy::AllKeysClock);
+        let mut commands: Vec<Vec<&[u8]>> = Vec::new();
+        for (at, (name, score)) in names.iter().zip(&scores).enumerate() {
+            let (name, score) = (name.as_bytes(), score.as_bytes());
+            commands.push(vec![b"ZINCRBY", &set, score, name]);
+            if at % 3 == 0 {
+                commands.push(vec![b"ZADD", &set, b"2000.5", name]);
+            }
+        }
+        let before = net.store(1).len();
+        net.send_transaction(client, &commands);
+        net.settle();
+        let reply = net.take_transaction(client, commands.len());
+        assert!(!reply.contains("\r\n-"), "a write was refused");
+        assert_eq!(
+            net.call(client, &[b"ZCARD", &set]),
+            format!(":{MEMBERS}\r\n")
         );
         let after = net.store(1).len();
         assert!(after > before / 2, "{after} of {before} keys are left");

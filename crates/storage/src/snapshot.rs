@@ -20,11 +20,11 @@
 //!
 //! In the record of a key that holds a string all flags but the first are
 //! zero. For a hash, bits 4 to 6 are 1, for a list they are 2, for a set 3,
-//! and there are three kinds of record:
+//! for a sorted set 4, and there are three kinds of record:
 //!
 //! | Bit 1 | Bit 2 | The value is |
 //! |---|---|---|
-//! | 0 | 0 | all fields of the hash with their values, all members of the set or all elements of the list |
+//! | 0 | 0 | all fields of the hash with their values, all members of the set, all elements of the list, or all members of the sorted set with their scores |
 //! | 1 | 0 | the number of fields, members or elements and the number of parts they follow in, two `u64`, LE, and the 16 bytes the hash of the fields is keyed with, zeros for a list |
 //! | 0 | 1 | a *part*: its number, from 0, a `u32`, LE, and those of the fields, members or elements of the key that belong to it. The key has a record of the kind before earlier in the stream |
 //!
@@ -32,6 +32,10 @@
 //! they are empty, and which one a field belongs to follows from its hash,
 //! SipHash-1-3 of its encoding, and the number of parts (see
 //! `collection::table::chunk_of`). Those of a list are numbered in its order.
+//! A sorted set has parts like a hash, with the scores for values, and its
+//! entries once more in parts with the numbers from 2^31 on: in each in the
+//! order of the scores and members, and no two of these overlap in it. Which
+//! comes first is not said by their numbers.
 //! The parts of a key come in any order, and each once.
 //!
 //! They are encoded as in the engine (see the source of
@@ -63,12 +67,14 @@ const TYPE_MASK: u8 = 7 << 4;
 const TYPE_HASH: u8 = 1 << 4;
 const TYPE_LIST: u8 = 2 << 4;
 const TYPE_SET: u8 = 3 << 4;
+const TYPE_SORTED_SET: u8 = 4 << 4;
 
 fn type_of(kind: Kind) -> u8 {
     match kind {
         Kind::Hash => TYPE_HASH,
         Kind::List => TYPE_LIST,
         Kind::Set => TYPE_SET,
+        Kind::SortedSet => TYPE_SORTED_SET,
     }
 }
 
@@ -358,6 +364,7 @@ impl<'a> Records<'a> {
             TYPE_HASH => Some(Kind::Hash),
             TYPE_LIST => Some(Kind::List),
             TYPE_SET => Some(Kind::Set),
+            TYPE_SORTED_SET => Some(Kind::SortedSet),
             _ => return Err(RecordError::UnknownFlags(flags)),
         };
         let is_string = collection.is_none();
@@ -733,7 +740,8 @@ mod tests {
             TYPE_HASH | FLAG_SPLIT | FLAG_PART,
             TYPE_HASH | FLAG_PART | FLAG_DEADLINE,
             TYPE_LIST | FLAG_SPLIT | FLAG_PART,
-            4 << 4,
+            5 << 4,
+            TYPE_SORTED_SET | FLAG_SPLIT | FLAG_PART,
             TYPE_SET | FLAG_SPLIT | FLAG_PART,
             TYPE_SET | FLAG_PART | FLAG_DEADLINE,
             TYPE_HASH | 1 << 3,

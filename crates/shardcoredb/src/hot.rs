@@ -555,6 +555,11 @@ impl HotKeys {
         self.first_round + self.rounds.len() as u64 - 1
     }
 
+    /// Rounds that have not completed yet.
+    pub fn open_rounds(&self) -> usize {
+        self.rounds.len()
+    }
+
     /// Adds `held` to the round `round`, which has not completed yet.
     pub fn hold(&mut self, round: u64, held: Held) {
         let index = (round - self.first_round) as usize;
