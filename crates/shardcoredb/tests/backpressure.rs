@@ -80,6 +80,17 @@ fn pipeline(tag: &str, rounds: usize) -> Vec<u8> {
     (0..rounds).flat_map(|r| round(tag, r).0).collect()
 }
 
+/// What the emptied batches of 4 threads may come to beyond what they are
+/// when commands across shards are split. With `--multi-key atomic` a thread
+/// sends a shard two messages for such a command and not one, so there can
+/// be one batch more under way for each of the 12 ordered pairs of threads.
+/// A batch keeps the size of the most it has carried, half a megabyte at
+/// most here. Measured: 20 to 25 MiB are left after clients that read large
+/// replies one after another, and 15 to 18 MiB with `split`.
+fn more_batches() -> u64 {
+    if splits_multi_key() { 0 } else { 12 * MIB / 2 }
+}
+
 fn used_memory(stream: &mut TcpStream) -> u64 {
     info(stream, "memory", "used_memory").parse().unwrap()
 }
@@ -244,12 +255,6 @@ fn a_thread_keeps_a_bounded_amount_of_the_batches_that_carried_replies() {
     // number as the only bound (64 per thread) and by 30 to 41 MiB with
     // the bound of 16 MiB as well.
     const LEFT: u64 = 24 * MIB;
-    // With `--multi-key atomic` the threads exchange three messages for a
-    // command across shards and not two, so more batches are under way at
-    // once, and each of them grows to the largest results it has carried.
-    // Measured: 34 to 42 MiB. The bound of 16 MiB per thread would allow
-    // 64 MiB.
-    const LEFT_ATOMIC: u64 = 48 * MIB;
 
     let Some(server) = Server::start(&[&["--threads", "4"], &SMALL_RING[..]].concat()) else {
         return;
@@ -272,11 +277,7 @@ fn a_thread_keeps_a_bounded_amount_of_the_batches_that_carried_replies() {
     wait_for(&mut control, "clients", "connected_clients", 1);
     let grown = server.resident_memory().saturating_sub(memory_before);
     eprintln!("batches kept: resident memory grew by {grown} bytes");
-    let bound = if splits_multi_key() {
-        LEFT
-    } else {
-        LEFT_ATOMIC
-    };
+    let bound = LEFT + more_batches();
     assert!(
         grown <= bound,
         "the server's memory grew by {grown} bytes, {bound} are allowed"
@@ -413,7 +414,7 @@ fn clients_that_vanish_while_paused_are_released() {
     // The same on a replicated node, where a new connection is charged
     // for the replies it waits for like any other.
     let held = MIB + round("vanish:0:0", 0).1.len() as u64;
-    let bound = 8 * 2 * 2 * held;
+    let bound = 8 * 2 * 2 * held + more_batches();
     assert!(
         grown <= bound,
         "the server's memory grew by {grown} bytes, {bound} are allowed"

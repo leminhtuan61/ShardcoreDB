@@ -387,9 +387,13 @@ struct Spare<T = Batch> {
     kept: Vec<T>,
     /// What `kept` have allocated together.
     bytes: usize,
-    /// For each thread, the batches it has handed this one for which it has
-    /// not been handed one in return.
-    owed: Vec<usize>,
+    /// For each thread, the batches it has handed this one less those it has
+    /// been handed, by either counting the ones on their way back as well.
+    /// Below zero the other thread is the one that owes: two threads that
+    /// each hand over two batches at a time are even again after both have,
+    /// and if the first two were forgotten, each of them would hand batches
+    /// to the other that it needs itself.
+    owed: Vec<isize>,
     /// For each thread, what the emptied batches have allocated that were
     /// put into a batch for it which it is not known to have taken.
     lent: Vec<usize>,
@@ -435,12 +439,12 @@ impl<T: Reusable> Spare<T> {
     fn handed_by(&mut self, from: usize) {
         // No more than can be kept: a thread that is never handed anything
         // in return is not owed without end.
-        self.owed[from] = (self.owed[from] + 1).min(MAX_SPARE_BATCHES);
+        self.owed[from] = (self.owed[from] + 1).min(MAX_SPARE_BATCHES as isize);
     }
 
     /// This thread has handed thread `to` a batch.
     fn handed_to(&mut self, to: usize) {
-        self.owed[to] = self.owed[to].saturating_sub(1);
+        self.owed[to] = (self.owed[to] - 1).max(-(MAX_SPARE_BATCHES as isize));
     }
 
     /// `true` if it matters whether thread `to` has taken everything that
@@ -1493,6 +1497,7 @@ impl Worker {
                 });
                 spare.handed_by(*from);
                 for returned in batch.returned_mut().drain(..) {
+                    spare.handed_by(*from);
                     spare.put(returned);
                 }
                 spare.put(batch);
@@ -1979,6 +1984,40 @@ mod tests {
         assert_eq!(spare.kept.len(), 1);
     }
 
+    /// Two threads that each hand over two batches before they take what the
+    /// other has handed over owe each other nothing after each round. No
+    /// batch is handed back beyond those, so neither ends up with the
+    /// batches of the other, which would then have to allocate new ones.
+    #[test]
+    fn threads_that_hand_over_in_turns_of_two_keep_their_batches() {
+        let mut threads: [Spare<Vec<u8>>; 2] = [Spare::new(2), Spare::new(2)];
+        let mut made = 0;
+        for round in 0..1000 {
+            for id in [0, 1] {
+                let mut handed_over = Vec::new();
+                let spare = &mut threads[id];
+                for _ in 0..2 {
+                    made += usize::from(spare.kept.is_empty());
+                    let mut batch = spare.take();
+                    batch.reserve_exact(1024);
+                    handed_over.push(batch);
+                    if spare.asks_about(1 - id) {
+                        spare.taken_by(1 - id);
+                        spare.give_back(1 - id, &mut handed_over);
+                    }
+                    spare.handed_to(1 - id);
+                }
+                let other = &mut threads[1 - id];
+                for batch in handed_over {
+                    other.handed_by(id);
+                    other.put(batch);
+                }
+            }
+            assert!(made <= 4, "round {round}: {made} batches were made");
+        }
+        assert_eq!(threads[0].kept.len() + threads[1].kept.len(), made);
+    }
+
     /// The batches on their way back count towards the bound until the
     /// other thread is seen to have taken them, and no more are sent after
     /// them before that.
@@ -2067,7 +2106,8 @@ mod tests {
             let held = held_bytes(&spare);
             assert!(held <= MAX_SPARE_BYTES, "{held} bytes");
             assert!(spare.kept.len() <= MAX_SPARE_BATCHES);
-            assert!(spare.owed.iter().all(|&owed| owed <= MAX_SPARE_BATCHES));
+            let most_owed = MAX_SPARE_BATCHES as isize;
+            assert!(spare.owed.iter().all(|owed| owed.abs() <= most_owed));
             most = most.max(held);
         }
         // The bound was reached, not merely stayed below.
