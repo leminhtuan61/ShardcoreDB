@@ -263,6 +263,11 @@ impl Slot {
 /// the length of the element (4 bytes, little-endian) and the element, an
 /// encoded bulk string or null.
 ///
+/// A shard adds no more values once those it has added are longer than the
+/// hard limit of a connection ([`OutputLimits::hard`]), and the elements of
+/// the keys that are left are empty. They are not a reply, and never become
+/// one: the connection is closed when the values before them arrive.
+///
 /// Written with [`Elements::begin`] and [`Elements::end`], read by iterating.
 #[derive(Debug, Clone)]
 pub struct Elements<'a> {
@@ -283,10 +288,17 @@ impl<'a> Elements<'a> {
         out.len()
     }
 
-    /// Ends an element started with [`begin`](Self::begin) at `start`.
-    pub fn end(out: &mut [u8], start: usize) {
+    /// Ends an element started with [`begin`](Self::begin) at `start`, and
+    /// returns its length.
+    pub fn end(out: &mut [u8], start: usize) -> usize {
         let len = u32::try_from(out.len() - start).expect("an element of 4 GiB or more");
         out[start - 4..start].copy_from_slice(&len.to_le_bytes());
+        out.len() - start
+    }
+
+    /// The length of all elements together.
+    pub fn bytes(self) -> usize {
+        self.map(|(_, element)| element.len()).sum()
     }
 }
 
@@ -874,6 +886,28 @@ impl ReplyQueue {
         self.outstanding += results;
         self.slots.push_back(slot);
         self.first + (self.slots.len() - 1) as u64
+    }
+
+    /// By how much the result `body` for slot `slot` makes the replies
+    /// longer, if it is a part of an `MGET` or of a transaction: those can
+    /// be as long as a connection may hold, each of them, so they are not
+    /// added up first and measured then. 0 for every other result.
+    pub fn added_by(&self, slot: u64, body: &Body<'_>) -> usize {
+        if !matches!(body, Body::Elements(_) | Body::Share(_)) {
+            return 0;
+        }
+        let index = slot.checked_sub(self.first).map(|index| index as usize);
+        match (index.and_then(|index| self.slots.get(index)), body) {
+            (Some(Slot::Mget { .. }), Body::Elements(elements)) => Elements::new(elements).bytes(),
+            (Some(Slot::Transaction { .. }), Body::Share(results)) => Results::new(results)
+                .map(|(_, body)| match body {
+                    Body::Bytes(reply) => reply.len(),
+                    Body::Elements(elements) => Elements::new(elements).bytes(),
+                    _ => 0,
+                })
+                .sum(),
+            _ => 0,
+        }
     }
 
     /// Supplies one result for slot `slot`: the reply of a command, or the
