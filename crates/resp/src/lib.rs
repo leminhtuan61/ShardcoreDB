@@ -24,7 +24,9 @@
 //!   array format. Any request whose first byte is `*` is read as an array.
 //!
 //! The parser keeps no state between calls except a reusable argument table, so one `Parser`
-//! can serve every connection of a thread.
+//! can serve every connection of a thread. A caller that receives a long request in many
+//! pieces keeps a [`Progress`] with them and asks [`Parser::missing`], which goes on where the
+//! last piece ended, before it parses.
 //!
 //! ```
 //! use shardcoredb_resp::{Parsed, Parser};
@@ -71,4 +73,4 @@
 pub mod encode;
 mod parse;
 
-pub use parse::{Args, Limits, ParseError, Parsed, Parser, Request};
+pub use parse::{Args, Limits, ParseError, Parsed, Parser, Progress, Request};

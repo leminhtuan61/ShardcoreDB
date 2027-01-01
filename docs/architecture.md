@@ -220,8 +220,12 @@ system-call wrappers and the SPSC ring (tested under Miri).
 
 *Status: Implemented.*
 
-[`shardcoredb-resp`](../crates/resp/README.md) is an incremental, stateless, zero-copy RESP2
-request parser plus a reply encoder.
+[`shardcoredb-resp`](../crates/resp/README.md) is an incremental, zero-copy RESP2
+request parser plus a reply encoder. It keeps no state of its own between calls. For a
+command that arrives in many reads the connection keeps two numbers, how far the command has
+been checked and how many arguments are left: each read goes on from there, and the command
+is parsed once when it is complete, so the time it takes grows with its length and not with
+the number of reads.
 
 - `parser.parse(&buf[pos..])` returns a complete `Request` whose arguments are slices of the
   input, `Incomplete { at_least }`, or a `ParseError`. On an error the server replies
