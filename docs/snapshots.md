@@ -83,11 +83,11 @@ shard and out for another. And a shard that waited can have in its part commands
 reached it during the wait, sent after the `BGSAVE`, even by the same connection. Keys that
 had already expired when the snapshot started are not written.
 
-A [hash or a set](commands.md#collections) is saved as it was at that moment as well, however
+A [hash, a set or a list](commands.md#collections) is saved as it was at that moment as well, however
 large it is and however much of it changes while the snapshot runs. Of a large one, a change writes out
 only the part it touches (about 512 bytes), not the whole. `snapshot_last_keys` counts keys;
-the records waiting for the disk and `snapshot_copied_keys` count the parts of large hashes
-and sets as well.
+the records waiting for the disk and `snapshot_copied_keys` count the parts of large hashes,
+sets and lists as well.
 
 A snapshot holds, next to each large hash and set, the random number that decides which of its
 parts a field or member is in. Whoever can read the file, and can write to the server, can choose
@@ -103,12 +103,16 @@ A snapshot is one file per thread plus `snapshot.manifest`. A new snapshot
 replaces the old one atomically, so a crash while saving leaves the previous snapshot in
 place. Files carry checksums; the server refuses to start on a damaged or incomplete
 snapshot rather than load part of it, and names the file in the error. A snapshot can be
-loaded by a server with a different `--threads`. The format is ShardcoreDB's own, not RDB.
+loaded by a server with a different `--threads`. With `--max-memory` more threads mean a
+smaller share of the memory for each, and a hash or set is in one share whole, so a snapshot
+that loads with few threads may not fit with more. With the same `--threads` and
+`--max-memory` a server always loads what it has saved
+([Memory limit](configuration.md#memory-limit)). The format is ShardcoreDB's own, not RDB.
 
-A snapshot from before there were hashes and sets loads as it did. The other way round, a
+A snapshot from before there were hashes, sets and lists loads as it did. The other way round, a
 server from a time before a type refuses to start on a snapshot that holds one
 (`a record has unknown flags`), and loads one that does not. A server started with `--peers`
-refuses a file that holds a hash or a set and says so.
+refuses a file that holds a hash, a set or a list and says so.
 
 The manifest records how keys were assigned to shards. When the assignment differs from the
 running server's (another `--threads`, or a snapshot from before [hash tags](commands.md#hash-tags)

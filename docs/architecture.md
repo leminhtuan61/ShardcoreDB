@@ -161,7 +161,26 @@ and half as much with every short one. A connection that nevertheless holds more
 after every reply and after every result of another thread, not once per iteration of the
 loop, which can bring all the replies of a connection at once (results of other threads for
 a connection that is not paused, or one turn of the log on a replicated node): a connection
-is closed holding the limit and one reply more at most. `INFO` reports
+is closed holding the limit and one reply more at most.
+
+Two kinds of requests make many replies at once: an `MGET`, and an `EXEC`, each of whose
+commands has one. There the limit applies while the reply is made. Once a shard has more
+than the limit of values or replies for the request, it reads no more of them, and of a
+transaction it still carries out every write, without keeping what that answers. What it
+has is enough for the connection to be closed when it arrives, and it is not copied any
+more then. So such a request takes at most, in units of the hard limit, each time with one
+reply more:
+
+| The keys are on | At most | What it is |
+|---|---|---|
+| One shard | 3 | What the shard has made, the replies put together by the connection's thread, and the reply ready to be sent. The last two only exist together if the reply is within the limit, or if the shard is the thread's own |
+| *n* shards | *n* + 1, and 3 at least | The limit from every shard, if all of them answer at the same time, and what the connection's thread has put together before |
+
+A buffer that grows can be there twice for the moment in which it is copied. With the
+default of 64 MiB and keys on one shard that is 192 MiB, whatever the client asks for. With
+`--output-buffer-hard-limit 0` there is no bound.
+
+`INFO` reports
 `connected_clients`, `clients_paused_for_output`, `total_watched_keys` (the keys that some
 connection [watches](#watch)) and `client_output_buffer_limit_disconnections`.
 
@@ -734,7 +753,9 @@ keep them where they belong:
 - *In the pipeline.* Such a command is handled when the replies to all commands its
   connection sent before it are there, and after a `DBSIZE` or `INFO` the connection's
   next command is taken when that has been answered. A connection that sends one of them
-  alone does not wait.
+  alone does not wait. It is the same with `split`, where a
+  [transaction](#commands-without-a-key-and-blocking-commands) with one of these commands
+  in it holds keys.
 - *After what has been answered.* The figures of a shard wait, like its snapshot, for the
   writes the shard has accepted, so `DBSIZE` never misses a key of an `MSET` whose reply
   any client has seen. It is still not one instant across shards: of a command that has not
@@ -805,7 +826,7 @@ and for nothing else. A command outside a transaction pays one test of a flag.
 |---|---|---|
 | A known command with a valid number of arguments | `+QUEUED` | Carries it out |
 | An unknown command, or a wrong number of arguments (also of `MULTI`, `DISCARD`, `WATCH`, `UNWATCH`) | The error it has outside | `-EXECABORT Transaction discarded because of previous errors.`, nothing is carried out |
-| `EXEC` with an argument | `-EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command`; the transaction is over | |
+| `EXEC` with an argument | `-EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command`; the transaction is over, and no key is watched any more. The same outside a transaction | |
 | `MULTI` | `-ERR MULTI calls can not be nested` | Not affected |
 | `WATCH` | `-ERR WATCH inside MULTI is not allowed` | Not affected |
 | `UNWATCH` | `+QUEUED` | Element `+OK`; a watched key that had changed still makes `EXEC` fail |
@@ -893,13 +914,14 @@ transaction is refused with `-EXECABORT Transaction discarded because of: OOM co
 allowed when used memory > 'maxmemory'.`; a share without writes is never refused. So no
 command fails for lack of memory halfway, as in Redis. The same is asked before a
 transaction on one shard. A command that writes a stored value anew (`EXPIRE`) is counted
-with the longest value the key has or an earlier entry gives it. A hash or a set is counted
+with the longest value the key has or an earlier entry gives it. A collection is counted
 once for all writes of the transaction to it ([Data types](#data-types)). One case is not
 covered: when a transaction removes fields of a hash or members of a set and then writes to
 it, the chunks that were put together can need more for a moment; on a shard that is full to
 that point, this write fails with the `OOM` error and the others take effect. With eviction,
 the bytes are set aside by evicting keys that are not held. The keys the share names, read or
-written, are held until it has run. A command added to the server has to bring two things:
+written, are held until it has run, also if the bytes it needs were free from the start: a
+write can evict all the same, because free bytes are not all in one place. A command added to the server has to bring two things:
 which keys it writes, and an upper bound for the memory it takes.
 
 **Copies of hot keys** are taken back before a share that writes them is accepted, and
@@ -975,7 +997,7 @@ removed already.
 | Bytes of the queued requests and the watched keys | 16 MiB per connection | The same |
 | Time between `MULTI` and `EXEC` | None: an open transaction holds no key and keeps nobody waiting, only its bytes | |
 | Time a shard is taken up by one share | None of its own; at most 16,384 entries. Less than 10 ms with small values is the aim. To be measured: a share of 16,384 small writes, and the longest wait of another client of that thread meanwhile. If it takes longer, the limit is lowered or the time is stated here | |
-| Size of the reply | `--output-buffer-hard-limit`, as for every command. The transaction has been carried out when the connection is closed | |
+| Size of the reply | `--output-buffer-hard-limit`, as for every command. The transaction has been carried out when the connection is closed. What the replies take until then: [Clients that do not read](#clients-that-do-not-read) | |
 
 Libraries send ordinary pipelines as transactions (redis-py does by default), with
 thousands of commands, hence a limit in the thousands. With C connections the queues take
@@ -1470,6 +1492,45 @@ as the cleaning of one or more segments (about 1 MiB copied at most per segment)
 writes are what keeps a burst of overwrites from being refused while most of the log is
 garbage.
 
+**Loading above the limit.** A full shard has to start with its own snapshot, and what fitted
+under the limit does not always fit under it when it is written again. Two things are
+different. The cleaner fills the segment that is kept for it, so that more can be live than
+writes alone could have stored. And a snapshot has the items in another order, which leaves
+other ends of segments unused: items of 4000 and of 96 bytes that were written in turn fill
+every segment to the last byte, and in the order of the index they do not. So while a snapshot
+is loaded there are two rules instead of the limit:
+
+1. The live bytes, with the items too large for the log, may be as many as the share. A shard
+   within its limit never has more, since what is live is part of what is taken. So whatever a
+   shard with this limit has held is accepted, with every policy and in any order, and nothing
+   is evicted for it. What is larger is refused (or strings go for it, with a policy).
+2. What the log takes may be more than the share by one segment and 1/255 of the share. This
+   refuses nothing that the first rule accepts. While a snapshot is loaded nothing dies. A
+   segment is closed when the next item does not fit, and that item has 4096 bytes at most, so
+   the segment has at most 4095 bytes unused: full segments take at most 1/255 more than the
+   live bytes in them (4095 / (1,048,576 − 4095)). An item too large for the log takes its
+   size. What is left is the one segment that is being filled.
+
+So a share of up to 255 MiB is exceeded by less than two segments, and a larger one by less than
+one more for every 255 MiB. A number that is the same for every share would not do: with enough
+segments their unused ends add up to more than any such number.
+
+A shard above its limit is a full one. When its head is full it can open no other, and no
+large item finds room, so writes are refused or evict, and reads, deletes and writes in place
+go on. The
+segment kept for the cleaner is in use, so the cleaner may open one beyond the limit to copy
+to, one at a time, until the shard is back; that is the one segment that can come on top of the
+bound above. If no segment has 4096 dead bytes, the cleaner has nothing to do and the thread
+sleeps, above the limit, until something is deleted or expires. With a policy nothing is
+evicted for the limit alone: that begins when something is written or removed, so a restart by
+itself costs no key. Writes cannot break the first rule either, which is checked for every
+append until the shard is back under its limit. So the next snapshot of such a shard loads as
+well.
+
+Shards of a node with `--peers` do not need this. They load their snapshots with the writes
+that execute the log, which go beyond the limit if they have to
+([Replication](#replication)), because every copy has to hold what the log says.
+
 **Prior art.** The log follows three papers, each for a different part:
 
 - Rumble, Kejriwal and Ousterhout, *Log-structured Memory for DRAM-based Storage*
@@ -1760,9 +1821,9 @@ All Future:
 
 ## Data types
 
-*Status: hashes and sets are Implemented (`crates/storage/src/collection`, and
-`crates/shardcoredb/src/collections.rs` for the commands), without `--peers` only. Lists and
-sorted sets are Planned; what this section says about them is their design.*
+*Status: hashes, sets and lists are Implemented (`crates/storage/src/collection`, and
+`crates/shardcoredb/src/collections.rs` for the commands), without `--peers` only. Sorted
+sets are Planned; what this section says about them is their design.*
 
 A key holds a string or a collection. A collection is stored in the same log as the strings,
 in one of two forms, and both forms use one encoding of their elements.
@@ -1797,7 +1858,7 @@ score). A field and a value of up to 223 bytes cost one byte each on top of thei
 
 ### Small collections: one packed item
 
-A collection of up to 64 entries (fields of a hash, members of a set) and 1024 bytes of
+A collection of up to 64 entries (fields of a hash, members of a set, elements of a list) and 1024 bytes of
 elements is the value of its item:
 the elements one after the other, nothing else. A read scans it. A change writes the item
 anew, like a `SET` of a value of that size: in place when the size stays (a counter that
@@ -1812,8 +1873,8 @@ collection of a single entry is packed whatever its size: there is nothing to di
 When the elements get shorter, the item keeps its size and the end of it is marked unused, as
 long as that is at most an eighth of it (or 16 bytes): a counter that loses a digit is
 written in place and gets the digit back in place. If there is no memory for a shorter copy,
-the item keeps the unused end whatever its length. So `HDEL` and `SREM` never need memory, and
-never fail.
+the item keeps the unused end whatever its length. So `HDEL`, `SREM`, `LPOP` and `RPOP` never
+need memory, and never fail.
 
 ### Large collections: chunks in the log
 
@@ -1905,7 +1966,7 @@ command does at most two of these steps per element it adds or removes. A chunk 
 elements keeps an item (of 16 bytes), so that every entry of the chunk table points at one,
 and a split hash has at least two chunks.
 
-**What bounds a chunk.** The average is bounded by the rule above; a single chunk is bounded
+**What bounds a chunk of a hash or a set.** The average is bounded by the rule above; a single chunk is bounded
 by how evenly the hash spreads the fields. Linear hashing adds an unevenness of its own:
 chunks that are not divided yet in the current round hold twice what the divided ones do. The
 hash is SipHash with a random key, one for each collection, drawn when it is split, which no
@@ -1925,13 +1986,13 @@ one chunk) is refused like one that finds no memory.
 
 | Event | Work |
 |---|---|
-| Growing, shrinking | One chunk divided or two merged per step, a bounded number of steps per element changed |
-| Small to split and back | One step of the above |
+| Growing, shrinking | One chunk divided or two merged per step, a bounded number of steps per element changed. A list: a chunk added or taken away at an end |
+| Small to split and back | One step of the above. A list: its at most 1024 bytes and what is pushed are written as chunks, or its at most 512 bytes as one item |
 | `DEL`, `SET` over it, expiry of a split collection | The item of the key is removed and the collection is marked as dying, at once. Its chunks are released by the cleaner's regular call, a bounded number per iteration; until then they count as live bytes. The cleaner drops a dying chunk it meets instead of copying it |
 | Snapshot | Bounded steps over the chunk tables; see below |
 
-**One command, all or nothing.** An `HSET` of several fields, or an `SADD` of several members,
-works out what it will append (the new packed item, or every chunk it changes, once each) and
+**One command, all or nothing.** An `HSET` of several fields, an `SADD` of several members, or a
+push of several elements works out what it will append (the new packed item, or every chunk it changes, once each) and
 asks the log for the room for all of it before it writes the first. What is there already
 counts as such: an `SADD` of members the set has changes nothing, and makes no room for them.
 If the room is not there it has changed nothing, and the answer is `-OOM`; a shard that has
@@ -1969,34 +2030,59 @@ store:
 **In a transaction** every command on a collection can take part. Three things are there for it:
 
 1. *Which keys a command writes.* Every command on a collection has one key, its first argument,
-   and is found by it like `SET`; `HSET`, `HSETNX`, `HDEL`, `HINCRBY`, `SADD` and `SREM` say
-   that they are writes (`CollectionCommand::is_read`).
-2. *A bound on the memory of a write before it runs.* `Engine::hash_set_need` and
-   `Engine::set_add_need` give it, in the unit of `Engine::set_need`: the new item of a packed
-   hash, or the chunks it is split into; for a split hash the chunks its fields belong to, and
-   what is added by divisions. Writes accepted together within what is free are stored, which a
-   test checks against random hashes in a nearly full log. That bound is for the hash as it is.
-   For a transaction that writes to one hash or set several times,
-   `Engine::hash_changes_need` and `Engine::set_changes_need` count all of its fields or
-   members once: what one write replaces is free for the next, so the collection takes what it
-   grows by, and once more the part that is there twice while it is written. `HDEL` and `SREM`
-   need nothing.
+   and is found by it like `SET`; `HSET`, `HSETNX`, `HDEL`, `HINCRBY`, `SADD`, `SREM`, `LPUSH`,
+   `RPUSH`, `LPOP` and `RPOP` say that they are writes (`CollectionCommand::is_read`).
+2. *A bound on the memory of a write before it runs.* `Engine::hash_set_need`,
+   `Engine::set_add_need` and `Engine::list_push_need` give it, in the unit of
+   `Engine::set_need`: the new item of a packed collection, or the chunks it is split into;
+   for a split hash or set the chunks its fields belong to, and
+   what is added by divisions; for a split list the chunks the new elements fill. Writes
+   accepted together within what is free are stored, which a test checks against random
+   collections in a nearly full log. That bound is for the collection as it is.
+   For a transaction that writes to one collection several times,
+   `Engine::hash_changes_need`, `Engine::set_changes_need` and `Engine::list_changes_need`
+   count all of its fields, members or elements once: what one write replaces is free for the
+   next, so the collection takes what it grows by, and once more the part that is there twice
+   while it is written. `HDEL`, `SREM`, `LPOP` and `RPOP` need nothing.
 3. *One place to notice a change*, for [`WATCH`](#watch). Every change of a key goes through
    one of four functions of the engine: `mark` (an item of a key was written, in place or
    anew, or its deadline changed), `remove` (the key is gone, also because it has expired),
    `sweep` (which removes expired keys by itself) and `begin_change` (a chunk of a split
    collection is about to change). Moving items, by the cleaner, goes through none of them.
 
-**Sorted sets and lists** use the same chunks, chosen differently. A sorted set keeps
-member to score in hashed chunks like a hash, and the order in a counted B+ tree: its
+**Lists** use the same chunks, in a sequence instead of by a hash. Only the two ends of a list
+change, so its directory is an array that grows and shrinks at both ends, in pages of 16
+slots: for each chunk the reference to its item and the running number of its first element,
+16 bytes together. The running numbers of a list go on counting where elements were taken
+away or added in front, so a push or a pop changes the slot of one chunk and no other. The
+element at an index is found by a binary search over the slots and a scan of one chunk, and
+`LRANGE` goes on from there, chunk after chunk. A tree with counts, which would allow changes
+in the middle too, is not needed for the commands there are.
+
+A chunk of a list holds up to 512 bytes of elements, whatever their number, or one element that
+is longer. The chunk at an end is created with room for as many elements as fit if they are as
+long as the last one pushed. A push writes into that room, a pop marks what it takes as unused
+and the room can be used again: both change the item in place, and leave nothing for the
+cleaner. When an element does not fit any more, it begins the next chunk, and the full one
+is copied to its exact size if more than an eighth of it (and more than 16 bytes) is unused. A
+pop that takes the last element of a chunk releases it. So a queue, pushed at one end and
+popped at the other, leaves as garbage each chunk once, when it is empty. The bad case is a
+list whose end lies exactly between two chunks, where a push and a pop take turns: each pair
+writes and releases a chunk of about 512 bytes.
+
+A split list is packed again when it has come down to 32 elements and 512 bytes, half of the
+limits of the packed form, so that a list of about 64 elements does not change its form with
+every push and pop. The packed form writes the item anew with every push, like an `HSET` of a new
+field. The bytes per element and the speed of lists have not been measured.
+
+**Sorted sets** will keep member to score in hashed chunks like a hash, and the order in a
+counted B+ tree: its
 leaves are chunks of (score, member) in order, its inner nodes, outside the log, hold per
 child the first score and the number of elements below. Rank and range by rank descend by
 the counts, range by score by the scores; `ZADD` rewrites one chunk of each kind. A skip
 list is not used because it is a node of several pointers per element, 30 bytes and more,
 and its nodes would point at each other inside a log whose cleaner moves entries; a leaf is
-referenced from one place, its slot in the chunk table. A list is chunks in sequence with
-their counts in the same tree without scores; the chunk at either end is filled in place,
-so a push or a pop leaves no garbage until a chunk is full.
+referenced from one place, its slot in the chunk table.
 
 ### Snapshots of collections
 
@@ -2013,11 +2099,17 @@ records does not change. A server from before this work refuses a file that hold
 collection ("a record has unknown flags"), and reads every file without one.
 
 The key record of a split collection holds no elements but how many there are, how many parts
-they come in, and the key of the hash that says which chunk a field is in. Each part begins
-with the number of its chunk, and a chunk without elements has a part as well. So the loader
-writes every chunk once, as it was: loading takes no more room than the collection took, and
-what fitted under a limit fits under it again. Hashing the fields anew instead would change
+they come in, and the key of the hash that says which chunk a field is in (zeros for a list).
+Each part begins with the number of its chunk, and a chunk without elements has a part as
+well. So the loader writes every chunk once, as it was: loading stores no more bytes than the
+collection had, and what fitted under a limit is loaded under it again
+([Loading above the limit](#log-and-cleaner)). Hashing the fields anew instead would change
 nearly every chunk with every part, for which there would have to be room twice.
+
+The chunks of a list are numbered from the one at its front when the key record was written.
+Parts can come in any order, also those of a list, since chunks at its ends are written out
+early when they change. Room that a chunk of a list had for more elements is not part of the
+file.
 
 The file decides about the layout then, so the loader takes nothing in it on trust. A chunk is
 made when its part has been read, not when the key record claims it. Every field is hashed and
@@ -2044,7 +2136,9 @@ proportion, as in Redis. The size is known before (the number and bytes of the e
 kept), so the buffer is reserved once, and a reply that would exceed
 `--output-buffer-hard-limit` is answered with an error instead of being built and then costing
 the client its connection. With the limit off there is no check. `HMGET` learns the size of its
-reply only while it builds it, and stops at the limit. A cursor over the chunk table is what
+reply only while it builds it, and stops at the limit; so does `LRANGE` of a part of a list.
+`LPOP` and `RPOP` with a count cannot give back what they have taken, so if the reply may be
+too long they measure it first, and take nothing if it is. A cursor over the chunk table is what
 `HSCAN` and `SSCAN` will use.
 
 ## TTL and expiry

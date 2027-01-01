@@ -1,18 +1,19 @@
 //! The commands on collections for a store that wraps an engine.
 
-/// Implements `CollectionStore` and `SetStore` for `$store` by what its field
-/// `$engine` does, but for `hash_set` if a function for that is given.
+/// Implements `CollectionStore`, `SetStore` and `ListStore` for `$store` by
+/// what its field `$engine` does. A function that is given runs the writes that
+/// need memory: it gets the store, the key, the time and the write.
 macro_rules! collections_of_field {
     ($store:ty, $engine:tt) => {
         $crate::common::collections::collections_of_field!(
             $store,
             $engine,
-            |store: &mut $store, key, pairs, only_new, now_ms| {
-                store.$engine.hash_set(key, pairs, only_new, now_ms)
+            |store: &mut $store, _: &[u8], _: u64, write: &mut dyn FnMut(&mut _) -> _| {
+                write(&mut store.$engine)
             }
         );
     };
-    ($store:ty, $engine:tt, $hash_set:expr) => {
+    ($store:ty, $engine:tt, $write:expr) => {
         const _: () = {
             use shardcoredb_storage as storage;
             use std::ops::ControlFlow;
@@ -37,7 +38,9 @@ macro_rules! collections_of_field {
                     only_new: bool,
                     now_ms: u64,
                 ) -> Result<usize, storage::CollectionError> {
-                    ($hash_set)(self, key, pairs, only_new, now_ms)
+                    ($write)(self, key, now_ms, &mut |engine| {
+                        engine.hash_set(key, pairs, only_new, now_ms)
+                    })
                 }
 
                 fn hash_del(
@@ -80,6 +83,50 @@ macro_rules! collections_of_field {
                 }
             }
 
+            impl storage::ListStore for $store {
+                fn list_push(
+                    &mut self,
+                    key: &[u8],
+                    end: storage::End,
+                    elements: &[&[u8]],
+                    now_ms: u64,
+                ) -> Result<usize, storage::CollectionError> {
+                    ($write)(self, key, now_ms, &mut |engine| {
+                        engine.list_push(key, end, elements, now_ms)
+                    })
+                }
+
+                fn list_pop(
+                    &mut self,
+                    key: &[u8],
+                    end: storage::End,
+                    count: usize,
+                    now_ms: u64,
+                    visit: &mut dyn FnMut(storage::Element<'_>),
+                ) -> Result<usize, storage::WrongType> {
+                    self.$engine.list_pop(key, end, count, now_ms, visit)
+                }
+
+                fn list_size(
+                    &mut self,
+                    key: &[u8],
+                    now_ms: u64,
+                ) -> Result<storage::ListSize, storage::WrongType> {
+                    self.$engine.list_size(key, now_ms)
+                }
+
+                fn list_range(
+                    &mut self,
+                    key: &[u8],
+                    from: usize,
+                    count: usize,
+                    now_ms: u64,
+                    visit: &mut dyn FnMut(storage::Element<'_>) -> ControlFlow<()>,
+                ) -> Result<(), storage::WrongType> {
+                    self.$engine.list_range(key, from, count, now_ms, visit)
+                }
+            }
+
             impl storage::SetStore for $store {
                 fn set_add(
                     &mut self,
@@ -87,7 +134,9 @@ macro_rules! collections_of_field {
                     members: &[&[u8]],
                     now_ms: u64,
                 ) -> Result<usize, storage::CollectionError> {
-                    self.$engine.set_add(key, members, now_ms)
+                    ($write)(self, key, now_ms, &mut |engine| {
+                        engine.set_add(key, members, now_ms)
+                    })
                 }
 
                 fn set_remove(

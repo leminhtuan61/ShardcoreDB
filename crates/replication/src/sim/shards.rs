@@ -1363,6 +1363,21 @@ impl ShardNode {
         self.shards.shard(shard).members()
     }
 
+    /// Whether a shard of this node holds enough of the log for a snapshot
+    /// and has not applied the entry that says who the members are.
+    pub fn long_without_members(&self) -> bool {
+        (0..self.config.shards).any(|shard| {
+            let driver = self.shards.shard(shard);
+            let log = driver.group().log();
+            let applied = log.first_index()..=driver.applied().0.index;
+            let bytes: usize = applied
+                .filter_map(|index| log.entry(index))
+                .map(|entry| entry.data.len())
+                .sum();
+            driver.without_members() && bytes as u64 >= self.config.snapshot_bytes
+        })
+    }
+
     /// Whether this node's member of a shard knows that the node was
     /// removed from the group.
     pub fn removed_of(&self, shard: u32) -> bool {
@@ -2312,6 +2327,13 @@ impl ShardNode {
                         driver.snapshot_failed(meta.mark.index);
                     }
                     Some(meta) => {
+                        // A server refuses to write such a file.
+                        assert!(
+                            !meta.members.voters().is_empty(),
+                            "node {}, shard {shard}: a snapshot at entry {} without members",
+                            self.id,
+                            meta.mark.index
+                        );
                         let index = meta.mark.index;
                         let bytes = encode_snapshot(&meta, &local.store);
                         let name = snapshot_file(shard, index);

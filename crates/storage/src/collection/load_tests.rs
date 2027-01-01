@@ -1,6 +1,6 @@
 //! Tests of loading: what it takes of the memory, and what it refuses.
 
-use super::tests::{SMALL, TINY, all, engine, members};
+use super::tests::{SMALL, TINY, all, elements, engine, members};
 use super::*;
 use crate::engine::{Config, Engine};
 use crate::snapshot::{self, Entry, RecordError};
@@ -56,6 +56,7 @@ fn add_wide(engine: &mut Engine, kind: Kind, key: &[u8], i: usize, width: usize)
     let stored = write(engine, |engine| match kind {
         Kind::Hash => engine.hash_set(key, &[(field.as_bytes(), value.as_bytes())], false, 0),
         Kind::Set => engine.set_add(key, &[field.as_bytes()], 0),
+        Kind::List => engine.list_push(key, End::Back, &[field.as_bytes()], 0),
     });
     if i.is_multiple_of(16) {
         engine.clean(64 * 1024, 0);
@@ -68,7 +69,15 @@ fn add_wide(engine: &mut Engine, kind: Kind, key: &[u8], i: usize, width: usize)
 /// their number.
 const WIDTH: usize = if cfg!(miri) { 90 } else { 8 };
 
-const KINDS: [Kind; 2] = [Kind::Hash, Kind::Set];
+const KINDS: [Kind; 3] = [Kind::Hash, Kind::Set, Kind::List];
+
+/// Those that a test fills memory with: under Miri not the sets, which have
+/// the code of the hashes.
+const FILLING: &[Kind] = if cfg!(miri) {
+    &[Kind::Hash, Kind::List]
+} else {
+    &KINDS
+};
 
 /// What a shard with a memory limit holds it can load again under the same
 /// limit, whatever share of it a single collection takes. With a policy no
@@ -91,7 +100,7 @@ fn a_snapshot_loads_under_the_limit_it_was_taken_under() {
             &[EvictionPolicy::NoEviction, EvictionPolicy::AllKeysClock][..],
         ),
     };
-    for kind in KINDS {
+    for &kind in FILLING {
         for &(strings, share) in mixes {
             let context = format!("{kind:?}, {strings} and {share} percent");
             let mut source = engine(tiny, SMALL);
@@ -126,6 +135,10 @@ fn a_snapshot_loads_under_the_limit_it_was_taken_under() {
                     Kind::Set => {
                         assert_eq!(members(&mut loaded, b"h", 0), members(&mut source, b"h", 0));
                     }
+                    Kind::List => assert_eq!(
+                        elements(&mut loaded, b"h", 0),
+                        elements(&mut source, b"h", 0)
+                    ),
                 }
             }
         }
@@ -177,10 +190,10 @@ fn loading_takes_no_more_than_what_is_loaded() {
         // Outside the log a little more than in the end.
         let outside = loaded.memory_usage().collections;
         assert!(
-            peak <= 5 * outside,
+            peak <= 6 * outside,
             "{peak} bytes, and {outside} in the end"
         );
-        assert!(peak < 1_000 + after.live_bytes / 12);
+        assert!(peak < 1_000 + after.live_bytes / 10);
     }
 }
 
@@ -338,6 +351,9 @@ fn what_a_file_says_about_a_small_collection_is_checked() {
         (Kind::Set, b"\xE1\x07\x00", false),
         (Kind::Hash, b"\x01a\x017", false),
         (Kind::Hash, b"\x01a\xE0\x07", true),
+        // A list may have an element twice.
+        (Kind::List, b"\x01a\x01b\x01a", true),
+        (Kind::List, b"\x01a\x017", false),
         // A short string with a long head.
         (Kind::Set, b"\xF0\x01\x00a", false),
     ] {
@@ -360,7 +376,7 @@ fn a_refused_write_takes_no_memory() {
         max_segments: segments,
         ..TINY
     };
-    for kind in KINDS {
+    for &kind in FILLING {
         let mut engine = engine(tiny, SMALL);
         for i in 0..40 {
             assert!(add(&mut engine, kind, b"h", i));
@@ -385,6 +401,7 @@ fn a_refused_write_takes_no_memory() {
         let (stored, _) = write(&mut engine, |engine| match kind {
             Kind::Hash => engine.hash_set(b"h", &pairs, false, 0),
             Kind::Set => engine.set_add(b"h", &names, 0),
+            Kind::List => engine.list_push(b"h", End::Front, &names, 0),
         });
         assert!(!stored);
         assert_eq!(held(&engine), before, "{kind:?}");
@@ -424,12 +441,12 @@ fn a_large_write_is_not_tried_for_every_segment() {
 /// value is that they are looked for next to.
 #[test]
 fn removing_what_is_not_there_copies_nothing() {
-    for kind in KINDS {
+    for kind in [Kind::Hash, Kind::Set] {
         let mut engine = Engine::new();
         let large = vec![b'x'; 50_000];
         match kind {
             Kind::Hash => engine.hash_set(b"h", &[(b"f", &large)], false, 0),
-            Kind::Set => engine.set_add(b"h", &[&large], 0),
+            _ => engine.set_add(b"h", &[&large], 0),
         }
         .unwrap();
         engine.work = Work::default();

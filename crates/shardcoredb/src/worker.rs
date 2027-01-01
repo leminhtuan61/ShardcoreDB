@@ -252,7 +252,7 @@ use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use shardcoredb_resp::{Parser, Request, encode};
 use shardcoredb_spsc::{Consumer, Producer};
 use shardcoredb_storage::snapshot::Entry;
-use shardcoredb_storage::{Engine, ShardStore};
+use shardcoredb_storage::{Engine, LoadError, ShardStore, StoreError};
 
 use crate::bufring::BufRing;
 use crate::command::Command;
@@ -644,7 +644,13 @@ impl Conn {
     /// Gives the connection up if it holds more replies than the hard
     /// limit allows: it is dead from here on, and says why.
     fn give_up_over(&mut self, limits: &OutputLimits, state: &ServerState) {
-        if self.dead || !limits.is_exceeded(&self.replies, self.unsent()) {
+        self.give_up_with(0, limits, state);
+    }
+
+    /// [`give_up_over`](Self::give_up_over) with `more` bytes that are
+    /// about to be added to the replies.
+    fn give_up_with(&mut self, more: usize, limits: &OutputLimits, state: &ServerState) {
+        if self.dead || !limits.is_exceeded(&self.replies, self.unsent() + more) {
             return;
         }
         let peer = self
@@ -655,11 +661,33 @@ impl Conn {
             "shardcoredb: closing the connection from {peer}: {} bytes of replies are \
              waiting to be read by the client, more than the hard limit of {} bytes \
              (--output-buffer-hard-limit)",
-            self.replies.buffered() + self.unsent(),
+            self.replies.buffered() + self.unsent() + more,
             limits.hard,
         );
         state.client_overflowed();
         self.dead = true;
+    }
+
+    /// Supplies the result of another thread for the reply slot `slot`, and
+    /// gives the connection up if it makes its replies too long.
+    fn deliver(&mut self, slot: u64, body: Body<'_>, limits: &OutputLimits, state: &ServerState) {
+        // Before they are copied, if they can be as long as the limit.
+        let more = self.replies.added_by(slot, &body);
+        if more > 0 {
+            self.give_up_with(more, limits, state);
+            self.let_go();
+        }
+        self.replies.complete(slot, body);
+        self.give_up_over(limits, state);
+        self.let_go();
+    }
+
+    /// Gives up the replies of a connection that is dead. Once, not for
+    /// every result that is still to come: it looks at every slot.
+    fn let_go(&mut self) {
+        if self.dead && !self.replies.is_abandoned() {
+            self.replies.abandon();
+        }
     }
 
     /// No requests are taken from this connection for now.
@@ -1022,9 +1050,24 @@ impl Worker {
             // A snapshot that is served in part is worse than none.
             let refused = refused.or_else(|| engine.load_end().err());
             if let Some(error) = refused {
+                let mut problem = format!("cannot load shard {}: {error}", setup.id);
+                // If there is room for what was refused, it was not the
+                // limit that refused it.
+                if error == LoadError::Store(StoreError::OutOfMemory)
+                    && config.max_memory > 0
+                    && !engine.refused_fits()
+                {
+                    problem += &format!(
+                        ": it holds more than its share of the memory limit, which is {} of {} \
+                         bytes. With a higher --max-memory, or with fewer --threads, a share is \
+                         larger",
+                        config.max_memory / threads,
+                        config.max_memory,
+                    );
+                }
                 return Err(StartError::Snapshot(SnapshotError::new(
                     dir.path(),
-                    format!("cannot load shard {}: {error}", setup.id),
+                    problem,
                 )));
             }
             let evicted = engine.eviction_stats().evicted_keys;
@@ -1783,13 +1826,7 @@ impl Worker {
                         debug_assert!(false, "result for a released connection");
                         return;
                     };
-                    conn.replies.complete(ticket.slot, body);
-                    conn.give_up_over(limits, state);
-                    // Once, not for every result that is still to come:
-                    // giving up the replies looks at every slot.
-                    if conn.dead && !conn.replies.is_abandoned() {
-                        conn.replies.abandon();
-                    }
+                    conn.deliver(ticket.slot, body, limits, state);
                     if !conn.dirty {
                         conn.dirty = true;
                         dirty.push(ticket.conn);

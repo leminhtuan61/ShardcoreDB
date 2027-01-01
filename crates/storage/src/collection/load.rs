@@ -2,9 +2,9 @@
 //!
 //! A split collection comes as the record of its key and then in parts, one per
 //! chunk it had, anywhere behind that record. The record says how many there
-//! are and what the hash of the fields is keyed with, so each part becomes the
-//! chunk it was: loading writes every chunk once, and takes no more room than
-//! the collection had.
+//! are and, for a hash or a set, what the hash of the fields is keyed with, so
+//! each part becomes the chunk it was: loading writes every chunk once, and
+//! takes no more room than the collection had.
 //!
 //! A file can be damaged or made up. What it says about the layout is checked,
 //! since a field in the wrong chunk would not be found, and no memory is taken
@@ -13,7 +13,7 @@
 use super::field_key::FieldKey;
 use super::hash::totals_of;
 use super::table::{CHUNK_KEY_LEN, chunk_of};
-use super::{Kind, element, split_id};
+use super::{End, Kind, element, split_id};
 use crate::engine::{Engine, hash_key};
 use crate::item::{Item, item_size};
 use crate::snapshot::Entry;
@@ -50,7 +50,7 @@ impl std::fmt::Display for LoadError {
 impl std::error::Error for LoadError {}
 
 /// Whether `elements` are encoded in the one way in which the engine writes them
-/// and looks for them, and no field is there twice.
+/// and looks for them, and no field or member is there twice.
 fn entries_are_sound(elements: &[u8], kind: Kind) -> bool {
     let mut fields = Vec::new();
     for entry in element::entries(elements, kind) {
@@ -61,6 +61,9 @@ fn entries_are_sound(elements: &[u8], kind: Kind) -> bool {
         {
             return false;
         }
+    }
+    if kind == Kind::List {
+        return true;
     }
     fields.sort_unstable();
     fields.windows(2).all(|pair| pair[0] != pair[1])
@@ -76,14 +79,34 @@ impl Engine {
     /// A caller may leave keys out, for instance those that have expired.
     /// The parts of a collection that is not there are ignored.
     ///
-    /// If the memory limit is reached, the cleaner is run until there is room
-    /// or nothing left to reclaim. An engine that evicts keeps what fits: it
-    /// evicts strings it has loaded, but no collection.
+    /// # The memory limit
+    ///
+    /// What an engine with the same [limit](Engine::with_memory_limit) held
+    /// is loaded, all of it, and nothing is evicted for it, whatever the
+    /// policy. It can take more room here than it took there, since its items
+    /// come in another order and leave other ends of segments unused. So
+    /// loading may take more than the limit: one segment, and 1/255 of the
+    /// limit. The engine is [over its limit](Engine::over_limit) then, and
+    /// behaves like a full one until enough has gone: writes that need
+    /// room are refused or evict, and [`clean`](Engine::clean) brings it
+    /// back. It takes up to one segment more for that while it copies.
+    ///
+    /// The items of a snapshot that are larger together than the limit do not
+    /// fit. Then the cleaner is run until there is room or nothing left to
+    /// reclaim. An engine that evicts keeps what fits: it evicts strings it
+    /// has loaded, but no collection.
     ///
     /// # Errors
     ///
     /// [`LoadError`]. The engine is then not to be used.
     pub fn load(&mut self, entry: Entry<'_>, now_ms: u64) -> Result<(), LoadError> {
+        self.log.set_loading(true);
+        let result = self.load_entry(entry, now_ms);
+        self.log.set_loading(false);
+        result
+    }
+
+    fn load_entry(&mut self, entry: Entry<'_>, now_ms: u64) -> Result<(), LoadError> {
         match entry {
             Entry::String(record) => {
                 let options = SetOptions {
@@ -108,13 +131,17 @@ impl Engine {
                 field_key,
                 deadline_ms,
             } => {
-                // A split collection has two chunks at least, and their numbers
-                // have 32 bits.
-                if entries == 0 || !(2..=1 << 32).contains(&parts) {
+                let field_key = FieldKey::from_bytes(field_key);
+                // A split hash or set has two chunks at least, a list can come
+                // down to one. The numbers of chunks have 32 bits.
+                let (least, sound) = match kind {
+                    Kind::Hash | Kind::Set => (2, true),
+                    Kind::List => (1, field_key == FieldKey::NONE),
+                };
+                if entries == 0 || !(least..=1 << 32).contains(&parts) || !sound {
                     return Err(LoadError::Inconsistent);
                 }
                 self.del(key, now_ms);
-                let field_key = FieldKey::from_bytes(field_key);
                 self.with_room(now_ms, |engine| {
                     let expected = (parts as usize, entries);
                     engine.create_split(kind, key, field_key, expected, deadline_ms)
@@ -133,6 +160,10 @@ impl Engine {
     /// Finishes what [`load`](Self::load) has begun: checks that every
     /// collection is complete.
     ///
+    /// An engine that evicts and has no room left does not evict ahead of
+    /// need until something has been written or removed: a restart costs no
+    /// key.
+    ///
     /// # Errors
     ///
     /// [`LoadError`]. The engine is then not to be used.
@@ -140,6 +171,7 @@ impl Engine {
         if self.collections.any_incomplete() {
             return Err(LoadError::Inconsistent);
         }
+        self.log.set_barren();
         Ok(())
     }
 
@@ -170,7 +202,15 @@ impl Engine {
         self.with_room(now_ms, |engine| {
             engine.with_work(kind, |engine, work| {
                 work.push_elements(elements);
-                engine.set_in_packed(None, key, hash, work, false)
+                match kind {
+                    Kind::Hash | Kind::Set => {
+                        engine.set_in_packed(None, key, hash, work, false)?;
+                    }
+                    Kind::List => {
+                        engine.push_to_packed(None, key, End::Back, work)?;
+                    }
+                }
+                Ok(())
             })
         })?;
         if let Some(deadline_ms) = deadline_ms {
@@ -206,9 +246,14 @@ impl Engine {
             let hash = (self.collections).hash_field(field_key, entry.field(elements));
             chunk_of(hash, chunks) == number
         };
+        let placed = || match kind {
+            Kind::Hash | Kind::Set => element::entries(elements, kind).all(belongs),
+            // A chunk without elements is not kept.
+            Kind::List => !elements.is_empty(),
+        };
         if number >= chunks
             || collection.chunk(number).is_some()
-            || !element::entries(elements, kind).all(belongs)
+            || !placed()
             || !entries_are_sound(elements, kind)
         {
             return Err(LoadError::Inconsistent);

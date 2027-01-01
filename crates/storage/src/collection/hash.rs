@@ -28,7 +28,6 @@ use crate::engine::{Engine, hash_key};
 use crate::index::Pos;
 use crate::item::{Item, Tag, item_size};
 use crate::log::{ItemRef, Log, Target};
-use crate::snapshot::encode_part;
 use crate::{SetExpiry, SetOptions, StoreError, check_lengths};
 
 /// The most bytes the elements of one item may take. Item headers and
@@ -47,16 +46,16 @@ pub(super) const PAIRS_PER_CHUNK: usize = 8;
 #[derive(Clone, Copy)]
 pub(super) struct Found {
     kind: Kind,
-    pos: Pos,
-    item: ItemRef,
+    pub(super) pos: Pos,
+    pub(super) item: ItemRef,
 }
 
 /// An encoded pair in [`Work::arena`]: the field from `start`, the value
 /// from `value` to `end`.
-struct Pair {
-    start: usize,
+pub(super) struct Pair {
+    pub(super) start: usize,
     value: usize,
-    end: usize,
+    pub(super) end: usize,
     /// Lengths as the client sees them.
     field_len: usize,
     value_len: usize,
@@ -64,7 +63,7 @@ struct Pair {
 }
 
 impl Pair {
-    fn totals(&self, collections: &Collections) -> Totals {
+    pub(super) fn totals(&self, collections: &Collections) -> Totals {
         Totals {
             entries: 1,
             load: collections.limits.weight(self.end - self.start),
@@ -80,10 +79,10 @@ pub(crate) struct Work {
     /// What the operation is on.
     kind: Kind,
     /// The pairs or fields of the command, encoded.
-    arena: Vec<u8>,
-    pairs: Vec<Pair>,
+    pub(super) arena: Vec<u8>,
+    pub(super) pairs: Vec<Pair>,
     /// The new contents of the item being written.
-    image: Vec<u8>,
+    pub(super) image: Vec<u8>,
 }
 
 impl Work {
@@ -127,7 +126,7 @@ impl Work {
         });
     }
 
-    /// Adds a member to write to a set.
+    /// Adds a member to write to a set, or an element of a list.
     pub(super) fn push_member(&mut self, member: &[u8]) {
         let start = self.arena.len();
         element::encode(&mut self.arena, member);
@@ -212,12 +211,12 @@ pub(super) fn totals_of(collections: &Collections, elements: &[u8], kind: Kind) 
 /// Whether elements of `new` bytes are written over a value of `old` bytes
 /// although they are shorter, leaving the rest unused. That saves the
 /// garbage of a new item, at the price of up to an eighth of the memory.
-fn keeps_item(new: usize, old: usize) -> bool {
+pub(super) fn keeps_item(new: usize, old: usize) -> bool {
     new <= old && old - new <= (old / 8).max(16)
 }
 
 /// Fills an image up to `len` bytes, marking the added ones as unused.
-fn pad(image: &mut Vec<u8>, len: usize) {
+pub(super) fn pad(image: &mut Vec<u8>, len: usize) {
     if image.len() < len {
         image.push(element::TAG_UNUSED);
         image.resize(len, 0);
@@ -324,7 +323,7 @@ impl Engine {
     /// changed: writes the record of its key to the snapshot in progress,
     /// if that still needs it, and marks the item so that the walk leaves
     /// it out. Notes the change if the key is watched.
-    fn begin_change(&mut self, found: Found) {
+    pub(super) fn begin_change(&mut self, found: Found) {
         if self.snapshot_active() {
             self.preserve(found.pos.segment(), found.item);
             self.mark(found.item);
@@ -334,7 +333,7 @@ impl Engine {
     }
 
     /// Writes a chunk to the snapshot in progress if that still needs it.
-    fn preserve_chunk(&mut self, found: Found, id: u32, chunk: usize) {
+    pub(super) fn preserve_chunk(&mut self, found: Found, id: u32, chunk: usize) {
         let Self {
             log,
             snapshot,
@@ -350,13 +349,8 @@ impl Engine {
             snapshot.records += 1;
             snapshot.parts += 1;
             snapshot.copied += 1;
-            encode_part(
-                &mut snapshot.buffer,
-                found.kind,
-                key,
-                chunk,
-                element::used(item.value()),
-            );
+            let collection = collections.get(id);
+            collection.encode_chunk(&mut snapshot.buffer, key, chunk, item.value());
             log.set_version(item_ref, u32::from(snapshot.epoch));
         }
     }
@@ -383,7 +377,7 @@ impl Engine {
 
     /// Replaces the elements of the packed collection at `found` with
     /// `work.image`. Cannot fail if they are no longer than before.
-    fn write_packed(
+    pub(super) fn write_packed(
         &mut self,
         found: Found,
         key: &[u8],
@@ -446,7 +440,7 @@ impl Engine {
 
     /// Replaces the elements of a chunk with `image`. Cannot fail if they
     /// are no longer than before.
-    fn write_chunk(
+    pub(super) fn write_chunk(
         &mut self,
         found: Found,
         id: u32,
@@ -529,17 +523,18 @@ impl Engine {
         Ok(())
     }
 
-    /// Turns a split hash of two chunks into a packed one.
-    fn pack(&mut self, found: Found, id: u32, key: &[u8]) -> Result<(), StoreError> {
+    /// Turns a split collection into a packed one: a hash of two chunks or
+    /// a short list.
+    pub(super) fn pack(&mut self, found: Found, id: u32, key: &[u8]) -> Result<(), StoreError> {
         let mut image = Vec::new();
-        for chunk in 0..2 {
+        for at in 0..self.collections.get(id).len() {
+            let chunk = self.collections.get(id).number(at);
             let (_, item) = chunk_item(&self.log, &self.collections, id, chunk);
-            image.extend_from_slice(element::used(item.value()));
+            image.extend_from_slice(element::in_chunk(item.value(), found.kind));
+            // The snapshot takes the chunks as they are, before the key
+            // stops pointing at them.
+            self.preserve_chunk(found, id, chunk);
         }
-        // The snapshot takes the chunks as they are, before the key stops
-        // pointing at them.
-        self.preserve_chunk(found, id, 0);
-        self.preserve_chunk(found, id, 1);
         let deadline_ms = Item::parse(self.log.bytes(found.item)).deadline_ms();
         self.rewrite(found.pos, found.item, key, &image, deadline_ms)?;
         self.log
@@ -715,24 +710,45 @@ impl Engine {
             }
         }
 
-        let id = self.link_split(work.kind, found, key, field_key, &images, None)?;
+        let id = self.link_hashed(work.kind, found, key, field_key, &images)?;
         self.collections.get_mut(id).totals = totals;
         Ok(totals.entries)
     }
 
-    /// Creates a split hash with `images` as the contents of its chunks and
-    /// makes `key` hold it: in place of the packed hash at `found`, whose
-    /// deadline it keeps, or as a new key that expires at `deadline_ms`.
-    /// The totals are left at zero. Nothing has changed if it fails.
-    fn link_split(
+    /// [`link_split`](Self::link_split) for a hash or a set, with the chunks.
+    fn link_hashed(
         &mut self,
         kind: Kind,
         found: Option<Found>,
         key: &[u8],
         field_key: FieldKey,
         images: &Images,
-        deadline_ms: Option<u64>,
     ) -> Result<u32, StoreError> {
+        let numbers = 0..images.len();
+        let (id, items) = self.link_split(kind, found, key, field_key, images, numbers, None)?;
+        for (item, size) in items {
+            self.collections.push_chunk(id, item, size);
+        }
+        Ok(id)
+    }
+
+    /// Creates a split collection with `images` as the contents of its
+    /// chunks, which get these numbers, and makes `key` hold it: in place of
+    /// the packed one at `found`, whose deadline it keeps, or as a new key
+    /// that expires at `deadline_ms`. The totals are left at zero, and the
+    /// chunks are left to the caller to add to the collection. Nothing has
+    /// changed if it fails.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn link_split(
+        &mut self,
+        kind: Kind,
+        found: Option<Found>,
+        key: &[u8],
+        field_key: FieldKey,
+        images: &Images,
+        numbers: impl Iterator<Item = usize>,
+        deadline_ms: Option<u64>,
+    ) -> Result<(u32, Vec<(ItemRef, usize)>), StoreError> {
         let hash = hash_key(key);
         let deadline_ms = match found {
             Some(found) => Item::parse(self.log.bytes(found.item)).deadline_ms(),
@@ -744,7 +760,7 @@ impl Engine {
         let number = id.to_le_bytes();
         let key_size = item_size(key.len(), number.len(), deadline_ms.is_some());
         let result = self
-            .append_chunks(id, images, 0..images.len(), key_size)
+            .append_chunks(id, images, numbers, key_size)
             .and_then(|items| {
                 let result = match found {
                     Some(found) => self.rewrite(found.pos, found.item, key, &number, deadline_ms),
@@ -760,10 +776,7 @@ impl Engine {
                 if let Some(found) = found {
                     self.log.set_tag(self.index.item(found.pos), kind.split());
                 }
-                for (item, size) in items {
-                    self.collections.push_chunk(id, item, size);
-                }
-                Ok(id)
+                Ok((id, items))
             }
             Err(error) => {
                 self.collections.retire(id, None);
@@ -783,8 +796,8 @@ impl Engine {
         (chunks, entries): (usize, u64),
         deadline_ms: Option<u64>,
     ) -> Result<(), StoreError> {
-        let none = Images::default();
-        let id = self.link_split(kind, None, key, field_key, &none, deadline_ms)?;
+        let (none, numbers) = (Images::default(), std::iter::empty());
+        let (id, _) = self.link_split(kind, None, key, field_key, &none, numbers, deadline_ms)?;
         self.collections.expect(id, chunks, entries);
         Ok(())
     }
@@ -804,7 +817,7 @@ impl Engine {
     /// Appends an item for each of `images`, contents of the chunks
     /// `numbers`. Either there is one for each or none is left. `extra` is
     /// the size of one more item that the caller will need.
-    fn append_chunks(
+    pub(super) fn append_chunks(
         &mut self,
         id: u32,
         images: &Images,
@@ -815,11 +828,15 @@ impl Engine {
         // command that is refused leaves no garbage behind. The cleaner
         // could otherwise collect that, and the command be tried again,
         // without end.
-        let sizes = images
-            .iter()
-            .map(|image| item_size(CHUNK_KEY_LEN, image.len(), false));
+        let sizes = || {
+            images
+                .iter()
+                .map(|image| item_size(CHUNK_KEY_LEN, image.len(), false))
+                .chain((extra > 0).then_some(extra))
+        };
         if images.len() > 1
-            && let Err(bytes) = self.log.takes(sizes.chain((extra > 0).then_some(extra)))
+            && let Err(bytes) =
+                (self.log.may_hold_all(sizes())).and_then(|()| self.log.takes(sizes()))
         {
             self.log.refuse(bytes);
             return Err(StoreError::OutOfMemory);
@@ -1001,9 +1018,9 @@ impl Engine {
 
     /// Copies the elements of a chunk to `image` and returns the length of
     /// its value.
-    fn load_chunk(&self, id: u32, chunk: usize, image: &mut Vec<u8>) -> usize {
+    pub(super) fn load_chunk(&self, id: u32, chunk: usize, image: &mut Vec<u8>) -> usize {
         let (_, item) = chunk_item(&self.log, &self.collections, id, chunk);
-        let elements = element::used(item.value());
+        let elements = element::in_chunk(item.value(), self.collections.get(id).kind);
         image.clear();
         image.extend_from_slice(elements);
         item.value().len()
@@ -1161,13 +1178,13 @@ impl Engine {
 
 /// Byte strings one after the other in one buffer.
 #[derive(Default)]
-struct Images {
+pub(super) struct Images {
     bytes: Vec<u8>,
     ends: Vec<usize>,
 }
 
 impl Images {
-    fn push(&mut self, image: &[u8]) {
+    pub(super) fn push(&mut self, image: &[u8]) {
         self.bytes.extend_from_slice(image);
         self.ends.push(self.bytes.len());
     }
@@ -1192,6 +1209,7 @@ impl CollectionStore for Engine {
         Some(match Kind::of(tag) {
             Some(Kind::Hash) => KeyType::Hash,
             Some(Kind::Set) => KeyType::Set,
+            Some(Kind::List) => KeyType::List,
             None => KeyType::String,
         })
     }

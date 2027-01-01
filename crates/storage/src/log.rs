@@ -93,6 +93,30 @@
 //! copy to, can go on and bring the log back down. What is left that cannot
 //! be exceeded is what a reference can address, and the allocator.
 //!
+//! # Loading
+//!
+//! What a log holds under its limit does not always fit under that limit
+//! when it is written again. The cleaner fills the segment that is kept for
+//! it, which an append may not, and the same items in another order leave
+//! other ends of segments unused. So while a snapshot is loaded
+//! ([`Log::set_loading`]) the limit is another one:
+//!
+//! 1. The *live* bytes, with the large items, may be as many as the limit
+//!    says. That is no more than a log can hold that keeps its limit, so
+//!    everything such a log held is taken.
+//! 2. What the log takes for them may go beyond the limit by one segment
+//!    and by what [`Log::need`] adds to the limit for the ends of segments,
+//!    which is 1/255 of it. Without garbage the first rule implies the
+//!    second. A segment is only closed when an item does not fit, so it has
+//!    less than one item's worth (`max_item`) unused. All segments but the
+//!    open one then take at most `need` of the live bytes in them, a large
+//!    item takes its size, and the open segment is the one that is added.
+//!
+//! A log that has gone beyond its limit in this way appends nothing that
+//! would break the first rule until it is back under the limit. So the first
+//! rule holds for every log whose limit is never lifted, however it came to
+//! its contents, and what it holds can be loaded again.
+//!
 //! The log belongs to one shard and one thread, so nothing here is locked or
 //! atomic.
 
@@ -292,13 +316,10 @@ pub(crate) struct Log {
     /// the log is out of segments: a large item can be refused while the
     /// log could still open a segment.
     starved: bool,
-    /// The limit is lifted: see [`lift_limit`](Self::lift_limit).
-    lifted: bool,
-    /// An append has taken memory that the limit did not allow. While set,
-    /// the survivor segment may be opened beyond the limit too. Cleared
-    /// when the limit is next lifted and the log is found back under what
-    /// the head may use; never set while the limit is not lifted.
-    exceeded: bool,
+    /// What an append may do that the limit has no room for.
+    limit: Limit,
+    /// Whether an append has taken memory that the limit did not allow.
+    beyond: Beyond,
 
     large: Vec<Option<Box<[u8]>>>,
     /// Indices of vacant entries in `large`.
@@ -312,6 +333,31 @@ pub(crate) struct Log {
     /// What tests have set up and what they count.
     #[cfg(test)]
     probe: Probe,
+}
+
+/// What becomes of an append at the head that the limit has no room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Limit {
+    /// It is refused.
+    Kept,
+    /// It may go beyond the limit by a fixed amount; see
+    /// [`Log::set_loading`].
+    Loading,
+    /// It goes beyond the limit; see [`Log::lift_limit`].
+    Lifted,
+}
+
+/// Whether the log has gone beyond its limit, and how. From then until it is
+/// found back under what the head may use, the survivor segment may be
+/// opened beyond the limit too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beyond {
+    /// It has not, or it has been found back since.
+    No,
+    /// By loading. Found back by the next append.
+    Loaded,
+    /// With the limit lifted. Found back when it is next lifted.
+    Lifted,
 }
 
 /// See [`Log::set_addressable`] and [`Log::exceeding`].
@@ -353,8 +399,8 @@ impl Log {
             best: None,
             futile: false,
             starved: false,
-            lifted: false,
-            exceeded: false,
+            limit: Limit::Kept,
+            beyond: Beyond::No,
             large: Vec::new(),
             large_vacant: Vec::new(),
             large_bytes: 0,
@@ -396,10 +442,15 @@ impl Log {
         value: &[u8],
         deadline_ms: Option<u64>,
     ) -> Result<ItemRef, StoreError> {
-        let result = self.append_to(target, key, value, deadline_ms);
+        let size = item::item_size(key.len(), value.len(), deadline_ms.is_some());
+        let result = if self.may_hold(size) {
+            self.append_to(target, size, key, value, deadline_ms)
+        } else {
+            Err(StoreError::OutOfMemory)
+        };
         self.starved = result.is_err();
         if self.starved {
-            self.turn.wanted = item::item_size(key.len(), value.len(), deadline_ms.is_some());
+            self.turn.wanted = size;
             self.refused();
         }
         result
@@ -422,47 +473,111 @@ impl Log {
     /// allocator refuses, or that the segment table has as many segments
     /// as a reference can address.
     pub(crate) fn lift_limit(&mut self, lifted: bool) {
-        self.lifted = lifted;
-        if lifted && self.exceeded && self.has_room(0, 1) {
+        self.limit = if lifted { Limit::Lifted } else { Limit::Kept };
+        if lifted && self.beyond != Beyond::No && self.has_room(0, 1) {
             // Back under what the head may use since the log last went
             // beyond the limit: the cleaner has its segment again.
-            self.exceeded = false;
+            self.beyond = Beyond::No;
         }
     }
 
-    /// `true` if the log holds memory that only an append with the limit
-    /// lifted could take: more than the limit less the segment kept for
-    /// the cleaner.
-    pub(crate) fn over_limit(&self) -> bool {
-        self.exceeded && !self.has_room(0, 1)
+    /// Says whether the appends that follow load a snapshot. While they do,
+    /// the limit is the one described under [Loading](self#loading): what a
+    /// log with the limit of this one has held is not refused. Neither is
+    /// the log ever [short of room](Self::short_of_room) then.
+    pub(crate) fn set_loading(&mut self, loading: bool) {
+        self.limit = if loading { Limit::Loading } else { Limit::Kept };
     }
 
-    /// Called when the limit has no room for a large item: `true` if the
-    /// limit is lifted, and the item is to be stored all the same.
+    /// `true` if the log holds memory that an append under the limit could
+    /// not have taken: more than the limit less the segment kept for the
+    /// cleaner.
+    pub(crate) fn over_limit(&self) -> bool {
+        self.beyond != Beyond::No && !self.has_room(0, 1)
+    }
+
+    /// `false` if items of `size` bytes together would break the first rule
+    /// of [loading](self#loading).
+    #[inline]
+    fn may_hold(&mut self, size: usize) -> bool {
+        // A log within its limit keeps the rule: no more is live than is
+        // taken. With the limit lifted there is no such rule.
+        match (self.limit, self.beyond) {
+            (Limit::Kept, Beyond::Loaded) | (Limit::Loading, _) => self.holds(size),
+            _ => true,
+        }
+    }
+
     #[cold]
-    fn may_exceed(&mut self) -> bool {
-        if self.lifted {
-            self.exceeded = true;
-            #[cfg(test)]
-            {
-                self.probe.exceeding += 1;
+    fn holds(&mut self, size: usize) -> bool {
+        if self.beyond == Beyond::Loaded && self.has_room(0, 1) {
+            self.beyond = Beyond::No;
+        }
+        self.live + self.large_bytes + size <= self.max_segments * self.segment_size
+    }
+
+    /// Whether appends of items of these sizes, one after the other, keep to
+    /// the first rule of [loading](self#loading). If not, the answer is as
+    /// that of [`takes`](Self::takes), which does not look at this.
+    pub(crate) fn may_hold_all(&mut self, sizes: impl Iterator<Item = usize>) -> Result<(), usize> {
+        let sum = sizes.sum();
+        if self.may_hold(sum) {
+            Ok(())
+        } else if sum <= self.segment_size {
+            Err(sum.min(self.max_item))
+        } else {
+            Err(sum)
+        }
+    }
+
+    /// Called when the limit has no room for `bytes`, a segment or a large
+    /// item: `true` if they are to be taken all the same.
+    #[cold]
+    fn may_exceed(&mut self, bytes: usize) -> bool {
+        match self.limit {
+            Limit::Kept => false,
+            Limit::Loading => {
+                let within = self.loads(bytes);
+                if within {
+                    self.beyond = Beyond::Loaded;
+                }
+                within
+            }
+            Limit::Lifted => {
+                self.beyond = Beyond::Lifted;
+                #[cfg(test)]
+                {
+                    self.probe.exceeding += 1;
+                }
+                true
             }
         }
-        self.lifted
+    }
+
+    /// Whether the log may take `bytes` more by the second rule of
+    /// [loading](self#loading).
+    fn loads(&self, bytes: usize) -> bool {
+        self.taken() + bytes <= self.most_loaded()
+    }
+
+    /// The most that the log takes while it is loaded.
+    pub(crate) fn most_loaded(&self) -> usize {
+        self.need(self.max_segments * self.segment_size) + self.segment_size
     }
 
     /// Called when the limit has no room for a new segment: `true` if the
     /// segment is to be opened all the same. For the head that is while
-    /// the limit is lifted. For the survivor segment it is from then until
-    /// the log is back under its limit: the segment kept for the cleaner
-    /// is in use, and without another the cleaner could not bring the log
-    /// back down. Never beyond what a reference can address.
+    /// the limit is lifted, or a snapshot is loaded. For the survivor
+    /// segment it is from then until the log is back under its limit: the
+    /// segment kept for the cleaner is in use, and without another the
+    /// cleaner could not bring the log back down. Never beyond what a
+    /// reference can address.
     #[cold]
     fn may_exceed_with_segment(&mut self, target: Target) -> bool {
         self.can_address_another()
             && match target {
-                Target::Head => self.may_exceed(),
-                Target::Survivor => self.exceeded,
+                Target::Head => self.may_exceed(self.segment_size),
+                Target::Survivor => self.beyond != Beyond::No,
             }
     }
 
@@ -485,11 +600,11 @@ impl Log {
     fn append_to(
         &mut self,
         target: Target,
+        size: usize,
         key: &[u8],
         value: &[u8],
         deadline_ms: Option<u64>,
     ) -> Result<ItemRef, StoreError> {
-        let size = item::item_size(key.len(), value.len(), deadline_ms.is_some());
         if size > self.max_item {
             return self.append_large(size, key, value, deadline_ms);
         }
@@ -768,7 +883,7 @@ impl Log {
     ) -> Result<ItemRef, StoreError> {
         // Large items count towards what the log may hold like segments do,
         // and leave the cleaner its segment.
-        if !self.has_room(size, self.large_reserve()) && !self.may_exceed() {
+        if !self.has_room(size, self.large_reserve()) && !self.may_exceed(size) {
             return Err(StoreError::OutOfMemory);
         }
         let mut block = Vec::new();
@@ -1162,7 +1277,7 @@ impl Log {
     /// segment of the cleaner and the two open segments, of which nothing is
     /// known to be usable by the next item.
     pub(crate) fn usable(&self) -> usize {
-        (self.max_segments - 3) * self.segment_size
+        (self.max_segments - 3).saturating_mul(self.segment_size)
     }
 
     /// What `size` bytes of items take from [`free_bytes`](Self::free_bytes):
@@ -1295,11 +1410,16 @@ impl Log {
         assert_eq!(closed, self.closed);
         assert_eq!(closed_used, self.closed_used);
         assert_eq!(self.vacant.len() + held, self.segments.len());
-        assert!(
-            self.exceeded
-                || held * self.segment_size + self.large_bytes
-                    <= self.max_segments * self.segment_size
-        );
+        let limit = self.max_segments * self.segment_size;
+        match self.beyond {
+            Beyond::No => assert!(self.taken() <= limit),
+            // And a segment for the cleaner to copy to.
+            Beyond::Loaded => assert!(self.taken() <= self.most_loaded() + self.segment_size),
+            Beyond::Lifted => {}
+        }
+        if self.beyond != Beyond::Lifted {
+            assert!(self.live + self.large_bytes <= limit, "too much is live");
+        }
         assert!(self.segments.len() <= self.addressable());
 
         let mut live = vec![0usize; self.segments.len()];

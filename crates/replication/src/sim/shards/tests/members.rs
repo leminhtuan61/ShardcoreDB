@@ -598,6 +598,54 @@ fn snapshot(seed: u64) -> Run {
     })
 }
 
+/// A learner that gets the log from its first entry, although every node
+/// takes snapshots all the time: the others keep what is before them in
+/// memory. The learner's own log is long enough for a snapshot before it
+/// has applied the entry that adds it, which is the first that names the
+/// members. There it goes on by itself, or goes down, or the leader does.
+fn joins_long(seed: u64) -> Run {
+    let node = ShardNodeConfig {
+        snapshot_bytes: [300, 700][(seed / 4 % 2) as usize],
+        keep_bytes: 1 << 30,
+        apply_entries: [1, 2, 3][(seed % 3) as usize],
+        ..member_node(seed)
+    };
+    scripted(seed, quiet(seed, 3, node), |cluster| {
+        cluster.world.run_for(5 * SECOND)?;
+        let learner = cluster.add()?;
+        let long = |world: &World<ShardNode>| {
+            world
+                .node(learner)
+                .is_some_and(ShardNode::long_without_members)
+        };
+        let seen = cluster.until(5 * SECOND, long)?;
+        cluster.hits += u64::from(seen);
+        let down = match seed % 4 {
+            1 => Some(cluster.leader()?),
+            2 | 3 => Some(learner),
+            _ => None,
+        };
+        if let Some(down) = down {
+            cluster.world.crash(down, crash_of(seed, seed % 4 == 3));
+            cluster.world.run_for(SECOND)?;
+            cluster.world.restart(down)?;
+        }
+        cluster.promote(learner)?;
+        // It takes snapshots like every other node from then on.
+        let taken = |world: &World<ShardNode>| {
+            world.node(learner).is_some_and(|up| {
+                (0..node.shards).all(|shard| up.snapshot_members_of(shard).is_some())
+            })
+        };
+        if !cluster.until(20 * SECOND, taken)? {
+            return Err(not_converged(format!(
+                "node {learner} has members and a shard without a snapshot"
+            )));
+        }
+        Ok(())
+    })
+}
+
 /// The faults of a run in which a node loses its disk: crashes and cut
 /// links.
 fn lost_disk_settings(seed: u64, nodes: usize) -> Settings {
@@ -798,12 +846,13 @@ fn one(seed: u64) -> Run {
 
 type MemberPreset = (&'static str, fn(u64) -> Run);
 
-const MEMBER_PRESETS: [MemberPreset; 11] = [
+const MEMBER_PRESETS: [MemberPreset; 12] = [
     ("members-calm", calm),
     ("members-chaos", chaos_members),
     ("members-partial", partial),
     ("members-leader", leader),
     ("members-snapshot", snapshot),
+    ("members-joins-long", joins_long),
     ("members-lost-disk", lost_disk),
     ("members-lost-shard", lost_shard),
     ("members-returns", returns),
@@ -840,6 +889,12 @@ fn every_preset_of_changing_members_violates_nothing() {
     assert!(done.removed > 10 && done.leaders_removed > 0, "{all:?}");
     assert!(done.wiped > 0 && done.replaced > 0, "{all:?}");
     assert!(all.changes_followed > 0 && all.hits > 5, "{all:?}");
+}
+
+#[test]
+fn a_learner_with_a_long_log_and_no_members_yet_takes_no_snapshot() {
+    let sum = member_sweep(("members-joins-long", joins_long), 0..12);
+    assert!(sum.hits >= 6, "{sum:?}");
 }
 
 #[test]

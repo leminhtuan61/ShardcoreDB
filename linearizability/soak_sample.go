@@ -70,13 +70,22 @@ type soakInterval struct {
 	p50, p99, slowest       float64
 	// A fault, a check or a stall of the test program touched it.
 	disturbed bool
+	// What the interval ran under: the load average of the machine, the
+	// time a small write to the same disk took to last, without a server,
+	// and the number of keys the writers were to have in use at its end.
+	machine        float64
+	sync50, sync99 float64
+	keys           int
+	// The time of day, in seconds since 1970, to find it in other records.
+	clock int64
 }
 
-const soakIntervalHeader = "t_s\tseconds\tanswered\trefused\tno_reply\toom\tper_s\tp50_ms\tp99_ms\tmax_ms\tdisturbed"
+const soakIntervalHeader = "t_s\tseconds\tanswered\trefused\tno_reply\toom\tper_s\tp50_ms\tp99_ms\tmax_ms\tdisturbed\tload_1m\tsync_p50_ms\tsync_p99_ms\tkeys\tunix_s"
 
 func (i soakInterval) row() string {
-	return fmt.Sprintf("%.1f\t%.1f\t%d\t%d\t%d\t%d\t%.1f\t%.3f\t%.3f\t%.3f\t%d",
-		i.at, i.seconds, i.ok, i.refused, i.open, i.full, i.perSecond, i.p50, i.p99, i.slowest, bit(i.disturbed))
+	return fmt.Sprintf("%.1f\t%.1f\t%d\t%d\t%d\t%d\t%.1f\t%.3f\t%.3f\t%.3f\t%d\t%.2f\t%.3f\t%.3f\t%d\t%d",
+		i.at, i.seconds, i.ok, i.refused, i.open, i.full, i.perSecond, i.p50, i.p99, i.slowest, bit(i.disturbed),
+		i.machine, i.sync50, i.sync99, i.keys, i.clock)
 }
 
 func bit(set bool) int {
@@ -133,13 +142,20 @@ type soakSample struct {
 	walBytes, walFiles   int64
 	snapBytes, snapFiles int64
 	usedMemory           int64
+	// The part of the resident memory that is not a mapped file, the
+	// connections of clients, whether the node serves as the leader, and
+	// what it has counted since it started: snapshots written, sent to
+	// other nodes and taken in.
+	anonKB, clients, leads   int64
+	compactions, sent, taken int64
 }
 
-const soakSampleHeader = "t_s\tnode\tpid\trss_kb\topen_files\tthreads\tlog_bytes\tlog_files\tsnapshot_bytes\tsnapshot_files\tused_memory"
+const soakSampleHeader = "t_s\tnode\tpid\trss_kb\topen_files\tthreads\tlog_bytes\tlog_files\tsnapshot_bytes\tsnapshot_files\tused_memory\trss_anon_kb\tclients\tleads\tsnapshots_written\tsnapshots_sent\tsnapshots_taken_in"
 
 func (m soakSample) row() string {
-	return fmt.Sprintf("%.1f\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d",
-		m.at, m.node, m.pid, m.rssKB, m.fds, m.threads, m.walBytes, m.walFiles, m.snapBytes, m.snapFiles, m.usedMemory)
+	return fmt.Sprintf("%.1f\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d",
+		m.at, m.node, m.pid, m.rssKB, m.fds, m.threads, m.walBytes, m.walFiles, m.snapBytes, m.snapFiles, m.usedMemory,
+		m.anonKB, m.clients, m.leads, m.compactions, m.sent, m.taken)
 }
 
 // inspect looks at the process and the files of a node: the memory it
@@ -154,7 +170,8 @@ func (s *soak) inspect(id int) (soakSample, bool) {
 	if node == nil {
 		return soakSample{}, false
 	}
-	m := soakSample{node: id, pid: node.pid(), rssKB: -1, fds: -1, threads: -1, usedMemory: -1}
+	m := soakSample{node: id, pid: node.pid(), rssKB: -1, fds: -1, threads: -1, usedMemory: -1,
+		anonKB: -1, clients: -1, leads: -1, compactions: -1, sent: -1, taken: -1}
 	if m.pid != 0 {
 		proc := "/proc/" + strconv.Itoa(m.pid)
 		if status, err := os.ReadFile(proc + "/status"); err == nil {
@@ -166,6 +183,8 @@ func (s *soak) inspect(id int) (soakSample, bool) {
 				switch fields[0] {
 				case "VmRSS:":
 					m.rssKB, _ = strconv.ParseInt(fields[1], 10, 64)
+				case "RssAnon:":
+					m.anonKB, _ = strconv.ParseInt(fields[1], 10, 64)
 				case "Threads:":
 					m.threads, _ = strconv.ParseInt(fields[1], 10, 64)
 				}
@@ -201,7 +220,18 @@ func (s *soak) inspect(id int) (soakSample, bool) {
 				}
 			}
 		}
+		if reply, err := c.do(300*time.Millisecond, "INFO", "clients"); err == nil {
+			for _, line := range strings.Split(reply, "\n") {
+				if value, found := strings.CutPrefix(strings.TrimSpace(line), "connected_clients:"); found {
+					m.clients, _ = strconv.ParseInt(value, 10, 64)
+				}
+			}
+		}
 		c.close()
+	}
+	if info, err := askInfo(node.addr, 300*time.Millisecond); err == nil {
+		m.leads = int64(bit(info.leads))
+		m.compactions, m.sent, m.taken = info.counters["compactions"], info.counters["snapshots_sent"], info.counters["loads_done"]
 	}
 	return m, true
 }
@@ -217,13 +247,25 @@ func (s *soak) sampling(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		s.sample()
+		if !s.comparing.Load() {
+			s.sample()
+		}
 	}
 }
 
-func (s *soak) sample() {
+// interval ends the interval of the load and notes what it ran under.
+func (s *soak) interval() soakInterval {
 	interval := s.cut()
+	interval.machine = loadAverage()
+	interval.sync50, interval.sync99 = s.disk.cut()
+	interval.keys = s.target() * s.so.writers
+	interval.clock = time.Now().Unix()
 	interval.disturbed = s.dirty.Swap(false) || s.quiet.Load() == 0 || s.gate.held()
+	return interval
+}
+
+func (s *soak) sample() {
+	interval := s.interval()
 	var samples []soakSample
 	for _, node := range s.nodes() {
 		if m, ok := s.inspect(node.id); ok {
@@ -383,16 +425,13 @@ func (s *soak) judgeSamples() []string {
 	return lines
 }
 
-// judgeLoad gives the verdict on throughput and latency over time: of the
-// intervals after the warm-up that no fault, check or stall touched, the
-// last third must not be slower than the first by a fifth, and the 99th
-// percentile of the latency not more than twice the first and 5 ms.
-func (s *soak) judgeLoad() []string {
+// loadTrend is how throughput and latency went over time: of the intervals
+// after the warm-up that no fault, check or stall touched.
+func (s *soak) loadTrend() (speed, slow soakTrend, disturbed int) {
 	s.mu.Lock()
 	intervals := append([]soakInterval(nil), s.intervals...)
 	s.mu.Unlock()
 	var rate, p99 []soakPoint
-	disturbed := 0
 	for _, i := range intervals {
 		if i.disturbed {
 			disturbed++
@@ -402,23 +441,62 @@ func (s *soak) judgeLoad() []string {
 		p99 = append(p99, soakPoint{i.at, i.p99})
 	}
 	warmup := s.so.warmup.Seconds()
-	speed := judge(rate, warmup, 0, 0)
-	slow := judge(p99, warmup, 1, 5)
-	if speed.open {
-		return []string{fmt.Sprintf("throughput and latency: %d undisturbed intervals after the warm-up of %v (%d disturbed in all), too few for a verdict", speed.samples, s.so.warmup, disturbed)}
-	}
+	return judge(rate, warmup, 0, 0), judge(p99, warmup, 1, 5), disturbed
+}
+
+// slowed reports whether the last third was slower than the first by a
+// fifth.
+func (t soakTrend) slowed() bool { return !t.open && t.last < 0.8*t.first }
+
+// suspect reports whether the load became slower during the run: the last
+// third did less than four fifths of the first, or its 99th percentile was
+// more than twice that of the first and 5 ms.
+func (s *soak) suspect() bool {
+	speed, slow, _ := s.loadTrend()
+	return speed.slowed() || slow.grew
+}
+
+// judgeLoad gives the verdict on throughput and latency. A load that became
+// slower fails the run only if the cluster is slower than a new one on the
+// same machine at the same time, or if that could not be found out.
+func (s *soak) judgeLoad() []string {
+	speed, slow, disturbed := s.loadTrend()
 	lines := []string{
 		fmt.Sprintf("throughput: %.0f commands per second in the first third after the warm-up, %.0f in the last (%d undisturbed intervals, %d disturbed)", speed.first, speed.last, speed.samples, disturbed),
 		fmt.Sprintf("latency, 99th percentile: %.2f ms in the first third after the warm-up, %.2f ms in the last, highest of an interval %.2f ms", slow.first, slow.last, slow.highest),
 	}
-	if speed.last < 0.8*speed.first {
+	if speed.open {
+		lines = []string{fmt.Sprintf("throughput and latency: %d undisturbed intervals after the warm-up of %v (%d disturbed in all), too few for a verdict", speed.samples, s.so.warmup, disturbed)}
+	}
+	fell, rose := speed.slowed(), slow.grew
+	if s.compared != nil {
+		text, slower, fewer, open := s.compared.verdict()
+		lines = append(lines, text)
+		if !open {
+			if slower {
+				s.finding("the cluster became slow with time: %s", text)
+			}
+			if fewer {
+				s.finding("the cluster does less than a new one: %s", text)
+			}
+			if !slower && !fewer {
+				if fell || rose {
+					lines = append(lines, "the load became slower during the run and a new cluster is no faster: it was the machine")
+				}
+			}
+			return lines
+		}
+	}
+	if fell {
 		s.finding("throughput fell: %s", lines[0])
 	}
-	if slow.grew {
+	if rose {
 		s.finding("latency rose: %s", lines[1])
 	}
 	return lines
 }
+
+const soakSteppedDown = `stepped down to follower since quorum is not active`
 
 // What a server writes to its log when all is well, under the faults of
 // the long run. Any other line makes the run fail.
@@ -441,6 +519,9 @@ var soakExpected = compileAll(
 	`shardcoredb: shard \d+: loaded \d+ keys from the snapshot at log entry \d+(, executed \d+ log entries behind it)?`,
 	`shardcoredb: shard \d+: loaded \d+ keys from a snapshot of another node that ends at log entry \d+`,
 	`shardcoredb: shard \d+: this node was removed from the shard's group`,
+	// A leader that did not hear from a majority in time, as on a machine
+	// with too much to do; the summary says how often.
+	`shardcoredb: replication: `+soakSteppedDown,
 	// A node that is started right after it was killed.
 	`shardcoredb: the port for clients, \S+, was still in use, as happens for a moment after a server that listened there has ended: the start waited \d+ ms and listened at try \d+`,
 	`shardcoredb: the ports for the other nodes, from \S+ on, were still in use, as happens for a moment after a server that listened there has ended: the start waited \d+ ms and listened at try \d+`,
@@ -572,6 +653,9 @@ func (s *soak) scanLogs(final bool) {
 		}
 		s.mu.Lock()
 		s.loggedLines += len(lines) - keep
+		for _, line := range lines[:len(lines)-keep] {
+			s.steppedDown += strings.Count(line, soakSteppedDown)
+		}
 		s.cutLines += cut
 		s.mu.Unlock()
 		for _, line := range unexpected {
@@ -614,6 +698,9 @@ func (s *soak) report(interrupted bool) int {
 	lines = append(lines, s.judgeLoad()...)
 	lines = append(lines, s.judgeSamples()...)
 	add("%d lines in the logs of the servers, all of them expected unless a failure below says otherwise; %d were cut by a kill or by another line", s.loggedLines, s.cutLines)
+	if s.steppedDown > 0 {
+		add("a leader gave up %d times because it did not hear from a majority in time", s.steppedDown)
+	}
 	if interrupted {
 		add("the run was ended early by a signal")
 	}

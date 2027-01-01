@@ -16,6 +16,8 @@
 //!   and the same command sent again answers `+OK`;
 //! * a learner ended at each place of taking in a snapshot
 //!   (`install-*`), then promoted;
+//! * a node that joins and has a long log and no members yet: it takes no
+//!   snapshot before it has them;
 //! * a node that was down during two changes, which it gets from the log
 //!   or from a snapshot;
 //! * a node that is removed stays until every one of its shards has
@@ -1523,6 +1525,72 @@ fn a_learner_that_ends_while_it_takes_a_snapshot_in_is_promoted_after_its_next_s
         cluster.stopped_as_removed(node);
     }
     cluster.check("a", WRITES);
+}
+
+/// A node that joins gets a log that is many times as long as a snapshot
+/// needs before the entry that adds it, and takes a while to execute it.
+/// Until it gets there it has no members. It is not due for a snapshot
+/// then, and answers `SAVE` with an error. Once it is there it snapshots
+/// by itself and cuts its log.
+#[test]
+fn a_node_that_joins_takes_no_snapshot_before_it_has_members() {
+    const BATCHES: usize = 400;
+    let mut cluster = Cluster::new("joins-long", 4);
+    // The others keep the log: the node gets entries, not a snapshot.
+    cluster.snapshot_bytes = "1073741824";
+    if ![1, 2, 3]
+        .iter()
+        .all(|node| cluster.start(*node, Start::New))
+    {
+        return;
+    }
+    // Many small writes: a log that takes longer to execute than to send.
+    let value = "v".repeat(64);
+    let mut batch = Vec::new();
+    for at in 0..500 {
+        let key = format!("small:{at}");
+        batch.extend(request(&[b"SET", key.as_bytes(), value.as_bytes()]));
+    }
+    let mut client = Client::new(cluster.addr(cluster.leader())).unwrap();
+    for _ in 0..BATCHES {
+        client.stream.write_all(&batch).unwrap();
+        for _ in 0..500 {
+            assert_eq!(client.reply().unwrap(), ok());
+        }
+    }
+    cluster.write("a", 40);
+    let add = ["MEMBER", "ADD", "4", &cluster.address(4)];
+    assert_eq!(cluster.member(&add), ok());
+
+    cluster.snapshot_bytes = "1048576";
+    assert!(cluster.start(4, Start::Join));
+    // `SAVE` is answered with `OK` while the node holds nothing.
+    let refused = "ERR the snapshot could not be written; see the server's error output";
+    let mut client = Client::new(cluster.addr(4)).unwrap();
+    let deadline = Instant::now() + SETTLE;
+    while client.try_call(&["SAVE"]).unwrap() != Reply::Error(refused.to_owned()) {
+        assert!(Instant::now() < deadline, "the node is sent nothing");
+        let list = cluster.list(4);
+        assert!(
+            list.members.is_empty(),
+            "the node has members already; the test needs a longer log: {list:?}"
+        );
+    }
+    let said = cluster.logged(4);
+    assert!(said.contains("no snapshot on request"), "{said}");
+
+    cluster.agree(&[1, 2, 3, 4], 1, &[1, 2, 3], &[4]);
+    eventually("the node does not cut its logs short", || {
+        let cut = cluster.info(4, "raft_compactions");
+        cut.parse::<u64>().unwrap() >= THREADS as u64
+    });
+    assert_eq!(cluster.info(4, "raft_loads_done"), "0");
+    eventually("the node does not save", || {
+        cluster.call(4, &["SAVE"]) == ok()
+    });
+    let said = cluster.logged(4);
+    assert!(!said.contains("cannot write a snapshot"), "{said}");
+    cluster.check("a", 40);
 }
 
 /// A node that was down during two changes gets them from the log; one

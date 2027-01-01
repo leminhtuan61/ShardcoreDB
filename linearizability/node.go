@@ -26,6 +26,8 @@ type Node interface {
 	// Kill ends the server at once (SIGKILL), with no chance to clean up.
 	Kill() error
 	// Pause stops the server from running (SIGSTOP) until Resume (SIGCONT).
+	// It returns when the signal is sent: the server can go on for a
+	// moment and answer.
 	Pause() error
 	Resume() error
 	// SetClock moves the node's wall clock to the given distance from the
