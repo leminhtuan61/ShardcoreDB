@@ -729,9 +729,6 @@ impl Operated {
     }
 }
 
-/// `true` if the voters of `members` that still have their disks, and
-/// have caught up since they first started (`ready`), are a majority of
-/// the voters.
 /// Whether a node that is up leads a shard, or asks for votes, in a term
 /// before the one that another has reached.
 pub(super) fn leads_an_earlier_term(world: &World<ShardNode>) -> bool {
@@ -744,6 +741,9 @@ pub(super) fn leads_an_earlier_term(world: &World<ShardNode>) -> bool {
     })
 }
 
+/// `true` if the voters of `members` that still have their disks, and
+/// have caught up since they first started (`ready`), are a majority of
+/// the voters.
 fn survives(members: &MemberTable, lost: &BTreeSet<u64>, ready: &BTreeSet<u64>) -> bool {
     let voters = members.voters();
     let well = |id: &&u64| !lost.contains(id) && ready.contains(id);

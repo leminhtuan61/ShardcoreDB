@@ -479,13 +479,24 @@ lost, with what was sent on the one before still on its way; any message can arr
 or twice, or never; and what a node writes is on its disk or not when it goes down. It
 checks in every state that there are no two clusters of which each could have answered a
 write while a majority kept its disks, and from every state that the founding ends once all
-nodes are up and nothing fails any more. Taking out any one rule of the protocol makes it
-fail (`every_step_is_needed`). Two nodes are part of `cargo test`; three are an ignored test,
+nodes are up and nothing fails any more. It fails without either of two steps (the ignored
+test `every_step_is_needed`): that a list is written down before anybody is founded with it,
+and that a node may go back to an older list when a founded node tells it to. The other rules
+have tests of single histories in the same file. Two nodes are part of `cargo test`; three are an ignored test,
 with the number of lost disks from the environment:
 
 ```sh
 FOUNDING_LOSSES=1 cargo test -p shardcoredb-replication --release -- --ignored --nocapture three_founders_found
 ```
+
+**Every order of two connections.** The walk above has one connection between two nodes at a
+time. Real nodes can have two, when both connect at once or one was started again. A test of
+its own (`crates/replication/src/shard/tests/members.rs`,
+`a_connection_that_stays_is_heard_in_every_order_of_events`) goes through every order in which
+the opening, the handshake, the messages and the closing of the two reach both nodes, with the
+code that frames them. As long as one connection stays, each node hears the other, and the two
+do not go on asking; and of a node that lost its disk and connects anew, the number it had
+before is never taken for the one it has now.
 
 **In the simulation**, where nodes with their files and connections found the cluster as the
 server does, and go on to elect leaders and serve clients
