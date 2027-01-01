@@ -1,15 +1,15 @@
-//! Hashes in an engine that evicts: they stay, whole, whatever goes around
+//! Hashes and sets in an engine that evicts: they stay, whole, whatever goes around
 //! them, and the engine finds the room there is next to them.
 
 use super::CollectionStore;
 use super::table::Limits;
-use super::tests::{Contents, SMALL, TINY, all, engine as engine_with};
+use super::tests::{Contents, Held, SMALL, TINY, all, engine as engine_with, members, more_runs};
 use crate::engine::{Config, Engine};
 use crate::snapshot;
 use crate::snapshot_tests::Rng;
 use crate::{
     CollectionError, Demand, EvictionPolicy, HashMapStore, Room, SetExpiry, SetOptions, SetOutcome,
-    ShardStore, SnapshotProgress, StoreError,
+    SetStore, ShardStore, SnapshotProgress, StoreError,
 };
 
 const POLICIES: [EvictionPolicy; 2] = [EvictionPolicy::AllKeysClock, EvictionPolicy::VolatileClock];
@@ -68,7 +68,10 @@ fn follow(engine: &mut Engine, model: &mut HashMapStore, now: u64, context: &str
         if engine.key_type(&key, now).is_some() {
             continue;
         }
-        assert!(value.is_ok(), "{context}: a hash was evicted");
+        assert!(
+            matches!(value, Held::String(_)),
+            "{context}: a collection was evicted"
+        );
         assert!(
             deadline.is_some() || engine.eviction_policy() == EvictionPolicy::AllKeysClock,
             "{context}: a key without a deadline was evicted"
@@ -81,10 +84,19 @@ fn follow(engine: &mut Engine, model: &mut HashMapStore, now: u64, context: &str
 fn assert_holds(engine: &mut Engine, expected: &Contents, now: u64, context: &str) {
     for (key, (value, _)) in expected {
         match value {
-            Ok(value) => {
+            Held::String(value) => {
                 assert_eq!(engine.peek(key, now), Some(&value[..]), "{context}");
             }
-            Err(fields) => assert_eq!(all(engine, key, now).as_ref(), Ok(fields), "{context}"),
+            Held::Hash(fields) => {
+                assert_eq!(all(engine, key, now).as_ref(), Ok(fields), "{context}");
+            }
+            Held::Set(expected) => {
+                assert_eq!(
+                    members(engine, key, now).as_ref(),
+                    Ok(expected),
+                    "{context}"
+                );
+            }
         }
     }
     assert_eq!(engine.len(), expected.len(), "{context}");
@@ -95,6 +107,7 @@ struct Seen {
     evicted: u64,
     refused: usize,
     split: usize,
+    split_sets: usize,
     large: usize,
     snapshots: usize,
 }
@@ -164,6 +177,27 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
                 }
                 seen.split += usize::from(engine.split_hash_id(&hash, now).is_some());
             }
+            14 if rng.one_in(2) => {
+                let set = format!("set:{}", rng.below(4)).into_bytes();
+                let names: Vec<Vec<u8>> = (0..1 + rng.below(30))
+                    .map(|_| format!("member:{}", rng.below(90)).into_bytes())
+                    .collect();
+                let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+                if rng.one_in(3) {
+                    let expected = model.set_remove(&set, &names, now);
+                    assert_eq!(engine.set_remove(&set, &names, now), expected, "{context}");
+                } else {
+                    let (answer, _) =
+                        write(&mut engine, now, |engine| engine.set_add(&set, &names, now));
+                    follow(&mut engine, &mut model, now, &context);
+                    if answer == Err(StoreError::OutOfMemory.into()) {
+                        seen.refused += 1;
+                    } else {
+                        assert_eq!(answer, model.set_add(&set, &names, now), "{context}");
+                    }
+                    seen.split_sets += usize::from(engine.split_hash_id(&set, now).is_some());
+                }
+            }
             14 => {
                 let fields: Vec<Vec<u8>> = (0..1 + rng.below(20))
                     .map(|_| format!("f{}", rng.below(60)).into_bytes())
@@ -231,7 +265,7 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
                 assert!(engine.key_type(key, now).is_some(), "{context}");
             }
             for (key, (value, _)) in &expected {
-                if let Err(fields) = value {
+                if let Held::Hash(fields) = value {
                     assert_eq!(all(&mut engine, key, now).as_ref(), Ok(fields), "{context}");
                 }
             }
@@ -241,16 +275,19 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
 }
 
 #[test]
-fn hashes_stay_whole_while_strings_are_evicted() {
+fn collections_stay_whole_while_strings_are_evicted() {
     for policy in POLICIES {
         let mut seen = Seen::default();
-        for seed in 0..if cfg!(miri) { 1 } else { 16 } {
+        for seed in 0..if cfg!(miri) { 1 } else { 16 * more_runs() } {
             run(seed, policy, &mut seen);
         }
         println!("{policy:?}: {seen:?}");
         if !cfg!(miri) {
             assert!(seen.evicted > 1_000, "{seen:?}");
-            assert!(seen.refused > 10 && seen.split > 500, "{seen:?}");
+            assert!(
+                seen.refused > 10 && seen.split > 500 && seen.split_sets > 200,
+                "{seen:?}"
+            );
             assert!(seen.large > 100 && seen.snapshots > 20, "{seen:?}");
         }
     }

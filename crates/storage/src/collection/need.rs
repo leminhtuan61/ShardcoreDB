@@ -1,13 +1,13 @@
-//! How much of the memory limit a write to a hash can take, asked before the
-//! write runs: for a caller that accepts several writes at once and must be
+//! How much of the memory limit a write to a hash or a set can take, asked
+//! before the write runs: for a caller that accepts several writes at once and must be
 //! able to carry all of them out.
 
 use super::element;
 use super::hash::{PAIRS_PER_CHUNK, chunk_item, totals_of};
-use super::split_id;
 use super::table::{CHUNK_KEY_LEN, Totals, chunk_of, partner};
+use super::{Kind, split_id};
 use crate::engine::Engine;
-use crate::item::{Item, MAX_HEADER, Tag, item_size};
+use crate::item::{Item, MAX_HEADER, item_size};
 
 /// The most an item of a chunk takes beyond its elements.
 const CHUNK_OVERHEAD: usize = MAX_HEADER + CHUNK_KEY_LEN;
@@ -44,11 +44,35 @@ impl Engine {
     /// follows others to the same key which have been accepted and have not
     /// run yet, the needs of those have to be added to its own.
     pub fn hash_set_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
+        let sizes = pairs
+            .iter()
+            .map(|(field, value)| {
+                (
+                    *field,
+                    encoded_bound(field.len()) + encoded_bound(value.len()),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.need(Kind::Hash, key, &sizes, now_ms)
+    }
+
+    /// [`hash_set_need`](Self::hash_set_need) for a
+    /// [`set_add`](super::SetStore::set_add) of these members.
+    pub fn set_add_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        let sizes = members
+            .iter()
+            .map(|member| (*member, encoded_bound(member.len())))
+            .collect::<Vec<_>>();
+        self.need(Kind::Set, key, &sizes, now_ms)
+    }
+
+    /// The need of writing `entries`: what each is found by, and the most
+    /// bytes it takes.
+    fn need(&self, kind: Kind, key: &[u8], entries: &[(&[u8], usize)], now_ms: u64) -> usize {
         let limits = self.collections.limits;
         let mut added = 0;
         let mut upper = Totals::default();
-        for (field, value) in pairs {
-            let size = encoded_bound(field.len()) + encoded_bound(value.len());
+        for &(_, size) in entries {
             added += size;
             upper += Totals {
                 entries: 1,
@@ -58,13 +82,13 @@ impl Engine {
         }
         let item = self.live_item(key, now_ms);
         let size = match &item {
-            _ if pairs.is_empty() => 0,
-            None => self.need_packed(key, None, added, upper),
-            Some(item) if item.tag() == Tag::HASH => {
-                self.need_packed(key, Some(item), added, upper)
+            _ if entries.is_empty() => 0,
+            None => self.need_packed(key, kind, None, added, upper),
+            Some(item) if item.tag() == kind.packed() => {
+                self.need_packed(key, kind, Some(item), added, upper)
             }
-            Some(item) if item.tag() == Tag::SPLIT_HASH => {
-                self.need_split(split_id(item), pairs, added, upper)
+            Some(item) if item.tag() == kind.split() => {
+                self.need_split(split_id(item), entries, added, upper)
             }
             // The write is refused for the type.
             Some(_) => 0,
@@ -75,6 +99,7 @@ impl Engine {
     fn need_packed(
         &self,
         key: &[u8],
+        kind: Kind,
         item: Option<&Item<'_>>,
         added: usize,
         mut upper: Totals,
@@ -84,7 +109,7 @@ impl Engine {
         if let Some(item) = item {
             let used = element::used(item.value());
             elements += used.len();
-            upper += totals_of(&self.collections, used);
+            upper += totals_of(&self.collections, used, kind);
             has_deadline = item.deadline_ms().is_some();
         }
         // If the hash is split, the item of the key holds a number of four
@@ -101,7 +126,7 @@ impl Engine {
     fn need_split(
         &self,
         id: u32,
-        pairs: &[(&[u8], &[u8])],
+        entries: &[(&[u8], usize)],
         added: usize,
         mut upper: Totals,
     ) -> usize {
@@ -112,7 +137,7 @@ impl Engine {
 
         // The chunks the fields belong to are written with what is added.
         let mut field = Vec::new();
-        let touched = distinct(pairs.iter().map(|(name, _)| {
+        let touched = distinct(entries.iter().map(|(name, _)| {
             field.clear();
             element::encode(&mut field, name);
             chunk_of(self.collections.hash_field(&field), chunks)
@@ -137,7 +162,7 @@ impl Engine {
 
         // Before many pairs are written the chunks are divided, and the
         // write cannot go on without room for the two halves.
-        let halves = if pairs.len() > PAIRS_PER_CHUNK * chunks {
+        let halves = if entries.len() > PAIRS_PER_CHUNK * chunks {
             divided.iter().map(|&at| size_of(at)).max().unwrap_or(0) + 2 * CHUNK_OVERHEAD
         } else {
             0
@@ -145,7 +170,7 @@ impl Engine {
 
         touched.iter().map(|&at| size_of(at)).sum::<usize>()
             + added
-            + pairs.len().min(chunks + more) * CHUNK_OVERHEAD
+            + entries.len().min(chunks + more) * CHUNK_OVERHEAD
             + more * (CHUNK_OVERHEAD + UNUSED)
             + unused
             + halves
