@@ -240,6 +240,7 @@ the open segments that has not been written yet, and the spare segments.
 | `log_cleaner_copied_items`, `log_cleaner_copied_bytes` | Live items the cleaner has copied out of those segments, and their bytes: what cleaning has cost. Divided by `log_cleaner_segments` it is the live part of an average cleaned segment |
 | `log_cleaner_expired_keys` | Expired keys the cleaner came across and removed instead of copying |
 | `client_output_buffer_limit_disconnections` | Connections closed because their pending replies exceeded `--output-buffer-hard-limit` |
+| `lost_socket_wakeups` | Times a socket had input (or, for a listening socket, a connection) that the kernel had not announced, and the server found it by looking. 0 on a kernel without [the fault](limitations.md#current-limitations-of-the-code-on-main) |
 
 `# Persistence` is described in [Snapshots](snapshots.md).
 

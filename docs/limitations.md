@@ -255,6 +255,17 @@ of the code on `main`, then those of a [replicated cluster](#replication).
 - If the kernel cannot allocate io_uring queues of the preferred size, the server starts with
   smaller ones and prints a warning. This changes batching, so use `--exact-queue-size` for
   measurements.
+- **Most kernels can lose the wake-up of a receive**, and the input then waits for about
+  100 ms until the server finds it by itself
+  ([how](architecture.md#input-that-the-kernel-does-not-announce)). It takes a client that
+  sends 128 or more small segments while the thread is busy or waits for a processor, and
+  the last of them within a fraction of a microsecond. `lost_socket_wakeups` in `INFO`
+  counts it. The fault is in `io_uring/poll.c`, and commit 937d38dcacd6 of Linux, "io_uring/poll:
+  avoid retry wakeup loss when dropping ownership", repairs it. According to the sources of
+  these versions, 6.0.11 to 6.0.19 have the fault, and so do 6.1 before 6.1.191, 6.6 before
+  6.6.161, 6.12 before 6.12.115, 6.18 before 6.18.60, 7.0, 7.1, 7.2 before 7.2.14 and 7.3;
+  7.3.1 and 7.4-rc1 have the repair. It was seen to happen on 6.4.0, 6.4.16 and 7.0.0. A
+  distribution can have repaired a kernel without changing its version.
 - At most 256 threads. The rings between the threads grow with the square of their number
   (see [Number of threads](configuration.md#number-of-threads)), and more threads than
   cores share cores.
@@ -283,6 +294,11 @@ account, with what was run, is in
 - **A write can stay without an answer.** A leader that loses the majority while a write
   waits in its log does not answer it and closes the connection, about two election
   timeouts later at most. Such a write may still take effect later.
+- **A disk that is too slow leaves the cluster without a leader.** A vote is answered only
+  when it is synced, so while a sync takes about as long as the election timeout (one second
+  by default) no election succeeds, and no writes are taken. Answered writes are not lost,
+  and leaders come back once the disk is faster; a longer timeout helps
+  ([measurements](replication.md#the-election-timeout-and-the-disk)).
 - **Commands with keys on several shards are not atomic** (`--multi-key` is `split`, and
   `atomic` is refused), `MSETNX` on keys of several shards is refused with a `CROSSSLOT`
   error, and after
