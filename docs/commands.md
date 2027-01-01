@@ -183,7 +183,7 @@ on keys; the others refuse them.
 | `MULTI`, `EXEC`, `DISCARD`, `WATCH` | There are no transactions: `WATCH` is refused, `MULTI` is answered `+OK`, every command after it is refused, and `EXEC` is answered with `EXECABORT`. Nothing was done | The same |
 | `DBSIZE` | A read of every shard, after the writes before it | Refused like a command on a key |
 | `INFO` (sections `memory`, `persistence`, `stats`, `keyspace`), `DEBUG KEYS` | After the writes before them | Answered from what the node holds: diagnostics, not a read of the cluster |
-| `INFO` (sections `server`, `clients`, `replication`), `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `DEBUG CONNECTIONS`, `COMMAND`, `CLIENT` | Answered at once | Answered at once |
+| `INFO` (sections `server`, `clients`, `replication`), `HELLO`, `PING`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `DEBUG CONNECTIONS`, `COMMAND`, `CLIENT` | Answered at once | Answered at once |
 | `BGSAVE`, `SAVE` | A snapshot of every shard of that node | The same |
 | `MEMBER LIST` | The members of the cluster as the node has them | The same |
 | `MEMBER ADD`, `MEMBER PROMOTE`, `MEMBER REMOVE` | Change the members, one node at a time; see [Changing the members](replication.md#changing-the-members) | `-READONLY Node N leads the cluster; nothing was done, send the command there` |

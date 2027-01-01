@@ -10,6 +10,8 @@
 //! `bench/run.sh` runs it for the test `hotkey`; `bench/README.md` says how
 //! the groups of requests are told apart.
 
+// Only the client uses it, which needs Linux. Its tests run everywhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod plan;
 
 #[cfg(target_os = "linux")]

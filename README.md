@@ -9,14 +9,16 @@ per core, io_uring underneath. It speaks a subset of the Redis protocol
 (RESP2), so `redis-cli` and existing Redis clients can talk to it.
 
 ```sh
-cargo run --release -p shardcoredb -- --port 6379 &
+cargo build --release -p shardcoredb
+./target/release/shardcoredb --port 6379 &
 redis-cli -p 6379 SET greeting hello
 redis-cli -p 6379 GET greeting
 ```
 
-**Early development — not ready for production.** There is no released
-version, and what it does not do is listed under
-[Limitations](#limitations).
+**Early development — not ready for production.** Version 0.1.0 is the
+first release. What it does not do is listed under
+[Limitations](#limitations), and what is in it in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## What ShardcoreDB is
 
@@ -24,9 +26,11 @@ One server process, built around three decisions:
 
 - **One thread per core, nothing shared.** Every thread is pinned to a
   core and has its own io_uring event loop, its own listening socket
-  and exactly one shard of the keys. The data path has no locks and no
-  atomics; a request for a key on another shard travels there as a
-  batched message over a lock-free ring.
+  and exactly one shard of the keys. No thread takes a lock to read or
+  write a key; a request for a key on another shard travels there as a
+  batched message over a lock-free ring. A command on keys of several
+  shards, and a transaction, holds its keys by messages between the
+  threads until every shard has carried it out.
 - **A storage engine of its own.** Each shard keeps its items in an
   append-only log, packed one after the other without size classes,
   and an incremental cleaner gives the memory of deleted and expired
@@ -36,43 +40,60 @@ One server process, built around three decisions:
   pay for the deadline field.
 - **Snapshots without `fork`.** Each thread writes its own shard to
   disk through io_uring while it keeps serving commands. The extra
-  memory is a few buffers, not a copy of the data.
+  memory is a few buffers and the old values of keys that are written
+  meanwhile, up to a limit, not a copy of the data.
 
-## Where it stands
+## What is in version 0.1.0
 
-There is no released version; interfaces, the on-disk format and the
-command set can all change. What runs today is a multi-threaded server
-that answers the string, expiry and counter commands listed under
-[Compatibility](#compatibility): requests can be pipelined and replies
-come back in request order, `MGET`, `MSET`, multi-key `DEL` and
-multi-key `EXISTS` are split across shards with one message per shard
-and gathered into one reply (keys with one hash tag share a shard), expired
-keys are removed on access and by an incremental sweep on each thread,
-and a client that stops reading is paused and, at a hard limit,
-closed. With a snapshot
-directory the data set can be saved on request (`BGSAVE`, `SAVE`) and
-is loaded again at startup; without one the data lives in memory only
-and is lost when the server stops. Replies, error messages and corner
-cases follow Redis, and a differential test compares them reply by
-reply against a pinned Redis in CI. The repository also carries a
-[benchmark harness](bench/README.md) that measures Redis-compatible
-servers under identical conditions. Behind a cargo feature that is off
-by default, three servers can run as a
-[replicated cluster](docs/replication.md); it is there to be tested and
-measured. Not there yet: automatic snapshots, a configuration file,
-graceful shutdown, and every command not listed. The status of each
-component is in
-[docs/roadmap.md](docs/roadmap.md).
+- **Data types**: strings, counters, hashes, lists, sets and sorted
+  sets, with the commands listed under [Compatibility](#compatibility),
+  and time limits on keys. Expired keys are removed on access and by an
+  incremental sweep on each thread.
+- **Atomic commands across shards.** `MGET`, `MSET`, `MSETNX`, `DEL` and
+  `EXISTS` on keys of several shards take effect as one step for every
+  other client. `--multi-key split` gives that up for less work per
+  command: each shard then does its part on its own.
+- **Transactions**: `MULTI`, `EXEC`, `DISCARD`, `WATCH` and `UNWATCH`, on
+  keys of any shards.
+- **Copies of hot keys** (`--hot-keys`, on by default): with more than one
+  thread, a key that is read far more than the others, with a value of up
+  to 4096 bytes, is copied to every thread, which then answers `GET` of it
+  without asking the owner. Replication turns them off.
+- **A memory limit** (`--max-memory`), and eviction of strings that have
+  not been used lately (`--max-memory-policy`).
+- **Snapshots** on request (`BGSAVE`, `SAVE`), loaded again at startup.
+  Without a snapshot directory the data lives in memory only and is lost
+  when the server stops.
+- **[Replication](#replication)** over three nodes or more, by Raft for
+  every shard, behind a cargo feature that is off by default. It is for
+  strings, counters and time limits only.
+
+Requests can be pipelined and replies come back in request order. A
+client that stops reading is paused and, at a hard limit, closed.
+Replies, error messages and corner cases follow Redis, and a
+differential test compares them reply by reply against a pinned Redis in
+CI.
+
+**Data types other than strings, transactions, eviction and atomic
+commands across shards are not available with replication**
+(`--peers`). A replicated node refuses the first three, and carries out a
+command on keys of several shards shard by shard.
+
+Not there: automatic snapshots, a configuration file, graceful shutdown,
+authentication, TLS, and every command not listed. Interfaces, the
+on-disk format and the command set can still change between versions. The
+status of each component is in [docs/roadmap.md](docs/roadmap.md).
 
 ## Is it a fit?
 
 | You need | Today |
 |---|---|
-| A cache or scratch store for string values with time limits, on Linux | Yes: `GET`, `SET` with `NX` / `XX` and expiry options, `MGET`, `DEL`, `EXISTS`, the `EXPIRE` family |
+| A cache with time limits, on Linux | Yes: strings, hashes, lists, sets and sorted sets with the `EXPIRE` family, a memory limit, and eviction of strings. Hashes, lists, sets and sorted sets are never evicted |
 | Idempotency keys or fixed-window rate limits | Yes: `SET ... NX PX`, and `INCR` with `PEXPIRE ... NX` ([patterns](docs/commands.md#usage-patterns)) |
-| Short locks | Partly: `SET ... NX PX` and `DEL` work; releasing a lock only if the token still matches needs a compare-and-delete command, which does not exist yet |
-| Hashes, lists, sets, sorted sets, streams, transactions or scripting | No: strings only |
-| Data that survives a crash | No: data is durable only up to the last snapshot, and snapshots are taken only on request. A [replicated cluster](docs/replication.md) of three nodes keeps every answered write through the loss of one node, but it is experimental: run on one machine only, never tested against power loss. Do not use ShardcoreDB as a system of record |
+| Short locks | Partly: `SET ... NX PX` and `DEL` work; releasing a lock only if the token still matches needs `WATCH`, `GET` and a `DEL` in `MULTI` / `EXEC`, since there is no compare-and-delete command and no scripting |
+| Several keys changed together | Yes on one server: `MSET`, `MSETNX`, `DEL` and `MULTI` / `EXEC` with `WATCH`, on keys of any shards. No on a replicated cluster |
+| Streams, pub/sub, scripting, blocking commands | No: none of them exists |
+| Data that survives a crash | No: data is durable only up to the last snapshot, and snapshots are taken only on request. A [replicated cluster](#replication) of three nodes keeps every answered write through the loss of one node, but its nodes have only run together on one machine, and it was never tested against power loss. Do not use ShardcoreDB as a system of record |
 | Authentication, TLS, or a server on an untrusted network | No: neither exists. The server listens on `127.0.0.1` by default |
 | To run it on macOS or a kernel older than 6.0 | Only inside the [development container](docker/dev/README.md) |
 
@@ -116,21 +137,8 @@ number of shards; `--no-pin` leaves them unpinned. `SIGINT` or
 
 Configuration is command-line flags only. `shardcoredb --help` prints
 them, and [docs/configuration.md](docs/configuration.md) explains each
-one, including the output buffer limits per connection. With
-`--peers` the server is a node of a replicated cluster: every shard is
-kept in a write-ahead log that is replicated to the other nodes, a
-write is answered once a majority of the nodes has its log entry, one
-node serves clients at a time, each shard snapshots on its own to cut
-its log short, and a restart restores the shards from their snapshots
-and logs. A node that is too far behind for the logs of the others is
-sent a snapshot. Nodes are added, given a vote and removed one at a
-time with the `MEMBER` commands. With `--peers` naming the server alone
-it is a cluster of one. The default build does not include the replication crate
-(`--features replication` adds it). How to start three nodes, how to
-change them, what a client has to do to follow the leader, what the
-cluster guarantees and
-what has not been verified are in
-[docs/replication.md](docs/replication.md).
+one, including the memory limit, eviction and the output buffer limits
+per connection.
 
 ### Snapshots
 
@@ -161,14 +169,90 @@ DEL lock:{resource}
 Each pattern, with its replies and what it still lacks, is spelled out
 in [docs/commands.md](docs/commands.md#usage-patterns).
 
+## Replication
+
+Started with `--peers`, a server is one node of a cluster. Every shard
+has a write-ahead log of its own, which is replicated to the other nodes
+by Raft, and a write is answered once a majority of the nodes has it in
+the log.
+
+- **An answered write is not lost when one of three nodes is**, and the
+  commands on one key are linearizable, reads included. This holds with
+  `--wal-sync always` (the default), and as long as every node comes back
+  with its data directory and no disk loses what was synced to it.
+- **When the leader stops, the others elect a new one.** On one laptop
+  writes were accepted again 0.9 to 1.5 s after the leader had gone, with
+  the default timing (2026-12-30, `main` at `e626112`,
+  [docs/benchmarks.md](docs/benchmarks.md#failover)).
+- **A node that was down catches up** from the logs of the others, or from
+  a snapshot of each shard if the logs no longer reach back far enough.
+- **Nodes are added, given a vote and removed** one at a time with the
+  `MEMBER` commands, while the cluster serves.
+
+The default build does not contain it; the cargo feature `replication`
+adds it, and its build needs a C++ compiler and `make`. Three nodes on
+one machine:
+
+```sh
+cargo build --release -p shardcoredb --features replication
+mkdir -p data
+PEERS=1=127.0.0.1:7000,2=127.0.0.1:7010,3=127.0.0.1:7020
+for n in 1 2 3; do
+  ./target/release/shardcoredb --port 638$n --threads 2 --node-id $n \
+    --cluster-id 7 --data-dir data/n$n --peers $PEERS --cluster-state new &
+done
+redis-cli -p 6381 info replication   # after a few seconds: leader_node_id
+```
+
+`--cluster-state new` is for the first start of a new cluster only;
+leave it out at every later one.
+
+What it does not do:
+
+- **Strings, counters and time limits only.** Hashes, lists, sets, sorted
+  sets and `TYPE` are refused on a replicated node.
+- **No transactions, no eviction, and no atomic commands across
+  shards**: `MGET`, `MSET`, `DEL` and `EXISTS` are carried out shard by
+  shard.
+- **One node serves all clients**, reads included, so more nodes do not
+  give more throughput. The others answer `-READONLY` with the id of the
+  leader, not its address; ordinary client libraries do not follow that
+  by themselves.
+- **A write can stay without an answer**: if the leader loses the
+  majority while the write is in its log, the connection is closed, and
+  the write may still take effect.
+- **A disk that is too slow leaves the cluster without a leader**: while a
+  sync takes about as long as the election timeout (one second by
+  default), no writes are taken. Answered writes are not lost
+  ([measurements](docs/replication.md#the-election-timeout-and-the-disk)).
+- **No authentication and no encryption between nodes.**
+- **Tested on one machine at a time**, with the nodes reaching each other
+  over loopback: on x86-64 by the jobs of the pull requests that change
+  the server, with short runs, and on one arm64 laptop, where the long ones ran. The longest are
+  two of three hours under a light load (2.0 and 1.5 million commands),
+  one of them with 77 faults: no acknowledged write was lost and memory
+  levelled off.
+- **Not verified**: nodes on more than one machine, real disks and power
+  loss, runs of more than three hours, and hours under a high load.
+
+How to operate a cluster, what a client has to do, the guarantees and
+all limits are in [docs/replication.md](docs/replication.md). What
+replication costs in throughput, as ratios on one laptop, is in
+[docs/benchmarks.md](docs/benchmarks.md#three-replicated-nodes-2026-12-30).
+
 ## Performance
 
-On 2 server cores without pipelining, in a Linux VM on one laptop,
-ShardcoreDB serves about 2.3 times the `GET` and `SET` requests of
-Valkey 9.2.2 (2.27 and 2.30, lower bounds for ShardcoreDB, as the load
-generator was the limit), and 1,000,000 keys with 32-byte values take
-about 30% less memory there (24% when they were loaded at pipeline
-16).
+<!-- Figures from bench/release.py, part `headline`: this paragraph. -->
+On 2 server cores ShardcoreDB serves about 2.3 times the `GET` and `SET`
+requests of Valkey 9.2.2 (2.27 and 2.30). The conditions: 150
+connections without pipelining, 32-byte values, both servers in a Linux
+VM on one laptop (Apple M1 Pro), and the load generator in the same VM on
+the 6 virtual CPUs the server does not have. The load generator is the
+side that limits ShardcoreDB here, so its figures are lower bounds; it
+does not limit Valkey. 1,000,000 keys with 32-byte values take
+about 30% less memory there (24% when they were loaded at pipeline 16).
+Measured on 2026-12-30, on `main` at `77b89fe`.
+
 Across 1, 2 and 4 cores and pipeline depths 1 and 16 the `get` and
 `set` ratios run from 1.09 to 2.30, the memory saving shrinks from 34%
 on 1 core to 19 to 22% on 4, and in some cells ShardcoreDB is behind:
@@ -187,8 +271,9 @@ the Docker Desktop Linux VM on an Apple M1 Pro laptop (8 vCPUs).
 the same VM, on the vCPUs the server does not have, and the figures
 say nothing about more than 4 cores or about real Linux hardware.**
 ShardcoreDB is `main` at `77b89fe`, default build (the `replication`
-feature off); `main` has moved since, and the later `main` has not
-been measured against Valkey.
+feature off). **Version 0.1.0 has not been measured against Valkey**:
+it has more data types, transactions and atomic commands across shards,
+all of which came after these runs.
 
 Valkey runs as one process with `io-threads` 1, 2 and 3 on 1, 2 and 4
 cores, the values that were fastest in a screening run on 2026-12-23;
@@ -204,6 +289,7 @@ every one of its runs is above every run of the other and the ratio
 differs from 1 by more than the spread of the runs; everything else is
 overlap.
 
+<!-- Figures from bench/release.py, part `headline`: this table. -->
 Pipeline 1, ops/s:
 
 | cores | test | `shardcoredb` | `valkey` | `shardcoredb` / `valkey` |
@@ -276,8 +362,9 @@ Read these numbers with their limits:
   memory its threads hold outside the store; what it is has not been
   measured. After `overwrite-random` (2026-12-23), 193 to 213 MB
   against 218 to 287 MB.
-- **It is not a like-for-like product comparison.** ShardcoreDB
-  implements strings, expiry and counters only.
+- **It is not a like-for-like product comparison.** The build that was
+  measured had strings, expiry and counters only, and ShardcoreDB has
+  fewer commands than Valkey.
 
 Latency, CPU, memory, the same tests against the build before four
 performance changes, the full method and the
@@ -300,7 +387,10 @@ about 3% at pipeline 16, on the same laptop
 
 ### Where ShardcoreDB loses, 2026-12-30
 
-From the same runs; the base build is `main` at `83d3e5b`, before the
+From the same runs. Commands on several keys were not atomic across
+shards then, which is `--multi-key split` today; the default,
+`--multi-key atomic`, does more work and was not measured. The base
+build is `main` at `83d3e5b`, before the
 four performance changes that `77b89fe` contains.
 
 - **`MGET` of 16 keys is behind Valkey in three of six cells**: 0.93
@@ -433,6 +523,7 @@ ShardcoreDB's memory per key grew with the number of threads, from
 about 82 bytes on 1 core to 96 to 101 on 4, while Valkey's stayed at
 124 to 125: see [Local results](#local-results-2026-12-30).
 
+<!-- Figures from bench/release.py, part `headline`, cells `memory-run*`: this table. -->
 Memory per key at 1,000,000 keys: bytes of RSS per key (RSS after the
 load minus RSS when empty, divided by the number of keys), and memory
 efficiency (key and value bytes / memory):
@@ -473,8 +564,8 @@ Read these numbers with their limits:
 - **The values are random bytes.** With values of one repeated byte
   Dragonfly stores large values in less than their size, which changes
   the ranking for large values.
-- **It is not a like-for-like product comparison.** ShardcoreDB
-  implements strings, expiry and counters only; Valkey and Dragonfly
+- **It is not a like-for-like product comparison.** The build that was
+  measured had strings, expiry and counters only; Valkey and Dragonfly
   are complete products with more machinery per key.
 - **Valkey with `activedefrag` differed by 7% between its two repeats**
   in the mixed cell (91.6 and 98.0 MiB after the delete).
@@ -490,10 +581,21 @@ in request order. Anything not in this table is answered with an
 | Strings | `GET`, `MGET`, `SET` with `NX` `XX` `EX` `PX` `EXAT` `PXAT` `KEEPTTL`, `SETEX`, `PSETEX`, `MSET`, `MSETNX`, `DEL`, `EXISTS` |
 | Expiry | `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, each with `NX` `XX` `GT` `LT`; `TTL`, `PTTL`, `PERSIST` |
 | Counters | `INCR`, `INCRBY`, `DECR`, `DECRBY` |
+| Hashes ¹ | `HSET`, `HSETNX`, `HGET`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSTRLEN`, `HINCRBY` |
+| Lists ¹ | `LPUSH`, `RPUSH`, `LPOP` and `RPOP` with and without a count, `LRANGE`, `LLEN`, `LINDEX` |
+| Sets ¹ | `SADD`, `SREM`, `SISMEMBER`, `SCARD`, `SMEMBERS` |
+| Sorted sets ¹ | `ZADD` with `NX` `XX` `GT` `LT` `CH` `INCR`, `ZREM`, `ZSCORE`, `ZINCRBY`, `ZRANK` with `WITHSCORE`, `ZCARD`, `ZRANGE` by rank and `BYSCORE`, with `REV` `LIMIT` `WITHSCORES` |
+| Keys ¹ | `TYPE` |
+| Transactions ¹ | `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` |
 | Server | `PING`, `DBSIZE`, `INFO`, `BGSAVE`, `SAVE`, `LASTSAVE` |
 | Members of a replicated cluster | `MEMBER LIST`, `MEMBER ADD`, `MEMBER PROMOTE`, `MEMBER REMOVE`, on a node started with `--peers` (feature `replication`) |
 | Handshake | `HELLO` (RESP2 only), `COMMAND` and its subcommands as stubs, `CLIENT SETINFO`, `CLIENT SETNAME` |
-| Diagnostics | `DEBUG CORE`, `DEBUG SHARD key` |
+| Diagnostics | `DEBUG CORE`, `DEBUG SHARD key`, `DEBUG KEYS`, `DEBUG CONNECTIONS`, `DEBUG COPY key` |
+
+¹ Not on a node started with `--peers`.
+
+`MGET`, `MSET`, `MSETNX`, `DEL` and `EXISTS` are atomic on keys of any
+shards, except on such a node and with `--multi-key split`.
 
 The arguments of each command, the handshake stubs and the differences
 from Redis are in [docs/commands.md](docs/commands.md).
@@ -568,7 +670,7 @@ design questions.
 |---|---|
 | [`crates/shardcoredb`](crates/shardcoredb) | The server: io_uring event loop and command execution |
 | [`crates/resp`](crates/resp/README.md) | RESP2 request parser and reply encoder, with fuzz targets |
-| [`crates/storage`](crates/storage) | Per-shard storage interface and implementations |
+| [`crates/storage`](crates/storage) | Per-shard storage interface and implementations, and the data types |
 | [`crates/spsc`](crates/spsc) | Bounded single-producer/single-consumer ring that connects each pair of server threads |
 | [`crates/replication`](crates/replication) | Per-shard replication: the Raft member of a shard, its log format, the policy that keeps the leaders on one node, and a deterministic simulation. Used by the server only with the feature `replication` |
 | [`crates/loadgen`](crates/loadgen) | Load client of the benchmark harness for [latency with a hot key](bench/README.md#latency-with-a-hot-key). Not part of the server |
@@ -590,6 +692,7 @@ with the differential test against Redis.
 | Limitations, in full | [`docs/limitations.md`](docs/limitations.md) |
 | Benchmark results and how to read them | [`docs/benchmarks.md`](docs/benchmarks.md) |
 | Building, testing and the differential test | [`docs/testing.md`](docs/testing.md) |
+| What changed between versions | [`CHANGELOG.md`](CHANGELOG.md) |
 | Component status and roadmap | [`docs/roadmap.md`](docs/roadmap.md) |
 | Benchmark harness | [`bench/README.md`](bench/README.md) |
 | Development container | [`docker/dev/README.md`](docker/dev/README.md) |
@@ -603,16 +706,30 @@ them. The ones that matter most:
 - **Durability stops at the last snapshot.** Without `--snapshot-dir`
   nothing is written to disk. With it, writes made after the last
   snapshot are lost when the server stops: there is no automatic save
-  and no append-only log. Replication exists only behind a cargo
-  feature, with limits of its own
-  ([docs/replication.md](docs/replication.md)).
-- **Strings only, RESP2 only.** No other data types, no `MULTI` /
-  `EXEC`, no Lua scripting, no RESP3, no eviction, no cluster mode.
-- **Multi-key commands are not atomic across shards.** Another client
-  can see some keys of a `DEL` gone and others still present, and an
-  `MGET` can return values from different moments. They are atomic
-  within a shard, and keys with one hash tag share a shard. `MSETNX`
-  needs all its keys on one shard.
+  and no append-only log. Only a replicated node keeps a log.
+- **With replication there is less**: strings, counters and time limits
+  only, no transactions, no eviction, and commands on keys of several
+  shards are not atomic ([Replication](#replication)).
+- **RESP2 only, and a part of the commands.** No streams, pub/sub,
+  blocking commands or Lua scripting, no `SCAN` family, no time limits on
+  the fields of a hash, no cluster mode.
+- **Atomic commands across shards have a price**: a third message per
+  thread, and commands that write the same few keys run one at a time. A
+  thread that is held up also holds up writers on other threads. What a
+  snapshot can see of them is in
+  [docs/limitations.md](docs/limitations.md#current-limitations-of-the-code-on-main).
+- **Only strings are evicted.** A shard full of hashes, lists, sets and
+  sorted sets refuses writes under every policy.
+- **Hashes, lists, sets and sorted sets have not been measured**, neither
+  their speed nor their memory per element. By its design a sorted set
+  above 64 members or 1024 bytes holds every member twice and takes about
+  twice the memory of a hash with the same contents. A command on many
+  fields or members, such as `HGETALL` or a long `LRANGE`, runs in one
+  piece, and its thread serves nobody else meanwhile.
+- **Commands on collections are a part of those of Redis**: no changes in
+  the middle of a list, no ranges of a sorted set by member, no commands
+  on several sets or sorted sets, and no `ZREVRANGE`, `ZRANGEBYSCORE` and
+  the other older names for what `ZRANGE` does.
 - **A snapshot is not one instant across shards.** Each shard is saved
   exactly as it was when its thread started the snapshot, but the
   shards do not start at one common instant.
@@ -645,14 +762,14 @@ against Redis, is in [docs/testing.md](docs/testing.md).
 
 ## Roadmap and stability
 
-Nothing is stable yet: there is no released version, and interfaces,
-the snapshot format and the command set can all change. Designed for the
-first release but not started are, among others, automatic snapshots,
-a configuration file, graceful shutdown and merging of emptied index
-segments. Directions after that — cluster mode, eviction, more data
-types, transactions, RESP3, TLS and ACLs, tiering — are designs, not
-commitments, and none of them is started. Replication is started: it
-runs behind the `replication` feature, and has only run on one machine.
+Nothing is stable yet: interfaces, the snapshot format and the command
+set can change with every version, and a snapshot written by one version
+may not be read by another. Designed but not started are, among others,
+automatic snapshots, a configuration file, graceful shutdown and merging
+of emptied index segments. Other directions — cluster mode, RESP3, TLS
+and ACLs, tiering — are designs, not commitments, and none of them is
+started. The nodes of a replicated cluster have only run together on one
+machine.
 [docs/roadmap.md](docs/roadmap.md) has the status of every
 component and the design direction for each of these.
 
