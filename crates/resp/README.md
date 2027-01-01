@@ -12,7 +12,8 @@ cargo test -p shardcoredb-resp
 Unit tests cover every request form, pipelines, every split point of the input and malformed
 input. `tests/roundtrip.rs` holds the property tests: random commands are encoded, split at
 random points and parsed back, and arbitrary bytes must give the same outcome however they
-are split.
+are split. In all of these a request that is not complete is gone on with where the last read
+ended (`Parser::missing`) as well as parsed from its first byte, and both must agree.
 
 ## Fuzzing
 
@@ -20,7 +21,8 @@ The fuzz targets live in `fuzz/`, a separate workspace because `cargo-fuzz` need
 toolchain:
 
 - `parse`: arbitrary bytes; checks for panics, out-of-range results and outcomes that depend
-  on how the input was split into reads. `fuzz/seeds/parse/` holds a few starting inputs.
+  on how the input was split into reads, or on going on with an incomplete request instead
+  of starting again. `fuzz/seeds/parse/` holds a few starting inputs.
 - `roundtrip`: arbitrary commands, encoded, fragmented and parsed back.
 
 ```sh

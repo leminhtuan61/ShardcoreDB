@@ -82,6 +82,12 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   [cluster](configuration.md#a-cluster-of-nodes), does keep a write-ahead log and
   replicates it, and snapshots each shard on its own to cut the log short; it is there to
   be tested and measured.)
+- A command is executed whole, and its thread serves nobody else meanwhile, on any of its
+  connections or for other threads. For most commands that is microseconds, but one command
+  can be large: an `MSET` of 16 MiB with 400,000 short pairs takes the time of 400,000
+  writes, and a `SET` of 16 MiB that of copying the value. Receiving such a command does not
+  hold up the others for that long, since they are served between its parts; only the check
+  of its arguments when the last part has arrived goes through the whole command once.
 - `SAVE` does not block other clients, unlike in Redis: it only delays its own reply until
   the snapshot is complete.
 - A snapshot is not one instant across shards (see [Snapshots](snapshots.md#what-a-snapshot-contains)).
