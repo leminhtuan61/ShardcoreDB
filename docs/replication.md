@@ -5,7 +5,7 @@ the cluster guarantees and does not. The options are listed in
 [Server options](configuration.md#replication-options); this page is the guide.
 
 **Early development — not ready for production.** Replication is there to be tested and
-measured. It has only run on one machine, with every node a process on the same host; see
+measured. Its nodes have only run together on one machine, as processes of the same host; see
 [Limits and what has not been verified](#limits-and-what-has-not-been-verified).
 
 - [What it is](#what-it-is)
@@ -1494,8 +1494,12 @@ Not verified:
 - **Real disks.** Data directories were on the container's file system and on tmpfs. No
   figure says what a sync costs on a real disk: the
   [measurements of a cluster](benchmarks.md) had their data directories on tmpfs.
-- **x86-64, and nodes on more than one host.** Everything ran on one arm64 machine over
-  loopback, in one container. `--bind` with an address other than `127.0.0.1` for the peer
+- **Long runs on x86-64.** The jobs of the pull requests that change the server run on
+  x86-64: the server's tests with the feature, the suites against a single node, the client checks with three nodes, the
+  simulation, and four runs of 15 seconds of the linearizability test. The campaigns, the
+  long runs and the commands of this page ran on one arm64 machine, in one container.
+- **Nodes on more than one host.** Everything ran over loopback. `--bind` with an address
+  other than `127.0.0.1` for the peer
   ports, host names in `--peers`, real network delay and loss between nodes are untested.
 - **A cut network, for this page.** The runs here paused and ended processes. The
   [linearizability test](../linearizability/README.md) cuts the connections between three
@@ -1530,8 +1534,11 @@ Not verified:
   between hosts: two nodes sent a snapshot at once, a snapshot arriving while the node
   writes one of its own, and either end killed in the middle are tested on one machine
   over loopback (see [Testing](testing.md)).
-- **Runs of hours.** The longest run of one cluster is 30 minutes: three nodes under a
-  moderate load, with nodes killed, stopped, caught up by a snapshot and replaced, every
-  reply checked and the nodes compared as it went
-  ([Testing](testing.md#a-long-run-of-one-cluster)). The same run takes any length; hours
-  or days have not been run, and nothing says what they do to a cluster.
+- **More than three hours.** The longest runs of one cluster are two of three hours, of three
+  nodes with two threads each under a light load: one without faults (2.0 million commands),
+  and one (1.5 million) with 77 faults (nodes killed, stopped, caught up by a snapshot and
+  replaced). Every reply was checked and the nodes were compared as it went. No acknowledged
+  write was lost, and memory, open files and log files levelled off
+  ([Testing](testing.md#a-long-run-of-one-cluster), also for why both runs were counted as
+  failed then: for throughput and a line in a log, on a busy machine). Days, hours under a
+  high load, and a quiet machine have not been run.

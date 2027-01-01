@@ -25,6 +25,9 @@ the keys. It is in early development and not ready for production.
   (`--multi-key split`).
 - Transactions on keys of any shards: `MULTI`, `EXEC`, `DISCARD`,
   `WATCH`, `UNWATCH`.
+- Copies of hot keys (`--hot-keys`, on by default): a key that is read
+  far more than the others is copied to every thread, which then answers
+  `GET` of it itself. Off with replication.
 - A memory limit (`--max-memory`), and eviction of strings that have not
   been used lately (`--max-memory-policy allkeys-clock` or
   `volatile-clock`).
@@ -47,9 +50,11 @@ The commands and their options are in [docs/commands.md](docs/commands.md).
 - On a replicated node (`--peers`) there are strings, counters and time
   limits only: no hashes, lists, sets or sorted sets, no transactions, no
   eviction, and commands on keys of several shards are not atomic.
-- Replication has only run on one arm64 machine, with the nodes reaching
-  each other over loopback. Power loss, real disks, x86-64, nodes on
-  several hosts and runs of more than 30 minutes have not been tested.
+- The nodes of a replicated cluster have only run together on one machine
+  and reached each other over loopback: in short tests on x86-64 and
+  arm64, and for up to three hours under a light load on arm64. Power
+  loss, real disks, nodes on several hosts, longer runs and hours under a
+  high load have not been tested.
   One node serves all clients, and a client has to find the leader
   itself.
 - Hashes, lists, sets and sorted sets are never evicted, and next to

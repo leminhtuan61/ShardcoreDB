@@ -55,6 +55,10 @@ One server process, built around three decisions:
   command: each shard then does its part on its own.
 - **Transactions**: `MULTI`, `EXEC`, `DISCARD`, `WATCH` and `UNWATCH`, on
   keys of any shards.
+- **Copies of hot keys** (`--hot-keys`, on by default): with more than one
+  thread, a key that is read far more than the others, with a value of up
+  to 4096 bytes, is copied to every thread, which then answers `GET` of it
+  without asking the owner. Replication turns them off.
 - **A memory limit** (`--max-memory`), and eviction of strings that have
   not been used lately (`--max-memory-policy`).
 - **Snapshots** on request (`BGSAVE`, `SAVE`), loaded again at startup.
@@ -89,7 +93,7 @@ status of each component is in [docs/roadmap.md](docs/roadmap.md).
 | Short locks | Partly: `SET ... NX PX` and `DEL` work; releasing a lock only if the token still matches needs `WATCH`, `GET` and a `DEL` in `MULTI` / `EXEC`, since there is no compare-and-delete command and no scripting |
 | Several keys changed together | Yes on one server: `MSET`, `MSETNX`, `DEL` and `MULTI` / `EXEC` with `WATCH`, on keys of any shards. No on a replicated cluster |
 | Streams, pub/sub, scripting, blocking commands | No: none of them exists |
-| Data that survives a crash | No: data is durable only up to the last snapshot, and snapshots are taken only on request. A [replicated cluster](#replication) of three nodes keeps every answered write through the loss of one node, but it has only run on one machine and was never tested against power loss. Do not use ShardcoreDB as a system of record |
+| Data that survives a crash | No: data is durable only up to the last snapshot, and snapshots are taken only on request. A [replicated cluster](#replication) of three nodes keeps every answered write through the loss of one node, but its nodes have only run together on one machine, and it was never tested against power loss. Do not use ShardcoreDB as a system of record |
 | Authentication, TLS, or a server on an untrusted network | No: neither exists. The server listens on `127.0.0.1` by default |
 | To run it on macOS or a kernel older than 6.0 | Only inside the [development container](docker/dev/README.md) |
 
@@ -218,9 +222,14 @@ What it does not do:
   majority while the write is in its log, the connection is closed, and
   the write may still take effect.
 - **No authentication and no encryption between nodes.**
+- **Tested on one machine at a time**, with the nodes reaching each other
+  over loopback: on x86-64 by the jobs of the pull requests that change
+  the server, with short runs, and on one arm64 laptop, where the long ones ran. The longest are
+  two of three hours under a light load (2.0 and 1.5 million commands),
+  one of them with 77 faults: no acknowledged write was lost and memory
+  levelled off.
 - **Not verified**: nodes on more than one machine, real disks and power
-  loss, x86-64, and runs of more than 30 minutes. Every test ran on one
-  arm64 machine, with the nodes reaching each other over loopback.
+  loss, runs of more than three hours, and hours under a high load.
 
 How to operate a cluster, what a client has to do, the guarantees and
 all limits are in [docs/replication.md](docs/replication.md). What
@@ -755,7 +764,8 @@ may not be read by another. Designed but not started are, among others,
 automatic snapshots, a configuration file, graceful shutdown and merging
 of emptied index segments. Other directions — cluster mode, RESP3, TLS
 and ACLs, tiering — are designs, not commitments, and none of them is
-started. Replication has only run on one machine.
+started. The nodes of a replicated cluster have only run together on one
+machine.
 [docs/roadmap.md](docs/roadmap.md) has the status of every
 component and the design direction for each of these.
 
