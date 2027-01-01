@@ -1,18 +1,29 @@
 name: Replication
 
-# Extra checks for the replication crate, on top of the workspace-wide CI.
+# The server with the feature `replication`, which the workspace-wide CI does
+# not turn on, and extra checks for the replication crate.
 
 on:
   push:
     branches: [main]
     paths:
       - crates/replication/**
+      - crates/shardcoredb/**
+      - crates/resp/**
+      - crates/spsc/**
+      - crates/storage/**
+      - Makefile
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/replication.yml
   pull_request:
     paths:
       - crates/replication/**
+      - crates/shardcoredb/**
+      - crates/resp/**
+      - crates/spsc/**
+      - crates/storage/**
+      - Makefile
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/replication.yml
@@ -35,3 +46,79 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p shardcoredb-replication --release --locked -- --ignored --nocapture many_seeds
+
+  # What `make check-linux` runs with the feature, by the same targets of the
+  # Makefile. The jobs start the real server, which needs io_uring (Linux 6.0
+  # or later): they fail, rather than skip, if it turns out to be
+  # unavailable. The limits are those of the steps, since a job that runs out
+  # of time is cancelled and keeps nothing.
+  server-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      SHARDCOREDB_REQUIRE_IO_URING: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: uname -r && nproc
+      - name: Clippy and every test of the server, with the feature
+        timeout-minutes: 30
+        shell: bash
+        run: make check-feature TEST_FLAGS="--locked --no-fail-fast" 2>&1 | tee "$RUNNER_TEMP/output.txt"
+      - name: Keep the output of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-tests-output
+          path: ${{ runner.temp }}/output.txt
+
+  single-node:
+    # The suites of a server that stands alone, against a server that is the
+    # only node of its cluster.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SHARDCOREDB_REQUIRE_IO_URING: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: The suites of the server against a single replicated node
+        timeout-minutes: 20
+        shell: bash
+        run: make check-node TEST_FLAGS="--locked --no-fail-fast" 2>&1 | tee "$RUNNER_TEMP/output.txt"
+      - name: Keep the output of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: single-node-output
+          path: ${{ runner.temp }}/output.txt
+
+  clients:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: crates/shardcoredb/tests/clients/go-redis/go.mod
+          cache-dependency-path: crates/shardcoredb/tests/clients/go-redis/go.sum
+      - name: Install redis-cli
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends redis-tools
+      # A server that stands alone, a single replicated node, and three nodes
+      # whose leader is killed.
+      - name: redis-cli and go-redis
+        timeout-minutes: 20
+        shell: bash
+        run: make check-clients 2>&1 | tee "$RUNNER_TEMP/output.txt"
+      - name: Keep the output of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clients-output
+          path: ${{ runner.temp }}/output.txt

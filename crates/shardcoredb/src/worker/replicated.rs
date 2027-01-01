@@ -355,8 +355,9 @@
 //!   is left ([`Output::more`]) and the loop goes round again without
 //!   sleeping. A member that holds apply for a snapshot therefore stops
 //!   changing the store within 256 KiB of writes.
-//! * **A snapshot that arrives.** An iteration writes and loads one piece
-//!   of it, 64 KiB, however many have arrived; see the module `transfer`.
+//! * **A snapshot that arrives.** An iteration loads one piece of it,
+//!   64 KiB, however many have arrived, and a thread of its own writes the
+//!   file; see the module `transfer`.
 //! * **A snapshot that is sent.** A piece is read by the kernel while the
 //!   loop does other things, and an iteration copies one piece into its
 //!   frames.
@@ -501,9 +502,9 @@ const RETRY_BUSY: Duration = Duration::from_millis(20);
 /// the earliest.
 const RETRY_FAILED: Duration = Duration::from_secs(1);
 
-/// While a snapshot that arrived is made durable on another thread, or a
-/// step of one waits for the shard to let go of its store, the loop looks
-/// this often.
+/// While a snapshot that arrived is made durable on another thread, more of
+/// one waits for the disk than may, or a step of one waits for the shard to
+/// let go of its store, the loop looks this often.
 const TRANSFER_POLL: Duration = Duration::from_millis(1);
 
 /// The members that the thread is not connected to are looked for every

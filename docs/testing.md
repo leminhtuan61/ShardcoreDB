@@ -25,7 +25,10 @@ also run against a server that splits commands on keys of several shards
 among them and need Linux. With the feature, the suites that start the server (`server`,
 `multicore`, `backpressure`, `hotkeys`, `turns`) then run a third time against a single replicated
 node (`SHARDCOREDB_TEST_REPLICATED=1`; see `crates/shardcoredb/tests/common/process.rs`),
-and `make check-linux` runs the redis-cli and go-redis checks against one as well.
+and `make check-linux` runs the redis-cli and go-redis checks against one as well. These
+parts are the targets `check-feature`, `check-node` and `check-clients` of the Makefile, and
+the workflow `Replication` runs each as a job of its own. The run with commands
+split between shards is the target `check-split`, and a job of the workflow `Server`.
 `crates/shardcoredb/tests/replicated_node.rs` holds the tests of what such a node promises
 across a restart: acknowledged writes survive `SIGKILL` under load, a log cut at any byte of
 its last record loses that record only, a log damaged in a part that had been synced is
@@ -61,7 +64,14 @@ write that was answered is read afterwards from the node that was sent it; a nod
 stopped (`SIGSTOP`) just after it began a snapshot of its own and is sent one when it goes
 on, which it takes in place of its own; and two nodes of five are sent the snapshots of
 their shards at the same time (the nodes that stayed stand still until both are back, and
-the test goes round again if no shard was seen sending to both at once). A transfer of
+the test goes round again if no shard was seen sending to both at once). Seven tests are
+about the disk of the node that receives. In six it takes nothing for a while, which a pipe
+in place of the file does: for several election timeouts, in which the node answers its
+clients and the leader, which needs it for a majority, keeps its place; with snapshots that
+are longer than what may wait for the disk, of which the node takes in only a part; with a
+leader that ends itself in the middle and sends the same snapshot again, or is replaced by
+a node with a newer one; and with the node killed or told to stop. In the last the disk is
+full (`/dev/full`). A transfer of
 hundreds of megabytes is a test of its own that is not run by default (it writes and
 holds that much on each of three nodes; it has been run with 256 and with 512):
 

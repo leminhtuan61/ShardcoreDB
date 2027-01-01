@@ -21,6 +21,11 @@
 //! * a snapshot that arrives while the node is writing a snapshot of its
 //!   own;
 //! * two nodes of five that are sent their snapshots at the same time;
+//! * a disk that takes nothing of a snapshot that arrives, for longer than
+//!   an election timeout: the node goes on answering its clients and the
+//!   leader, and takes in a bounded part of the snapshot. The same when
+//!   the snapshot is broken off and sent again, when a newer one replaces
+//!   it and when the node ends in the middle, and a disk that is full;
 //! * a transfer of hundreds of megabytes (not run by default; see
 //!   [`a_snapshot_of_hundreds_of_megabytes_is_sent_and_loaded`]).
 //!
@@ -42,6 +47,8 @@ mod common;
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -1212,4 +1219,451 @@ fn a_snapshot_that_arrives_while_the_node_writes_one_of_its_own_replaces_it() {
          {rounds}; the node gave its own up {} times",
         cluster.logged(behind).matches(gave_up).count()
     );
+}
+
+/// A disk that takes nothing, for the file of a snapshot that is about to
+/// arrive: a pipe where the node creates that file. A write into it waits
+/// once the pipe is full, which is so after 64 KiB, until somebody reads
+/// from it or nobody can any more.
+struct Jam {
+    pipe: std::fs::File,
+    path: PathBuf,
+}
+
+impl Jam {
+    fn at(path: PathBuf) -> Self {
+        let name = std::ffi::CString::new(path.to_str().expect("text")).expect("no zero byte");
+        // SAFETY: `name` is a string that ends with a zero byte and lives
+        // through the call.
+        let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "mkfifo: {}", io::Error::last_os_error());
+        let pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .expect("open the pipe");
+        Self { pipe, path }
+    }
+
+    /// `true` if what is in the pipe leaves no room for another piece.
+    fn full(&self) -> bool {
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: the descriptor is open, and the kernel writes one
+        // `c_int` to where the pointer leads.
+        let asked = unsafe { libc::ioctl(self.pipe.as_raw_fd(), libc::FIONREAD, &mut bytes) };
+        assert_eq!(asked, 0, "FIONREAD: {}", io::Error::last_os_error());
+        bytes >= 60 * 1024
+    }
+
+    /// Takes everything that is written, until the node closes the file.
+    fn drain(self) {
+        // SAFETY: the descriptor is open; no pointers.
+        let set = unsafe { libc::fcntl(self.pipe.as_raw_fd(), libc::F_SETFL, 0) };
+        assert_eq!(set, 0, "F_SETFL: {}", io::Error::last_os_error());
+        let mut pipe = self.pipe;
+        io::copy(&mut pipe, &mut io::sink()).expect("read the pipe");
+    }
+}
+
+/// A node that was down while the others wrote more than their logs keep
+/// and is back, at the moment before the leader sends it the snapshot of
+/// each shard.
+struct Behind {
+    cluster: Cluster,
+    leader: u64,
+    stays: u64,
+    node: u64,
+    /// The name of the keys it missed, their number and the length of
+    /// their values.
+    missed: (&'static str, usize, usize),
+}
+
+/// What becomes of the node that sends the snapshots.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sender {
+    /// It stays. The third node is down, so that it needs the one that is
+    /// behind to keep its place.
+    Stays,
+    /// It ends itself after [`BROKEN_OFF`] pieces, and the third node is
+    /// down.
+    Ends,
+    /// It ends itself after as many, and the third node, which has a newer
+    /// snapshot of each shard, leads after it.
+    IsReplaced,
+}
+
+/// What the node misses in the tests in which the one that sends ends
+/// itself: about 5 MiB per shard, which is 80 pieces.
+const BROKEN_OFF_MB: usize = 10;
+
+/// Pieces that are sent before that: fewer than either snapshot has, so
+/// that neither has arrived in full, and less than the node keeps in
+/// memory, so that it goes on reading and sees that the other is gone; but
+/// many, since what the other had sent last can be lost with it.
+const BROKEN_OFF: usize = 56;
+
+impl Behind {
+    /// `prepare` is called with the path of each file that the node will
+    /// create for a snapshot that arrives, while the leader stands still.
+    /// `None`: io_uring is not available.
+    fn new(
+        name: &str,
+        missed: Missed,
+        sender: Sender,
+        mut prepare: impl FnMut(PathBuf),
+    ) -> Option<Self> {
+        let mut cluster = Cluster::of(name, 3, missed.snapshot_bytes());
+        // A place that only a node that sends a snapshot gets to.
+        let place = format!("send-chunk:{}", BROKEN_OFF + 1);
+        let ends: &[(&str, &str)] = match sender {
+            Sender::Stays => &[],
+            Sender::Ends | Sender::IsReplaced => &[("SHARDCOREDB_KILL_AT", &place)],
+        };
+        if !cluster.all().all(|node| cluster.start(node, ends)) {
+            return None;
+        }
+        let leader = cluster.leader();
+        let node = cluster.all().find(|node| *node != leader)?;
+        write(&cluster, "a", 0..40, 16);
+        cluster.follows(node, leader);
+        let had: Vec<u64> = (0..THREADS)
+            .map(|shard| cluster.shard(node, shard, "applied"))
+            .collect();
+        cluster.kill(node);
+        let missed = write_past(&cluster, &had, missed);
+        let (mut leader, mut stays) = cluster.leader_and_other(node);
+        if sender == Sender::IsReplaced {
+            // The third node is not to end itself, and not to lead yet.
+            let mut lasting = None;
+            while lasting != Some(stays) {
+                if let Some(other) = lasting {
+                    cluster.kill(other);
+                    assert!(cluster.start(other, ends));
+                }
+                cluster.kill(stays);
+                assert!(cluster.start(stays, &[]));
+                lasting = Some(stays);
+                (leader, stays) = cluster.leader_and_other(node);
+            }
+        }
+        cluster.follows(stays, leader);
+        // Once this is answered no snapshot is being written, and none
+        // will be while little is: the files that the leader has are
+        // those that it sends.
+        cluster.save(leader);
+        if sender == Sender::IsReplaced {
+            write(&cluster, "n", 0..40, 16);
+            assert_eq!(cluster.leader(), leader, "another node leads");
+            cluster.follows(stays, leader);
+            cluster.save(stays);
+        } else {
+            cluster.kill(stays);
+        }
+        cluster.stand_still(leader, true);
+        assert!(cluster.start(node, &[]));
+        for shard in 0..THREADS {
+            let name = cluster.snapshot(leader, shard);
+            let dir = cluster.data(node).join(format!("shard-{shard}"));
+            prepare(dir.join(format!("{name}.tmp")));
+        }
+        cluster.stand_still(leader, false);
+        Some(Self {
+            cluster,
+            leader,
+            stays,
+            node,
+            missed,
+        })
+    }
+
+    /// The same with a disk that takes nothing of either snapshot, at the
+    /// moment when a write of each waits for it, or of at least one if the
+    /// node that sends them has ended itself before it was through.
+    fn jammed(name: &str, missed: Missed, sender: Sender) -> Option<(Self, Vec<Jam>)> {
+        let mut jams = Vec::new();
+        let mut behind = Self::new(name, missed, sender, |path| jams.push(Jam::at(path)))?;
+        if sender == Sender::Stays {
+            eventually("no snapshot arrives", || jams.iter().all(Jam::full));
+        } else {
+            behind.cluster.killed_itself(behind.leader);
+            eventually("no snapshot arrives", || jams.iter().any(Jam::full));
+        }
+        Some((behind, jams))
+    }
+
+    /// The disk is free again. The node is sent every snapshot and holds
+    /// what it missed: in the end it is the only one that has all of it
+    /// and everything is read from what it was sent. `more` are keys
+    /// that were written since, as in `missed`.
+    #[track_caller]
+    fn catches_up(mut self, more: &[(&str, usize, usize)]) {
+        let node = self.node;
+        self.cluster.wait_ready(node);
+        eventually("the node is not sent its snapshots", || {
+            self.cluster.count(node, "raft_loads_done") >= THREADS as u64
+        });
+        assert_eq!(self.cluster.arriving(node), [0u64; 0], "a partial file");
+        for shard in 0..THREADS {
+            // There is one, and it is whole: it is read at the next start.
+            self.cluster.snapshot(node, shard);
+        }
+        write(&self.cluster, "c", 0..40, 16);
+        let leader = self.cluster.leader();
+        self.cluster.follows(node, leader);
+        // The node starts again from its own files, with one that was down
+        // when the last writes were made: only the node that was sent the
+        // snapshots can lead, and everything is read from it.
+        let mut down = 0;
+        for other in self.cluster.all().filter(|other| *other != node) {
+            match self.cluster.running(other) {
+                true => self.cluster.kill(other),
+                false => down = other,
+            }
+        }
+        self.cluster.kill(node);
+        assert!(self.cluster.start(node, &[]));
+        assert!(self.cluster.start(down, &[]));
+        self.cluster.leader();
+        check(&self.cluster, "a", 40, 16);
+        let (name, count, len) = self.missed;
+        check(&self.cluster, name, count, len);
+        for (name, count, len) in more {
+            check(&self.cluster, name, *count, *len);
+        }
+        check(&self.cluster, "c", 40, 16);
+    }
+}
+
+impl Cluster {
+    /// The node that leads, and the one that is neither that nor `node`.
+    #[track_caller]
+    fn leader_and_other(&self, node: u64) -> (u64, u64) {
+        let leader = self.leader();
+        let other = |other: &u64| *other != leader && *other != node;
+        (leader, self.all().find(other).expect("three nodes"))
+    }
+
+    /// Has every shard of `node` write a snapshot, if its last one does
+    /// not hold everything.
+    #[track_caller]
+    fn save(&self, node: u64) {
+        let saved = self.client(node).try_call(&["SAVE"]).expect("a reply");
+        assert_eq!(saved, ok(), "SAVE on node {node}");
+    }
+
+    /// The name of the snapshot file of `shard` on `node`. Waits for the
+    /// one before it to be removed.
+    #[track_caller]
+    fn snapshot(&self, node: u64, shard: usize) -> String {
+        let dir = self.data(node).join(format!("shard-{shard}"));
+        let mut names = Vec::new();
+        eventually("the shard does not have one snapshot", || {
+            let entries = std::fs::read_dir(&dir).expect("the directory of the shard");
+            names = entries
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .filter(|name| name.starts_with("snap-") && name.ends_with(".scdb"))
+                .collect();
+            names.len() == 1
+        });
+        names.remove(0)
+    }
+
+    /// The terms of the shards on `node`.
+    #[track_caller]
+    fn terms(&self, node: u64) -> Vec<u64> {
+        (0..THREADS)
+            .map(|shard| self.shard(node, shard, "term"))
+            .collect()
+    }
+}
+
+/// How long the disk takes nothing in the tests below: several election
+/// timeouts.
+const JAMMED: Duration = Duration::from_secs(4);
+
+/// The writes of a snapshot that arrives wait for the disk, for longer
+/// than an election timeout. The node goes on meanwhile: it answers its
+/// clients, and it answers the leader, which needs it for a majority and
+/// keeps its place.
+#[test]
+fn a_disk_that_takes_nothing_of_a_snapshot_does_not_hold_up_a_heartbeat() {
+    let Some((behind, jams)) = Behind::jammed("transfer-jam", Missed::Little, Sender::Stays) else {
+        return;
+    };
+    let (cluster, node, leader) = (&behind.cluster, behind.node, behind.leader);
+    let terms = cluster.terms(leader);
+    let began = Instant::now();
+    let (mut asked, mut slowest) = (0, Duration::ZERO);
+    while began.elapsed() < JAMMED {
+        let asks = Instant::now();
+        assert_eq!(cluster.count(node, "raft_loads_done"), 0);
+        // `INFO keyspace` is answered by every thread.
+        cluster.keys(node);
+        slowest = slowest.max(asks.elapsed());
+        asked += 1;
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(jams.iter().all(Jam::full), "the disk took something");
+    assert_eq!(cluster.terms(leader), terms, "there was an election");
+    assert_eq!(cluster.leader(), leader);
+    // What the pipe was given cannot be synced, so the snapshots count
+    // as failed and are sent once more, into files.
+    thread::scope(|scope| {
+        for jam in jams {
+            scope.spawn(|| jam.drain());
+        }
+    });
+    behind.catches_up(&[]);
+    println!(
+        "transfer-jam: {asked} times asked in {JAMMED:?}, the slowest answer took {slowest:.1?}"
+    );
+}
+
+/// The same with snapshots that are longer than what may wait for the
+/// disk: the node takes in a part of them and no more, which slows down
+/// the node that sends, and the leader keeps its place.
+#[test]
+fn a_node_whose_disk_takes_nothing_takes_in_a_bounded_part_of_a_snapshot() {
+    let missed = Missed::Megabytes(MANY_PIECES_MB);
+    let Some((behind, jams)) = Behind::jammed("transfer-bound", missed, Sender::Stays) else {
+        return;
+    };
+    let (cluster, node, leader) = (&behind.cluster, behind.node, behind.leader);
+    let terms = cluster.terms(leader);
+    thread::sleep(JAMMED / 2);
+    let keys = cluster.keys(node);
+    thread::sleep(JAMMED / 2);
+    assert_eq!(cluster.keys(node), keys, "the node takes in more");
+    let took = keys as usize * LARGE_VALUE_LEN;
+    // Of 24 MiB per shard. 4 MiB may wait for the disk, and what was on
+    // its way when the node stopped receiving comes on top.
+    assert!(took < THREADS * (12 << 20), "the node took in {took} bytes");
+    assert_eq!(cluster.terms(leader), terms, "there was an election");
+    assert_eq!(cluster.leader(), leader);
+    drop(jams);
+    behind.catches_up(&[]);
+    println!("transfer-bound: {} KiB taken in", took >> 10);
+}
+
+/// The leader goes in the middle of a snapshot while the disk of the node
+/// takes nothing, and sends the same snapshot again when it is back: into
+/// a file of the same name, which the node creates after it has removed
+/// the first one.
+#[test]
+fn a_snapshot_broken_off_while_the_disk_takes_nothing_is_sent_again() {
+    let missed = Missed::Megabytes(BROKEN_OFF_MB);
+    let jammed = Behind::jammed("transfer-broken", missed, Sender::Ends);
+    let Some((mut behind, jams)) = jammed else {
+        return;
+    };
+    let (leader, node) = (behind.leader, behind.node);
+    let names = [0, 1].map(|shard| behind.cluster.snapshot(leader, shard));
+    eventually("the node does not give up the snapshot", || {
+        let failed = behind.cluster.count(node, "raft_loads_failed");
+        failed > 0 && failed == behind.cluster.count(node, "raft_loads_begun")
+    });
+    let begun = behind.cluster.count(node, "raft_loads_begun");
+    assert!(behind.cluster.start(leader, &[]));
+    eventually("the snapshots are not sent again", || {
+        behind.cluster.count(node, "raft_loads_begun") >= begun + THREADS as u64
+    });
+    assert!(jams.iter().any(|jam| jam.full() && jam.path.exists()));
+    drop(jams);
+    behind.cluster.wait_ready(node);
+    assert_eq!(
+        names,
+        [0, 1].map(|shard| behind.cluster.snapshot(node, shard)),
+        "other snapshots than the first time"
+    );
+    behind.catches_up(&[]);
+}
+
+/// The leader goes in the middle of a snapshot while the disk of the node
+/// takes nothing, and the node that leads next sends newer snapshots:
+/// those are what the node keeps.
+#[test]
+fn a_newer_snapshot_replaces_one_whose_writes_wait_for_the_disk() {
+    let missed = Missed::Megabytes(BROKEN_OFF_MB);
+    let jammed = Behind::jammed("transfer-newer", missed, Sender::IsReplaced);
+    let Some((behind, jams)) = jammed else {
+        return;
+    };
+    let (leader, stays, node) = (behind.leader, behind.stays, behind.node);
+    let older = [0, 1].map(|shard| behind.cluster.snapshot(leader, shard));
+    let newer = [0, 1].map(|shard| behind.cluster.snapshot(stays, shard));
+    for shard in 0..THREADS {
+        assert_ne!(older[shard], newer[shard]);
+    }
+    eventually("the newer snapshots are not sent", || {
+        let text = behind.cluster.replication(node).unwrap_or_default();
+        let count = |name: &str| line(&text, name).and_then(|n| n.parse::<u64>().ok());
+        let failed = count("raft_loads_failed").unwrap_or(0);
+        failed > 0 && count("raft_loads_begun") >= Some(failed + THREADS as u64)
+    });
+    assert!(jams.iter().any(|jam| jam.full() && jam.path.exists()));
+    for jam in jams {
+        // The pipe of a snapshot that had not begun to arrive is not the
+        // node's.
+        if !jam.full() {
+            std::fs::remove_file(&jam.path).expect("remove the pipe");
+        }
+    }
+    behind.cluster.wait_ready(node);
+    assert_eq!(
+        newer,
+        [0, 1].map(|shard| behind.cluster.snapshot(node, shard)),
+        "the node keeps another snapshot"
+    );
+    behind.catches_up(&[("n", 40, 16)]);
+}
+
+/// The node ends while its disk takes nothing, told to or killed: it
+/// starts from what it had and is sent the snapshots again.
+fn ends_while_the_disk_takes_nothing(name: &str, signal: i32) {
+    let Some((mut behind, jams)) = Behind::jammed(name, Missed::Little, Sender::Stays) else {
+        return;
+    };
+    let node = behind.node;
+    let server = behind.cluster.nodes[node as usize - 1].take();
+    let status = server.expect("a running node").stop(signal);
+    match signal {
+        libc::SIGKILL => assert_eq!(status.signal(), Some(signal)),
+        _ => assert!(status.success(), "{status}"),
+    }
+    assert!(jams.iter().all(|jam| jam.path.exists()), "no partial file");
+    drop(jams);
+    assert!(behind.cluster.start(node, &[]));
+    behind.catches_up(&[]);
+}
+
+#[test]
+fn a_node_killed_while_the_disk_takes_nothing_is_sent_the_snapshot_again() {
+    ends_while_the_disk_takes_nothing("transfer-jam-kill", libc::SIGKILL);
+}
+
+#[test]
+fn a_node_that_stops_while_the_disk_takes_nothing_is_sent_the_snapshot_again() {
+    ends_while_the_disk_takes_nothing("transfer-jam-stop", libc::SIGTERM);
+}
+
+/// The file of a snapshot cannot be written: the disk is full. The node
+/// says so, drops what it has of the snapshot and asks for another.
+#[test]
+fn a_snapshot_whose_file_cannot_be_written_is_asked_for_again() {
+    let behind = Behind::new("transfer-full", Missed::Little, Sender::Stays, |path| {
+        std::os::unix::fs::symlink("/dev/full", path).expect("link to the full device");
+    });
+    let Some(behind) = behind else {
+        return;
+    };
+    let node = behind.node;
+    eventually("no snapshot fails", || {
+        behind.cluster.count(node, "raft_loads_failed") >= THREADS as u64
+    });
+    let said = behind.cluster.logged(node);
+    let refused = said
+        .matches("cannot be used: cannot write its file: No space left")
+        .count();
+    assert_eq!(refused, THREADS, "{said}");
+    behind.catches_up(&[]);
 }

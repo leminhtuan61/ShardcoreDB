@@ -15,7 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::many_threads;
-use common::process::{Server, drain_until_closed, expect, info, roundtrip, run_script};
+use common::process::{
+    IO_TIMEOUT, Server, drain_until_closed, expect, info, roundtrip, run_script,
+};
 use common::script::{Rng, Script, bulk, request};
 
 /// Concurrent connections per seed.
@@ -429,6 +431,9 @@ fn ready_replies_do_not_wait_for_a_slow_one() {
         return;
     };
     let mut stream = server.connect();
+    // The reply to a `SAVE` comes when the disk has taken all of it, however
+    // slow the disk is. What is judged below is which reply comes first.
+    stream.set_read_timeout(Some(6 * IO_TIMEOUT)).unwrap();
     // Enough for a snapshot to take a while, in items small enough for
     // the thread to get round to its connections while it writes them.
     let value = vec![b'v'; 1024];
