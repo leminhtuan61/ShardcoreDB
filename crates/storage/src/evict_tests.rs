@@ -17,6 +17,9 @@ use crate::{
     SetOutcome, ShardStore, StoreError,
 };
 
+/// What is refused, and with what left; what one write costs.
+mod bounds;
+
 /// 4 KiB log segments, so the largest item of the log is 512 bytes.
 const SEGMENT: usize = 4096;
 /// Items of [`put`] are 64 bytes: 64 of them fill a segment.
@@ -530,8 +533,10 @@ fn a_write_is_refused_if_every_key_is_held() {
 
 // ---- Batches ----
 
-fn sizes(keys: std::ops::Range<u32>) -> impl Iterator<Item = (usize, usize)> {
-    keys.map(|i| (key(i).len(), VALUE.len()))
+/// Begins a batch of the writes `put(i)` for every `i` of `keys`.
+fn begin(engine: &mut Engine, keys: std::ops::Range<u32>) -> Result<(), StoreError> {
+    let keys: Vec<_> = keys.map(key).collect();
+    engine.begin_batch(keys.iter().map(|key| (&key[..], VALUE.len())))
 }
 
 #[test]
@@ -540,7 +545,7 @@ fn a_batch_does_not_evict_its_own_keys() {
     let batch = 11 * PER_SEGMENT;
     for round in 0..20 {
         let keys = round * batch..(round + 1) * batch;
-        engine.begin_batch(sizes(keys.clone())).unwrap();
+        begin(&mut engine, keys.clone()).unwrap();
         for i in keys.clone() {
             put(&mut engine, i).unwrap();
         }
@@ -560,13 +565,10 @@ fn a_batch_larger_than_the_engine_is_refused_before_it_evicts() {
     }
     let (keys, gone) = (engine.len(), evicted(&engine));
     for size in [14 * PER_SEGMENT, 100 * PER_SEGMENT] {
-        assert_eq!(
-            engine.begin_batch(sizes(0..size)),
-            Err(StoreError::OutOfMemory)
-        );
+        assert_eq!(begin(&mut engine, 0..size), Err(StoreError::OutOfMemory));
     }
     assert_eq!(
-        engine.begin_batch([(10, usize::MAX), (10, 10)].into_iter()),
+        engine.begin_batch([(&b"a"[..], usize::MAX), (b"b", 10)].into_iter()),
         Err(StoreError::OutOfMemory)
     );
     assert_eq!((engine.len(), evicted(&engine)), (keys, gone));
@@ -586,7 +588,7 @@ fn a_batch_larger_than_the_engine_is_refused_before_it_evicts() {
     engine.check_invariants();
     // Without a policy it does nothing.
     let mut engine = Engine::with_config(config(16));
-    assert_eq!(engine.begin_batch(sizes(0..100 * PER_SEGMENT)), Ok(()));
+    assert_eq!(begin(&mut engine, 0..100 * PER_SEGMENT), Ok(()));
     engine.end_batch();
 }
 
@@ -667,12 +669,16 @@ fn an_item_that_cannot_fit_evicts_nothing() {
     // The attempt itself may have walked on a little, as every write does.
     assert!(evicted(&engine) - gone <= 2 * u64::from(PER_SEGMENT));
     assert!(engine.len() + 2 * PER_SEGMENT as usize >= keys);
-    // The old value counts while there is one: both have to fit.
+    // The old value counts if the write goes on from it: both have to fit.
     let half = vec![6; 9 * SEGMENT];
     write(&mut engine, b"large", &half, PLAIN, 0).unwrap();
     let longer = vec![7; 9 * SEGMENT + 1];
+    let keep = SetOptions {
+        expiry: SetExpiry::Keep,
+        ..PLAIN
+    };
     assert_eq!(
-        write(&mut engine, b"large", &longer, PLAIN, 0),
+        write(&mut engine, b"large", &longer, keep, 0),
         Err(StoreError::OutOfMemory)
     );
     assert_eq!(engine.peek(b"large", 0), Some(&half[..]));
@@ -1416,6 +1422,8 @@ fn run(policy: EvictionPolicy, max_segments: usize, ops: &[Op]) -> Result<(), Te
     let mut gone = 0;
     for (step, op) in ops.iter().enumerate() {
         let mut written = None;
+        // The write replaced its key, which may have been evicted for it.
+        let mut replaced = false;
         match *op {
             Op::Set(id, len, condition, deadline, keep) => {
                 let key = key(id.into());
@@ -1429,14 +1437,20 @@ fn run(policy: EvictionPolicy, max_segments: usize, ops: &[Op]) -> Result<(), Te
                     },
                 };
                 match write(&mut engine, &key, &value, options, now) {
-                    Err(StoreError::OutOfMemory) => {}
+                    // What a key held may have gone for a write of a batch.
+                    Err(StoreError::OutOfMemory) if batch.is_some() => {}
+                    Err(StoreError::OutOfMemory) => written = Some(id),
                     outcome => {
+                        written = Some(id);
+                        if let Some(batch) = &mut batch {
+                            batch.push(id);
+                        }
+                        replaced = condition == SetCondition::Always
+                            && !keep
+                            && (batch.is_some() || len > SEGMENT / 16)
+                            && model.peek(&key, now).is_some();
                         prop_assert_eq!(outcome, model.set(&key, &value, options, now));
                     }
-                }
-                written = Some(id);
-                if let Some(batch) = &mut batch {
-                    batch.push(id);
                 }
             }
             Op::Get(id) => {
@@ -1529,7 +1543,15 @@ fn run(policy: EvictionPolicy, max_segments: usize, ops: &[Op]) -> Result<(), Te
             model.del(&key, now);
             missing += 1;
         }
-        prop_assert_eq!(evicted(&engine) - gone, missing, "step {}: {:?}", step, op);
+        let went = evicted(&engine) - gone;
+        prop_assert!(
+            went == missing || (replaced && went == missing + 1),
+            "step {}: {:?}: {} evicted, {} missing",
+            step,
+            op,
+            went,
+            missing
+        );
         gone = evicted(&engine);
         if step % 32 == 0 {
             engine.check_invariants();

@@ -231,10 +231,13 @@ pub struct Engine<S> {
     now_ms: u64,
 }
 
-/// The lengths of the keys and values of an `MSET` or `MSETNX`.
-pub(crate) fn pair_lengths(request: Request<'_, '_>) -> impl Iterator<Item = (usize, usize)> {
-    let mut args = request.args().skip(1);
-    std::iter::from_fn(move || Some((args.next()?.len(), args.next()?.len())))
+/// The keys of an `MSET` or `MSETNX` and the lengths of their values.
+pub(crate) fn pair_sizes<'k>(
+    request: Request<'_, 'k>,
+) -> impl Iterator<Item = (&'k [u8], usize)> + Clone {
+    let keys = request.args().skip(1).step_by(2);
+    let values = request.args().skip(2).step_by(2);
+    keys.zip(values.map(<[u8]>::len))
 }
 
 /// The longest value a counter command stores: `i64::MIN` in decimal.
@@ -609,7 +612,7 @@ impl<S: ServerStore> Engine<S> {
     /// shard, up to the first that cannot be stored. None of them is
     /// evicted for a later one.
     fn mset_pairs(&mut self, request: Request<'_, '_>) -> Result<(), StoreError> {
-        self.store.begin_batch(pair_lengths(request))?;
+        self.store.begin_batch(pair_sizes(request))?;
         let mut stored = Ok(());
         let mut args = request.args().skip(1);
         while let (Ok(()), Some(key), Some(value)) = (stored, args.next(), args.next()) {

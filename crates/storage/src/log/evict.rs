@@ -28,8 +28,37 @@ const PROBATION_PERCENT: usize = 30;
 
 /// A segment is worth an evicting walk at once if this fraction of it is
 /// dead or may be evicted. Less, down to one item's worth, is only taken
-/// when no segment has that much.
+/// when no segment has that much, and less than that only if there is
+/// enough in all ([`FINE_SEGMENTS`]).
 const WORTH_FRACTION: usize = 8;
+
+/// Keys with a deadline are looked for in every segment that has any, and
+/// not only in those with an item's worth of them, if there are this many
+/// segments' worth in all. So much is certain to give a segment of its own,
+/// and not just to have the log copied for a few more items.
+const FINE_SEGMENTS: usize = 2;
+
+/// Bytes of items, in segments and in blocks of their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Bytes {
+    pub(crate) log: usize,
+    pub(crate) large: usize,
+}
+
+impl Bytes {
+    /// Of both kinds.
+    pub(crate) fn total(self) -> usize {
+        // The lengths of a batch have not been checked.
+        self.log.saturating_add(self.large)
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self {
+            log: self.log.saturating_add(other.log),
+            large: self.large.saturating_add(other.large),
+        }
+    }
+}
 
 /// Which entries the engine may evict from the log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,14 +86,14 @@ pub(super) struct Turn {
     /// Segments passed over in a row, by class, because too little of them
     /// may be evicted.
     passed: [usize; 2],
-    /// No segment has [`WORTH_FRACTION`]: one item's worth is enough.
+    /// No segment has [`WORTH_FRACTION`]: less is enough.
     scrape: bool,
     /// Not even that: no closed segment is worth a walk. Cleared when an
     /// entry dies or a segment is closed.
     pub(super) barren: bool,
-    /// Bytes of the live items with a deadline, in the log and outside it.
-    /// Only counted with [`Evicts::Volatile`].
-    volatile: usize,
+    /// Bytes of the live items with a deadline. Only counted with
+    /// [`Evicts::Volatile`].
+    volatile: Bytes,
     /// The size of the item that was last refused for want of room.
     pub(super) wanted: usize,
 }
@@ -96,43 +125,99 @@ impl Log {
     /// `true` if a write of an item of `size` bytes has room: for an item
     /// the log stores, a segment for the head to open.
     pub(crate) fn has_room_for(&self, size: usize) -> bool {
-        if size > self.max_item {
-            self.has_room(size, 1)
+        if self.is_large(size) {
+            self.has_room(size, self.large_reserve())
         } else {
             !self.out_of_segments()
         }
     }
 
-    /// `true` if an item of `size` bytes could be stored after everything
-    /// that may be evicted is gone but `staying` bytes of it. An estimate
-    /// from the bytes alone: what a segment loses at its end is not counted.
-    pub(crate) fn could_fit(&self, size: usize, staying: usize) -> bool {
-        let kept = staying
-            + match self.turn.evicts {
-                Evicts::Nothing => self.live + self.large_bytes,
-                Evicts::All => 0,
-                Evicts::Volatile => self.live + self.large_bytes - self.turn.volatile,
-            };
-        let usable = (self.max_segments - 1) * self.segment_size;
-        size + kept <= usable
+    /// `true` if an item of `size` bytes gets a block of its own.
+    pub(crate) fn is_large(&self, size: usize) -> bool {
+        size > self.max_item
     }
 
-    /// `true` if items of `bytes` bytes in all fit into the log while
-    /// nothing else is in it: next to the two open segments, of which
-    /// nothing is known, and the segment of the cleaner.
-    pub(crate) fn could_hold(&self, bytes: usize) -> bool {
-        bytes <= self.usable()
+    /// Segments' worth that a large item leaves unused: one for the cleaner,
+    /// and in a log that evicts another for the head. Otherwise the log
+    /// would be short of room as soon as it has the item, and the next
+    /// write would evict it again.
+    pub(super) fn large_reserve(&self) -> usize {
+        1 + usize::from(self.turn.evicts != Evicts::Nothing)
+    }
+
+    /// Bytes of the live items that no policy lets go.
+    fn lasting(&self) -> Bytes {
+        let volatile = match self.turn.evicts {
+            Evicts::All => return Bytes::default(),
+            Evicts::Volatile => self.turn.volatile,
+            Evicts::Nothing => Bytes::default(),
+        };
+        Bytes {
+            log: self.live - volatile.log,
+            large: self.large_bytes - volatile.large,
+        }
+    }
+
+    /// What `bytes` take from the log, in the unit of
+    /// [`free_bytes`](Self::free_bytes).
+    pub(crate) fn need_of(&self, bytes: Bytes) -> usize {
+        self.need(bytes.log).saturating_add(bytes.large)
+    }
+
+    /// `true` if an item of `size` bytes can be stored after everything that
+    /// may be evicted is gone but `staying`.
+    ///
+    /// What stays is copied into segments of its own, so for a large item
+    /// this is exact: those that are full, and next to them the one being
+    /// filled, one for the head and one for the cleaner. An item of the log
+    /// may still fit into what is left of one of these, so for that it errs
+    /// on the other side.
+    pub(crate) fn could_fit(&self, size: usize, staying: Bytes) -> bool {
+        let kept = self.lasting().plus(staying);
+        if self.is_large(size) {
+            size.saturating_add(self.need_of(kept)) <= self.usable()
+        } else {
+            size + self.need_of(kept) <= (self.max_segments - 1) * self.segment_size
+        }
+    }
+
+    /// `true` if `batch`, items that are written one after the other, is
+    /// certain to fit in the end, when everything else that may be evicted
+    /// is gone but `staying`. `gone` is what the batch replaces of the items
+    /// that no policy lets go.
+    ///
+    /// The head finds no room only if every segment but the cleaner's and
+    /// the one it copies to is as full as [`need`](Self::need) says. A
+    /// large item needs more: see [`could_fit`](Self::could_fit).
+    pub(crate) fn could_hold(&self, batch: Bytes, staying: Bytes, gone: Bytes) -> bool {
+        let mut kept = self.lasting().plus(staying);
+        kept.log -= gone.log;
+        kept.large -= gone.large;
+        let most = if batch.large > 0 {
+            self.usable()
+        } else {
+            (self.max_segments - 2) * self.segment_size
+        };
+        let all = batch.plus(kept);
+        // `need` multiplies.
+        all.total() <= most && self.need_of(all) <= most
     }
 
     /// What [`free_bytes`](Self::free_bytes) could be at most after
     /// everything that may be evicted is gone.
     pub(crate) fn free_bytes_at_most(&self) -> usize {
+        self.usable().saturating_sub(self.need_of(self.lasting()))
+    }
+
+    /// What a walk has to look at to free one byte, on average. Only what
+    /// may be evicted counts.
+    pub(crate) fn walk_per_byte(&self) -> usize {
         match self.turn.evicts {
-            Evicts::Nothing => self.free_bytes(),
-            Evicts::All => self.usable(),
-            Evicts::Volatile => (self.usable() + self.need(self.turn.volatile))
-                .saturating_sub(self.large_bytes + self.need(self.live))
-                .min(self.usable()),
+            Evicts::Volatile => {
+                let all = self.held * self.segment_size + self.large_bytes;
+                all.div_ceil(self.turn.volatile.total().max(1))
+            }
+            Evicts::All | Evicts::Nothing => 1,
         }
     }
 
@@ -152,7 +237,7 @@ impl Log {
         match self.turn.evicts {
             Evicts::Nothing => 0,
             Evicts::All => self.live + self.large_bytes,
-            Evicts::Volatile => self.turn.volatile,
+            Evicts::Volatile => self.turn.volatile.total(),
         }
     }
 
@@ -289,12 +374,12 @@ impl Log {
             if !in_turn(segment, opened) {
                 continue;
             }
-            let least = if self.turn.scrape {
-                self.max_item
+            let worth = if self.turn.scrape {
+                self.may_free(segment) >= self.max_item || (self.is_fine() && segment.volatile > 0)
             } else {
-                self.segment_size / WORTH_FRACTION
+                self.may_free(segment) >= self.segment_size / WORTH_FRACTION
             };
-            if opened <= until && self.may_free(segment) >= least {
+            if opened <= until && worth {
                 self.turn.passed = [0; 2];
                 self.turn.scrape = false;
                 self.begin_cleaning(id);
@@ -304,6 +389,11 @@ impl Log {
             self.turn.passed[class] += 1;
         }
         false
+    }
+
+    /// `true` if there are [`FINE_SEGMENTS`] of keys with a deadline.
+    fn is_fine(&self) -> bool {
+        self.turn.volatile.log >= FINE_SEGMENTS * self.segment_size
     }
 
     /// Bytes of a closed segment that are dead or may be evicted.
@@ -328,9 +418,12 @@ impl Log {
     #[inline]
     pub(super) fn volatile_born(&mut self, id: Option<u32>, size: usize, has_deadline: bool) {
         if self.turn.evicts == Evicts::Volatile && has_deadline {
-            self.turn.volatile += size;
-            if let Some(id) = id {
-                self.segments[id as usize].volatile += size as u32;
+            match id {
+                Some(id) => {
+                    self.turn.volatile.log += size;
+                    self.segments[id as usize].volatile += size as u32;
+                }
+                None => self.turn.volatile.large += size,
             }
         }
     }
@@ -339,9 +432,12 @@ impl Log {
     #[inline]
     pub(super) fn volatile_died(&mut self, id: Option<u32>, size: usize, has_deadline: bool) {
         if self.turn.evicts == Evicts::Volatile && has_deadline {
-            self.turn.volatile -= size;
-            if let Some(id) = id {
-                self.segments[id as usize].volatile -= size as u32;
+            match id {
+                Some(id) => {
+                    self.turn.volatile.log -= size;
+                    self.segments[id as usize].volatile -= size as u32;
+                }
+                None => self.turn.volatile.large -= size,
             }
         }
     }
@@ -392,13 +488,15 @@ impl Log {
     pub(crate) fn check_turn(&self, live: &[ItemRef]) {
         use crate::item::Item;
         let mut volatile = vec![0u32; self.segments.len()];
-        let mut total = 0;
+        let mut total = Bytes::default();
         if self.turn.evicts == Evicts::Volatile {
             for &at in live {
                 let item = Item::parse(self.bytes(at));
                 if item.deadline_ms().is_some() {
-                    total += item.size();
-                    if !at.is_large() {
+                    if at.is_large() {
+                        total.large += item.size();
+                    } else {
+                        total.log += item.size();
                         volatile[(at.0 >> self.shift) as usize] += item.size() as u32;
                     }
                 }

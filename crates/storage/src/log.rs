@@ -101,7 +101,7 @@ mod evict;
 use crate::StoreError;
 use crate::item::{self, Item};
 
-pub(crate) use evict::Evicts;
+pub(crate) use evict::{Bytes, Evicts};
 
 /// Default segment size: 1 MiB.
 ///
@@ -704,7 +704,7 @@ impl Log {
     ) -> Result<ItemRef, StoreError> {
         // Large items count towards what the log may hold like segments do,
         // and leave the cleaner its segment.
-        if !self.has_room(size, 1) && !self.may_exceed() {
+        if !self.has_room(size, self.large_reserve()) && !self.may_exceed() {
             return Err(StoreError::OutOfMemory);
         }
         let mut block = Vec::new();
@@ -995,6 +995,14 @@ impl Log {
         Some(ItemRef(
             (u64::from(self.victim) << self.shift) | self.victim_at as u64,
         ))
+    }
+
+    /// The entry after the one at `entry`, of `size` bytes, in the segment
+    /// being cleaned, if there is one.
+    pub(crate) fn entry_after(&self, entry: ItemRef, size: usize) -> Option<ItemRef> {
+        let at = (entry.0 as usize & (self.segment_size - 1)) + size;
+        let end = self.segments[self.victim as usize].mem.len();
+        (at < end).then_some(ItemRef(entry.0 + size as u64))
     }
 
     /// Moves the walk past an entry of `size` bytes.

@@ -1235,9 +1235,9 @@ impl ServerStore for Shard {
         self.engine.unhold(key);
     }
 
-    fn begin_batch(
+    fn begin_batch<'k>(
         &mut self,
-        pairs: impl Iterator<Item = (usize, usize)>,
+        pairs: impl Iterator<Item = (&'k [u8], usize)> + Clone,
     ) -> Result<(), StoreError> {
         self.engine.begin_batch(pairs)
     }
