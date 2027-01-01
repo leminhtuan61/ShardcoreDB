@@ -28,17 +28,24 @@ jobs:
   miri:
     # Runs the unit, conformance and property tests under Miri. The tests
     # shrink themselves with cfg!(miri); the multi-million-key memory tests
-    # are skipped. It takes about half an hour: a test that was not made
-    # small for Miri is seen by the limit.
+    # are skipped. Miri uses one processor, so the tests are in two jobs of
+    # about half an hour: the second has what the first does not name. A test
+    # that was not made small for Miri is seen by the limit.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - apply_tests collection evict_tests
+          - --skip apply_tests --skip collection --skip evict_tests
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
       - uses: Swatinem/rust-cache@v2
-      - run: cargo miri test -p shardcoredb-storage --locked -- -Zunstable-options --report-time
+      - run: cargo miri test -p shardcoredb-storage --locked -- -Zunstable-options --report-time ${{ matrix.tests }}
 
   bytes-per-key:
     # The full 1M-16M key sweep is too slow for a debug build, so it is an

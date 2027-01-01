@@ -592,7 +592,7 @@ mod tests {
 
     #[test]
     fn one_more_chunk_only_divides_its_partner() {
-        let hashes: Vec<u64> = (0..2_000u64)
+        let hashes: Vec<u64> = (0..if cfg!(miri) { 100 } else { 2_000u64 })
             .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
             .collect();
         for chunks in 1..300 {

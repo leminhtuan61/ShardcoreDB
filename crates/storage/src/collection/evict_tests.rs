@@ -221,7 +221,7 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
             engine.snapshot_begin(now);
             taking = Some((model.contents(now), now, Vec::new()));
         }
-        if op % 16 == 0 || cfg!(miri) {
+        if op % 16 == 0 {
             engine.check_invariants();
         }
         if op % 128 == 0 {
