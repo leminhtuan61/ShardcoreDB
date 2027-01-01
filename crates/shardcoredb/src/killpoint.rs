@@ -41,6 +41,9 @@
 //!   place; also when a shard has caught up that had not since the node
 //!   was empty, and at the start of a server on a directory whose
 //!   `node.meta` is of an earlier version;
+//! * `logs-write` and `logs-rename`: the same if only the `logs` line
+//!   changes: when the first start has made the logs, and when a shard has
+//!   begun another log file or has its first record;
 //! * `founding-write` and `founding-rename`: the same with a step of the
 //!   founding of the cluster, which a node waits for. A founder comes here
 //!   twice, for the numbers of all founders and for the mark;

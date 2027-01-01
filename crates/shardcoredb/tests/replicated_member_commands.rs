@@ -2134,6 +2134,39 @@ mod lost_disk {
         }
     }
 
+    /// A node ends where `node.meta` is to say that the logs were made, and
+    /// where it is to say that they have their first records. Started
+    /// again it finds no less than the file says, and goes on.
+    #[test]
+    fn ended_before_node_meta_says_how_far_the_logs_are_it_goes_on() {
+        for place in ["logs-write", "logs-rename", "logs-write:2", "logs-rename:2"] {
+            let mut cluster = Cluster::new("logs-ended", 3);
+            if !(cluster.start(1, Start::New) && cluster.start(2, Start::New)) {
+                return;
+            }
+            cluster.kill_at = Some(place);
+            let status = cluster.start_and_end(3, Start::New);
+            let said = cluster.logged(3);
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "{place}: {said}");
+            let logs = |cluster: &Cluster| {
+                let text = fs::read_to_string(cluster.data(3).join("node.meta")).unwrap();
+                let line = text.lines().find(|line| line.starts_with("logs "));
+                line.map(str::to_owned)
+            };
+            let before = place.ends_with(":2").then_some("logs 0 0");
+            assert_eq!(logs(&cluster).as_deref(), before, "{place}");
+
+            cluster.kill_at = None;
+            assert!(cluster.start(3, Start::Again), "{place}");
+            cluster.leader();
+            cluster.write("a", 40);
+            eventually("node.meta does not follow the logs", || {
+                logs(&cluster).as_deref() == Some("logs 1 1")
+            });
+            cluster.check("a", 40);
+        }
+    }
+
     /// Before the cluster is founded, a node that loses its directory is
     /// as new as it was: it is founded with the number it has then.
     #[test]

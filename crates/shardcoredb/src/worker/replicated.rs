@@ -629,6 +629,8 @@ struct MetaWriter {
     /// The members have changed since that write was begun, or a write
     /// failed: another one follows.
     pending: bool,
+    /// The same for the logs, which alone have got further.
+    logs_pending: bool,
     /// The shards that the file names as not caught up, or named when a
     /// write that has not ended was begun.
     named: Vec<u32>,
@@ -647,6 +649,7 @@ impl MetaWriter {
             meta,
             writing: None,
             pending: false,
+            logs_pending: false,
             named,
             writing_names: Vec::new(),
         })
@@ -682,7 +685,7 @@ impl MetaWriter {
             let synced = status.log(shard);
             if synced > *number {
                 *number = synced;
-                self.pending = true;
+                self.logs_pending = true;
             }
         }
     }
@@ -700,6 +703,7 @@ impl MetaWriter {
         }
         self.meta.founded(record, unsure);
         self.pending = false;
+        self.logs_pending = false;
         self.named = Self::names(&self.meta);
         self.meta.write_founding(&self.dir)
     }
@@ -745,7 +749,8 @@ impl MetaWriter {
             recorded.extend(self.named.iter().filter(|shard| !names.contains(shard)));
             self.named = names;
         }
-        if !std::mem::take(&mut self.pending) {
+        let members = std::mem::take(&mut self.pending);
+        if !std::mem::take(&mut self.logs_pending) && !members {
             return recorded;
         }
         self.writing_names = Self::names(&self.meta);
@@ -755,7 +760,10 @@ impl MetaWriter {
             .name("scdb-meta".to_owned())
             .spawn(move || {
                 // If nobody waits, nobody needs to know.
-                let _ = report.send(meta.write(&dir));
+                let _ = report.send(match members {
+                    true => meta.write(&dir),
+                    false => meta.write_logs(&dir),
+                });
             });
         match spawned {
             Ok(_) => self.writing = Some(written),

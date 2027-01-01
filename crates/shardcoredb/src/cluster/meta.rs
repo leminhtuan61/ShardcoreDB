@@ -583,7 +583,7 @@ impl Claim {
             logs::create(dir, self.meta.identity()).map_err(io("make the logs in", ""))?;
             self.meta.logs = Some(vec![0; self.meta.threads as usize]);
             self.meta
-                .write_at(dir, ["logs-write", "logs-rename"])
+                .write_logs(dir)
                 .map_err(io("write anew", META_NAME))?;
         }
         Ok(lock)
@@ -1149,6 +1149,11 @@ impl NodeMeta {
     /// As [`write`](Self::write), for a step of the founding.
     pub fn write_founding(&self, dir: &Path) -> io::Result<()> {
         self.write_at(dir, ["founding-write", "founding-rename"])
+    }
+
+    /// As [`write`](Self::write), if only the logs have got further.
+    pub fn write_logs(&self, dir: &Path) -> io::Result<()> {
+        self.write_at(dir, ["logs-write", "logs-rename"])
     }
 
     /// Writes the file anew; `places` are the names of the two places at
