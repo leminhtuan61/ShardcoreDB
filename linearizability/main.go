@@ -114,6 +114,7 @@ func main() {
 	flag.DurationVar(&so.sampleEvery, "soak-sample-every", 30*time.Second, "long run: time between two samples of the nodes and the load")
 	flag.DurationVar(&so.warmup, "soak-warmup", 0, "long run: the start of the run that the verdicts on trends leave out; 0 means a sixth of the run, 5 to 30 minutes")
 	flag.DurationVar(&so.window, "soak-window", 15*time.Second, "long run: length of one window of the linearizability test beside the load; 0 for none")
+	flag.BoolVar(&so.compare, "soak-compare", false, "long run: compare the cluster with a new one at the end even if the load did not become slower")
 	flag.DurationVar(&so.snapshotWait, "soak-snapshot-wait", 4*time.Minute, "long run: the longest a node is kept away while the leader cuts its logs")
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "usage: %s -bin path/to/server [options] [-- server options]\n       %s -check history.jsonl\n\n", os.Args[0], os.Args[0])
