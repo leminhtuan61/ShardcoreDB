@@ -171,6 +171,9 @@ reply for a key that could expire in the middle of a pipeline is counted as a ra
 of compared. CI runs it with a fresh seed on every run. Details are in
 [`docker/dev/`](../docker/dev/README.md).
 
+With `TRANSACTIONS=1` some of the commands are sent between `MULTI` and `EXEC` or
+`DISCARD`, wrong ones among them, and the replies to all of them are compared.
+
 The summary at the end counts the commands by name, and the replies that were not compared
 by command and by what kind of reply each server gave, so that a run shows what it covered
 and where the races were. The first table follows from the seed; the rest depends on timing.
@@ -224,10 +227,16 @@ SHARDCOREDB_ORDERING_SEEDS=200000 cargo test -p shardcoredb --release --test ord
 SHARDCOREDB_ORDERING_SEED=3000069 cargo test -p shardcoredb --test ordering  # one seed again
 ```
 
+Three of the mixes have transactions of one to five commands among the others. A transaction
+is one step of the order, in which its commands are applied one after another.
+`tests/transactions.rs` checks transactions on a real server: the sum of several accounts
+stays the same for every reader while money is moved between them, and a connection that is
+lost has carried out all of its transaction or nothing.
+
 `DBSIZE` is part of the runs, but its replies are not checked there, since the shards are
 counted at different moments; a unit test checks that it counts what has been answered.
 `tests/eviction_ordering.rs` does the same with full shards that evict: no write across shards
-is refused while keys may go, no reader sees values of two writes, no key that an accepted
+and no transaction is refused while keys may go, no reader sees values of two writes, no key that an accepted
 command names is evicted before the command has run, although everything else on the shard is
 replaced twice over in between, and nothing stays held. Hashes and sets among the keys are never evicted
 and lose no field, and a write to one evicts strings without using what is set aside. Without a
