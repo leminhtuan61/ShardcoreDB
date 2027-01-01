@@ -234,8 +234,15 @@ verified.
 
 ```sh
 shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcoredb \
-  --peers 1=127.0.0.1:7000
+  --peers 1=127.0.0.1:7000 --cluster-state new
 ```
+
+`--cluster-state new` belongs to the first start only, as in a larger cluster: every later
+start is the same command without it, and then takes only the data directory the node had.
+A node that is alone in `--peers` may be one of several by now, if nodes were added to it. If
+it lost its directory and were started as new, it would begin another cluster and answer
+writes that are lost. The directory has to outlive the process: in a container it belongs on
+a volume ([Replication](replication.md#the-data-directory-has-to-outlive-the-process)).
 
 Nothing is replicated to anywhere. The server listens on its peer ports all the same, so
 they have to be free and it has to be allowed to use them: a node that once founded a larger
@@ -516,7 +523,7 @@ without it.
 | `--node-id N` | This node's id, 1 or higher; one of the ids of `--peers`. Required with `--peers` |
 | `--cluster-id ID` | A number that all nodes of one cluster share, and that tells it apart from another cluster. Required with `--peers` |
 | `--data-dir DIR` | Directory for the logs and snapshots of the node. Required with `--peers`. One server at a time runs on it: a server holds an exclusive lock on the file `LOCK` in it for as long as it runs. `--snapshot-dir` is refused together with `--peers` |
-| `--cluster-state new\|existing\|join` | `new`: this is the first start of a new cluster, the data directory is empty or missing (it is created) and becomes this node's; refused on the directory of a node whose cluster is founded. The cluster begins when every node of `--peers` is up ([Founding a cluster](replication.md#founding-a-cluster)). `existing` (the default): the node starts only on the data directory it had; an empty or missing one is refused, because a node that lost its data cannot rejoin. A node that is alone in `--peers` starts on an empty directory with either. `join`: the first start of a node that a running cluster is to add, on an empty or missing data directory, with `--peers` naming it and nodes of the cluster; it holds nothing until it is added (see [Replication](replication.md#changing-the-members)) |
+| `--cluster-state new\|existing\|join` | `new`: this is the first start of a new cluster, the data directory is empty or missing (it is created) and becomes this node's; refused on the directory of a node whose cluster is founded. The cluster begins when every node of `--peers` is up ([Founding a cluster](replication.md#founding-a-cluster)). `existing` (the default): the node starts only on the data directory it had; an empty or missing one is refused, because a node that lost its data cannot rejoin. That goes for a node that is alone in `--peers` too. `join`: the first start of a node that a running cluster is to add, on an empty or missing data directory, with `--peers` naming it and nodes of the cluster; it holds nothing until it is added (see [Replication](replication.md#changing-the-members)) |
 | `--wal-sync always\|interval:MS\|never` | When the log is synced to the disk: before a write is answered, at most every `MS` milliseconds, or never (default `always`). `interval:MS` is not available yet. Not recorded in `node.meta`: give every node the same. What `never` risks in a cluster is under [Replication](replication.md#--wal-sync) |
 | `--raft-tick-ms MS` | Length of one tick, the unit of the two options below (default 100) |
 | `--raft-election-ticks N` | Ticks without a leader after which a node asks to be elected (default 10); greater than `--raft-heartbeat-ticks` |

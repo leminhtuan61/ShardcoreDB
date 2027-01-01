@@ -85,7 +85,8 @@ if [[ $replicated -eq 1 ]]; then
   data_dir="$(mktemp -d)"
   # A node that is alone listens for others all the same.
   peer_port=$((20000 + RANDOM % 10000))
-  node=(--peers "1=127.0.0.1:$peer_port" --node-id 1 --cluster-id 1 --data-dir "$data_dir")
+  node=(--peers "1=127.0.0.1:$peer_port" --node-id 1 --cluster-id 1 --data-dir "$data_dir"
+    --cluster-state new)
 fi
 "$server_bin" --port 0 ${node[@]+"${node[@]}"} "$@" >"$log" &
 server_pid=$!

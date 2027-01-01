@@ -72,7 +72,8 @@ if [[ "${REPLICATED:-0}" == 1 ]]; then
   data_dir="$(mktemp -d)"
   # A node that is alone listens for others all the same.
   peer_port=$((20000 + RANDOM % 10000))
-  server_args+=(--peers "1=127.0.0.1:$peer_port" --node-id 1 --cluster-id 1 --data-dir "$data_dir")
+  server_args+=(--peers "1=127.0.0.1:$peer_port" --node-id 1 --cluster-id 1 --data-dir "$data_dir"
+    --cluster-state new)
 fi
 "$target_dir/release/shardcoredb" --port 0 --threads "$threads" ${server_args[@]+"${server_args[@]}"} >"$log" &
 server_pid=$!

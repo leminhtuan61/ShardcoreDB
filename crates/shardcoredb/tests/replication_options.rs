@@ -530,6 +530,18 @@ Options:
             // The cluster of a node that is alone is founded at once.
             let alone = TempDir::new();
             let one = ["--peers", "1=127.0.0.1:7000"];
+            // It has to be told all the same: its cluster may have grown
+            // since, and it may have lost its disk.
+            refused_at_start(
+                &node(&alone, &one),
+                &[
+                    "does not exist",
+                    "--cluster-state new",
+                    lost,
+                    "alone in --peers too",
+                    "--cluster-state join",
+                ],
+            );
             started(&node(&alone, &[&one[..], &NEW[..]].concat()));
             refused_at_start(
                 &node(&alone, &[&one[..], &NEW[..]].concat()),

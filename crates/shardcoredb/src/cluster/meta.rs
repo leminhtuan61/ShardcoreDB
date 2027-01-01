@@ -368,7 +368,7 @@ impl Settings {
                 });
             }
         }
-        if !found && !new && !join && self.peers.len() > 1 {
+        if !found && !new && !join {
             let found = match (&lock, shard.is_some() || holds_files(dir)) {
                 (None, _) => Found::Missing,
                 (Some(_), false) => Found::Empty,
@@ -1560,13 +1560,18 @@ mod tests {
     }
 
     #[test]
-    fn a_node_that_is_alone_starts_on_an_empty_directory() {
+    fn a_node_that_is_alone_is_told_that_it_is_new_like_any_other() {
         let dir = TempDir::new();
         let mut settings = with(&["--peers", "1=10.0.0.1:7000"]).unwrap().unwrap();
         settings.data_dir = dir.0.join("data");
+        // Its cluster may have grown, and it may have lost its disk.
+        let error = settings.prepare(4, client(6379)).unwrap_err();
+        assert!(matches!(error, Error::NoMeta { .. }), "{error}");
+        settings.cluster_state = ClusterState::New;
         let claim = settings.prepare(4, client(6379)).unwrap();
         assert!(claim.first_start());
         drop(claim.open(&settings.data_dir).unwrap());
+        settings.cluster_state = ClusterState::Existing;
         assert!(!settings.prepare(4, client(6379)).unwrap().first_start());
         // The first start of a cluster is the first start of any cluster.
         settings.cluster_state = ClusterState::New;

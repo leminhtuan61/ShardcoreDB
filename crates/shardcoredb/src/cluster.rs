@@ -10,16 +10,16 @@
 //!
 //! # A directory without `node.meta`
 //!
-//! A node of a cluster of several nodes must come back with the log it
-//! had: the others count on what it acknowledged and on whom it voted for.
+//! A node of a cluster must come back with the log it had: the others count on what it acknowledged and on whom it voted for.
 //! A directory that has no `node.meta` holds none of that, so a node starts
 //! on one only when it is told why there is none: this is the first start
 //! of a new cluster ([`ClusterState::New`], `--cluster-state new`), or the
 //! node joins a cluster that exists, under an id that was never used in it
 //! ([`ClusterState::Join`], `--cluster-state join`). Neither is taken on a
-//! directory that is already a node's. A node that is alone in its cluster
-//! has nobody to break a promise to, and starts on an empty directory as
-//! it is.
+//! directory that is already a node's. A node that is alone in `--peers` is
+//! told so as well: its cluster may have grown since, and then it is not
+//! alone. Having lost its directory, it would begin another cluster and
+//! answer writes that the one it is of never has.
 //!
 //! # `--peers` after the first start
 //!
@@ -808,8 +808,11 @@ impl fmt::Display for Error {
                  at the first start of a new cluster, which it has to be told: start every \
                  node of a new cluster with --cluster-state new. If this node was part of its \
                  cluster before and has lost its data, it cannot rejoin under its id, because \
-                 the others count on what it had acknowledged and voted for. Replace it: \
-                 start a new node under an id the cluster never had with --cluster-state \
+                 the others count on what it had acknowledged and voted for. Do not start it \
+                 with --cluster-state new: where no other node can tell it that the cluster \
+                 exists, it begins another one, and the writes it then answers are lost. That \
+                 goes for a node that is alone in --peers too, if nodes were added since. \
+                 Replace it: start a new node under an id the cluster never had with --cluster-state \
                  join, add and promote it with MEMBER ADD and MEMBER PROMOTE on the node that \
                  leads, and take the lost one out with MEMBER REMOVE",
                 path.display(),

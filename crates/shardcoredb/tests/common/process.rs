@@ -110,11 +110,12 @@ fn peer_port(data_dir: &Path) -> u16 {
 }
 
 /// The options that make the server a single replicated node with its data
-/// in `data_dir`. It listens for other nodes although it is alone, so each
+/// in `data_dir`, and say that its cluster is new if the directory is not a
+/// node's yet. It listens for other nodes although it is alone, so each
 /// directory has ports of its own, the same at every start.
 pub fn node_args(data_dir: &Path) -> Vec<String> {
     let peers = format!("1=127.0.0.1:{}", peer_port(data_dir));
-    [
+    let mut args = vec![
         "--peers",
         &peers,
         "--node-id",
@@ -123,13 +124,12 @@ pub fn node_args(data_dir: &Path) -> Vec<String> {
         "1",
         "--data-dir",
         data_dir.to_str().expect("a path that is text"),
-    ]
-    .map(str::to_owned)
-    .to_vec()
+    ];
+    args.extend(first_start_args(data_dir));
+    args.into_iter().map(str::to_owned).collect()
 }
 
-/// What a node of a cluster of several is told at its first start and at
-/// no other: that the cluster is new, if its data directory `data_dir` is
+/// What a node is told at its first start and at no other: that the cluster is new, if its data directory `data_dir` is
 /// not a node's yet.
 pub fn first_start_args(data_dir: &Path) -> &'static [&'static str] {
     if data_dir.join("node.meta").exists() {

@@ -2389,6 +2389,17 @@ mod lost_disk {
         cluster.leader();
         cluster.write("b", 40);
 
+        // The command it is started with every day does not take the empty
+        // directory: nobody has said that the cluster is new.
+        assert!(!cluster.start_and_end(1, Start::Again).success());
+        let said = cluster.logged(1);
+        assert!(said.contains("does not exist"), "{said}");
+        assert!(said.contains("if nodes were added since"), "{said}");
+        assert!(
+            said.contains("Do not start it with --cluster-state new"),
+            "{said}"
+        );
+
         assert!(cluster.start(1, Start::New));
         let addr = cluster.addr(1);
         let mut answered = 0;
