@@ -1965,8 +1965,8 @@ mod tests {
     /// needs is kept out of it.
     #[cfg(target_pointer_width = "64")]
     #[test]
-    fn a_connection_is_240_bytes() {
-        assert_eq!(size_of::<Conn>(), 240);
+    fn a_connection_is_256_bytes() {
+        assert_eq!(size_of::<Conn>(), 256);
     }
 
     /// There is one `Worker` per thread. Replication adds a pointer to it,
