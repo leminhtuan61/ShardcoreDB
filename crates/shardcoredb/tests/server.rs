@@ -797,6 +797,10 @@ fn debug_connections_shows_what_is_held_for_a_connection() {
     half.write_all(b"56789\r\n").unwrap();
     expect(&mut half, b"$10\r\n0123456789\r\n");
 
+    // A replicated node has no transactions.
+    if replicated() {
+        return;
+    }
     roundtrip(&mut c, &[b"MULTI"], b"+OK\r\n");
     roundtrip(&mut c, &[b"DEBUG", b"CONNECTIONS"], b"+QUEUED\r\n");
     roundtrip(
