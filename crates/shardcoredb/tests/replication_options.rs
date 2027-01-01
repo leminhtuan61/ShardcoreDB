@@ -469,7 +469,7 @@ Options:
         use std::thread;
         use std::time::{Duration, Instant};
 
-        use shardcoredb::cluster::{META_TMP_NAME, NodeMeta, Opened, Options};
+        use shardcoredb::cluster::{META_TMP_NAME, Options};
 
         use super::{Exit, LISTENING, MOMENT, MOMENTS, PEERS, TempDir, node, refused_as_usage};
 
@@ -717,33 +717,24 @@ Options:
             assert_eq!(exit.stdout, "");
         }
 
-        /// What a server that runs with the command line of [`node`] records
-        /// about its data directory.
-        fn meta_of_node() -> NodeMeta {
+        /// Makes the data directory of `dir` the one of the node of
+        /// [`node`], as the first start of a server does, and returns its
+        /// `node.meta`.
+        fn written_by_a_running_node(dir: &TempDir) -> String {
             let mut options = Options::default();
-            let args = [
-                "--node-id",
-                "1",
-                "--cluster-id",
-                "7",
-                "--data-dir",
-                "unused",
-            ];
+            let data = dir.data();
+            let args = ["--node-id", "1", "--cluster-id", "7", "--data-dir"];
             let mut args = args
                 .into_iter()
+                .chain([data.to_str().unwrap(), "--cluster-state", "new"])
                 .chain(["--peers", PEERS])
                 .map(str::to_owned);
             while let Some(option) = args.next() {
                 assert!(options.accept(&option, &mut args).unwrap());
             }
-            NodeMeta::of(&options.finish(false, None).unwrap().unwrap(), 2)
-        }
-
-        /// Makes the data directory of `dir` the one of the node of
-        /// [`node`], as a server that runs would, and returns its
-        /// `node.meta`.
-        fn written_by_a_running_node(dir: &TempDir) -> String {
-            assert_eq!(meta_of_node().open(&dir.data()).unwrap(), Opened::Created);
+            let settings = options.finish(false, None).unwrap().unwrap();
+            let claim = settings.prepare(2, "127.0.0.1:6379".parse().unwrap());
+            drop(claim.unwrap().open(&data).unwrap());
             fs::read_to_string(dir.meta()).unwrap()
         }
 
@@ -796,7 +787,7 @@ Options:
             let written = written_by_a_running_node(&dir);
             assert!(
                 written
-                    .starts_with("shardcoredb-node-meta 3\ncluster-id 7\nnode-id 1\nthreads 2\n"),
+                    .starts_with("shardcoredb-node-meta 4\ncluster-id 7\nnode-id 1\nthreads 2\n"),
                 "{written}"
             );
             started(&node(&dir, &[]));
@@ -880,6 +871,10 @@ Options:
             let tmp = dir.data().join(META_TMP_NAME);
             fs::rename(dir.meta(), &tmp).unwrap();
             fs::write(&tmp, &written[..10]).unwrap();
+            // No log was made before that.
+            for shard in ["shard-0", "shard-1"] {
+                fs::remove_dir_all(dir.data().join(shard)).unwrap();
+            }
             // The server that starts writes the file anew, if it is told
             // that this is a first start.
             refused_at_start(&node(&dir, &[]), &["is empty", "--cluster-state new"]);

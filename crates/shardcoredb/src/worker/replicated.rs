@@ -439,7 +439,7 @@ use shardcoredb_replication::shard::{
     ChangeError, Do, Fatal, LinkError, LinkNews, Links, Output, ShardConfig, SnapshotMeta,
 };
 use shardcoredb_replication::ticks::{Due, Ticker};
-use shardcoredb_replication::wal::SnapshotMark;
+use shardcoredb_replication::wal::{SEGMENT_HEADER_LEN, SnapshotMark};
 use shardcoredb_storage::{Engine, ShardStore};
 
 use self::transfer::Transfers;
@@ -448,7 +448,7 @@ use crate::cluster::names::Answer;
 use crate::cluster::reach::{Next, Reach, Source};
 use crate::cluster::{
     CatchingUp, FoundingStatus, META_NAME, NodeMeta, NodeStatus, Peer, Roster, Settings,
-    ShardFigures, WalSync, random, removed_message,
+    ShardFigures, WalSync, logs, random, removed_message,
 };
 use crate::dispatch::replicated::{Replica, Stop, Waiting, describe_members, members_asked};
 use crate::dispatch::{SHARD_LAYOUT, ShardOutcome};
@@ -672,6 +672,17 @@ impl MetaWriter {
         if left != self.meta.catching_up {
             self.meta.catching_up = left;
             self.pending = true;
+        }
+    }
+
+    /// Takes over how far the logs of the shards have got.
+    fn logs(&mut self, status: &NodeStatus) {
+        for (shard, number) in (0..).zip(self.meta.logs.iter_mut().flatten()) {
+            let synced = status.log(shard);
+            if synced > *number {
+                *number = synced;
+                self.pending = true;
+            }
         }
     }
 
@@ -1058,7 +1069,9 @@ fn member_failed(shard: usize, stop: Stop) -> io::Error {
              disk lost what was written and not synced. Such a node cannot rejoin its cluster \
              under its id, because the others count on what it had acknowledged. {REPLACE}"
         ),
-        false if matches!(stop, Stop::Log(Fatal::Unfit { .. })) => format!(". {REPLACE}"),
+        false if matches!(stop, Stop::Log(Fatal::Unfit { .. } | Fatal::Diverged(_))) => {
+            format!(". {REPLACE}")
+        }
         false => String::new(),
     };
     io::Error::other(format!(
@@ -1476,8 +1489,13 @@ impl Worker {
             replication.status.set_caught_up(id);
             replication.recording = true;
         }
+        if let Some((segment, end)) = store.wal().map(WalFile::synced) {
+            let records = end > SEGMENT_HEADER_LEN as u64;
+            (replication.status).set_log(id, logs::files(segment, records));
+        }
         if let Some(meta) = &mut replication.meta {
             meta.caught_up(&replication.status);
+            meta.logs(&replication.status);
             for shard in meta.tick() {
                 replication.status.set_caught_up_recorded(shard);
             }

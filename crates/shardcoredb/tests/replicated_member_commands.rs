@@ -2234,7 +2234,7 @@ mod lost_disk {
     fn without_a_mark(cluster: &Cluster, node: u64) {
         let path = cluster.data(node).join("node.meta");
         let text = fs::read_to_string(&path).unwrap();
-        let later = ["founding ", "founders ", "founder ", "checksum "];
+        let later = ["founding ", "founders ", "founder ", "logs ", "checksum "];
         let mut old = String::from("shardcoredb-node-meta 2\n");
         for line in text.lines().skip(1) {
             if !later.iter().any(|name| line.starts_with(name)) {
@@ -2429,5 +2429,237 @@ mod lost_disk {
         assert_eq!(get, Reply::Bulk(None));
         assert_eq!(mark(&cluster, leader), first);
         cluster.write("c", 10);
+    }
+
+    /// A cluster that began with node 1 and has grown to three, with a few
+    /// writes on all of them. Node 1 is down, and has been out of reach
+    /// for two elections. `None`: io_uring is not available.
+    fn grown(name: &str) -> Option<Cluster> {
+        let mut cluster = Cluster::new(name, 3);
+        cluster.founders = 1;
+        // One file per log, and no snapshot.
+        cluster.snapshot_bytes = "67108864";
+        if !cluster.start(1, Start::New) {
+            return None;
+        }
+        for node in 2..=3u64 {
+            let id = node.to_string();
+            assert!(cluster.start(node, Start::Join));
+            let add = ["MEMBER", "ADD", &id, &cluster.address(node)];
+            assert_eq!(cluster.member(&add), ok());
+            cluster.promote(node);
+        }
+        cluster.agree(&[1, 2, 3], 4, &[1, 2, 3], &[]);
+        cluster.write("a", 20);
+        let leader = cluster.leader();
+        cluster.caught_up(1, leader);
+        cluster.kill(1);
+        for round in ["b", "c"] {
+            cluster.write(round, 10);
+            for node in [2, 3] {
+                cluster.kill(node);
+                assert!(cluster.start(node, Start::Again));
+            }
+        }
+        cluster.write("d", 10);
+        Some(cluster)
+    }
+
+    /// What a start of `node` says that is refused. Nothing of its data
+    /// directory has changed by it.
+    fn refused(cluster: &mut Cluster, node: u64) -> String {
+        let list = |cluster: &Cluster| {
+            let mut names = Vec::new();
+            let mut left = vec![cluster.data(node)];
+            while let Some(dir) = left.pop() {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    match path.is_dir() {
+                        true => left.push(path.clone()),
+                        false if path.ends_with("LOCK") => {}
+                        false => names.push((path.clone(), fs::read(&path).unwrap())),
+                    }
+                    if path.is_dir() {
+                        names.push((path, Vec::new()));
+                    }
+                }
+            }
+            names.sort();
+            names
+        };
+        let before = list(cluster);
+        assert!(!cluster.start_and_end(node, Start::Again).success());
+        assert!(list(cluster) == before, "the start changed the directory");
+        cluster.logged(node)
+    }
+
+    /// The first node of a cluster that has grown keeps `node.meta` and
+    /// loses the directories of its shards. Opened as shards that never
+    /// ran, they would have elected a leader by themselves, and the node
+    /// would have answered writes that the cluster does not have. It does
+    /// not start, and the cluster goes on.
+    #[test]
+    fn a_node_that_lost_the_directories_of_its_shards_is_refused() {
+        let Some(mut cluster) = grown("shards-gone") else {
+            return;
+        };
+        let shard =
+            |cluster: &Cluster, shard: usize| cluster.data(1).join(format!("shard-{shard}"));
+        let aside = cluster.data(1).with_file_name("aside");
+        fs::rename(shard(&cluster, 1), &aside).unwrap();
+        let said = refused(&mut cluster, 1);
+        let one = "has lost what it held of its shards: the directory shard-1 is not there. No";
+        assert!(said.contains(one), "{said}");
+        assert!(said.contains("--cluster-state join"), "{said}");
+
+        // In the place of the other: neither is taken.
+        let first = shard(&cluster, 0);
+        fs::rename(&first, shard(&cluster, 1)).unwrap();
+        fs::rename(&aside, &first).unwrap();
+        let said = refused(&mut cluster, 1);
+        for part in [
+            "shard-0 holds a log of shard 1 of 2 of node 1 in cluster 7; ",
+            "shard-1 holds a log of shard 0 of 2 of node 1 in cluster 7. ",
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+
+        for gone in 0..THREADS {
+            fs::remove_dir_all(shard(&cluster, gone)).unwrap();
+        }
+        let said = refused(&mut cluster, 1);
+        let both = "the directory shard-0 is not there; the directory shard-1 is not there. ";
+        assert!(said.contains(both), "{said}");
+        cluster.check("a", 20);
+        cluster.check("d", 10);
+    }
+
+    /// Directories that were put back as they were: the node goes on.
+    #[test]
+    fn a_node_whose_directories_are_put_back_goes_on() {
+        let Some(mut cluster) = grown("shards-back") else {
+            return;
+        };
+        let (from, to) = (cluster.data(1).join("shard-1"), cluster.data(1).join("x"));
+        fs::rename(&from, &to).unwrap();
+        refused(&mut cluster, 1);
+        fs::rename(&to, &from).unwrap();
+        assert!(cluster.start(1, Start::Again));
+        let leader = cluster.leader();
+        cluster.caught_up(1, leader);
+        cluster.check("d", 10);
+    }
+
+    /// One file of a shard is gone, of those that a shard that has written
+    /// snapshots cannot do without: the snapshot that its log goes on from,
+    /// or the newest file of the log. With the file put back the node goes
+    /// on.
+    #[test]
+    fn a_node_that_lost_a_file_its_shard_needs_is_refused() {
+        let Some(mut cluster) = Cluster::started("file-gone", 3) else {
+            return;
+        };
+        for round in 0.. {
+            assert!(round < 200, "no log was cut short");
+            cluster.write(&format!("w{round}"), 50);
+            let cut = |node| cluster.info(node, "raft_compactions").parse::<u64>();
+            if (1..=3).all(|node| cut(node).unwrap() >= 2 * THREADS as u64) {
+                break;
+            }
+        }
+        cluster.logs_cut();
+        let lost = (1..=3).find(|node| *node != cluster.leader()).unwrap();
+        // The file says what is synced a moment later.
+        thread::sleep(Duration::from_millis(1000));
+        cluster.kill(lost);
+        let aside = cluster.data(lost).with_file_name("aside");
+        for (kind, said) in [
+            (
+                "snap-",
+                &["the log follows a snapshot at", "the log begins at"][..],
+            ),
+            (
+                "wal-",
+                &["shard-0 holds no log file", "log file in shard-0"],
+            ),
+        ] {
+            fs::create_dir(&aside).unwrap();
+            let shard = cluster.data(lost).join("shard-0");
+            let mut files: Vec<_> = fs::read_dir(&shard)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with(kind))
+                .collect();
+            files.sort();
+            // Of the snapshots all, of the log the newest.
+            let gone = match kind {
+                "wal-" => files.split_off(files.len() - 1),
+                _ => files,
+            };
+            assert!(!gone.is_empty(), "no {kind} file");
+            for name in &gone {
+                fs::rename(shard.join(name), aside.join(name)).unwrap();
+            }
+            let message = refused(&mut cluster, lost);
+            assert!(said.iter().any(|part| message.contains(part)), "{message}");
+            for name in &gone {
+                fs::rename(aside.join(name), shard.join(name)).unwrap();
+            }
+            fs::remove_dir(&aside).unwrap();
+        }
+        assert!(cluster.start(lost, Start::Again));
+        let leader = cluster.leader();
+        cluster.caught_up(lost, leader);
+        cluster.check("w0", 50);
+    }
+
+    /// The logs of that node are cut back behind their first record, which
+    /// looks like the end of a write that a crash interrupted: the start
+    /// takes them. Alone, the node goes by the members the cluster began
+    /// with, leads, and answers writes. As soon as it hears from the
+    /// cluster it ends, and is counted for nothing that it does not hold.
+    #[test]
+    fn a_node_that_has_committed_another_log_than_its_cluster_ends() {
+        let Some(mut cluster) = grown("another-log") else {
+            return;
+        };
+        cluster.kill(2);
+        cluster.kill(3);
+        for shard in 0..THREADS {
+            let dir = cluster.data(1).join(format!("shard-{shard}"));
+            let files: Vec<PathBuf> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            let [log] = &files[..] else {
+                panic!("one file is expected: {files:?}");
+            };
+            // The header of the file, and the first record: its length is
+            // in its first four bytes, behind sixteen of its own.
+            let bytes = fs::read(log).unwrap();
+            let length = u32::from_le_bytes(bytes[64..68].try_into().unwrap());
+            fs::write(log, &bytes[..64 + 16 + length as usize]).unwrap();
+        }
+        assert!(cluster.start(1, Start::Again));
+        cluster.write("lost", 40);
+        for node in [2, 3] {
+            assert!(cluster.start(node, Start::Again));
+        }
+        assert!(
+            ended_within(&mut cluster, 1, Duration::from_secs(20)),
+            "node 1 goes on: {}",
+            cluster.logged(1)
+        );
+        let said = cluster.logged(1);
+        assert!(said.contains("and has another entry"), "{said}");
+        assert!(said.contains("Replace it"), "{said}");
+        // The cluster has every write of its own, and none of the others.
+        for (prefix, count) in [("a", 20), ("b", 10), ("c", 10), ("d", 10)] {
+            cluster.check(prefix, count);
+        }
+        assert!(!cluster.gone(2) && !cluster.gone(3));
+        let leader = cluster.leader();
+        let keys = cluster.call(leader, &["DBSIZE"]);
+        assert_eq!(keys, Reply::Integer(50));
     }
 }

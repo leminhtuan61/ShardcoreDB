@@ -132,12 +132,24 @@
 //! sends it. A founder, which has promised nothing before, has no such
 //! line.
 //!
+//! # The logs
+//!
+//! The `logs` line says how many files the log of each shard has been
+//! through, and with that that every shard has been opened: see
+//! [`logs`](super::logs). It is the last line before the checksum, and is
+//! missing only in a file whose first start ended before the logs were
+//! made, and in one of an earlier version.
+//!
+//! ```text
+//! logs 0 3 1 2
+//! ```
+//!
 //! # Writing
 //!
 //! The file is written under a temporary name, synced, renamed, and the
 //! directory is synced: at the first start, with every stage of the
-//! founding, whenever the members have changed and when a shard has caught
-//! up. A server that dies before the first rename leaves no `node.meta`,
+//! founding, whenever the members have changed, when a shard has caught up
+//! and when a shard has begun another log file. A server that dies before the first rename leaves no `node.meta`,
 //! and its next start is a first start again; one that dies before a later
 //! rename leaves the file as it was.
 
@@ -155,7 +167,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use super::{
     ClusterState, Difference, DirLock, Error, Found, LOCK_NAME, META_NAME, META_TMP_NAME,
-    META_VERSION, Peer, Settings, parse_address, peer_list,
+    META_VERSION, Peer, Settings, logs, parse_address, peer_list,
 };
 use crate::dispatch::SHARD_LAYOUT;
 use crate::snapshot::{REPLICATED_FORMAT_VERSION, REPLICATED_IDS_FORMAT_VERSION};
@@ -166,6 +178,9 @@ const META_VERSION_1: u32 = 1;
 /// The version of the file that says nothing of a founding, and of no
 /// shard that it has not caught up.
 const META_VERSION_2: u32 = 2;
+
+/// The version of the file that says nothing of the logs.
+const META_VERSION_3: u32 = 3;
 
 /// The members a cluster begins with when it is started with these
 /// `--peers`: all of them vote, each at its address, and nothing has
@@ -396,6 +411,18 @@ impl Settings {
                         members: members.collect(),
                     });
                 }
+                let missing = logs::check(dir, stored.identity(), stored.logs.as_deref());
+                let missing = missing.map_err(|error| Error::Io {
+                    action: "look for the logs of the shards in",
+                    path: dir.clone(),
+                    error,
+                })?;
+                if !missing.is_empty() {
+                    return Err(Error::ShardsLost {
+                        path: dir.clone(),
+                        missing,
+                    });
+                }
                 warnings.extend(stored.peers_warning(self));
                 (stored, Some(version))
             }
@@ -509,10 +536,10 @@ impl Claim {
     }
 
     /// Makes the directory this node's: creates it if it is missing, locks
-    /// it if that was not done yet, and writes `node.meta` if there is
-    /// none. Returns the lock, which the server holds for as long as it
-    /// runs.
-    pub fn open(self, dir: &Path) -> Result<DirLock, Error> {
+    /// it if that was not done yet, writes `node.meta` if there is none, and
+    /// makes the log of every shard if that was not done yet. Returns the
+    /// lock, which the server holds for as long as it runs.
+    pub fn open(mut self, dir: &Path) -> Result<DirLock, Error> {
         let lock = match self.lock {
             Some(lock) => lock,
             None => {
@@ -545,6 +572,16 @@ impl Claim {
                 self.meta.write(dir).map_err(io("write anew", META_NAME))?;
             }
             Some(_) => {}
+        }
+        if self.meta.logs.is_none() {
+            // In this order: the file never speaks of a log that is not
+            // there. What a log that goes on already has is brought
+            // forward once its files are known to be synced.
+            logs::create(dir, self.meta.identity()).map_err(io("make the logs in", ""))?;
+            self.meta.logs = Some(vec![0; self.meta.threads as usize]);
+            self.meta
+                .write_at(dir, ["logs-write", "logs-rename"])
+                .map_err(io("write anew", META_NAME))?;
         }
         Ok(lock)
     }
@@ -606,6 +643,10 @@ pub struct NodeMeta {
     /// The shards that have not caught up since the node was empty;
     /// `None` if all have.
     pub catching_up: Option<CatchingUp>,
+    /// How many files the log of each shard has been through that are known
+    /// to have been synced with records in them. `None` before the logs were made: no shard has run then, if
+    /// the file is of this version.
+    pub logs: Option<Vec<u64>>,
 }
 
 /// Whether [`NodeMeta::open`] found the data directory new.
@@ -648,6 +689,17 @@ impl NodeMeta {
             peers,
             founding: settings.founding(1),
             catching_up,
+            logs: None,
+        }
+    }
+
+    /// Whose logs the directory holds; those of the first shard.
+    fn identity(&self) -> wal::Identity {
+        wal::Identity {
+            cluster: self.cluster_id,
+            node: self.node_id,
+            shard: 0,
+            shards: self.threads,
         }
     }
 
@@ -732,6 +784,15 @@ impl NodeMeta {
                 text.push('\n');
             }
         }
+        if version == META_VERSION
+            && let Some(logs) = &self.logs
+        {
+            text.push_str("logs");
+            for number in logs {
+                text.push_str(&format!(" {number}"));
+            }
+            text.push('\n');
+        }
         let checksum = xxh3_64(text.as_bytes());
         text.push_str(&format!("checksum {checksum:016x}\n"));
         text
@@ -777,6 +838,7 @@ impl NodeMeta {
             None if text.is_empty() => return Err(damaged("it is empty".to_owned())),
             None => return Err(damaged("it does not begin as a node.meta file".to_owned())),
             Some(version) if version == META_VERSION.to_string() => META_VERSION,
+            Some(version) if version == META_VERSION_3.to_string() => META_VERSION_3,
             Some(version) if version == META_VERSION_2.to_string() => META_VERSION_2,
             Some(version) if version == META_VERSION_1.to_string() => META_VERSION_1,
             Some(version) => {
@@ -935,6 +997,12 @@ impl NodeMeta {
             }
             catching_up = Some(CatchingUp { began, shards });
         }
+        let mut logs = None;
+        if let Some(line) = lines.next_if(|line| line.starts_with("logs ")) {
+            let numbers: Result<Vec<u64>, _> = line.split(' ').skip(1).map(str::parse).collect();
+            let numbers = numbers.ok().filter(|all| all.len() == threads as usize);
+            logs = Some(numbers.ok_or_else(|| format!("the field 'logs' has the value '{line}'"))?);
+        }
         Ok(Self {
             cluster_id,
             node_id,
@@ -947,6 +1015,7 @@ impl NodeMeta {
             members,
             founding,
             catching_up,
+            logs,
         })
     }
 
@@ -1201,7 +1270,7 @@ mod tests {
         settings.cluster_state = ClusterState::New;
         let shards = |data: &Path| {
             for shard in ["shard-0", "shard-1"] {
-                fs::create_dir(data.join(shard)).unwrap();
+                fs::create_dir_all(data.join(shard)).unwrap();
                 fs::write(data.join(shard).join("wal-0000000000000001.log"), b"log").unwrap();
             }
         };
@@ -1347,7 +1416,9 @@ mod tests {
         let claim = settings.prepare(4, client(6379)).unwrap();
         assert!(claim.first_start());
         let lock = claim.open(&settings.data_dir).unwrap();
-        assert_eq!(names(&settings.data_dir), [LOCK_NAME, META_NAME]);
+        let shards = ["shard-0", "shard-1", "shard-2", "shard-3"];
+        let held = [&[LOCK_NAME, META_NAME], &shards[..]].concat();
+        assert_eq!(names(&settings.data_dir), held);
         drop(lock);
         // As long as the cluster is not founded it is as new as before,
         // and a start may say so.
@@ -1366,7 +1437,9 @@ mod tests {
 
         // Logs without the file are not a new directory either.
         fs::remove_file(settings.data_dir.join(META_NAME)).unwrap();
-        fs::create_dir(settings.data_dir.join("shard-0")).unwrap();
+        for shard in &shards[1..] {
+            fs::remove_dir_all(settings.data_dir.join(shard)).unwrap();
+        }
         settings.cluster_state = ClusterState::New;
         let error = settings.prepare(4, client(6379)).unwrap_err();
         assert!(matches!(error, Error::NotNew { .. }), "{error}");
@@ -1413,7 +1486,7 @@ mod tests {
         let lines = |meta: &NodeMeta| {
             let text = meta.encode();
             let from = text.find("founding ").unwrap();
-            let to = text.find("checksum ").unwrap();
+            let to = text.find("logs 0 0 0 0\nchecksum ").unwrap();
             text[from..to].to_owned()
         };
         let none = "0000000000000000";
@@ -1621,7 +1694,7 @@ mod tests {
         assert_eq!(meta.snapshot_format, REPLICATED_FORMAT_VERSION);
         let text = meta.encode();
         let expected = format!(
-            "shardcoredb-node-meta 3\ncluster-id 7\nnode-id 1\nthreads 4\n\
+            "shardcoredb-node-meta 4\ncluster-id 7\nnode-id 1\nthreads 4\n\
              shard-layout {SHARD_LAYOUT:016x}\nlog-format 2\nentry-format 1\n\
              snapshot-format 3\npeers 3\npeer 1 10.0.0.1:7000\npeer 2 10.0.0.2:7000\n\
              peer 3 10.0.0.3:7000\nmembers-epoch 0\nhighest-id 3\nmembers 3\n\
@@ -2106,7 +2179,7 @@ mod tests {
         meta.write(&dir.0).unwrap();
         let text = fs::read_to_string(dir.meta()).unwrap();
         assert!(
-            text.contains("founders 0\ncatching-up join 1 3\nchecksum "),
+            text.contains("founders 0\ncatching-up join 1 3\nlogs 0 0 0 0\nchecksum "),
             "{text}"
         );
         settings.cluster_state = ClusterState::Existing;
@@ -2170,11 +2243,13 @@ mod tests {
         let (read, version) = NodeMeta::read(&dir.0).unwrap().unwrap();
         assert_eq!(version, META_VERSION_1);
         // It is founded, without a mark.
-        let expected = NodeMeta {
+        let mut expected = NodeMeta {
             founding: Record::unmarked(),
             ..NodeMeta::of(&settings, 4)
         };
         assert_eq!(read, expected);
+        // The start makes the logs, and writes down that it has.
+        expected.logs = Some(vec![0; 4]);
         // Checked like any other, and left alone until the server starts.
         let error = settings.prepare(8, client(6379)).unwrap_err();
         assert!(matches!(error, Error::Mismatch { .. }), "{error}");
@@ -2215,6 +2290,150 @@ mod tests {
         assert!(matches!(error, Error::Damaged { .. }), "{error}");
     }
 
+    /// A data directory of two shards that were opened, and its settings.
+    fn opened(dir: &TempDir) -> Settings {
+        let mut settings = settings();
+        settings.data_dir = dir.0.clone();
+        settings.cluster_state = ClusterState::New;
+        drop(settings.prepare(2, client(6379)).unwrap().open(&dir.0));
+        settings.cluster_state = ClusterState::Existing;
+        settings
+    }
+
+    /// Log file `number` of `shard`, with something behind its header.
+    fn log_file(dir: &TempDir, shard: u32, number: u64) {
+        let (stored, _) = NodeMeta::read(&dir.0).unwrap().unwrap();
+        let header = wal::SegmentHeader {
+            identity: wal::Identity {
+                shard,
+                ..stored.identity()
+            },
+            sequence: number,
+            first_index: number * 10 + 1,
+        };
+        let mut bytes = Vec::new();
+        header.encode(&mut bytes);
+        bytes.extend_from_slice(&[1; 40]);
+        let path = dir.0.join(format!("shard-{shard}"));
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join(logs::segment_name(header.first_index)), bytes).unwrap();
+    }
+
+    /// What a start says is missing of the shards of `dir`.
+    fn missing(settings: &Settings) -> Vec<String> {
+        match settings.prepare(2, client(6379)) {
+            Ok(_) => Vec::new(),
+            Err(Error::ShardsLost { missing, .. }) => missing,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn a_start_that_finds_the_logs_of_some_shards_gone_names_each_of_them() {
+        let dir = TempDir::new();
+        let settings = opened(&dir);
+        let (mut stored, _) = NodeMeta::read(&dir.0).unwrap().unwrap();
+        assert_eq!(stored.logs, Some(vec![0, 0]));
+        assert!(stored.encode().contains("\nlogs 0 0\nchecksum "));
+        // A server that went down before any shard had written a record.
+        assert!(missing(&settings).is_empty());
+
+        fs::remove_dir_all(dir.0.join("shard-1")).unwrap();
+        let gone = "the directory shard-1 is not there";
+        assert_eq!(missing(&settings), [gone]);
+        fs::create_dir(dir.0.join("shard-1")).unwrap();
+        assert_eq!(missing(&settings), ["shard-1 holds no log file"]);
+        // A snapshot without the log behind it is not enough.
+        fs::write(dir.0.join("shard-1/shard-1.snap"), b"x").unwrap();
+        assert_eq!(missing(&settings), ["shard-1 holds no log file"]);
+        fs::remove_dir_all(dir.0.join("shard-0")).unwrap();
+        fs::remove_dir_all(dir.0.join("shard-1")).unwrap();
+        let both = ["the directory shard-0 is not there", gone];
+        assert_eq!(missing(&settings), both);
+
+        let error = settings.prepare(2, client(6379)).unwrap_err().to_string();
+        assert!(error.contains(&both.join("; ")), "{error}");
+        assert!(error.contains("--cluster-state join"), "{error}");
+        // Nothing was written by all of that.
+        assert!(!dir.0.join("shard-0").exists());
+
+        // The newest files: a log that is shorter than the file says.
+        (0..3).for_each(|number| log_file(&dir, 0, number));
+        log_file(&dir, 1, 0);
+        stored.logs = Some(vec![3, 1]);
+        stored.write(&dir.0).unwrap();
+        assert!(missing(&settings).is_empty());
+        let only = dir.0.join("shard-1").join(logs::segment_name(1));
+        let whole = fs::read(&only).unwrap();
+        fs::write(&only, &whole[..wal::SEGMENT_HEADER_LEN]).unwrap();
+        let empty = "the newest log file in shard-1, number 0, has lost its records";
+        assert_eq!(missing(&settings), [empty]);
+        fs::write(&only, whole).unwrap();
+        let newest = dir.0.join("shard-0").join(logs::segment_name(21));
+        fs::write(&newest, b"no header").unwrap();
+        let file = "the log file wal-0000000000000015.log in shard-0 does not begin as one";
+        assert_eq!(missing(&settings), [file]);
+        fs::remove_file(newest).unwrap();
+        let short = "the newest log file in shard-0 is number 1, and number 2 was written";
+        assert_eq!(missing(&settings), [short]);
+    }
+
+    #[test]
+    fn shards_that_have_changed_places_are_refused() {
+        let dir = TempDir::new();
+        let settings = opened(&dir);
+        let at = |name: &str| dir.0.join(name);
+        fs::rename(at("shard-0"), at("aside")).unwrap();
+        fs::rename(at("shard-1"), at("shard-0")).unwrap();
+        fs::rename(at("aside"), at("shard-1")).unwrap();
+        let missing = missing(&settings);
+        assert_eq!(missing.len(), 2);
+        let first = "shard-0 holds a log of shard 1 of 2 of node";
+        assert!(missing[0].starts_with(first), "{missing:?}");
+    }
+
+    #[test]
+    fn a_first_start_that_ended_early_is_taken_as_long_as_no_shard_has_run() {
+        let dir = TempDir::new();
+        let settings = opened(&dir);
+        let (stored, _) = NodeMeta::read(&dir.0).unwrap().unwrap();
+        let unrecorded = NodeMeta {
+            logs: None,
+            ..stored.clone()
+        };
+        let version_3 = NodeMeta {
+            founding: Record::unmarked(),
+            ..unrecorded.clone()
+        };
+        let version_3 = version_3.encode_as(META_VERSION_3);
+        assert!(!version_3.contains("logs"));
+        for text in [unrecorded.encode(), version_3] {
+            let begin = || {
+                let _ = fs::remove_dir_all(dir.0.join("shard-0"));
+                let _ = fs::remove_dir_all(dir.0.join("shard-1"));
+                fs::write(dir.meta(), &text).unwrap();
+            };
+            // It ended before the logs were made, or while they were.
+            begin();
+            fs::create_dir(dir.0.join("shard-0")).unwrap();
+            let cut = dir.0.join("shard-0").join(logs::segment_name(1));
+            fs::write(&cut, [0; 7]).unwrap();
+            drop(settings.prepare(2, client(6379)).unwrap().open(&dir.0));
+            let (read, version) = NodeMeta::read(&dir.0).unwrap().unwrap();
+            assert_eq!((read.logs, version), (Some(vec![0, 0]), META_VERSION));
+            assert_eq!(fs::read(&cut).unwrap().len(), wal::SEGMENT_HEADER_LEN);
+
+            // One shard has run, so both have: the other one is missed.
+            begin();
+            log_file(&dir, 1, 4);
+            assert_eq!(missing(&settings), ["the directory shard-0 is not there"]);
+            // With both there, the start goes on with what they hold.
+            log_file(&dir, 0, 0);
+            drop(settings.prepare(2, client(6379)).unwrap().open(&dir.0));
+            assert!(missing(&settings).is_empty());
+        }
+    }
+
     #[test]
     fn a_node_joins_on_an_empty_directory_only() {
         let dir = TempDir::new();
@@ -2243,7 +2462,7 @@ mod tests {
             text.contains(
                 "\npeers 0\nmembers-epoch 0\nhighest-id 0\nmembers 0\n\
                  founding joining 0000000000000000 0000000000000000\nfounders 0\n\
-                 catching-up join 0 1 2 3\nchecksum "
+                 catching-up join 0 1 2 3\nlogs 0 0 0 0\nchecksum "
             ),
             "{text}"
         );
@@ -2259,9 +2478,11 @@ mod tests {
         };
         refused(&settings, "node.meta, the file of a node that has started");
         fs::remove_file(settings.data_dir.join(META_NAME)).unwrap();
-        fs::create_dir(settings.data_dir.join("shard-1")).unwrap();
+        for shard in ["shard-0", "shard-2", "shard-3"] {
+            fs::remove_dir_all(settings.data_dir.join(shard)).unwrap();
+        }
         refused(&settings, "shard-1, the logs and snapshots of a shard");
-        fs::remove_dir(settings.data_dir.join("shard-1")).unwrap();
+        fs::remove_dir_all(settings.data_dir.join("shard-1")).unwrap();
         fs::write(settings.data_dir.join("notes"), "x").unwrap();
         refused(&settings, "'notes'");
         fs::remove_file(settings.data_dir.join("notes")).unwrap();
@@ -2325,14 +2546,14 @@ mod tests {
         let dir = TempDir::new();
         fs::write(
             dir.meta(),
-            sealed("shardcoredb-node-meta 4\ncluster-id 7\n"),
+            sealed("shardcoredb-node-meta 5\ncluster-id 7\n"),
         )
         .unwrap();
         let error = NodeMeta::of(&settings(), 4).open(&dir.0).unwrap_err();
         let message = error.to_string();
         assert!(matches!(error, Error::MetaVersion { .. }), "{message}");
         assert!(
-            message.contains("has format version 4, this server reads the versions 1 to 3"),
+            message.contains("has format version 5, this server reads the versions 1 to 4"),
             "{message}"
         );
     }
