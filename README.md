@@ -221,6 +221,10 @@ What it does not do:
 - **A write can stay without an answer**: if the leader loses the
   majority while the write is in its log, the connection is closed, and
   the write may still take effect.
+- **A disk that is too slow leaves the cluster without a leader**: while a
+  sync takes about as long as the election timeout (one second by
+  default), no writes are taken. Answered writes are not lost
+  ([measurements](docs/replication.md#the-election-timeout-and-the-disk)).
 - **No authentication and no encryption between nodes.**
 - **Tested on one machine at a time**, with the nodes reaching each other
   over loopback: on x86-64 by the jobs of the pull requests that change

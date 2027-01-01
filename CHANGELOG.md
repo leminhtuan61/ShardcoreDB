@@ -68,6 +68,10 @@ The commands and their options are in [docs/commands.md](docs/commands.md).
   streams, no blocking commands, no cluster mode, no configuration file.
 - Shutdown is not graceful: requests in progress are abandoned.
 - Linux with kernel 6.0 or later, at most 256 threads.
+- Most kernels have a fault by which, rarely, the wake-up for input that
+  has arrived is lost; the server finds such input by itself after about
+  100 ms
+  ([which kernels](docs/limitations.md#current-limitations-of-the-code-on-main)).
 - All performance figures come from one laptop (a Docker Desktop VM on an
   Apple M1 Pro) and say nothing about more than 4 cores.
 
