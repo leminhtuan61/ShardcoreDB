@@ -248,6 +248,21 @@ impl CollectionCommand {
         request.args().skip(2).take(members)
     }
 
+    /// The elements the command adds to a list, if it is one that adds any,
+    /// each with the end it is added at.
+    pub(crate) fn pushed<'a>(
+        self,
+        request: Request<'_, 'a>,
+    ) -> impl Iterator<Item = (End, &'a [u8])> {
+        let pushes = matches!(self, Self::Lpush | Self::Rpush);
+        let elements = if pushes { usize::MAX } else { 0 };
+        request
+            .args()
+            .skip(2)
+            .take(elements)
+            .map(move |element| (self.end(), element))
+    }
+
     /// The end of the list a command works on.
     fn end(self) -> End {
         match self {

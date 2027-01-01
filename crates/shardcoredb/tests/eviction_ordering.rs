@@ -245,6 +245,10 @@ impl ServerStore for Checked {
     fn list_push_need(&self, key: &[u8], end: End, elements: &[&[u8]], now_ms: u64) -> usize {
         ServerStore::list_push_need(&self.engine, key, end, elements, now_ms)
     }
+
+    fn list_changes_need(&self, key: &[u8], elements: &[&[u8]], now_ms: u64) -> usize {
+        ServerStore::list_changes_need(&self.engine, key, elements, now_ms)
+    }
 }
 
 /// Dispatchers, the batches between them, and clients with one connection
@@ -805,6 +809,36 @@ fn a_full_shard_makes_room_for_a_hash_that_grows_in_a_transaction() {
             );
             net.assert_idle();
         }
+    }
+}
+
+/// The same for a list that grows at both ends and loses elements on the way.
+#[test]
+fn a_full_shard_makes_room_for_a_list_that_grows_in_a_transaction() {
+    const ROUNDS: usize = 2_000;
+    let element = [b'e'; 20];
+    let list = key_on(1, "list");
+    for client in 0..2 {
+        let mut net = full(EvictionPolicy::AllKeysClock);
+        let mut commands: Vec<Vec<&[u8]>> = Vec::new();
+        for _ in 0..ROUNDS {
+            commands.push(vec![b"RPUSH", &list, &element]);
+            commands.push(vec![b"LPUSH", &list, &element, &element]);
+            commands.push(vec![b"RPOP", &list]);
+        }
+        let before = net.store(1).len();
+        net.send_transaction(client, &commands);
+        net.settle();
+        let reply = net.take_transaction(client, commands.len());
+        assert_eq!(reply.matches("\r\n$20\r\n").count(), ROUNDS);
+        assert!(!reply.contains("\r\n-"), "a push was refused");
+        assert_eq!(
+            net.call(client, &[b"LLEN", &list]),
+            format!(":{}\r\n", 2 * ROUNDS)
+        );
+        let after = net.store(1).len();
+        assert!(after > before / 2, "{after} of {before} keys are left");
+        net.assert_idle();
     }
 }
 

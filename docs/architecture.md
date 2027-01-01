@@ -914,7 +914,7 @@ transaction is refused with `-EXECABORT Transaction discarded because of: OOM co
 allowed when used memory > 'maxmemory'.`; a share without writes is never refused. So no
 command fails for lack of memory halfway, as in Redis. The same is asked before a
 transaction on one shard. A command that writes a stored value anew (`EXPIRE`) is counted
-with the longest value the key has or an earlier entry gives it. A hash or a set is counted
+with the longest value the key has or an earlier entry gives it. A collection is counted
 once for all writes of the transaction to it ([Data types](#data-types)). One case is not
 covered: when a transaction removes fields of a hash or members of a set and then writes to
 it, the chunks that were put together can need more for a moment; on a shard that is full to

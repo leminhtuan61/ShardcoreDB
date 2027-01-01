@@ -124,8 +124,7 @@ use std::sync::Arc;
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
 use shardcoredb_storage::{
     CleanerStats, Demand, End, EvictionStats, HashMapStore, KeyExpiry, ListStore, LogStats, Room,
-    SetExpiry,
-    SetStore, StoreError, Sweep,
+    SetExpiry, SetStore, StoreError, Sweep,
 };
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -413,9 +412,17 @@ pub trait ServerStore: SetStore + ListStore {
         0
     }
 
-    /// The same for adding these elements to the list `key` holds.
+    /// The same as [`hash_set_need`](Self::hash_set_need) for adding these
+    /// elements to the list `key` holds.
     fn list_push_need(&self, key: &[u8], end: End, elements: &[&[u8]], now_ms: u64) -> usize {
         let _ = (key, end, elements, now_ms);
+        0
+    }
+
+    /// The same for pushing these elements to the list `key` holds, each at
+    /// either end.
+    fn list_changes_need(&self, key: &[u8], elements: &[&[u8]], now_ms: u64) -> usize {
+        let _ = (key, elements, now_ms);
         0
     }
 }
@@ -538,6 +545,10 @@ impl ServerStore for shardcoredb_storage::Engine {
 
     fn list_push_need(&self, key: &[u8], end: End, elements: &[&[u8]], now_ms: u64) -> usize {
         shardcoredb_storage::Engine::list_push_need(self, key, end, elements, now_ms)
+    }
+
+    fn list_changes_need(&self, key: &[u8], elements: &[&[u8]], now_ms: u64) -> usize {
+        shardcoredb_storage::Engine::list_changes_need(self, key, elements, now_ms)
     }
 }
 
