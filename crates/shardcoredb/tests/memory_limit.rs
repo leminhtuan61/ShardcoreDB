@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::thread;
+use std::time::Duration;
 
-use common::process::{Server, expect, info, roundtrip};
+use common::process::{Server, TempDir, expect, info, replicated, roundtrip};
 use common::script::{Rng, bulk, request};
 
 const MIB: usize = 1 << 20;
@@ -337,6 +338,104 @@ fn a_limit_below_the_minimum_is_a_startup_error() {
     );
 }
 
+/// A full server starts with its own snapshot, whatever the policy, and no
+/// key goes for that. The values are written so that they fill every segment
+/// to the last byte, which they do not in the order of a snapshot. It is as
+/// full as before then: writes are refused, or evict, until there is room.
+#[test]
+fn a_full_server_starts_with_its_own_snapshot() {
+    if replicated() {
+        return;
+    }
+    const LIMIT: usize = 16 * MIB;
+    // With their keys of eight bytes and a header of eight, 4096 bytes.
+    let values = [vec![b'a'; 4_000 - 16], vec![b'b'; 96 - 16]];
+    for policy in ["noeviction", "allkeys-clock"] {
+        let dir = TempDir::new("memory-limit-restart");
+        let start = |threads: &str, limit: usize| {
+            let limit = limit.to_string();
+            let mut args = vec!["--threads", threads, "--max-memory", &limit];
+            args.extend(["--max-memory-policy", policy]);
+            args.extend(["--snapshot-dir", dir.path().to_str().unwrap()]);
+            Server::start(&args)
+        };
+        let Some(server) = start("1", LIMIT) else {
+            return;
+        };
+        let mut c = server.connect();
+        let set = |i: usize| request(&[b"SET", format!("p:{i:06}").as_bytes(), &values[i % 2]]);
+        // More than fits, and a hash next to it.
+        let mut requests = request(&[b"HSET", b"hash", b"field", &values[0]]);
+        let count_of = 2 * (LIMIT + LIMIT / 4) / 4_096;
+        requests.extend((0..count_of).flat_map(set));
+        let replies = exchange(&mut c, &requests, 1 + count_of);
+        let refused = replies.iter().any(|reply| reply.starts_with("-OOM "));
+        assert_eq!(refused, policy == "noeviction");
+
+        let replies = exchange(&mut c, &request(&[b"BGSAVE"]), 1);
+        assert!(replies[0].starts_with('+'), "{replies:?}");
+        while info(&mut c, "persistence", "rdb_bgsave_in_progress") != "0" {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(info(&mut c, "persistence", "rdb_last_bgsave_status"), "ok");
+        // Not `DBSIZE`: a server that evicts goes on with that on its own.
+        let keys = count(&mut c, "persistence", "snapshot_last_keys");
+        drop((c, server));
+
+        let server = start("1", LIMIT).expect("the server starts again");
+        let mut c = server.connect();
+        // Every command is an occasion for what the server does on its own.
+        for _ in 0..20 {
+            let found = exchange(&mut c, &request(&[b"DBSIZE"]), 1);
+            assert_eq!(found, [format!(":{keys}")], "{policy}");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(count(&mut c, "stats", "evicted_keys"), 0);
+        // Two segments above the limit at most, and the spare one.
+        assert!(count(&mut c, "memory", "log_segments") <= LIMIT / MIB + 3);
+        let hash = [request(&[b"HGET", b"hash", b"field"]), bulk(&values[0])];
+        c.write_all(&hash[0]).unwrap();
+        expect(&mut c, &hash[1]);
+
+        // As much again as a segment takes, so that room has to be found.
+        let more: Vec<u8> = (count_of..count_of + 1_000).flat_map(set).collect();
+        let replies = exchange(&mut c, &more, 1_000);
+        let stored = replies.iter().filter(|reply| *reply == "+OK").count();
+        if policy == "allkeys-clock" {
+            assert_eq!(stored, 1_000);
+        } else {
+            assert!(stored < 1_000, "nothing was refused");
+            let old: Vec<u8> = (0..count_of / 2)
+                .flat_map(|i| request(&[b"DEL", format!("p:{i:06}").as_bytes()]))
+                .collect();
+            exchange(&mut c, &old, count_of / 2);
+            assert_eq!(exchange(&mut c, &set(0), 1), ["+OK"]);
+        }
+        assert!(count(&mut c, "memory", "log_segments") <= LIMIT / MIB + 1);
+        drop((c, server));
+
+        // Under a smaller limit, or with more threads that share it, it does
+        // not fit: then it says what helps, before the advice to do without.
+        if policy == "noeviction" {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_shardcoredb"))
+                .args(["--port", "0", "--threads", "2", "--max-memory"])
+                .args([(LIMIT / 2).to_string().as_str(), "--snapshot-dir"])
+                .arg(dir.path())
+                .output()
+                .unwrap();
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{message}");
+            let find = |text| {
+                message
+                    .find(text)
+                    .unwrap_or_else(|| panic!("no {text:?} in {message}"))
+            };
+            assert!(find("out of memory") < find("higher --max-memory"));
+            assert!(find("fewer --threads") < find("move the snapshot files away"));
+        }
+    }
+}
+
 /// The memory limit on a single replicated node. There a write is refused
 /// before it is put into the shard's log, by an estimate of what the shard
 /// is sure to have room for, and what is in the log is stored whatever the
@@ -346,10 +445,9 @@ fn a_limit_below_the_minimum_is_a_startup_error() {
 mod replicated_node {
     use std::fs;
     use std::path::Path;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::*;
-    use common::process::TempDir;
 
     const LIMIT: usize = 8 * MIB;
 

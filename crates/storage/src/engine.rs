@@ -1281,8 +1281,8 @@ impl Engine {
     /// `true` if the shard holds more than a [`set`](ShardStore::set)
     /// could have brought it to: [`apply_set`](Self::apply_set) or
     /// [`apply_set_expiry`](Self::apply_set_expiry) has stored a write
-    /// beyond the memory limit, and what has been deleted and cleaned
-    /// since has not made up for it yet. Cheap.
+    /// beyond the memory limit, or [`load`](Self::load) an entry, and what
+    /// has been deleted and cleaned since has not made up for it yet. Cheap.
     pub fn over_limit(&self) -> bool {
         self.log.over_limit()
     }
