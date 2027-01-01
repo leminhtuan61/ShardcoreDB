@@ -1491,7 +1491,7 @@ fn encode_item(collections: &mut Collections, snapshot: &mut Snapshot, item: Ite
         Some(kind) if item.tag().is_split() => {
             let collection = collections.get_mut(collection::split_id(&item));
             collection.record(snapshot.epoch);
-            let counts = (collection.totals.entries as u64, collection.len() as u64);
+            let counts = (collection.totals.entries as u64, collection.parts() as u64);
             let field_key = collection.field_key.to_bytes();
             encode_split(buffer, kind, key, counts, field_key, deadline_ms);
         }

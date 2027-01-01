@@ -61,7 +61,7 @@ The test program is
   that share a hash tag, on one key, or on any keys, which a replicated node and a server
   with `--multi-key split` are not sent), `DEL`, `EXISTS`, `INCR`, `INCRBY`, `DECR`,
   `DECRBY`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL`, `PERSIST`,
-  `DBSIZE`, `TYPE` and the commands on hashes, sets and lists, well-formed and malformed, on 32 keys, so
+  `DBSIZE`, `TYPE` and the commands on hashes, sets, lists and sorted sets, well-formed and malformed, on 32 keys, so
   that commands hit the same keys all the time. A quarter of the keys is mostly left to the
   commands on collections, so that these grow to hundreds of elements.
 - The replies to `HGETALL`, `HKEYS`, `HVALS` and `SMEMBERS` are compared without regard to order. A

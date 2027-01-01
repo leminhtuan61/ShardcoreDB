@@ -20,13 +20,13 @@
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
 use common::process::Server;
 use common::script::request;
+use common::silence::Patient;
 
 const THREADS: usize = 4;
 /// Commands per writing client.
@@ -42,13 +42,13 @@ enum Reply {
 }
 
 struct Client {
-    stream: BufReader<TcpStream>,
+    stream: BufReader<Patient>,
 }
 
 impl Client {
     fn new(server: &Server) -> Self {
         Self {
-            stream: BufReader::new(server.connect()),
+            stream: BufReader::new(Patient(server.connect())),
         }
     }
 

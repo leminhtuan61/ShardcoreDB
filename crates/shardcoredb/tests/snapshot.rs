@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::process::{IO_TIMEOUT, Server, try_info_text};
+use common::process::{IO_TIMEOUT, Server};
 use common::script::{Rng, request};
+use common::silence;
 use shardcoredb::dispatch::shard_of;
 use shardcoredb::snapshot::{MANIFEST_NAME, Manifest, shard_file_name};
 
@@ -166,66 +167,10 @@ impl Watched {
     /// (those that write its files are among them), what they get done in a
     /// second, and what the server says of its snapshot.
     fn report(self, what: &str) {
-        let read = |path: String| fs::read_to_string(path).unwrap_or_else(|e| format!("({e})"));
-        let line = |text: &str, name: &str| {
-            let found = text.lines().find(|line| line.starts_with(name));
-            let words = found.unwrap_or("(unknown)").split_whitespace();
-            words.collect::<Vec<_>>().join(" ")
-        };
-        let process = format!("/proc/{}", self.pid);
-        // What the server has handed to the page cache, and what of that and
-        // of everybody else's is not on the disk yet.
-        let written = || {
-            let memory = read("/proc/meminfo".to_owned());
-            format!(
-                "{}; on the whole machine {}, {}",
-                line(&read(format!("{process}/io")), "write_bytes"),
-                line(&memory, "Dirty:"),
-                line(&memory, "Writeback:")
-            )
-        };
-        // Nanoseconds a thread has run, and has waited for a processor.
-        let times = |task: &Path| {
-            let text = read(format!("{}/schedstat", task.display()));
-            let mut fields = text.split(' ').map(|field| field.parse().unwrap_or(0));
-            [fields.next().unwrap_or(0), fields.next().unwrap_or(0u64)]
-        };
-        let tasks: Vec<PathBuf> = fs::read_dir(format!("{process}/task"))
-            .map(|tasks| tasks.flatten().map(|task| task.path()).collect())
-            .unwrap_or_default();
-
-        let bytes = written();
-        let threads: Vec<_> = tasks
-            .iter()
-            .map(|task| {
-                let of = |name: &str| read(format!("{}/{name}", task.display()));
-                let state = line(&of("status"), "State:");
-                let name = of("comm").trim().to_owned();
-                (format!("{name}: {state}, in {}", of("wchan")), times(task))
-            })
-            .collect();
-        thread::sleep(Duration::from_secs(1));
-        let mut report = format!("{what}. The server, process {}:\n", self.pid);
-        for (task, (thread, before)) in tasks.iter().zip(threads) {
-            let after = times(task);
-            let [ran, waited] = [0, 1].map(|i| after[i].saturating_sub(before[i]) / 1_000_000);
-            report += &format!(
-                "  {thread}; in a second it ran {ran} ms and waited {waited} ms for a processor\n"
-            );
-        }
-        report += &format!("  {bytes}\n  a second later {}\n", written());
-        report += &format!("  load {}\n", read("/proc/loadavg".to_owned()).trim());
-        let limit = Duration::from_secs(5);
-        let said = TcpStream::connect_timeout(&self.addr, limit).and_then(|mut stream| {
-            stream.set_read_timeout(Some(limit))?;
-            stream.set_write_timeout(Some(limit))?;
-            try_info_text(&mut stream, "persistence")
-        });
-        report += &match said {
-            Ok(text) => text.replace("\r\n", "\n"),
-            Err(error) => format!("  INFO on a new connection: {error}\n"),
-        };
-        eprintln!("{}", report.trim_end());
+        let began = Instant::now() - IO_TIMEOUT;
+        let looked = silence::looked_at(self.pid, None, began);
+        let asked = silence::asked(self.pid, self.addr, None);
+        eprintln!("{what}. The server, process {}:\n{looked}{asked}", self.pid);
     }
 }
 

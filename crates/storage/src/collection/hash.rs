@@ -3,7 +3,9 @@
 //! A set is a hash whose fields have no values, not even empty ones. All
 //! that finds, writes, divides and merges entries does so for both; the
 //! [`Kind`] tells what an entry consists of. "Field" means the member of a
-//! set as well here.
+//! set as well here. It does so for sorted sets too, whose members have a score
+//! for a value; what there is besides to keep their order is in
+//! [`sorted`](super::sorted).
 //!
 //! Every change is built as the new contents of one item (the packed hash,
 //! or a chunk) and then written like a value of a string is: over the old
@@ -22,6 +24,8 @@ use std::ops::ControlFlow;
 
 use super::element::{self, Element, Entry};
 use super::field_key::FieldKey;
+use super::order::FIRST_LEAF;
+use super::sorted::{LeafChanges, leaves_of};
 use super::table::{CHUNK_KEY_LEN, Collections, Shape, Totals, chunk_key, chunk_of, partner};
 use super::{CollectionError, CollectionStore, HashSize, KeyType, Kind, WrongType};
 use crate::engine::{Engine, hash_key};
@@ -45,7 +49,7 @@ pub(super) const PAIRS_PER_CHUNK: usize = 8;
 /// The key of a collection as an operation has found it.
 #[derive(Clone, Copy)]
 pub(super) struct Found {
-    kind: Kind,
+    pub(super) kind: Kind,
     pub(super) pos: Pos,
     pub(super) item: ItemRef,
 }
@@ -139,6 +143,15 @@ impl Work {
             value_len: 0,
             chunk: 0,
         });
+    }
+
+    /// Adds a member with its score to write to a sorted set.
+    pub(super) fn push_scored(&mut self, member: &[u8], score: f64) {
+        self.push_member(member);
+        element::encode_score(&mut self.arena, score);
+        let pair = self.pairs.last_mut().expect("it was just added");
+        pair.end = self.arena.len();
+        pair.value_len = element::value_len(&self.arena[pair.value..]);
     }
 
     /// Takes over the entries of encoded `elements`.
@@ -417,7 +430,13 @@ impl Engine {
     }
 
     /// Writes `image` over a chunk whose value has that length.
-    fn write_chunk_in_place(&mut self, found: Found, id: u32, chunk: usize, image: &[u8]) {
+    pub(super) fn write_chunk_in_place(
+        &mut self,
+        found: Found,
+        id: u32,
+        chunk: usize,
+        image: &[u8],
+    ) {
         self.preserve_chunk(found, id, chunk);
         let (item, _) = chunk_item(&self.log, &self.collections, id, chunk);
         self.log
@@ -428,7 +447,14 @@ impl Engine {
 
     /// Makes `new`, with elements of `len` bytes, the item of a chunk and
     /// releases the old one.
-    fn replace_chunk(&mut self, found: Found, id: u32, chunk: usize, new: ItemRef, len: usize) {
+    pub(super) fn replace_chunk(
+        &mut self,
+        found: Found,
+        id: u32,
+        chunk: usize,
+        new: ItemRef,
+        len: usize,
+    ) {
         self.preserve_chunk(found, id, chunk);
         let (old, item) = chunk_item(&self.log, &self.collections, id, chunk);
         let old_size = item.size();
@@ -535,6 +561,7 @@ impl Engine {
             // stops pointing at them.
             self.preserve_chunk(found, id, chunk);
         }
+        self.preserve_leaves(found, id);
         let deadline_ms = Item::parse(self.log.bytes(found.item)).deadline_ms();
         self.rewrite(found.pos, found.item, key, &image, deadline_ms)?;
         self.log
@@ -710,24 +737,40 @@ impl Engine {
             }
         }
 
-        let id = self.link_hashed(work.kind, found, key, field_key, &images)?;
+        let id = self.link_hashed(work.kind, found, key, field_key, images)?;
         self.collections.get_mut(id).totals = totals;
         Ok(totals.entries)
     }
 
-    /// [`link_split`](Self::link_split) for a hash or a set, with the chunks.
+    /// [`link_split`](Self::link_split) for a hash or a set, with the chunks,
+    /// and for a sorted set, whose leaves are made here.
     fn link_hashed(
         &mut self,
         kind: Kind,
         found: Option<Found>,
         key: &[u8],
         field_key: FieldKey,
-        images: &Images,
+        mut images: Images,
     ) -> Result<u32, StoreError> {
-        let numbers = 0..images.len();
-        let (id, items) = self.link_split(kind, found, key, field_key, images, numbers, None)?;
-        for (item, size) in items {
-            self.collections.push_chunk(id, item, size);
+        let chunks = images.len();
+        let mut leaves = Vec::new();
+        if kind == Kind::SortedSet {
+            let contents;
+            (contents, leaves) = leaves_of(images.iter(), self.collections.limits.chunk_bytes);
+            images.extend(&contents);
+        }
+        let numbers = (0..chunks).chain(FIRST_LEAF..FIRST_LEAF + leaves.len());
+        let (id, items) = self.link_split(kind, found, key, field_key, &images, numbers, None)?;
+        for (at, (item, size)) in items.into_iter().enumerate() {
+            if at < chunks {
+                self.collections.push_chunk(id, item, size);
+            } else {
+                self.collections.add_leaf(id, item, size);
+            }
+        }
+        if kind == Kind::SortedSet {
+            self.collections
+                .change_order(id, |order| order.replace(0, &leaves));
         }
         Ok(id)
     }
@@ -855,6 +898,28 @@ impl Engine {
         Ok(items)
     }
 
+    /// [`append_chunks`](Self::append_chunks) for a write that may change the
+    /// leaves of a sorted set as well: their items are had together with the
+    /// others, or none is.
+    fn append_with_leaves(
+        &mut self,
+        id: u32,
+        mut images: Images,
+        numbers: impl Iterator<Item = usize>,
+        leaves: Option<&mut LeafChanges>,
+    ) -> Result<(Images, Vec<(ItemRef, usize)>), StoreError> {
+        let Some(leaves) = leaves else {
+            let items = self.append_chunks(id, &images, numbers, 0)?;
+            return Ok((images, items));
+        };
+        let chunks = images.len();
+        images.extend(&leaves.appended);
+        let numbers = numbers.chain(leaves.numbers.iter().copied());
+        let mut items = self.append_chunks(id, &images, numbers, 0)?;
+        leaves.items = items.split_off(chunks);
+        Ok((images, items))
+    }
+
     fn free_chunks(&mut self, items: &[(ItemRef, usize)]) {
         for &(item, size) in items {
             self.log.free(item, size);
@@ -872,6 +937,7 @@ impl Engine {
         work: &mut Work,
         only_new: bool,
         chunks: usize,
+        mut leaves: Option<&mut LeafChanges>,
     ) -> Result<usize, StoreError> {
         let collection = self.collections.get(id);
         let (had, field_key) = (collection.len(), collection.field_key);
@@ -903,7 +969,8 @@ impl Engine {
             images.push(&work.image);
         }
         drop(old);
-        let items = self.append_chunks(id, &images, 0..chunks, 0)?;
+        let (images, items) =
+            self.append_with_leaves(id, images, 0..chunks, leaves.as_deref_mut())?;
         self.begin_change(found);
         for (number, (image, (item, size))) in images.iter().zip(items).enumerate() {
             if number < had {
@@ -913,11 +980,15 @@ impl Engine {
             }
         }
         self.collections.get_mut(id).totals = totals;
+        if let Some(leaves) = leaves {
+            self.change_leaves(found, id, leaves);
+        }
         Ok(totals.entries - before)
     }
 
     /// Sets the pairs in `work` in a split hash. Nothing has changed if it
-    /// fails.
+    /// fails. For a sorted set `leaves` are the changes of its leaves that go
+    /// with it, each pair being one.
     pub(super) fn set_in_split(
         &mut self,
         found: Found,
@@ -925,8 +996,10 @@ impl Engine {
         key: &[u8],
         work: &mut Work,
         only_new: bool,
+        mut leaves: Option<&mut LeafChanges>,
     ) -> Result<usize, StoreError> {
         let count = work.pairs.len();
+        let single = count == 1 && leaves.is_none();
         let collection = self.collections.get(id);
         let (chunks, field_key) = (collection.len(), collection.field_key);
         self.sort_pairs(work, chunks, field_key);
@@ -952,12 +1025,12 @@ impl Engine {
             let suits = suits.min(count.div_ceil(PAIRS_PER_CHUNK));
             let adds = upper.entries > self.collections.get(id).totals.entries;
             if suits > chunks && (adds || !only_new) {
-                let added = self.rebuild(found, id, work, only_new, suits)?;
+                let added = self.rebuild(found, id, work, only_new, suits, leaves)?;
                 self.settle(found, id, key, count);
                 return Ok(added);
             }
         }
-        if count == 1
+        if single
             && let Some(added) = self.patch(found, Some((id, work.pairs[0].chunk)), work, only_new)
         {
             return Ok(added);
@@ -965,7 +1038,7 @@ impl Engine {
 
         let mut totals = self.collections.get(id).totals;
         let before = totals.entries;
-        if count == 1 {
+        if single {
             let chunk = work.pairs[0].chunk;
             self.load_chunk(id, chunk, &mut work.image);
             work.put(0, only_new, &self.collections, &mut totals);
@@ -1003,7 +1076,9 @@ impl Engine {
             if overwrite.is_empty() && append_to.is_empty() {
                 return Ok(0);
             }
-            let items = self.append_chunks(id, &appended, append_to.iter().copied(), 0)?;
+            let numbers = append_to.iter().copied();
+            let (appended, items) =
+                self.append_with_leaves(id, appended, numbers, leaves.as_deref_mut())?;
             self.begin_change(found);
             for ((image, &chunk), (item, _)) in appended.iter().zip(&append_to).zip(items) {
                 self.replace_chunk(found, id, chunk, item, image.len());
@@ -1013,6 +1088,9 @@ impl Engine {
             }
         }
         self.collections.get_mut(id).totals = totals;
+        if let Some(leaves) = leaves {
+            self.change_leaves(found, id, leaves);
+        }
         self.settle(found, id, key, count);
         Ok(totals.entries - before)
     }
@@ -1055,7 +1133,7 @@ impl Engine {
         if let Some(found) = found
             && let Some(id) = self.split_of(found)
         {
-            return Ok(self.set_in_split(found, id, key, work, only_new)?);
+            return Ok(self.set_in_split(found, id, key, work, only_new, None)?);
         }
         Ok(self.set_in_packed(found, key, hash_key(key), work, only_new)?)
     }
@@ -1120,6 +1198,8 @@ impl Engine {
                 continue;
             };
             let totals = entry_totals(&self.collections, elements, entry);
+            let score =
+                (found.kind == Kind::SortedSet).then(|| element::score_of(entry.value(elements)));
             image.clear();
             image.extend_from_slice(&elements[..entry.start]);
             image.extend_from_slice(element::used(&elements[entry.end..]));
@@ -1127,6 +1207,9 @@ impl Engine {
             self.write_chunk(found, id, chunk, image)
                 .expect("removing a field needs no memory");
             self.collections.get_mut(id).totals -= totals;
+            if let Some(score) = score {
+                self.remove_from_leaf(found, id, arena, score, image);
+            }
             removed += 1;
         }
         if self.collections.get(id).totals.entries == 0 {
@@ -1190,11 +1273,18 @@ impl Images {
         self.ends.push(self.bytes.len());
     }
 
-    fn len(&self) -> usize {
+    /// Adds those of `other`.
+    fn extend(&mut self, other: &Self) {
+        let base = self.bytes.len();
+        self.bytes.extend_from_slice(&other.bytes);
+        self.ends.extend(other.ends.iter().map(|end| base + end));
+    }
+
+    pub(super) fn len(&self) -> usize {
         self.ends.len()
     }
 
-    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &[u8]> {
         self.ends.iter().scan(0, |start, &end| {
             let image = &self.bytes[*start..end];
             *start = end;
@@ -1211,6 +1301,7 @@ impl CollectionStore for Engine {
             Some(Kind::Hash) => KeyType::Hash,
             Some(Kind::Set) => KeyType::Set,
             Some(Kind::List) => KeyType::List,
+            Some(Kind::SortedSet) => KeyType::SortedSet,
             None => KeyType::String,
         })
     }

@@ -110,8 +110,96 @@ impl Engine {
         now_ms: u64,
     ) -> usize {
         let present = self.need(kind, key, entries, now_ms);
-        let most = present.max(self.need_from(kind, key, None, entries));
+        let anew = self.log.need(self.size_from(kind, key, None, entries));
+        let most = present.max(anew);
         most_of_changes(most) + self.log.need(MAX_HEADER)
+    }
+
+    /// [`hash_set_need`](Self::hash_set_need) for a
+    /// [`sorted_add`](super::SortedSetStore::sorted_add) of these members,
+    /// whatever its rule. One without a score gets one that is not known yet,
+    /// as by an increment. Of a split sorted set it is, on top of the same as
+    /// for a hash, the leaves in which the members are and will be.
+    pub fn sorted_add_need(
+        &self,
+        key: &[u8],
+        members: &[(&[u8], Option<f64>)],
+        now_ms: u64,
+    ) -> usize {
+        let item = self.live_item(key, now_ms);
+        self.log.need(self.sorted_size(key, item.as_ref(), members))
+    }
+
+    /// [`hash_changes_need`](Self::hash_changes_need) for adding these
+    /// members to the sorted set `key`, with its exception.
+    pub fn sorted_changes_need(
+        &self,
+        key: &[u8],
+        members: &[(&[u8], Option<f64>)],
+        now_ms: u64,
+    ) -> usize {
+        let present = self.sorted_add_need(key, members, now_ms);
+        let anew = self.log.need(self.sorted_size(key, None, members));
+        most_of_changes(present.max(anew)) + self.log.need(MAX_HEADER)
+    }
+
+    /// The need of adding `members` in bytes of items, if `item` is what the
+    /// key holds.
+    fn sorted_size(
+        &self,
+        key: &[u8],
+        item: Option<&Item<'_>>,
+        members: &[(&[u8], Option<f64>)],
+    ) -> usize {
+        // A score takes 9 bytes at most.
+        let bound = |member: &[u8]| encoded_bound(member.len()) + 9;
+        let sizes: Vec<(&[u8], usize)> = (members.iter())
+            .map(|&(member, _)| (member, bound(member)))
+            .collect();
+        let limits = self.collections.limits;
+        let mut bytes: usize = sizes.iter().map(|(_, size)| size).sum();
+        let mut count = members.len();
+        let mut leaves = 0;
+        match item {
+            _ if members.is_empty() => return 0,
+            Some(item) if item.tag() == Kind::SortedSet.split() => {
+                let id = split_id(item);
+                let mut field = Vec::new();
+                let touched = distinct(members.iter().flat_map(|(member, score)| {
+                    field.clear();
+                    element::encode(&mut field, member);
+                    self.leaves_for(id, &field, *score).collect::<Vec<_>>()
+                }));
+                // A short leaf can have been joined with another before the
+                // write runs. A leaf with one long entry is not written when
+                // others are added next to it.
+                let full = limits.chunk_bytes + CHUNK_OVERHEAD;
+                let unknown = members.iter().filter(|(_, score)| score.is_none()).count();
+                let others = unknown.min(self.collections.get(id).order().leaves());
+                leaves = touched
+                    .iter()
+                    .map(|&leaf| chunk_item(&self.log, &self.collections, id, leaf).1.size())
+                    .map(|size| size.max(full))
+                    .sum::<usize>()
+                    + others * full;
+                count = usize::MAX;
+            }
+            Some(item) if item.tag() == Kind::SortedSet.packed() => {
+                let used = element::used(item.value());
+                bytes += used.len();
+                count += element::entries(used, Kind::SortedSet).count();
+            }
+            None => {}
+            // The write is refused for the type.
+            Some(_) => return 0,
+        }
+        if leaves > 0 || bytes > limits.packed_bytes || count > limits.packed_entries {
+            // Of any two leaves that follow each other one is half full, or
+            // both together have more than one can have.
+            let pieces = count.min(4 * (leaves + bytes).div_ceil(limits.chunk_bytes) + 1);
+            leaves += bytes + pieces * CHUNK_OVERHEAD;
+        }
+        self.size_from(Kind::SortedSet, key, item, &sizes) + leaves
     }
 
     /// [`hash_set_need`](Self::hash_set_need) for a
@@ -192,11 +280,13 @@ impl Engine {
     /// The need of writing `entries`: what each is found by, and the most
     /// bytes it takes.
     fn need(&self, kind: Kind, key: &[u8], entries: &[(&[u8], usize)], now_ms: u64) -> usize {
-        self.need_from(kind, key, self.live_item(key, now_ms).as_ref(), entries)
+        let item = self.live_item(key, now_ms);
+        self.log
+            .need(self.size_from(kind, key, item.as_ref(), entries))
     }
 
-    /// The same if `item` is what the key holds.
-    fn need_from(
+    /// The same in bytes of items, if `item` is what the key holds.
+    fn size_from(
         &self,
         kind: Kind,
         key: &[u8],
@@ -214,7 +304,7 @@ impl Engine {
                 ..Totals::default()
             };
         }
-        let size = match item {
+        match item {
             _ if entries.is_empty() => 0,
             None => self.need_packed(key, kind, None, added, upper),
             Some(item) if item.tag() == kind.packed() => {
@@ -225,8 +315,7 @@ impl Engine {
             }
             // The write is refused for the type.
             Some(_) => 0,
-        };
-        self.log.need(size)
+        }
     }
 
     fn need_packed(

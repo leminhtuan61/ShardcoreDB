@@ -707,7 +707,7 @@ server without `--peers`, and each shard's part goes through that shard's log on
 | `DBSIZE` | **Ordered.** A read of every shard: answered after the writes each shard took before it, those earlier on the same connection among them. The shards are not read at one instant | Refused with `-READONLY` or `-TRYAGAIN`, like `GET` |
 | `INFO` sections `memory`, `persistence`, `stats`, `keyspace`, and `INFO` without arguments | Ordered like `DBSIZE` | **Diagnostics, from local data**: what this node holds, which can be behind the leader. Not a read of the cluster |
 | `DEBUG KEYS` | Ordered, for the shard of the connection's thread | Diagnostics, from local data |
-| `INFO` sections `server`, `clients`, `replication`; `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `COMMAND`, `CLIENT` | Answered at once: they read no store | The same |
+| `INFO` sections `server`, `clients`, `replication`; `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `DEBUG CONNECTIONS`, `COMMAND`, `CLIENT` | Answered at once: they read no store | The same |
 | `BGSAVE`, `SAVE` | Ask every shard **of that node** for a snapshot; they change no data | The same |
 
 ```text
@@ -1488,9 +1488,9 @@ Limits:
 - **Linux only, feature `replication`, off by default.**
 - **One node is added, promoted or removed at a time**, by hand
   ([above](#changing-the-members)).
-- **Strings only.** The commands on [hashes, sets and lists](commands.md#collections) and `TYPE` are
+- **Strings only.** The commands on [collections](commands.md#collections) (hashes, sets, lists and sorted sets) and `TYPE` are
   answered with an error on every node, before anything reaches a log. A node refuses a
-  snapshot file that holds a hash, a set or a list, with an error that says so.
+  snapshot file that holds a collection, with an error that says so.
 - **Hot keys are off** with `--peers`.
 - **A request longer than 4,128,768 bytes (about 3.9 MiB) is refused**, since a log entry
   has to fit into a message to another node:

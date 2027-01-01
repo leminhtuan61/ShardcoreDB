@@ -298,8 +298,7 @@ struct CommandSpec {
 | Server | `INFO`, `DBSIZE`, `SAVE`, `BGSAVE`, `LASTSAVE` | Implemented |
 | Server | `FLUSHALL`, `CONFIG GET` | Planned |
 | More string commands | `SET ... GET`, `GETDEL`, `GETEX`, `APPEND`, `STRLEN` | Future |
-| Other types | Hash, Set ([Data types](#data-types)) | Implemented |
-| Other types | List, Sorted Set | Planned |
+| Other types | Hash, Set, List, Sorted Set ([Data types](#data-types)) | Implemented |
 | Other types | Stream | Future |
 | Transactions | `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` (see [Transactions](#transactions)) | Implemented |
 | Scripting | Lua and functions | Future |
@@ -916,8 +915,8 @@ command fails for lack of memory halfway, as in Redis. The same is asked before 
 transaction on one shard. A command that writes a stored value anew (`EXPIRE`) is counted
 with the longest value the key has or an earlier entry gives it. A collection is counted
 once for all writes of the transaction to it ([Data types](#data-types)). One case is not
-covered: when a transaction removes fields of a hash or members of a set and then writes to
-it, the chunks that were put together can need more for a moment; on a shard that is full to
+covered: when a transaction removes fields of a hash or members of a set or sorted set and then writes
+to it, the chunks that were put together can need more for a moment; on a shard that is full to
 that point, this write fails with the `OOM` error and the others take effect. With eviction,
 the bytes are set aside by evicting keys that are not held. The keys the share names, read or
 written, are held until it has run, also if the bytes it needs were free from the start: a
@@ -1823,9 +1822,8 @@ All Future:
 
 ## Data types
 
-*Status: hashes, sets and lists are Implemented (`crates/storage/src/collection`, and
-`crates/shardcoredb/src/collections.rs` for the commands), without `--peers` only. Sorted
-sets are Planned; what this section says about them is their design.*
+*Status: hashes, sets, lists and sorted sets are Implemented (`crates/storage/src/collection`,
+and `crates/shardcoredb/src/collections.rs` for the commands), without `--peers` only.*
 
 A key holds a string or a collection. A collection is stored in the same log as the strings,
 in one of two forms, and both forms use one encoding of their elements.
@@ -1849,6 +1847,7 @@ Every collection is a sequence of *elements*, each a tag byte and its payload:
 0x00..0xDF   a byte string of that many bytes (0 to 223)
 0xE0..0xE7   an integer of 1 to 8 bytes, little-endian two's complement, the shortest
              that holds it
+0xE8         a score that is not such an integer, 8 bytes, a double, little-endian
 0xF0, 0xF1   a byte string whose length follows in 2 or 4 bytes
 ```
 
@@ -1860,7 +1859,7 @@ score). A field and a value of up to 223 bytes cost one byte each on top of thei
 
 ### Small collections: one packed item
 
-A collection of up to 64 entries (fields of a hash, members of a set, elements of a list) and 1024 bytes of
+A collection of up to 64 entries (fields of a hash, members of a set, elements of a list, members of a sorted set) and 1024 bytes of
 elements is the value of its item:
 the elements one after the other, nothing else. A read scans it. A change writes the item
 anew, like a `SET` of a value of that size: in place when the size stays (a counter that
@@ -1875,7 +1874,7 @@ collection of a single entry is packed whatever its size: there is nothing to di
 When the elements get shorter, the item keeps its size and the end of it is marked unused, as
 long as that is at most an eighth of it (or 16 bytes): a counter that loses a digit is
 written in place and gets the digit back in place. If there is no memory for a shorter copy,
-the item keeps the unused end whatever its length. So `HDEL`, `SREM`, `LPOP` and `RPOP` never
+the item keeps the unused end whatever its length. So `HDEL`, `SREM`, `LPOP`, `RPOP` and `ZREM` never
 need memory, and never fail.
 
 ### Large collections: chunks in the log
@@ -1954,7 +1953,7 @@ points at it. The cleaner reads the two numbers from the entry, compares, copies
 chunk to the survivor segment and sets the one reference. No key is hashed and no index
 probed.
 
-**Which chunk.** For hashes and sets the chunk is chosen by linear hashing (Litwin, *Linear
+**Which chunk.** For hashes, sets and sorted sets the chunk is chosen by linear hashing (Litwin, *Linear
 Hashing: A New Tool for File and Table Addressing*, VLDB '80): with `n` chunks and
 `2^l <= n < 2^(l+1)`, an element with hash `h` is in chunk `h mod 2^(l+1)` if that is below
 `n`, else in `h mod 2^l`. The chunk table is the directory; there is nothing to double.
@@ -1993,7 +1992,7 @@ one chunk) is refused like one that finds no memory.
 | `DEL`, `SET` over it, expiry of a split collection | The item of the key is removed and the collection is marked as dying, at once. Its chunks are released by the cleaner's regular call, a bounded number per iteration; until then they count as live bytes. The cleaner drops a dying chunk it meets instead of copying it |
 | Snapshot | Bounded steps over the chunk tables; see below |
 
-**One command, all or nothing.** An `HSET` of several fields, an `SADD` of several members, or a
+**One command, all or nothing.** An `HSET` of several fields, an `SADD` or `ZADD` of several members, or a
 push of several elements works out what it will append (the new packed item, or every chunk it changes, once each) and
 asks the log for the room for all of it before it writes the first. What is there already
 counts as such: an `SADD` of members the set has changes nothing, and makes no room for them.
@@ -2033,19 +2032,21 @@ store:
 
 1. *Which keys a command writes.* Every command on a collection has one key, its first argument,
    and is found by it like `SET`; `HSET`, `HSETNX`, `HDEL`, `HINCRBY`, `SADD`, `SREM`, `LPUSH`,
-   `RPUSH`, `LPOP` and `RPOP` say that they are writes (`CollectionCommand::is_read`).
+   `RPUSH`, `LPOP`, `RPOP`, `ZADD`, `ZINCRBY` and `ZREM` say that they are writes (`CollectionCommand::is_read`).
 2. *A bound on the memory of a write before it runs.* `Engine::hash_set_need`,
-   `Engine::set_add_need` and `Engine::list_push_need` give it, in the unit of
+   `Engine::set_add_need`, `Engine::list_push_need` and `Engine::sorted_add_need` give it, in the unit of
    `Engine::set_need`: the new item of a packed collection, or the chunks it is split into;
    for a split hash or set the chunks its fields belong to, and
-   what is added by divisions; for a split list the chunks the new elements fill. Writes
+   what is added by divisions; for a split list the chunks the new elements fill; for a split
+   sorted set the same as for a hash, and the leaves (see below) in which its members are and will
+   be. The score an `INCR` arrives at is not known before it runs, so any leaf can be the one. Writes
    accepted together within what is free are stored, which a test checks against random
    collections in a nearly full log. That bound is for the collection as it is.
    For a transaction that writes to one collection several times,
-   `Engine::hash_changes_need`, `Engine::set_changes_need` and `Engine::list_changes_need`
-   count all of its fields, members or elements once: what one write replaces is free for the
+   `Engine::hash_changes_need`, `Engine::set_changes_need`, `Engine::list_changes_need` and
+   `Engine::sorted_changes_need` count all of its fields, members or elements once: what one write replaces is free for the
    next, so the collection takes what it grows by, and once more the part that is there twice
-   while it is written. `HDEL`, `SREM`, `LPOP` and `RPOP` need nothing.
+   while it is written. `HDEL`, `SREM`, `LPOP`, `RPOP` and `ZREM` need nothing.
 3. *One place to notice a change*, for [`WATCH`](#watch). Every change of a key goes through
    one of four functions of the engine: `mark` (an item of a key was written, in place or
    anew, or its deadline changed), `remove` (the key is gone, also because it has expired),
@@ -2077,14 +2078,37 @@ limits of the packed form, so that a list of about 64 elements does not change i
 every push and pop. The packed form writes the item anew with every push, like an `HSET` of a new
 field. The bytes per element and the speed of lists have not been measured.
 
-**Sorted sets** will keep member to score in hashed chunks like a hash, and the order in a
-counted B+ tree: its
-leaves are chunks of (score, member) in order, its inner nodes, outside the log, hold per
-child the first score and the number of elements below. Rank and range by rank descend by
-the counts, range by score by the scores; `ZADD` rewrites one chunk of each kind. A skip
-list is not used because it is a node of several pointers per element, 30 bytes and more,
+**Sorted sets.** A packed one holds its members with their scores in no order; a command that asks
+for the order sorts them, and there are 64 at most. A split one holds every member with its score
+twice. Once in chunks chosen by the hash of the member, exactly as a hash holds fields with values:
+there `ZSCORE` finds the score, and a write the old one. And once in the *leaves*, chunks of up to
+512 bytes, or of one entry that is longer, which hold the entries in the order of the scores and,
+where these are equal, of the members' bytes.
+
+Which leaf has which entries says a B+ tree outside the log. It has up to 32 children below a
+node, and for each of them the number of entries in it and its first score; on the level above the
+leaves also the number of the leaf's chunk, 16 bytes together. A rank is found by adding up the
+counts on the way down, and the entry with a given rank by subtracting them, so `ZRANK` and `ZRANGE`
+by rank read one path through the tree and one leaf, and a range goes on from leaf to leaf. By score
+the way down compares scores. The tree does not hold members: where leaves begin with the same
+score, which one a member belongs to is found by looking at the first entry of some of them, by a
+binary search.
+
+A member that gets a score changes its chunk of the hash and one leaf, or two if it moves. Most
+changes of a leaf write it anew, about 512 bytes, as for a hash. A leaf that would get too long is
+divided; members that are added in the order of their scores fill one leaf after the other instead
+of leaving each half empty. A leaf that has come down to a quarter is joined with its neighbour if
+both fit into one. Long members do not make their neighbours expensive: an entry that does not fit
+next to the others is a leaf of its own, and is not copied when something beside it changes. All
+chunks a write needs, of both kinds, are had before the first is changed, so a `ZADD` is all or
+nothing as well.
+
+A skip list is not used because it is a node of several pointers per element, 30 bytes and more,
 and its nodes would point at each other inside a log whose cleaner moves entries; a leaf is
-referenced from one place, its slot in the chunk table.
+referenced from one place, its slot in a chunk table.
+
+A sorted set is packed again when a hash would be. The bytes per member
+and the speed of sorted sets have not been measured.
 
 ### Snapshots of collections
 
@@ -2113,6 +2137,12 @@ Parts can come in any order, also those of a list, since chunks at its ends are 
 early when they change. Room that a chunk of a list had for more elements is not part of the
 file.
 
+A sorted set has parts for the chunks of its hash and for its leaves, which are numbered from 2^31
+on. The tree is not in the file: it follows from the leaves. When all parts are there the loader
+sorts the leaves by their first entry and checks that all entries together are in order, and that
+each is in the hash with the same score; as both hold the same number, neither has one the other
+lacks.
+
 The file decides about the layout then, so the loader takes nothing in it on trust. A chunk is
 made when its part has been read, not when the key record claims it. Every field is hashed and
 has to belong to the chunk it is in, and to be there once; every part has to come once, and
@@ -2138,10 +2168,10 @@ proportion, as in Redis. The size is known before (the number and bytes of the e
 kept), so the buffer is reserved once, and a reply that would exceed
 `--output-buffer-hard-limit` is answered with an error instead of being built and then costing
 the client its connection. With the limit off there is no check. `HMGET` learns the size of its
-reply only while it builds it, and stops at the limit; so does `LRANGE` of a part of a list.
+reply only while it builds it, and stops at the limit; so do `LRANGE` of a part of a list and `ZRANGE` of a part of a sorted set.
 `LPOP` and `RPOP` with a count cannot give back what they have taken, so if the reply may be
 too long they measure it first, and take nothing if it is. A cursor over the chunk table is what
-`HSCAN` and `SSCAN` will use.
+`HSCAN`, `SSCAN` and `ZSCAN` will use.
 
 ## TTL and expiry
 

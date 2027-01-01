@@ -86,6 +86,10 @@ RUNS="${RUNS:-2}"                 # full repetitions; >=2 to report run-to-run s
 #     timeline_report.py makes the tables.
 #   longrun = LONGRUN_SECONDS of writes with two TTLs and reads, with memory
 #     sampled all along; timeline_report.py makes the tables.
+#   hotkey = latency at the fixed total rates of HOTKEY_RATES while a growing
+#     share of the requests goes to one key (HOTKEY_SHARES), which is only read
+#     or only written (HOTKEY_MODES). Sent by a client of its own
+#     (crates/loadgen), not by memtier; hotkey_report.py makes the tables.
 # Both overwrite tests leave the loaded keys with values of other sizes, so
 # list them after get, set and mixed.
 TESTS="${TESTS:-get set mixed incr setnx}"
@@ -135,6 +139,17 @@ SNAPSHOT_BEFORE="${SNAPSHOT_BEFORE:-35}"
 SNAPSHOT_WINDOW="${SNAPSHOT_WINDOW:-60}"
 SNAPSHOT_AFTER="${SNAPSHOT_AFTER:-35}"
 SNAPSHOT_SAMPLE_MS="${SNAPSHOT_SAMPLE_MS:-200}"   # memory and snapshot state, every this many ms
+SNAPSHOT_LOAD="${SNAPSHOT_LOAD:-mixed}"           # the test whose load runs meanwhile: mixed, set or get
+# hotkey: total requests per second (one or more; every server gets the same),
+# percent of them that go to the hot key, whether that key is read or written,
+# and seconds measured and not measured per step. The connections are
+# THREADS x CLIENTS as in every test; the client has HOTKEY_THREADS threads.
+HOTKEY_RATES="${HOTKEY_RATES:-}"
+HOTKEY_SHARES="${HOTKEY_SHARES:-0 25 50 75 90}"
+HOTKEY_MODES="${HOTKEY_MODES:-read write}"
+HOTKEY_SECONDS="${HOTKEY_SECONDS:-15}"
+HOTKEY_WARMUP="${HOTKEY_WARMUP:-2}"
+HOTKEY_THREADS="${HOTKEY_THREADS:-4}"
 # get-hot, set-hot, mixed-hot: the number of keys of their key set ("hot:"),
 # loaded before the first of them. 1 = every request goes to one key.
 HOT_KEYS="${HOT_KEYS:-1}"
@@ -489,7 +504,7 @@ conns_of() {
 for target in $TARGETS; do port_of "$target" >/dev/null; done
 
 cleanup() {
-  sdocker rm -f scbench-perf scbench-sampler >/dev/null 2>&1 || true
+  sdocker rm -f scbench-perf scbench-sampler scbench-hotkey >/dev/null 2>&1 || true
   compose down --remove-orphans --timeout 2 >/dev/null 2>&1 || true
   if [ -n "$SERVER_SSH" ]; then
     scompose down --remove-orphans --timeout 2 >/dev/null 2>&1 || true
@@ -935,9 +950,15 @@ test_spec() {
     set)   T_ARGS=(--command="$SET_CMD" --command-key-pattern=R) ;;
     mixed) T_ARGS=(--command="$SET_CMD" --command-ratio=1 --command-key-pattern=R
                    --command="GET __key__" --command-ratio=10 --command-key-pattern=R) ;;
-    # The mixed load, with one snapshot in the middle (see run_test).
-    snapshot) T_ARGS=(--command="$SET_CMD" --command-ratio=1 --command-key-pattern=R
-                      --command="GET __key__" --command-ratio=10 --command-key-pattern=R) ;;
+    # The load of SNAPSHOT_LOAD, with one snapshot in the middle (see run_test).
+    snapshot)
+      case "$SNAPSHOT_LOAD" in
+        mixed|set|get) test_spec "$SNAPSHOT_LOAD" ;;
+        *) die "SNAPSHOT_LOAD must be mixed, set or get, got '$SNAPSHOT_LOAD'" ;;
+      esac
+      return 0 ;;
+    # The hot key is the first of the *-hot tests; run_hotkey does the rest.
+    hotkey) T_HOT=1 ;;
     # The same three with keys from a Zipf distribution, on the key set of
     # ZIPF_PREFIX: a few keys take most of the requests. Every connection
     # draws a sequence of its own; with one shared sequence all connections
@@ -1188,6 +1209,34 @@ sample_ms=$EXPIRY_SAMPLE_MS" \
     step "$run" "$target" expiry "${T_ARGS[@]}" --test-time=$((left + EXPIRY_AFTER))
 }
 
+# hotkey: one step per rate, share and mode, each with new connections. The
+# client runs in the PID namespace of the server's container, where it reads
+# the CPU time of the server's threads at both ends of what it measures.
+run_hotkey() {
+  local run="$1" target="$2" rate share mode rel write comm
+  case "$(service_of "$target")" in valkey) comm=valkey-server ;; *) comm=shardcoredb ;; esac
+  for rate in $HOTKEY_RATES; do for share in $HOTKEY_SHARES; do for mode in $HOTKEY_MODES; do
+    write=""
+    case "$mode" in read) ;; write) write=--write-hot ;; *) die "HOTKEY_MODES: unknown mode '$mode'" ;; esac
+    # Without requests for the hot key the modes are one and the same load.
+    if [ "$share" = 0 ]; then
+      [ "$mode" = "${HOTKEY_MODES%% *}" ] || continue
+      mode=none
+    fi
+    rel="run$run/$target/hotkey-$mode-$share@$rate"
+    mkdir -p "$RESULTS_DIR/$rel"
+    log "run $run/$RUNS  $target: hotkey, $share% to one key ($mode), $rate/s in all (${HOTKEY_SECONDS}s)"
+    sdocker run --rm --name scbench-hotkey --network host --cpuset-cpus "$CLIENT_CPUS" \
+      --pid "container:scbench-$(service_of "$target")" scbench-hotkey:local hotkey-load \
+      --addr "$SERVER_ADDR:$(port_of "$target")" --rate "$rate" --share "$share" ${write:+"$write"} \
+      --hot-key "$HOT_PREFIX$KEY_MIN" --seconds "$HOTKEY_SECONDS" --warmup "$HOTKEY_WARMUP" \
+      --connections "$CONNS" --threads "$HOTKEY_THREADS" --keys "$KEYS" --key-prefix "$KEY_PREFIX" \
+      --key-min "$KEY_MIN" --value-bytes "$VALUE_BYTES" --ttl "$TTL_SECONDS" --server-comm "$comm" \
+      --seed "$run" > "$RESULTS_DIR/$rel/hotkey.json" 2> "$RESULTS_DIR/$rel/hotkey.log" \
+      || die "the hotkey client failed: $(cat "$RESULTS_DIR/$rel/hotkey.log")"
+  done; done; done
+}
+
 # The peak RATE_PEAKS gives for a test, or nothing.
 rate_peak_of() {
   local entry
@@ -1222,6 +1271,7 @@ run_test() {
   case "$test" in
     del[0-9]*) run_del "$run" "$target" "$test"; return 0 ;;
     expiry) run_expiry "$run" "$target"; return 0 ;;
+    hotkey) run_hotkey "$run" "$target"; return 0 ;;
     longrun)
       log "run $run/$RUNS  $target: longrun (${LONGRUN_SECONDS}s)"
       KEY_PREFIX="$T_PREFIX" KEY_MIN="$T_KEY_MIN" KEY_MAX=$((T_KEY_MIN + T_NKEYS - 1)) KEY_DESC="$T_KEY_BYTES" \
@@ -1234,10 +1284,11 @@ sample_ms=$LONGRUN_SAMPLE_MS" \
   esac
   if [ "$test" = snapshot ]; then
     local length=$((SNAPSHOT_BEFORE + SNAPSHOT_WINDOW + SNAPSHOT_AFTER + 5))
-    log "run $run/$RUNS  $target: snapshot (${length}s of mixed load, BGSAVE after ${SNAPSHOT_BEFORE}s)"
+    log "run $run/$RUNS  $target: snapshot (${length}s of $SNAPSHOT_LOAD load, BGSAVE after ${SNAPSHOT_BEFORE}s)"
     KEY_PREFIX="$T_PREFIX" KEY_MIN="$T_KEY_MIN" KEY_MAX=$((T_KEY_MIN + T_NKEYS - 1)) KEY_DESC="$T_KEY_BYTES" \
       SIZE_ARG="$T_SIZE" VALUE_DESC="$T_VALUE" STEP_SNAPSHOT=1 \
       STEP_META="distinct_client_seed=$T_DISTINCT
+snapshot_load=$SNAPSHOT_LOAD
 snapshot_before_s=$SNAPSHOT_BEFORE
 snapshot_window_s=$SNAPSHOT_WINDOW
 snapshot_after_s=$SNAPSHOT_AFTER
@@ -1330,7 +1381,10 @@ write_env() {
       echo "fixed rate: off"
     fi
     case " $TESTS " in
-      *" snapshot "*) echo "snapshot: before=${SNAPSHOT_BEFORE}s window=${SNAPSHOT_WINDOW}s after=${SNAPSHOT_AFTER}s sample=${SNAPSHOT_SAMPLE_MS}ms compose_override=docker-compose.snapshot.yml dir=/snapshots (container writable layer)" ;;
+      *" snapshot "*) echo "snapshot: load=$SNAPSHOT_LOAD before=${SNAPSHOT_BEFORE}s window=${SNAPSHOT_WINDOW}s after=${SNAPSHOT_AFTER}s sample=${SNAPSHOT_SAMPLE_MS}ms compose_override=docker-compose.snapshot.yml dir=/snapshots (container writable layer)" ;;
+    esac
+    case " $TESTS " in
+      *" hotkey "*) echo "hotkey: rates=$HOTKEY_RATES shares=$HOTKEY_SHARES modes=$HOTKEY_MODES seconds=$HOTKEY_SECONDS warmup=$HOTKEY_WARMUP client_threads=$HOTKEY_THREADS" ;;
     esac
     echo "perf: $PERF_NOTE"
     echo "targets: $TARGETS"
@@ -1489,6 +1543,18 @@ case "$CLOSED_LOOP" in
   *) die "CLOSED_LOOP must be 0 or 1, got '$CLOSED_LOOP'" ;;
 esac
 
+case " $TESTS " in
+  *" hotkey "*)
+    [ -n "$HOTKEY_RATES" ] || die "the test hotkey needs HOTKEY_RATES, the total requests per second"
+    [ "$MODE" = single-host ] || die "the test hotkey runs on one host only"
+    for target in $TARGETS; do
+      case "$target" in
+        shardcoredb|shardcoredb-base*|shardcoredb-split|shardcoredb-features|valkey|valkey-io[0-9]*) ;;
+        *) die "the test hotkey supports ShardcoreDB and valkey, not '$target'" ;;
+      esac
+    done ;;
+esac
+
 log "results -> $RESULTS_DIR"
 log "$MODE: server cpus $SERVER_CPUS ($SERVER_NCPU), client cpus $CLIENT_CPUS ($CLIENT_NCPU), $CONNS connections, pipeline $PIPELINE"
 cleanup
@@ -1544,6 +1610,9 @@ for service in $SERVICES; do
       SHARDCOREDB_BINARIES="$SHARDCOREDB_BINARIES $service=${sum%% *}" ;;
   esac
 done
+case " $TESTS " in
+  *" hotkey "*) compose build hotkey-client >&2 || die "failed to build the client of the test hotkey" ;;
+esac
 compose up -d client >/dev/null 2>&1 || die "failed to start client container"
 
 # Can perf count on the server host? Tried once, with the events of the run.
