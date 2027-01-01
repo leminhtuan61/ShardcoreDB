@@ -387,9 +387,13 @@ struct Spare<T = Batch> {
     kept: Vec<T>,
     /// What `kept` have allocated together.
     bytes: usize,
-    /// For each thread, the batches it has handed this one for which it has
-    /// not been handed one in return.
-    owed: Vec<usize>,
+    /// For each thread, the batches it has handed this one less those it has
+    /// been handed, by either counting the ones on their way back as well.
+    /// Below zero the other thread is the one that owes: two threads that
+    /// each hand over two batches at a time are even again after both have,
+    /// and if the first two were forgotten, each of them would hand batches
+    /// to the other that it needs itself.
+    owed: Vec<isize>,
     /// For each thread, what the emptied batches have allocated that were
     /// put into a batch for it which it is not known to have taken.
     lent: Vec<usize>,
@@ -435,12 +439,12 @@ impl<T: Reusable> Spare<T> {
     fn handed_by(&mut self, from: usize) {
         // No more than can be kept: a thread that is never handed anything
         // in return is not owed without end.
-        self.owed[from] = (self.owed[from] + 1).min(MAX_SPARE_BATCHES);
+        self.owed[from] = (self.owed[from] + 1).min(MAX_SPARE_BATCHES as isize);
     }
 
     /// This thread has handed thread `to` a batch.
     fn handed_to(&mut self, to: usize) {
-        self.owed[to] = self.owed[to].saturating_sub(1);
+        self.owed[to] = (self.owed[to] - 1).max(-(MAX_SPARE_BATCHES as isize));
     }
 
     /// `true` if it matters whether thread `to` has taken everything that
@@ -501,6 +505,8 @@ struct Conn {
     /// from the socket nor parsed until it has drained. Input that arrives
     /// anyway is held in `session`.
     paused: bool,
+    /// The pause is counted in `INFO` (`clients_paused_for_output`).
+    counted: bool,
     /// The peer has closed its sending side. Seen while paused; the
     /// requests held are still to be answered.
     eof: bool,
@@ -538,6 +544,7 @@ impl Conn {
             recv_armed: false,
             recv_cancelling: false,
             paused: false,
+            counted: false,
             eof: false,
             closing: false,
             dead: false,
@@ -575,7 +582,14 @@ impl Conn {
     fn set_paused(&mut self, paused: bool, state: &ServerState) {
         if self.paused != paused {
             self.paused = paused;
-            state.client_paused(paused);
+            // One that only waits for the replies to its earlier commands
+            // is not reported as paused for its output.
+            if paused {
+                self.counted = !self.replies.waits_for_replies();
+            }
+            if self.counted {
+                state.client_paused(paused);
+            }
         }
     }
 
@@ -648,7 +662,11 @@ impl Conn {
                 // Beyond the hard limit the connection is about to be closed
                 // (by `advance`): no point in taking more of its requests.
                 if limits.is_over(replies, unsent) || limits.is_exceeded(replies, unsent) {
-                    Flow::Stop
+                    if replies.take_again() {
+                        Flow::Again
+                    } else {
+                        Flow::Stop
+                    }
                 } else {
                     Flow::Continue
                 }
@@ -1479,6 +1497,7 @@ impl Worker {
                 });
                 spare.handed_by(*from);
                 for returned in batch.returned_mut().drain(..) {
+                    spare.handed_by(*from);
                     spare.put(returned);
                 }
                 spare.put(batch);
@@ -1823,8 +1842,11 @@ mod tests {
     /// one to its dispatcher and one to its shard, and to the shard a list
     /// that stays empty, whether or not the server is replicated; everything
     /// else is behind them. Of the rest, 256 bytes are what the engine keeps
-    /// for eviction, whatever the policy, and 56 bytes what `Spare` counts to
-    /// hand batches back.
+    /// for eviction, whatever the policy, 56 bytes what `Spare` counts to
+    /// hand batches back, 56 bytes what the dispatcher has for commands
+    /// across shards and for the hot keys whose copies they take back, and
+    /// 32 bytes the list of connections whose writes wait while the disk is
+    /// slow to take a snapshot.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn replication_adds_three_pointers_to_a_worker() {
@@ -1839,7 +1861,7 @@ mod tests {
             0
         };
         assert!(
-            size_of::<Worker>() <= 2456 + replication,
+            size_of::<Worker>() <= 2544 + replication,
             "{}",
             size_of::<Worker>()
         );
@@ -1962,6 +1984,40 @@ mod tests {
         assert_eq!(spare.kept.len(), 1);
     }
 
+    /// Two threads that each hand over two batches before they take what the
+    /// other has handed over owe each other nothing after each round. No
+    /// batch is handed back beyond those, so neither ends up with the
+    /// batches of the other, which would then have to allocate new ones.
+    #[test]
+    fn threads_that_hand_over_in_turns_of_two_keep_their_batches() {
+        let mut threads: [Spare<Vec<u8>>; 2] = [Spare::new(2), Spare::new(2)];
+        let mut made = 0;
+        for round in 0..1000 {
+            for id in [0, 1] {
+                let mut handed_over = Vec::new();
+                let spare = &mut threads[id];
+                for _ in 0..2 {
+                    made += usize::from(spare.kept.is_empty());
+                    let mut batch = spare.take();
+                    batch.reserve_exact(1024);
+                    handed_over.push(batch);
+                    if spare.asks_about(1 - id) {
+                        spare.taken_by(1 - id);
+                        spare.give_back(1 - id, &mut handed_over);
+                    }
+                    spare.handed_to(1 - id);
+                }
+                let other = &mut threads[1 - id];
+                for batch in handed_over {
+                    other.handed_by(id);
+                    other.put(batch);
+                }
+            }
+            assert!(made <= 4, "round {round}: {made} batches were made");
+        }
+        assert_eq!(threads[0].kept.len() + threads[1].kept.len(), made);
+    }
+
     /// The batches on their way back count towards the bound until the
     /// other thread is seen to have taken them, and no more are sent after
     /// them before that.
@@ -2050,7 +2106,8 @@ mod tests {
             let held = held_bytes(&spare);
             assert!(held <= MAX_SPARE_BYTES, "{held} bytes");
             assert!(spare.kept.len() <= MAX_SPARE_BATCHES);
-            assert!(spare.owed.iter().all(|&owed| owed <= MAX_SPARE_BATCHES));
+            let most_owed = MAX_SPARE_BATCHES as isize;
+            assert!(spare.owed.iter().all(|owed| owed.abs() <= most_owed));
             most = most.max(held);
         }
         // The bound was reached, not merely stayed below.

@@ -24,11 +24,12 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | `--recv-buffers N`, `--recv-buffer-size BYTES` | Receive buffers per thread (default 1024 × 16 KiB) |
 | `--ring-capacity N` | Capacity, in batches, of the ring between each pair of threads (default 64) |
 | `--spin-us MICROS` | How long a thread waiting for results from other threads polls before it sleeps (default 0). The poll ends early when the thread has I/O to handle |
-| `--output-buffer-limit BYTES` | Replies a connection may have waiting to be read by its client before the server stops taking requests from it; it resumes at half of this (default 1048576; 0 disables) |
+| `--output-buffer-limit BYTES` | Replies a connection may have waiting to be read by its client before the server stops taking requests from it; it resumes at half of this (default 1048576; 0 disables). With `--multi-key atomic`, the keys and values of its commands on keys of several threads count as well until these are answered |
 | `--output-buffer-hard-limit BYTES` | Replies waiting to be read above which a connection is closed (default 67108864; 0 disables; must not be below `--output-buffer-limit`). A single reply larger than this cannot be delivered |
 | `--max-memory BYTES` | Most memory the stored items may take up, divided evenly between the threads (default 0: no limit). See [Memory limit](#memory-limit) |
 | `--max-memory-policy POLICY` | What to do with a write that finds its shard full: `noeviction` answers it with `-OOM`, `allkeys-clock` and `volatile-clock` evict other keys for it (default `noeviction`). See [Eviction](#eviction) |
 | `--hot-keys on\|off` | Copy the keys that are read far more than others to every thread, which then answers reads of them itself (default `on`; `off` with `--peers`). See [Hot keys](#hot-keys) |
+| `--multi-key atomic\|split` | What happens to `MGET`, `MSET`, `DEL`, `EXISTS` and `MSETNX` on keys of more than one thread (default `atomic`; `split` with `--peers`, which refuses `atomic`). See [Commands on keys of several threads](#commands-on-keys-of-several-threads) |
 | `--exact-queue-size` | Fail to start instead of running with smaller io_uring queues when the kernel cannot allocate the preferred size; use it when measuring |
 
 `shardcoredb --help` prints the same list, and the [replication options](#replication-options),
@@ -90,6 +91,13 @@ equal share, rounded down to whole megabytes, and at least 4 MiB per thread is r
   segment (see [Limitations](limitations.md)). Reads, deletes and writes that do not
   grow a value go on working. With a policy that evicts, the write gets its room from other
   keys instead; see [Eviction](#eviction).
+- **Writes across threads** (`MSET` and `MSETNX` on
+  [keys of several threads](#commands-on-keys-of-several-threads), with `--multi-key
+  atomic`) are stored whole or refused whole, so each shard has to be certain that it has
+  room before any of them stores a pair. Such a command is answered with `-OOM` when one
+  of its shards has less than about 2 MiB left. With a policy that evicts that is so as
+  well, because no key is evicted to make this room: once a shard has become full, writes
+  across threads are refused (see [Limitations](limitations.md)).
 - **Shares are per shard.** Keys are spread over the shards by hash, so the shares fill
   evenly when there are many keys; a single shard can still be full, and refuse writes to
   its keys, while others have room.
@@ -155,6 +163,28 @@ On macOS, or any host without a recent Linux kernel, run it in the development c
 PUBLISH=6379 docker/dev/run.sh cargo run --release -p shardcoredb -- --bind 0.0.0.0
 redis-cli -p 6379 ping        # from the host
 ```
+
+## Commands on keys of several threads
+
+Every key belongs to one thread. `MGET`, `MSET`, `DEL`, `EXISTS` and `MSETNX` can name keys
+of several, and `--multi-key` says what the server does then. The value is fixed when the
+server starts, and `INFO server` shows it as `multi_key`.
+
+- **`atomic`** (the default). Other clients see such a command whole or not at all: an
+  `MGET` never returns half of an `MSET`, a `DEL` removes its keys for everybody at once,
+  and `MSETNX` works on any keys. Every thread that owns some of the keys holds them for
+  the command until all of them do, and only then is the command carried out; a command
+  on one key waits for a key that is held. This costs a third message between threads per
+  command and thread, and the bookkeeping of the held keys, so these commands are slower
+  than with `split`. [How it works](architecture.md#atomic-across-shards).
+- **`split`**. Every thread does its part when the command reaches it, each at its own
+  time. Another client can see some keys of a `DEL` gone and others still there, an `MGET`
+  can return values of different moments, and `MSETNX` on keys of several threads is
+  refused with a `CROSSSLOT` error. Nothing is held and nothing waits.
+
+Commands on one key, and commands whose keys are all on one thread (keys with one
+[hash tag](commands.md#hash-tags), or a server with one thread), are the same with both
+values, and atomic with both. A server started with `--peers` always splits.
 
 ## Hot keys
 
@@ -501,6 +531,8 @@ shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcore
   `--raft-tick-ms` are 0.
 - An even number of nodes is allowed, with a line on standard error: such a cluster stays
   available through the loss of no more nodes than a cluster of one node fewer.
+- `--multi-key atomic` is refused with `--peers`, and `--multi-key` is `split` with it:
+  every shard carries out its part of a command through its own log.
 - `--hot-keys on` is refused with `--peers`, and `--hot-keys` is `off` by default with it:
   a thread would answer a read from its copy of a [hot key](#hot-keys) without asking the
   shard's group whether the copy is current.

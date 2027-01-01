@@ -166,10 +166,10 @@ class FeaturesTargetTest(unittest.TestCase):
 
     def test_run_sh_knows_the_target(self):
         run = (BENCH / "run.sh").read_text()
-        self.assertIn("shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features) echo 7383 ;;", run)
-        self.assertIn('shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features) echo "$SHARDCOREDB_THREADS" ;;', run)
+        self.assertIn("shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features|shardcoredb-split) echo 7383 ;;", run)
+        self.assertIn('shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features|shardcoredb-split) echo "$SHARDCOREDB_THREADS" ;;', run)
         self.assertIn('echo "shardcoredb-features: features=$SHARDCOREDB_FEATURES"', run)
-        self.assertIn("    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features)\n      sum=", run)
+        self.assertIn("    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features|shardcoredb-split)\n      sum=", run)
 
     def test_run_sh_refuses_the_target_without_features(self):
         # Before anything is written: no results directory is left behind.
@@ -179,6 +179,22 @@ class FeaturesTargetTest(unittest.TestCase):
         self.assertFalse((BENCH / "results" / run_id).exists())
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("needs SHARDCOREDB_FEATURES", result.stderr)
+
+
+class SplitTargetTest(unittest.TestCase):
+    """The shardcoredb-split target: the default build with --multi-key split."""
+
+    def test_only_the_option_differs_from_the_default_target(self):
+        def flags(lines):
+            start = next(i for i, line in enumerate(lines) if line.startswith("    command:"))
+            return [line.strip()[2:] for line in lines[start + 1 :] if line.strip().startswith("- ")]
+
+        compose = (BENCH / "docker-compose.yml").read_text()
+        default, split = service(compose, "shardcoredb"), service(compose, "shardcoredb-split")
+        self.assertEqual(flags(split), flags(default) + ["--multi-key", "split"])
+        self.assertIn("      context: ..", split)
+        self.assertIn("      dockerfile: bench/shardcoredb.Dockerfile", split)
+        self.assertIn("    image: scbench-shardcoredb-split:local", split)
 
 
 class ComposeTest(unittest.TestCase):
@@ -233,9 +249,9 @@ class ComposeTest(unittest.TestCase):
 
     def test_run_sh_gives_the_base_target_the_port_and_threads_of_shardcoredb(self):
         run = (BENCH / "run.sh").read_text()
-        self.assertIn("    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features) echo 7383 ;;", run)
+        self.assertIn("    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features|shardcoredb-split) echo 7383 ;;", run)
         self.assertIn(
-            '    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features) echo "$SHARDCOREDB_THREADS" ;;', run
+            '    shardcoredb|shardcoredb-base|shardcoredb-base[23]|shardcoredb-features|shardcoredb-split) echo "$SHARDCOREDB_THREADS" ;;', run
         )
 
 

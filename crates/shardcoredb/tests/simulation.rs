@@ -61,8 +61,9 @@ use shardcoredb_storage::{Engine, ShardStore};
 /// Most keys one connection uses.
 const MAX_KEYS: usize = 12;
 /// Most results a single command of a script can wait for: the keys of an
-/// `MGET`, `DEL` or `EXISTS`.
-const MAX_PARTS: usize = 6;
+/// `MGET`, `DEL` or `EXISTS`, and for an `MGET` on keys of several shards
+/// the word that all of them have accepted it.
+const MAX_PARTS: usize = 6 + 1;
 
 struct Conn {
     /// The simulated thread that accepted the connection.

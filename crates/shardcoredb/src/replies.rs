@@ -107,6 +107,16 @@ pub enum Body<'a> {
     /// sent. `keys` is how many outstanding results it stands for, as for
     /// [`Failed`](Self::Failed); 1 for a command that does not gather.
     Abort { keys: u32 },
+    /// Not a result: the command of the slot no longer occupies the bytes
+    /// that were counted for it with [`ReplyQueue::charge`].
+    Uncharge(usize),
+    /// The elements that have arrived for the slot of an ordered `MGET`
+    /// ([`ReplyQueue::mget_ordered`]) are void, and all of them will arrive
+    /// once more.
+    Restart,
+    /// The elements of an ordered `MGET` have all arrived and are its
+    /// reply.
+    Decided,
 }
 
 impl Body<'_> {
@@ -114,7 +124,8 @@ impl Body<'_> {
     /// For the parts that arrive after the reply has been decided.
     fn results(&self) -> usize {
         match *self {
-            Body::Bytes(_) | Body::Stats(_) => 1,
+            Body::Bytes(_) | Body::Stats(_) | Body::Decided => 1,
+            Body::Uncharge(_) | Body::Restart => 0,
             Body::Elements(elements) => Elements::new(elements).count(),
             Body::Count { keys, .. }
             | Body::Status { keys, .. }
@@ -144,7 +155,8 @@ enum Slot {
     Pending,
     /// An `MGET` collecting the elements of its keys, shard by shard.
     Mget {
-        /// Keys whose element has not arrived.
+        /// Keys whose element has not arrived, and one more for an ordered
+        /// `MGET` until it is decided.
         missing: usize,
         /// The elements received so far, in arrival order.
         data: Vec<u8>,
@@ -274,6 +286,22 @@ const MAX_SPARE_CAPACITY: usize = 512;
 /// occupy in the batches that carry them, whatever the size of the reply.
 pub const MIN_RESULT_ESTIMATE: usize = 64;
 
+/// The unit in which [`ReplyQueue::charge`] counts.
+const CHARGE_UNIT: usize = 64;
+
+fn charge_units(bytes: usize) -> u32 {
+    u32::try_from(bytes.div_ceil(CHARGE_UNIT)).unwrap_or(u32::MAX)
+}
+
+/// Whether a [`ReplyQueue`] waits until no result is outstanding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waits {
+    No,
+    Yes,
+    /// Yes, and the request handled last is to be handled again.
+    Again,
+}
+
 #[derive(Debug)]
 pub struct ReplyQueue {
     /// Replies ready to be sent, in request order.
@@ -300,6 +328,14 @@ pub struct ReplyQueue {
     /// The slot whose reply the ready replies are waiting for before they
     /// are sent; see [`hold_back`](Self::hold_back).
     wait_for: Option<u64>,
+    /// What commands that wait elsewhere in the server occupy there, in
+    /// units of [`CHARGE_UNIT`] bytes; see [`charge`](Self::charge). Small,
+    /// so that it lies next to the flags and a connection is no larger
+    /// for it.
+    charged: u32,
+    /// Whether more requests are taken before no result is outstanding;
+    /// see [`wait_for_replies`](Self::wait_for_replies).
+    waits: Waits,
     /// Emptied buffers of `Ready` slots. A reply that has to wait in a slot
     /// takes its buffer from here, so that a connection whose replies keep
     /// arriving out of order does not allocate one per reply.
@@ -319,6 +355,8 @@ impl Default for ReplyQueue {
             abandoned: false,
             aborted: false,
             wait_for: None,
+            charged: 0,
+            waits: Waits::No,
             spare: Vec::new(),
         }
     }
@@ -437,6 +475,46 @@ impl ReplyQueue {
         self.ready.len() + self.held + self.tail_len()
     }
 
+    /// Asks the caller to take no more requests of this connection until no
+    /// result is outstanding ([`OutputLimits::is_over`] says so): for a
+    /// command that looks at all shards at once, and so has no key that
+    /// would keep it in order with the commands before and after it. With
+    /// `again`, the request that is being handled has not been carried out
+    /// and is to be handled once more then
+    /// ([`take_again`](Self::take_again)).
+    pub fn wait_for_replies(&mut self, again: bool) {
+        self.waits = match (self.outstanding, again) {
+            (0, _) => Waits::No,
+            (_, false) => Waits::Yes,
+            (_, true) => Waits::Again,
+        };
+    }
+
+    /// `true` while [`wait_for_replies`](Self::wait_for_replies) holds back
+    /// the requests of the connection.
+    pub fn waits_for_replies(&self) -> bool {
+        self.waits != Waits::No
+    }
+
+    /// `true`, once, if the request just handled is to be handled again.
+    pub fn take_again(&mut self) -> bool {
+        let again = self.waits == Waits::Again;
+        if again {
+            self.waits = Waits::Yes;
+        }
+        again
+    }
+
+    /// Counts `bytes` in [`pending_output`](Self::pending_output) until a
+    /// [`Body::Uncharge`] of as many bytes is delivered: the memory a
+    /// command occupies elsewhere in the server while it waits, which is
+    /// the keys and values of a command that is ordered across shards. A
+    /// connection is paused for it like for replies it does not read, but
+    /// not given up: it is not part of [`buffered`](Self::buffered).
+    pub fn charge(&mut self, bytes: usize) {
+        self.charged = self.charged.saturating_add(charge_units(bytes));
+    }
+
     /// The memory the replies to the requests seen so far are expected to
     /// take: [`buffered`](Self::buffered) plus an estimate for every result
     /// that is still outstanding.
@@ -450,6 +528,7 @@ impl ReplyQueue {
     /// small ones.
     pub fn pending_output(&self) -> usize {
         self.buffered()
+            .saturating_add((self.charged as usize).saturating_mul(CHARGE_UNIT))
             .saturating_add(self.outstanding.saturating_mul(self.estimate))
     }
 
@@ -525,6 +604,42 @@ impl ReplyQueue {
             elements: vec![0..0; keys],
         };
         self.open(slot, keys)
+    }
+
+    /// Opens a slot for an `MGET` that is ordered across shards. Its
+    /// elements arrive before it is certain that they are the reply, so
+    /// they can be taken back ([`Body::Restart`]), and the reply is made
+    /// when the command is decided ([`Body::Decided`]), which counts as one
+    /// more outstanding result. In between they are part of what the
+    /// connection holds, like the elements of any `MGET`.
+    pub fn mget_ordered(&mut self, keys: usize) -> u64 {
+        let slot = Slot::Mget {
+            missing: keys + 1,
+            data: Vec::new(),
+            elements: vec![0..0; keys],
+        };
+        self.open(slot, keys + 1)
+    }
+
+    /// See [`Body::Restart`].
+    fn restart(&mut self, slot: u64) {
+        let index = slot.checked_sub(self.first).map(|index| index as usize);
+        let slot = index.and_then(|index| self.slots.get_mut(index));
+        let Some(Slot::Mget {
+            missing,
+            data,
+            elements,
+        }) = slot
+        else {
+            debug_assert!(false, "no ordered MGET to start again");
+            return;
+        };
+        let received = (elements.len() + 1).saturating_sub(*missing);
+        *missing += received;
+        self.outstanding += received;
+        self.held -= data.len();
+        data.clear();
+        elements.fill(0..0);
     }
 
     /// Opens a slot for a `DEL` or `EXISTS` of `keys` keys. Each part is a
@@ -607,6 +722,13 @@ impl ReplyQueue {
     /// parts, and a [`Body::Abort`] fits every slot. A result that does not
     /// match an open slot is ignored.
     pub fn complete(&mut self, slot: u64, body: Body<'_>) {
+        if let Body::Uncharge(bytes) = body {
+            self.charged = self.charged.saturating_sub(charge_units(bytes));
+            return;
+        }
+        if let Body::Restart = body {
+            return self.restart(slot);
+        }
         let index = slot
             .checked_sub(self.first)
             .and_then(|index| usize::try_from(index).ok());
@@ -700,6 +822,24 @@ impl ReplyQueue {
                     self.held -= data.len();
                 }
                 *missing == 0
+            }
+            (
+                Slot::Mget {
+                    missing,
+                    data,
+                    elements,
+                },
+                Body::Decided,
+            ) if *missing == 1 => {
+                *missing = 0;
+                if keep {
+                    encode::array_header(out, elements.len());
+                    for element in elements.iter() {
+                        out.extend_from_slice(&data[element.clone()]);
+                    }
+                    self.held -= data.len();
+                }
+                true
             }
             (
                 Slot::Count {
@@ -862,12 +1002,16 @@ impl ReplyQueue {
             }
         };
         self.outstanding = self.outstanding.saturating_sub(results);
+        if self.outstanding == 0 {
+            self.waits = Waits::No;
+        }
+        let decided = matches!(body, Body::Decided);
         let size = match body {
             Body::Bytes(bytes) | Body::Elements(bytes) => bytes.len(),
             Body::Status { error, .. } => error.len(),
             Body::Count { .. } | Body::Stats(_) => 0,
             Body::Failed { error, .. } => error.len(),
-            Body::Abort { .. } => 0,
+            Body::Abort { .. } | Body::Uncharge(_) | Body::Restart | Body::Decided => 0,
         };
         // A peak that decays: see `pending_output`. A part of a multi-key
         // command counts as that many results of its average size.
@@ -877,7 +1021,7 @@ impl ReplyQueue {
             // See `with_quick_estimate`.
             estimate >>= results.min(63);
             self.quick = size < estimate && estimate > MIN_RESULT_ESTIMATE;
-        } else {
+        } else if !decided {
             for _ in 0..results.min(64) {
                 estimate -= estimate / 8;
             }
@@ -1037,18 +1181,20 @@ impl OutputLimits {
     /// the number of bytes taken from the queue's ready buffer that have
     /// not been sent yet.
     pub fn is_over(&self, queue: &ReplyQueue, unsent: usize) -> bool {
-        self.soft != 0
-            && (queue.pending_output().saturating_add(unsent) >= self.soft
-                || queue.outstanding() >= self.max_outstanding)
+        queue.waits_for_replies()
+            || self.soft != 0
+                && (queue.pending_output().saturating_add(unsent) >= self.soft
+                    || queue.outstanding() >= self.max_outstanding)
     }
 
     /// `true` if a paused connection may take requests again: its pending
     /// output is down to half the soft limit, and so is the number of its
     /// outstanding results with regard to their limit.
     pub fn is_under(&self, queue: &ReplyQueue, unsent: usize) -> bool {
-        self.soft == 0
-            || (queue.pending_output().saturating_add(unsent) <= self.soft / 2
-                && queue.outstanding() <= self.max_outstanding / 2)
+        !queue.waits_for_replies()
+            && (self.soft == 0
+                || (queue.pending_output().saturating_add(unsent) <= self.soft / 2
+                    && queue.outstanding() <= self.max_outstanding / 2))
     }
 
     /// `true` if the connection holds more replies than the hard limit
@@ -1846,6 +1992,57 @@ mod tests {
         queue.complete(blocker, Body::Bytes(b"+x\r\n"));
         assert_eq!(ready(&mut queue), "+x\r\n-READONLY not the leader\r\n");
         assert_eq!(queue.recount(), (0, 0));
+    }
+
+    #[test]
+    fn an_ordered_mget_is_answered_when_it_is_decided_and_can_start_again() {
+        let part = |keys: &[u32], value: &str| {
+            let mut out = Vec::new();
+            for &key in keys {
+                let start = Elements::begin(&mut out, key);
+                encode::bulk_string(&mut out, value.as_bytes());
+                Elements::end(&mut out, start);
+            }
+            out
+        };
+        let mut queue = ReplyQueue::new();
+        let slot = queue.mget_ordered(3);
+        encode::simple_string(queue.local(), "after");
+        assert_eq!(queue.outstanding(), 4);
+
+        // What has arrived counts as output, and not as outstanding.
+        queue.complete(slot, Body::Elements(&part(&[0, 2], "old")));
+        assert_eq!(queue.buffered(), 2 * 9 + "+after\r\n".len());
+        assert_eq!(queue.outstanding(), 2);
+        assert_eq!(queue.recount().1, 2);
+
+        queue.complete(slot, Body::Restart);
+        assert_eq!(queue.buffered(), "+after\r\n".len());
+        assert_eq!((queue.outstanding(), queue.recount()), (4, (8, 4)));
+
+        // Not the reply before the command is decided.
+        queue.complete(slot, Body::Elements(&part(&[1], "b")));
+        queue.complete(slot, Body::Elements(&part(&[0, 2], "a")));
+        assert_eq!((ready(&mut queue).as_str(), queue.outstanding()), ("", 1));
+        queue.complete(slot, Body::Decided);
+        assert_eq!(
+            ready(&mut queue),
+            "*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\na\r\n+after\r\n"
+        );
+        assert!(queue.is_settled());
+        queue.ready_mut().clear();
+        assert_eq!((queue.buffered(), queue.recount()), (0, (0, 0)));
+
+        // The replies are given up in between: only counted from there on.
+        let slot = queue.mget_ordered(2);
+        queue.complete(slot, Body::Elements(&part(&[0], "x")));
+        queue.abandon();
+        queue.complete(slot, Body::Restart);
+        queue.complete(slot, Body::Elements(&part(&[0, 1], "x")));
+        assert!(!queue.is_settled());
+        queue.complete(slot, Body::Decided);
+        assert!(queue.is_settled());
+        assert_eq!(queue.buffered(), 0);
     }
 
     #[test]
