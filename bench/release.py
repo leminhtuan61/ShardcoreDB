@@ -27,6 +27,8 @@ below; what was found is in `conditions.txt` of every cell:
 * the commit, and the binary of every server (sha256), are the same throughout.
 
 With --dry-run nothing is refused for its conditions: they are only recorded.
+A dry run does not take the lock either, as its figures mean nothing and others
+can work beside it. While somebody else has the lock it does not run.
 Standard library only; Python 3.9 or later.
 """
 
@@ -76,6 +78,10 @@ OTHER_SERVERS = {"mongod", "postgres", "mysqld", "memcached"}
 
 class Stop(Exception):
     """The measurement was told to end (a signal)."""
+
+
+class Taken(Exception):
+    """Somebody took the lock during a dry run."""
 
 
 def log(text):
@@ -316,6 +322,10 @@ class Lock:
         except PermissionError:
             return False
 
+    def free(self):
+        """Has nobody the lock? One that was left behind does not count."""
+        return not LOCK.exists() or self.left_behind()
+
     def give_back(self):
         if self.owner() == self.text.strip():
             (LOCK / "owner").unlink()
@@ -434,8 +444,10 @@ class Release:
             self.child = subprocess.Popen([str(BENCH / cell.script)], env=env, stdout=out, stderr=out,
                                           stdin=subprocess.DEVNULL, start_new_session=True)  # fmt: skip
             try:
-                status = self.child.wait(timeout=2 * cell.seconds + 1800)
+                status = self.wait_for_child(2 * cell.seconds + 1800)
                 problems = [] if status == 0 else [f"{cell.script} ended with status {status}"]
+            except Taken as taken:
+                problems = [f"ended, as the lock was taken: {taken}"]
             except subprocess.TimeoutExpired:
                 problems = ["it took more than twice its time, and was ended"]
             finally:
@@ -469,6 +481,22 @@ class Release:
         path.write_text(json.dumps({**found, **known}, indent=1))
         return changed
 
+    def wait_for_child(self, seconds):
+        """Its exit status. A dry run has no lock, and its containers have the
+        names of every other run of this harness: it ends as soon as somebody
+        takes the lock."""
+        if not self.dry:
+            return self.child.wait(timeout=seconds)
+        end = time.time() + seconds
+        while True:
+            try:
+                return self.child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                if not Lock("").free():
+                    raise Taken(Lock.owner()) from None
+                if time.time() > end:
+                    raise
+
     def end_child(self):
         child, self.child = self.child, None
         if child and child.poll() is None:
@@ -480,6 +508,8 @@ class Release:
                     break
                 except (subprocess.TimeoutExpired, ProcessLookupError):
                     continue
+        if self.dry and not Lock("").free():
+            return  # the containers can be those of the one who has it
         # Whatever is left has an exact name of this harness.
         names = preflight.harness_container_names((BENCH / "docker-compose.yml").read_text())
         running = set(output("docker", "ps", "-a", "--format", "{{.Names}}").split())
@@ -496,7 +526,8 @@ class Release:
             log(f"{part}: may not be complete before the time is up")
         lock = Lock(f"part {part}, about {estimate / 60:.0f} minutes")
         start = time.time()
-        while not lock.take():
+        # A dry run only waits until nobody has it.
+        while not (lock.free() if self.dry else lock.take()):
             if lock.left_behind():
                 log(f"the lock is from a start of this script that is gone ({lock.owner()}): taken over")
                 shutil.rmtree(LOCK)
@@ -520,6 +551,9 @@ class Release:
             started = time.time()
             for cell in missing:
                 for attempt in (1, 2):
+                    if self.dry and not lock.free():
+                        self.note(f"{part}: ENDED, the lock was taken: {lock.owner()}")
+                        return
                     if time.time() + cell.seconds > self.deadline:
                         self.note(f"{part}/{cell.name}: NOT RUN, the time is up")
                         break
@@ -642,6 +676,8 @@ def main():
 
     signal.signal(signal.SIGTERM, end)
     signal.signal(signal.SIGHUP, end)
+    if args.dry_run and not args.report and not Lock("").free():
+        sys.exit(f"somebody else has the lock {LOCK}: {Lock.owner()}")
     release = Release(args)
     return 1 if (release.report() if args.report else release.run()) else 0
 

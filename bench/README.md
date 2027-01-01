@@ -1351,7 +1351,9 @@ waits up to 45 minutes for these conditions (`--wait`) and then leaves the part 
 During a cell it looks again every minute, and a cell in which a condition broke is not a
 result. Neither is one in which `pmset -g log` shows that the Mac slept, or in which the
 commit, the files of `crates/` or `bench/`, or the sha256 of a server's binary is another
-than before. `caffeinate` runs throughout. A dry run only records all this.
+than before. `caffeinate` runs throughout. A dry run only records all this, and it does not
+take the lock: it can run beside other work, as its figures mean nothing. It does not start,
+and it ends the cell that runs, while somebody else has the lock.
 
 **When something fails.** A cell that fails is tried once more; its first attempt stays beside it
 as `<cell>.failed1`. Then the next cell runs. The end of the output, `summary.md` and

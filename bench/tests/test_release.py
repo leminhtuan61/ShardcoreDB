@@ -226,6 +226,23 @@ class Run(unittest.TestCase):
         self.assertEqual(self.run_it()[0], 1)
         self.assertFalse(lock.exists())
 
+    def test_a_dry_run_leaves_the_lock_alone_and_gives_way_to_it(self):
+        lock = self.tmp / "lock"
+        seen = f'[ ! -e {lock} ] && echo run >> "$COUNT"'
+        (self.tmp / "good.sh").write_text(f"#!/bin/sh\n{seen}\n")
+        self.assertEqual((self.run_it(dry_run=True)[0], self.count("good")), (1, 1))
+        # Somebody takes it while a cell runs: that one is ended, and no other begins.
+        (self.tmp / "bad.sh").write_text(f"#!/bin/sh\nmkdir {lock}\necho theirs > {lock}/owner\nexec sleep 60\n")
+        start = time.monotonic()
+        missing, _ = self.run_it(dry_run=True, id="y")
+        self.assertLess(time.monotonic() - start, 30)
+        self.assertEqual((missing, self.count("good")), (2, 1))
+        self.assertEqual((lock / "owner").read_text(), "theirs\n")
+        # And none starts while it is there.
+        with mock.patch.object(sys, "argv", ["release.py", "--dry-run"]), self.assertRaises(SystemExit) as end:
+            release.main()
+        self.assertIn("theirs", str(end.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
