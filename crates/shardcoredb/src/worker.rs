@@ -1296,6 +1296,9 @@ impl Worker {
             }
             self.dirty = dirty;
             self.arm_receives()?;
+            if self.shard().take_file_ops() {
+                self.looks.closed();
+            }
             self.arm_look()?;
             // Forget the connections that have just sent their replies, so
             // that they do not limit how long the thread may sleep.
@@ -2270,6 +2273,14 @@ impl Worker {
     }
 
     /// Releases a slot; dropping the connection closes its socket.
+    ///
+    /// The connection is ended first, if that was not done to make its receive
+    /// complete. Closing the descriptor does it only if nobody else has the
+    /// socket, and a worker thread of the kernel that has carried out a send
+    /// can have it a moment longer, or much longer (see [`looks`]). What was
+    /// sent is delivered before the end, as with a close. If the client has
+    /// sent something that was not read, it gets a reset when the socket is
+    /// closed, as it would without this.
     fn remove(&mut self, slot: u32) {
         let mut conn = self.conns[slot as usize].take().expect("live connection");
         self.dispatcher.unwatch_all(&mut conn.replies);
@@ -2278,6 +2289,9 @@ impl Worker {
             !conn.stopped(),
             "a paused connection is neither closing nor dead"
         );
+        // Fails if the client has reset the connection: it has ended.
+        let _ = conn.stream.shutdown(Shutdown::Both);
+        self.looks.closed();
         self.live_conns -= 1;
         self.state.client_disconnected();
         self.free_slots.push(slot);
@@ -2296,6 +2310,8 @@ impl Drop for Worker {
         // down the ring cancels requests asynchronously. Leak those buffers
         // rather than free memory the kernel can still touch.
         for conn in self.conns.iter_mut().flatten() {
+            // The requests on the ring have the socket until then as well.
+            let _ = conn.stream.shutdown(Shutdown::Both);
             if conn.send_in_flight {
                 mem::forget(mem::take(&mut conn.sending));
             }

@@ -6,6 +6,7 @@
 //!   engine. Portable.
 //! - [`process`]: starting the server binary and talking to it over TCP.
 //!   Linux only, like the server.
+//! - [`inside`]: a server inside the test process. Linux only as well.
 //! - [`silence`]: what a server is doing that does not answer in time. Linux
 //!   only as well.
 //! - [`replicated`]: members of replication groups for dispatchers of
@@ -15,6 +16,8 @@
 #![allow(dead_code, unused_imports, unused_macros)]
 
 pub mod collections;
+#[cfg(target_os = "linux")]
+pub mod inside;
 #[cfg(target_os = "linux")]
 pub mod process;
 #[cfg(feature = "replication")]

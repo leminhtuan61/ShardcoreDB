@@ -22,68 +22,14 @@ use std::os::fd::RawFd;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::inside::{connect, server_end, with_server};
 use common::script::{Rng, request};
-use shardcoredb::server::{Config, Server};
+use shardcoredb::server::Config;
 
 /// Longer than it takes to look at a socket twice.
 const QUIET: Duration = Duration::from_millis(300);
 /// A socket is not looked at sooner than that after input was received.
 const NOT_BEFORE: Duration = Duration::from_millis(50);
-
-/// Runs `test` with the address of a server of one thread. Does nothing
-/// where the server cannot run, unless it has to.
-fn with_server(config: Config, test: impl FnOnce(SocketAddr)) {
-    let config = Config {
-        addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-        threads: 1,
-        pin: false,
-        ..config
-    };
-    let server = match Server::start(&config) {
-        Ok(server) => server,
-        Err(error)
-            if error.is_uring_unavailable()
-                && std::env::var_os("SHARDCOREDB_REQUIRE_IO_URING").is_none() =>
-        {
-            eprintln!("skipped: {error}");
-            return;
-        }
-        Err(error) => panic!("{error}"),
-    };
-    test(server.local_addr());
-    server.shutdown_handle().shutdown();
-    server.wait().unwrap();
-}
-
-fn connect(addr: SocketAddr) -> TcpStream {
-    let stream = TcpStream::connect(addr).unwrap();
-    stream.set_nodelay(true).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .unwrap();
-    stream
-}
-
-/// The server's end of a connection that has been used already.
-fn server_end(client: &TcpStream) -> RawFd {
-    let client = client.local_addr().unwrap();
-    let all = std::fs::read_dir("/proc/self/fd").unwrap();
-    all.filter_map(|entry| entry.unwrap().file_name().to_str()?.parse().ok())
-        .find(|&fd| peer(fd) == Some(client))
-        .expect("the server runs in this process")
-}
-
-fn peer(fd: RawFd) -> Option<SocketAddr> {
-    // SAFETY: all zeros is a valid address, of no family.
-    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
-    // SAFETY: the kernel writes at most `len` bytes to `addr`.
-    let result = unsafe { libc::getpeername(fd, (&raw mut addr).cast(), &mut len) };
-    (result == 0 && addr.sin_family == libc::AF_INET as libc::sa_family_t).then(|| {
-        let ip = u32::from_be(addr.sin_addr.s_addr).to_be_bytes();
-        SocketAddr::from((ip, u16::from_be(addr.sin_port)))
-    })
-}
 
 /// From here on fewer than `bytes` bytes in the socket wake nobody.
 fn wake_from(fd: RawFd, bytes: libc::c_int) {
