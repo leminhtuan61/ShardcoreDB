@@ -29,6 +29,7 @@
 //! say, that this node is set up differently from the cluster, comes after
 //! the start.
 
+use std::fs::File;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -396,6 +397,14 @@ impl Server {
             manifest = Manifest::read(dir.path())
                 .map_err(StartError::Snapshot)?
                 .map(Arc::new);
+            if manifest.is_some() {
+                // The server that wrote it may have died before it synced
+                // the directory. The files of the snapshot before are
+                // removed next, and must not be gone while a power loss
+                // could still bring the manifest that names them back.
+                let synced = File::open(dir.path()).and_then(|dir| dir.sync_all());
+                synced.map_err(dir_error)?;
+            }
             // What a server that died while saving left behind.
             let current = manifest.as_ref().map(|manifest| manifest.generation);
             snapshot::remove_stale_files(dir.path(), current).map_err(dir_error)?;

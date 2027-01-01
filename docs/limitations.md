@@ -302,6 +302,9 @@ account, with what was run, is in
   [A node that starts on an empty directory](replication.md#a-node-that-starts-on-an-empty-directory). A data
   directory must never be put back from a copy: after a change of leader an older copy is
   not recognised. A lost majority cannot be recovered.
+- **An old `node.meta` that is put back by hand ends the process once**, if it is from before
+  the cluster was founded and the logs are not: the node is told of the founding again and
+  stops with a panic. The file is right by then, and the next start works.
 - **One node serves all clients**, reads included; the others answer `-READONLY` with the
   id of the leader, not its address, or `-TRYAGAIN`. Ordinary client libraries do not
   follow that by themselves.

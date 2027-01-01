@@ -153,7 +153,10 @@
 //! and when a shard has begun another log file. A server that dies before
 //! the first rename leaves no `node.meta`, and its next start is a first
 //! start again; one that dies before a later rename leaves the file as it
-//! was.
+//! was. One that dies between a rename and the sync of the directory leaves
+//! a file that can be read and that a power loss can still take back, so a
+//! start that finds the file syncs the directory before it goes by what the
+//! file says.
 
 use std::fs::{self, File};
 use std::io::{self, Write as _};
@@ -575,7 +578,18 @@ impl Claim {
             Some(version) if version != META_VERSION => {
                 self.meta.write(dir).map_err(io("write anew", META_NAME))?;
             }
-            Some(_) => {}
+            // The process that wrote it may have gone down between the
+            // rename and the sync of the directory. What this start does
+            // next relies on the file, which a power loss could still take
+            // back to the one before.
+            Some(_) => {
+                let synced = File::open(dir).and_then(|dir| dir.sync_all());
+                synced.map_err(|error| Error::Io {
+                    action: "sync",
+                    path: dir.to_owned(),
+                    error,
+                })?;
+            }
         }
         if self.meta.logs.is_none() {
             // In this order: the file never speaks of a log that is not
@@ -2613,6 +2627,25 @@ mod tests {
             assert_eq!(fs::read(dir.meta()).unwrap(), meta.encode().as_bytes());
             assert!(!dir.0.join(META_TMP_NAME).exists());
         }
+    }
+
+    #[test]
+    fn a_start_syncs_the_directory_before_it_goes_by_the_file_in_it() {
+        let dir = TempDir::new();
+        let mut settings = settings();
+        settings.data_dir = dir.0.clone();
+        settings.cluster_state = ClusterState::New;
+        drop(settings.prepare(4, client(6379)).unwrap().open(&dir.0));
+
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(!claim.first_start());
+        // A directory that cannot be synced: it is not there any more.
+        fs::remove_dir_all(&dir.0).unwrap();
+        let error = claim.open(&dir.0).unwrap_err();
+        assert!(
+            matches!(&error, Error::Io { action: "sync", path, .. } if *path == dir.0),
+            "{error}"
+        );
     }
 
     #[test]
