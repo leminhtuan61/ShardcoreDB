@@ -149,8 +149,20 @@ pub struct Demand {
     limit: usize,
     /// The open segments have been closed so that a walk can have them.
     closed_open: bool,
+    /// The segment opened last when the walks began to spare nothing: they
+    /// take none that was opened later.
+    until: Option<u64>,
     /// A segment has been released since the write was last tried.
     released: bool,
+}
+
+/// What a demand is for.
+#[derive(Clone, Copy, Debug)]
+enum Goal {
+    /// Room for an item of this size.
+    Item(usize),
+    /// This many [free bytes](Engine::free_bytes).
+    Free(usize),
 }
 
 /// How a walk treats the live items of its segment.
@@ -326,17 +338,6 @@ impl Engine {
         }
     }
 
-    /// Keeps `bytes` of the memory limit for writes to come: the engine
-    /// counts them as used when it decides whether it may take more memory,
-    /// for the walk as for other writes. The caller lowers the figure when
-    /// it makes the writes. Without a call it is 0.
-    ///
-    /// [`free_bytes`](Self::free_bytes) does not know of it: whoever sets
-    /// bytes aside subtracts them itself.
-    pub fn set_aside(&mut self, bytes: usize) {
-        self.log.set_aside(bytes);
-    }
-
     /// Begins a batch: writes of which none may be undone by the eviction
     /// for a later one. Until [`end_batch`](Self::end_batch), every key that
     /// is written is held. `items` are the lengths of the keys and values.
@@ -460,7 +461,7 @@ impl Engine {
             if !self.log.short_of_room() || self.log.is_barren() {
                 break;
             }
-            if !self.find_victim(&mut left, now_ms, Walk::Evict, &mut step) {
+            if !self.find_victim(&mut left, now_ms, Walk::Evict, u64::MAX, &mut step) {
                 self.log.set_barren();
                 break;
             }
@@ -509,29 +510,87 @@ impl Engine {
             if !self.log.could_fit(size, self.size_of_writing()) {
                 return Room::Full;
             }
-            demand.sparing = 1 + size / self.log.segment_size();
-            demand.passed = self.eviction.passed;
-            demand.limit = demand.sparing + self.log.closed_segments() + 2;
             self.log.search_afresh();
-            self.log.turn_afresh();
-            self.eviction.vain = 0;
+            self.begin_walks(demand, size);
         }
-        let mut step = CleanStep::default();
-        let room = self.demand_room(demand, size, now_ms, &mut step);
-        self.count(&step);
-        room
+        self.demand_room(demand, Goal::Item(size), now_ms)
     }
 
-    fn demand_room(
+    /// One step towards [`free_bytes`](Engine::free_bytes) of at least
+    /// `bytes`, for a caller that has to be certain of the room before it
+    /// makes its writes. It is used like [`evict_step`](Self::evict_step):
+    /// with a new [`Demand`], until the result is not [`Room::Working`].
+    /// [`Room::Made`] says that the bytes are free, which they stay until
+    /// something else is written.
+    ///
+    /// Items that carry the mark of use are spared in as many segments as
+    /// the missing bytes fill, and one more; after that whatever may go
+    /// goes. Nothing is evicted beyond what is missing but for the rest of
+    /// the last item.
+    ///
+    /// [`Room::Full`] comes at once, with nothing evicted, if evicting
+    /// everything would not do (what is held is only counted if the
+    /// answer may depend on it: if more than half of the log would have to
+    /// be free). Otherwise it comes when nothing is left that may be
+    /// evicted, and always without a policy that evicts.
+    pub fn evict_until_free(&mut self, bytes: usize, demand: &mut Demand, now_ms: u64) -> Room {
+        let free = self.free_bytes();
+        if free >= bytes {
+            return Room::Made;
+        }
+        if !self.eviction.on {
+            return Room::Full;
+        }
+        if !demand.begun {
+            demand.begun = true;
+            // No write is under way that the last key written has to stay
+            // for.
+            self.eviction.writing = 0;
+            let most = self.log.free_bytes_at_most();
+            if bytes > most || (bytes > self.log.usable() / 2 && self.need_of_held() > most - bytes)
+            {
+                return Room::Full;
+            }
+            self.begin_walks(demand, bytes - free);
+        }
+        self.demand_room(demand, Goal::Free(bytes), now_ms)
+    }
+
+    /// The walks for a demand of `size` bytes begin.
+    fn begin_walks(&mut self, demand: &mut Demand, size: usize) {
+        demand.sparing = 1 + size / self.log.segment_size();
+        demand.passed = self.eviction.passed;
+        demand.limit = demand.sparing + self.log.closed_segments() + 2;
+        self.log.turn_afresh();
+        self.eviction.vain = 0;
+    }
+
+    fn demand_room(&mut self, demand: &mut Demand, goal: Goal, now_ms: u64) -> Room {
+        let mut step = CleanStep::default();
+        let room = self.walk_for(demand, goal, now_ms, &mut step);
+        self.count(&step);
+        match goal {
+            // Walks that have only made room in the log have not freed
+            // anything in this sense.
+            Goal::Free(bytes) if room == Room::Made && self.free_bytes() < bytes => Room::Full,
+            _ => room,
+        }
+    }
+
+    fn walk_for(
         &mut self,
         demand: &mut Demand,
-        size: usize,
+        goal: Goal,
         now_ms: u64,
         step: &mut CleanStep,
     ) -> Room {
         let mut left = EVICT_STEP;
         loop {
-            if self.log.has_room_for(size) {
+            let reached = match goal {
+                Goal::Item(size) => self.log.has_room_for(size),
+                Goal::Free(bytes) => self.log.free_bytes() >= bytes,
+            };
+            if reached {
                 return Room::Made;
             }
             if left == 0 {
@@ -539,10 +598,20 @@ impl Engine {
             }
             if self.log.cleaning() {
                 let freed = step.segments_freed;
-                let went_on = self.walk_victim(&mut left, now_ms, step);
+                // For free bytes no item more than that takes is looked at.
+                let most = match goal {
+                    Goal::Item(_) => left,
+                    Goal::Free(bytes) => left.min(bytes - self.log.free_bytes()),
+                };
+                let mut part = most;
+                let went_on = self.walk_victim(&mut part, now_ms, step);
+                left -= most - part;
                 if step.segments_freed > freed {
                     demand.walks += 1;
-                    demand.released = true;
+                    // Past the limit it is a walk that the write has begun
+                    // when it was tried again. Everything has been looked
+                    // at by then, and the next attempt would begin another.
+                    demand.released |= demand.walks <= demand.limit;
                 }
                 if went_on {
                     continue;
@@ -552,7 +621,8 @@ impl Engine {
             }
             let passed = (self.eviction.passed - demand.passed) / self.log.segment_size();
             let spare = demand.walks + passed < demand.sparing;
-            if spare && self.log.wants_cleaning() {
+            // Garbage counts as free already.
+            if spare && matches!(goal, Goal::Item(_)) && self.log.wants_cleaning() {
                 if self.log.select(now_ms, self.expiring > 0, &mut left) {
                     self.eviction.walk = Walk::Clean;
                     continue;
@@ -562,8 +632,17 @@ impl Engine {
                 }
                 left = left.max(1);
             }
-            let walk = if spare { Walk::Evict } else { Walk::Force };
-            if demand.walks < demand.limit && self.find_victim(&mut left, now_ms, walk, step) {
+            // What a walk that spares nothing has kept has to stay. It is in
+            // segments opened since, and to walk those as well would keep
+            // the clock from the others for as long as it is their turn.
+            let (walk, until) = if spare {
+                (Walk::Evict, u64::MAX)
+            } else {
+                let so_far = self.log.opened_so_far();
+                (Walk::Force, *demand.until.get_or_insert(so_far))
+            };
+            if demand.walks < demand.limit && self.find_victim(&mut left, now_ms, walk, until, step)
+            {
                 continue;
             }
             if !demand.closed_open {
@@ -588,6 +667,7 @@ impl Engine {
         left: &mut usize,
         now_ms: u64,
         walk: Walk,
+        until: u64,
         step: &mut CleanStep,
     ) -> bool {
         // Two rounds take off every mark and find every item without one.
@@ -602,7 +682,7 @@ impl Engine {
             return true;
         }
         self.eviction.credit = 0;
-        if self.log.take_oldest(left) {
+        if self.log.take_oldest(left, until) {
             self.eviction.walk = walk;
             self.eviction.vain += 1;
             return true;
@@ -752,8 +832,21 @@ impl Engine {
     /// The size of the item the key of the last write holds, if that item
     /// could be evicted but for the write; 0 otherwise.
     fn size_of_writing(&self) -> usize {
+        self.evictable_size(self.eviction.writing)
+    }
+
+    /// What the items of the held keys, as far as they could be evicted if
+    /// they were not held, take from [`free_bytes`](Engine::free_bytes).
+    fn need_of_held(&self) -> usize {
+        let held = self.eviction.held.keys();
+        self.log
+            .need(held.map(|&hash| self.evictable_size(hash)).sum())
+    }
+
+    /// The size of the item of the key with this hash, if the policy lets
+    /// it be evicted; 0 otherwise.
+    fn evictable_size(&self, hash: u64) -> usize {
         let log = &self.log;
-        let hash = self.eviction.writing;
         let found = self.index.find(hash, |item| {
             hash_key(Item::parse(log.bytes(item)).key()) == hash
         });

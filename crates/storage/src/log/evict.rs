@@ -65,8 +65,6 @@ pub(super) struct Turn {
     /// Bytes of the live items with a deadline, in the log and outside it.
     /// Only counted with [`Evicts::Volatile`].
     volatile: usize,
-    /// Bytes that others have been promised; see [`Log::set_aside`].
-    pub(super) aside: usize,
     /// The size of the item that was last refused for want of room.
     pub(super) wanted: usize,
 }
@@ -83,19 +81,10 @@ impl Log {
 
     /// No entry may be evicted from here on, whatever was said before.
     pub(crate) fn stop_evicting(&mut self) {
-        self.turn = Turn {
-            aside: self.turn.aside,
-            ..Turn::default()
-        };
+        self.turn = Turn::default();
         for segment in &mut self.segments {
             segment.volatile = 0;
         }
-    }
-
-    /// Bytes that are promised to writes to come: the log counts them as
-    /// used when it decides whether the head may take more.
-    pub(crate) fn set_aside(&mut self, bytes: usize) {
-        self.turn.aside = bytes;
     }
 
     /// `true` while the head could not open another segment.
@@ -125,15 +114,26 @@ impl Log {
                 Evicts::Volatile => self.live + self.large_bytes - self.turn.volatile,
             };
         let usable = (self.max_segments - 1) * self.segment_size;
-        size + kept + self.turn.aside <= usable
+        size + kept <= usable
     }
 
     /// `true` if items of `bytes` bytes in all fit into the log while
     /// nothing else is in it: next to the two open segments, of which
     /// nothing is known, and the segment of the cleaner.
     pub(crate) fn could_hold(&self, bytes: usize) -> bool {
-        let usable = (self.max_segments - 3) * self.segment_size;
-        bytes.saturating_add(self.turn.aside) <= usable
+        bytes <= self.usable()
+    }
+
+    /// What [`free_bytes`](Self::free_bytes) could be at most after
+    /// everything that may be evicted is gone.
+    pub(crate) fn free_bytes_at_most(&self) -> usize {
+        match self.turn.evicts {
+            Evicts::Nothing => self.free_bytes(),
+            Evicts::All => self.usable(),
+            Evicts::Volatile => (self.usable() + self.need(self.turn.volatile))
+                .saturating_sub(self.large_bytes + self.need(self.live))
+                .min(self.usable()),
+        }
     }
 
     /// Bytes the queues take up.
@@ -230,6 +230,11 @@ impl Log {
         }
     }
 
+    /// The value of [`Segment::opened`] of the segment opened last.
+    pub(crate) fn opened_so_far(&self) -> u64 {
+        self.opened
+    }
+
     /// Closes the open segments that hold anything, so that a walk can have
     /// them: for a write that has found nothing else to evict.
     pub(crate) fn close_open_segments(&mut self) {
@@ -254,8 +259,10 @@ impl Log {
     /// is 0) the search has to go on.
     ///
     /// A segment that is passed over goes to the end of its queue: the hand
-    /// of the clock has passed it.
-    pub(crate) fn take_oldest(&mut self, budget: &mut usize) -> bool {
+    /// of the clock has passed it. Segments opened after
+    /// [`opened_so_far`](Self::opened_so_far) was `until` are not worth a
+    /// walk.
+    pub(crate) fn take_oldest(&mut self, budget: &mut usize, until: u64) -> bool {
         debug_assert_eq!(self.victim, NONE);
         while *budget > 0 {
             let seen = |class: usize| self.turn.passed[class] >= self.turn.queues[class].len();
@@ -287,7 +294,7 @@ impl Log {
             } else {
                 self.segment_size / WORTH_FRACTION
             };
-            if self.may_free(segment) >= least {
+            if opened <= until && self.may_free(segment) >= least {
                 self.turn.passed = [0; 2];
                 self.turn.scrape = false;
                 self.begin_cleaning(id);

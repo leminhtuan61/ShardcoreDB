@@ -596,12 +596,7 @@ impl Log {
     /// `true` if the log may take `bytes` more and still leave `reserve`
     /// segments' worth unused.
     fn has_room(&self, bytes: usize, reserve: usize) -> bool {
-        let mut used = self.held * self.segment_size + self.large_bytes;
-        if reserve > 0 {
-            // What is promised to others is not for the head or a large
-            // item; the cleaner, which gives back what it takes, may use it.
-            used += self.turn.aside;
-        }
+        let used = self.held * self.segment_size + self.large_bytes;
         // `max_segments` is at most what a reference can address, so the
         // product cannot overflow.
         used + bytes + reserve * self.segment_size <= self.max_segments * self.segment_size
@@ -1071,10 +1066,15 @@ impl Log {
     /// [`Engine::free_bytes`](crate::Engine::free_bytes), which also says
     /// why this is a lower bound.
     pub(crate) fn free_bytes(&self) -> usize {
-        // Kept back: the segment of the cleaner and the two open segments,
-        // of which nothing is known to be usable by the next item.
-        let usable = (self.max_segments - 3) * self.segment_size;
-        usable.saturating_sub(self.large_bytes + self.need(self.live))
+        self.usable()
+            .saturating_sub(self.large_bytes + self.need(self.live))
+    }
+
+    /// [`free_bytes`](Self::free_bytes) of an empty log. Kept back are the
+    /// segment of the cleaner and the two open segments, of which nothing is
+    /// known to be usable by the next item.
+    pub(crate) fn usable(&self) -> usize {
+        (self.max_segments - 3) * self.segment_size
     }
 
     /// What `size` bytes of items take from [`free_bytes`](Self::free_bytes):

@@ -5,6 +5,8 @@
 //! large items are within the limit. The hit ratios are another matter: see
 //! `tests/eviction_sim.rs`.
 
+use std::collections::VecDeque;
+
 use proptest::prelude::*;
 
 use crate::engine::{Config, Engine};
@@ -807,7 +809,7 @@ fn volatile_goes_by_the_deadline_a_key_has_now() {
     }
 }
 
-// ---- Expired keys, and memory set aside ----
+// ---- Expired keys ----
 
 #[test]
 fn expired_keys_make_room_and_are_not_counted_as_evicted() {
@@ -829,23 +831,282 @@ fn expired_keys_make_room_and_are_not_counted_as_evicted() {
     assert!((0..8 * PER_SEGMENT).all(|i| has(&engine, 100_000 + i)));
 }
 
+/// What is held fills the segments of the keys that were kept, so that it
+/// is always their turn; the few keys that may go are in the others.
 #[test]
-fn memory_set_aside_stays_free() {
-    let mut engine = allkeys(32);
-    let aside = 8 * SEGMENT;
-    engine.set_aside(aside);
-    for i in 0..100 * PER_SEGMENT {
+fn writes_go_on_while_nearly_everything_is_held() {
+    for free in [2 * PER_SEGMENT, 4 * PER_SEGMENT] {
+        let mut engine = allkeys(16);
+        replace_what_is_kept(&mut engine, 0, 40 * PER_SEGMENT);
+        let here: Vec<u32> = (0..40 * PER_SEGMENT).filter(|&i| has(&engine, i)).collect();
+        let held = &here[..here.len() - free as usize];
+        for &i in held {
+            engine.hold(&key(i));
+        }
+        for i in 0..20 * PER_SEGMENT {
+            assert!(put(&mut engine, 100_000 + i).is_ok(), "write {i}");
+            if i % 64 == 0 {
+                engine.check_invariants();
+            }
+        }
+        assert!(held.iter().all(|&i| has(&engine, i)));
+    }
+}
+
+// ---- Room that is certain ----
+
+/// [`Engine::evict_until_free`] to its end.
+fn free_up(engine: &mut Engine, bytes: usize, now_ms: u64) -> bool {
+    let mut demand = Demand::default();
+    for _ in 0..MAX_STEPS {
+        match engine.evict_until_free(bytes, &mut demand, now_ms) {
+            Room::Made => {
+                assert!(engine.free_bytes() >= bytes);
+                return true;
+            }
+            Room::Working => {}
+            Room::Full => return false,
+        }
+    }
+    panic!("making room does not come to an end");
+}
+
+#[test]
+fn room_is_freed_for_writes_to_come_and_no_more_than_that() {
+    for policy in [EvictionPolicy::AllKeysClock, EvictionPolicy::VolatileClock] {
+        for used_too in [false, true] {
+            let mut engine = Engine::with_config(config(32));
+            engine.set_eviction(policy);
+            for i in 0..40 * PER_SEGMENT {
+                put_until(&mut engine, i, 1 << 40, 0);
+                if used_too {
+                    engine.get(&key(i), 0);
+                }
+            }
+            assert_eq!(engine.free_bytes(), 0);
+            let mut first = 1_000_000;
+            for count in [1, 100, PER_SEGMENT, 9 * PER_SEGMENT] {
+                let need = count as usize
+                    * engine.set_need(key(0).len(), VALUE.len(), crate::SetExpiry::Never);
+                let before = engine.eviction_stats().evicted_bytes;
+                // What is over the line at which bytes are free at all: each
+                // segment is counted as having lost one item, here 511 bytes.
+                let over = engine
+                    .log_stats()
+                    .live_bytes
+                    .saturating_sub(29 * (SEGMENT - 511));
+                assert!(free_up(&mut engine, need, 0));
+                let gone = engine.eviction_stats().evicted_bytes - before;
+                assert!(
+                    gone as usize <= over + need + 128,
+                    "{gone} bytes evicted for {need}, {over} over"
+                );
+                // They are there without evicting for them.
+                for i in first..first + count {
+                    let item = (&key(i), &VALUE);
+                    assert!(write(&mut engine, item.0, item.1, PLAIN, 0).is_ok());
+                    assert!(used(&engine) <= 32 * SEGMENT);
+                }
+                first += count;
+                engine.check_invariants();
+            }
+        }
+    }
+}
+
+#[test]
+fn room_that_cannot_be_freed_is_refused() {
+    let mut engine = allkeys(16);
+    for i in 0..20 * PER_SEGMENT {
         put(&mut engine, i).unwrap();
-        assert!(used(&engine) + aside <= 32 * SEGMENT);
     }
+    let (keys, gone) = (engine.len(), evicted(&engine));
+    // More than an empty engine has: at once.
+    let all = 13 * SEGMENT;
+    assert!(!free_up(&mut engine, all + 1, 0));
+    assert!(!free_up(&mut engine, usize::MAX, 0));
+    // So much is held that evicting the rest would not do.
+    let here: Vec<u32> = (0..20 * PER_SEGMENT).filter(|&i| has(&engine, i)).collect();
+    let (held, rest) = here.split_at(here.len() / 2);
+    for &i in held {
+        engine.hold(&key(i));
+    }
+    assert!(!free_up(&mut engine, 9 * SEGMENT, 0));
+    assert_eq!((engine.len(), evicted(&engine)), (keys, gone));
+    // What is possible next to them is done.
+    assert!(free_up(&mut engine, 4 * SEGMENT, 0));
+    assert!(held.iter().all(|&i| has(&engine, i)));
+    // Everything is held: refused, and it all stays.
+    for &i in rest {
+        engine.hold(&key(i));
+    }
+    let keys = engine.len();
+    assert!(!free_up(&mut engine, all, 0));
+    assert_eq!(engine.len(), keys);
+    for &i in &here {
+        engine.unhold(&key(i));
+    }
+    assert!(free_up(&mut engine, all, 0));
+    assert_eq!(engine.len(), 0);
     engine.check_invariants();
-    // The writes it was for find it.
-    let gone = evicted(&engine);
-    engine.set_aside(0);
-    for i in 0..7 * PER_SEGMENT {
-        put(&mut engine, 100_000 + i).unwrap();
+
+    // Nothing may be evicted: no key has a deadline, or there is no policy.
+    for policy in [EvictionPolicy::VolatileClock, EvictionPolicy::NoEviction] {
+        let mut engine = Engine::with_config(config(16));
+        engine.set_eviction(policy);
+        let mut keys = 0;
+        while put(&mut engine, keys).is_ok() {
+            keys += 1;
+        }
+        assert!(!free_up(&mut engine, 1, 0));
+        assert_eq!(engine.len(), keys as usize);
     }
-    assert_eq!(evicted(&engine), gone);
+}
+
+#[derive(Clone, Debug)]
+enum Promise {
+    /// Accepts a write of so many values of one length, if there is room,
+    /// and holds its keys.
+    Accept {
+        first: u8,
+        count: u8,
+        len: usize,
+    },
+    /// Makes the writes accepted first, and lets go of the keys.
+    Run,
+    /// Drops the writes accepted last.
+    Withdraw,
+    /// A write that leaves alone what has been promised.
+    Plain {
+        id: u16,
+        len: usize,
+        deadline: bool,
+    },
+    Read(u16),
+    Hold(u16),
+    Clean(usize),
+}
+
+fn promise() -> impl Strategy<Value = Promise> {
+    // In the log, close to the largest item it takes, and outside it.
+    let len = prop_oneof![8 => 0..100usize, 4 => 300..480usize, 1 => 480..5_000usize];
+    prop_oneof![
+        3 => (any::<u8>(), 1..12u8, len.clone())
+            .prop_map(|(first, count, len)| Promise::Accept { first, count, len }),
+        3 => Just(Promise::Run),
+        1 => Just(Promise::Withdraw),
+        30 => (any::<u16>(), len, any::<bool>())
+            .prop_map(|(id, len, deadline)| Promise::Plain { id, len, deadline }),
+        4 => any::<u16>().prop_map(Promise::Read),
+        2 => any::<u16>().prop_map(Promise::Hold),
+        2 => (1..10_000usize).prop_map(Promise::Clean),
+    ]
+}
+
+/// Writes that were promised room are stored, all of them, whatever else
+/// was written, held, read and cleaned in between, and no key that is held
+/// goes.
+fn keep_promises(policy: EvictionPolicy, max: usize, ops: &[Promise]) -> Result<(), TestCaseError> {
+    const KEYS: u16 = 2_000;
+    let mut engine = Engine::with_config(config(max));
+    engine.set_eviction(policy);
+    let mut accepted = VecDeque::new();
+    let mut set_aside = 0;
+    let mut held = Vec::new();
+    let name = |id: u16| key((id % KEYS).into());
+    let cost = |engine: &Engine, key: &[u8], len| engine.set_need(key.len(), len, SetExpiry::Keep);
+    for op in ops {
+        match *op {
+            Promise::Accept { first, count, len } => {
+                let keys: Vec<_> = (0..count)
+                    .map(|i| name(u16::from(first) * 7 + u16::from(i)))
+                    .collect();
+                let need: usize = keys.iter().map(|key| cost(&engine, key, len)).sum();
+                for key in &keys {
+                    engine.hold(key);
+                }
+                let here: Vec<bool> = keys.iter().map(|k| engine.peek(k, 0).is_some()).collect();
+                if free_up(&mut engine, set_aside + need, 0) {
+                    set_aside += need;
+                    accepted.push_back((keys, here, len, need));
+                } else {
+                    for key in &keys {
+                        prop_assert!(here.iter().any(|h| !h) || engine.peek(key, 0).is_some());
+                        engine.unhold(key);
+                    }
+                }
+            }
+            Promise::Run => {
+                let Some((keys, _, len, need)) = accepted.pop_front() else {
+                    continue;
+                };
+                set_aside -= need;
+                for key in &keys {
+                    let value = vec![key[0]; len];
+                    prop_assert_eq!(
+                        write(&mut engine, key, &value, PLAIN, 0),
+                        Ok(SetOutcome::Stored)
+                    );
+                }
+                for key in &keys {
+                    prop_assert_eq!(engine.peek(key, 0).map(<[u8]>::len), Some(len));
+                    engine.unhold(key);
+                }
+            }
+            Promise::Withdraw => {
+                if let Some((keys, _, _, need)) = accepted.pop_back() {
+                    set_aside -= need;
+                    for key in &keys {
+                        engine.unhold(key);
+                    }
+                }
+            }
+            Promise::Plain { id, len, deadline } => {
+                let key = name(id);
+                let reserved = |keys: &Vec<[u8; 16]>| keys.contains(&key);
+                if accepted.iter().any(|(keys, ..)| reserved(keys)) {
+                    continue;
+                }
+                let need = cost(&engine, &key, len);
+                if set_aside > 0 && !free_up(&mut engine, set_aside + need, 0) {
+                    continue;
+                }
+                let options = if deadline {
+                    PLAIN.expire_at(1 << 40)
+                } else {
+                    PLAIN
+                };
+                let stored = write(&mut engine, &key, &vec![1; len], options, 0);
+                prop_assert!(set_aside == 0 || stored.is_ok());
+            }
+            Promise::Read(id) => {
+                engine.get(&name(id), 0);
+            }
+            Promise::Hold(id) => {
+                let key = name(id);
+                if held.len() < 300 && engine.peek(&key, 0).is_some() {
+                    engine.hold(&key);
+                    held.push(key);
+                }
+            }
+            Promise::Clean(budget) => {
+                engine.clean(budget, 0);
+            }
+        }
+        prop_assert!(used(&engine) <= max * SEGMENT);
+        prop_assert!(engine.free_bytes() >= set_aside, "promised room is gone");
+        for (keys, here, ..) in &accepted {
+            for (key, here) in keys.iter().zip(here) {
+                prop_assert!(
+                    !here || engine.peek(key, 0).is_some(),
+                    "a reserved key is gone"
+                );
+            }
+        }
+    }
+    prop_assert!(held.iter().all(|key| engine.peek(key, 0).is_some()));
+    engine.check_invariants();
+    Ok(())
 }
 
 // ---- The work ----
@@ -1107,7 +1368,7 @@ enum Op {
     Unhold,
     BeginBatch,
     EndBatch,
-    Aside(usize),
+    Free(usize),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -1136,7 +1397,7 @@ fn op() -> impl Strategy<Value = Op> {
         2 => Just(Op::Unhold),
         1 => Just(Op::BeginBatch),
         2 => Just(Op::EndBatch),
-        1 => (0..3 * SEGMENT).prop_map(Op::Aside),
+        1 => (0..3 * SEGMENT).prop_map(Op::Free),
     ]
 }
 
@@ -1236,7 +1497,9 @@ fn run(policy: EvictionPolicy, max_segments: usize, ops: &[Op]) -> Result<(), Te
                 engine.end_batch();
                 batch = None;
             }
-            Op::Aside(bytes) => engine.set_aside(bytes),
+            Op::Free(bytes) => {
+                free_up(&mut engine, bytes, now);
+            }
         }
         // A key that is gone and was not counted is found a few steps later.
         if evicted(&engine) == gone && step % 16 != 0 {
@@ -1296,6 +1559,22 @@ proptest! {
         failure_persistence: None,
         ..ProptestConfig::default()
     })]
+
+    #[test]
+    fn promised_room_is_there_under_allkeys(
+        max in 6..14usize,
+        ops in prop::collection::vec(promise(), 1..if cfg!(miri) { 60 } else { 2_000 }),
+    ) {
+        keep_promises(EvictionPolicy::AllKeysClock, max, &ops)?;
+    }
+
+    #[test]
+    fn promised_room_is_there_under_volatile(
+        max in 6..14usize,
+        ops in prop::collection::vec(promise(), 1..if cfg!(miri) { 60 } else { 2_000 }),
+    ) {
+        keep_promises(EvictionPolicy::VolatileClock, max, &ops)?;
+    }
 
     #[test]
     fn allkeys_matches_model_but_for_what_it_evicts(
