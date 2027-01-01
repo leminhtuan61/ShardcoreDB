@@ -438,6 +438,7 @@ the replies the clients got are those of a single store.
 | `members-partial` | The node that drives a change goes down when none, some or all of its shards have made it; another node finishes |
 | `members-leader` | The node that leads every shard is removed, then a node that leads shard 0 and not every other shard |
 | `members-snapshot` | A learner is added behind a cut log and caught up with a snapshot; the leader or the learner goes down while it arrives, or the learner is removed |
+| `members-lost-shard` | A member loses the log and the snapshots of one of its shards, and nothing else, under crashes and cut links. It is started again and again and ends each time, until it is removed and replaced |
 | `members-lost-disk` | A member loses its disk under crashes and cut links, is removed and replaced; in half of the runs the machine comes back at once under the id it had, to join or as one of a new cluster |
 | `members-returns` | The changes of `members-chaos` with its faults, in which every machine that loses its disk comes back at once under the id it had |
 | `members-peers` | The changes of `members-returns` in a cluster that was founded, or that was begun without a mark; more than half of the machines that lost their disks are started with a list of first nodes that is not the one the cluster began with. They stop when they are told the right one, and go by no list while nobody can name it |

@@ -243,7 +243,7 @@ starts. Give every node the same, or the weakest setting is what the cluster has
 - **`node.meta`** is written on the first start and says what the directory belongs to:
 
   ```text
-  shardcoredb-node-meta 3
+  shardcoredb-node-meta 4
   cluster-id 7
   node-id 1
   threads 2
@@ -294,6 +294,18 @@ starts. Give every node the same, or the weakest setting is what the cluster has
   catching-up join 0 1
   ```
 
+  The last line before the checksum says how many files the log of each shard has been
+  through, those that were removed behind a snapshot included:
+
+  ```text
+  logs 1 4
+  ```
+
+  The first start makes an empty log for every shard, syncs them and writes the line with
+  zeros; no shard votes or answers anybody before. Later the line follows the logs, a moment
+  behind them. A start that finds less than the line says is
+  [refused](#a-data-directory-that-has-lost-a-part).
+
   Every later start compares the cluster id, the node id, the number of threads and the
   formats with the command line and the build, and refuses any difference. `--peers` is
   not compared: after the first start the members are those of the data directory, and
@@ -307,7 +319,9 @@ starts. Give every node the same, or the weakest setting is what the cluster has
   change between starts.
 
   A file of version 1, which a server before this one wrote, is read as that of a cluster
-  whose members never changed, and written again as version 3 at the start.
+  whose members never changed. One of an earlier version has no `logs` line: if one of the
+  shards has run, each has to have a log. Every such file is written again as version 4 at the
+  start.
 
   **Give every node the same `--peers` at the first start of a cluster**, address for
   address: the members of the shards begin as that list, and are passed on whole from
@@ -345,6 +359,7 @@ process id in it).
 | `--cluster-state join` on a directory that holds anything | `--cluster-state join is for a node that a cluster is to add, and starts on an empty data directory: /data/n4 holds node.meta ...` (1) |
 | A node that was removed from its cluster | `node 3 is no longer a member of cluster 7: it was removed (members: 1, 2, 4). The server stops; its data directory is of no further use` (1) |
 | `node.meta` edited or damaged | `/data/n3/node.meta is damaged: its checksum is ..., its contents have ... (the server does not start on a data directory it cannot identify)` (1) |
+| The directory or the log of a shard gone, or that of another shard in its place | `the data directory /data/n3 has lost what it held of its shards: the directory shard-1 is not there. No shard was opened. If the files were moved or mixed up, put them back as they were ...` (1), with every shard that is not as it was; see [A data directory that has lost a part](#a-data-directory-that-has-lost-a-part) |
 | An empty or missing directory, without `--cluster-state new` | `the data directory /data/n3 is empty. A node of a cluster starts on such a directory only at the first start of a new cluster, which it has to be told: start every node of a new cluster with --cluster-state new. If this node was part of its cluster before and has lost its data, it cannot rejoin under its id, because the others count on what it had acknowledged and voted for. Do not start it with --cluster-state new: where no other node can tell it that the cluster exists, it begins another one, and the writes it then answers are lost. That goes for a node that is alone in --peers too, if nodes were added since. Replace it: start a new node under an id the cluster never had with --cluster-state join, add and promote it with MEMBER ADD and MEMBER PROMOTE on the node that leads, and take the lost one out with MEMBER REMOVE` (1); `does not exist` for a missing one. Such a node is replaced under a new id: see [Replacing a node](#replacing-a-node) |
 | Files but no `node.meta`, with or without `--cluster-state new` | The same message with `has no node.meta: it is not the directory of a node`, or, for a directory with `shard-N` directories and `--cluster-state new`, the next one (1) |
 | `--cluster-state new` on the directory of a node | `--cluster-state new is for the first start of a new cluster, and the data directory /data/n3 is a node's already: it holds node.meta. Start the node without --cluster-state new; to start a new cluster, give it a directory of its own` (1) |
@@ -1272,6 +1287,16 @@ waits.
 
     The other nodes go on without it. With `--wal-sync never` a node whose machine lost
     power can come back in this state.
+  - **A node that has committed another log than its leader stops** as soon as the leader
+    sends it an entry that differs from one it has committed, or that it has committed
+    beyond the end of the leader's log:
+
+    ```text
+    shardcoredb: event loop failed: shard 0 cannot go on: member 3 leads term 5 and has another entry 41 (of term 5) than this member (of term 2), which has committed its log up to entry 60: the two have not been members of one group all the time. The server stops. Do not start the node again on this directory. Replace it: ...
+    ```
+
+    A node gets there if it led a shard alone with a log that had lost its end. What it
+    answered then is in its data directory and not in the cluster.
   - **Never put a data directory back from a copy.** The check above needs a leader that
     remembers how far this node's log went. After a change of leader no node remembers,
     and an older copy of a directory is taken for the directory itself: the node rejoins
@@ -1381,6 +1406,35 @@ removed, wait until it says `ready:1`.
 - **`--wal-sync never`**: all of this rests on what is synced. A node whose machine lost
   power may have neither its entries nor its vote.
 
+### A data directory that has lost a part
+
+The logs of all shards are looked for before any shard is opened, so that a node never runs
+with some of its shards as if they were new. Whether a log and its snapshots fit together is
+found when the shard is opened; the other shards of the node may take part with their own
+whole logs for a moment before the node ends over that one.
+
+| What is gone | What happens |
+|---|---|
+| Everything | Refused, unless the start is told that the node is new; see [A node that starts on an empty directory](#a-node-that-starts-on-an-empty-directory) |
+| `node.meta`, with the shards still there | Refused, with `--cluster-state new` too |
+| The directories of some shards, or of all | Refused; the message names each |
+| All log files of a shard, or its newest ones | Refused |
+| The newest log file, lost within a few ticks of 10 ms after it was begun | **Not noticed.** `node.meta` follows a moment behind |
+| An older log file, with the newer ones there | Refused, if the log needs it: the files have to go on from each other, and from the snapshot |
+| The end of the newest log file | **Not noticed, if its first record is left**: it looks like the end of a write that a crash interrupted. Cut back to its header the file is refused |
+| The snapshot that the log goes on from | Refused when the shard is opened: `cannot open shard 0 from its log: /data/n3/shard-0: the log follows a snapshot at index 199, the snapshot loaded ends at 0. ...`. An older snapshot is taken if the log reaches back to it |
+| The directory of a shard, with that of another shard or node in its place | Refused: every log file names its cluster, node and shard |
+| `LOCK` | Nothing: it is made again |
+
+If the files were only moved, put them back, all from this node and from the moment it
+stopped. If they are gone, the node is lost as one without a disk is:
+[replace it](#replacing-a-node).
+
+Where the loss is not noticed, the node goes on as one that has lost entries it had
+acknowledged and votes it gave. What then stops it is what it is told by its leader
+([above](#what-does-not-change)), and that can be too late for a write that only it and a node
+that is down had.
+
 ### The data directory has to outlive the process
 
 `--data-dir` belongs on a disk that is still there when the process is started again: in a
@@ -1403,7 +1457,7 @@ A supervisor that starts a node again should therefore use the command without
 
 A server reads the data directory of the version before it and brings it forward at its
 first start. The version before does not read a directory that a newer server has
-written (`/data/n1/node.meta has format version 3, this server reads the versions 1 and 2`), so
+written (`/data/n1/node.meta has format version 4, this server reads the versions 1 and 2`), so
 there is no way back, and nodes of two versions of the protocol between nodes refuse
 each other:
 
