@@ -61,7 +61,6 @@ pub struct Engine {
     pub(crate) collections: Collections,
     /// Buffers of the operations on collections.
     pub(crate) work: Work,
-    /// Set while collections are being loaded; see [`Engine::load`].
     /// Holds a copy of a value while its item is rewritten.
     scratch: Vec<u8>,
     /// The snapshot being taken, if any.
