@@ -1521,11 +1521,15 @@ impl<S: ServerStore> Dispatcher<S> {
         let mut keys = KeyList { rest: read };
         match ticket.shape {
             Shape::Elements => {
+                let mut kept = 0;
                 while !keys.is_empty() {
-                    let position = keys.u32();
+                    let (position, key) = (keys.u32(), keys.bytes());
                     let element = Elements::begin(out, position);
-                    engine.peek_element(keys.bytes(), out);
-                    Elements::end(out, element);
+                    // See `Elements`.
+                    if kept <= engine.limit() {
+                        engine.peek_element(key, out);
+                    }
+                    kept += Elements::end(out, element);
                 }
                 Outcome::Elements(start..out.len())
             }

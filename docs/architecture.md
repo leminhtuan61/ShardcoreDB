@@ -161,7 +161,26 @@ and half as much with every short one. A connection that nevertheless holds more
 after every reply and after every result of another thread, not once per iteration of the
 loop, which can bring all the replies of a connection at once (results of other threads for
 a connection that is not paused, or one turn of the log on a replicated node): a connection
-is closed holding the limit and one reply more at most. `INFO` reports
+is closed holding the limit and one reply more at most.
+
+Two kinds of requests make many replies at once: an `MGET`, and an `EXEC`, each of whose
+commands has one. There the limit applies while the reply is made. Once a shard has more
+than the limit of values or replies for the request, it reads no more of them, and of a
+transaction it still carries out every write, without keeping what that answers. What it
+has is enough for the connection to be closed when it arrives, and it is not copied any
+more then. So such a request takes at most, in units of the hard limit, each time with one
+reply more:
+
+| The keys are on | At most | What it is |
+|---|---|---|
+| One shard | 3 | What the shard has made, the replies put together by the connection's thread, and the reply ready to be sent. The last two only exist together if the reply is within the limit, or if the shard is the thread's own |
+| *n* shards | *n* + 1, and 3 at least | The limit from every shard, if all of them answer at the same time, and what the connection's thread has put together before |
+
+A buffer that grows can be there twice for the moment in which it is copied. With the
+default of 64 MiB and keys on one shard that is 192 MiB, whatever the client asks for. With
+`--output-buffer-hard-limit 0` there is no bound.
+
+`INFO` reports
 `connected_clients`, `clients_paused_for_output`, `total_watched_keys` (the keys that some
 connection [watches](#watch)) and `client_output_buffer_limit_disconnections`.
 
@@ -734,7 +753,9 @@ keep them where they belong:
 - *In the pipeline.* Such a command is handled when the replies to all commands its
   connection sent before it are there, and after a `DBSIZE` or `INFO` the connection's
   next command is taken when that has been answered. A connection that sends one of them
-  alone does not wait.
+  alone does not wait. It is the same with `split`, where a
+  [transaction](#commands-without-a-key-and-blocking-commands) with one of these commands
+  in it holds keys.
 - *After what has been answered.* The figures of a shard wait, like its snapshot, for the
   writes the shard has accepted, so `DBSIZE` never misses a key of an `MSET` whose reply
   any client has seen. It is still not one instant across shards: of a command that has not
@@ -805,7 +826,7 @@ and for nothing else. A command outside a transaction pays one test of a flag.
 |---|---|---|
 | A known command with a valid number of arguments | `+QUEUED` | Carries it out |
 | An unknown command, or a wrong number of arguments (also of `MULTI`, `DISCARD`, `WATCH`, `UNWATCH`) | The error it has outside | `-EXECABORT Transaction discarded because of previous errors.`, nothing is carried out |
-| `EXEC` with an argument | `-EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command`; the transaction is over | |
+| `EXEC` with an argument | `-EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command`; the transaction is over, and no key is watched any more. The same outside a transaction | |
 | `MULTI` | `-ERR MULTI calls can not be nested` | Not affected |
 | `WATCH` | `-ERR WATCH inside MULTI is not allowed` | Not affected |
 | `UNWATCH` | `+QUEUED` | Element `+OK`; a watched key that had changed still makes `EXEC` fail |
@@ -899,7 +920,8 @@ covered: when a transaction removes fields of a hash or members of a set and the
 it, the chunks that were put together can need more for a moment; on a shard that is full to
 that point, this write fails with the `OOM` error and the others take effect. With eviction,
 the bytes are set aside by evicting keys that are not held. The keys the share names, read or
-written, are held until it has run. A command added to the server has to bring two things:
+written, are held until it has run, also if the bytes it needs were free from the start: a
+write can evict all the same, because free bytes are not all in one place. A command added to the server has to bring two things:
 which keys it writes, and an upper bound for the memory it takes.
 
 **Copies of hot keys** are taken back before a share that writes them is accepted, and
@@ -975,7 +997,7 @@ removed already.
 | Bytes of the queued requests and the watched keys | 16 MiB per connection | The same |
 | Time between `MULTI` and `EXEC` | None: an open transaction holds no key and keeps nobody waiting, only its bytes | |
 | Time a shard is taken up by one share | None of its own; at most 16,384 entries. Less than 10 ms with small values is the aim. To be measured: a share of 16,384 small writes, and the longest wait of another client of that thread meanwhile. If it takes longer, the limit is lowered or the time is stated here | |
-| Size of the reply | `--output-buffer-hard-limit`, as for every command. The transaction has been carried out when the connection is closed | |
+| Size of the reply | `--output-buffer-hard-limit`, as for every command. The transaction has been carried out when the connection is closed. What the replies take until then: [Clients that do not read](#clients-that-do-not-read) | |
 
 Libraries send ordinary pipelines as transactions (redis-py does by default), with
 thousands of commands, hence a limit in the thousands. With C connections the queues take

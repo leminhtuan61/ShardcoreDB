@@ -790,11 +790,6 @@ fn next_stuck(
 }
 
 impl Ordered {
-    /// Bytes set aside for what accepted reservations store.
-    pub(super) fn set_aside(&self) -> usize {
-        self.set_aside
-    }
-
     /// `true` if a plain command on `keys` has to wait: a reservation holds
     /// one of the keys in a way that conflicts, or a plain command that
     /// arrived earlier waits for one of them.
@@ -2197,6 +2192,7 @@ impl<S: ServerStore> Dispatcher<S> {
         let head = answer_head(age, attempt, &ordered.ages);
         let time_ms = placed.time_ms;
         let now_ms = self.engine.now_ms();
+        let limit = self.engine.limit();
         let store = self.engine.store_mut();
         let exists = |store: &mut S, key: &[u8]| store.expiry(key, time_ms) != KeyExpiry::Missing;
         let (mut found, mut any) = (0u32, false);
@@ -2218,14 +2214,18 @@ impl<S: ServerStore> Dispatcher<S> {
                 let mut list = KeyList {
                     rest: &placed.payload,
                 };
+                let mut kept = 0;
                 while !list.is_empty() {
-                    let position = list.u32();
+                    let (position, key) = (list.u32(), list.bytes());
                     let start = Elements::begin(bytes, position);
-                    match store.get(list.bytes(), time_ms) {
-                        Some(value) => encode::bulk_string(bytes, value),
-                        None => encode::null(bytes),
+                    // See `Elements`.
+                    if kept <= limit {
+                        match store.get(key, time_ms) {
+                            Some(value) => encode::bulk_string(bytes, value),
+                            None => encode::null(bytes),
+                        }
                     }
-                    Elements::end(bytes, start);
+                    kept += Elements::end(bytes, start);
                 }
             }
             What::Exists => {
