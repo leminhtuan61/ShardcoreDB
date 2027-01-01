@@ -466,12 +466,16 @@ Options:
     #[cfg(feature = "replication")]
     mod replication {
         use std::fs;
+        use std::io::ErrorKind;
+        use std::net::TcpListener;
         use std::thread;
         use std::time::{Duration, Instant};
 
         use shardcoredb::cluster::{META_TMP_NAME, NodeMeta, Opened, Options};
 
-        use super::{Exit, LISTENING, MOMENT, MOMENTS, PEERS, TempDir, node, refused_as_usage};
+        use super::{
+            Exit, IO_TIMEOUT, LISTENING, MOMENT, MOMENTS, PEERS, TempDir, node, refused_as_usage,
+        };
 
         /// What a node is told at the first start of a new cluster.
         const NEW: [&str; 2] = ["--cluster-state", "new"];
@@ -549,6 +553,25 @@ Options:
             (number("waited ", " ms"), number("at try ", " ") as u32)
         }
 
+        /// Listens on a port that a server of the same test may have
+        /// listened on before. That server has ended, and the kernel lets
+        /// go of its ports a moment later, when it takes down the rings of
+        /// its threads: until then nobody can bind them.
+        #[track_caller]
+        fn hold(addr: &str) -> TcpListener {
+            let deadline = Instant::now() + IO_TIMEOUT;
+            loop {
+                match TcpListener::bind(addr) {
+                    Ok(held) => return held,
+                    Err(error) => assert!(
+                        error.kind() == ErrorKind::AddrInUse && Instant::now() < deadline,
+                        "{addr}: {error}"
+                    ),
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
         /// The ports for the other nodes can still be in use when a node
         /// is started right after another one has ended on them, for the
         /// kernel lets go of them a moment after the process. The start
@@ -556,8 +579,6 @@ Options:
         /// server's: the start ends as it always has, two seconds later.
         #[test]
         fn ports_for_the_other_nodes_that_are_in_use_are_waited_for() {
-            use std::net::TcpListener;
-
             let peers = "1=127.0.0.1:7500,2=127.0.0.1:7510,3=127.0.0.1:7520";
             let new = |dir: &TempDir| node(dir, &["--cluster-state", "new", "--peers", peers]);
 
@@ -567,18 +588,7 @@ Options:
             let mut seen = false;
             for _ in 0..MOMENTS {
                 let dir = TempDir::new();
-                // The server of the last turn has ended, and its port
-                // may be in use for a moment more.
-                let began = Instant::now();
-                let held = loop {
-                    match TcpListener::bind("127.0.0.1:7501") {
-                        Ok(held) => break held,
-                        Err(error) if began.elapsed() > Duration::from_secs(2) => {
-                            panic!("127.0.0.1:7501 stays in use: {error}")
-                        }
-                        Err(_) => thread::sleep(Duration::from_millis(20)),
-                    }
-                };
+                let held = hold("127.0.0.1:7501");
                 let free = thread::spawn(move || {
                     thread::sleep(MOMENT);
                     drop(held);
@@ -599,7 +609,7 @@ Options:
 
             // In use by somebody who stays.
             let dir = TempDir::new();
-            let held = TcpListener::bind("127.0.0.1:7501").unwrap();
+            let held = hold("127.0.0.1:7501");
             let began = Instant::now();
             let exit = new(&dir);
             let took = began.elapsed();
@@ -618,8 +628,6 @@ Options:
 
         #[test]
         fn a_start_that_this_process_can_refuse_writes_nothing() {
-            use std::net::TcpListener;
-
             let dir = TempDir::new();
             // Ports of its own: another test must not find one taken.
             let peers = "1=127.0.0.1:7100,2=127.0.0.1:7110,3=127.0.0.1:7120";
@@ -641,7 +649,7 @@ Options:
             assert!(!dir.data().exists(), "a refused start writes nothing");
             drop(taken);
             // the port of the second thread for the other nodes is,
-            let taken = TcpListener::bind("127.0.0.1:7101").unwrap();
+            let taken = hold("127.0.0.1:7101");
             refused_at_start(
                 &new(&[]),
                 &["thread 1 cannot listen for the other nodes on 127.0.0.1:7101"],
