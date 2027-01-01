@@ -40,6 +40,19 @@
 //!    and is a member that came back empty.
 //! 5. A founded node stays what it is.
 //!
+//! # Who the first members are
+//!
+//! The list a node was started with names the members that its groups
+//! began with, but only if the cluster was founded with the same nodes. A
+//! founder knows that. A node that is told of the founding compares the
+//! founders it is told with its own list, and stops if they are others
+//! ([`FoundingError::OtherFounders`]). Where the cluster has a mark every
+//! node of it can name them, one that joined as well. Of a cluster that
+//! was begun before there were marks a node that joined cannot: a node
+//! that hears of it from such a one goes on, and its own list counts for
+//! nothing ([`Founding::unsure`]). It learns the members from the cluster,
+//! as a node that joins does.
+//!
 //! # Why there is one cluster
 //!
 //! A list is founded only when every node in it has written it down, and a
@@ -132,6 +145,11 @@ impl Numbers {
         self.0.iter().copied()
     }
 
+    /// The nodes, in ascending order.
+    pub fn nodes(&self) -> Vec<u64> {
+        self.0.iter().map(|(node, _)| *node).collect()
+    }
+
     /// Whether these are the numbers of exactly the nodes `founders`, in
     /// ascending order.
     fn are_of(&self, founders: &[u64]) -> bool {
@@ -149,8 +167,8 @@ pub enum Stage {
     Alone,
     /// It has written down the numbers of all founders.
     Prepared(Numbers),
-    /// The cluster is founded. The numbers are not known to a node that
-    /// joined it, nor where the mark is [`Mark::NONE`].
+    /// The cluster is founded. The numbers are not known where the mark is
+    /// [`Mark::NONE`].
     Founded {
         /// The mark of the cluster.
         mark: Mark,
@@ -287,8 +305,9 @@ fn founded(numbers: Numbers) -> Stage {
 /// whom it takes the cluster to be founded.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Says {
-    /// The nodes that found the cluster as the sender was started, in
-    /// ascending order; none for a node that joins.
+    /// The nodes that found the cluster as the sender was started or, once
+    /// the cluster is founded, those that have founded it, in ascending
+    /// order; none if the sender does not know.
     pub founders: Vec<u64>,
     /// What the sender has on its disk.
     pub record: Record,
@@ -386,8 +405,13 @@ pub struct Founding {
     heard: BTreeMap<u64, (u64, Says)>,
     /// The order of the newest connection each node was heard on.
     newest: BTreeMap<u64, u64>,
-    /// The mark of the node that counts this one, which joins, as a member.
-    joined: Option<Mark>,
+    /// What a node has written down that counts this one, which joins, as
+    /// a member.
+    joined: Option<Stage>,
+    /// See [`unsure`](Self::unsure), and the same for what was given out to
+    /// be written.
+    unsure: bool,
+    unsure_next: bool,
 }
 
 impl Founding {
@@ -405,6 +429,8 @@ impl Founding {
             heard: BTreeMap::new(),
             newest: BTreeMap::new(),
             joined: None,
+            unsure: false,
+            unsure_next: false,
         }
     }
 
@@ -425,11 +451,41 @@ impl Founding {
         self.record.founder_of(self.node)
     }
 
+    /// Whether the node was started to join a cluster.
+    pub fn joins(&self) -> bool {
+        self.founders.is_empty()
+    }
+
+    /// The cluster is founded, and the node that said so could not say with
+    /// which nodes. So nothing says that the nodes this one was started
+    /// with are the founders: they are not the members the cluster began
+    /// with. The owner writes that down together with the record
+    /// ([`to_record`](Self::to_record)), and starts the node without
+    /// founders from then on.
+    pub fn unsure(&self) -> bool {
+        self.unsure
+    }
+
+    /// As [`unsure`](Self::unsure), for what [`to_record`](Self::to_record)
+    /// gave out last.
+    pub fn unsure_next(&self) -> bool {
+        self.unsure_next
+    }
+
     /// What to tell every other node, on every connection and again when
-    /// it changes.
+    /// it changes. The founders are those of the cluster once it is
+    /// founded, as far as this node knows them.
     pub fn says(&self) -> Says {
+        let founders = match &self.record.stage {
+            Stage::Founded {
+                numbers: Some(numbers),
+                ..
+            } => numbers.nodes(),
+            _ if self.unsure => Vec::new(),
+            _ => self.founders.clone(),
+        };
         Says {
-            founders: self.founders.clone(),
+            founders,
             record: self.record.clone(),
         }
     }
@@ -445,10 +501,11 @@ impl Founding {
             return Ok(());
         }
         *newest = order;
-        if self.record.mark().is_some() || self.founders.is_empty() {
+        let founded = self.record.mark().is_some();
+        if self.founders.is_empty() || (founded && !self.unsure) {
             return Ok(());
         }
-        if says.record.mark().is_some_and(|mark| mark != Mark::NONE)
+        if says.record.mark().is_some()
             && says.founders != self.founders
             && !says.founders.is_empty()
         {
@@ -458,7 +515,9 @@ impl Founding {
                 ours: self.founders.clone(),
             });
         }
-        self.heard.insert(from, (order, says));
+        if !founded {
+            self.heard.insert(from, (order, says));
+        }
         Ok(())
     }
 
@@ -469,11 +528,13 @@ impl Founding {
         }
     }
 
-    /// A node of a founded cluster with the mark `mark` counts this node
-    /// as a member of it. That is how a node that joins learns whose
-    /// member it is.
-    pub fn counted_by(&mut self, mark: Mark) {
-        self.joined.get_or_insert(mark);
+    /// A node of a founded cluster that has written down `stage` counts
+    /// this node as a member of it. That is how a node that joins learns
+    /// whose member it is, and with which nodes the cluster was founded.
+    pub fn counted_by(&mut self, stage: Stage) {
+        if matches!(stage, Stage::Founded { .. }) {
+            self.joined.get_or_insert(stage);
+        }
     }
 
     /// Whether a node that has `theirs` is of another cluster than this
@@ -489,6 +550,12 @@ impl Founding {
             return None;
         }
         let stage = self.next()?;
+        // One with the numbers of the founders was compared with them.
+        let named =
+            |(_, says): &(u64, Says)| says.record.stage == stage && !says.founders.is_empty();
+        self.unsure_next = matches!(stage, Stage::Founded { numbers: None, .. })
+            && !self.founders.is_empty()
+            && !self.heard.values().any(named);
         self.writing = Some(Record {
             number: self.record.number,
             stage,
@@ -500,6 +567,7 @@ impl Founding {
     pub fn recorded(&mut self) {
         if let Some(written) = self.writing.take() {
             self.record = written;
+            self.unsure = self.unsure_next;
         }
         if self.record.mark().is_some() {
             self.heard.clear();
@@ -511,10 +579,7 @@ impl Founding {
         let written = match &self.record.stage {
             Stage::Founded { .. } => return None,
             Stage::Joining => {
-                return self.joined.map(|mark| Stage::Founded {
-                    mark,
-                    numbers: None,
-                });
+                return self.joined.clone();
             }
             Stage::Alone => None,
             Stage::Prepared(numbers) => Some(numbers),

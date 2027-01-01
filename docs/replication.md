@@ -337,6 +337,7 @@ process id in it).
 | Files but no `node.meta`, with or without `--cluster-state new` | The same message with `has no node.meta: it is not the directory of a node`, or, for a directory with `shard-N` directories and `--cluster-state new`, the next one (1) |
 | `--cluster-state new` on the directory of a node | `--cluster-state new is for the first start of a new cluster, and the data directory /data/n3 is a node's already: it holds node.meta. Start the node without --cluster-state new; to start a new cluster, give it a directory of its own` (1) |
 | Another `--peers` while the cluster is not founded | `the cluster of this node is not founded yet: that needs every node that its first start named in --peers, and these were 1=127.0.0.1:7000,2=127.0.0.1:7010,3=127.0.0.1:7020 (/data/n3). This start names ... Start the node with the --peers it had; or, to found the cluster with other nodes, stop every node of it, empty the data directory of each, ...` (1) |
+| `--cluster-state new` on an empty directory, with a `--peers` that is not the first nodes of the cluster that the others are of | `this node cannot be of cluster 7: node 2 is of a cluster that was founded by the nodes [1], and this node was started to found one with the nodes [5, 6]. ...` (1), once another node has said so; see [A node that starts on an empty directory](#a-node-that-starts-on-an-empty-directory) |
 | A server already runs on the directory | `the data directory is in use by another server (process 4711): it holds the lock on /data/n3/LOCK. Two servers must never run on one data directory` (1) |
 | No `--node-id` | `--peers needs --node-id` (2); the same for `--cluster-id` and `--data-dir` |
 | `--node-id 4` with three nodes | `--node-id 4 is not one of the nodes of --peers (...)` (2) |
@@ -1284,6 +1285,21 @@ apart. The other nodes do:
   shardcoredb: cluster 7 was founded before (mark 4410d9c1e07f2b68), and with this node: its data directory was lost. The node is a member that holds nothing. It gives no vote in a shard before it has caught up there
   ```
 
+- **`--peers` has to name the nodes that the cluster began with**, in the same way as on the
+  first start of this node, and not the members of today. A node that is told that its
+  cluster was founded by others than it was started with takes nothing and stops:
+
+  ```text
+  shardcoredb: event loop failed: this node cannot be of cluster 7: node 2 is of a cluster that was founded by the nodes [1], and this node was started to found one with the nodes [5, 6]. The server stops. If --peers was wrong, empty the data directory and start the node again with the first nodes of the cluster as --peers; otherwise it is of another cluster
+  ```
+
+  Every node of a cluster with a mark can say who the first nodes were. In a cluster that
+  was begun by an earlier version, a node that joined later cannot. A node that comes back
+  and is told of its cluster by such a one goes by no list, and says so. It has no members
+  (`cluster_nodes:0`) until the cluster names them, with the first change of the members in
+  the log of each shard or with a snapshot, and has not caught up before. If it then meets
+  a node that knows the first nodes, and they are others than its `--peers`, it stops with
+  the message above. After a restart the list is not compared any more.
 - **A node that holds nothing gives no vote in a shard before it has caught up there**,
   whether it came back like that or joined, and does not ask to be elected. `node.meta`
   names those shards before any of them runs, and that holds over restarts. A shard has
@@ -1320,7 +1336,9 @@ removed, wait until it says `ready:1`.
   meets a node of the cluster it was a member of. Then it stops and says so. Nothing is
   merged: the writes it answered in between are in its directory only. The same goes for
   the first nodes of a larger cluster if *all* of them come back empty with `new` and none
-  of them reaches a node that was added later. This is the reason to have
+  of them reaches a node that was added later, and for a node that comes back with a wrong
+  `--peers` that names only itself, or only nodes that are empty as well, as long as it
+  meets no other. This is the reason to have
   `--cluster-state new` in no start script.
 - **A node that lost its disk together with a majority of the others.** An answered write is
   on a majority, and no rule brings it back when that is gone.

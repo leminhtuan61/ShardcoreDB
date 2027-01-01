@@ -436,7 +436,7 @@ use shardcoredb_replication::members::{Member, MemberChange, MemberRole, MemberT
 use shardcoredb_replication::node::{NodeConfig, ShardState, ShardStatus};
 use shardcoredb_replication::peer::{HandshakeError, InboundError, Mismatch};
 use shardcoredb_replication::shard::{
-    ChangeError, Do, LinkError, LinkNews, Links, Output, ShardConfig, SnapshotMeta,
+    ChangeError, Do, Fatal, LinkError, LinkNews, Links, Output, ShardConfig, SnapshotMeta,
 };
 use shardcoredb_replication::ticks::{Due, Ticker};
 use shardcoredb_replication::wal::SnapshotMark;
@@ -678,12 +678,15 @@ impl MetaWriter {
     /// Writes down what the founding of the cluster has come to. Waits for
     /// the disk: until the cluster is founded the node serves nobody, and
     /// its first shard has nothing else to do.
-    fn founding(&mut self, record: Record) -> io::Result<()> {
+    ///
+    /// With `unsure` the node does not know which nodes have founded the
+    /// cluster ([`Founding::unsure`]).
+    fn founding(&mut self, record: Record, unsure: bool) -> io::Result<()> {
         if let Some(writing) = self.writing.take() {
             // Whatever became of it: everything is written anew.
             let _ = writing.recv();
         }
-        self.meta.founded(record);
+        self.meta.founded(record, unsure);
         self.pending = false;
         self.named = Self::names(&self.meta);
         self.meta.write_founding(&self.dir)
@@ -1053,6 +1056,7 @@ fn member_failed(shard: usize, stop: Stop) -> io::Error {
              disk lost what was written and not synced. Such a node cannot rejoin its cluster \
              under its id, because the others count on what it had acknowledged. {REPLACE}"
         ),
+        false if matches!(stop, Stop::Log(Fatal::Unfit { .. })) => format!(". {REPLACE}"),
         false => String::new(),
     };
     io::Error::other(format!(
@@ -1143,7 +1147,10 @@ impl Worker {
         // in the node's range. The nodes to connect to are those of the
         // shard's group as its files have them.
         let (table, members_seen) = match self.dispatcher.replica() {
-            Some(replica) => (replica.members().clone(), replica.members_version()),
+            Some(replica) => {
+                let table = members_to_reach(replica, roster).clone();
+                (table, replica.members_version())
+            }
             None => (MemberTable::default(), 0),
         };
         let wanted = roster.others(settings.node_id, &table);
@@ -2119,6 +2126,15 @@ impl Worker {
     }
 }
 
+/// The members of the shard's group; until the cluster is founded, those
+/// that it is to begin with, since the shard has none before.
+fn members_to_reach<'a>(replica: &'a Replica, roster: &'a Roster) -> &'a MemberTable {
+    match replica.held() {
+        true => &roster.first,
+        false => replica.members(),
+    }
+}
+
 /// Brings what the thread keeps of the other nodes in step with the
 /// members of its shard's group; see *Members* in the [module](self)
 /// documentation.
@@ -2128,7 +2144,8 @@ fn follow_members(
     store: &mut Shard,
     replica: &Replica,
 ) -> io::Result<()> {
-    let table = replica.members();
+    let status = Arc::clone(&replication.status);
+    let table = members_to_reach(replica, status.roster());
     if id == 0 {
         replication.status.set_members(table);
         // That the node was removed is written down when every shard has
@@ -2192,6 +2209,30 @@ fn say_founding(founding: &Founding, cluster: u64) {
     );
 }
 
+/// Says that the cluster is founded, if it is, and what this node is in it.
+fn say_founded(founding: &Founding, cluster: u64) {
+    let Some(mark) = founding.mark() else {
+        return;
+    };
+    if founding.founder() {
+        eprintln!("shardcoredb: cluster {cluster} is founded, with the mark {mark}");
+    } else if founding.unsure() {
+        eprintln!(
+            "shardcoredb: cluster {cluster} was founded before (mark {mark}), and with this node \
+             if --peers is right: its data directory was lost. The node that says so joined the \
+             cluster later and does not know its first nodes, so this node does not go by \
+             --peers: it holds nothing and is told the members by the cluster. It gives no vote \
+             in a shard before it has caught up there"
+        );
+    } else if !founding.joins() {
+        eprintln!(
+            "shardcoredb: cluster {cluster} was founded before (mark {mark}), and with this node: \
+             its data directory was lost. The node is a member that holds nothing. It gives no \
+             vote in a shard before it has caught up there"
+        );
+    }
+}
+
 /// The ids of nodes, for a message.
 fn list(nodes: &[u64]) -> String {
     let nodes: Vec<String> = nodes.iter().map(u64::to_string).collect();
@@ -2224,14 +2265,16 @@ fn follow_founding(replication: &mut Replication, replica: &mut Replica) -> io::
             LinkNews::Says { from, order, says } => {
                 founding.hear(from, order, says).map_err(|error| {
                     io::Error::other(format!(
-                        "this node cannot found cluster {}: {error}. The server stops. \
-                         {REPLACE}",
+                        "this node cannot be of cluster {}: {error}. The server stops. If \
+                         --peers was wrong, empty the data directory and start the node again \
+                         with the first nodes of the cluster as --peers; otherwise it is of \
+                         another cluster",
                         replication.cluster
                     ))
                 })?;
             }
             LinkNews::Lost { from, order } => founding.lost(from, order),
-            LinkNews::CountedBy(mark) => founding.counted_by(mark),
+            LinkNews::CountedBy(stage) => founding.counted_by(stage),
             LinkNews::Displaced { .. } => {}
         }
     }
@@ -2246,12 +2289,15 @@ fn follow_founding(replication: &mut Replication, replica: &mut Replica) -> io::
             let Some(meta) = &mut replication.meta else {
                 return Err(failed(&"the file could not be read"));
             };
-            meta.founding(record).map_err(|error| failed(&error))?;
+            meta.founding(record, founding.unsure_next())
+                .map_err(|error| failed(&error))?;
             founding.recorded();
+            say_founded(founding, replication.cluster);
             let catching_up = meta.meta.catching_up.as_ref();
             replication.status.set_founding(FoundingStatus {
                 says: founding.says(),
                 began: catching_up.map(|catching_up| catching_up.began),
+                named: !founding.unsure(),
             });
         }
         replication.status.set_founding_waits(founding.waits_for());
@@ -2269,17 +2315,12 @@ fn follow_founding(replication: &mut Replication, replica: &mut Replica) -> io::
             }
             replication.differ = differ;
         }
-        if let Some(mark) = founding.mark() {
-            let cluster = replication.cluster;
-            if founding.founder() {
-                eprintln!("shardcoredb: cluster {cluster} is founded, with the mark {mark}");
-            } else if !founding.says().founders.is_empty() {
-                eprintln!(
-                    "shardcoredb: cluster {cluster} was founded before (mark {mark}), and with \
-                     this node: its data directory was lost. The node is a member that holds \
-                     nothing. It gives no vote in a shard before it has caught up there"
-                );
-            }
+        // A node that does not know who the founders are goes on listening
+        // for one that does, as long as it has not caught up: what it was
+        // started with may be wrong, and then it says so and stops.
+        let catching_up = |meta: &MetaWriter| meta.meta.catching_up.is_some();
+        let listens = founding.unsure() && replication.meta.as_ref().is_some_and(catching_up);
+        if founding.mark().is_some() && !listens {
             replication.founding = None;
         }
     }
@@ -2287,7 +2328,9 @@ fn follow_founding(replication: &mut Replication, replica: &mut Replica) -> io::
         let founded = founding.says.record.mark().is_some();
         replication.links.say(founding.says);
         if founded && replica.held() {
-            replica.founded(founding.began);
+            replica.founded(founding.began, founding.named);
+            // Whom to reach goes by the members of the shard from now on.
+            replication.members_seen = 0;
         }
     }
     Ok(())
@@ -2691,7 +2734,7 @@ mod tests {
                 founding.hear(node, order, says).unwrap();
             }
             one = founding.to_record().unwrap();
-            writer.founding(one.clone()).unwrap();
+            writer.founding(one.clone(), false).unwrap();
             founding.recorded();
             assert_eq!(read().founding, one);
             assert!(read().catching_up.is_none());
@@ -2709,7 +2752,7 @@ mod tests {
             number: one.number,
             stage: Record::unmarked().stage,
         };
-        writer.founding(lost).unwrap();
+        writer.founding(lost, false).unwrap();
         assert!(writer.writing.is_none() && !writer.pending);
         assert_eq!(read().members, more);
         let all = CatchingUp::all(Began::Back, 2);

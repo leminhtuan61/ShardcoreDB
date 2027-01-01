@@ -1714,13 +1714,14 @@ mod lost_disk {
     /// says so.
     #[track_caller]
     fn counts_again(cluster: &Cluster, node: u64) {
+        // Not every shard has to have said so in this run of the node. None
+        // has anything to catch up with before the node is told of the
+        // cluster.
         eventually("the node does not catch up with its leaders", || {
-            cluster.info(node, "shards_catching_up") == "0"
+            let said = cluster.logged(node);
+            let says = |shard| said.contains(&format!("shard {shard} has caught up"));
+            (0..THREADS).any(says) && cluster.info(node, "shards_catching_up") == "0"
         });
-        // Not every shard has to have said so in this run of the node.
-        let said = cluster.logged(node);
-        let says = |shard| said.contains(&format!("shard {shard} has caught up"));
-        assert!((0..THREADS).any(says), "{said}");
         eventually("node.meta names shards that have caught up", || {
             catching_up(cluster, node).is_none()
         });
@@ -2174,6 +2175,143 @@ mod lost_disk {
         assert_eq!(cluster.leader_within(NO_ELECTION), None);
         for node in 1..=3 {
             assert_eq!(cluster.info(node, "founded"), "0");
+        }
+    }
+
+    /// Waits for `node` to end because its `--peers` are not the first
+    /// nodes of the cluster, and returns what it said.
+    #[track_caller]
+    fn ends_over_its_peers(cluster: &mut Cluster, node: u64, peers: &str) {
+        assert!(
+            ended_within(cluster, node, Duration::from_secs(40)),
+            "node {node} goes on: {}",
+            cluster.logged(node)
+        );
+        let said = cluster.logged(node);
+        let lists = format!(
+            "was founded by the nodes [1, 2, 3], and this node was started to found one with \
+             the nodes {peers}"
+        );
+        assert!(said.contains(&lists), "{said}");
+        assert!(said.contains("If --peers was wrong"), "{said}");
+    }
+
+    /// A node that comes back empty with other first nodes than those of
+    /// the cluster does not go by them, and ends. Started as the message
+    /// says, it is a member again.
+    #[test]
+    fn a_node_that_comes_back_with_other_first_nodes_ends() {
+        let Some(mut cluster) = Cluster::started("lost-peers", 3) else {
+            return;
+        };
+        cluster.write("a", 40);
+        cluster.leader();
+        cluster.kill(3);
+        fs::remove_dir_all(cluster.data(3)).unwrap();
+        // A leader that never counted on the node.
+        for node in [1, 2] {
+            cluster.kill(node);
+        }
+        for node in [1, 2] {
+            assert!(cluster.start(node, Start::Again));
+        }
+        cluster.leader();
+        cluster.founders = 1;
+        match cluster.try_start(3, Start::New) {
+            Ok(_) => ends_over_its_peers(&mut cluster, 3, "[1, 3]"),
+            Err(status) => panic!("{status}: {}", cluster.logged(3)),
+        }
+
+        cluster.founders = 3;
+        fs::remove_dir_all(cluster.data(3)).unwrap();
+        assert!(cluster.start(3, Start::New));
+        counts_again(&cluster, 3);
+        cluster.check("a", 40);
+    }
+
+    /// Writes `node.meta` of `node` as a server did that knew of no
+    /// founding.
+    fn without_a_mark(cluster: &Cluster, node: u64) {
+        let path = cluster.data(node).join("node.meta");
+        let text = fs::read_to_string(&path).unwrap();
+        let later = ["founding ", "founders ", "founder ", "checksum "];
+        let mut old = String::from("shardcoredb-node-meta 2\n");
+        for line in text.lines().skip(1) {
+            if !later.iter().any(|name| line.starts_with(name)) {
+                old.push_str(line);
+                old.push('\n');
+            }
+        }
+        let checksum = xxhash_rust::xxh3::xxh3_64(old.as_bytes());
+        old.push_str(&format!("checksum {checksum:016x}\n"));
+        fs::write(path, old).unwrap();
+    }
+
+    /// In a cluster without a mark, a node that joined cannot say with
+    /// which nodes the cluster began. A node that comes back empty and is
+    /// told of the cluster by that one goes by no list: it takes the
+    /// members from the cluster. If its own list was wrong, it ends when
+    /// it meets a node that knows better.
+    #[test]
+    fn a_node_that_is_told_by_one_that_joined_goes_by_no_list() {
+        for right in [true, false] {
+            let Some(mut cluster) = Cluster::started("lost-unsure", 4) else {
+                return;
+            };
+            cluster.leader();
+            for node in 1..=3 {
+                cluster.kill(node);
+                without_a_mark(&cluster, node);
+            }
+            for node in 1..=3 {
+                assert!(cluster.start(node, Start::Again));
+            }
+            cluster.leader();
+            assert!(cluster.start(4, Start::Join));
+            let add = ["MEMBER", "ADD", "4", &cluster.address(4)];
+            assert_eq!(cluster.member(&add), ok());
+            cluster.promote(4);
+            cluster.agree(&[1, 2, 3, 4], 2, &[1, 2, 3, 4], &[]);
+            cluster.write("a", 40);
+            let leader = cluster.leader();
+            cluster.caught_up(4, leader);
+            for node in 1..=4 {
+                cluster.kill(node);
+            }
+            fs::remove_dir_all(cluster.data(3)).unwrap();
+
+            assert!(cluster.start(4, Start::Again));
+            cluster.founders = if right { 3 } else { 1 };
+            assert!(cluster.start(3, Start::New));
+            eventually("the node is not told of the cluster", || {
+                catching_up(&cluster, 3).as_deref() == Some("catching-up back 0 1")
+            });
+            eventually("the node does not say that it goes by no list", || {
+                cluster
+                    .logged(3)
+                    .contains("this node does not go by --peers")
+            });
+            assert_eq!(meta(&cluster, 3, "peers").as_deref(), Some("0"));
+            eventually("INFO names members that nobody has named", || {
+                cluster.info(3, "cluster_nodes") == "0"
+            });
+            assert_eq!(cluster.info(3, "ready"), "0");
+            assert_eq!(cluster.leader_within(NO_ELECTION), None);
+
+            cluster.founders = 3;
+            if !right {
+                assert!(cluster.start(1, Start::Again));
+                ends_over_its_peers(&mut cluster, 3, "[1, 3]");
+                continue;
+            }
+            for node in [1, 2] {
+                assert!(cluster.start(node, Start::Again));
+            }
+            let leader = cluster.leader();
+            cluster.caught_up(3, leader);
+            counts_again(&cluster, 3);
+            cluster.agree(&[1, 2, 3, 4], 2, &[1, 2, 3, 4], &[]);
+            cluster.check("a", 40);
         }
     }
 

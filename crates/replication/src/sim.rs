@@ -197,6 +197,10 @@ pub struct Boot<'a, C> {
     /// of the nodes that the group began with. A node that finds on its
     /// disk how it was first started goes by that.
     pub join: bool,
+    /// The ids the node is told are those of the nodes the group began
+    /// with, if that is not what they are: whoever started it was wrong
+    /// ([`World::enlist_among`]).
+    pub peers: Option<&'a [u64]>,
     /// The node ran before, and its disk was emptied since
     /// ([`World::wipe`]).
     pub emptied: bool,

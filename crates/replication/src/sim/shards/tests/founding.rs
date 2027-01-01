@@ -518,3 +518,214 @@ fn the_only_founder_of_a_grown_cluster_that_is_alone_serves_another_cluster() {
         assert!(kinds.contains(&violation.kind), "seed {seed}: {violation}");
     }
 }
+
+// ---- a node that comes back empty: who the members are ----
+
+/// A cluster of three nodes, or one that began before there were marks.
+fn three(seed: u64, unmarked: bool) -> Cluster {
+    let node = ShardNodeConfig {
+        unmarked,
+        ..connected(Fault::None)
+    };
+    let settings = Config {
+        record_trace: true,
+        ..quiet(seed, 3, node)
+    };
+    Cluster::new(seed, settings, quiet_duties())
+}
+
+fn all_caught_up(world: &World<ShardNode>, nodes: std::ops::Range<NodeId>) -> bool {
+    nodes
+        .into_iter()
+        .all(|node| world.node(node).is_some_and(ShardNode::caught_up))
+}
+
+/// What a node said when it ended by itself.
+fn last_words(cluster: &Cluster, node: NodeId) -> String {
+    let of = format!("n{node} exit: ");
+    let trace = cluster.world.trace();
+    let said = trace.iter().rev().find(|line| line.contains(&of));
+    said.cloned().unwrap_or_default()
+}
+
+/// The members of a new cluster have never changed: no entry and no
+/// snapshot says who they are. A node that lost its disk has them from its
+/// own list, which the others confirm, and catches up from the log alone.
+#[test]
+fn a_founder_that_comes_back_to_members_that_never_changed_catches_up() {
+    for seed in 0..12 {
+        let mut cluster = three(seed, seed % 2 == 1);
+        let result = (|| {
+            cluster.world.run_for(3 * SECOND)?;
+            assert!(
+                cluster.until(20 * SECOND, |world| all_caught_up(world, 0..3))?,
+                "seed {seed}"
+            );
+            // Another leader than the one that counted on the node.
+            let old = cluster.leader()?;
+            let lost = (old + 1) % 3;
+            cluster.operator.wipe(&mut cluster.world, lost);
+            cluster.world.crash(old, Crash::Process);
+            cluster.world.run_for(SECOND)?;
+            cluster.world.enlist(lost, false)?;
+            cluster.world.restart(old)?;
+            assert!(
+                cluster.until(20 * SECOND, |world| world
+                    .node(lost)
+                    .is_some_and(ShardNode::caught_up))?,
+                "seed {seed}: {}",
+                last_words(&cluster, lost)
+            );
+            let up = cluster.world.node(lost).expect("up");
+            // After no change: the table says of how many it is made.
+            assert_eq!(up.members_of(0), &crate::sim::shards::founding(3));
+            assert_eq!(up.group_of(0).log().first_index(), 1, "seed {seed}");
+            cluster.rest([0; 4])
+        })();
+        result.unwrap_or_else(|violation| panic!("seed {seed}: {violation}"));
+    }
+}
+
+/// A cluster that began with one node and has the voters 1 to 5; the first
+/// node is gone. Node 4 loses its disk, a leader is elected that has
+/// counted nothing of it, and it is started with the list `peers`. Then it
+/// and node 5 are cut off from the others.
+fn moved(seed: u64, unmarked: bool, peers: &[u64]) -> (Cluster, Result<bool, Violation>) {
+    let node = ShardNodeConfig {
+        unmarked,
+        ..connected(Fault::None)
+    };
+    let settings = Config {
+        record_trace: true,
+        ..quiet(seed, 1, node)
+    };
+    let mut cluster = Cluster::new(seed, settings, quiet_duties());
+    let result = (|| {
+        cluster.world.run_for(2 * SECOND)?;
+        for _ in 0..5 {
+            let new = cluster.add()?;
+            cluster.world.run_for(SECOND)?;
+            cluster.promote(new)?;
+        }
+        cluster.remove(0)?;
+        cluster.world.run_for(2 * SECOND)?;
+        cluster.world.dismiss(0);
+        assert!(cluster.until(20 * SECOND, |world| all_caught_up(world, 1..6))?);
+        cluster.operator.wipe(&mut cluster.world, 4);
+        let leader = cluster.leader()?;
+        cluster.world.crash(leader, Crash::Process);
+        cluster.world.run_for(3 * SECOND)?;
+        cluster.world.restart(leader)?;
+        cluster.leader()?;
+        cluster.world.enlist_among(4, peers.to_vec())?;
+        let back = cluster.until(20 * SECOND, |world| {
+            world.node(4).is_none_or(ShardNode::caught_up)
+        })?;
+        assert!(back, "seed {seed}: node 4 neither stopped nor caught up");
+        let stays = cluster.world.is_up(4);
+        if stays {
+            let members = |node| cluster.world.node(node).map(|up| up.members_of(0));
+            assert_eq!(members(4), members(1), "seed {seed}");
+        }
+        for one in [4, 5] {
+            for other in [1, 2, 3] {
+                cluster.world.block(one, other);
+                cluster.world.block(other, one);
+            }
+        }
+        cluster.world.run_for(10 * SECOND)?;
+        cluster.world.heal();
+        cluster.world.run_for(10 * SECOND)?;
+        Ok(stays)
+    })();
+    (cluster, result)
+}
+
+/// With a mark the nodes that joined can name the founder as well.
+#[test]
+fn a_node_back_with_other_first_nodes_than_the_cluster_had_stops() {
+    for (seed, peers) in [
+        (0, &[5, 6][..]),
+        (1, &[5, 6]),
+        (2, &[2, 3, 4, 5, 6]),
+        (3, &[3, 5]),
+    ] {
+        let (cluster, result) = moved(seed, false, peers);
+        let stays = result.unwrap_or_else(|violation| panic!("seed {seed}: {violation}"));
+        let said = last_words(&cluster, 4);
+        assert!(!stays, "seed {seed}");
+        assert!(
+            said.contains("[1]") && said.contains(&format!("{peers:?}")),
+            "{said}"
+        );
+    }
+}
+
+/// Without a mark none of them can, and the founder is gone. The list of
+/// the node counts for nothing: it has no members until the log names them,
+/// and makes no group of its own with the one other node in its list.
+#[test]
+fn a_node_back_with_some_peers_makes_no_group_of_its_own() {
+    for (seed, peers) in [
+        (0, &[5, 6][..]),
+        (1, &[5, 6]),
+        (2, &[2, 3, 4, 5, 6]),
+        (3, &[5, 6]),
+    ] {
+        let (_, result) = moved(seed, true, peers);
+        let stays = result.unwrap_or_else(|violation| panic!("seed {seed}: {violation}"));
+        assert!(stays, "seed {seed}");
+    }
+}
+
+/// A cluster without a mark has nodes that can name the founders and one
+/// that joined and cannot, which is the first that the node meets when it
+/// is back. It goes on in either case. When it meets the others it stops
+/// if its list was wrong.
+#[test]
+fn a_node_back_that_meets_one_that_joined_first_goes_by_no_list() {
+    for seed in 0..8 {
+        let right = seed % 2 == 0;
+        let mut cluster = three(seed, true);
+        let result = (|| {
+            cluster.world.run_for(2 * SECOND)?;
+            let joined = cluster.add()?;
+            cluster.promote(joined)?;
+            assert!(cluster.until(20 * SECOND, |world| all_caught_up(world, 0..4))?);
+            cluster.operator.wipe(&mut cluster.world, 2);
+            cluster.world.run_for(3 * SECOND)?;
+            for other in [0, 1] {
+                cluster.world.block(2, other);
+                cluster.world.block(other, 2);
+            }
+            let peers = if right { vec![1, 2, 3] } else { vec![3, 4] };
+            cluster.world.enlist_among(2, peers)?;
+            let met = |world: &World<ShardNode>| {
+                founding_record(world.disk(2)).is_some_and(|record| record.mark().is_some())
+            };
+            assert!(cluster.until(20 * SECOND, met)?, "seed {seed}");
+            cluster.world.run_for(SECOND / 10)?;
+            if let Some(up) = cluster.world.node(2) {
+                let (members, others) = (up.members_of(0), cluster.world.node(3));
+                let none = members.is_empty() && !up.caught_up();
+                assert!(none || Some(members) == others.map(|up| up.members_of(0)));
+            }
+            cluster.world.heal();
+            cluster.world.run_for(5 * SECOND)?;
+            Ok(())
+        })();
+        result.unwrap_or_else(|violation: Violation| panic!("seed {seed}: {violation}"));
+        let said = last_words(&cluster, 2);
+        let counted = said.contains("acknowledged");
+        assert!(
+            counted || cluster.world.is_up(2) == right,
+            "seed {seed}: {said}"
+        );
+        if !right && !counted {
+            assert!(
+                said.contains("[1, 2, 3]") && said.contains("[3, 4]"),
+                "{said}"
+            );
+        }
+    }
+}

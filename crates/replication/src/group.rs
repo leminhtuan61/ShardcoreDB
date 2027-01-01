@@ -1398,7 +1398,7 @@ impl Group {
 
     /// Hands a change of the members to the protocol, and finds out
     /// whether the protocol took it.
-    fn hand_conf(&mut self, change: &ConfChange) -> Result<u64, ConfError> {
+    pub(crate) fn hand_conf(&mut self, change: &ConfChange) -> Result<u64, ConfError> {
         let before = self.raw.raft.raft_log.last_index();
         let encoded = change.encode(self.raw.store().members());
         let result = self.raw.propose_conf_change(Vec::new(), encoded);
@@ -1451,8 +1451,9 @@ impl Group {
         let (change, named) = ConfChange::decode(data).ok_or(ConfIgnored::Unreadable)?;
         let before = log.members();
         let steps = if before.is_empty() {
-            // A member that joins: it applies the log from the beginning
-            // and has not been told what the members were then. It takes
+            // A member that joins, or that came back and was not told the
+            // members the group began with: it applies the log from the
+            // beginning and does not know what they were then. It takes
             // the entry's word for what they are now, and gets there one
             // member at a time, as the protocol wants it.
             let made = match change.step {
@@ -1499,6 +1500,35 @@ impl Group {
         }
         self.draw_timeout();
         Ok(ConfApplied { change, members })
+    }
+
+    /// Names the members the group began with, for a member that was opened
+    /// without any because it was not certain who they are.
+    ///
+    /// # Panics
+    ///
+    /// If the member has members or a log.
+    pub fn set_first_members(&mut self, members: &Members) {
+        let log = self.raw.store();
+        assert!(
+            log.members().is_empty() && log.last_index() == 0,
+            "the group has begun"
+        );
+        let voters = members.voters().iter().map(|id| (Step::Promote, *id));
+        let learners = members.learners().iter().map(|id| (Step::AddLearner, *id));
+        for (step, id) in voters.chain(learners) {
+            let single = ConfChange {
+                step,
+                id,
+                context: Vec::new(),
+            };
+            self.raw
+                .apply_conf_change(&single.single())
+                .expect("a member of a group without members");
+        }
+        self.raw.mut_store().set_first_members(members.clone());
+        self.heard = others(members, self.raw.raft.id, &self.heard);
+        self.draw_timeout();
     }
 
     /// As a leader that has applied its own removal, stops leading and

@@ -965,6 +965,42 @@ fn pump(shard: &mut Shard<u32>, out: &mut Output<u32>) -> Result<(), Fatal> {
     }
 }
 
+/// A change that is in the log twice changes nothing the second time, and
+/// every member has what it asks for. One that does not fit otherwise shows
+/// that the members of this node are not those of the group.
+#[test]
+fn a_change_that_does_not_fit_ends_the_shard_unless_it_was_made_before() {
+    let (mut shard, view, mut out) = solo();
+    let handed = |shard: &mut Shard<u32>, change: &MemberChange, table: &MemberTable| {
+        let change = ConfChange {
+            step: change.step(),
+            id: change.id(),
+            context: table.to_bytes(),
+        };
+        shard.group.hand_conf(&change).unwrap()
+    };
+    let with = shard.members().change(&add(2)).unwrap();
+    let first = handed(&mut shard, &add(2), &with);
+    shard.tick(&view);
+    pump(&mut shard, &mut out).unwrap();
+    assert_eq!(shard.members(), &with);
+    // The next leader, as it were, did not wait for it.
+    assert_eq!(handed(&mut shard, &add(2), &with), first + 1);
+    shard.tick(&view);
+    pump(&mut shard, &mut out).unwrap();
+    assert_eq!(shard.members(), &with);
+    let stats = shard.stats();
+    assert_eq!((stats.changes_applied, stats.changes_ignored), (1, 1));
+
+    // The removal of a node that this one does not know.
+    let other = MemberTable::new(6, 9, with.members().to_vec()).unwrap();
+    let index = handed(&mut shard, &remove(9), &other);
+    shard.tick(&view);
+    let error = pump(&mut shard, &mut out).unwrap_err();
+    assert_eq!(error, Fatal::Unfit { index, epoch: 1 });
+    assert_eq!(shard.members(), &with);
+}
+
 #[test]
 fn a_change_is_applied_alone_and_takes_no_place_among_the_operations() {
     let (mut shard, view, mut out) = solo();
@@ -1597,16 +1633,16 @@ fn what_does_not_read_as_a_word_of_the_founding_ends_the_connection() {
 #[test]
 fn a_node_without_a_mark_learns_from_the_members_whose_it_is() {
     let marked = only(1, 11);
-    let mark = marked.record.mark().unwrap();
     let joins = Says::of(Record::joining());
     // Node 2 is not a member yet.
     let one = MemberTable::from_ids(&[1], &[]);
     let members = [one.clone(), MemberTable::default()];
     let mut pair = Pair::new([marked.clone(), joins], members);
-    pair.shards[0].founded(None);
+    pair.shards[0].founded(None, true);
     pair.connect(5);
     let news = pair.talk();
-    let counted = |news: &[LinkNews]| news.contains(&LinkNews::CountedBy(mark));
+    let counted =
+        |news: &[LinkNews]| news.contains(&LinkNews::CountedBy(marked.record.stage.clone()));
     assert!(!counted(&news[1]), "{news:?}");
     // It is added, and is told so.
     let added = one.change(&add(2)).unwrap();
@@ -1625,11 +1661,14 @@ fn a_node_without_a_mark_learns_from_the_members_whose_it_is() {
     };
     assert_eq!(frame(&mut pair), 0);
     let mut founding = Founding::new(2, &[], Record::joining());
-    founding.counted_by(mark);
+    founding.counted_by(marked.record.stage.clone());
+    assert_eq!(founding.says().founders, []);
     founding.to_record().unwrap();
     founding.recorded();
+    // It can name the founders from here on.
+    assert_eq!(founding.says().founders, [1]);
     pair.links[1].say(founding.says());
-    pair.shards[1].founded(Some(Began::Join));
+    pair.shards[1].founded(Some(Began::Join), true);
     let _ = pair.talk();
     assert_eq!(pair.shards[1].catching_up(), Some(Began::Join));
     assert_eq!(frame(&mut pair), 1);
@@ -1644,7 +1683,7 @@ fn a_node_without_a_mark_is_told_that_it_was_removed() {
     let members = [gone.unwrap(), MemberTable::default()];
     let joins = Says::of(Record::joining());
     let mut pair = Pair::new([marked, joins], members);
-    pair.shards[0].founded(None);
+    pair.shards[0].founded(None, true);
     pair.connect(5);
     pair.route();
     let _ = pair.arrive(1);
@@ -1664,7 +1703,7 @@ fn nodes_of_different_clusters_take_nothing_from_each_other() {
     for (ours, displaced) in [(alone, true), (two.clone(), false)] {
         let mut pair = Pair::new([one.clone(), other.clone()], [ours, two.clone()]);
         for shard in &mut pair.shards {
-            shard.founded(None);
+            shard.founded(None, true);
         }
         pair.connect(5);
         pair.route();
@@ -1728,7 +1767,7 @@ fn a_shard_waits_for_the_founding() {
     }
     assert_eq!((shard.group().term(), shard.leader()), (0, 0));
     assert_ne!(shard.status(), ShardStatus::Serving);
-    shard.founded(None);
+    shard.founded(None, true);
     assert!(!shard.held());
     for _ in 0..100 {
         shard.tick(&view);
@@ -1736,6 +1775,6 @@ fn a_shard_waits_for_the_founding() {
     }
     assert_eq!(shard.status(), ShardStatus::Serving);
     // Once is enough.
-    shard.founded(Some(Began::Back));
+    shard.founded(Some(Began::Back), true);
     assert_eq!(shard.catching_up(), None);
 }

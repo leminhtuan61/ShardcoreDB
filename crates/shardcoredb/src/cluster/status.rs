@@ -227,6 +227,10 @@ pub struct FoundingStatus {
     /// Once the cluster is founded: how the shards of this node begin in
     /// it. `None` on a founder, which is a member like any other.
     pub began: Option<Began>,
+    /// The cluster was founded with the nodes that this one was started
+    /// with; `false` if it does not know that
+    /// ([`Founding::unsure`](shardcoredb_replication::founding::Founding::unsure)).
+    pub named: bool,
 }
 
 /// What another node said its memory limit is.
@@ -275,6 +279,7 @@ impl NodeStatus {
             founding: Mutex::new(FoundingStatus {
                 says: Says::of(Record::unmarked()),
                 began: None,
+                named: true,
             }),
             founding_version: AtomicU64::new(1),
             founding_waits: Mutex::default(),
@@ -304,6 +309,7 @@ impl NodeStatus {
         self.founding = Mutex::new(FoundingStatus {
             says: founding.says(),
             began: roster.catching_up.as_ref().map(|shards| shards.began),
+            named: true,
         });
         self.roster = roster;
         self

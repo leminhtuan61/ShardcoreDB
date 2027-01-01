@@ -631,6 +631,11 @@ pub struct Duties {
     /// once, while the id is a member: as one of the nodes the cluster
     /// began with or as one that joins. Disks are then lost more often.
     pub at_once: bool,
+    /// With `at_once`: start some of those machines with a list of first
+    /// nodes that is not the one the cluster began with. For clusters that
+    /// are founded ([`ShardNodeConfig::founding`](super::shards::ShardNodeConfig::founding)):
+    /// without that, nothing compares the lists.
+    pub wrong_peers: bool,
     /// Ask for what must be refused, and ask nodes that do not lead.
     pub mistakes: bool,
 }
@@ -647,6 +652,7 @@ impl Default for Duties {
             wipes: true,
             returns: true,
             at_once: false,
+            wrong_peers: false,
             mistakes: true,
         }
     }
@@ -677,6 +683,8 @@ pub struct Operated {
     /// Starts of a node under the id it had right after it lost its disk,
     /// and how many of these nodes caught up and stayed members.
     pub returned_at_once: u64,
+    /// Those of them that were started with a wrong list of first nodes.
+    pub misled: u64,
     /// See `returned_at_once`.
     pub stayed: u64,
     /// Nodes that were started before they were added.
@@ -709,6 +717,7 @@ impl Operated {
         self.returned += other.returned;
         self.returns_refused += other.returns_refused;
         self.returned_at_once += other.returned_at_once;
+        self.misled += other.misled;
         self.stayed += other.stayed;
         self.started_early += other.started_early;
         self.commands += other.commands;
@@ -1023,6 +1032,29 @@ impl Operator {
         survives(&self.known, &lost, &ready)
     }
 
+    /// A list of first nodes for `node` that is not the right one: some of
+    /// the nodes there are or were, and the node itself. One of the others
+    /// is founded and has its disk, and will found nothing else: nodes that
+    /// have all lost their disks and are started with the same list would
+    /// begin another cluster.
+    fn wrong_peers(&mut self, world: &World<ShardNode>, node: NodeId) -> Option<Vec<u64>> {
+        let founded = |at: &NodeId| {
+            let record = super::shards::founding_record(world.disk(*at));
+            *at != node && record.is_some_and(|record| record.mark().is_some())
+        };
+        let others: Vec<NodeId> = (0..self.spare).filter(founded).collect();
+        if others.is_empty() {
+            return None;
+        }
+        let sure = others[self.rng.index(others.len())];
+        let mut peers: Vec<u64> = (0..self.spare)
+            .filter(|at| *at == node || *at == sure || self.rng.chance(400))
+            .map(|at| at as u64 + 1)
+            .collect();
+        peers.sort_unstable();
+        (peers != super::shards::founding(world.founders()).voters()).then_some(peers)
+    }
+
     /// The next node in reserve, to be added under its id; `None` if all
     /// were used. With `started` it is started now, before it is added;
     /// otherwise when its addition is reported as done.
@@ -1287,6 +1319,13 @@ impl Operator {
                     self.wipe(world, node);
                     if self.duties.at_once {
                         self.done.returned_at_once += 1;
+                        if self.duties.wrong_peers
+                            && self.rng.chance(600)
+                            && let Some(peers) = self.wrong_peers(world, node)
+                        {
+                            self.done.misled += 1;
+                            return world.enlist_among(node, peers);
+                        }
                         // As one of the nodes the cluster began with only
                         // if it is one: any other would make up members of
                         // its own. And never as the only one: such a node

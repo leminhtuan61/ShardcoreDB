@@ -137,7 +137,7 @@ use raft::protocompat::PbMessage;
 
 use crate::commit::ClientError;
 use crate::entry::{Entry, OpKind};
-use crate::founding::{Founding, Record};
+use crate::founding::{Founding, Mark, Record};
 use crate::group::{Began, Committed, ConfChange, Group, Message, Role, silent};
 use crate::members::{Follow, Member, MemberChange, MemberRole, MemberTable, Standing};
 use crate::node::{NodeConfig, NodeReport};
@@ -215,17 +215,25 @@ const FOUNDING_NEXT: &str = "founding.next";
 /// What the disk of a node holds of the founding of its cluster; `None` if
 /// the node never started.
 pub fn founding_record(disk: &Disk) -> Option<Record> {
+    Some(founding_file(disk)?.0)
+}
+
+/// The same, and whether the node does not know who the founders are
+/// ([`Founding::unsure`]): what it was started with then counts for nothing.
+fn founding_file(disk: &Disk) -> Option<(Record, bool)> {
     let (body, checksum) = disk.read(FOUNDING_FILE)?.split_last_chunk::<8>()?;
     if xxh3_64(body) != u64::from_le_bytes(*checksum) {
         return None;
     }
-    Some(Record::decode(body)?.0)
+    let (record, rest) = Record::decode(body)?;
+    Some((record, rest == [1]))
 }
 
 /// Starts replacing the file of the founding.
-fn write_founding(record: &Record, token: u64, out: &mut Output<Packet>) {
+fn write_founding(record: &Record, unsure: bool, token: u64, out: &mut Output<Packet>) {
     let mut bytes = Vec::new();
     record.encode(&mut bytes);
+    bytes.push(u8::from(unsure));
     let checksum = xxh3_64(&bytes);
     bytes.extend_from_slice(&checksum.to_le_bytes());
     out.truncate(NOTHING, FOUNDING_NEXT, 0);
@@ -238,11 +246,19 @@ fn write_founding(record: &Record, token: u64, out: &mut Output<Packet>) {
 /// How the shards of a node start whose disk holds `record`, as far as
 /// they have not caught up since: `None` for a founder, which has nothing
 /// to catch up with.
-fn began(id: NodeId, members: &MemberTable, record: &Record) -> Option<Began> {
+fn began(
+    id: NodeId,
+    members: &MemberTable,
+    record: &Record,
+    unsure: bool,
+    emptied: bool,
+) -> Option<Began> {
     match members.is_empty() {
-        true => Some(Began::Join),
+        true if !unsure => Some(Began::Join),
         false if record.founder_of(id as u64 + 1) => None,
-        false => Some(Began::Back),
+        // One of the first nodes of a cluster without a mark.
+        false if record.mark() == Some(Mark::NONE) && !emptied => None,
+        _ => Some(Began::Back),
     }
 }
 
@@ -282,10 +298,19 @@ pub fn first_members(disk: &Disk) -> Option<MemberTable> {
 
 /// The members a node goes by when its disk does not say how it was
 /// first started: none for a node that joins, and otherwise those the
-/// group began with, and the node itself if it is not one of them.
-fn first_start(id: NodeId, founders: usize, join: bool) -> MemberTable {
+/// group began with, and the node itself if it is not one of them; or
+/// `peers`, if it is told that.
+fn first_start(id: NodeId, founders: usize, join: bool, peers: Option<&[u64]>) -> MemberTable {
     if join {
         return MemberTable::default();
+    }
+    if let Some(peers) = peers {
+        let member = |id: &u64| Member {
+            id: *id,
+            role: MemberRole::Voter,
+            address: address(*id as NodeId - 1),
+        };
+        return MemberTable::new(0, 0, peers.iter().map(member).collect()).expect("distinct ids");
     }
     let mut members = founding(founders).members().to_vec();
     if id >= founders {
@@ -379,7 +404,7 @@ fn refused(id: NodeId, shard: u32, segments: &[(u64, &[u8])], error: &OpenError)
 /// log, which names the node, the file and where the file does not read.
 /// `None` if every shard opens its log.
 pub fn refusal(id: NodeId, nodes: usize, config: &ShardNodeConfig, disk: &Disk) -> Option<String> {
-    let members = first_members(disk).unwrap_or_else(|| first_start(id, nodes, false));
+    let members = first_members(disk).unwrap_or_else(|| first_start(id, nodes, false, None));
     (0..config.shards).find_map(|shard| {
         let settings = settings(id, &members, 0, config, shard);
         // The snapshot the node would load its store from.
@@ -666,6 +691,10 @@ pub struct ShardNodeConfig {
     /// The nodes found their cluster before its first election; needs
     /// [`Transport::Stream`].
     pub founding: bool,
+    /// The cluster was begun before there were marks: its first nodes find
+    /// that it is founded, and with whom, and no mark
+    /// ([`Record::unmarked`]).
+    pub unmarked: bool,
     /// The rule to break.
     pub fault: Fault,
 }
@@ -708,6 +737,7 @@ impl Default for ShardNodeConfig {
             stall_permille: 0,
             ticks: Ticks::OneLate,
             founding: false,
+            unmarked: false,
             fault: Fault::None,
         }
     }
@@ -1455,14 +1485,14 @@ impl ShardNode {
         let mut settings = settings(boot.id, members, boot.seed, &config, shard);
         // A node that joins, or whose disk was emptied, has not caught up
         // in a shard until the disk says so.
-        let record = founding_record(boot.disk);
+        let (record, unsure) = founding_file(boot.disk).unzip();
         settings.founded = !config.founding
             || config.fault == Fault::ForgetEmptyStart
             || record
                 .as_ref()
                 .is_some_and(|record| record.mark().is_some());
         let began = match &record {
-            Some(record) => began(boot.id, members, record),
+            Some(record) => began(boot.id, members, record, unsure == Some(true), boot.emptied),
             None if members.is_empty() => Some(Began::Join),
             None => boot.emptied.then_some(Began::Back),
         };
@@ -1570,7 +1600,8 @@ impl ShardNode {
             shift,
             removed: BTreeSet::new(),
             store: KvStore::new(),
-            table: members.clone(),
+            // None yet in a shard that waits for the founding.
+            table: opened.members().clone(),
             quiet: 0,
             snapshot: None,
             writing: None,
@@ -1640,14 +1671,26 @@ impl ShardNode {
         founding.recorded();
         let first = !std::mem::replace(stored, true);
         let (says, founded) = (founding.says(), founding.mark().is_some());
-        let began = began(self.id, &self.first, founding.record());
+        let unsure = founding.unsure();
+        let began = began(
+            self.id,
+            &self.first,
+            founding.record(),
+            unsure,
+            self.emptied,
+        );
         if first {
             self.open_links();
         }
         for shard in 0..self.config.shards {
             self.shards.links_mut(shard).say(says.clone());
             if founded {
-                self.shards.shard_mut(shard).founded(began);
+                let driver = self.shards.shard_mut(shard);
+                driver.founded(began, !unsure);
+                let local = &mut self.local[shard as usize];
+                if !unsure && local.table.is_empty() && driver.group().log().last_index() == 0 {
+                    local.table = self.first.clone();
+                }
             }
             if self.local[shard as usize].away.is_none() {
                 self.finish(shard, now, &[], out);
@@ -1681,7 +1724,7 @@ impl ShardNode {
                         }
                     }
                     LinkNews::Lost { from, order } => founding.lost(from, order),
-                    LinkNews::CountedBy(mark) => founding.counted_by(mark),
+                    LinkNews::CountedBy(stage) => founding.counted_by(stage),
                     LinkNews::Displaced { .. } => {}
                 }
             }
@@ -1689,7 +1732,8 @@ impl ShardNode {
         if let Some((founding, true)) = &mut self.founding
             && let Some(record) = founding.to_record()
         {
-            write_founding(&record, self.tokens.token(Done::Founding), out);
+            let token = self.tokens.token(Done::Founding);
+            write_founding(&record, founding.unsure_next(), token, out);
         }
     }
 
@@ -2631,7 +2675,7 @@ impl Node for ShardNode {
         // that does not say, as it is started now, which is written down
         // before anything else.
         let members = first_members(boot.disk).unwrap_or_else(|| {
-            let members = first_start(boot.id, boot.founders, boot.join);
+            let members = first_start(boot.id, boot.founders, boot.join, boot.peers);
             out.truncate(NOTHING, MEMBERS_FILE, 0);
             out.write(NOTHING, MEMBERS_FILE, 0, encode_first(&members));
             out.sync(NOTHING, MEMBERS_FILE);
@@ -2641,31 +2685,33 @@ impl Node for ShardNode {
         let founding = config.founding.then(|| {
             assert!(config.transport == Transport::Stream, "needs connections");
             let id = boot.id as u64 + 1;
-            let founders: Vec<u64> = members.members().iter().map(|member| member.id).collect();
-            let record = founding_record(boot.disk);
-            let stored = record.is_some();
-            let record = record.unwrap_or_else(|| {
+            let mut founders = members.voters();
+            let stored = founding_file(boot.disk);
+            if stored.as_ref().is_some_and(|(_, unsure)| *unsure) {
+                founders.clear();
+            }
+            let on_disk = stored.is_some();
+            let record = stored.map(|(record, _)| record).unwrap_or_else(|| {
                 let record = match founders.is_empty() {
                     true => Record::joining(),
+                    false if config.unmarked && !boot.emptied => Record::unmarked(),
                     false => Record::founder(id, &founders, drawn.next_u64()),
                 };
-                write_founding(&record, tokens.token(Done::Founding), out);
+                write_founding(&record, false, tokens.token(Done::Founding), out);
                 record
             });
-            (Founding::new(id, &founders, record), stored)
+            (Founding::new(id, &founders, record), on_disk)
         });
+        // The members the groups began with, as far as the node knows.
+        let named = match founding_file(boot.disk) {
+            Some((_, true)) => MemberTable::default(),
+            _ => members.clone(),
+        };
         let mut refused = None;
         let (shards, local): (Vec<_>, Vec<_>) = (0..config.shards)
             .map(|shard| {
-                let opened = Self::open(
-                    shard,
-                    true,
-                    &boot,
-                    &members,
-                    &mut tokens,
-                    &mut counters,
-                    out,
-                );
+                let opened =
+                    Self::open(shard, true, &boot, &named, &mut tokens, &mut counters, out);
                 opened.unwrap_or_else(|error| {
                     refused.get_or_insert(error);
                     // In the place of the shard that is not there, one

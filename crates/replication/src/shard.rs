@@ -367,7 +367,7 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 use crate::commit::{ClientError, CommitQueue, Step};
 use crate::entry::{Entry, EntryError, EntryWriter, OpKind};
-use crate::founding::{Mark, Record, Says};
+use crate::founding::{Mark, Record, Says, Stage};
 use crate::group::{
     Began, Behind, Committed, ConfChange, ConfError, Group, Message, Role, StepError,
 };
@@ -457,7 +457,9 @@ pub struct ShardConfig {
     /// `false`: the cluster of the node is not founded, or the node has not
     /// been told whose member it is ([`founding`](crate::founding)). The
     /// shard opens its log and does nothing more until the owner calls
-    /// [`Shard::founded`].
+    /// [`Shard::founded`]. Until then it has no members either: those of
+    /// [`NodeConfig::members`] are what the node was started with, and
+    /// whether the cluster began with them is not known.
     pub founded: bool,
 }
 
@@ -902,6 +904,16 @@ pub enum Fatal {
         /// The term both lead in.
         term: u64,
     },
+    /// A committed change of the members does not fit those this member has,
+    /// and does not name them either: they are not the members of the
+    /// group.
+    Unfit {
+        /// The index of the entry.
+        index: u64,
+        /// The number of changes that the members this member has have been
+        /// through.
+        epoch: u64,
+    },
     /// A committed change of the members that took effect in the group
     /// and does not carry the table it makes. This member would not know
     /// the addresses, the epoch or the highest id that the others have.
@@ -973,6 +985,12 @@ impl std::fmt::Display for Fatal {
                 term: *term,
             }
             .fmt(f),
+            Self::Unfit { index, epoch } => write!(
+                f,
+                "the committed log entry {index} changes the members of the group, and does not \
+                 fit those this node has after {epoch} changes: they are not the members of the \
+                 group"
+            ),
             Self::Members { index } => write!(
                 f,
                 "the committed log entry {index} changes the members and does not say what \
@@ -1042,7 +1060,8 @@ pub struct Stats {
     /// Changes of the members that were applied and took effect.
     pub changes_applied: u64,
     /// Committed entries that would change the members and changed
-    /// nothing, because they did not fit the members.
+    /// nothing, because what they ask for was there already. One that does
+    /// not fit in another way is [`Fatal::Unfit`].
     pub changes_ignored: u64,
     /// Changes this member proposed in its group to follow shard 0.
     pub changes_followed: u64,
@@ -1426,8 +1445,11 @@ impl<T> Shard<T> {
         assert!(config.apply_entries > 0, "an iteration applies an entry");
         // The members as of the entry the store was loaded at: those of
         // the snapshot, or those the group began with.
-        let table = base.map_or(&config.node.members, |base| &base.members);
-        let table = table.clone();
+        let table = match base {
+            Some(base) => base.members.clone(),
+            None if config.founded => config.node.members.clone(),
+            None => MemberTable::default(),
+        };
         // A snapshot of a group that this node was removed from: the
         // member opens and stands back, as one that applies the entry
         // from its log does. The other shards of its node may not have
@@ -2105,10 +2127,26 @@ impl<T> Shard<T> {
     /// [`ShardConfig::began`] would be from now on: `None` for a node that
     /// founded the cluster, which is an ordinary member. Nothing happens if
     /// the shard has begun.
-    pub fn founded(&mut self, began: Option<Began>) {
-        if std::mem::take(&mut self.held) {
-            self.config.began = began;
-            self.group.begin(began);
+    ///
+    /// With `named` the cluster began with the members the shard was
+    /// configured with ([`NodeConfig::members`]): they are those of the
+    /// group before its first entry. Without, the node does not know who
+    /// they were ([`Founding::unsure`](crate::founding::Founding::unsure)).
+    /// The shard then has no members, and takes them from the first change
+    /// in its log or from a snapshot, as on a node that joins; before that
+    /// it has not caught up.
+    pub fn founded(&mut self, began: Option<Began>, named: bool) {
+        if !std::mem::take(&mut self.held) {
+            return;
+        }
+        self.config.began = began;
+        self.group.begin(began);
+        if !named {
+            self.config.node.members = MemberTable::default();
+        } else if self.table.is_empty() && !self.config.node.members.is_empty() {
+            let members = self.config.node.members.clone();
+            self.group.set_first_members(&members.ids());
+            self.set_members(members);
         }
     }
 
@@ -3222,8 +3260,32 @@ impl<T> Shard<T> {
                 self.set_members(table);
                 self.stats.changes_applied += 1;
             }
-            // The entry changed nothing, on any member.
-            Err(_) => self.stats.changes_ignored += 1,
+            // The entry changed nothing. That is right only if it asks for
+            // what is there already, as the same change does that is in the
+            // log twice: every member finds the second one done. A leader
+            // of this code proposes no such change, since it waits until
+            // what its log held when it was elected is applied; the
+            // protocol would take one that did not wait. (A start does not
+            // apply an entry twice: it goes on behind the snapshot the
+            // store was loaded from, with the members as of there.)
+            //
+            // In any other case the members this node goes by are not those
+            // of the group: with the next changes it would count majorities
+            // that are none.
+            Err(_) => {
+                let entry = self.group.log().entry(index);
+                let names = entry.and_then(|entry| ConfChange::decode(&entry.data));
+                let same = names.is_some_and(|(change, _)| {
+                    MemberTable::decode(&change.context).is_some_and(|table| table == self.table)
+                });
+                if !same {
+                    return Err(Fatal::Unfit {
+                        index,
+                        epoch: self.table.epoch(),
+                    });
+                }
+                self.stats.changes_ignored += 1;
+            }
         }
         Ok(())
     }
@@ -3475,6 +3537,8 @@ pub struct Link {
     /// The mark the other node has said, once it has said anything of the
     /// founding: `Some(None)` if it has none.
     their_mark: Option<Option<Mark>>,
+    /// What the other node said last that it has on its disk.
+    their_stage: Option<Stage>,
     /// What this side said last of the founding: the version of it, and
     /// the other side's number in it.
     said: Option<(u64, u64)>,
@@ -3501,6 +3565,7 @@ impl Link {
             nonce: 0,
             their_nonce: 0,
             their_mark: None,
+            their_stage: None,
             said: None,
             accepted: 0,
         }
@@ -3539,6 +3604,7 @@ impl Link {
             return Err(self.fail(LinkError::Founding));
         }
         self.their_nonce = nonce;
+        self.their_stage = Some(says.record.stage.clone());
         let mark = Some(says.record.mark());
         if self.their_mark != mark {
             // It has dropped the members it was told before.
@@ -3686,10 +3752,10 @@ pub enum LinkNews {
         /// The place of the connection among those that were opened.
         order: u64,
     },
-    /// This node has no mark, and a node with this one counts it as a
-    /// member
+    /// This node has no mark, and a node that has written this down counts
+    /// it as a member
     /// ([`Founding::counted_by`](crate::founding::Founding::counted_by)).
-    CountedBy(Mark),
+    CountedBy(Stage),
     /// A node of another cluster counts this node as a member of that one,
     /// and is none of this node's own. This node has been a member there
     /// before it lost its disk, and must stop: the cluster it is of now
@@ -3817,8 +3883,8 @@ impl Links {
         let node = link.ours.node;
         let counted = MemberTable::decode(payload).is_some_and(|table| table.get(node).is_some());
         let Some(ours) = ours else {
-            if counted {
-                news.push(LinkNews::CountedBy(theirs));
+            if counted && let Some(stage) = &link.their_stage {
+                news.push(LinkNews::CountedBy(stage.clone()));
             }
             return Ok(true);
         };

@@ -607,10 +607,22 @@ fn a_node_that_joins_takes_the_mark_of_the_first_that_counts_it() {
     let mut joins = Founding::new(4, &[], Record::joining());
     joins.hear(1, 1, a.says()).unwrap();
     assert_eq!(joins.to_record(), None);
-    joins.counted_by(a.mark().unwrap());
-    joins.counted_by(Mark(7));
+    joins.counted_by(Stage::Joining);
+    assert_eq!(joins.to_record(), None);
+    joins.counted_by(a.record().stage.clone());
+    joins.counted_by(Record::unmarked().stage);
     assert_eq!(write(&mut joins), a.mark());
     assert!(!joins.founder() && joins.stranger(Mark(7)) && !joins.stranger(a.mark().unwrap()));
+    // It knows who the founders are, as they do, and can say so.
+    assert_eq!(joins.says().founders, ALL);
+    assert!(!joins.unsure());
+    let mut other = Founding::new(2, &[2, 4], Record::founder(2, &[2, 4], 44));
+    let error = other.hear(4, 1, joins.says()).unwrap_err();
+    let named = error.to_string();
+    assert!(
+        named.contains("[1, 2, 3]") && named.contains("[2, 4]"),
+        "{named}"
+    );
 }
 
 /// The nodes of a cluster that was begun before there were marks.
@@ -621,7 +633,46 @@ fn a_founder_that_meets_nodes_without_a_mark_is_no_founder() {
     let mut empty = start(2, 22);
     empty.hear(1, 1, old.says()).unwrap();
     assert_eq!(write(&mut empty), Some(Mark::NONE));
-    assert!(!empty.founder());
+    assert!(!empty.founder() && !empty.unsure());
+    assert_eq!(empty.says().founders, ALL);
+    // One that was started with others is told so.
+    let mut other = Founding::new(2, &[2, 4], Record::founder(2, &[2, 4], 44));
+    let error = other.hear(1, 1, old.says()).unwrap_err().to_string();
+    assert!(
+        error.contains("[1, 2, 3]") && error.contains("[2, 4]"),
+        "{error}"
+    );
+    assert_eq!(other.to_record(), None);
+}
+
+/// A node that joined a cluster without a mark cannot say who the founders
+/// are. What a node was started with that hears of the cluster from it
+/// counts for nothing, until another node can say; and it does not pass it
+/// on as if it knew.
+#[test]
+fn a_node_that_is_told_by_one_that_joined_is_not_sure_of_the_founders() {
+    let mut joined = Founding::new(4, &[], Record::joining());
+    joined.counted_by(Record::unmarked().stage);
+    assert_eq!(write(&mut joined), Some(Mark::NONE));
+    assert_eq!(joined.says().founders, []);
+    let old = Founding::new(1, &ALL, Record::unmarked());
+    for (list, right) in [(&ALL[..], true), (&[2, 4], false)] {
+        let mut empty = Founding::new(2, list, Record::founder(2, list, 22));
+        empty.hear(4, 1, joined.says()).unwrap();
+        let record = empty.to_record().unwrap();
+        assert_eq!(record.mark(), Some(Mark::NONE));
+        assert!(empty.unsure_next() && !empty.unsure());
+        empty.recorded();
+        assert!(empty.unsure() && !empty.founder());
+        assert_eq!(empty.says().founders, []);
+        assert_eq!(empty.hear(1, 1, old.says()).is_ok(), right, "{list:?}");
+        // Somebody who knows was there at the same moment.
+        let mut both = Founding::new(2, &ALL, Record::founder(2, &ALL, 22));
+        both.hear(4, 1, joined.says()).unwrap();
+        both.hear(1, 1, old.says()).unwrap();
+        assert_eq!(write(&mut both), Some(Mark::NONE));
+        assert!(!both.unsure());
+    }
 }
 
 /// Every record and everything a node says reads back as it was, and

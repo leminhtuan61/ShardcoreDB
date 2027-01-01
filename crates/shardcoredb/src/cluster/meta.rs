@@ -50,7 +50,12 @@
 //! **`peer` lines: the members the node began with.** They are the
 //! `--peers` of the first start of a node of a new cluster, and there are
 //! none for a node that joined a cluster later
-//! ([`ClusterState::Join`]). They are written once and never change. A
+//! ([`ClusterState::Join`]). They are written once and never change, with
+//! one exception: a node that came back empty, and was told of its cluster
+//! by one that cannot name the first nodes of it, strikes its list out,
+//! together with the members of today, in the write that says that it came
+//! back ([`NodeMeta::founded`]). Its list may not be that of the cluster,
+//! and it learns the members as a node that joins does. A
 //! shard that has no snapshot executes its log from the first entry, the
 //! changes of the members among them, and has to begin with the members
 //! the log began with ([`Roster::first`]); the members of today would make
@@ -80,7 +85,8 @@
 //! cluster ([`founding`](shardcoredb_replication::founding)): the stage,
 //! the number of the node and the mark of the cluster, both hexadecimal
 //! and 0 where there is none. The `founder` lines are the founders with
-//! the number of each.
+//! the number of each, which a node that joined has as well, from the one
+//! that told it of the cluster. There are none in a cluster without a mark.
 //!
 //! | Stage | The node |
 //! |---|---|
@@ -648,7 +654,11 @@ impl NodeMeta {
     /// Takes over what the founding has come to, to be written with the
     /// next [`write`](Self::write). A node that came back empty to a
     /// cluster that is founded has no shard that has caught up.
-    pub fn founded(&mut self, record: Record) {
+    ///
+    /// With `unsure` it does not know which nodes have founded the cluster
+    /// ([`Founding::unsure`]), and the members it was started with are
+    /// struck out.
+    pub fn founded(&mut self, record: Record, unsure: bool) {
         let was = self.founding.mark();
         self.founding = record;
         let back = was.is_none()
@@ -657,6 +667,10 @@ impl NodeMeta {
             && self.catching_up.is_none();
         if back {
             self.catching_up = CatchingUp::all(Began::Back, self.threads);
+        }
+        if unsure {
+            self.peers.clear();
+            self.members = MemberTable::default();
         }
     }
 
@@ -1342,7 +1356,7 @@ mod tests {
         assert!(!claim.first_start() && claim.meta() == &meta);
         drop(claim);
         let numbers = vec![(1, meta.founding.number), (2, 22), (3, 33)];
-        meta.founded(founded(numbers));
+        meta.founded(founded(numbers), false);
         meta.write(&settings.data_dir).unwrap();
         let error = settings.prepare(4, client(6379)).unwrap_err();
         assert!(matches!(error, Error::NotNew { .. }), "{error}");
@@ -1411,10 +1425,13 @@ mod tests {
             "founders 3\nfounder 1 {number:016x}\nfounder 2 0000000000000022\n\
              founder 3 0000000000000033\n"
         );
-        meta.founded(Record {
-            number,
-            stage: Stage::Prepared(numbers),
-        });
+        meta.founded(
+            Record {
+                number,
+                stage: Stage::Prepared(numbers),
+            },
+            false,
+        );
         let prepared = format!("founding prepared {number:016x} {none}\n{founders}");
         assert_eq!(lines(&meta), prepared);
         meta.write(&dir.0).unwrap();
@@ -1438,7 +1455,7 @@ mod tests {
 
         // A founder is a member like any other, whatever `--peers` says
         // from now on.
-        meta.founded(founded(given));
+        meta.founded(founded(given), false);
         let mark = meta.founding.mark().unwrap();
         let text = format!("founding founded {number:016x} {mark}\n{founders}");
         assert_eq!(lines(&meta), text);
@@ -1459,13 +1476,55 @@ mod tests {
         };
         let mut lost = founded(vec![(1, number), (2, 0x22), (3, 0x33)]);
         lost.number = 0x44;
-        meta.founded(lost);
+        meta.founded(lost, false);
         assert_eq!(meta.catching_up, CatchingUp::all(Began::Back, 4));
         assert!(lines(&meta).ends_with("founder 3 0000000000000033\ncatching-up back 0 1 2 3\n"));
         meta.write(&dir.0).unwrap();
         let claim = settings.prepare(4, client(6379)).unwrap();
         assert!(!claim.roster().founding(1).founder());
         assert_eq!(claim.roster().began(3), Some(Began::Back));
+
+        // It had the members it was started with. If it is not known that
+        // they are those of the cluster, it has none from now on, and has
+        // come back all the same.
+        assert_eq!(claim.roster().first, table_of(&meta.peers));
+        drop(claim);
+        let mut unsure = meta.clone();
+        unsure.founding = Record {
+            number: 0x44,
+            stage: Stage::Alone,
+        };
+        unsure.catching_up = None;
+        let told = Record {
+            number: 0x44,
+            stage: Record::unmarked().stage,
+        };
+        unsure.founded(told, true);
+        unsure.write(&dir.0).unwrap();
+        assert_eq!(NodeMeta::read(&dir.0).unwrap().unwrap().0, unsure);
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        let roster = claim.roster();
+        assert!(roster.first.is_empty() && roster.known.is_empty());
+        assert_eq!(roster.began(3), Some(Began::Back));
+        assert_eq!(roster.hints, settings.peers);
+        assert!(roster.founding(1).says().founders.is_empty());
+        drop(claim);
+
+        // One that joins has the founders from the node that told it.
+        let mut joins = unsure.clone();
+        joins.founding = Record::joining();
+        joins.catching_up = CatchingUp::all(Began::Join, 4);
+        let mut told = meta.founding.clone();
+        told.number = 0;
+        joins.founded(told, false);
+        assert!(lines(&joins).contains("\nfounders 3\nfounder 1 "));
+        assert_eq!(joins.catching_up, CatchingUp::all(Began::Join, 4));
+        joins.write(&dir.0).unwrap();
+        assert_eq!(NodeMeta::read(&dir.0).unwrap().unwrap().0, joins);
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(!claim.roster().founding(1).founder());
+        assert_eq!(claim.roster().founding(1).says().founders, [1, 2, 3]);
+        drop(claim);
 
         // What no node writes is a damaged file.
         let good = lines(&meta);

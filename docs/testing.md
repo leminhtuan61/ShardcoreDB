@@ -358,7 +358,7 @@ empties the disk of a member, which is then removed under its id while the machi
 back under a new id, or under the old one, where it is told that the id was removed and
 ends. In the preset `members-returns` the machine comes back at once under the id it
 had, before anything is removed, as a node that joins or, if the cluster began with it,
-as one of a new cluster. In the presets the members of the founding are members from
+as one of a new cluster. In the presets other than `members-peers` the members of the founding are members from
 the first moment; the founding itself has runs of its own ([below](#founding-a-cluster)),
 and is part of a third of the runs of the presets of faults above. It sends commands twice and to nodes that do not lead, and asks
 for changes that the members do not allow. A removed node ends by itself once all its
@@ -419,6 +419,7 @@ the replies the clients got are those of a single store.
 | `members-snapshot` | A learner is added behind a cut log and caught up with a snapshot; the leader or the learner goes down while it arrives, or the learner is removed |
 | `members-lost-disk` | A member loses its disk under crashes and cut links, is removed and replaced; in half of the runs the machine comes back at once under the id it had, to join or as one of a new cluster |
 | `members-returns` | The changes of `members-chaos` with its faults, in which every machine that loses its disk comes back at once under the id it had |
+| `members-peers` | The changes of `members-returns` in a cluster that was founded, or that was begun without a mark; more than half of the machines that lost their disks are started with a list of first nodes that is not the one the cluster began with. They stop when they are told the right one, and go by no list while nobody can name it |
 | `members-one` | A cluster that begins with one node grows to three and more under the faults of `members-chaos`, and its machines come back under the id they had; the first node comes back to join, since as one of a new cluster it would found another |
 | `members-two` | Down to two voters while one of them is cut off and the node that drove the removal goes down, and back to three |
 
@@ -500,7 +501,11 @@ that all go down after every single event of their founding, with and without po
 founder that loses its disk right after its first vote; two first nodes of a cluster whose
 members have changed, which both come back empty and reach each other first; and the only
 founder of a cluster that has grown, which stops when it meets the cluster, and serves one of
-its own as long as it does not.
+its own as long as it does not. And for the members that a node begins with when it comes back
+empty: a founder of a cluster whose members never changed, which catches up from the log
+alone; a node of a cluster that has changed all of its members, started with a wrong list and
+then cut off together with a node of that list, which elect nobody; and a node that first
+meets one that joined and cannot name the founders, with the right list and with a wrong one.
 
 ```sh
 SIM_SEEDS=0..1000 cargo test -p shardcoredb-replication --release -- --ignored --nocapture foundings_many

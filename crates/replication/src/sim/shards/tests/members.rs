@@ -674,6 +674,32 @@ fn returns(seed: u64) -> Run {
     (cluster, result)
 }
 
+/// As [`returns`], in a cluster that was founded, or was begun before
+/// there were marks: most machines that lost their disks are started with a
+/// list of first nodes that is not the one the cluster began with. A node
+/// of it that can name the founders stops such a machine, which is then
+/// removed; told by one that cannot, it joins again. No node ever goes by
+/// members that the cluster did not have.
+fn peers(seed: u64) -> Run {
+    let nodes = [3, 5, 4, 2][(seed / 2 % 4) as usize];
+    let duties = Duties {
+        interval: (300_000, 1_500_000),
+        at_once: true,
+        wrong_peers: true,
+        mistakes: false,
+        ..Duties::default()
+    };
+    let mut settings = lost_disk_settings(seed, nodes);
+    settings.node.transport = Transport::Stream;
+    settings.node.founding = true;
+    settings.node.unmarked = !seed.is_multiple_of(4);
+    let mut cluster = Cluster::new(seed, settings, duties);
+    let result = cluster
+        .changes(CHANGES)
+        .and_then(|down_at| cluster.rest(down_at));
+    (cluster, result)
+}
+
 /// Down to two voters and back. The third is removed while one of the
 /// two that stay is cut off, and the node that drove the removal goes
 /// down when the removal is committed: the cluster stops until it is
@@ -751,7 +777,7 @@ fn one(seed: u64) -> Run {
 
 type MemberPreset = (&'static str, fn(u64) -> Run);
 
-const MEMBER_PRESETS: [MemberPreset; 9] = [
+const MEMBER_PRESETS: [MemberPreset; 10] = [
     ("members-calm", calm),
     ("members-chaos", chaos_members),
     ("members-partial", partial),
@@ -759,6 +785,7 @@ const MEMBER_PRESETS: [MemberPreset; 9] = [
     ("members-snapshot", snapshot),
     ("members-lost-disk", lost_disk),
     ("members-returns", returns),
+    ("members-peers", peers),
     ("members-two", two),
     ("members-one", one),
 ];

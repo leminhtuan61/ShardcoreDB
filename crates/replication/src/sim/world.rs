@@ -262,6 +262,8 @@ struct Slot<N> {
     absent: bool,
     /// How the node is started on an empty disk; see [`Boot::join`].
     join: bool,
+    /// See [`Boot::peers`].
+    peers: Option<Vec<u64>>,
     /// How often the disk was emptied.
     wipes: u64,
 }
@@ -326,6 +328,7 @@ impl<N: Node> World<N> {
                     stalled_until: 0,
                     absent: node >= founders,
                     join: node >= founders,
+                    peers: None,
                     wipes: 0,
                 }
             })
@@ -661,6 +664,18 @@ impl<N: Node> World<N> {
         let slot = &mut self.slots[node];
         slot.absent = false;
         slot.join = join;
+        slot.peers = None;
+        self.restart(node)
+    }
+
+    /// As [`enlist`](Self::enlist) as one of the nodes the group began
+    /// with, with a wrong idea of who those are ([`Boot::peers`]).
+    pub fn enlist_among(&mut self, node: NodeId, peers: Vec<u64>) -> Result<(), Violation> {
+        trace!(self, "n{node} enlist among {peers:?}");
+        let slot = &mut self.slots[node];
+        slot.absent = false;
+        slot.join = false;
+        slot.peers = Some(peers);
         self.restart(node)
     }
 
@@ -856,6 +871,7 @@ impl<N: Node> World<N> {
             nodes: self.config.nodes + self.config.spares,
             founders: self.config.nodes,
             join: slot.join,
+            peers: slot.peers.as_deref(),
             emptied: slot.wipes > 0,
             life: slot.incarnation,
             seed,
