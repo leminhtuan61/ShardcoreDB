@@ -337,7 +337,7 @@ fn restarted(engine: &mut Engine, mut empty: Engine, now: u64) -> Engine {
 fn promised(config: Config, limits: Limits, policy: EvictionPolicy, seed: u64, seen: &mut Seen) {
     let (segments, segment_size) = (config.max_segments, config.segment_size);
     let empty = || {
-        let mut engine = engine_with(config.clone(), limits);
+        let mut engine = engine_with(config, limits);
         engine.set_eviction(policy);
         engine
     };
