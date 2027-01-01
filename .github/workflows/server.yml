@@ -47,7 +47,7 @@ jobs:
       - name: Unit and integration tests
         run: cargo test --package shardcoredb --package shardcoredb-spsc --locked
       - name: Integration tests (release build)
-        run: cargo test --package shardcoredb --locked --release --test server --test multicore --test snapshot --test backpressure --test memory_limit
+        run: cargo test --package shardcoredb --locked --release --test server --test multicore --test snapshot --test backpressure --test turns --test memory_limit
         env:
           # More random pipelines per server configuration than the default.
           SHARDCOREDB_ORDERING_SEEDS: "100"

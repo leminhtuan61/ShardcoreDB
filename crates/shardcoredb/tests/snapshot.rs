@@ -1039,6 +1039,77 @@ fn a_disk_that_stands_still_holds_back_no_reply_of_other_threads() {
     a_disk_that_stands_still(3);
 }
 
+/// Connections that have sent many times what one of them may have handled
+/// at once are stopped for that again and again, and in front of a write
+/// while the disk stands still. When it moves, all of them go on where they
+/// stopped, for whichever of the two reasons that was.
+#[test]
+fn a_disk_that_stands_still_stops_long_pipelines_where_they_are() {
+    const CLIENTS: usize = 6;
+    const ROUNDS: usize = 5_000;
+    // Every key is written once, and together they are several times what
+    // may wait for the disk.
+    const KEYS: usize = CLIENTS * ROUNDS;
+    const VALUE: usize = 1_500;
+    for threads in [1, 3] {
+        let context = format!("{threads} threads");
+        let dir = TempDir::new("turns");
+        let Some(server) = start(threads, &dir) else {
+            return;
+        };
+        let mut client = Client::new(&server);
+        fill(&mut client, KEYS, "before", VALUE);
+        let fifos = fifos_in_place_of_the_files(&dir, threads);
+        assert_eq!(
+            client.command(&[b"BGSAVE"]),
+            Reply::Simple("Background saving started".to_owned())
+        );
+        let value = vec![b'.'; VALUE];
+        thread::scope(|scope| {
+            for id in 0..CLIENTS {
+                let mut stream = server.connect();
+                stream.set_read_timeout(Some(6 * IO_TIMEOUT)).unwrap();
+                stream.set_write_timeout(Some(6 * IO_TIMEOUT)).unwrap();
+                let mut writer = stream.try_clone().unwrap();
+                let (value, context) = (&value, &context);
+                let mut requests = Vec::new();
+                let mut replies = Vec::new();
+                for round in 0..ROUNDS {
+                    let old = format!("key:{}", round * CLIENTS + id);
+                    let counter = format!("counter:{id}");
+                    requests.extend(request(&[b"EXISTS", old.as_bytes()]));
+                    requests.extend(request(&[b"SET", old.as_bytes(), value]));
+                    requests.extend(b"PING\r\nPING\r\n");
+                    requests.extend(request(&[b"INCR", counter.as_bytes()]));
+                    replies.extend(b":1\r\n+OK\r\n+PONG\r\n+PONG\r\n");
+                    replies.extend(format!(":{}\r\n", round + 1).into_bytes());
+                }
+                scope.spawn(move || {
+                    writer.write_all(&requests).unwrap();
+                    writer.shutdown(std::net::Shutdown::Write).unwrap();
+                });
+                scope.spawn(move || {
+                    let mut got = Vec::new();
+                    stream.read_to_end(&mut got).unwrap();
+                    assert!(got == replies, "{context}: client {id}");
+                });
+            }
+            let deadline = Instant::now() + 3 * IO_TIMEOUT;
+            while client.info("persistence", "snapshot_write_holds") == "0" {
+                assert!(Instant::now() < deadline, "{context}: no write has to wait");
+                thread::sleep(Duration::from_millis(2));
+            }
+            // The rest of their input arrives while they are stopped.
+            thread::sleep(Duration::from_millis(200));
+            for fifo in fifos {
+                let mut file = fs::File::open(fifo).unwrap();
+                assert!(file.read(&mut [0; 4096]).unwrap() > 0, "{context}");
+            }
+        });
+        fails_and_works_again(&mut client);
+    }
+}
+
 /// With large values the walk alone has more waiting for the disk than
 /// writes may: one segment of the index is enough. Nobody has to wait for
 /// that but the writes; reads of all shards go on, from connections on all
