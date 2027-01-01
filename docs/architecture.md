@@ -206,6 +206,23 @@ at: a thread without traffic sleeps. A round reads one byte per connection. The 
 system calls, at most 32 per millisecond, and none is made for a connection that receives
 all the time. `lost_socket_wakeups` in `INFO` counts what was found.
 
+### The end of a connection
+
+A connection ends when the client has sent all it wanted to send and has its replies, when
+it breaks the protocol, when its replies exceed the hard limit, when it is lost, or when the
+server stops. In each of these cases the server first ends the connection with `shutdown`
+and then closes the socket. Closing alone would not do: it ends a connection only when
+nobody else has the socket, and a request of io_uring has it until the kernel frees the
+request. What was sent before is delivered before the end. A client that had sent something
+which the server did not read gets a reset, as with a close.
+
+Some kernels put a file away only when the thread returns from its wait, and can forget to
+return for it ([which ones](limitations.md#current-limitations-of-the-code-on-main)). So
+after a connection or an operation on a file (of a snapshot or a log) has ended, the thread
+returns from its wait once within 50 to 100 ms, by the same timer that the looks above use.
+There is one such timer at most, however many connections come and go, and none when
+nothing was closed.
+
 ### Turns of connections
 
 A thread serves its connections in turns, one of each per iteration of the loop, and sends
