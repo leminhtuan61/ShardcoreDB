@@ -5,6 +5,7 @@ use super::CollectionStore;
 use super::table::Limits;
 use super::tests::{
     Contents, Held, SMALL, TINY, all, elements, engine as engine_with, members, more_runs, pop,
+    sorted,
 };
 use crate::engine::{Config, Engine};
 use crate::evict_tests::idle::comes_to_rest;
@@ -12,7 +13,8 @@ use crate::snapshot;
 use crate::snapshot_tests::Rng;
 use crate::{
     CollectionError, Demand, End, EvictionPolicy, HashMapStore, ListStore, Room, SetExpiry,
-    SetOptions, SetOutcome, SetStore, ShardStore, SnapshotProgress, StoreError,
+    SetOptions, SetOutcome, SetStore, ShardStore, SnapshotProgress, SortedAddRule, SortedSetStore,
+    StoreError,
 };
 
 const POLICIES: [EvictionPolicy; 2] = [EvictionPolicy::AllKeysClock, EvictionPolicy::VolatileClock];
@@ -111,6 +113,11 @@ fn assert_holds(engine: &mut Engine, expected: &Contents, now: u64, context: &st
                     "{context}"
                 );
             }
+            Held::SortedSet(expected) => assert_eq!(
+                sorted(engine, key, (0, usize::MAX), false, now).as_ref(),
+                Ok(expected),
+                "{context}"
+            ),
             Held::List(expected) => {
                 assert_eq!(
                     elements(engine, key, now).as_ref(),
@@ -130,6 +137,7 @@ struct Seen {
     split: usize,
     split_sets: usize,
     split_lists: usize,
+    split_sorted_sets: usize,
     large: usize,
     snapshots: usize,
 }
@@ -228,6 +236,34 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
                         assert_eq!(answer, expected, "{context}");
                     }
                     seen.split_lists += usize::from(engine.split_hash_id(&list, now).is_some());
+                }
+            }
+            14 if rng.one_in(3) => {
+                let set = format!("sorted:{}", rng.below(3)).into_bytes();
+                let names: Vec<Vec<u8>> = (0..1 + rng.below(30))
+                    .map(|_| format!("m{}", rng.below(400)).into_bytes())
+                    .collect();
+                let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+                if rng.one_in(3) {
+                    let expected = model.sorted_remove(&set, &names, now);
+                    assert_eq!(engine.sorted_remove(&set, &names, now), expected);
+                } else {
+                    let pairs: Vec<(&[u8], f64)> = (names.iter())
+                        .map(|name| (*name, rng.below(300) as f64 / 8.0))
+                        .collect();
+                    let rule = SortedAddRule::default();
+                    let (answer, _) = write(&mut engine, now, |engine| {
+                        engine.sorted_add(&set, &pairs, rule, now)
+                    });
+                    follow(&mut engine, &mut model, now, &mut evicted, &context);
+                    if answer == Err(StoreError::OutOfMemory.into()) {
+                        seen.refused += 1;
+                    } else {
+                        let expected = model.sorted_add(&set, &pairs, rule, now);
+                        assert_eq!(answer, expected, "{context}");
+                    }
+                    seen.split_sorted_sets +=
+                        usize::from(engine.split_hash_id(&set, now).is_some());
                 }
             }
             14 if rng.one_in(2) => {

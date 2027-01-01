@@ -456,6 +456,155 @@ fn lists_are_shared_by_all_threads_and_survive_a_restart() {
     check(&mut Client::new(&server), "after a restart");
 }
 
+/// The same with sorted sets: what a range returns is in order, whatever
+/// scores have changed.
+#[test]
+fn sorted_sets_are_shared_by_all_threads_and_survive_a_restart() {
+    if replicated() {
+        return;
+    }
+    const KEYS: usize = 12;
+    let dir = TempDir::new("sorted-sets");
+    let path = dir.path().to_str().unwrap().to_owned();
+    let start = |threads: &str| {
+        let limit = [
+            "--max-memory",
+            "100000000",
+            "--max-memory-policy",
+            "allkeys-clock",
+        ];
+        Server::start(&[&["--threads", threads, "--snapshot-dir", &path], &limit[..]].concat())
+    };
+    let Some(server) = start("4") else {
+        return;
+    };
+    /// The members in order with their scores, which count quarters.
+    fn ordered(set: &BTreeMap<Vec<u8>, i64>) -> Vec<(i64, &Vec<u8>)> {
+        let mut all: Vec<_> = set.iter().map(|(member, score)| (*score, member)).collect();
+        all.sort_unstable();
+        all
+    }
+    let text = |quarters: i64| (quarters as f64 / 4.0).to_string().into_bytes();
+    let with_scores = |entries: &[(i64, &Vec<u8>)]| {
+        let pairs = entries.iter();
+        let pairs = pairs.flat_map(|(score, member)| [member.to_vec(), text(*score)]);
+        Reply::Array(pairs.map(Reply::Bulk).collect())
+    };
+    let mut clients: Vec<Client> = (0..8).map(|_| Client::new(&server)).collect();
+    let mut rng = Rng::new(0x5057);
+    let mut model: Vec<BTreeMap<Vec<u8>, i64>> = vec![BTreeMap::new(); KEYS];
+    for round in 0..500 {
+        let client = &mut clients[round % 8];
+        if round % 100 == 50 {
+            client.wait_for_save();
+            assert!(matches!(client.say("BGSAVE"), Reply::Simple(_)));
+        }
+        let mut requests = Vec::new();
+        let mut expected = Vec::new();
+        for _ in 0..rng.between(1, 20) {
+            let at = rng.below(KEYS);
+            let key = format!("sorted:{at}").into_bytes();
+            let set = &mut model[at];
+            // A few keys stay small.
+            let members = if at < 4 { 20 } else { 900 };
+            let member = |rng: &mut Rng| match rng.below(members) {
+                long if long % 90 == 7 => vec![b'm'; 1_000 + long],
+                other => format!("member:{other}").into_bytes(),
+            };
+            let score = |rng: &mut Rng| rng.below(2_000) as i64 - 1_000;
+            match rng.below(10) {
+                0..4 => {
+                    let mut args = vec![b"ZADD".to_vec(), key.clone(), b"CH".to_vec()];
+                    let mut changed = 0;
+                    for _ in 0..rng.between(1, if at < 4 { 3 } else { 60 }) {
+                        let (member, score) = (member(&mut rng), score(&mut rng));
+                        args.extend([text(score), member.clone()]);
+                        changed += i64::from(set.insert(member, score) != Some(score));
+                    }
+                    let args: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+                    requests.extend(request(&args));
+                    expected.push(Reply::Integer(changed));
+                }
+                4 => {
+                    let (member, by) = (member(&mut rng), score(&mut rng));
+                    requests.extend(request(&[b"ZINCRBY", &key, &text(by), &member]));
+                    let score = set.entry(member).or_default();
+                    *score += by;
+                    expected.push(Reply::Bulk(text(*score)));
+                }
+                5 | 6 => {
+                    let names: Vec<_> = (0..rng.between(1, 40)).map(|_| member(&mut rng)).collect();
+                    let mut args: Vec<&[u8]> = vec![b"ZREM", &key];
+                    args.extend(names.iter().map(Vec::as_slice));
+                    requests.extend(request(&args));
+                    let removed = names.iter().filter(|name| set.remove(*name).is_some());
+                    expected.push(Reply::Integer(removed.count() as i64));
+                }
+                7 => {
+                    let member = member(&mut rng);
+                    requests.extend(request(&[b"ZRANK", &key, &member]));
+                    let rank = ordered(set).iter().position(|(_, one)| **one == member);
+                    expected.push(rank.map_or(Reply::Null, |rank| Reply::Integer(rank as i64)));
+                }
+                8 => {
+                    let (low, high) = (score(&mut rng), score(&mut rng));
+                    let ends = [text(low), text(high)];
+                    requests.extend(request(&[
+                        b"ZRANGE",
+                        &key,
+                        &ends[0],
+                        &ends[1],
+                        b"BYSCORE",
+                        b"WITHSCORES",
+                    ]));
+                    let mut found = ordered(set);
+                    found.retain(|(score, _)| (low..=high).contains(score));
+                    expected.push(with_scores(&found));
+                }
+                _ => {
+                    let (from, to) = (rng.below(set.len() + 2), rng.below(set.len() + 2));
+                    let range = [from, to].map(|index| index.to_string().into_bytes());
+                    requests.extend(request(&[
+                        b"ZRANGE",
+                        &key,
+                        &range[0],
+                        &range[1],
+                        b"WITHSCORES",
+                        b"REV",
+                    ]));
+                    let all = ordered(set).into_iter().rev();
+                    let found: Vec<_> = all.take(to + 1).skip(from).collect();
+                    expected.push(with_scores(&found));
+                }
+            }
+        }
+        client.stream.write_all(&requests).unwrap();
+        for (at, expected) in expected.into_iter().enumerate() {
+            assert_eq!(client.reply(), expected, "round {round}, command {at}");
+        }
+    }
+    let check = |client: &mut Client, context: &str| {
+        for (at, set) in model.iter().enumerate() {
+            let read = client.say(&format!("ZRANGE sorted:{at} 0 -1 WITHSCORES"));
+            assert_eq!(read, with_scores(&ordered(set)), "{context}: sorted:{at}");
+            let name = if set.is_empty() { "none" } else { "zset" };
+            let of = client.say(&format!("TYPE sorted:{at}"));
+            assert_eq!(of, Reply::Simple(name.to_owned()));
+        }
+        let live = model.iter().filter(|set| !set.is_empty()).count();
+        let size = client.say("DBSIZE");
+        assert_eq!(size, Reply::Integer(live as i64), "{context}");
+    };
+    let mut client = clients.swap_remove(0);
+    check(&mut client, "at the end");
+    client.wait_for_save();
+    assert_eq!(client.say("SAVE"), Reply::Simple("OK".to_owned()));
+    drop((client, clients));
+    assert!(server.stop(libc::SIGTERM).success());
+    let server = start("3").unwrap();
+    check(&mut Client::new(&server), "after a restart");
+}
+
 /// A key that every thread has a copy of (see `hotkeys.rs`) and that then
 /// becomes a hash: no connection reads the string any more.
 #[test]
@@ -1034,6 +1183,13 @@ fn a_replicated_server_refuses_collections() {
         "LRANGE key 0 -1",
         "LLEN key",
         "LINDEX key 0",
+        "ZADD new 1 m",
+        "ZINCRBY new 1 m",
+        "ZREM key m",
+        "ZSCORE key m",
+        "ZRANK key m",
+        "ZCARD key",
+        "ZRANGE key 0 -1",
     ] {
         let name = command.split(' ').next().unwrap().to_lowercase();
         assert_eq!(

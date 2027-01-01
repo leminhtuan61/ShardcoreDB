@@ -109,11 +109,18 @@ enum What {
     Hash,
     Sets,
     List,
+    SortedSet,
     Mixed,
 }
 
 /// One type each.
-const ALL: [What; 4] = [What::Strings, What::Hash, What::Sets, What::List];
+const ALL: [What; 5] = [
+    What::Strings,
+    What::Hash,
+    What::Sets,
+    What::List,
+    What::SortedSet,
+];
 
 /// How long its values and members are, in bytes: from and below.
 #[derive(Clone, Copy, Debug)]
@@ -159,10 +166,17 @@ impl Load {
             true => End::Front,
             false => End::Back,
         };
+        let score = self.rng.below(1_000) as f64 / 4.0;
         write(engine, |engine| match what {
             What::Strings => Ok(engine.set(&name, &value, options, 0).map(|_| 0)?),
             What::Hash => engine.hash_set(b"h", &[(&name, &value)], false, 0),
             What::List => engine.list_push(b"l", end, &[&value], 0),
+            What::SortedSet => {
+                let member = [&name[..], &value].concat();
+                let rule = SortedAddRule::default();
+                let added = engine.sorted_add(b"z", &[(&member, score)], rule, 0);
+                added.map(|added| added.added)
+            }
             _ => engine.set_add(&set, &[&[&name[..], &value].concat()], 0),
         })
     }
@@ -178,6 +192,7 @@ impl Load {
         let _ = engine.list_pop(b"l", end, 1, 0, &mut |_| {});
         if self.rng.one_in(200) {
             engine.del(b"s1", 0);
+            engine.del(b"z", 0);
         }
     }
 
@@ -301,7 +316,13 @@ fn a_full_shard_loads_its_own_snapshot() {
 #[test]
 #[cfg_attr(miri, ignore = "the same code as for a full shard")]
 fn a_shard_that_is_almost_full_loads_its_own_snapshot() {
-    for what in [What::Strings, What::Hash, What::List, What::Mixed] {
+    for what in [
+        What::Strings,
+        What::Hash,
+        What::List,
+        What::SortedSet,
+        What::Mixed,
+    ] {
         for sizes in [SPREAD, NEAR_MAX, BOTH] {
             for percent in [70, 80, 90, 95, 98] {
                 for max_segments in [8, 32] {
