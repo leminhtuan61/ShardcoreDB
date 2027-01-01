@@ -7,7 +7,7 @@
 //! - counters: `INCR`, `DECR`, `INCRBY`, `DECRBY`;
 //! - expiry: `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT` (with
 //!   `NX`/`XX`/`GT`/`LT`), `TTL`, `PTTL`, `PERSIST`;
-//! - hashes and sets, and `TYPE`: in the module `collections`;
+//! - hashes, sets and lists, and `TYPE`: in the module `collections`;
 //! - `PING`, and minimal `HELLO`, `COMMAND` and `CLIENT SETINFO`/`SETNAME` so
 //!   that clients can complete their connection handshake.
 //!
@@ -92,7 +92,7 @@ pub(crate) enum Command {
     Hello,
     Introspect,
     Client,
-    /// A command on a hash or a set, or `TYPE`.
+    /// A command on a collection, or `TYPE`.
     Collection(CollectionCommand),
 }
 

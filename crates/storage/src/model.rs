@@ -1,12 +1,12 @@
 //! [`HashMapStore`]: the reference implementation of [`ShardStore`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::ControlFlow;
 
 use crate::{
-    CollectionError, CollectionStore, Element, HashSize, KeyExpiry, KeyType, SetCondition,
-    SetExpiry, SetOptions, SetOutcome, SetSize, SetStore, ShardStore, StoreError, Sweep, WrongType,
-    check_lengths, is_expired,
+    CollectionError, CollectionStore, Element, End, HashSize, KeyExpiry, KeyType, ListSize,
+    ListStore, SetCondition, SetExpiry, SetOptions, SetOutcome, SetSize, SetStore, ShardStore,
+    StoreError, Sweep, WrongType, check_lengths, is_expired,
 };
 
 /// A [`ShardStore`] backed by a standard `HashMap`.
@@ -23,19 +23,21 @@ pub struct HashMapStore {
 
 type Fields = BTreeMap<Box<[u8]>, Box<[u8]>>;
 type Members = BTreeSet<Box<[u8]>>;
+type Elements = VecDeque<Box<[u8]>>;
 
 #[derive(Debug)]
 enum Value {
     String(Box<[u8]>),
     Hash(Fields),
     Set(Members),
+    List(Elements),
 }
 
 impl Value {
     fn string(&self) -> Option<&[u8]> {
         match self {
             Self::String(value) => Some(value),
-            Self::Hash(_) | Self::Set(_) => None,
+            Self::Hash(_) | Self::Set(_) | Self::List(_) => None,
         }
     }
 }
@@ -104,6 +106,16 @@ impl HashMapStore {
         }
     }
 
+    /// The list `key` holds, `None` if the key is missing or expired.
+    fn list(&mut self, key: &[u8], now_ms: u64) -> Result<Option<&mut Elements>, WrongType> {
+        self.purge_if_expired(key, now_ms);
+        match self.map.get_mut(key).map(|entry| &mut entry.value) {
+            None => Ok(None),
+            Some(Value::List(elements)) => Ok(Some(elements)),
+            Some(_) => Err(WrongType),
+        }
+    }
+
     /// Lazy expiry: drops `key` if it is expired at `now_ms`.
     fn purge_if_expired(&mut self, key: &[u8], now_ms: u64) {
         if self.map.get(key).is_some_and(|e| e.is_expired(now_ms)) {
@@ -143,6 +155,9 @@ impl HashMapStore {
                     ),
                     Value::Set(members) => {
                         Held::Set(members.iter().map(|member| member.to_vec()).collect())
+                    }
+                    Value::List(elements) => {
+                        Held::List(elements.iter().map(|element| element.to_vec()).collect())
                     }
                 };
                 (key.to_vec(), (value, entry.deadline_ms))
@@ -267,6 +282,7 @@ impl CollectionStore for HashMapStore {
             Value::String(_) => KeyType::String,
             Value::Hash(_) => KeyType::Hash,
             Value::Set(_) => KeyType::Set,
+            Value::List(_) => KeyType::List,
         })
     }
 
@@ -360,6 +376,90 @@ impl CollectionStore for HashMapStore {
     ) -> Result<(), WrongType> {
         for (field, value) in self.hash(key, now_ms)?.into_iter().flatten() {
             if visit(Element::new(field), Element::new(value)).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ListStore for HashMapStore {
+    fn list_push(
+        &mut self,
+        key: &[u8],
+        end: End,
+        elements: &[&[u8]],
+        now_ms: u64,
+    ) -> Result<usize, CollectionError> {
+        check_lengths(key, &[])?;
+        for element in elements {
+            check_lengths(&[], element)?;
+        }
+        if self.list(key, now_ms)?.is_none() && !elements.is_empty() {
+            let entry = Entry {
+                value: Value::List(Elements::new()),
+                deadline_ms: None,
+            };
+            self.map.insert(key.into(), entry);
+        }
+        let Some(list) = self.list(key, now_ms)? else {
+            return Ok(0);
+        };
+        for &element in elements {
+            match end {
+                End::Front => list.push_front(element.into()),
+                End::Back => list.push_back(element.into()),
+            }
+        }
+        Ok(list.len())
+    }
+
+    fn list_pop(
+        &mut self,
+        key: &[u8],
+        end: End,
+        count: usize,
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>),
+    ) -> Result<usize, WrongType> {
+        let Some(list) = self.list(key, now_ms)? else {
+            return Ok(0);
+        };
+        let count = count.min(list.len());
+        for _ in 0..count {
+            let element = match end {
+                End::Front => list.pop_front(),
+                End::Back => list.pop_back(),
+            };
+            visit(Element::new(&element.expect("there are `count`")));
+        }
+        if list.is_empty() {
+            self.map.remove(key);
+        }
+        Ok(count)
+    }
+
+    fn list_size(&mut self, key: &[u8], now_ms: u64) -> Result<ListSize, WrongType> {
+        let Some(list) = self.list(key, now_ms)? else {
+            return Ok(ListSize::default());
+        };
+        Ok(ListSize {
+            elements: list.len(),
+            bytes: list.iter().map(|element| element.len()).sum(),
+        })
+    }
+
+    fn list_range(
+        &mut self,
+        key: &[u8],
+        from: usize,
+        count: usize,
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>) -> ControlFlow<()>,
+    ) -> Result<(), WrongType> {
+        let elements = self.list(key, now_ms)?.into_iter().flatten();
+        for element in elements.skip(from).take(count) {
+            if visit(Element::new(element)).is_break() {
                 break;
             }
         }
