@@ -91,7 +91,8 @@ fn a_list_changes_its_form_at_the_limits() {
 /// the ends.
 #[test]
 fn chunks_are_bounded_and_full() {
-    let n = if cfg!(miri) { 200 } else { 20_000 };
+    // Enough for some chunks between the two at the ends.
+    let (n, bytes) = if cfg!(miri) { (70, 1_700) } else { (20_000, 0) };
     let limit = Limits::default().chunk_bytes;
     // Of equal length, of lengths up to a fifth of a chunk, and of any.
     for (lengths, most_unused) in [
@@ -102,11 +103,16 @@ fn chunks_are_bounded_and_full() {
         (0..2_000, 7),
     ] {
         for end in ENDS {
+            if cfg!(miri) && (end == End::Front) != (lengths.start == 0) {
+                continue;
+            }
             let mut rng = Rng(lengths.end);
             let mut engine = Engine::new();
-            for _ in 0..n {
+            let (mut pushed, mut sum) = (0, 0);
+            while pushed < n || sum < bytes {
                 let len = lengths.start + rng.below(lengths.end - lengths.start);
                 push(&mut engine, b"l", end, &vec![b'e'; len as usize]);
+                (pushed, sum) = (pushed + 1, sum + len + 1);
             }
             engine.check_invariants();
             let mut chunks = shape(&mut engine, b"l");
@@ -114,6 +120,7 @@ fn chunks_are_bounded_and_full() {
                 chunks.reverse();
             }
             let (_, inner) = chunks.split_last().unwrap();
+            assert!(inner.len() > 1);
             let (mut all, mut used) = (0, 0);
             for &(len, elements) in inner {
                 // (A tag and two bytes of length, for the longest.)
@@ -123,8 +130,12 @@ fn chunks_are_bounded_and_full() {
                 all += len;
                 used += elements;
             }
+            // On average, which a few chunks say nothing about.
             let unused = 100 * (all - used) / all;
-            assert!(unused <= most_unused, "{lengths:?}: {unused} % unused");
+            assert!(
+                cfg!(miri) || unused <= most_unused,
+                "{lengths:?}: {unused} % unused"
+            );
             // Two that follow each other would not fit into one.
             assert!(inner.windows(2).all(|two| two[0].1 + two[1].1 > limit / 2));
         }
@@ -261,13 +272,17 @@ fn many_elements_at_once() {
 #[test]
 fn a_refused_push_changes_nothing_and_a_pop_needs_no_memory() {
     let config = Config {
-        max_segments: 8,
+        max_segments: if cfg!(miri) { 5 } else { 8 },
         ..TINY
     };
     let value = [b'v'; 40];
-    let too_many = vec![&value[..]; 900];
-    for before in [0usize, 5, 60] {
+    let too_many = vec![&value[..]; if cfg!(miri) { 450 } else { 900 }];
+    // Many elements, few, and none.
+    for before in [60usize, 5, 0] {
         for end in ENDS {
+            if cfg!(miri) && (before == 0 || (before == 5) != (end == End::Front)) {
+                continue;
+            }
             let mut engine = engine_with(config, SMALL);
             let mut model = HashMapStore::new();
             for i in 0..before {
@@ -276,7 +291,7 @@ fn a_refused_push_changes_nothing_and_a_pop_needs_no_memory() {
             }
             engine.clean_to_quiescence(1_000, 0);
             let live = engine.log_stats().live_bytes;
-            for _ in 0..3 {
+            for _ in 0..if cfg!(miri) { 1 } else { 3 } {
                 let answer = write(&mut engine, 0, |engine| {
                     engine.list_push(b"l", end, &too_many, 0)
                 });
@@ -287,11 +302,11 @@ fn a_refused_push_changes_nothing_and_a_pop_needs_no_memory() {
             engine.clean_to_quiescence(1_000, 0);
             assert_eq!(engine.log_stats().live_bytes, live);
             // Less than that still fits.
-            let some = &too_many[..100];
+            let some = &too_many[..if cfg!(miri) { 40 } else { 100 }];
             let answer = write(&mut engine, 0, |engine| {
                 engine.list_push(b"l", end, some, 0)
             });
-            assert_eq!(answer, Ok(before + 100));
+            assert_eq!(answer, Ok(before + some.len()));
             model.list_push(b"l", end, some, 0).unwrap();
 
             let mut next = 0u32;
@@ -307,7 +322,9 @@ fn a_refused_push_changes_nothing_and_a_pop_needs_no_memory() {
                 let (end, count) = (ENDS[rng.below(2) as usize], 1 + rng.below(3) as usize);
                 let popped = pop(&mut engine, b"l", end, count, 0);
                 assert_eq!(popped, pop(&mut model, b"l", end, count, 0));
-                engine.check_invariants();
+                if !cfg!(miri) || rng.below(10) == 0 {
+                    engine.check_invariants();
+                }
             }
             assert_eq!(model.list_size(b"l", 0).unwrap().elements, 0);
         }
