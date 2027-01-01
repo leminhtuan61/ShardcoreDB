@@ -11,8 +11,8 @@ use crate::engine::{Config, Engine};
 use crate::snapshot::{self, Entry, Record};
 use crate::snapshot_tests::Rng;
 use crate::{
-    CollectionError, Demand, EvictionPolicy, Room, SetExpiry, SetOptions, SetStore, ShardStore,
-    SnapshotProgress, StoreError,
+    CollectionError, Demand, End, EvictionPolicy, ListStore, Room, SetExpiry, SetOptions, SetStore,
+    ShardStore, SnapshotProgress, StoreError,
 };
 
 /// One command of a transaction.
@@ -27,6 +27,10 @@ enum Write {
     /// Fields and the lengths of their values; with `true`, only new ones.
     Hash(Vec<u8>, Vec<(Vec<u8>, usize)>, bool),
     Members(Vec<u8>, Vec<Vec<u8>>),
+    /// Elements are added to a list, all at one end.
+    Push(Vec<u8>, End, Vec<Vec<u8>>),
+    /// So many are taken off.
+    Pop(Vec<u8>, End, usize),
     /// Fields or members are removed.
     Less(Vec<u8>, Vec<Vec<u8>>),
     Remove(Vec<u8>),
@@ -40,6 +44,8 @@ impl Write {
             | Write::Expiry(key, _)
             | Write::Hash(key, ..)
             | Write::Members(key, _)
+            | Write::Push(key, ..)
+            | Write::Pop(key, ..)
             | Write::Less(key, _)
             | Write::Remove(key) => vec![key],
         }
@@ -65,6 +71,7 @@ fn need_of(engine: &Engine, writes: &[Write], now: u64) -> usize {
     let mut commands: HashMap<&[u8], usize> = HashMap::new();
     let mut hashes: HashMap<&[u8], Pairs<'_>> = HashMap::new();
     let mut sets: HashMap<&[u8], Vec<&[u8]>> = HashMap::new();
+    let mut lists: HashMap<&[u8], (End, Vec<&[u8]>)> = HashMap::new();
     for write in writes {
         for key in write.keys() {
             *commands.entry(key).or_default() += 1;
@@ -98,7 +105,12 @@ fn need_of(engine: &Engine, writes: &[Write], now: u64) -> usize {
                 let members = members.iter().map(|member| &member[..]);
                 sets.entry(key).or_default().extend(members);
             }
-            Write::Less(..) | Write::Remove(_) => {}
+            Write::Push(key, end, elements) => {
+                let elements = elements.iter().map(|element| &element[..]);
+                let list = lists.entry(key).or_insert((*end, Vec::new()));
+                list.1.extend(elements);
+            }
+            Write::Pop(..) | Write::Less(..) | Write::Remove(_) => {}
         }
     }
     for (key, pairs) in &hashes {
@@ -111,6 +123,12 @@ fn need_of(engine: &Engine, writes: &[Write], now: u64) -> usize {
         need += match commands[key] {
             1 => engine.set_add_need(key, members, now),
             _ => engine.set_changes_need(key, members, now),
+        };
+    }
+    for (key, (end, elements)) in &lists {
+        need += match commands[key] {
+            1 => engine.list_push_need(key, *end, elements, now),
+            _ => engine.list_changes_need(key, elements, now),
         };
     }
     need
@@ -196,6 +214,17 @@ fn carry_out(engine: &mut Engine, write: &Write, now: u64) -> Result<(), Collect
             let members: Vec<&[u8]> = members.iter().map(|member| &member[..]).collect();
             run(engine, now, |engine| engine.set_add(key, &members, now)).map(|_| ())
         }
+        Write::Push(key, end, elements) => {
+            let elements: Vec<&[u8]> = elements.iter().map(|element| &element[..]).collect();
+            run(engine, now, |engine| {
+                engine.list_push(key, *end, &elements, now)
+            })
+            .map(|_| ())
+        }
+        Write::Pop(key, end, count) => {
+            let _ = engine.list_pop(key, *end, *count, now, &mut |_| {});
+            Ok(())
+        }
         Write::Less(key, entries) => {
             let entries: Vec<&[u8]> = entries.iter().map(|entry| &entry[..]).collect();
             // One of the two is of the wrong type.
@@ -267,8 +296,26 @@ impl Shard {
             .collect()
     }
 
+    fn end(&mut self) -> End {
+        [End::Front, End::Back][self.rng.below(2) as usize]
+    }
+
+    fn elements(&mut self) -> Vec<Vec<u8>> {
+        // More short ones than a chunk holds, or a few of any length.
+        let (count, short) = match self.rng.below(4) {
+            0 => (1 + self.rng.below(60), true),
+            _ => (1 + self.rng.below(6), false),
+        };
+        (0..count)
+            .map(|_| match short {
+                true => vec![b'e'; self.rng.below(20) as usize],
+                false => vec![b'e'; self.len()],
+            })
+            .collect()
+    }
+
     fn write(&mut self) -> Write {
-        match self.rng.below(18) {
+        match self.rng.below(24) {
             0..3 => {
                 let (key, len) = (self.string(), self.len());
                 Write::Set(key, len, self.expiry())
@@ -276,7 +323,10 @@ impl Shard {
             3 => {
                 let expiry = [SetExpiry::Never, SetExpiry::At(1 << 41)][self.rng.below(2) as usize];
                 let key = match self.rng.below(4) {
-                    0 => self.collection("hash"),
+                    0 => {
+                        let kind = ["hash", "set", "list"][self.rng.below(3) as usize];
+                        self.collection(kind)
+                    }
                     _ => self.string(),
                 };
                 Write::Expiry(key, expiry)
@@ -305,6 +355,11 @@ impl Shard {
                 let fields = fields.collect();
                 Write::Less(self.collection(kind), fields)
             }
+            17..21 => Write::Push(self.collection("list"), self.end(), self.elements()),
+            21..23 => {
+                let count = [1, 1, 3, 40][self.rng.below(4) as usize];
+                Write::Pop(self.collection("list"), self.end(), count)
+            }
             _ => Write::Remove(self.string()),
         }
     }
@@ -316,6 +371,7 @@ struct Seen {
     refused: usize,
     evicted: u64,
     hashes: usize,
+    pushes: usize,
     /// Accepted by a shard that loading has brought above its limit.
     above: usize,
 }
@@ -365,7 +421,7 @@ fn promised(config: Config, limits: Limits, policy: EvictionPolicy, seed: u64, s
             let _ = carry_out(&mut shard.engine, &write, shard.now);
         }
         while shard.engine.log_lasting_bytes() * 100 > all * share {
-            let kind = ["hash", "set", "string"][shard.rng.below(3) as usize];
+            let kind = ["hash", "set", "list", "string"][shard.rng.below(4) as usize];
             let mut key = match kind {
                 "string" => shard.string(),
                 kind => shard.collection(kind),
@@ -407,12 +463,16 @@ fn promised(config: Config, limits: Limits, policy: EvictionPolicy, seed: u64, s
         if shard.rng.one_in(3) {
             // The same collection once more.
             let again = writes.iter().find_map(|write| match write {
-                Write::Hash(key, ..) => Some(key.clone()),
+                Write::Hash(key, ..) | Write::Push(key, ..) => Some(key.clone()),
                 _ => None,
             });
-            if let Some(key) = again {
-                let pairs = shard.pairs();
-                writes.push(Write::Hash(key, pairs, false));
+            match again {
+                Some(key) if key.starts_with(b"list") => {
+                    let (end, elements) = (shard.end(), shard.elements());
+                    writes.push(Write::Push(key, end, elements));
+                }
+                Some(key) => writes.push(Write::Hash(key, shard.pairs(), false)),
+                None => {}
             }
         }
         let (engine, now) = (&mut shard.engine, shard.now);
@@ -442,6 +502,7 @@ fn promised(config: Config, limits: Limits, policy: EvictionPolicy, seed: u64, s
                     write
                 );
                 seen.hashes += usize::from(matches!(write, Write::Hash(..)));
+                seen.pushes += usize::from(matches!(write, Write::Push(..)));
             }
         } else {
             seen.refused += 1;
@@ -480,7 +541,10 @@ fn writes_whose_need_is_free_are_carried_out() {
         }
         println!("{policy:?}: {seen:?}");
         if !cfg!(miri) {
-            assert!(seen.accepted > 4_000 && seen.hashes > 4_000, "{seen:?}");
+            assert!(
+                seen.accepted > 4_000 && seen.hashes.min(seen.pushes) > 2_000,
+                "{seen:?}"
+            );
             assert!(seen.refused > 1_000, "{seen:?}");
             assert!(seen.above > 20, "{seen:?}");
             let evicts = policy != EvictionPolicy::NoEviction;
