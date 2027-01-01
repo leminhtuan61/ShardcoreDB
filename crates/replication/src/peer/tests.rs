@@ -1065,3 +1065,39 @@ proptest! {
         prop_assert_eq!(out, expected);
     }
 }
+
+#[test]
+fn frames_that_hold_entries_are_told_from_those_that_do_not() {
+    use raft::eraftpb::{Entry, MessageType};
+
+    let message = |kind: MessageType, entries: usize| {
+        let mut message = Message {
+            to: 2,
+            from: 1,
+            term: 3,
+            entries: vec![Entry::default(); entries],
+            ..Default::default()
+        };
+        message.set_msg_type(kind);
+        let mut payload = Vec::new();
+        message.encode(&mut payload).unwrap();
+        let mut frame = Vec::new();
+        encode_frame(&mut frame, FrameKind::Message, 0, &payload).unwrap();
+        frame
+    };
+    let heartbeat = message(MessageType::MsgHeartbeat, 0);
+    let commit = message(MessageType::MsgAppend, 0);
+    let entries = message(MessageType::MsgAppend, 2);
+    // The payload of another kind of frame is not a message, whatever it
+    // looks like.
+    let mut piece = Vec::new();
+    let payload = &entries[FRAME_HEADER_LEN..entries.len() - CHECKSUM_LEN];
+    encode_frame(&mut piece, FrameKind::SnapshotChunk, 0, payload).unwrap();
+
+    assert!(!holds_entries(&[]));
+    assert!(!holds_entries(&[heartbeat.clone(), commit, piece].concat()));
+    assert!(holds_entries(&entries));
+    assert!(holds_entries(
+        &[&heartbeat[..], &entries, &heartbeat].concat()
+    ));
+}

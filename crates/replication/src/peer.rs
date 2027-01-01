@@ -110,6 +110,8 @@
 //! }
 //! ```
 
+use raft::eraftpb::Message;
+use raft::protocompat::PbMessage;
 use xxhash_rust::xxh3::xxh3_64;
 
 /// The version of the protocol this code speaks.
@@ -565,6 +567,20 @@ pub fn encode_frame(
     let writer = FrameWriter::begin(out, kind, group);
     out.extend_from_slice(payload);
     writer.finish(out)
+}
+
+/// `true` if one of the frames in `bytes`, which are whole frames one
+/// after another, is a message with entries of a log.
+pub fn holds_entries(mut bytes: &[u8]) -> bool {
+    while let Ok(Some((frame, len))) = Frame::decode(bytes) {
+        let entries = frame.kind == FrameKind::Message
+            && Message::decode(frame.payload).is_ok_and(|message| !message.entries.is_empty());
+        if entries {
+            return true;
+        }
+        bytes = &bytes[len..];
+    }
+    false
 }
 
 /// Writes a frame whose payload is produced straight into the output, so

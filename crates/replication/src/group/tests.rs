@@ -10,6 +10,7 @@ use crate::log::KIND_CONF;
 use crate::wal::{Identity, LogState, Replay, SegmentHeader, SnapshotMark, Stop};
 
 mod members;
+mod under_way;
 
 /// One member, its disk, and the shard it applies entries to.
 pub(crate) struct Node {

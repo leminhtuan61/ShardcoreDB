@@ -1285,6 +1285,110 @@ fn frames_go_out_on_the_newest_connection_to_their_node() {
     assert!(links.is_empty());
 }
 
+/// A limit that a few writes reach.
+fn low_limit(config: &mut ShardConfig) {
+    config.max_under_way_bytes = 300;
+}
+
+/// How a follower loses what is on its way to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// The connection is closed, and there is another one later.
+    Closed,
+    /// The other one is there before this one is closed.
+    Replaced,
+    /// The follower is killed and started again.
+    Killed,
+}
+
+/// What was sent and not acknowledged is not under way any more when its
+/// connection is lost, and when another one replaces it. A follower to
+/// which as much was under way as may be is sent it again at once, and not
+/// when the leader takes it for lost.
+#[test]
+fn a_connection_that_is_lost_or_replaced_gives_back_what_was_under_way() {
+    for lost in [Lost::Closed, Lost::Replaced, Lost::Killed] {
+        let mut cluster = Cluster::with(1, low_limit);
+        let leader = cluster.serving(0);
+        let follower = leader % 3 + 1;
+        cluster.cut.push(follower);
+        for ticket in 0..20 {
+            cluster.write(leader, ticket);
+        }
+        let host = cluster.host(leader);
+        let under_way = host.shard(0).group.under_way(follower);
+        assert!((300..600).contains(&under_way), "{under_way} bytes");
+        if lost == Lost::Replaced {
+            let mut theirs = Vec::new();
+            hello(follower).encode(&mut theirs);
+            host.node.links_mut(0).open(20, None);
+            host.node.received(0, 20, &theirs).unwrap();
+        } else {
+            host.shard(0).peer_lost(follower);
+        }
+        assert_eq!(host.shard(0).group.under_way(follower), 0);
+
+        host.node.links_mut(0).close(20);
+        cluster.cut.clear();
+        if lost == Lost::Killed {
+            let file = cluster.host(follower).files[0].clone();
+            let files = vec![(None, vec![file])];
+            cluster.replace(Host::open_with(follower, files, low_limit));
+        }
+        for _ in 0..3 {
+            cluster.tick();
+        }
+        let stored = cluster.host(leader).stores[0].clone();
+        assert_eq!(stored.len(), 20);
+        assert_eq!(cluster.host(follower).stores[0], stored, "{lost:?}");
+    }
+}
+
+/// A member that loads a snapshot drops the entries behind it. They are
+/// sent one message at a time until it holds the snapshot, so no more than
+/// that is lost, and the member has the rest as soon as it has loaded it.
+#[test]
+fn entries_that_arrive_while_a_snapshot_is_loaded_are_sent_again_at_once() {
+    fn tune(config: &mut ShardConfig) {
+        small_with_some_kept(config);
+        low_limit(config);
+        // The log is cut once in this test.
+        config.snapshot_bytes = 4000;
+    }
+    let mut cluster = Cluster::with(1, tune);
+    let (leader, behind, _) = cluster.roles();
+    cluster.cut.push(behind);
+    for ticket in 0..30 {
+        cluster.write(leader, ticket);
+    }
+    cluster.host(behind).hold_loads = true;
+    cluster.host(leader).shard(0).peer_lost(behind);
+    cluster.cut.clear();
+    for _ in 0..30 {
+        cluster.tick();
+    }
+    assert_eq!(cluster.host(leader).shard(0).stats().snapshots_sent, 1);
+    assert!(cluster.host(behind).shard(0).loading_whole());
+
+    // More than the limit, and less than what has the log cut again.
+    for ticket in 30..36 {
+        cluster.write(leader, ticket);
+        cluster.tick();
+    }
+    let host = cluster.host(leader);
+    assert_eq!(host.shard(0).stats().snapshots_sent, 1);
+    assert_eq!(host.shard(0).group.under_way(behind), 0);
+
+    cluster.host(behind).load_snapshot(0);
+    for _ in 0..3 {
+        cluster.tick();
+    }
+    let stored = cluster.host(leader).stores[0].clone();
+    assert_eq!(stored.len(), 36);
+    assert_eq!(cluster.host(behind).stores[0], stored);
+    assert_eq!(cluster.host(leader).shard(0).stats().snapshots_sent, 1);
+}
+
 #[test]
 fn frames_that_are_not_messages_of_the_shard_are_counted() {
     let (mut shard, start) = Shard::<u32>::open(settings(1, 2, 1), None, &[], &silent()).unwrap();

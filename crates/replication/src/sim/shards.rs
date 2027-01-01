@@ -139,6 +139,7 @@ use crate::commit::ClientError;
 use crate::entry::{Entry, OpKind};
 use crate::founding::{Founding, Mark, Record};
 use crate::group::{Began, Committed, ConfChange, Group, Message, Role, silent};
+use crate::log::ENTRY_OVERHEAD;
 use crate::members::{Follow, Member, MemberChange, MemberRole, MemberTable, Standing};
 use crate::node::{NodeConfig, NodeReport};
 use crate::peer::{Frame, FrameKind};
@@ -378,6 +379,7 @@ fn settings(
         shard_layout: 0x5eed,
         snapshot_format: 1,
         max_message_bytes: config.max_message_bytes,
+        max_under_way_bytes: config.max_under_way_bytes,
         admit_leading: config.admit_early,
         snapshot_bytes: config.snapshot_bytes,
         keep_bytes: config.keep_bytes,
@@ -667,6 +669,9 @@ pub struct ShardNodeConfig {
     /// See [`ShardConfig::max_message_bytes`]. Small, so that catching a
     /// follower up takes several messages.
     pub max_message_bytes: u64,
+    /// See [`ShardConfig::max_under_way_bytes`]. Small, so that a follower
+    /// that is behind gets to it.
+    pub max_under_way_bytes: u64,
     /// See [`ShardConfig::admit_leading`].
     pub admit_early: bool,
     /// How frames travel.
@@ -748,6 +753,7 @@ impl Default for ShardNodeConfig {
             shard_election_ticks: 25,
             heartbeat_ticks: 1,
             max_message_bytes: 512,
+            max_under_way_bytes: 1024,
             admit_early: false,
             transport: Transport::Datagram,
             snapshot_bytes: 1 << 30,
@@ -1018,6 +1024,11 @@ pub struct Counters {
     pub late_feeds: u64,
     /// Times the thread of a shard was kept from running.
     pub stalls: u64,
+    /// Times what a shard counted as under way to another member was
+    /// compared with what it had sent, and was not nothing,
+    pub compared: u64,
+    /// and times it was at the limit.
+    pub full: u64,
     /// Of those, the times the shard held requests all the while that
     /// were handed in late and had not seen a [`Shard::finish`].
     pub stalls_over_late: u64,
@@ -1045,6 +1056,8 @@ impl Counters {
         self.knocks += other.knocks;
         self.late_feeds += other.late_feeds;
         self.stalls += other.stalls;
+        self.compared += other.compared;
+        self.full += other.full;
         self.stalls_over_late += other.stalls_over_late;
         self.ticks_made_up += other.ticks_made_up;
         self.ticks_dropped += other.ticks_dropped;
@@ -1110,10 +1123,23 @@ struct Away {
     inputs: Vec<Input<Packet>>,
 }
 
+/// The entries a leader has sent to one member in a term.
+#[derive(Debug, Default)]
+struct Sent {
+    term: u64,
+    /// How much each counts for, by its index, behind the last one that was
+    /// acknowledged.
+    sizes: BTreeMap<u64, u64>,
+    /// The first and the last entry of the last message.
+    last: (u64, u64),
+}
+
 #[derive(Debug)]
 struct Local {
     /// The segment of the log that is written to.
     segment: u64,
+    /// The entries this member has sent to each other one.
+    under_way: BTreeMap<u64, Sent>,
     /// With [`Fault::KeepTornTail`]: how far behind the shard's offsets
     /// the node writes.
     shift: u64,
@@ -1467,6 +1493,81 @@ impl ShardNode {
         &self.votes
     }
 
+    /// Notes the entries among the frames that leave, and compares what the
+    /// shard counts as under way to every other member with them: the
+    /// entries that were really sent behind the last one acknowledged, up
+    /// to the last one sent. The last message may take the count past the
+    /// limit, and no other.
+    fn check_under_way(&mut self, shard: u32, frames: &[(u64, Vec<u8>)]) {
+        let group = self.shards.shard(shard).group();
+        let term = group.term();
+        let under_way = &mut self.local[shard as usize].under_way;
+        for (to, frames) in frames {
+            let mut rest = &frames[..];
+            while let Ok(Some((frame, len))) = Frame::decode(rest) {
+                rest = &rest[len..];
+                let message = (frame.kind == FrameKind::Message)
+                    .then(|| Message::decode(frame.payload).ok())
+                    .flatten()
+                    .filter(|message| !message.entries.is_empty());
+                let Some(message) = message else {
+                    continue;
+                };
+                let sent = under_way.entry(*to).or_default();
+                if sent.term != message.term {
+                    *sent = Sent {
+                        term: message.term,
+                        ..Sent::default()
+                    };
+                }
+                sent.last = (
+                    message.index + 1,
+                    message.index + message.entries.len() as u64,
+                );
+                for entry in &message.entries {
+                    let size = entry.data.len() as u64 + ENTRY_OVERHEAD;
+                    sent.sizes.insert(entry.index, size);
+                }
+            }
+        }
+        if group.role() != Role::Leader {
+            return;
+        }
+        for (to, sent) in under_way.iter_mut().filter(|(_, sent)| sent.term == term) {
+            let Some(matched) = group.matched(*to) else {
+                continue;
+            };
+            sent.sizes = sent.sizes.split_off(&(matched + 1));
+            let counted = group.under_way(*to);
+            if counted == 0 {
+                continue;
+            }
+            // What was dropped from the log counts for nothing.
+            let from = matched.max(group.log().base().index) + 1;
+            let size = |range: std::ops::RangeInclusive<u64>| {
+                let sizes = sent.sizes.iter();
+                let within = sizes.filter(|(index, _)| range.contains(index));
+                within.map(|(_, size)| size).sum::<u64>()
+            };
+            let (first, last) = sent.last;
+            assert_eq!(
+                counted,
+                size(from..=last),
+                "node {}, shard {shard}: what is under way to member {to}, which acknowledged \
+                 {matched} and was sent {last}",
+                self.id
+            );
+            let before = counted - size(first.max(from)..=last);
+            assert!(
+                before < self.config.max_under_way_bytes,
+                "node {}, shard {shard}: member {to} was sent entries with {before} bytes under way",
+                self.id
+            );
+            self.counters.compared += 1;
+            self.counters.full += u64::from(counted >= self.config.max_under_way_bytes);
+        }
+    }
+
     /// Notes the votes among the frames that leave.
     fn note_votes(&mut self, shard: u32, frames: &[(u64, Vec<u8>)]) {
         for (_, frames) in frames {
@@ -1648,6 +1749,7 @@ impl ShardNode {
 
         let mut local = Local {
             segment: start.segment,
+            under_way: BTreeMap::new(),
             shift,
             removed: BTreeSet::new(),
             store: KvStore::new(),
@@ -2066,6 +2168,7 @@ impl ShardNode {
                 out.sync(self.tokens.token(Done::Recorded { shard }), &file);
             }
             self.note_votes(shard, &todo.frames);
+            self.check_under_way(shard, &todo.frames);
             if self.config.transport == Transport::Stream {
                 self.shards.route(shard, &mut todo);
                 // The connections to nodes that were removed are gone;

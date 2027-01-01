@@ -232,7 +232,8 @@ impl Cluster {
     /// members; then the last reads and the history of the clients.
     pub(super) fn rest(&mut self, down_at: [u64; 4]) -> Result<MemberTally, Violation> {
         let before = counters(&self.world);
-        self.world.quiesce(10 * SECOND)?;
+        let unsaid = unsaid(self.world.node_config());
+        self.world.quiesce(10 * SECOND + 2 * unsaid)?;
         self.operator.heal(&mut self.world, PATIENCE)?;
         let mut left = 30 * SECOND;
         loop {
@@ -637,7 +638,7 @@ fn joins_long(seed: u64) -> Run {
                 (0..node.shards).all(|shard| up.snapshot_members_of(shard).is_some())
             })
         };
-        if !cluster.until(20 * SECOND, taken)? {
+        if !cluster.until(20 * SECOND + unsaid(&node), taken)? {
             return Err(not_converged(format!(
                 "node {learner} has members and a shard without a snapshot"
             )));

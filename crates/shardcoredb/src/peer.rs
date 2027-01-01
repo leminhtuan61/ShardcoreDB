@@ -123,7 +123,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::time::Duration;
 
 use io_uring::{cqueue, opcode, squeue, types};
-use shardcoredb_replication::peer::{HELLO_LEN, Mismatch};
+use shardcoredb_replication::peer::{HELLO_LEN, Mismatch, holds_entries};
 use shardcoredb_replication::shard::{LinkError, Links, Shard};
 use socket2::{Domain, Protocol, SockAddr, Socket, TcpKeepalive, Type};
 
@@ -403,6 +403,8 @@ pub enum Event {
         node: Option<u64>,
         /// The number of frames.
         frames: u64,
+        /// One of them held entries of the log.
+        entries: bool,
     },
 }
 
@@ -823,6 +825,7 @@ impl Peers {
                     connection,
                     node: conn.node.or(conn.dialled),
                     frames,
+                    entries: holds_entries(&bytes),
                 });
                 continue;
             }

@@ -248,6 +248,17 @@ of the code on `main`, then those of a [replicated cluster](#replication).
 - If the kernel cannot allocate io_uring queues of the preferred size, the server starts with
   smaller ones and prints a warning. This changes batching, so use `--exact-queue-size` for
   measurements.
+- **Most kernels can lose the wake-up of a receive**, and the input then waits for about
+  100 ms until the server finds it by itself
+  ([how](architecture.md#input-that-the-kernel-does-not-announce)). It takes a client that
+  sends 128 or more small segments while the thread is busy or waits for a processor, and
+  the last of them within a fraction of a microsecond. `lost_socket_wakeups` in `INFO`
+  counts it. The fault is in `io_uring/poll.c`, and commit 937d38dcacd6 of Linux, "io_uring/poll:
+  avoid retry wakeup loss when dropping ownership", repairs it. According to the sources of
+  these versions, 6.0.11 to 6.0.19 have the fault, and so do 6.1 before 6.1.191, 6.6 before
+  6.6.161, 6.12 before 6.12.115, 6.18 before 6.18.60, 7.0, 7.1, 7.2 before 7.2.14 and 7.3;
+  7.3.1 and 7.4-rc1 have the repair. It was seen to happen on 6.4.0, 6.4.16 and 7.0.0. A
+  distribution can have repaired a kernel without changing its version.
 - At most 256 threads. The rings between the threads grow with the square of their number
   (see [Number of threads](configuration.md#number-of-threads)), and more threads than
   cores share cores.
@@ -300,6 +311,28 @@ account, with what was run, is in
 - **Disk.** Every shard reserves its log file in steps of `--raft-snapshot-bytes`: 64 MiB
   per thread with the default, from the first start. A node whose disk is full stops.
   A data directory is locked with `flock`, which a network file system may not honour.
+- **Clients that send large values without pause can cost the leader its place.** When a
+  shard cuts its log behind a snapshot, it copies into the new log file, in one iteration
+  of its thread, everything that was written while the snapshot was made. The thread
+  answers nobody meanwhile and sends no heartbeat. Measured with three nodes of two
+  threads on one machine that was busy with other work (load averages of 11 to 24), with
+  connections that each send `SET` commands of 16 KiB to the leader and do not wait for
+  the answers before they send more, for 15 seconds: with 8 and with 64 such connections
+  the leader cut its logs 1 to 32 times, 20 to 130 MiB at a time, and its longest
+  iteration took 0.4 to 1.8 seconds with 8 connections and 1.2 to 5.7 seconds with 64.
+  Followers ask for an election after one to two seconds without a heartbeat: there was
+  one in 4 of 6 runs with 64 connections, in 1 of 6 with 8, and in 1 of 11 with a single
+  one, where the logs were not cut and the machine was slow. The cluster goes on with the
+  new leader and [what it guarantees](replication.md#guarantees) holds, but clients of the
+  old one get errors, and a write in between can wait for seconds. A larger
+  `--raft-snapshot-bytes` makes the cuts fewer, not shorter: with 268435456 (256 MiB)
+  there were 1 to 5 in such a run, of up to 300 MiB, the longest iteration took 0.5 to 1.4
+  seconds with 8 connections and 3.0 to 5.5 seconds with 64, and there was an election in
+  all 3 runs with 64. A cut is small if little is written while the snapshot is made, so
+  clients that wait for their answers before they send more keep it small.
+- **A value of more than about 2 MiB can still overflow the connection to a slow node.**
+  What was dropped is sent again. Until the node has taken it, `MEMBER PROMOTE` and
+  `MEMBER REMOVE` can be refused because it does not count as caught up; ask again.
 - **No authentication or encryption between nodes.**
 - **What the tests cover.** Every test ran on one arm64 machine, in one container, with
   the nodes as processes that reach each other over loopback: the server's own tests of

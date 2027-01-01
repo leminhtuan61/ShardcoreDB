@@ -120,6 +120,37 @@ pub fn wait_for_termination_signal() -> i32 {
     }
 }
 
+/// `true` if a receive from the socket would not have to wait: there is
+/// input, or its end, or an error. Takes nothing out of the socket.
+pub fn has_input(socket: RawFd) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: the buffer is one byte long, as the kernel is told.
+    let result = unsafe {
+        libc::recv(
+            socket,
+            (&raw mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    result >= 0
+        || !matches!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::EAGAIN | libc::EINTR)
+        )
+}
+
+/// `true` if a connection waits to be accepted from the listening socket.
+pub fn has_connection(listener: RawFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd: listener,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one initialised entry, as the kernel is told.
+    unsafe { libc::poll(&mut poll, 1, 0) == 1 }
+}
+
 /// Makes the memory of freed log segments go back to the operating system.
 ///
 /// The storage engine frees a segment of its log (1 MiB) as soon as the last
@@ -145,5 +176,46 @@ pub fn return_freed_pages_to_os() {
     #[cfg(target_env = "gnu")]
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, MMAP_THRESHOLD);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    /// What was sent to a socket of this machine is there at once, or soon.
+    fn soon(condition: impl Fn() -> bool) -> bool {
+        (0..1000).any(|_| {
+            condition() || {
+                std::thread::sleep(Duration::from_millis(5));
+                false
+            }
+        })
+    }
+
+    #[test]
+    fn a_look_at_a_socket_finds_input_and_its_end_and_takes_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(!has_connection(listener.as_raw_fd()));
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert!(soon(|| has_connection(listener.as_raw_fd())));
+        let (mut server, _) = listener.accept().unwrap();
+        assert!(!has_connection(listener.as_raw_fd()));
+
+        let socket = server.as_raw_fd();
+        assert!(!has_input(socket));
+        client.write_all(b"ab").unwrap();
+        assert!(soon(|| has_input(socket)));
+        assert!(has_input(socket));
+        let mut read = [0; 2];
+        server.read_exact(&mut read).unwrap();
+        assert_eq!(&read, b"ab");
+        assert!(!has_input(socket));
+        drop(client);
+        assert!(soon(|| has_input(socket)));
+        assert!(has_input(socket), "the end stays");
     }
 }
