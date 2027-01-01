@@ -285,6 +285,25 @@ account, with what was run, is in
 - **Disk.** Every shard reserves its log file in steps of `--raft-snapshot-bytes`: 64 MiB
   per thread with the default, from the first start. A node whose disk is full stops.
   A data directory is locked with `flock`, which a network file system may not honour.
+- **Clients that send large values without pause can cost the leader its place.** When a
+  shard cuts its log behind a snapshot, it copies into the new log file, in one iteration
+  of its thread, everything that was written while the snapshot was made. The thread
+  answers nobody meanwhile and sends no heartbeat. Measured with three nodes of two
+  threads on one machine that was busy with other work (load averages of 11 to 24), with
+  connections that each send `SET` commands of 16 KiB to the leader and do not wait for
+  the answers before they send more, for 15 seconds: with 8 and with 64 such connections
+  the leader cut its logs 1 to 32 times, 20 to 130 MiB at a time, and its longest
+  iteration took 0.4 to 1.8 seconds with 8 connections and 1.2 to 5.7 seconds with 64.
+  Followers ask for an election after one to two seconds without a heartbeat: there was
+  one in 4 of 6 runs with 64 connections, in 1 of 6 with 8, and in 1 of 11 with a single
+  one, where the logs were not cut and the machine was slow. The cluster goes on with the
+  new leader and [what it guarantees](replication.md#guarantees) holds, but clients of the
+  old one get errors, and a write in between can wait for seconds. A larger
+  `--raft-snapshot-bytes` makes the cuts fewer, not shorter: with 268435456 (256 MiB)
+  there were 1 to 5 in such a run, of up to 300 MiB, the longest iteration took 0.5 to 1.4
+  seconds with 8 connections and 3.0 to 5.5 seconds with 64, and there was an election in
+  all 3 runs with 64. A cut is small if little is written while the snapshot is made, so
+  clients that wait for their answers before they send more keep it small.
 - **No authentication or encryption between nodes.**
 - **What the tests cover.** Every test ran on one arm64 machine, in one container, with
   the nodes as processes that reach each other over loopback: the server's own tests of
