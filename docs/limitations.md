@@ -88,10 +88,19 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   busy with clients, so under load a snapshot takes longer than on an idle server.
 - A burst of writes that changes keys faster than the disk takes the snapshot makes the
   snapshot hold copies of those keys in memory, up to a 32nd of the store (at least 8 MiB
-  per thread). Beyond that the thread waits for the disk and serves nothing from its shard
-  or its connections while it waits. `INFO` counts the copies and the waits. (The thread
-  of a replicated shard never waits there: it stops executing its log until the disk has
-  caught up, and serves everything else.)
+  per thread). Beyond that clients' writes wait until the disk has caught up, on all
+  threads, and for as long as it takes if the disk hangs; reads go on. With large values in
+  a small store (1,000 bytes and up to 256 MiB per thread, 4,000 bytes and up to 1 GiB) what
+  the snapshot writes on its own is over the limit already, so that writes can wait for the
+  disk although they copied little or nothing. The limit is looked at before a command.
+  Twice the limit can still be reached in two ways: by one command that changes megabytes
+  of keys (an `MSET` or `DEL` of thousands of them), and by many writes
+  that were already on their way from other threads. Then the thread waits for the disk,
+  serves nothing from its shard or its connections while it waits, and sends the replies to
+  what it has executed just before only afterwards. `INFO` counts the copies, the writes held
+  back and these waits.
+  (The thread of a replicated shard never waits there: it stops executing its log until the
+  disk has caught up, and serves everything else.)
 - `DBSIZE` can count expired keys that have not been removed yet.
 - While a write to a [hot key](configuration.md#hot-keys) is in progress (not yet answered),
   a read on one thread can already return the new value while a read on another thread
