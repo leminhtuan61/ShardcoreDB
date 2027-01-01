@@ -3600,9 +3600,11 @@ impl Link {
         let Some((nonce, echo, says)) = read() else {
             return Err(self.fail(LinkError::Founding));
         };
-        if nonce == 0 || (self.their_nonce != 0 && self.their_nonce != nonce) {
+        if nonce == 0 {
             return Err(self.fail(LinkError::Founding));
         }
+        // Another one than before asks again ([`Links::forget`]): what this
+        // side says is said once more, with the new number.
         self.their_nonce = nonce;
         self.their_stage = Some(says.record.stage.clone());
         let mark = Some(says.record.mark());
@@ -3843,14 +3845,41 @@ impl Links {
     }
 
     /// Forgets the connection at a place of the list.
+    ///
+    /// If it was the newest with its node, an older one may stay: of two
+    /// connections that two nodes make to each other at the same time, one
+    /// is closed, and that may be the one that was opened later. Nothing
+    /// said on an older one counts for the founding, since the node behind
+    /// it may have been started again since. So the one that stays takes
+    /// the place of a new one: what was heard on it is forgotten, and the
+    /// node is asked again, with a new number. What answers that number was
+    /// said after the other connection was gone.
     fn forget(&mut self, at: usize) {
-        let (_, link) = self.links.remove(at);
-        if let Some(theirs) = link.theirs {
-            self.news.push(LinkNews::Lost {
-                from: theirs.node,
-                order: link.order,
-            });
+        let (_, gone) = self.links.remove(at);
+        let Some(theirs) = gone.theirs else {
+            return;
+        };
+        let from = theirs.node;
+        let order = gone.order;
+        self.news.push(LinkNews::Lost { from, order });
+        for at in 0..self.links.len() {
+            let link = &self.links[at].1;
+            if link.theirs.is_some_and(|theirs| theirs.node == from) && link.order < order {
+                let order = link.order;
+                self.news.push(LinkNews::Lost { from, order });
+                let (order, nonce) = self.place();
+                let link = &mut self.links[at].1;
+                (link.order, link.nonce, link.said) = (order, nonce, None);
+            }
         }
+    }
+
+    /// The place of a connection among those that were opened, and the
+    /// number that tells it from all others.
+    fn place(&mut self) -> (u64, u64) {
+        self.opened += 1;
+        let drawn = xxh3_64_with_seed(&self.opened.to_le_bytes(), self.seed);
+        (self.opened, drawn.max(1))
     }
 
     /// A frame of a node that has not the mark of this one, or that says
@@ -3909,11 +3938,8 @@ impl Links {
     /// connection with the same number is closed first.
     pub fn open(&mut self, connection: u64, expected: Option<u64>) {
         self.close(connection);
-        self.opened += 1;
         let mut link = Link::new(self.ours, expected);
-        link.order = self.opened;
-        let drawn = xxh3_64_with_seed(&self.opened.to_le_bytes(), self.seed);
-        link.nonce = drawn.max(1);
+        (link.order, link.nonce) = self.place();
         self.links.push((connection, link));
     }
 

@@ -68,7 +68,8 @@
 //! one of these nodes would have to take the older number for the newer.
 //! It cannot, because it hears a number only in answer to something it
 //! asked itself on the same connection, and goes by the newest connection
-//! only: `order` in [`Founding::hear`].
+//! only: `order` in [`Founding::hear`]. An older connection that stays when
+//! the newest is closed is asked anew, and is the newest from then on.
 //!
 //! Step 4 lets a node that has gone on to the second list come back to the
 //! first. That is needed, or the nodes of the first would wait for it for

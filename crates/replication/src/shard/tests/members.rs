@@ -1613,8 +1613,7 @@ fn what_does_not_read_as_a_word_of_the_founding_ends_the_connection() {
         vec![[&said[..], &[0]].concat()],
         vec![b"short".to_vec()],
         vec![begins(0)],
-        // Another process than the one that spoke first.
-        vec![begins(7), begins(8)],
+        vec![begins(7), begins(0)],
     ];
     for frames in cases {
         let (mut shard, mut links) = linked(began());
@@ -1627,6 +1626,68 @@ fn what_does_not_read_as_a_word_of_the_founding_ends_the_connection() {
         let received = links.received(1, &bytes, &mut shard);
         assert_eq!(received, Err(LinkError::Founding), "{frames:?}");
         assert!(links.is_empty());
+    }
+}
+
+/// Takes what the connections of a node have shown to its founding.
+fn learn(founding: &mut Founding, news: Vec<LinkNews>) {
+    for news in news {
+        match news {
+            LinkNews::Says { from, order, says } => founding.hear(from, order, says).unwrap(),
+            LinkNews::Lost { from, order } => founding.lost(from, order),
+            _ => unreachable!("{news:?}"),
+        }
+    }
+}
+
+/// Two nodes that connect to each other at the same time keep one of the
+/// two connections: the one on which the handshake is accepted last, which
+/// may be the one that was opened first. What is said on it counts all the
+/// same, whichever node closes the other first.
+#[test]
+fn the_connection_that_stays_is_heard_whichever_was_opened_first() {
+    for first in 0..2 {
+        let all = [1, 2, 3];
+        let members = MemberTable::from_ids(&all, &[]);
+        let start = |node: u64| Founding::new(node, &all, Record::founder(node, &all, 10 + node));
+        let mut founding = [start(1), start(2)];
+        let says = [founding[0].says(), founding[1].says()];
+        let mut pair = Pair::new(says, [members.clone(), members]);
+        // Node 1 dials node 2, and what is sent there is slow. Node 2
+        // dials node 1.
+        pair.connect(5);
+        pair.route();
+        let slow = std::mem::take(&mut pair.sent);
+        pair.links[1].open(6, Some(1));
+        pair.links[0].open(6, None);
+        let mut news = pair.talk();
+        for at in [0, 1] {
+            learn(&mut founding[at], std::mem::take(&mut news[at]));
+            assert_eq!(founding[at].waits_for(), [3]);
+        }
+        // What was slow arrives, and each node closes the other connection.
+        for (to, late) in pair.sent.iter_mut().zip(slow) {
+            to.extend(late);
+        }
+        for at in [first, 1 - first] {
+            let news = pair.arrive(at).unwrap();
+            learn(&mut founding[at], news);
+            pair.links[at].close(6);
+            let news = pair.links[at].take_news();
+            learn(&mut founding[at], news);
+            // Nothing that was said before counts.
+            assert_eq!(founding[at].waits_for(), [2 - at as u64, 3]);
+            if at == first {
+                // The other node hears of it before it closes its own.
+                pair.route();
+            }
+        }
+        let mut news = pair.talk();
+        for at in [0, 1] {
+            learn(&mut founding[at], std::mem::take(&mut news[at]));
+            assert_eq!(pair.links[at].len(), 1);
+            assert_eq!(founding[at].waits_for(), [3], "node {}", at + 1);
+        }
     }
 }
 
