@@ -29,6 +29,12 @@
 //! almost only read are worth copying. A key given up for its writes is not
 //! copied again for [`HotConfig::cooldown`] windows.
 //!
+//! A write by a command on keys of several shards takes the copies back
+//! before it is carried out ([`HotKeys::take_back`]), so the key is copied
+//! anew when it is read again. What was counted of it in the window is kept
+//! until then and the rule above applied to all of it, or such a key would
+//! be copied after every write however often it is written.
+//!
 //! # Consistency
 //!
 //! A copy is only ever changed by messages from the owner, which travel in
@@ -190,11 +196,20 @@ struct Replicated {
     /// The copies are being given up; the entry goes once no message about
     /// it is unacknowledged.
     dropping: bool,
+    /// Given up for a write, not for what was counted; see
+    /// [`HotKeys::take_back`].
+    taken_back: bool,
     /// Rounds that include this key and are not acknowledged yet.
     inflight: u32,
-    /// Counted reads from this thread's connections in this window.
+    /// What was counted in this window.
+    counts: Counts,
+}
+
+/// The reads and writes of a copied key in one window.
+#[derive(Debug, Clone, Copy, Default)]
+struct Counts {
+    /// Counted reads from this thread's connections.
     reads: u32,
-    /// Writes in this window.
     writes: u32,
 }
 
@@ -296,6 +311,10 @@ pub struct HotKeys {
     /// Keys given up for their writes, and the windows until they may be
     /// copied again; at most [`HotConfig::max_keys`].
     cooling: ByHash<u32>,
+    /// What was counted in this window of keys whose copies were taken back
+    /// and that are not copied out again yet; at most
+    /// [`HotConfig::max_keys`].
+    taken_back: ByHash<Counts>,
     /// Unacknowledged rounds; they complete in the order they began, because
     /// each thread acknowledges in the order it receives.
     rounds: VecDeque<Round>,
@@ -321,6 +340,7 @@ impl HotKeys {
             samples: 0,
             replicated: ByHash::default(),
             cooling: ByHash::default(),
+            taken_back: ByHash::default(),
             rounds: VecDeque::new(),
             first_round: 0,
             copies: ByHash::default(),
@@ -374,10 +394,13 @@ impl HotKeys {
         match self.replicated.get_mut(&hash) {
             Some(entry) => {
                 if local && *entry.key == *key {
-                    entry.reads += 1;
+                    entry.counts.reads += 1;
                 }
             }
             None => {
+                if local && let Some(counts) = self.taken_back.get_mut(&hash) {
+                    counts.reads += 1;
+                }
                 let estimate = self.sketch.add(hash);
                 if estimate >= self.config.promote
                     && self.replicated.len() < self.config.max_keys
@@ -395,7 +418,7 @@ impl HotKeys {
                 *windows -= 1;
                 *windows > 0
             });
-            observed.window_ended = !self.replicated.is_empty();
+            observed.window_ended = !self.replicated.is_empty() || !self.taken_back.is_empty();
         }
         observed
     }
@@ -422,9 +445,9 @@ impl HotKeys {
             Replicated {
                 key: key.into(),
                 dropping: false,
+                taken_back: false,
                 inflight: 0,
-                reads: 0,
-                writes: 0,
+                counts: self.taken_back.remove(&hash).unwrap_or_default(),
             },
         );
         true
@@ -436,10 +459,22 @@ impl HotKeys {
         self.writes += 1;
         match self.replicated.get_mut(&hash) {
             Some(entry) => {
-                entry.writes += 1;
+                entry.counts.writes += 1;
                 entry.dropping
             }
             None => true,
+        }
+    }
+
+    /// Counts a write of a copied key before which its copies are given up,
+    /// other than after [`note_write`](Self::note_write), where they are
+    /// brought up to date.
+    pub fn take_back(&mut self, hash: u64) {
+        self.writes += 1;
+        if let Some(entry) = self.replicated.get_mut(&hash) {
+            entry.counts.writes += 1;
+            entry.dropping = true;
+            entry.taken_back = true;
         }
     }
 
@@ -453,31 +488,46 @@ impl HotKeys {
     /// At the end of a window: the copied keys to give up, already marked
     /// as such. Resets the counts of the others.
     pub fn cold_keys(&mut self) -> Vec<(u64, Box<[u8]>)> {
-        let (keep, threads, sample, share) = (
-            self.config.keep,
-            self.threads as u64,
-            u64::from(self.config.sample),
-            u64::from(self.config.write_share),
-        );
+        let HotConfig {
+            keep,
+            write_share,
+            cooldown,
+            max_keys,
+            ..
+        } = self.config;
+        // The owner sees the reads of its own connections only: about one in
+        // `threads` of them if connections are spread evenly.
+        let per_read = u64::from(self.config.sample) * self.threads as u64;
+        let written_too_often = |counts: Counts| {
+            u64::from(counts.writes) * u64::from(write_share) > u64::from(counts.reads) * per_read
+        };
+        let cooling = &mut self.cooling;
+        let mut cool = |hash| {
+            if cooldown > 0 && cooling.len() < max_keys {
+                cooling.insert(hash, cooldown);
+            }
+        };
+        for (hash, counts) in self.taken_back.drain() {
+            if written_too_often(counts) {
+                cool(hash);
+            }
+        }
         let mut cold = Vec::new();
         for (&hash, entry) in &mut self.replicated {
+            let counts = std::mem::take(&mut entry.counts);
+            let written = written_too_often(counts);
             if entry.dropping {
-                continue;
-            }
-            // The owner sees the reads of its own connections only: about
-            // one in `threads` of them if connections are spread evenly.
-            let reads = u64::from(entry.reads) * sample * threads;
-            let written = u64::from(entry.writes) * share > reads;
-            if entry.reads < keep || written {
+                // Its copies are on their way back already.
+                if entry.taken_back && written {
+                    cool(hash);
+                }
+            } else if counts.reads < keep || written {
                 entry.dropping = true;
                 cold.push((hash, entry.key.clone()));
-                if written && self.config.cooldown > 0 && self.cooling.len() < self.config.max_keys
-                {
-                    self.cooling.insert(hash, self.config.cooldown);
+                if written {
+                    cool(hash);
                 }
             }
-            entry.reads = 0;
-            entry.writes = 0;
         }
         cold
     }
@@ -536,6 +586,9 @@ impl HotKeys {
                         && entry.inflight == 0
                         && let Some(entry) = self.replicated.remove(&hash)
                     {
+                        if entry.taken_back && self.taken_back.len() < self.config.max_keys {
+                            self.taken_back.insert(hash, entry.counts);
+                        }
                         gone(&entry.key);
                     }
                 }
@@ -698,6 +751,61 @@ mod tests {
             }
         }
         assert_eq!(promoted_in, Some(3));
+    }
+
+    /// A key whose copies are taken back before every write is judged by
+    /// all the writes of a window, not by those since it was copied last.
+    #[test]
+    fn a_key_whose_copies_are_taken_back_too_often_is_not_copied_for_a_while() {
+        let config = HotConfig {
+            sample: 1,
+            window: 64,
+            promote: 2,
+            keep: 1,
+            max_keys: 4,
+            max_value: 64,
+            write_share: 32,
+            cooldown: 3,
+        };
+        // On two threads each read stands for two: 8 or 24 reads per write
+        // against a share of 32.
+        for (reads, copied_on) in [(8, false), (24, true)] {
+            let mut hot = HotKeys::new(config, 2);
+            let mut rounds_in_window = Vec::new();
+            for _window in 0..3 {
+                let mut rounds = 0;
+                let mut ended = false;
+                for read in 0.. {
+                    let observed = hot.observe_read(7, b"k", true);
+                    if observed.promote {
+                        assert!(hot.add_replicated(7, b"k"));
+                        let round = hot.begin_round(vec![7], Vec::new());
+                        hot.acknowledge(round, &mut Vec::new(), |_| {});
+                    }
+                    if observed.window_ended {
+                        ended = true;
+                        for (hash, _) in hot.cold_keys() {
+                            let round = hot.begin_round(vec![hash], Vec::new());
+                            hot.acknowledge(round, &mut Vec::new(), |_| {});
+                        }
+                    }
+                    if read % reads == reads - 1 && hot.is_replicated(7, b"k") {
+                        hot.take_back(7);
+                        let round = hot.begin_round(vec![7], Vec::new());
+                        hot.acknowledge(round, &mut Vec::new(), |_| {});
+                        assert!(!hot.is_replicated(7, b"k"));
+                        rounds += 1;
+                    }
+                    if read == 63 {
+                        break;
+                    }
+                }
+                assert!(ended || rounds == 0);
+                rounds_in_window.push(rounds);
+            }
+            assert!(rounds_in_window[0] > 0);
+            assert_eq!(rounds_in_window[1] > 0, copied_on, "{rounds_in_window:?}");
+        }
     }
 
     #[test]
