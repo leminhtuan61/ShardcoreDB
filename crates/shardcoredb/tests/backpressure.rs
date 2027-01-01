@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use common::process::{
     IO_TIMEOUT, Server, drain_until_closed, expect, expect_eof, info, replicated, roundtrip,
-    run_script,
+    run_script, splits_multi_key,
 };
 use common::script::{Rng, Script, bulk, request};
 
@@ -244,6 +244,12 @@ fn a_thread_keeps_a_bounded_amount_of_the_batches_that_carried_replies() {
     // number as the only bound (64 per thread) and by 30 to 41 MiB with
     // the bound of 16 MiB as well.
     const LEFT: u64 = 24 * MIB;
+    // With `--multi-key atomic` the threads exchange three messages for a
+    // command across shards and not two, so more batches are under way at
+    // once, and each of them grows to the largest results it has carried.
+    // Measured: 34 to 42 MiB. The bound of 16 MiB per thread would allow
+    // 64 MiB.
+    const LEFT_ATOMIC: u64 = 48 * MIB;
 
     let Some(server) = Server::start(&[&["--threads", "4"], &SMALL_RING[..]].concat()) else {
         return;
@@ -266,7 +272,11 @@ fn a_thread_keeps_a_bounded_amount_of_the_batches_that_carried_replies() {
     wait_for(&mut control, "clients", "connected_clients", 1);
     let grown = server.resident_memory().saturating_sub(memory_before);
     eprintln!("batches kept: resident memory grew by {grown} bytes");
-    let bound = LEFT;
+    let bound = if splits_multi_key() {
+        LEFT
+    } else {
+        LEFT_ATOMIC
+    };
     assert!(
         grown <= bound,
         "the server's memory grew by {grown} bytes, {bound} are allowed"
