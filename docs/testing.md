@@ -262,6 +262,10 @@ wake-up (`SO_RCVLOWAT` does that), and checks that the server finds it, that not
 received twice or out of order when the receive is made anew while more input arrives, and
 that a paused connection is left alone.
 
+`tests/closed_connections.rs` holds the server's end of a connection, as a kernel does that
+is late to close it, and checks for each way in which a connection ends that the client gets
+its replies and then the end. It also checks that a server whose clients have gone sleeps.
+
 `tests/transactions.rs` checks transactions on a real server: the sum of several accounts
 stays the same for every reader while money is moved between them, by transactions and by
 `WATCH` with retries; a connection that is lost has carried out all of its transaction or

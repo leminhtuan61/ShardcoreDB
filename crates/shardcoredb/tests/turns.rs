@@ -18,7 +18,7 @@ use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::Duration;
 
-use common::process::{IO_TIMEOUT, Server, expect, replicated, roundtrip};
+use common::process::{IO_TIMEOUT, Server, expect, read_to_end, replicated, roundtrip};
 use common::script::{bulk, request};
 
 /// The limits of a turn in bytes and commands, as in `worker.rs` and in
@@ -250,8 +250,7 @@ fn every_connection_goes_on(args: &[&str]) {
                 }
                 if id % 2 == 0 {
                     // All the replies, and then the end.
-                    let mut got = Vec::new();
-                    stream.read_to_end(&mut got).unwrap();
+                    let got = read_to_end(&mut stream).unwrap();
                     let same = got.iter().zip(&output).take_while(|(a, b)| a == b).count();
                     assert!(
                         got == output,

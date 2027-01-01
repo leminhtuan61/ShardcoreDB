@@ -44,6 +44,22 @@
 //! are started by a timer on the ring, so a thread waits for completions as
 //! it always does; when no socket is left to be looked at there is no timer,
 //! and the thread sleeps until there is work.
+//!
+//! # Files that are put away late
+//!
+//! The timer serves a second purpose. A request that waited too long for a
+//! socket, or that is an operation on a file, is handed to a worker thread
+//! of the kernel, and then the worker can be the last to let go of it: after
+//! the completion has been read, and after this thread has closed the file.
+//! The kernel then closes the file in this thread, when it returns from its
+//! wait. Linux 6.3 and later, up to the repair in commit 04beb6e0e08c, do
+//! not notice that there is something to do and go on waiting, for as long
+//! as nothing else happens. A connection is ended on the wire before that
+//! (`Worker::remove`), but the file remains, with the memory of a socket or
+//! the space of a file that was deleted. So a thread that has closed
+//! something ([`Looks::closed`]) gets a timer for the next two rounds,
+//! whether or not there is a socket to look at: it returns from its wait at
+//! least [`EVERY`] after the file was closed, and at most twice that.
 
 use std::mem;
 
@@ -101,7 +117,10 @@ pub(super) struct Looks {
     at: Option<usize>,
     /// Those that are `Suspect`.
     suspects: Vec<u32>,
-    /// Some are neither `Nothing` nor `Suspect`.
+    /// When a socket or a file was closed.
+    closed: Heard,
+    /// Some are neither `Nothing` nor `Suspect`, or `closed` is not
+    /// `Nothing`.
     any: bool,
     /// A timer is on the ring.
     timer: bool,
@@ -120,6 +139,13 @@ impl Looks {
     /// A connection was accepted.
     pub fn heard_listener(&mut self) {
         self.listener = Heard::Lately;
+        self.any = true;
+    }
+
+    /// A socket or a file was closed, or may have been: the thread returns
+    /// from its wait when whoever else had it will have let go of it.
+    pub fn closed(&mut self) {
+        self.closed = Heard::Lately;
         self.any = true;
     }
 
@@ -184,6 +210,7 @@ impl Looks {
             } else {
                 self.any |= age(&mut self.listener);
             }
+            self.any |= age(&mut self.closed);
             0
         });
         let mut looks = 0;
@@ -287,6 +314,21 @@ mod tests {
         assert_eq!(step(&mut looks, &[0, 1]), [1]);
         looks.insert(1);
         assert!(looks.take_lost().is_empty());
+    }
+
+    #[test]
+    fn a_thread_that_closed_something_returns_from_its_wait_twice() {
+        let mut looks = with_connections(2);
+        looks.closed();
+        assert_eq!(looks.take_timer(), Some(Wait::Every));
+        // However many are closed meanwhile, there is one timer.
+        looks.closed();
+        assert!(looks.take_timer().is_none());
+        assert!(step(&mut looks, &[0, 1]).is_empty());
+        // The timer had been there before the last one was closed.
+        assert_eq!(looks.take_timer(), Some(Wait::Every));
+        assert!(step(&mut looks, &[0, 1]).is_empty());
+        assert!(looks.take_timer().is_none(), "the thread sleeps");
     }
 
     #[test]

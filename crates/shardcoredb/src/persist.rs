@@ -388,6 +388,8 @@ pub(crate) struct Shard {
     waits: u64,
     /// See [`note_iteration`](Self::note_iteration).
     idle: bool,
+    /// See [`take_file_ops`](Self::take_file_ops).
+    file_ops: bool,
     /// What a shard that snapshots on its own keeps for that; `None` on a
     /// server that stands alone. Boxed: a shard that stands alone does not
     /// pay for it.
@@ -434,6 +436,7 @@ impl Shard {
             parts: 0,
             waits: 0,
             idle: false,
+            file_ops: false,
             own: None,
             applies: false,
             exhausted: false,
@@ -442,6 +445,13 @@ impl Shard {
             #[cfg(feature = "replication")]
             lanes: Vec::new(),
         }
+    }
+
+    /// `true` if a file operation has ended since the last call. Its file may
+    /// be closed by now, and the kernel may still have it.
+    #[inline]
+    pub fn take_file_ops(&mut self) -> bool {
+        mem::take(&mut self.file_ops)
     }
 
     /// Takes all available completions out of the ring. Those of file
@@ -455,6 +465,7 @@ impl Shard {
                     .push((user_data, cqe.result(), cqe.flags()));
                 continue;
             }
+            self.file_ops = true;
             // The low half is the job. Each job has at most one request in
             // the kernel, and the next one is only started after this.
             let job_id = user_data as u32;
