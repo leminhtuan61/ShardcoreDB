@@ -4,11 +4,11 @@ pub(crate) mod evict;
 
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::collection::{self, Collections, Loading, Owner, Work, parse_chunk_key};
+use crate::collection::{self, Collections, Kind, Loading, Owner, Work, parse_chunk_key};
 use crate::index::{Cursor, Index, IndexConfig, Pos};
 use crate::item::{self, Item, Tag};
 use crate::log::{ALLOC_OVERHEAD, DEFAULT_SEGMENT_SIZE, ItemRef, Log, LogStats, Target};
-use crate::snapshot::{encode_hash, encode_hash_part, encode_record, encode_split_hash};
+use crate::snapshot::{encode_packed, encode_part, encode_record, encode_split};
 use crate::{
     ApplyError, KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError,
     Sweep, check_lengths, is_expired,
@@ -22,11 +22,11 @@ const MAX_SCRATCH: usize = 64 * 1024;
 /// not shrink with the entry.
 const CLEAN_ENTRY_COST: usize = 64;
 
-/// Bytes of the chunks of a split hash that count for one slot of the
+/// Bytes of the chunks of a split collection that count for one slot of the
 /// budget of a snapshot step: what a slot of the index stands for, about.
 const SNAPSHOT_SLOT_BYTES: usize = 64;
 
-/// The least a snapshot step that has come to the split hashes does, in
+/// The least a snapshot step that has come to the split collections does, in
 /// slots: as much as a segment of the index, which is never divided.
 const SNAPSHOT_CHUNK_SLOTS: usize = 4096;
 
@@ -504,8 +504,9 @@ impl Engine {
             snapshot.parts += 1;
             snapshot.copied += 1;
             let key = collection.key.as_deref();
-            encode_hash_part(
+            encode_part(
                 &mut snapshot.buffer,
+                collection.kind,
                 key.expect("the key is kept for the snapshot"),
                 collection::used(item.value()),
             );
@@ -1464,16 +1465,19 @@ fn encode_item(collections: &mut Collections, snapshot: &mut Snapshot, item: Ite
     snapshot.records += 1;
     let buffer = &mut snapshot.buffer;
     let (key, deadline_ms) = (item.key(), item.deadline_ms());
-    match item.tag() {
-        Tag::SPLIT_HASH => {
+    match Kind::of(item.tag()) {
+        Some(kind) if item.tag().is_split() => {
             let collection = collections.get_mut(collection::split_id(&item));
             collection.recorded = snapshot.epoch;
             let totals = &collection.totals;
-            let (fields, load) = (totals.entries as u64, totals.load as u64);
-            encode_split_hash(buffer, key, fields, load, deadline_ms);
+            let (entries, load) = (totals.entries as u64, totals.load as u64);
+            encode_split(buffer, kind, key, entries, load, deadline_ms);
         }
-        Tag::HASH => encode_hash(buffer, key, collection::used(item.value()), deadline_ms),
-        _ => encode_record(buffer, key, item.value(), deadline_ms),
+        Some(kind) => {
+            let elements = collection::used(item.value());
+            encode_packed(buffer, kind, key, elements, deadline_ms);
+        }
+        None => encode_record(buffer, key, item.value(), deadline_ms),
     }
 }
 
@@ -1523,7 +1527,7 @@ fn serialize_chunks(
         };
         let elements = collection::used(item.value());
         left = left.saturating_sub(elements.len() / SNAPSHOT_SLOT_BYTES);
-        encode_hash_part(&mut snapshot.buffer, key, elements);
+        encode_part(&mut snapshot.buffer, collection.kind, key, elements);
         snapshot.records += 1;
         snapshot.parts += 1;
         log.set_version(item_ref, u32::from(snapshot.epoch));

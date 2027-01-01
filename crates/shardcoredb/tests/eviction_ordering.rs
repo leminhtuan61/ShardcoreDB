@@ -229,6 +229,10 @@ impl ServerStore for Checked {
     fn hash_set_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
         ServerStore::hash_set_need(&self.engine, key, pairs, now_ms)
     }
+
+    fn set_add_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        ServerStore::set_add_need(&self.engine, key, members, now_ms)
+    }
 }
 
 /// Dispatchers, the batches between them, and clients with one connection

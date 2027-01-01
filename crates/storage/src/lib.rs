@@ -18,10 +18,11 @@
 //! | [`ShardStore::set_expiry`] | `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `PERSIST` |
 //! | [`ShardStore::sweep`] | none: called by the event loop to collect expired keys |
 //!
-//! [`CollectionStore`] adds what `TYPE` and the commands on hashes need. A key
-//! holds a string or a hash; the methods above work on either, except that
+//! [`CollectionStore`] adds what `TYPE` and the commands on hashes need, and
+//! [`SetStore`] what those on sets need. A key holds a string, a hash or a
+//! set; the methods above work on any of them, except that
 //! [`ShardStore::get`] finds only strings ([`CollectionStore::get_string`]
-//! tells the two apart).
+//! tells them from the others).
 //!
 //! ```
 //! use shardcoredb_storage::{Engine, KeyExpiry, SetOptions, SetOutcome, ShardStore};
@@ -326,8 +327,8 @@ mod proptests;
 mod snapshot_tests;
 
 pub use collection::{
-    CollectionError, CollectionStore, Element, ElementBuffer, HashSize, KeyType, LoadError,
-    WrongType,
+    CollectionError, CollectionStore, Element, ElementBuffer, HashSize, KeyType, Kind, LoadError,
+    SetSize, SetStore, WrongType,
 };
 pub use engine::evict::{Demand, EvictionPolicy, EvictionStats, Room};
 pub use engine::{CleanStep, CleanerStats, Engine, MemoryUsage, SnapshotProgress};

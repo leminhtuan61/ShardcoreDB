@@ -279,7 +279,9 @@ struct CommandSpec {
 | Server | `INFO`, `DBSIZE`, `SAVE`, `BGSAVE`, `LASTSAVE` | Implemented |
 | Server | `FLUSHALL`, `CONFIG GET` | Planned |
 | More string commands | `SET ... GET`, `GETDEL`, `GETEX`, `APPEND`, `STRLEN` | Future |
-| Other types | Hash, List, Set, Sorted Set, Stream | Future |
+| Other types | Hash, Set ([Data types](#data-types)) | Implemented |
+| Other types | List, Sorted Set | Planned |
+| Other types | Stream | Future |
 | Transactions and scripting | `MULTI` / `EXEC`, `WATCH`, Lua and functions | Future |
 
 ## Sharding and cross-core dispatch
@@ -1270,8 +1272,8 @@ one of them must not go without the others, so a walk copies every entry of a co
 small ones too, whatever the policy and however long ago it was used. Each segment counts the
 bytes of such entries (4 bytes per segment), and the log their sum: a segment that holds
 little else is passed over, and a write that could not fit next to the collections is refused
-at once, without a walk. Writes to hashes take their room from strings like any other write.
-What a removed hash still takes up is released before a string is evicted. What is needed to
+at once, without a walk. Writes to collections take their room from strings like any other
+write. What a removed one still takes up is released before a string is evicted. What is needed to
 evict a hash as one key is under [Data types](#data-types).
 
 **Snapshots.** Evicting a key is removing it: the key is serialized first if a snapshot in
@@ -1418,9 +1420,9 @@ All Future:
 
 ## Data types
 
-*Status: hashes are Implemented (`crates/storage/src/collection`, and
-`crates/shardcoredb/src/collections.rs` for the commands), without `--peers` only. Lists, sets
-and sorted sets are Planned; what this section says about them is their design.*
+*Status: hashes and sets are Implemented (`crates/storage/src/collection`, and
+`crates/shardcoredb/src/collections.rs` for the commands), without `--peers` only. Lists and
+sorted sets are Planned; what this section says about them is their design.*
 
 A key holds a string or a collection. A collection is stored in the same log as the strings,
 in one of two forms, and both forms use one encoding of their elements.
@@ -1465,13 +1467,13 @@ and the garbage it leaves grow with the whole collection, not with the field. At
 a change costs what a `SET` of a 1 KiB string costs, which the log and the cleaner are built
 for; the item also stays far below the 4096 bytes over which an item leaves the log for a
 heap block. Above the limit the cost would go on growing; the split form stops it there. A
-hash of a single field is packed whatever its size: there is nothing to divide.
+collection of a single entry is packed whatever its size: there is nothing to divide.
 
 When the elements get shorter, the item keeps its size and the end of it is marked unused, as
 long as that is at most an eighth of it (or 16 bytes): a counter that loses a digit is
 written in place and gets the digit back in place. If there is no memory for a shorter copy,
-the item keeps the unused end whatever its length. So `HDEL` never needs memory, and never
-fails.
+the item keeps the unused end whatever its length. So `HDEL` and `SREM` never need memory, and
+never fail.
 
 ### Large collections: chunks in the log
 
@@ -1514,7 +1516,8 @@ number of hashes. Dead bytes and unused parts of segments are not in it, as for
 A hash is split from 65 fields on and then pays for the record and the table of its chunks,
 about 280 bytes, which shows at 100 fields. Changes leave a chunk with up to an eighth
 of unused space, which the table does not show: after five million changes of random fields to
-values of 8 to 24 bytes, the log held 27.9 bytes per field.
+values of 8 to 24 bytes, the log held 27.9 bytes per field. A set is stored the same way
+without the values; its bytes per member have not been measured.
 
 *The size of a chunk* was chosen by measurement: the storage engine alone, one thread, two
 million fields in hashes of 1,000 or 100,000 fields, a cleaner's step after every 16
@@ -1587,11 +1590,12 @@ one chunk) is refused like one that finds no memory.
 | `DEL`, `SET` over it, expiry of a split collection | The item of the key is removed and the collection is marked as dying, at once. Its chunks are released by the cleaner's regular call, a bounded number per iteration; until then they count as live bytes. The cleaner drops a dying chunk it meets instead of copying it |
 | Snapshot | Bounded steps over the chunk tables; see below |
 
-**One command, all or nothing.** An `HSET` of several fields works out what it will append
-(the new packed item, or every chunk it changes, once each) and asks the log for the room for
-all of it before it writes the first. If the room is not there it has changed nothing, and
-the answer is `-OOM`. The division of chunks comes after the fields are stored; one that
-finds no room is left for a later change.
+**One command, all or nothing.** An `HSET` of several fields, or an `SADD` of several members,
+works out what it will append (the new packed item, or every chunk it changes, once each) and
+asks the log for the room for all of it before it writes the first. What is there already
+counts as such: an `SADD` of members the set has changes nothing, and makes no room for them.
+If the room is not there it has changed nothing, and the answer is `-OOM`. The division of
+chunks comes after the fields are stored; one that finds no room is left for a later change.
 
 **Memory.** Chunks are items of the log, so they are under `--max-memory` like strings and
 counted in `used_memory`, `log_live_bytes` and the rest without a change. The records and
@@ -1622,21 +1626,21 @@ store:
 **What transactions will need.** `MULTI` / `EXEC` is not built. Three things are prepared for
 it, or have their place:
 
-1. *Which keys a command writes.* Every command on a hash has one key, its first argument,
-   and is found by it like `SET`; `HSET`, `HSETNX`, `HDEL` and `HINCRBY` say that they are
-   writes (`CollectionCommand::is_read`).
-2. *A bound on the memory of a write before it runs.* `Engine::hash_set_need` gives it, in
-   the unit of `Engine::set_need`: the new item of a packed hash, or the chunks it is split
-   into; for a split hash the chunks its fields belong to, and what is added by divisions.
-   Writes accepted together within what is free are stored, which a test checks against
-   random hashes in a nearly full log. The bound is that of the hash as it is; a write that
-   follows others to the same key in one transaction adds theirs. `HDEL` needs nothing. The
-   server does not ask for the bound yet, because replicated shards, which ask it for
-   strings, take no hashes.
+1. *Which keys a command writes.* Every command on a collection has one key, its first argument,
+   and is found by it like `SET`; `HSET`, `HSETNX`, `HDEL`, `HINCRBY`, `SADD` and `SREM` say
+   that they are writes (`CollectionCommand::is_read`).
+2. *A bound on the memory of a write before it runs.* `Engine::hash_set_need` and
+   `Engine::set_add_need` give it, in the unit of `Engine::set_need`: the new item of a packed
+   hash, or the chunks it is split into; for a split hash the chunks its fields belong to, and
+   what is added by divisions. Writes accepted together within what is free are stored, which a
+   test checks against random hashes in a nearly full log. The bound is that of the hash as it
+   is; a write that follows others to the same key in one transaction adds theirs. `HDEL` and
+   `SREM` need nothing. The server asks for the bound while a shard has memory set aside for a
+   command [across shards](#atomic-across-shards).
 3. *One place to notice a change.* Every change of a key goes through one of three functions
    of the engine: `mark` (an item of a key was written, in place or anew, or its deadline
    changed), `remove` (the key is gone, also because it has expired) and `begin_change` (a
-   chunk of a split hash is about to change). Moving items, by the cleaner, goes through none
+   chunk of a split collection is about to change). Moving items, by the cleaner, goes through none
    of them.
 
 **Sorted sets and lists** use the same chunks, chosen differently. A sorted set keeps
@@ -1682,13 +1686,14 @@ a file that holds one.
 
 ### Replies of large collections
 
-`HGETALL`, `HKEYS` and `HVALS` build their reply in one piece, on the thread of the shard:
-a hash of a million fields is a reply of tens of megabytes and a stall of that thread in
+`HGETALL`, `HKEYS`, `HVALS` and `SMEMBERS` build their reply in one piece, on the thread of the
+shard: a hash of a million fields is a reply of tens of megabytes and a stall of that thread in
 proportion, as in Redis. The size is known before (the number and bytes of the elements are
 kept), so the buffer is reserved once, and a reply that would exceed
-`--output-buffer-hard-limit` is answered with an error instead of being built and then
-costing the client its connection. With the limit off there is no check. `HMGET` learns the
-size of its reply only while it builds it, and stops at the limit. A cursor over the chunk table is what `HSCAN` will use.
+`--output-buffer-hard-limit` is answered with an error instead of being built and then costing
+the client its connection. With the limit off there is no check. `HMGET` learns the size of its
+reply only while it builds it, and stops at the limit. A cursor over the chunk table is what
+`HSCAN` and `SSCAN` will use.
 
 ## TTL and expiry
 

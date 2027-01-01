@@ -2158,7 +2158,7 @@ mod tests {
     /// 40 bytes the list of connections whose writes wait while the disk is
     /// slow to take a snapshot, and the size of the largest block of one,
     /// 48 bytes the lists of connections whose turn was over and of those
-    /// that are to receive again, and 248 bytes what it takes to hold
+    /// that are to receive again, and 256 bytes what it takes to hold
     /// collections.
     #[cfg(target_pointer_width = "64")]
     #[test]
@@ -2174,7 +2174,7 @@ mod tests {
             0
         };
         assert!(
-            size_of::<Worker>() <= 2848 + replication,
+            size_of::<Worker>() <= 2856 + replication,
             "{}",
             size_of::<Worker>()
         );

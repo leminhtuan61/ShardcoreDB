@@ -123,8 +123,8 @@ use std::sync::Arc;
 
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
 use shardcoredb_storage::{
-    CleanerStats, CollectionStore, Demand, EvictionStats, HashMapStore, KeyExpiry, LogStats, Room,
-    SetExpiry, ShardStore, StoreError, Sweep,
+    CleanerStats, Demand, EvictionStats, HashMapStore, KeyExpiry, LogStats, Room, SetExpiry,
+    SetStore, StoreError, Sweep,
 };
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -217,7 +217,7 @@ pub fn shard_of_hashed(key: &[u8], hash: u64, shards: usize) -> usize {
 
 /// What the server needs from the store of a shard on top of the data
 /// operations.
-pub trait ServerStore: ShardStore + CollectionStore {
+pub trait ServerStore: SetStore {
     /// Bytes of memory the store uses, by its own accounting.
     fn used_memory(&self) -> usize {
         0
@@ -364,6 +364,12 @@ pub trait ServerStore: ShardStore + CollectionStore {
         let _ = (key, pairs, now_ms);
         0
     }
+
+    /// The same for adding these members to the set `key` holds.
+    fn set_add_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        let _ = (key, members, now_ms);
+        0
+    }
 }
 
 impl ServerStore for HashMapStore {
@@ -452,6 +458,10 @@ impl ServerStore for shardcoredb_storage::Engine {
 
     fn hash_set_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
         shardcoredb_storage::Engine::hash_set_need(self, key, pairs, now_ms)
+    }
+
+    fn set_add_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        shardcoredb_storage::Engine::set_add_need(self, key, members, now_ms)
     }
 }
 
@@ -2163,7 +2173,8 @@ mod tests {
     use std::ops::ControlFlow;
 
     use shardcoredb_storage::{
-        CollectionError, Element, HashMapStore, HashSize, KeyType, WrongType,
+        CollectionError, CollectionStore, Element, HashMapStore, HashSize, KeyType, SetSize,
+        ShardStore, WrongType,
     };
 
     use super::*;
@@ -3814,6 +3825,39 @@ mod tests {
             visit: &mut dyn FnMut(Element<'_>, Element<'_>) -> ControlFlow<()>,
         ) -> Result<(), WrongType> {
             self.store.hash_each(key, now_ms, visit)
+        }
+    }
+
+    impl SetStore for Recording {
+        fn set_add(
+            &mut self,
+            key: &[u8],
+            members: &[&[u8]],
+            now_ms: u64,
+        ) -> Result<usize, CollectionError> {
+            self.store.set_add(key, members, now_ms)
+        }
+        fn set_remove(
+            &mut self,
+            key: &[u8],
+            members: &[&[u8]],
+            now_ms: u64,
+        ) -> Result<usize, WrongType> {
+            self.store.set_remove(key, members, now_ms)
+        }
+        fn set_has(&mut self, key: &[u8], member: &[u8], now_ms: u64) -> Result<bool, WrongType> {
+            self.store.set_has(key, member, now_ms)
+        }
+        fn set_size(&mut self, key: &[u8], now_ms: u64) -> Result<SetSize, WrongType> {
+            self.store.set_size(key, now_ms)
+        }
+        fn set_each(
+            &mut self,
+            key: &[u8],
+            now_ms: u64,
+            visit: &mut dyn FnMut(Element<'_>) -> ControlFlow<()>,
+        ) -> Result<(), WrongType> {
+            self.store.set_each(key, now_ms, visit)
         }
     }
 
