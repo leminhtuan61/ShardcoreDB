@@ -560,7 +560,12 @@ impl Engine {
                 }
                 continue;
             }
-            if self.log.wants_cleaning() || (sweeping && self.expiring > 0) {
+            // A search that is under way has to go on, or to be told that
+            // there is nothing left to search for, or the event loop would
+            // wait for its end for ever.
+            if self.log.wants_cleaning()
+                || (sweeping && (self.expiring > 0 || self.log.searching()))
+            {
                 if self.log.select(now_ms, self.expiring > 0, &mut left) {
                     self.eviction.walk = Walk::Clean;
                     continue;
