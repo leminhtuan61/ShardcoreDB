@@ -13,7 +13,13 @@ the keys. It is in early development and not ready for production.
   `MSET`, `MSETNX`, `DEL`, `EXISTS`), counters (`INCR`, `INCRBY`,
   `DECR`, `DECRBY`) and time limits on keys (the `EXPIRE` family,
   `TTL`, `PTTL`, `PERSIST`).
-- Hashes, lists, sets and sorted sets, and `TYPE`.
+- Hashes: `HSET`, `HSETNX`, `HGET`, `HMGET`, `HGETALL`, `HDEL`,
+  `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSTRLEN`, `HINCRBY`.
+- Lists: `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`, `LINDEX`.
+- Sets: `SADD`, `SREM`, `SISMEMBER`, `SCARD`, `SMEMBERS`.
+- Sorted sets: `ZADD` with its options, `ZREM`, `ZSCORE`, `ZINCRBY`,
+  `ZRANK`, `ZCARD`, and `ZRANGE` by rank and by score.
+- `TYPE`.
 - `MGET`, `MSET`, `MSETNX`, `DEL` and `EXISTS` are atomic on keys of any
   shards (`--multi-key atomic`, the default), or split by shard
   (`--multi-key split`).
@@ -46,7 +52,11 @@ The commands and their options are in [docs/commands.md](docs/commands.md).
   several hosts and runs of more than 30 minutes have not been tested.
   One node serves all clients, and a client has to find the leader
   itself.
-- Hashes, lists, sets and sorted sets are never evicted.
+- Hashes, lists, sets and sorted sets are never evicted, and next to
+  large ones strings are evicted before the memory limit is used in full.
+  Their speed and their memory per element have not been measured. A large
+  sorted set takes about twice the memory of a hash with the same
+  contents.
 - A snapshot is exact per shard, but the shards start it at different
   moments.
 - No authentication, no TLS, no RESP3, no scripting, no pub/sub, no

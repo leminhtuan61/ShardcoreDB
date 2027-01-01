@@ -571,13 +571,13 @@ in request order. Anything not in this table is answered with an
 | Hashes ¹ | `HSET`, `HSETNX`, `HGET`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSTRLEN`, `HINCRBY` |
 | Lists ¹ | `LPUSH`, `RPUSH`, `LPOP` and `RPOP` with and without a count, `LRANGE`, `LLEN`, `LINDEX` |
 | Sets ¹ | `SADD`, `SREM`, `SISMEMBER`, `SCARD`, `SMEMBERS` |
-| Sorted sets ¹ | `ZADD` with `NX` `XX` `GT` `LT` `CH` `INCR`, `ZREM`, `ZSCORE`, `ZINCRBY`, `ZRANK`, `ZCARD`, `ZRANGE` by rank and by score |
+| Sorted sets ¹ | `ZADD` with `NX` `XX` `GT` `LT` `CH` `INCR`, `ZREM`, `ZSCORE`, `ZINCRBY`, `ZRANK` with `WITHSCORE`, `ZCARD`, `ZRANGE` by rank and `BYSCORE`, with `REV` `LIMIT` `WITHSCORES` |
 | Keys ¹ | `TYPE` |
 | Transactions ¹ | `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` |
 | Server | `PING`, `DBSIZE`, `INFO`, `BGSAVE`, `SAVE`, `LASTSAVE` |
 | Members of a replicated cluster | `MEMBER LIST`, `MEMBER ADD`, `MEMBER PROMOTE`, `MEMBER REMOVE`, on a node started with `--peers` (feature `replication`) |
 | Handshake | `HELLO` (RESP2 only), `COMMAND` and its subcommands as stubs, `CLIENT SETINFO`, `CLIENT SETNAME` |
-| Diagnostics | `DEBUG CORE`, `DEBUG SHARD key` |
+| Diagnostics | `DEBUG CORE`, `DEBUG SHARD key`, `DEBUG KEYS`, `DEBUG CONNECTIONS`, `DEBUG COPY key` |
 
 ¹ Not on a node started with `--peers`.
 
@@ -707,6 +707,16 @@ them. The ones that matter most:
   [docs/limitations.md](docs/limitations.md#current-limitations-of-the-code-on-main).
 - **Only strings are evicted.** A shard full of hashes, lists, sets and
   sorted sets refuses writes under every policy.
+- **Hashes, lists, sets and sorted sets have not been measured**, neither
+  their speed nor their memory per element. By its design a sorted set
+  above 64 members or 1024 bytes holds every member twice and takes about
+  twice the memory of a hash with the same contents. A command on many
+  fields or members, such as `HGETALL` or a long `LRANGE`, runs in one
+  piece, and its thread serves nobody else meanwhile.
+- **Commands on collections are a part of those of Redis**: no changes in
+  the middle of a list, no ranges of a sorted set by member, no commands
+  on several sets or sorted sets, and no `ZREVRANGE`, `ZRANGEBYSCORE` and
+  the other older names for what `ZRANGE` does.
 - **A snapshot is not one instant across shards.** Each shard is saved
   exactly as it was when its thread started the snapshot, but the
   shards do not start at one common instant.
