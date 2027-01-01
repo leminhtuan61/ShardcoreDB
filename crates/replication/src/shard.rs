@@ -2039,9 +2039,13 @@ impl<T> Shard<T> {
     /// for, and which takes the place of one that was asked for and not
     /// reported. `None` if the store is not at the end of an entry (see
     /// [`applied_mark`](Self::applied_mark)) or holds nothing that the
-    /// latest snapshot does not: there is no snapshot to take now.
+    /// latest snapshot does not: there is no snapshot to take now. `None`
+    /// too while the shard is [without members](Self::without_members).
     pub fn begin_snapshot(&mut self) -> Option<SnapshotMeta> {
         let mark = self.applied_mark()?;
+        if self.without_members() {
+            return None;
+        }
         let have = self
             .durable
             .as_ref()
@@ -2056,6 +2060,16 @@ impl<T> Shard<T> {
         };
         self.taking = Some(meta.clone());
         Some(meta)
+    }
+
+    /// `true` while the shard has applied entries of its log and none that
+    /// says who the members of the group are: on a node that joins, or that
+    /// came back without its disk, until it gets there. A snapshot names
+    /// the members as of the entry it ends at, so there is none to take:
+    /// however long the log is, the shard asks for none before it has
+    /// applied the entry with the members, and then at once.
+    pub fn without_members(&self) -> bool {
+        self.table.is_empty() && self.applied.index > 0
     }
 
     /// What the latest snapshot of the store that is kept stands for.
@@ -2960,8 +2974,10 @@ impl<T> Shard<T> {
         self.stats.loads_begun += 1;
     }
 
-    /// Asks the owner for a snapshot of the store if one is wanted and the
-    /// store is at the end of an entry.
+    /// Asks the owner for a snapshot of the store if one is wanted, the
+    /// store is at the end of an entry and the shard has members. Every
+    /// iteration asks, so a log that grew long before the shard had members
+    /// is cut short once it has them, whether or not anything is written.
     fn want_snapshot(&mut self, out: &mut Output<T>) {
         if let Some(index) = self.group.snapshot_wanted() {
             self.want = self.want.max(index);
@@ -2975,6 +2991,9 @@ impl<T> Shard<T> {
         }
         let busy = self.taking.is_some() || self.compact.is_some();
         if self.empty || busy || self.applying.is_some() || self.applied.index <= have {
+            return;
+        }
+        if self.without_members() {
             return;
         }
         let long = self.wal_len >= self.config.snapshot_bytes;

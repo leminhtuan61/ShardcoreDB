@@ -10,9 +10,10 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   spread over nodes).
 - Replication in the default build. It exists behind the cargo feature `replication`, to
   be tested and measured, with limits of its own ([below](#replication)).
-- Data types other than strings, hashes, sets and lists: no sorted sets or streams. Time
-  limits on the fields of a hash, `HSCAN` and `SSCAN`, the commands on several sets, changes
-  in the middle of a list, and commands that wait for an element.
+- Data types other than strings, hashes, sets, lists and sorted sets: no streams. Time
+  limits on the fields of a hash, `HSCAN`, `SSCAN` and `ZSCAN`, the commands on several sets or
+  sorted sets, changes in the middle of a list, ranges of a sorted set by member, and commands
+  that wait for an element.
 - RESP3.
 - Durability beyond point-in-time snapshots, without `--peers` (no append-only file; the
   write-ahead log belongs to replication).
@@ -188,10 +189,10 @@ of the code on `main`, then those of a [replicated cluster](#replication).
     and a full shard has up to a segment free.
   - A `SET` with `KEEPTTL` or `XX` of a value over 4096 bytes needs room for the old value and
     the new one. Without these options the old value may be evicted for the new one.
-  - Hashes, sets and lists are never evicted, whatever the policy and also if they have a time to
-    live. They take up their part of the limit until they are deleted or expire: a shard full
+  - Hashes, sets, lists and sorted sets are never evicted, whatever the policy and also if they
+    have a time to live. They take up their part of the limit until they are deleted or expire: a shard full
     of them answers writes with `-OOM` under every policy, and a server does not start with a
-    snapshot whose hashes, sets and lists do not fit. Redis evicts them like any other key.
+    snapshot whose collections do not fit. Redis evicts them like any other key.
   - With `--peers` nothing is evicted, and a policy that evicts is refused at startup.
 - On a node started with `--peers` the memory
   limit refuses a write before it is logged, by an estimate that errs on the side of
@@ -201,7 +202,7 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   the size of the largest of them. Keys that have run out are removed up to a second
   later than on a server without `--peers`, and count until then. A shard that executes
   its log again holds what the log says even if that is more than the limit.
-- **Hashes, sets and lists.** The commands on them are not available on a node started with
+- **Hashes, sets, lists and sorted sets.** The commands on them are not available on a node started with
   `--peers`.
   - Adding or removing a member of a large set, and changing one field of a large hash, writes the part it is in anew,
     about 512 bytes, unless the new value of a field has the length of the old one or nearly so: more
@@ -210,18 +211,22 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   - A push to a list of up to 64 elements and 1024 bytes writes the list anew. In a longer one pushes and
     pops change a part of about 512 bytes in place, except where one part ends and the next
     begins: a push and a pop that take turns exactly there write such a part each time.
+  - A large sorted set has every member with its score twice: where its name leads, and in the
+    order of the scores. So it takes about twice the bytes of a hash with the same contents, and a
+    new member or score can write two or three parts of about 512 bytes anew. One of up to 64 members
+    and 1024 bytes has them once, and every change writes it as a whole.
   - A field shares such a part with other fields, so a change of a small field next to a
-    value of many kilobytes copies that value. So do the members of a set.
-  - One command that adds or changes fields in most parts of a large hash needs room for a second
+    value of many kilobytes copies that value. So do the members of a set or a sorted set.
+  - One command that adds or changes fields in most parts of a large collection needs room for a second
     copy of those parts while it runs. Near the memory limit it is refused, or strings are evicted
     for it, where commands with a few fields each are not.
   - `HGETALL`, `HKEYS`, `HVALS`, `SMEMBERS`, and `HMGET`, `HSET`, `HDEL`, `SADD`, `SREM`,
-    `LRANGE`, and pushes and pops with many fields, members or elements run in one piece on the thread of the shard, which serves nothing else meanwhile, as in Redis.
-  - The memory of a large hash, set or list that was deleted, replaced or has expired is released in steps
+    `LRANGE`, `ZRANGE`, `ZADD`, `ZREM`, and pushes and pops with many fields, members or elements run in one piece on the thread of the shard, which serves nothing else meanwhile, as in Redis.
+  - The memory of a large collection that was deleted, replaced or has expired is released in steps
     afterwards. Until then it counts as used, and a write that needs it waits for it.
-  - What a large hash, set or list keeps outside the log (8 bytes for every 512 or so, 16 for a
-    list) is not limited
-    by `--max-memory`, like the index.
+  - What a large collection keeps outside the log (8 bytes for every 512 or so, 16 for a list,
+    24 or more for the part of a sorted set that is in order) is not limited by `--max-memory`,
+    like the index.
 - A value that changes its length, even by one byte, is written to a new place in the log;
   only a value of exactly the same encoded size is updated in place.
 - A shard's log addresses at most 512 GiB. A write that finds no memory (that limit, the
@@ -229,7 +234,7 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   nothing; the server does not otherwise handle running out of memory.
 - A single reply larger than `--output-buffer-hard-limit` (64 MiB by default) closes the
   connection; raise the limit to read values or `MGET` results of that size. The commands
-  that list a hash, a set or a list are answered with an error instead
+  that list a collection are answered with an error instead
   ([Collections](commands.md#collections)).
 - The size of a result produced by another thread is only known when it arrives, so a
   connection that switches from small to large values within one pipeline can exceed the
@@ -276,8 +281,8 @@ account, with what was run, is in
   error, and after
   a change of leader in the middle of one the reply can be an error although some shards
   have done their part.
-- **Strings only.** The commands on hashes, sets and lists and `TYPE` are answered with an error, and
-  a node does not load a snapshot file that holds a hash, a set or a list.
+- **Strings only.** The commands on hashes, sets, lists and sorted sets and `TYPE` are answered with an error, and
+  a node does not load a snapshot file that holds one of these.
 - **Hot keys are off**, and `--hot-keys on` is refused.
 - **A request longer than 4,128,768 bytes (about 3.9 MiB) is refused** with an error.
 - **`--wal-sync interval:MS` is refused.** With `never`, writes that were answered can be

@@ -746,6 +746,94 @@ fn a_joiner_behind_the_log_catches_up_through_a_snapshot() {
     net.assert_alike(&[1, 2, 3, 4]);
 }
 
+/// A node that joins gets the log from its first entry, and its own log is
+/// long enough for a snapshot many entries before the one that adds it. It
+/// has no members until then, and a snapshot names them.
+#[test]
+fn a_joiner_takes_no_snapshot_before_it_has_members_and_one_right_after() {
+    fn slow_joiner(config: &mut ShardConfig) {
+        small_joiner(config);
+        // A few entries in each iteration.
+        config.apply_entries = 2;
+    }
+    // The logs of the others are never cut short.
+    let mut net = Net::new(2);
+    for ticket in 0..30 {
+        net.write_all(ticket);
+    }
+    net.ensure(&add(4));
+    let one = began().change(&add(4)).unwrap();
+    net.await_members(&[1, 2, 3], &one);
+
+    net.add_host(4, slow_joiner);
+    net.host(4).hold_snapshots = true;
+    // Nothing is written from here on.
+    net.await_members(&[1, 2, 3, 4], &one);
+    net.assert_alike(&[1, 2, 3, 4]);
+    for shard in 0..2 {
+        let host = net.host(4);
+        assert_eq!(host.begun[shard as usize], 0, "it came from the log");
+        let (meta, _) = host.taken[shard as usize]
+            .clone()
+            .expect("the log is long and there are members");
+        assert_eq!(meta.members, one, "shard {shard}");
+        assert!(!host.shard(shard).without_members());
+        assert_eq!(host.shard(shard).stats().snapshots_asked, 1);
+        // The log is cut short behind it.
+        host.keep_snapshot(shard);
+        host.finish(shard, 2_000);
+        let driver = host.shard(shard);
+        assert_eq!(driver.stats().compactions, 1);
+        assert_eq!(driver.group().log().first_index(), meta.mark.index + 1);
+    }
+    net.write_all(100);
+    net.assert_alike(&[1, 2, 3, 4]);
+}
+
+/// Who asks a shard without members for a snapshot gets none, whether the
+/// log is long or not.
+#[test]
+fn a_shard_without_members_begins_no_snapshot() {
+    let mut net = Net::new(1);
+    for ticket in 0..30 {
+        net.write_all(ticket);
+    }
+    net.add_host(4, joiner);
+    // Nothing is applied: there is nothing to take, members or not.
+    assert!(!net.host(4).shard(0).without_members());
+    assert_eq!(net.host(4).shard(0).begin_snapshot(), None);
+    net.ensure(&add(4));
+    let one = began().change(&add(4)).unwrap();
+    net.await_members(&[1, 2, 3, 4], &one);
+
+    // The same log on a node that is started with it, entry by entry.
+    fn stepped(config: &mut ShardConfig) {
+        joiner(config);
+        config.apply_entries = 1;
+    }
+    let file = net.host(4).files[0].clone();
+    let mut again = Host::open(4, vec![Some(file)], stepped);
+    again.start();
+    let (mut without, mut with) = (0, 0);
+    for now_ms in 0..200 {
+        again.finish(0, now_ms);
+        let shard = again.shard(0);
+        let some = shard.applied_mark().is_some_and(|mark| mark.index > 0);
+        if !some {
+            continue;
+        }
+        assert_eq!(shard.without_members(), shard.members().is_empty());
+        if shard.without_members() {
+            assert_eq!(shard.begin_snapshot(), None);
+            without += 1;
+        } else {
+            assert_eq!(shard.begin_snapshot().unwrap().members, one);
+            with += 1;
+        }
+    }
+    assert!(without > 20 && with > 0, "{without} and {with}");
+}
+
 #[test]
 fn a_removed_node_that_comes_back_is_told_and_stands_back() {
     let mut net = Net::new(2);

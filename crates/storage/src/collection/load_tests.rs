@@ -1,6 +1,6 @@
 //! Tests of loading: what it takes of the memory, and what it refuses.
 
-use super::tests::{SMALL, TINY, all, elements, engine, members};
+use super::tests::{SMALL, TINY, all, elements, engine, members, sorted};
 use super::*;
 use crate::engine::{Config, Engine};
 use crate::snapshot::{self, Entry, RecordError};
@@ -57,6 +57,13 @@ fn add_wide(engine: &mut Engine, kind: Kind, key: &[u8], i: usize, width: usize)
         Kind::Hash => engine.hash_set(key, &[(field.as_bytes(), value.as_bytes())], false, 0),
         Kind::Set => engine.set_add(key, &[field.as_bytes()], 0),
         Kind::List => engine.list_push(key, End::Back, &[field.as_bytes()], 0),
+        Kind::SortedSet => {
+            // Not in order.
+            let score = (i * 7919 % 10_007) as f64 / 4.0;
+            let members = [(field.as_bytes(), score)];
+            let added = engine.sorted_add(key, &members, SortedAddRule::default(), 0);
+            added.map(|added| added.added)
+        }
     });
     if i.is_multiple_of(16) {
         engine.clean(64 * 1024, 0);
@@ -69,12 +76,12 @@ fn add_wide(engine: &mut Engine, kind: Kind, key: &[u8], i: usize, width: usize)
 /// their number.
 const WIDTH: usize = if cfg!(miri) { 90 } else { 8 };
 
-const KINDS: [Kind; 3] = [Kind::Hash, Kind::Set, Kind::List];
+const KINDS: [Kind; 4] = [Kind::Hash, Kind::Set, Kind::List, Kind::SortedSet];
 
-/// Those that a test fills memory with: under Miri not the sets, which have
-/// the code of the hashes.
+/// Those that a test fills memory with: under Miri not the hashes and the
+/// sets, as sorted sets have their code and more.
 const FILLING: &[Kind] = if cfg!(miri) {
-    &[Kind::Hash, Kind::List]
+    &[Kind::List, Kind::SortedSet]
 } else {
     &KINDS
 };
@@ -139,6 +146,13 @@ fn a_snapshot_loads_under_the_limit_it_was_taken_under() {
                         elements(&mut loaded, b"h", 0),
                         elements(&mut source, b"h", 0)
                     ),
+                    Kind::SortedSet => {
+                        let all = (0, usize::MAX);
+                        assert_eq!(
+                            sorted(&mut loaded, b"h", all, false, 0),
+                            sorted(&mut source, b"h", all, false, 0)
+                        );
+                    }
                 }
             }
         }
@@ -354,6 +368,13 @@ fn what_a_file_says_about_a_small_collection_is_checked() {
         // A list may have an element twice.
         (Kind::List, b"\x01a\x01b\x01a", true),
         (Kind::List, b"\x01a\x017", false),
+        (Kind::SortedSet, b"\x01a\xE0\x02\x01b\xE0\x01", true),
+        (Kind::SortedSet, b"\x01a\xE0\x02\x01a\xE0\x01", false),
+        (Kind::SortedSet, b"\x01a\xE1\x02\x00", false),
+        (Kind::SortedSet, b"\x01a\xE8\0\0\0\0\0\0\xF8\x3F", true),
+        // (This one is 1, which is an integer, and this no number.)
+        (Kind::SortedSet, b"\x01a\xE8\0\0\0\0\0\0\xF0\x3F", false),
+        (Kind::SortedSet, b"\x01a\xE8\0\0\0\0\0\0\xF8\x7F", false),
         // A short string with a long head.
         (Kind::Set, b"\xF0\x01\x00a", false),
     ] {
@@ -402,6 +423,13 @@ fn a_refused_write_takes_no_memory() {
             Kind::Hash => engine.hash_set(b"h", &pairs, false, 0),
             Kind::Set => engine.set_add(b"h", &names, 0),
             Kind::List => engine.list_push(b"h", End::Front, &names, 0),
+            Kind::SortedSet => {
+                let members: Vec<(&[u8], f64)> = (names.iter().enumerate())
+                    .map(|(at, name)| (*name, at as f64))
+                    .collect();
+                let added = engine.sorted_add(b"h", &members, SortedAddRule::default(), 0);
+                added.map(|added| added.added)
+            }
         });
         assert!(!stored);
         assert_eq!(held(&engine), before, "{kind:?}");
@@ -441,11 +469,14 @@ fn a_large_write_is_not_tried_for_every_segment() {
 /// value is that they are looked for next to.
 #[test]
 fn removing_what_is_not_there_copies_nothing() {
-    for kind in [Kind::Hash, Kind::Set] {
+    for kind in [Kind::Hash, Kind::Set, Kind::SortedSet] {
         let mut engine = Engine::new();
         let large = vec![b'x'; 50_000];
         match kind {
             Kind::Hash => engine.hash_set(b"h", &[(b"f", &large)], false, 0),
+            Kind::SortedSet => engine
+                .sorted_add(b"h", &[(&large, 1.0)], SortedAddRule::default(), 0)
+                .map(|added| added.added),
             _ => engine.set_add(b"h", &[&large], 0),
         }
         .unwrap();

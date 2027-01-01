@@ -76,6 +76,12 @@ impl Session {
         self.pending.len() - self.head
     }
 
+    /// How many bytes have to be buffered before the input is looked at
+    /// again.
+    pub fn needed(&self) -> usize {
+        self.needed
+    }
+
     /// Consumes newly received bytes and calls `on_request` for every
     /// complete request, in order, for as long as it returns
     /// [`Flow::Continue`]. The second argument of `on_request` is the

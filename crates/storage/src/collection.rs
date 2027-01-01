@@ -1,5 +1,5 @@
-//! Collections: values that are more than one string. So far hashes, sets and
-//! lists.
+//! Collections: values that are more than one string: hashes, sets, lists and
+//! sorted sets.
 //!
 //! A small collection is one item of the log, like a string, whose value is
 //! its elements one after the other (*packed*). A larger one is *split*:
@@ -13,6 +13,8 @@
 //! * [`set`]: the operations on sets.
 //! * [`list`]: the operations on lists, and [`sequence`], where their chunks
 //!   are.
+//! * [`sorted`]: the operations on sorted sets, and [`order`], where their
+//!   entries are in order.
 //! * [`load`]: reading collections back from a snapshot.
 //! * [`need`]: how much of the memory limit a write can take.
 
@@ -22,8 +24,10 @@ mod hash;
 mod list;
 mod load;
 mod need;
+mod order;
 mod sequence;
 mod set;
+mod sorted;
 mod table;
 
 #[cfg(test)]
@@ -35,7 +39,11 @@ mod load_tests;
 #[cfg(test)]
 mod measure;
 #[cfg(test)]
+mod promise_tests;
+#[cfg(test)]
 mod restart_tests;
+#[cfg(test)]
+mod sorted_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -62,11 +70,13 @@ pub enum KeyType {
     Set,
     /// A list of strings.
     List,
+    /// A set of strings with a score each, in the order of the scores.
+    SortedSet,
 }
 
 /// What a collection is. All share the packed form and the chunks; the
 /// entries of hashes and sets are found by a hash, those of a list by their
-/// place.
+/// place, and those of a sorted set by either.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
     /// An entry is a field and its value.
@@ -76,6 +86,8 @@ pub enum Kind {
     Set,
     /// An entry is an element.
     List,
+    /// An entry is a member and its score.
+    SortedSet,
 }
 
 /// An end of a list.
@@ -95,6 +107,7 @@ impl Kind {
             Tag::HASH | Tag::SPLIT_HASH => Some(Self::Hash),
             Tag::SET | Tag::SPLIT_SET => Some(Self::Set),
             Tag::LIST | Tag::SPLIT_LIST => Some(Self::List),
+            Tag::SORTED_SET | Tag::SPLIT_SORTED_SET => Some(Self::SortedSet),
             _ => None,
         }
     }
@@ -106,6 +119,7 @@ impl Kind {
             Self::Hash => Tag::HASH,
             Self::Set => Tag::SET,
             Self::List => Tag::LIST,
+            Self::SortedSet => Tag::SORTED_SET,
         }
     }
 
@@ -116,13 +130,14 @@ impl Kind {
             Self::Hash => Tag::SPLIT_HASH,
             Self::Set => Tag::SPLIT_SET,
             Self::List => Tag::SPLIT_LIST,
+            Self::SortedSet => Tag::SPLIT_SORTED_SET,
         }
     }
 
     /// Number of elements of an entry.
     pub(crate) fn elements(self) -> usize {
         match self {
-            Self::Hash => 2,
+            Self::Hash | Self::SortedSet => 2,
             Self::Set | Self::List => 1,
         }
     }
@@ -199,6 +214,158 @@ pub struct ListSize {
     pub elements: usize,
     /// Sum of their lengths.
     pub bytes: usize,
+}
+
+/// How much a sorted set holds; see [`SortedSetStore::sorted_size`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SortedSetSize {
+    /// Number of members.
+    pub members: usize,
+    /// Sum of their lengths.
+    pub bytes: usize,
+}
+
+/// Which members [`SortedSetStore::sorted_add`] adds or changes. Several rules
+/// hold together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SortedAddRule {
+    /// Only those the set does not have.
+    pub only_new: bool,
+    /// Only those it has.
+    pub only_old: bool,
+    /// Of those it has, only the ones whose score becomes greater.
+    pub only_greater: bool,
+    /// Of those it has, only the ones whose score becomes less.
+    pub only_less: bool,
+}
+
+impl SortedAddRule {
+    /// Whether a member gets the score `new`, given the one it has.
+    pub fn admits(self, old: Option<f64>, new: f64) -> bool {
+        match old {
+            None => !self.only_old,
+            Some(old) => {
+                !(self.only_new || self.only_greater && new <= old || self.only_less && new >= old)
+            }
+        }
+    }
+}
+
+/// What [`SortedSetStore::sorted_add`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SortedAdded {
+    /// How many members are new.
+    pub added: usize,
+    /// How many had another score before.
+    pub changed: usize,
+}
+
+/// A place in the order of a sorted set that is given by a score.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScoreBound {
+    /// The score.
+    pub score: f64,
+    /// Behind the members that have this score, instead of before them.
+    pub after: bool,
+}
+
+/// The operations on sorted sets: sets whose members have a score, a number,
+/// and are in the order of the scores. Members with the same score are in the
+/// order of their bytes. What [`CollectionStore`] says about hashes goes for
+/// sorted sets as well.
+pub trait SortedSetStore: CollectionStore {
+    /// Adds members with their scores, creating the set if the key is missing,
+    /// or gives those that are there another score, as far as `rule` admits it.
+    /// The members are treated one after the other.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectionError`]. Either all of it is done or nothing.
+    ///
+    /// # Panics
+    ///
+    /// If a score is not a number.
+    fn sorted_add(
+        &mut self,
+        key: &[u8],
+        members: &[(&[u8], f64)],
+        rule: SortedAddRule,
+        now_ms: u64,
+    ) -> Result<SortedAdded, CollectionError>;
+
+    /// Removes members of a sorted set and returns how many of them it had.
+    /// Like [`ShardStore::del`] it never fails for want of memory.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else.
+    fn sorted_remove(
+        &mut self,
+        key: &[u8],
+        members: &[&[u8]],
+        now_ms: u64,
+    ) -> Result<usize, WrongType>;
+
+    /// The score of a member, `None` if the set does not have it.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else.
+    fn sorted_score(
+        &mut self,
+        key: &[u8],
+        member: &[u8],
+        now_ms: u64,
+    ) -> Result<Option<f64>, WrongType>;
+
+    /// How many members are before this one in the order, and its score.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else.
+    fn sorted_rank(
+        &mut self,
+        key: &[u8],
+        member: &[u8],
+        now_ms: u64,
+    ) -> Result<Option<(usize, f64)>, WrongType>;
+
+    /// How many members are before `bound`.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else.
+    fn sorted_before(
+        &mut self,
+        key: &[u8],
+        bound: ScoreBound,
+        now_ms: u64,
+    ) -> Result<usize, WrongType>;
+
+    /// How many members the set has and how long they are together, without
+    /// going through them. Zeros for a missing key.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else.
+    fn sorted_size(&mut self, key: &[u8], now_ms: u64) -> Result<SortedSetSize, WrongType>;
+
+    /// Calls `visit` with up to `count` members and their scores from number
+    /// `from` on (`from_and_count`), in order, until `visit` breaks. With `reversed` they are
+    /// counted and visited from the last to the first.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else; `visit` has not been
+    /// called then.
+    fn sorted_range(
+        &mut self,
+        key: &[u8],
+        from_and_count: (usize, usize),
+        reversed: bool,
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>, f64) -> ControlFlow<()>,
+    ) -> Result<(), WrongType>;
 }
 
 /// The operations on lists. What [`CollectionStore`] says about hashes goes
@@ -322,7 +489,7 @@ pub trait SetStore: CollectionStore {
 
 /// The operations on collections, next to those of [`ShardStore`]: what
 /// concerns all types, and hashes. Those on sets are in [`SetStore`], those
-/// on lists in [`ListStore`].
+/// on lists in [`ListStore`], those on sorted sets in [`SortedSetStore`].
 ///
 /// The rules of the [crate documentation](crate) on time and expiry apply:
 /// a collection expires as a whole, with its key. A key without elements

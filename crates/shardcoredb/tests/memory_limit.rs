@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use common::process::{Server, TempDir, expect, info, replicated, roundtrip};
+use common::process::{IO_TIMEOUT, Server, TempDir, expect, info, replicated, roundtrip};
 use common::script::{Rng, bulk, request};
 
 const MIB: usize = 1 << 20;
@@ -374,7 +374,9 @@ fn a_full_server_starts_with_its_own_snapshot() {
 
         let replies = exchange(&mut c, &request(&[b"BGSAVE"]), 1);
         assert!(replies[0].starts_with('+'), "{replies:?}");
+        let deadline = Instant::now() + 3 * IO_TIMEOUT;
         while info(&mut c, "persistence", "rdb_bgsave_in_progress") != "0" {
+            assert!(Instant::now() < deadline, "the snapshot does not end");
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(info(&mut c, "persistence", "rdb_last_bgsave_status"), "ok");
@@ -445,7 +447,6 @@ fn a_full_server_starts_with_its_own_snapshot() {
 mod replicated_node {
     use std::fs;
     use std::path::Path;
-    use std::time::Instant;
 
     use super::*;
 

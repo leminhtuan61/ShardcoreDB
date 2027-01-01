@@ -23,7 +23,7 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 | `TTL key`, `PTTL key` | |
 | `PERSIST key` | |
 | `INCR key`, `INCRBY key increment`, `DECR key`, `DECRBY key decrement` | 64-bit signed integers. The key keeps its time limit. |
-| The commands on [hashes](#hashes), [sets](#sets) and [lists](#lists), and `TYPE key` | Not on a node started with `--peers`. |
+| The commands on [hashes](#hashes), [sets](#sets), [lists](#lists) and [sorted sets](#sorted-sets), and `TYPE key` | Not on a node started with `--peers`. |
 | `MULTI`, `EXEC`, `DISCARD` | The commands between `MULTI` and `EXEC` are carried out as one step, whichever shards their keys are on: other clients see all of their effects or none ([how](architecture.md#transactions), [differences from Redis](architecture.md#differences-from-redis)). At most 16,384 commands and 16 MiB. With `--multi-key split` all keys must be on one shard, otherwise the command is refused with a `CROSSSLOT` error and `EXEC` with `EXECABORT`. Not available on a node started with `--peers`. |
 | `WATCH key [key ...]`, `UNWATCH` | `EXEC` carries the transaction out only if none of the watched keys has been written, has expired or was evicted since; otherwise it answers a null array ([what counts as a change](architecture.md#watch)). `EXEC`, `DISCARD` and `UNWATCH` give up all watched keys. Keys of any shards, with `--multi-key split` of one shard. Not available on a node started with `--peers`. |
 | `DBSIZE` | Keys on all shards, added up; each shard counts at its own moment, after every command that has been answered. Can include expired keys that have not been removed yet. On a node started with `--peers` it is a read of every shard, answered by the node that leads; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
@@ -42,8 +42,8 @@ the time of the shard's log; see [Expiry and time](replication.md#expiry-and-tim
 
 ## Collections
 
-A key can hold a collection instead of a string: a hash, a set or a list. `TYPE key` answers with
-`string`, `hash`, `set`, `list` or `none`.
+A key can hold a collection instead of a string: a hash, a set, a list or a sorted
+set. `TYPE key` answers with `string`, `hash`, `set`, `list`, `zset` or `none`.
 
 ### Hashes
 
@@ -90,6 +90,25 @@ from -1 at the back.
 | `LLEN key` | The number of elements |
 | `LINDEX key index` | The element, or nil |
 
+### Sorted sets
+
+Strings, each at most once and with a score, a number. They are in the order of their scores, and
+those with the same score in the order of their bytes. A rank counts from 0 at the lowest score;
+in a range -1 is the last.
+
+| Command | Reply |
+|---|---|
+| `ZADD key [NX \| XX] [GT \| LT] [CH] [INCR] score member [score member ...]` | How many of the members are new, with `CH` also those whose score has changed. All of them are stored or, if there is no memory for all of them, none. With `INCR`, for one member, what `ZINCRBY` does; nil if an option is against it |
+| `ZREM key member [member ...]` | How many of the members were there. The key goes with its last member |
+| `ZSCORE key member` | The score, or nil |
+| `ZINCRBY key increment member` | The new score; a missing member counts as 0 |
+| `ZRANK key member [WITHSCORE]` | The rank, or nil; with the option rank and score, or a nil array |
+| `ZCARD key` | The number of members |
+| `ZRANGE key start stop [REV] [WITHSCORES]` | The members from rank `start` to `stop`, both included. With `REV` ranks count from the highest score, and the members come in that order |
+| `ZRANGE key min max BYSCORE [REV] [LIMIT offset count] [WITHSCORES]` | The members with a score from `min` to `max`, which can be `-inf` and `+inf`; `(` in front of one leaves out the score itself. With `REV` the highest comes first, and `max` is given before `min` |
+
+A score is a 64-bit floating-point number. Whole numbers up to 2^53 are exact.
+
 ### What holds for all of them
 
 A command on one type that meets a key of another, and `GET` or one of the `INCR` family that
@@ -101,24 +120,30 @@ key; fields, members and elements have none.
 
 Differences from Redis:
 
-- **An `HSET`, `SADD`, `LPUSH` or `RPUSH` that runs out of memory stores nothing.** The room for the whole
+- **An `HSET`, `SADD`, `LPUSH`, `RPUSH` or `ZADD` that runs out of memory stores nothing.** The room for the whole
   command is checked first; the reply is `-OOM the shard is out of memory`. (An `MSET` with
-  all keys on one shard can store some of its pairs.) `HDEL`, `SREM`, `LPOP`, `RPOP` and `DEL` work
+  all keys on one shard can store some of its pairs.) `HDEL`, `SREM`, `LPOP`, `RPOP`, `ZREM` and `DEL` work
   whether or not there is memory left.
 - **A reply that could not be delivered is an error.** When the reply to `HGETALL`, `HKEYS`,
-  `HVALS`, `HMGET`, `SMEMBERS`, `LRANGE`, or `LPOP` or `RPOP` with a count, alone would be longer than `--output-buffer-hard-limit`, the
+  `HVALS`, `HMGET`, `SMEMBERS`, `LRANGE`, `ZRANGE`, or `LPOP` or `RPOP` with a count, alone would be longer than `--output-buffer-hard-limit`, the
   reply is `-ERR the reply is longer than the hard limit of the output buffer, <n> bytes`, and
   the connection stays open. Redis builds the reply and then closes the connection, if it has
   such a limit for the client. An `LPOP` or `RPOP` with that answer has removed nothing. With the limit off (`0`) there is no such check.
 - The order of fields and members is not that of Redis, and it changes when some are added or
   removed. Small collections list them in no promised order either; a set of integers is not
   sorted.
+- **Scores.** A score cannot be written in hexadecimal (`0x10`), and `-0` is `0`. A score is
+  returned with the fewest digits that are read as the same number; those of Redis can be others
+  where about 17 digits are needed.
 - Collections are not [evicted](configuration.md#eviction), whatever the policy.
 - `HSCAN`, `HINCRBYFLOAT`, `HRANDFIELD`, `HMSET`, time limits on fields (`HEXPIRE` and
   others), `SSCAN`, `SPOP`, `SRANDMEMBER`, `SMISMEMBER`, `SMOVE`, the commands on several sets
   (`SINTER`, `SUNION`, `SDIFF` and the others), `LPUSHX`, `RPUSHX`, `LSET`, `LINSERT`, `LREM`,
   `LTRIM`, `LPOS`, `LMOVE`, `RPOPLPUSH`, `LMPOP`, the commands that wait for an element (`BLPOP`,
-  `BRPOP`, `BLMOVE`, `BLMPOP`), `OBJECT` and `MEMORY` are not supported.
+  `BRPOP`, `BLMOVE`, `BLMPOP`), ranges of a sorted set by member (`BYLEX`), `ZREVRANK`, `ZCOUNT`,
+  `ZMSCORE`, `ZPOPMIN`, `ZPOPMAX`, `ZRANGEBYSCORE`, `ZREVRANGE` and the other older names for what
+  `ZRANGE` does, `ZRANGESTORE`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZRANDMEMBER`, `ZSCAN`, the
+  commands on several sorted sets, `OBJECT` and `MEMORY` are not supported.
 
 How collections are stored, and what a field costs, is under
 [Data types](architecture.md#data-types).
@@ -158,7 +183,7 @@ on keys; the others refuse them.
 | `MULTI`, `EXEC`, `DISCARD`, `WATCH` | There are no transactions: `WATCH` is refused, `MULTI` is answered `+OK`, every command after it is refused, and `EXEC` is answered with `EXECABORT`. Nothing was done | The same |
 | `DBSIZE` | A read of every shard, after the writes before it | Refused like a command on a key |
 | `INFO` (sections `memory`, `persistence`, `stats`, `keyspace`), `DEBUG KEYS` | After the writes before them | Answered from what the node holds: diagnostics, not a read of the cluster |
-| `INFO` (sections `server`, `clients`, `replication`), `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `COMMAND`, `CLIENT` | Answered at once | Answered at once |
+| `INFO` (sections `server`, `clients`, `replication`), `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `DEBUG CONNECTIONS`, `COMMAND`, `CLIENT` | Answered at once | Answered at once |
 | `BGSAVE`, `SAVE` | A snapshot of every shard of that node | The same |
 | `MEMBER LIST` | The members of the cluster as the node has them | The same |
 | `MEMBER ADD`, `MEMBER PROMOTE`, `MEMBER REMOVE` | Change the members, one node at a time; see [Changing the members](replication.md#changing-the-members) | `-READONLY Node N leads the cluster; nothing was done, send the command there` |
@@ -234,6 +259,7 @@ A few commands exist only so that clients can connect without errors:
 |---|---|
 | `DEBUG CORE`, `DEBUG SHARD key` | The number of the thread serving the connection, and of the shard (thread) that owns `key`. |
 | `DEBUG KEYS` | The number of keys the shard of the thread serving the connection holds, expired keys that have not been removed yet included. Answered by every node of a cluster, from what that node holds. |
+| `DEBUG CONNECTIONS` | What the thread serving the connection holds for each of its connections: a line for the thread and one for each connection, as `name=value`. `unparsed` bytes were received and not taken yet, `results_awaited` counts the results that other threads or the log still owe, and `recv_armed=0` means that the thread does not read from the connection, for the reason given by `paused`, `turn_over` or `disk_hold`. Its form can change with any version. |
 | `DEBUG COPY key` | `1` if the thread serving the connection would answer a read of `key` from a [hot-key copy](configuration.md#hot-keys), `0` otherwise. |
 
 ## Usage patterns
