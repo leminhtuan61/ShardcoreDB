@@ -8,6 +8,7 @@
 //! process stops and whatever a power loss then takes.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 
 use io_uring::IoUring;
@@ -21,6 +22,7 @@ use shardcoredb_replication::wal::{
 };
 
 use super::*;
+use crate::filejob::wait_for;
 
 /// A data directory of its own for a test, removed when the test ends.
 struct TestDir {
@@ -199,13 +201,26 @@ impl Disk {
         self.current.is_some()
     }
 
-    /// Waits for the request in the kernel and hands its completion over.
-    fn reap(&mut self) {
-        self.ring.submit_and_wait(1).unwrap();
+    /// Waits for the request in the kernel and returns its result.
+    fn completion(&mut self) -> i32 {
+        wait_for(&mut self.ring, 1);
         let cqe = self.ring.completion().next().unwrap();
         assert_eq!(cqe.user_data(), USER_DATA);
+        cqe.result()
+    }
+
+    /// Waits for the request in the kernel and hands its completion over.
+    fn reap(&mut self) {
+        let mut result = self.completion();
+        while result == -libc::EINTR {
+            // A signal to this process: the writer makes the request again.
+            self.wal.complete(result);
+            let entry = self.wal.next_entry().expect("the same request");
+            // SAFETY: as in `submit`.
+            unsafe { self.ring.submission().push(&entry).unwrap() };
+            result = self.completion();
+        }
         let op = self.current.take().unwrap();
-        let mut result = cqe.result();
         assert!(
             result >= 0,
             "{op}: {}",
@@ -215,6 +230,11 @@ impl Disk {
             && op.starts_with(prefix)
         {
             self.fail = None;
+            if op.starts_with("create") || op.starts_with("reopen") {
+                // SAFETY: a file the kernel has just opened for the
+                // request, which the writer is not told of.
+                drop(unsafe { OwnedFd::from_raw_fd(result) });
+            }
             result = -errno;
         }
         let mut words = op.split(' ');
@@ -991,6 +1011,34 @@ fn interrupted_writes_and_syncs_are_made_again() {
     drop(disk);
     let (_, _, shard) = reopen(&dir, 0);
     assert_eq!(lens(&shard), [100; 4]);
+}
+
+/// A signal to the process can end any request, also those around a new
+/// segment: the log goes on, and its files are as if nothing had happened.
+#[test]
+fn what_is_interrupted_around_a_new_segment_is_made_again() {
+    for failing in ["create", "fallocate", "write", "syncdata", "syncdir"] {
+        let dir = TestDir::new("interrupted-segment");
+        let (mut disk, mut synth) = new_log(&dir);
+        disk.put(&mut synth, 100, true);
+        disk.run();
+        disk.take_ops();
+
+        disk.fail = Some((failing, libc::EINTR));
+        disk.roll(&mut synth);
+        disk.put(&mut synth, 50, true);
+        disk.run();
+        assert_eq!(disk.wal.remove(&[0]), 1);
+        disk.run();
+        assert!(disk.fail.is_none(), "{failing} was not asked for");
+        assert!(disk.wal.failed().is_none(), "{failing}");
+        let ops = disk.take_ops();
+        let twice = ops.windows(2).filter(|pair| pair[0] == pair[1]).count();
+        assert_eq!(twice, 1, "{failing}: {ops:?}");
+        let end = (1, synth.offset);
+        assert_eq!((disk.wal.written(), disk.wal.synced()), (end, end));
+        assert_eq!(names(&disk.dir).len(), 1, "{failing}");
+    }
 }
 
 #[test]

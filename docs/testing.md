@@ -157,6 +157,12 @@ done
 Every test prints how many commands were refused and how many got no reply so far in the
 run. The test that is skipped stops nodes itself and expects them to stay stopped.
 
+A test of several nodes that ends with "no node leads every shard" on a machine whose disk
+is very busy may have met a limit of the cluster and not a fault: no election succeeds
+while a sync takes about as long as the election timeout
+([why](replication.md#the-election-timeout-and-the-disk)). Waiting longer does not help
+then; a longer timeout does, e.g. `SHARDCOREDB_TEST_ELECTION_TICKS=500`.
+
 The workspace builds everywhere, but the server and its integration tests need Linux. On
 other hosts `make check` covers only the portable parts; run the full set in the development
 container (see [`docker/dev/`](../docker/dev/README.md)):

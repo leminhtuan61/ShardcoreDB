@@ -102,7 +102,12 @@ fn count(stream: &mut TcpStream, section: &str, name: &str) -> u64 {
 /// Waits until a figure of `INFO` has the expected value.
 #[track_caller]
 fn wait_for(stream: &mut TcpStream, section: &str, name: &str, expected: u64) {
-    let deadline = Instant::now() + IO_TIMEOUT;
+    wait_up_to(IO_TIMEOUT, stream, section, name, expected);
+}
+
+#[track_caller]
+fn wait_up_to(limit: Duration, stream: &mut TcpStream, section: &str, name: &str, expected: u64) {
+    let deadline = Instant::now() + limit;
     loop {
         let found = count(stream, section, name);
         if found == expected {
@@ -602,7 +607,12 @@ fn the_hard_limit_holds_for_requests_that_arrived_together() {
         // As much as the socket buffers take is waiting for the server.
         thread::sleep(Duration::from_millis(300));
         server.signal(libc::SIGCONT);
-        wait_for(
+        // A replicated node makes a gigabyte of replies before it gets to
+        // anything else, which takes as long as it is given processors.
+        let limit = 6 * IO_TIMEOUT;
+        control.set_read_timeout(Some(limit)).unwrap();
+        wait_up_to(
+            limit,
             &mut control,
             "stats",
             "client_output_buffer_limit_disconnections",
