@@ -1,16 +1,18 @@
-//! Hashes and sets in an engine that evicts: they stay, whole, whatever goes around
+//! Collections in an engine that evicts: they stay, whole, whatever goes around
 //! them, and the engine finds the room there is next to them.
 
 use super::CollectionStore;
 use super::table::Limits;
-use super::tests::{Contents, Held, SMALL, TINY, all, engine as engine_with, members, more_runs};
+use super::tests::{
+    Contents, Held, SMALL, TINY, all, elements, engine as engine_with, members, more_runs, pop,
+};
 use crate::engine::{Config, Engine};
 use crate::evict_tests::idle::comes_to_rest;
 use crate::snapshot;
 use crate::snapshot_tests::Rng;
 use crate::{
-    CollectionError, Demand, EvictionPolicy, HashMapStore, Room, SetExpiry, SetOptions, SetOutcome,
-    SetStore, ShardStore, SnapshotProgress, StoreError,
+    CollectionError, Demand, End, EvictionPolicy, HashMapStore, ListStore, Room, SetExpiry,
+    SetOptions, SetOutcome, SetStore, ShardStore, SnapshotProgress, StoreError,
 };
 
 const POLICIES: [EvictionPolicy; 2] = [EvictionPolicy::AllKeysClock, EvictionPolicy::VolatileClock];
@@ -109,6 +111,13 @@ fn assert_holds(engine: &mut Engine, expected: &Contents, now: u64, context: &st
                     "{context}"
                 );
             }
+            Held::List(expected) => {
+                assert_eq!(
+                    elements(engine, key, now).as_ref(),
+                    Ok(expected),
+                    "{context}"
+                );
+            }
         }
     }
     assert_eq!(engine.len(), expected.len(), "{context}");
@@ -120,6 +129,7 @@ struct Seen {
     refused: usize,
     split: usize,
     split_sets: usize,
+    split_lists: usize,
     large: usize,
     snapshots: usize,
 }
@@ -195,6 +205,30 @@ fn run(seed: u64, policy: EvictionPolicy, seen: &mut Seen) {
                     );
                 }
                 seen.split += usize::from(engine.split_hash_id(&hash, now).is_some());
+            }
+            14 if rng.one_in(3) => {
+                let list = format!("list:{}", rng.below(3)).into_bytes();
+                let end = [End::Front, End::Back][rng.below(2) as usize];
+                let count = 1 + rng.below(40) as usize;
+                if rng.one_in(3) {
+                    let expected = pop(&mut model, &list, end, count, now);
+                    let popped = pop(&mut engine, &list, end, count, now);
+                    assert_eq!(popped, expected, "{context}");
+                } else {
+                    let value = vec![b'a' + rng.below(26) as u8; rng.below(60) as usize];
+                    let values = vec![&value[..]; count];
+                    let (answer, _) = write(&mut engine, now, |engine| {
+                        engine.list_push(&list, end, &values, now)
+                    });
+                    follow(&mut engine, &mut model, now, &mut evicted, &context);
+                    if answer == Err(StoreError::OutOfMemory.into()) {
+                        seen.refused += 1;
+                    } else {
+                        let expected = model.list_push(&list, end, &values, now);
+                        assert_eq!(answer, expected, "{context}");
+                    }
+                    seen.split_lists += usize::from(engine.split_hash_id(&list, now).is_some());
+                }
             }
             14 if rng.one_in(2) => {
                 let set = format!("set:{}", rng.below(4)).into_bytes();

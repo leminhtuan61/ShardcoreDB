@@ -100,6 +100,9 @@ pub(super) struct Turn {
     kept: Bytes,
     /// The size of the item that was last refused for want of room.
     pub(super) wanted: usize,
+    /// [`Log::takes`] has said that the items of the write under way have
+    /// room, all of them.
+    pub(super) admitted: bool,
 }
 
 impl Log {
@@ -147,9 +150,18 @@ impl Log {
     /// Segments' worth that a large item leaves unused: one for the cleaner,
     /// and in a log that evicts another for the head. Otherwise the log
     /// would be short of room as soon as it has the item, and the next
-    /// write would evict it again.
+    /// write would evict it again. An item that [`takes`](Self::takes) has
+    /// counted with others does without: the head has what it needs for
+    /// those, and a write must not fail halfway.
     pub(super) fn large_reserve(&self) -> usize {
-        1 + usize::from(self.turn.evicts != Evicts::Nothing)
+        1 + usize::from(self.turn.evicts != Evicts::Nothing && !self.turn.admitted)
+    }
+
+    /// A write begins: what [`takes`](Self::takes) has said was for the last
+    /// one.
+    #[inline]
+    pub(crate) fn begin_write(&mut self) {
+        self.turn.admitted = false;
     }
 
     /// Bytes of the live items that no policy lets go.
@@ -164,6 +176,11 @@ impl Log {
             log: self.live - volatile.log,
             large: self.large_bytes - volatile.large,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lasting_bytes(&self) -> usize {
+        self.lasting().total()
     }
 
     /// What `bytes` take from the log, in the unit of
