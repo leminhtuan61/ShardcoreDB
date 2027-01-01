@@ -87,6 +87,7 @@ enum Reply {
     Error(String),
     Integer(i64),
     Bulk(Option<Vec<u8>>),
+    Array(Vec<Reply>),
 }
 
 impl Reply {
@@ -101,6 +102,13 @@ impl Reply {
         match self {
             Self::Bulk(Some(bytes)) => String::from_utf8(bytes.clone()).unwrap(),
             other => panic!("expected a bulk string, got {other:?}"),
+        }
+    }
+
+    fn array(&self) -> &[Reply] {
+        match self {
+            Self::Array(replies) => replies,
+            other => panic!("expected an array, got {other:?}"),
         }
     }
 }
@@ -156,6 +164,7 @@ impl Client {
                 self.at += len + 2;
                 Reply::Bulk(Some(bytes))
             }
+            "*" => Reply::Array((0..rest.parse().unwrap()).map(|_| self.reply()).collect()),
             _ => panic!("unexpected reply {line:?}"),
         };
         if self.at == self.buf.len() {
@@ -981,6 +990,25 @@ fn a_disk_that_stands_still(threads: usize) {
         assert_eq!(client.reply().text().len(), VALUE, "{context}");
         assert_eq!(client.reply(), Reply::Bulk(None), "{context}");
     }
+    // Of a transaction only the `EXEC` can have to wait, and only if it has
+    // something to write.
+    let queued = Reply::Simple("QUEUED".to_owned());
+    for command in [&[&b"MULTI"[..]][..], &[b"GET", b"key:7"], &[b"EXEC"]] {
+        other.stream.write_all(&request(command)).unwrap();
+    }
+    assert_eq!(other.reply(), ok, "{context}");
+    assert_eq!(other.reply(), queued, "{context}");
+    assert_eq!(other.reply().array().len(), 1, "{context}");
+    let mut transaction = Client::new(&server);
+    assert_eq!(transaction.command(&[b"MULTI"]), ok, "{context}");
+    for command in [
+        &[&b"SET"[..], b"in:a", b"1"][..],
+        &[b"MSET", b"in:b", b"2", b"in:c", b"3"],
+        &[b"INCR", b"in:a"],
+    ] {
+        assert_eq!(transaction.command(command), queued, "{context}");
+    }
+    transaction.stream.write_all(&request(&[b"EXEC"])).unwrap();
     for key in 0..200 {
         let name = format!("key:{}", key * (KEYS / 200));
         assert_eq!(
@@ -991,7 +1019,8 @@ fn a_disk_that_stands_still(threads: usize) {
     }
     // None of the writes was executed: the store is as large as it was.
     assert_eq!(other.command(&[b"DBSIZE"]).integer(), KEYS as i64);
-    for (client, _) in &mut writers {
+    let waiting = writers.iter_mut().map(|(client, _)| client);
+    for client in waiting.chain([&mut transaction]) {
         client.stream.set_nonblocking(true).unwrap();
         let error = client.stream.read(&mut [0; 1]).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{context}");
@@ -1020,6 +1049,11 @@ fn a_disk_that_stands_still(threads: usize) {
             assert_eq!(client.reply(), expected, "{context}");
         }
     }
+    assert_eq!(
+        transaction.reply().array(),
+        [ok.clone(), ok.clone(), Reply::Integer(2)],
+        "{context}"
+    );
     while answered < KEYS {
         assert_eq!(client.reply(), ok, "{context}");
         answered += 1;

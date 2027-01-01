@@ -28,6 +28,15 @@
 //! connections, used one at a time: each batch is answered in full by both
 //! servers before the next one is sent, so both see the same sequence.
 //!
+//! # Transactions
+//!
+//! With `--transactions` runs of up to eight commands of a batch are sent
+//! between `MULTI` and `EXEC`. The commands are the same; the elements of
+//! the reply to `EXEC` are judged as the replies to the commands. If one of
+//! them is refused when it is queued, both servers must carry out none. Left
+//! outside of transactions is what ShardcoreDB answers differently there:
+//! `DBSIZE`, and `MSETNX` on keys of several shards.
+//!
 //! # Collections
 //!
 //! Every type of command is sent to every key, so commands meet keys of
@@ -118,6 +127,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::ops::Range;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -141,6 +151,7 @@ Options:
                                 What ShardcoreDB was started with: with split, as on a
                                 replicated node, MSETNX is not sent on keys of several
                                 shards [default: atomic]
+      --transactions            Send some of the commands between MULTI and EXEC
 ";
 
 /// How far a server's idea of the time may lag behind the harness clock, in
@@ -193,6 +204,7 @@ struct Options {
     replicated_node: bool,
     /// ShardcoreDB runs with `--multi-key split`.
     split: bool,
+    transactions: bool,
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -216,6 +228,7 @@ fn parse_args() -> Result<Options, String> {
         redis_version: None,
         replicated_node: false,
         split: false,
+        transactions: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(option) = args.next() {
@@ -236,6 +249,7 @@ fn parse_args() -> Result<Options, String> {
                     _ => return Err("--multi-key takes atomic or split".to_owned()),
                 }
             }
+            "--transactions" => options.transactions = true,
             "-h" | "--help" => return Err("help requested".to_owned()),
             other => return Err(format!("unknown option '{other}'")),
         }
@@ -458,6 +472,37 @@ impl Generator {
 
     fn several_keys(&mut self, most: i64) -> Vec<usize> {
         (0..self.rng.between(1, most)).map(|_| self.key()).collect()
+    }
+
+    /// The runs of commands of `batch`, from `first` on, that are sent as
+    /// transactions. With `tagged` they name only keys with the hash tag.
+    fn transactions(&mut self, batch: &[Command], first: usize, tagged: bool) -> Vec<Range<usize>> {
+        let has_tag = |key: &usize| key % 4 == 3;
+        let fits = |command: &Command| {
+            let keys = &command.keys;
+            let one_shard = keys.iter().all(has_tag) || keys.iter().all(|key| *key == keys[0]);
+            command.kind != Kind::Dbsize
+                && (command.kind != Kind::Msetnx || one_shard)
+                && (!tagged || keys.iter().all(has_tag))
+        };
+        let mut found = Vec::new();
+        let mut at = first;
+        while at < batch.len() {
+            if !self.rng.one_in(4) {
+                at += 1;
+                continue;
+            }
+            let most = self.rng.between(0, 8) as usize;
+            let len = batch[at..]
+                .iter()
+                .take(most)
+                .take_while(|command| fits(command))
+                .count();
+            // Now and then an empty one.
+            found.push(at..at + len);
+            at += len.max(1);
+        }
+        found
     }
 
     /// Keys of one shard: some of those with the hash tag `{t}`, or one key
@@ -1130,6 +1175,10 @@ struct Stats {
     /// Keys deleted on both servers because the servers might have
     /// disagreed about them.
     resyncs: u64,
+    /// Transactions, and those of them that both servers refused because of
+    /// a command in them.
+    transactions: u64,
+    transactions_refused: u64,
     /// Times a key was found to have outlived its deadline: the commands
     /// after that saw it expired on both servers.
     expirations: u64,
@@ -1670,6 +1719,19 @@ impl Conn {
         Ok(())
     }
 
+    /// Sends `requests`, in which the commands of each of `transactions`
+    /// stand between `MULTI` and `EXEC`, and returns the replies to the
+    /// `count` commands. See [`unframe`].
+    fn exchange_framed(
+        &mut self,
+        requests: &[u8],
+        count: usize,
+        transactions: &[Range<usize>],
+    ) -> io::Result<Framed> {
+        let replies = self.exchange(requests, count + 2 * transactions.len())?;
+        Ok(unframe(replies, transactions))
+    }
+
     fn command(&mut self, args: &[&[u8]]) -> io::Result<Vec<u8>> {
         let command = Command::new(
             args.iter().map(|arg| arg.to_vec()).collect(),
@@ -1680,6 +1742,80 @@ impl Conn {
         command.encode(&mut request);
         Ok(self.exchange(&request, 1)?.remove(0))
     }
+}
+
+/// The replies to a batch with transactions.
+struct Framed {
+    /// The reply to each command: for one in a transaction that was carried
+    /// out its element of the reply to `EXEC`, else what it was answered
+    /// when it was queued.
+    replies: Vec<Vec<u8>>,
+    /// For each transaction whether it was carried out, and everything that
+    /// is not in `replies`: the replies to `MULTI` and to the commands when
+    /// they were queued, and that to `EXEC` if it is not an array.
+    frames: Vec<(bool, Vec<u8>)>,
+}
+
+fn unframe(all: Vec<Vec<u8>>, transactions: &[Range<usize>]) -> Framed {
+    let mut all = all.into_iter();
+    let mut replies = Vec::new();
+    let mut frames = Vec::new();
+    for transaction in transactions {
+        replies.extend(all.by_ref().take(transaction.start - replies.len()));
+        let mut frame = all.next().unwrap_or_default();
+        let queued: Vec<Vec<u8>> = all.by_ref().take(transaction.len()).collect();
+        frame.extend(queued.concat());
+        let exec = all.next().unwrap_or_default();
+        let elements = elements(&exec);
+        let done = elements.as_ref().map(Vec::len) == Some(transaction.len());
+        match elements {
+            Some(elements) if done => replies.extend(elements),
+            _ => {
+                frame.extend(exec);
+                replies.extend(queued);
+            }
+        }
+        frames.push((done, frame));
+    }
+    replies.extend(all);
+    Framed { replies, frames }
+}
+
+/// The elements of an array as received, `None` if `reply` is none.
+fn elements(reply: &[u8]) -> Option<Vec<Vec<u8>>> {
+    /// The first reply of `bytes` and what follows it.
+    fn split(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+        let line = bytes.windows(2).position(|pair| pair == b"\r\n")? + 2;
+        let number = || std::str::from_utf8(&bytes[1..line - 2]).ok()?.parse().ok();
+        let end = match bytes[0] {
+            b'$' => match number()? {
+                -1 => line,
+                len => line + len as usize + 2,
+            },
+            b'*' => {
+                let mut rest = &bytes[line..];
+                let count: i64 = number()?;
+                for _ in 0..count {
+                    rest = split(rest)?.1;
+                }
+                bytes.len() - rest.len()
+            }
+            _ => line,
+        };
+        bytes.split_at_checked(end)
+    }
+    if reply.first() != Some(&b'*') || reply.starts_with(b"*-1") {
+        return None;
+    }
+    let header = reply.windows(2).position(|pair| pair == b"\r\n")? + 2;
+    let mut rest = &reply[header..];
+    let mut elements = Vec::new();
+    while !rest.is_empty() {
+        let (element, after) = split(rest)?;
+        elements.push(element.to_vec());
+        rest = after;
+    }
+    Some(elements)
 }
 
 fn invalid(message: String) -> io::Error {
@@ -1740,14 +1876,28 @@ impl Harness {
         &mut self,
         batch: &[Command],
         resyncs: usize,
+        transactions: &[Range<usize>],
         conn: usize,
         context: &str,
     ) -> io::Result<bool> {
         self.wait_for_deadlines(batch);
         let mut requests = Vec::new();
-        for command in batch {
-            command.encode(&mut requests);
+        let mut frames = transactions.iter().peekable();
+        for at in 0..=batch.len() {
+            while let Some(frame) = frames.next_if(|frame| frame.start == at) {
+                requests.extend_from_slice(b"*1\r\n$5\r\nMULTI\r\n");
+                for command in &batch[frame.clone()] {
+                    command.encode(&mut requests);
+                }
+                requests.extend_from_slice(b"*1\r\n$4\r\nEXEC\r\n");
+            }
+            if let Some(command) = batch.get(at)
+                && !transactions.iter().any(|frame| frame.contains(&at))
+            {
+                command.encode(&mut requests);
+            }
         }
+        let count = batch.len();
 
         let a = now_ms();
         let sent = Instant::now();
@@ -1757,15 +1907,16 @@ impl Harness {
             self.redis[conn].stream.write_all(&requests)?;
             self.shardcoredb[conn].stream.write_all(&requests)?;
             (
-                self.redis[conn].exchange(&[], batch.len())?,
-                self.shardcoredb[conn].exchange(&[], batch.len())?,
+                self.redis[conn].exchange_framed(&[], count, transactions)?,
+                self.shardcoredb[conn].exchange_framed(&[], count, transactions)?,
             )
         } else {
             let redis = &mut self.redis[conn];
             let shardcoredb = &mut self.shardcoredb[conn];
             thread::scope(|scope| {
-                let other = scope.spawn(|| shardcoredb.exchange(&requests, batch.len()));
-                let redis = redis.exchange(&requests, batch.len());
+                let other =
+                    scope.spawn(|| shardcoredb.exchange_framed(&requests, count, transactions));
+                let redis = redis.exchange_framed(&requests, count, transactions);
                 let shardcoredb = other.join().expect("the exchange thread panicked");
                 io::Result::Ok((redis?, shardcoredb?))
             })?
@@ -1778,7 +1929,42 @@ impl Harness {
             .batch_micros
             .push(sent.elapsed().as_micros() as u64);
 
+        // Everything a transaction is answered besides the replies of its
+        // commands is the same.
+        for (at, transaction) in transactions.iter().enumerate() {
+            let (one, other) = (&redis.frames[at], &shardcoredb.frames[at]);
+            if one != other {
+                println!("\nDIVERGENCE: a transaction is answered differently");
+                println!("  {context}, commands {transaction:?} of the batch");
+                for command in &batch[transaction.clone()] {
+                    println!("    {}", command.text());
+                }
+                println!(
+                    "  carried out by Redis: {}, by ShardcoreDB: {}",
+                    one.0, other.0
+                );
+                println!("  Redis:      {}", lossy(&one.1));
+                println!("  ShardcoreDB: {}", lossy(&other.1));
+                return Ok(false);
+            }
+            self.stats.transactions += 1;
+            self.stats.transactions_refused += u64::from(!one.0);
+        }
+        let refused = |index: usize| {
+            let at = transactions.iter().position(|one| one.contains(&index));
+            at.is_some_and(|at| !redis.frames[at].0)
+        };
+        let (redis, shardcoredb) = (&redis.replies, &shardcoredb.replies);
+
         for (index, command) in batch.iter().enumerate() {
+            // Not carried out: it has no effect, whatever it says.
+            let nothing;
+            let command = if refused(index) {
+                nothing = Command::new(command.args.clone(), Vec::new(), Kind::Plain);
+                &nothing
+            } else {
+                command
+            };
             let before = command
                 .keys
                 .first()
@@ -1963,7 +2149,7 @@ fn run(options: &Options) -> io::Result<bool> {
     // Both servers start without the keys of the test.
     let all_keys: Vec<usize> = (0..options.keys).collect();
     let clear = generator.simple("DEL", all_keys.clone(), Kind::Del);
-    if !harness.run_batch(&[clear], 0, 0, "clearing the keys")? {
+    if !harness.run_batch(&[clear], 0, &[], 0, "clearing the keys")? {
         return Ok(false);
     }
     harness.stats = Stats::default();
@@ -1986,12 +2172,17 @@ fn run(options: &Options) -> io::Result<bool> {
             harness.stats.by_name.0[name_index(command)] += 1;
         }
 
+        let transactions = if options.transactions {
+            generator.transactions(&batch, resyncs, options.split)
+        } else {
+            Vec::new()
+        };
         let context = format!(
             "seed {}, commands {done}..{} of the stream",
             options.seed,
             done + size
         );
-        if !harness.run_batch(&batch, resyncs, conn, &context)? {
+        if !harness.run_batch(&batch, resyncs, &transactions, conn, &context)? {
             return Ok(false);
         }
         done += size;
@@ -2027,7 +2218,7 @@ fn run(options: &Options) -> io::Result<bool> {
     // that are left.
     last.push(generator.simple("DBSIZE", Vec::new(), Kind::Dbsize));
     let stats_before = std::mem::take(&mut harness.stats);
-    let agreed = harness.run_batch(&last, 0, 0, "comparing the final state")?;
+    let agreed = harness.run_batch(&last, 0, &[], 0, "comparing the final state")?;
     let last_stats = std::mem::replace(&mut harness.stats, stats_before);
     if !agreed {
         return Ok(false);
@@ -2042,6 +2233,12 @@ fn run(options: &Options) -> io::Result<bool> {
         stats.waited.as_secs_f64()
     );
     println!("  {:>10} replies identical", stats.exact);
+    if options.transactions {
+        println!(
+            "  {:>10} transactions, {} of them refused by both servers",
+            stats.transactions, stats.transactions_refused
+        );
+    }
     println!(
         "  {:>10} TTL/PTTL replies within the bounds of the key's deadline",
         stats.bounded
