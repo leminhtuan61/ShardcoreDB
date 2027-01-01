@@ -31,7 +31,7 @@ const PATIENCE: Micros = 60 * SECOND;
 
 /// What a run that violated nothing did.
 #[derive(Clone, Copy, Debug, Default)]
-struct MemberTally {
+pub(super) struct MemberTally {
     tally: Tally,
     operated: Operated,
     seen: MembersSeen,
@@ -55,6 +55,7 @@ impl MemberTally {
         self.seen.led_behind += other.seen.led_behind;
         self.seen.changes_cut += other.seen.changes_cut;
         self.seen.told_removed += other.seen.told_removed;
+        self.seen.caught_up_again += other.seen.caught_up_again;
         self.changes_followed += other.changes_followed;
         self.removed_answered += other.removed_answered;
         self.knocks += other.knocks;
@@ -66,17 +67,17 @@ impl MemberTally {
 }
 
 /// A cluster with nodes in reserve, its checks, and its operator.
-struct Cluster {
-    world: World<ShardNode>,
+pub(super) struct Cluster {
+    pub(super) world: World<ShardNode>,
     shards: Rc<RefCell<ShardCheckers>>,
     members: Rc<RefCell<MemberChecks>>,
-    operator: Operator,
+    pub(super) operator: Operator,
     count: u32,
     hits: u64,
 }
 
 impl Cluster {
-    fn new(seed: u64, settings: Settings, duties: Duties) -> Self {
+    pub(super) fn new(seed: u64, settings: Settings, duties: Duties) -> Self {
         let settings = Config {
             spares: SPARES,
             // For `member_changes_one`.
@@ -133,7 +134,7 @@ impl Cluster {
     }
 
     /// The node that leads every shard, once there is one.
-    fn leader(&mut self) -> Result<NodeId, Violation> {
+    pub(super) fn leader(&mut self) -> Result<NodeId, Violation> {
         let end = self.world.now() + PATIENCE;
         loop {
             let shards = self.count;
@@ -177,7 +178,7 @@ impl Cluster {
 
     /// Adds the next node in reserve as a learner, on its own machine,
     /// and starts it.
-    fn add(&mut self) -> Result<NodeId, Violation> {
+    pub(super) fn add(&mut self) -> Result<NodeId, Violation> {
         self.add_on(None)
     }
 
@@ -193,13 +194,13 @@ impl Cluster {
         Ok(node)
     }
 
-    fn promote(&mut self, node: NodeId) -> Result<(), Violation> {
+    pub(super) fn promote(&mut self, node: NodeId) -> Result<(), Violation> {
         self.ensure(MemberChange::Promote {
             id: node as u64 + 1,
         })
     }
 
-    fn remove(&mut self, node: NodeId) -> Result<(), Violation> {
+    pub(super) fn remove(&mut self, node: NodeId) -> Result<(), Violation> {
         self.ensure(MemberChange::Remove {
             id: node as u64 + 1,
         })
@@ -207,7 +208,7 @@ impl Cluster {
 
     /// Runs until `done`, one event at a time, for at most `span`.
     /// Returns whether it got there.
-    fn until(
+    pub(super) fn until(
         &mut self,
         span: Micros,
         done: impl Fn(&World<ShardNode>) -> bool,
@@ -229,7 +230,7 @@ impl Cluster {
     /// The end of a run: the faults stop, the operator ends what it has
     /// begun, and the cluster has to come to rest with one set of
     /// members; then the last reads and the history of the clients.
-    fn rest(&mut self, down_at: [u64; 4]) -> Result<MemberTally, Violation> {
+    pub(super) fn rest(&mut self, down_at: [u64; 4]) -> Result<MemberTally, Violation> {
         let before = counters(&self.world);
         self.world.quiesce(10 * SECOND)?;
         self.operator.heal(&mut self.world, PATIENCE)?;
@@ -328,7 +329,7 @@ fn crash_of(seed: u64, wanted: bool) -> Crash {
 type Run = (Cluster, Result<MemberTally, Violation>);
 
 /// Runs a script on a cluster and lets the cluster come to rest.
-fn scripted(
+pub(super) fn scripted(
     seed: u64,
     settings: Settings,
     script: impl FnOnce(&mut Cluster) -> Result<(), Violation>,
@@ -597,13 +598,10 @@ fn snapshot(seed: u64) -> Run {
     })
 }
 
-/// A node loses its disk under crashes and cut links: it is removed, the
-/// machine comes back under a new id, as a learner, and is promoted. In
-/// half of the runs the machine is first started under the id it had,
-/// and has to end by itself.
-fn lost_disk(seed: u64) -> Run {
-    let nodes = [3, 5, 4][(seed % 3) as usize];
-    let settings = Config {
+/// The faults of a run in which a node loses its disk: crashes and cut
+/// links.
+fn lost_disk_settings(seed: u64, nodes: usize) -> Settings {
+    Config {
         nemesis: Some(Nemesis {
             crashes: true,
             power_loss: !member_node(seed).lazy_sync,
@@ -614,57 +612,92 @@ fn lost_disk(seed: u64) -> Run {
             ..only(Nemesis::all((nodes - 1) / 2))
         }),
         ..quiet(seed, nodes, member_node(seed))
-    };
-    scripted(seed, settings, |cluster| {
+    }
+}
+
+/// A node loses its disk under crashes and cut links: it is removed, the
+/// machine comes back under a new id, as a learner, and is promoted. In
+/// half of the runs the machine is first started under the id it had,
+/// at once, while that id is a member: as a node that joins, or as one of
+/// those the cluster began with. Nobody waits for anything, and nobody
+/// keeps the machine from starting again when it has ended.
+fn lost_disk(seed: u64) -> Run {
+    let nodes = [3, 5, 4][(seed % 3) as usize];
+    scripted(seed, lost_disk_settings(seed, nodes), |cluster| {
         cluster.world.run_for(3 * SECOND)?;
         let victim = (seed / 3 % nodes as u64) as NodeId;
+        // A disk is lost that the cluster gets over: the cluster is
+        // founded.
+        let end = cluster.world.now() + PATIENCE;
+        while !cluster.operator.can_lose(&cluster.world, victim) {
+            if cluster.world.now() >= end {
+                return Err(not_converged(format!(
+                    "the nodes other than {victim} that vote are no majority"
+                )));
+            }
+            cluster.world.heal();
+            for node in 0..nodes {
+                cluster.world.restart(node)?;
+            }
+            cluster.world.run_for(SECOND / 10)?;
+        }
         cluster.operator.wipe(&mut cluster.world, victim);
-        cluster.world.run_for(SECOND)?;
-        cluster.remove(victim)?;
         if seed.is_multiple_of(2) {
-            // The wrong way: the id it had. The members answer that it
-            // was removed, once they have applied the removal: a member
-            // that has it in its log and has not applied it takes the
-            // machine for the member it knew.
-            let id = victim as u64 + 1;
-            let applied = |cluster: &Cluster| cluster.operator.removal_applied(&cluster.world, id);
-            let end = cluster.world.now() + PATIENCE;
-            while !applied(cluster) {
-                if cluster.world.now() >= end {
-                    return Err(not_converged(format!(
-                        "the removal of id {id} was not applied by every member"
-                    )));
-                }
-                // The faults go on, keep members down and links cut, and
-                // the operator who waits looks after the cluster: it
-                // mends the links and starts the members that are down.
-                cluster.world.heal();
-                let known = cluster.operator.known();
-                let members: Vec<u64> = known.members().iter().map(|m| m.id).collect();
-                for member in members {
-                    cluster.world.restart((member - 1) as NodeId)?;
-                }
-                cluster.world.run_for(SECOND / 10)?;
-            }
             cluster.world.enlist(victim, seed.is_multiple_of(4))?;
-            let world = &mut cluster.world;
-            let end = world.now() + PATIENCE;
-            while world.is_up(victim) {
-                if world.now() >= end {
-                    return Err(not_converged(format!(
-                        "node {victim} came back under the id it lost and is up"
-                    )));
-                }
-                world.run_for(SECOND / 10)?;
-            }
-            // It was told no, and is not started again.
-            world.dismiss(victim);
             cluster.hits += 1;
         }
+        cluster.world.run_for(SECOND)?;
+        cluster.remove(victim)?;
         let new = cluster.add_on(Some(victim))?;
         cluster.world.run_for(2 * SECOND)?;
         cluster.promote(new)
     })
+}
+
+/// Machines lose their disks and come back at once under the ids they
+/// had, as nodes that join or as nodes the cluster began with, while the
+/// operator goes on adding, promoting and removing, under crashes and cut
+/// links. Of the voters, those that have their disks, or have caught up
+/// since they lost them, stay a majority.
+fn returns(seed: u64) -> Run {
+    let nodes = [3, 5, 4][(seed % 3) as usize];
+    let duties = Duties {
+        interval: (300_000, 1_500_000),
+        at_once: true,
+        mistakes: false,
+        ..Duties::default()
+    };
+    let mut cluster = Cluster::new(seed, lost_disk_settings(seed, nodes), duties);
+    let result = cluster
+        .changes(CHANGES)
+        .and_then(|down_at| cluster.rest(down_at));
+    (cluster, result)
+}
+
+/// As [`returns`], in a cluster that was founded, or was begun before
+/// there were marks: most machines that lost their disks are started with a
+/// list of first nodes that is not the one the cluster began with. A node
+/// of it that can name the founders stops such a machine, which is then
+/// removed; told by one that cannot, it joins again. No node ever goes by
+/// members that the cluster did not have.
+fn peers(seed: u64) -> Run {
+    let nodes = [3, 5, 4, 2][(seed / 2 % 4) as usize];
+    let duties = Duties {
+        interval: (300_000, 1_500_000),
+        at_once: true,
+        wrong_peers: true,
+        mistakes: false,
+        ..Duties::default()
+    };
+    let mut settings = lost_disk_settings(seed, nodes);
+    settings.node.transport = Transport::Stream;
+    settings.node.founding = true;
+    settings.node.unmarked = !seed.is_multiple_of(4);
+    let mut cluster = Cluster::new(seed, settings, duties);
+    let result = cluster
+        .changes(CHANGES)
+        .and_then(|down_at| cluster.rest(down_at));
+    (cluster, result)
 }
 
 /// Down to two voters and back. The third is removed while one of the
@@ -679,6 +712,13 @@ fn two(seed: u64) -> Run {
     };
     scripted(seed, quiet(seed, 3, node), |cluster| {
         cluster.world.run_for(2 * SECOND)?;
+        // The cluster has to be founded before one of them is cut off.
+        let all = |world: &World<ShardNode>| {
+            (0..3).all(|node| world.node(node).is_some_and(ShardNode::caught_up))
+        };
+        if !cluster.until(PATIENCE, all)? {
+            return Err(not_converged("the cluster is not founded".to_owned()));
+        }
         let leader = cluster.leader()?;
         let (stays, goes) = ((leader + 1) % 3, (leader + 2) % 3);
         cluster.world.isolate(stays);
@@ -716,16 +756,38 @@ fn two(seed: u64) -> Run {
     })
 }
 
+/// A cluster that begins with one node and grows, under crashes and cut
+/// links, while disks are lost and the machines come back at once under
+/// their ids, as [`returns`] has it. The first node comes back as one that
+/// joins: started as the only founder again it would begin another cluster
+/// (see `the_only_founder_of_a_grown_cluster_that_comes_back_as_such_stops`).
+fn one(seed: u64) -> Run {
+    let duties = Duties {
+        interval: (200_000, 1_000_000),
+        at_once: true,
+        mistakes: false,
+        ..Duties::default()
+    };
+    let mut cluster = Cluster::new(seed, lost_disk_settings(seed, 1), duties);
+    let result = cluster
+        .changes(CHANGES)
+        .and_then(|down_at| cluster.rest(down_at));
+    (cluster, result)
+}
+
 type MemberPreset = (&'static str, fn(u64) -> Run);
 
-const MEMBER_PRESETS: [MemberPreset; 7] = [
+const MEMBER_PRESETS: [MemberPreset; 10] = [
     ("members-calm", calm),
     ("members-chaos", chaos_members),
     ("members-partial", partial),
     ("members-leader", leader),
     ("members-snapshot", snapshot),
     ("members-lost-disk", lost_disk),
+    ("members-returns", returns),
+    ("members-peers", peers),
     ("members-two", two),
+    ("members-one", one),
 ];
 
 fn member_sweep(preset: MemberPreset, seeds: std::ops::Range<u64>) -> MemberTally {
@@ -843,13 +905,14 @@ fn member_changes_one() {
             let group = up.group_of(shard);
             println!(
                 "node {node} shard {shard}: {:?} term {} applied {} commit {} last {} \
-                 removed {} snapshot {:?} members ({})",
+                 removed {} caught up {} snapshot {:?} members ({})",
                 group.role(),
                 group.term(),
                 up.applied_of(shard),
                 group.commit_index(),
                 group.log().last_index(),
                 up.removed_of(shard),
+                up.caught_up_in(shard),
                 up.snapshot_work(),
                 up.members_of(shard)
             );
@@ -1080,5 +1143,414 @@ fn promoting_before_removing_stops_the_cluster_while_the_new_node_is_down() {
         let tally = result.unwrap_or_else(|violation| panic!("seed {seed}: {violation}"));
         assert_eq!(tally.hits, 1, "seed {seed}: something was committed");
         assert_eq!((tally.voters, tally.learners), (3, 0), "seed {seed}");
+    }
+}
+
+// ---- a node that starts empty ----
+
+/// A node of one shard whose frames travel on connections, as those of a
+/// server do: the members are told behind the handshake, and the cluster
+/// is founded before its first election.
+pub(super) fn connected(fault: Fault) -> ShardNodeConfig {
+    ShardNodeConfig {
+        transport: Transport::Stream,
+        // A node with the fault does not look at how it was started.
+        founding: fault == Fault::None,
+        ..node(fault)
+    }
+}
+
+/// Three nodes of one shard each. The node that leads and `lost` commit
+/// writes that `behind`, which is cut off, does not get. Then `lost`
+/// loses its disk, the node that led goes down, `behind` is reachable
+/// again and `lost` is started under its id. Returns whether one of the
+/// two was seen to lead in the five seconds that follow, and the trace.
+fn empty_beside_a_node_that_is_behind(
+    seed: u64,
+    fault: Fault,
+    join: bool,
+) -> (bool, Vec<String>, Result<MemberTally, Violation>) {
+    let settings = Config {
+        record_trace: true,
+        ..quiet(seed, 3, connected(fault))
+    };
+    let mut led = false;
+    let (cluster, result) = scripted(seed, settings, |cluster| {
+        cluster.world.run_for(3 * SECOND)?;
+        let leader = cluster.leader()?;
+        let (behind, lost) = ((leader + 1) % 3, (leader + 2) % 3);
+        cluster.world.isolate(behind);
+        cluster.world.run_for(3 * SECOND)?;
+        cluster.operator.wipe(&mut cluster.world, lost);
+        cluster.world.crash(leader, Crash::Process);
+        cluster.world.heal();
+        cluster.world.enlist(lost, join)?;
+        led = cluster.until(5 * SECOND, |world| Operator::leader(world).is_some())?;
+        // The node that led is back; the one that lost its disk is
+        // replaced.
+        cluster.world.restart(leader)?;
+        cluster.world.run_for(3 * SECOND)?;
+        cluster.remove(lost)?;
+        let new = cluster.add_on(Some(lost))?;
+        cluster.promote(new)
+    });
+    (led, cluster.world.trace().to_vec(), result)
+}
+
+/// A node that lost its disk and is started under its id gives no vote
+/// to a node that lacks what it had acknowledged, started as a node that
+/// joins or as one of those the cluster began with: nobody leads until
+/// the node that holds the writes is back, and nothing is lost.
+#[test]
+fn a_node_that_comes_back_empty_elects_nobody() {
+    for seed in 0..4 {
+        for join in [false, true] {
+            let (led, trace, result) = empty_beside_a_node_that_is_behind(seed, Fault::None, join);
+            let tally = result.unwrap_or_else(|v| panic!("seed {seed}, join {join}: {v}"));
+            assert!(!led, "seed {seed}, join {join}: a node led");
+            assert_eq!((tally.voters, tally.learners), (3, 0), "seed {seed}");
+            // Started to join, it ended when a member told it that it
+            // votes. Started as one of the first nodes, it is sent the log
+            // by the node that led, which counts nothing of it after its
+            // own restart, and votes again when it holds it.
+            let said = |line: &String| {
+                line.contains(" exit: ")
+                    && line.contains("has lost entries that it had acknowledged")
+            };
+            assert_eq!(trace.iter().any(said), join, "seed {seed}, join {join}");
+        }
+    }
+}
+
+/// With a node that does not look at how it was started, the same run
+/// loses what was acknowledged, and the checks say so.
+#[test]
+fn a_node_that_forgets_that_it_started_empty_is_caught() {
+    let mut caught = 0;
+    for seed in 0..4 {
+        for join in [false, true] {
+            let (led, _, result) =
+                empty_beside_a_node_that_is_behind(seed, Fault::ForgetEmptyStart, join);
+            if let Err(violation) = result {
+                let _ = led;
+                let kinds = [
+                    Kind::LeaderCompleteness,
+                    Kind::CommitSafety,
+                    Kind::StateMachineSafety,
+                    Kind::Members,
+                ];
+                assert!(kinds.contains(&violation.kind), "seed {seed}: {violation}");
+                caught += 1;
+            }
+        }
+    }
+    assert!(caught >= 6, "caught in {caught} of 8 runs");
+}
+
+/// A leader that is kept from running beyond an election, while the node
+/// that follows it in the new term loses its disk and the new leader goes
+/// away. `counted` says whether the old leader had counted entries of the
+/// node in its term: if not, the answers of the node never reached it.
+fn stale_leader(
+    seed: u64,
+    counted: bool,
+    join: bool,
+) -> (Vec<String>, Result<MemberTally, Violation>) {
+    let settings = Config {
+        record_trace: true,
+        ..quiet(seed, 3, connected(Fault::None))
+    };
+    let (cluster, result) = scripted(seed, settings, |cluster| {
+        cluster.world.run_for(3 * SECOND)?;
+        let first = cluster.leader()?;
+        let lost = (first + 1) % 3;
+        let all = |world: &World<ShardNode>| {
+            (0..3).all(|node| world.node(node).is_some_and(ShardNode::caught_up))
+        };
+        if !cluster.until(10 * SECOND, all)? {
+            return Err(not_converged("the nodes have not caught up".to_owned()));
+        }
+        // A new term, led by one of the two others, in which the node
+        // that will lose its disk is heard of or not.
+        let term = cluster
+            .world
+            .node(first)
+            .map_or(0, |up| up.group_of(0).term());
+        cluster.world.isolate(lost);
+        cluster.world.crash(first, Crash::Process);
+        cluster.world.restart(first)?;
+        let later = move |world: &World<ShardNode>| {
+            Operator::leader(world)
+                .and_then(|node| world.node(node))
+                .is_some_and(|up| up.group_of(0).term() > term && up.group_of(0).serving())
+        };
+        if !cluster.until(20 * SECOND, later)? {
+            return Err(not_converged("no leader of a later term".to_owned()));
+        }
+        let old = Operator::leader(&cluster.world).expect("a leader");
+        let next = 3 - old - lost;
+        if counted {
+            cluster.world.heal();
+            let follows = move |world: &World<ShardNode>| {
+                let (Some(leader), Some(member)) = (world.node(old), world.node(lost)) else {
+                    return false;
+                };
+                let heard = leader.group_of(0).matched(lost as u64 + 1);
+                member.group_of(0).leader() == old as u64 + 1 && heard.is_some_and(|at| at > 0)
+            };
+            if !cluster.until(20 * SECOND, follows)? {
+                return Err(not_converged(format!(
+                    "node {lost} does not follow node {old}"
+                )));
+            }
+            cluster.world.block(old, lost);
+        }
+        // Otherwise the node is still cut off, and the leader is kept from
+        // running before it has heard of it in its term. Either way the
+        // third node gets ahead of it, so that the third is the one that
+        // is elected next.
+        let ahead = move |world: &World<ShardNode>| {
+            let last = |node| {
+                world
+                    .node(node)
+                    .map(|up: &ShardNode| up.group_of(0).log().last_index())
+            };
+            last(next) > last(lost) && last(lost).is_some()
+        };
+        if !cluster.until(20 * SECOND, ahead)? {
+            return Err(not_converged(format!(
+                "node {next} is not ahead of node {lost}"
+            )));
+        }
+        // The leader is kept from running, and hears nothing of the node
+        // that takes over.
+        let old_term = cluster
+            .world
+            .node(old)
+            .map_or(0, |up| up.group_of(0).term());
+        cluster.world.stall(old, 12 * SECOND);
+        cluster.world.heal();
+        cluster.world.block(next, old);
+        let taken = move |world: &World<ShardNode>| {
+            let (Some(leader), Some(member)) = (world.node(next), world.node(lost)) else {
+                return false;
+            };
+            let leads = leader.group_of(0);
+            leads.role() == Role::Leader
+                && leads.term() > old_term
+                && leads.serving()
+                && member.group_of(0).leader() == next as u64 + 1
+        };
+        if !cluster.until(6 * SECOND, taken)? {
+            return Err(not_converged(format!("node {next} does not lead")));
+        }
+        cluster.world.run_for(SECOND)?;
+        // The node that followed loses its disk and is back at once; the
+        // node that leads goes away; the one that led before runs again.
+        cluster.operator.wipe(&mut cluster.world, lost);
+        cluster.world.enlist(lost, join)?;
+        cluster.world.crash(next, Crash::Process);
+        cluster.world.run_for(14 * SECOND)?;
+        cluster.hits += u64::from(!cluster.world.is_up(lost));
+        cluster.world.heal();
+        cluster.world.restart(next)?;
+        cluster.world.run_for(3 * SECOND)?;
+        cluster.remove(lost)?;
+        let new = cluster.add_on(Some(lost))?;
+        cluster.promote(new)
+    });
+    (cluster.world.trace().to_vec(), result)
+}
+
+/// The leader of an earlier term that had counted entries of a node tells
+/// the node, when it is back without them, that it has lost them: the
+/// node ends, the leader is left without a majority, and nothing is lost.
+#[test]
+fn a_leader_of_an_earlier_term_that_counted_on_a_node_stops_it_when_it_is_back_empty() {
+    for seed in 0..4 {
+        for join in [false, true] {
+            let (trace, result) = stale_leader(seed, true, join);
+            let tally = result.unwrap_or_else(|v| panic!("seed {seed}, join {join}: {v}"));
+            assert_eq!(
+                tally.hits, 1,
+                "seed {seed}, join {join}: the node did not end"
+            );
+            let said = |line: &String| {
+                line.contains(" exit: ")
+                    && line.contains("has lost entries that it had acknowledged")
+            };
+            assert!(trace.iter().any(said), "seed {seed}, join {join}");
+        }
+    }
+}
+
+/// What stays open: the leader of an earlier term that has counted
+/// nothing of the node in its term. The node, started as one of the nodes
+/// the cluster began with, has forgotten the later term and follows that
+/// leader, and the checks report it by its name. Started as a node that
+/// joins it is told that it votes, and ends.
+#[test]
+fn a_leader_of_an_earlier_term_that_never_counted_on_a_node_is_followed_and_reported() {
+    for seed in 0..4 {
+        let (_, result) = stale_leader(seed, false, false);
+        let violation = result.expect_err("the node follows the leader of an earlier term");
+        assert_eq!(
+            violation.kind,
+            Kind::ForgottenTerm,
+            "seed {seed}: {violation}"
+        );
+        let (_, result) = stale_leader(seed, false, true);
+        let tally = result.unwrap_or_else(|v| panic!("seed {seed}, join: {v}"));
+        assert_eq!(
+            tally.hits, 1,
+            "seed {seed}: the node that joins did not end"
+        );
+    }
+}
+
+/// Two runs in which the machine is started under its id while the id is
+/// a member and before its removal has been applied everywhere: a script
+/// that waited for that, and took the machine away when it had ended,
+/// got around what these runs do.
+#[test]
+fn a_machine_that_is_back_before_its_removal_is_applied_loses_nothing() {
+    for seed in [608, 1470] {
+        let (_, result) = lost_disk(seed);
+        let tally = result.unwrap_or_else(|v| panic!("seed {seed}: {v}"));
+        assert_eq!(tally.hits, 1, "seed {seed}");
+    }
+}
+
+/// Whether a node leads within `span`.
+fn leads_within(cluster: &mut Cluster, span: Micros) -> bool {
+    let leads = |world: &World<ShardNode>| Operator::leader(world).is_some();
+    cluster.until(span, leads).expect("no violation")
+}
+
+/// A node that lost its disk is sent the log in pieces. It goes down with
+/// a part of it and comes back: it gives no vote, so nobody is elected
+/// while the node that led is down, and it votes when it holds what that
+/// node has committed.
+#[test]
+fn a_node_that_goes_down_with_a_part_of_the_log_gives_no_vote_when_it_is_back() {
+    let mut parts = 0;
+    for seed in 0..6 {
+        let settings = quiet(seed, 3, node(Fault::None));
+        let mut cluster = Cluster::new(seed, settings, Duties::default());
+        cluster.world.run_for(2 * SECOND).expect("no violation");
+        let leader = Operator::leader(&cluster.world).expect("a leader");
+        let late = (leader + 1) % 3;
+        cluster.world.wipe(late);
+        // A leader that counts on entries of the node would stop it: the
+        // one that sends it the log is of another term.
+        cluster.world.crash(leader, Crash::Process);
+        cluster.world.restart(leader).expect("a start");
+        cluster.world.run_for(6 * SECOND).expect("no violation");
+        let leader = Operator::leader(&cluster.world).expect("a leader");
+        cluster.world.enlist(late, false).expect("a start");
+        let part = move |world: &World<ShardNode>| {
+            let (Some(leads), Some(up)) = (world.node(leader), world.node(late)) else {
+                return false;
+            };
+            let last = up.group_of(0).log().last_index();
+            last > 0 && last + 3 < leads.group_of(0).commit_index()
+        };
+        if !cluster.until(5 * SECOND, part).expect("no violation") {
+            continue;
+        }
+        parts += 1;
+        assert!(
+            !cluster.world.node(late).expect("up").caught_up(),
+            "seed {seed}"
+        );
+        let crash = [Crash::Power, Crash::Process][(seed % 2) as usize];
+        cluster.world.crash(late, crash);
+        cluster.world.restart(late).expect("a start");
+        assert!(
+            !cluster.world.node(late).expect("up").caught_up(),
+            "seed {seed}"
+        );
+        // The node that leads goes down at once.
+        cluster.world.crash(leader, Crash::Process);
+        assert!(
+            !leads_within(&mut cluster, 5 * SECOND),
+            "seed {seed}: a node leads"
+        );
+        cluster.world.restart(leader).expect("a start");
+        cluster
+            .rest([0; 4])
+            .unwrap_or_else(|v| panic!("seed {seed}: {v}"));
+        assert!(
+            cluster.world.node(late).expect("up").caught_up(),
+            "seed {seed}"
+        );
+    }
+    assert!(parts >= 4, "a part of the log in {parts} of 6 runs");
+}
+
+/// Five nodes found a cluster and two of them are cut off at once: they
+/// hold nothing. The other three commit writes, one of them loses its
+/// disk, the two that hold the writes go down, and the node is started
+/// under its id beside the two that were cut off; then the two that hold
+/// the writes are back. Returns whether a node was seen to lead before and
+/// after that, and the trace.
+fn empty_beside_nodes_that_hold_nothing(
+    seed: u64,
+    join: bool,
+) -> Result<(bool, bool, Vec<String>), Violation> {
+    let settings = Config {
+        record_trace: true,
+        ..quiet(seed, 5, connected(Fault::None))
+    };
+    let quiet = Duties {
+        removals: false,
+        wipes: false,
+        returns: false,
+        mistakes: false,
+        ..Duties::default()
+    };
+    let mut cluster = Cluster::new(seed, settings, quiet);
+    let founded = |world: &World<ShardNode>| {
+        (0..5).all(|node| world.node(node).is_some_and(ShardNode::caught_up))
+    };
+    assert!(cluster.until(5 * SECOND, founded)?, "seed {seed}");
+    assert_eq!(cluster.world.checker().committed_index(), 0, "seed {seed}");
+    cluster.world.isolate(3);
+    cluster.world.isolate(4);
+    cluster.world.run_for(4 * SECOND)?;
+    let leader = cluster.leader()?;
+    let (holds, lost) = ((leader + 1) % 3, (leader + 2) % 3);
+    cluster.world.run_for(2 * SECOND)?;
+    cluster.operator.wipe(&mut cluster.world, lost);
+    cluster.world.crash(leader, Crash::Process);
+    cluster.world.crash(holds, Crash::Process);
+    cluster.world.heal();
+    cluster.world.enlist(lost, join)?;
+    let leads = |world: &World<ShardNode>| Operator::leader(world).is_some();
+    let led = cluster.until(8 * SECOND, leads)?;
+    cluster.world.restart(leader)?;
+    cluster.world.restart(holds)?;
+    let led_again = cluster.until(10 * SECOND, leads)?;
+    cluster.world.run_for(5 * SECOND)?;
+    Ok((led, led_again, cluster.world.trace().to_vec()))
+}
+
+/// Three of the five know of nothing that was committed, and do not begin
+/// the cluster again among themselves: two have voted in it, and the third
+/// is told by them that it is not new. The two that hold the writes come
+/// back and lead. A node that was started to join ends, since it votes.
+#[test]
+fn a_node_that_comes_back_empty_beside_nodes_that_hold_nothing_elects_nobody() {
+    for seed in 0..4 {
+        for join in [false, true] {
+            let (led, led_again, trace) = empty_beside_nodes_that_hold_nothing(seed, join)
+                .unwrap_or_else(|v| panic!("seed {seed}, join {join}: {v}"));
+            assert!(!led && led_again, "seed {seed}, join {join}");
+            let said = |line: &String| {
+                line.contains(" exit: ")
+                    && line.contains("has lost entries that it had acknowledged")
+            };
+            assert_eq!(trace.iter().any(said), join, "seed {seed}, join {join}");
+        }
     }
 }

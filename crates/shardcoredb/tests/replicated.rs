@@ -937,7 +937,7 @@ impl Pair {
         let replicas = [1, 2].map(|id| member(id, &[1, 2], 0, 1));
         let mut links = replicas
             .each_ref()
-            .map(|replica| Links::new(replica.config().hello()));
+            .map(|replica| Links::new(replica.config().hello(), replica.config().node.id));
         // Node 1 has made the connection, node 2 has accepted it.
         links[0].open(1, Some(2));
         links[1].open(1, None);

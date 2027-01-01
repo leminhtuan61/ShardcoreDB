@@ -249,6 +249,10 @@ struct Cluster {
     /// The place at which the nodes that are started end themselves
     /// (`SHARDCOREDB_KILL_AT`), if they are to.
     kill_at: Option<&'static str>,
+    /// `--raft-snapshot-bytes` of the nodes that are started.
+    snapshot_bytes: &'static str,
+    /// How many nodes the cluster begins with: those from 1 on.
+    founders: u64,
 }
 
 impl Cluster {
@@ -259,6 +263,8 @@ impl Cluster {
             ports: (0..nodes).map(|_| free_ports(PORT_STRIDE)).collect(),
             nodes: (0..nodes).map(|_| None).collect(),
             kill_at: None,
+            snapshot_bytes: SNAPSHOT_BYTES,
+            founders: 3,
         }
     }
 
@@ -272,12 +278,12 @@ impl Cluster {
         format!("127.0.0.1:{}", self.ports[node as usize - 1])
     }
 
-    /// What `--peers` names for `node`: the three nodes the cluster began
+    /// What `--peers` names for `node`: the nodes the cluster began
     /// with, and the node itself. Later members it learns from the
     /// cluster.
     fn peers(&self, node: u64) -> String {
-        let mut nodes = vec![1, 2, 3];
-        if node > 3 {
+        let mut nodes: Vec<u64> = (1..=self.founders).collect();
+        if node > self.founders {
             nodes.push(node);
         }
         let peers: Vec<String> = (nodes.iter())
@@ -308,7 +314,7 @@ impl Cluster {
         args.extend(["--data-dir", data.to_str().unwrap()]);
         args.extend(["--cluster-id", "7", "--threads", &threads]);
         args.extend(["--raft-tick-ms", &tick, "--raft-election-ticks", &election]);
-        args.extend(["--raft-snapshot-bytes", SNAPSHOT_BYTES]);
+        args.extend(["--raft-snapshot-bytes", self.snapshot_bytes]);
         match how {
             Start::New => args.extend(["--cluster-state", "new"]),
             Start::Join => args.extend(["--cluster-state", "join"]),
@@ -350,6 +356,15 @@ impl Cluster {
             .take()
             .expect("a running node");
         server.stop(libc::SIGKILL);
+    }
+
+    /// Starts `node`, which ends by itself, perhaps before it has said
+    /// that it is up. Returns how it did.
+    fn start_and_end(&mut self, node: u64, how: Start) -> ExitStatus {
+        match self.try_start(node, how) {
+            Ok(_) => self.exited(node),
+            Err(status) => status,
+        }
     }
 
     /// Waits for `node` to end by itself, and returns how it did.
@@ -1378,15 +1393,18 @@ fn armed(cluster: &mut Cluster, nodes: &[u64], place: &'static str) {
 /// only the one that leads. Whatever ends, the change is made on every
 /// node, once, and the command sent again answers `+OK`.
 fn killed_at(place: &'static str, all: bool) {
-    let mut cluster = Cluster::new(place, 4);
-    cluster.kill_at = Some(place);
-    for node in [1, 2, 3] {
-        if !cluster.start(node, Start::New) {
-            return;
-        }
-    }
-    cluster.kill_at = None;
+    let Some(mut cluster) = Cluster::started(place, 4) else {
+        return;
+    };
     cluster.write("a", 100);
+    // A node writes `node.meta` when it has caught up as well, and is not
+    // to end there.
+    eventually("the founding is not finished", || {
+        [1, 2, 3].iter().all(|node| {
+            cluster.info(*node, "ready") == "1" && cluster.info(*node, "shards_catching_up") == "0"
+        })
+    });
+    armed(&mut cluster, &[1, 2, 3], place);
     let count = |ended: &[u64], what: &str| {
         if all {
             assert_eq!(ended.len(), 3, "{what}: every node ends at {place}");
@@ -1658,4 +1676,758 @@ fn a_removal_that_the_leader_ends_in_is_finished_when_the_leader_is_back() {
     assert_eq!(cluster.member(&["MEMBER", "REMOVE", &id]), ok());
     cluster.check("a", 50);
     cluster.write("b", 50);
+}
+
+/// What a machine does that has lost its disk and is started under the
+/// id it had, on an empty data directory.
+mod lost_disk {
+    use super::*;
+
+    /// Longer than several elections take.
+    const NO_ELECTION: Duration = Duration::from_millis(8 * ELECTION_TICKS * TICK_MS);
+
+    /// Waits up to `wait` for `node` to end by itself. `true` if it did;
+    /// the node is then no longer counted as running.
+    fn ended_within(cluster: &mut Cluster, node: u64, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        loop {
+            if cluster.gone(node) {
+                cluster.exited(node);
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The line of `node.meta` on `node` that names the shards that have
+    /// not caught up; `None` if all have.
+    fn catching_up(cluster: &Cluster, node: u64) -> Option<String> {
+        let meta = fs::read_to_string(cluster.data(node).join("node.meta")).ok()?;
+        let line = meta.lines().find(|line| line.starts_with("catching-up "));
+        line.map(str::to_owned)
+    }
+
+    /// Waits until every shard of `node` has caught up, and `node.meta`
+    /// says so.
+    #[track_caller]
+    fn counts_again(cluster: &Cluster, node: u64) {
+        // Not every shard has to have said so in this run of the node. None
+        // has anything to catch up with before the node is told of the
+        // cluster.
+        eventually("the node does not catch up with its leaders", || {
+            let said = cluster.logged(node);
+            let says = |shard| said.contains(&format!("shard {shard} has caught up"));
+            (0..THREADS).any(says) && cluster.info(node, "shards_catching_up") == "0"
+        });
+        eventually("node.meta names shards that have caught up", || {
+            catching_up(cluster, node).is_none()
+        });
+    }
+
+    const LOST: &str = "this member has lost entries that it had acknowledged";
+
+    /// A leader and a node acknowledge writes that the third node, which
+    /// is down, does not get. All end, the node that acknowledged loses
+    /// its disk, and it is started on an empty directory beside the node
+    /// that is behind. Returns the cluster and the nodes: the one that
+    /// led, the one that is behind and the one that is empty.
+    fn behind_and_empty(name: &str, how: Start) -> Option<(Cluster, u64, u64, u64)> {
+        let mut cluster = Cluster::started(name, 3)?;
+        cluster.write("a", 40);
+        let leader = cluster.leader();
+        let others: Vec<u64> = (1..=3).filter(|node| *node != leader).collect();
+        let (behind, lost) = (others[0], others[1]);
+        cluster.caught_up(behind, leader);
+        cluster.caught_up(lost, leader);
+        cluster.kill(behind);
+        cluster.write("w", 40);
+        assert_eq!(cluster.leader(), leader, "the leader changed; run again");
+        cluster.caught_up(lost, leader);
+        cluster.kill(lost);
+        cluster.kill(leader);
+        fs::remove_dir_all(cluster.data(lost)).unwrap();
+        assert!(cluster.start(behind, Start::Again));
+        assert!(cluster.start(lost, how));
+        Some((cluster, leader, behind, lost))
+    }
+
+    /// Started as one of the nodes of a new cluster, the empty node gives
+    /// the node that is behind no vote, so that nobody leads without the
+    /// writes that were acknowledged. It is brought up to date when the
+    /// node that led is back, and votes from then on.
+    #[test]
+    fn started_as_new_it_gives_no_vote_until_it_has_caught_up() {
+        let Some((mut cluster, leader, behind, lost)) = behind_and_empty("lost-new", Start::New)
+        else {
+            return;
+        };
+        // The node that is behind says that the cluster is founded.
+        eventually("the node does not hear of its cluster", || {
+            catching_up(&cluster, lost).as_deref() == Some("catching-up back 0 1")
+        });
+        eventually("the node does not say that it lost its directory", || {
+            cluster.logged(lost).contains("its data directory was lost")
+        });
+        assert_eq!(cluster.leader_within(NO_ELECTION), None);
+        assert!(!cluster.gone(lost) && !cluster.gone(behind));
+        for shard in 0..THREADS {
+            assert_eq!(cluster.shard(lost, shard, "commit"), 0);
+            let line = cluster.info(lost, &format!("shard_{shard}"));
+            assert!(line.contains(",catching_up=back,"), "{line}");
+        }
+        // Why there is no leader is said where an operator looks.
+        assert_eq!(cluster.info(lost, "shards_catching_up"), "2");
+        assert_eq!(cluster.info(lost, "ready"), "0");
+        assert_eq!(cluster.info(behind, "shards_catching_up"), "0");
+
+        // With the node that led there is a majority that holds the log.
+        assert!(cluster.start(leader, Start::Again));
+        cluster.check("a", 40);
+        cluster.check("w", 40);
+        let leads = cluster.leader();
+        cluster.caught_up(lost, leads);
+        counts_again(&cluster, lost);
+        eventually("the node is not ready", || {
+            cluster.info(lost, "shards_catching_up") == "0" && cluster.info(lost, "ready") == "1"
+        });
+
+        // It counts: with one of the others down, the cluster goes on.
+        let down = if leads == lost { behind } else { leads };
+        cluster.kill(down);
+        cluster.check("w", 40);
+        cluster.write("z", 10);
+        cluster.check("z", 10);
+    }
+
+    /// Started as a node that joins, the empty node is told by the node
+    /// that is behind that it is a voter already, and ends.
+    #[test]
+    fn started_to_join_it_ends_when_a_member_has_it_as_a_voter() {
+        let Some((mut cluster, leader, _, lost)) = behind_and_empty("lost-join", Start::Join)
+        else {
+            return;
+        };
+        assert_eq!(cluster.leader_within(NO_ELECTION), None);
+        assert!(ended_within(&mut cluster, lost, Duration::from_secs(20)));
+        let said = cluster.logged(lost);
+        assert!(
+            said.contains("has this node as a voter") && said.contains(LOST),
+            "{said}"
+        );
+        assert!(cluster.start(leader, Start::Again));
+        cluster.check("a", 40);
+        cluster.check("w", 40);
+    }
+
+    /// The node is sent the log again by a leader that never counted on
+    /// it, and is ended with a part of it. Started again, it has not
+    /// caught up, and gives no vote to a node that holds everything.
+    #[test]
+    fn stopped_with_a_part_of_the_log_it_gives_no_vote_after_its_next_start() {
+        let mut cluster = Cluster::new("lost-part", 3);
+        // The log is not cut short: the node gets entries, not a snapshot.
+        cluster.snapshot_bytes = "1073741824";
+        if ![1, 2, 3]
+            .iter()
+            .all(|node| cluster.start(*node, Start::New))
+        {
+            return;
+        }
+        let leader = cluster.leader();
+        let lost = (1..=3).find(|node| *node != leader).unwrap();
+        let third = (1..=3)
+            .find(|node| *node != leader && *node != lost)
+            .unwrap();
+        // Enough that it takes a while to send.
+        let value = "v".repeat(256 << 10);
+        let mut client = Client::new(cluster.addr(leader)).unwrap();
+        for at in 0..240 {
+            let key = format!("big:{at}");
+            assert_eq!(client.try_call(&["SET", &key, &value]).unwrap(), ok());
+        }
+        cluster.write("w", 40);
+        assert_eq!(cluster.leader(), leader, "the leader changed; run again");
+        cluster.caught_up(lost, leader);
+        cluster.caught_up(third, leader);
+        let all: Vec<u64> = (0..THREADS)
+            .map(|shard| cluster.shard(leader, shard, "commit"))
+            .collect();
+
+        // The disk is lost, and another node leads: one that has no
+        // answer of the node in its term.
+        cluster.kill(lost);
+        fs::remove_dir_all(cluster.data(lost)).unwrap();
+        cluster.kill(leader);
+        assert!(cluster.start(leader, Start::Again));
+        cluster.leader();
+        assert!(cluster.start(lost, Start::New));
+        let some = |cluster: &Cluster| {
+            cluster.info_of(lost).is_some()
+                && (0..THREADS).any(|shard| cluster.shard(lost, shard, "commit") >= 8)
+        };
+        let deadline = Instant::now() + SETTLE;
+        while !some(&cluster) {
+            assert!(Instant::now() < deadline, "the node is sent nothing");
+        }
+        cluster.kill(lost);
+        cluster.kill(leader);
+        cluster.kill(third);
+
+        // With one node that holds everything, and no other.
+        assert!(cluster.start(lost, Start::Again));
+        let held: Vec<u64> = (0..THREADS)
+            .map(|shard| cluster.shard(lost, shard, "commit"))
+            .collect();
+        let part = (0..THREADS).any(|shard| held[shard] > 0 && held[shard] < all[shard]);
+        assert!(
+            part,
+            "the node was not stopped in the middle: it holds {held:?} of {all:?}; the test \
+             needs a longer log"
+        );
+        let line = catching_up(&cluster, lost).expect("shards that have not caught up");
+        assert!(line.starts_with("catching-up back "), "{line}");
+        assert!(cluster.start(third, Start::Again));
+        assert_eq!(cluster.leader_within(NO_ELECTION), None);
+        assert!(!cluster.gone(lost) && !cluster.gone(third));
+
+        // The third node makes a majority that holds the log.
+        assert!(cluster.start(leader, Start::Again));
+        cluster.check("w", 40);
+        let leads = cluster.leader();
+        cluster.caught_up(lost, leads);
+        counts_again(&cluster, lost);
+        let down = if leads == lost { third } else { leads };
+        cluster.kill(down);
+        cluster.check("w", 40);
+    }
+
+    /// A voter that nobody removed loses its disk while the others run,
+    /// and is started under its id as a node that joins. `elect`: the
+    /// node that led is ended and started again first, so that no leader
+    /// counts on the log of the node that is lost. Either way it is told
+    /// that it is a voter, and ends.
+    fn joins_a_cluster_that_runs(elect: bool) {
+        let Some(mut cluster) = Cluster::started("lost-runs", 3) else {
+            return;
+        };
+        cluster.write("a", 40);
+        let leader = cluster.leader();
+        let lost = (1..=3).find(|node| *node != leader).unwrap();
+        cluster.caught_up(lost, leader);
+        cluster.kill(lost);
+        fs::remove_dir_all(cluster.data(lost)).unwrap();
+        if elect {
+            cluster.kill(leader);
+            assert!(cluster.start(leader, Start::Again));
+            cluster.leader();
+        }
+        cluster.write("b", 40);
+
+        assert!(cluster.start(lost, Start::Join));
+        assert!(ended_within(&mut cluster, lost, Duration::from_secs(20)));
+        let said = cluster.logged(lost);
+        // Who is first: the members that it is told, or a leader that
+        // counted on its log.
+        let told = said.contains("has this node as a voter");
+        assert!(told || said.contains("counts on this member"), "{said}");
+        assert!(said.contains(LOST), "{said}");
+        // It is the voter it was to the others, and holds nothing.
+        let list = cluster.list(cluster.leader());
+        assert_eq!(list.with_role("voter"), [1, 2, 3]);
+        cluster.check("a", 40);
+        cluster.check("b", 40);
+    }
+
+    #[test]
+    fn started_to_join_it_ends_beside_the_leader_it_had() {
+        joins_a_cluster_that_runs(false);
+    }
+
+    #[test]
+    fn started_to_join_it_ends_beside_a_leader_that_never_counted_on_it() {
+        joins_a_cluster_that_runs(true);
+    }
+
+    /// The id of a node that lost its disk is removed, and the machine is
+    /// started under that id the moment the command is answered, when a
+    /// member may not have applied the removal yet. It ends, however
+    /// often it is started.
+    #[test]
+    fn started_right_after_its_removal_it_ends() {
+        let Some(mut cluster) = Cluster::started("lost-removed", 3) else {
+            return;
+        };
+        cluster.write("a", 40);
+        let leader = cluster.leader();
+        let lost = (1..=3).find(|node| *node != leader).unwrap();
+        cluster.caught_up(lost, leader);
+        cluster.kill(lost);
+        fs::remove_dir_all(cluster.data(lost)).unwrap();
+        let id = lost.to_string();
+        assert_eq!(cluster.member(&["MEMBER", "REMOVE", &id]), ok());
+        for how in [Start::Join, Start::Again, Start::Join] {
+            if cluster.try_start(lost, how) != Ok(true) {
+                // Refused at the start.
+                continue;
+            }
+            assert!(
+                ended_within(&mut cluster, lost, Duration::from_secs(30)),
+                "{how:?}: {}",
+                cluster.logged(lost)
+            );
+            let said = cluster.logged(lost);
+            let removed = said.contains("is no longer a member");
+            assert!(removed || said.contains(LOST), "{how:?}: {said}");
+        }
+        let others: Vec<u64> = (1..=3).filter(|node| *node != lost).collect();
+        assert_eq!(cluster.list(cluster.leader()).with_role("voter"), others);
+        cluster.check("a", 40);
+        cluster.write("b", 10);
+        cluster.check("b", 10);
+    }
+
+    /// A learner has no vote to forget. With the leader it had, it is
+    /// stopped by that leader's heartbeat; after an election it is sent
+    /// the log again and can be promoted.
+    fn a_learner_comes_back_empty(elect: bool) {
+        let Some(mut cluster) = Cluster::started("lost-learner", 4) else {
+            return;
+        };
+        cluster.write("a", 40);
+        let add = ["MEMBER", "ADD", "4", &cluster.address(4)];
+        assert_eq!(cluster.member(&add), ok());
+        assert!(cluster.start(4, Start::Join));
+        cluster.learning(4);
+        let leader = cluster.leader();
+        cluster.caught_up(4, leader);
+        cluster.kill(4);
+        fs::remove_dir_all(cluster.data(4)).unwrap();
+        if elect {
+            cluster.kill(leader);
+            cluster.leader();
+            assert!(cluster.start(leader, Start::Again));
+        }
+        cluster.write("b", 40);
+        assert!(cluster.start(4, Start::Join));
+        if !elect {
+            assert!(ended_within(&mut cluster, 4, Duration::from_secs(20)));
+            let said = cluster.logged(4);
+            assert!(said.contains(LOST), "{said}");
+        } else {
+            cluster.caught_up(4, cluster.leader());
+            counts_again(&cluster, 4);
+            cluster.promote(4);
+            let list = cluster.list(cluster.leader());
+            assert_eq!(list.with_role("voter"), [1, 2, 3, 4]);
+        }
+        cluster.check("a", 40);
+        cluster.check("b", 40);
+    }
+
+    #[test]
+    fn a_learner_that_comes_back_empty_is_stopped_by_the_leader_it_had() {
+        a_learner_comes_back_empty(false);
+    }
+
+    #[test]
+    fn a_learner_that_comes_back_empty_after_an_election_is_taken_in() {
+        a_learner_comes_back_empty(true);
+    }
+
+    /// The value of a line of `node.meta` on `node`.
+    fn meta(cluster: &Cluster, node: u64, name: &str) -> Option<String> {
+        let meta = fs::read_to_string(cluster.data(node).join("node.meta")).ok()?;
+        meta.lines()
+            .find_map(|line| Some(line.strip_prefix(name)?.strip_prefix(' ')?.to_owned()))
+    }
+
+    /// The mark of the cluster that `node` is of, once it is founded.
+    fn mark(cluster: &Cluster, node: u64) -> Option<String> {
+        let founding = meta(cluster, node, "founding")?;
+        let mark = founding.strip_prefix("founded ")?.split(' ').nth(1)?;
+        Some(mark.to_owned())
+    }
+
+    /// A new cluster is founded by all of its first nodes together. Two of
+    /// three do nothing without the third, and say that they wait for it.
+    /// With it they begin, each a member that counts from the start.
+    #[test]
+    fn a_cluster_begins_when_all_of_its_first_nodes_are_there() {
+        let mut cluster = Cluster::new("found-late", 3);
+        if !(cluster.start(1, Start::New) && cluster.start(2, Start::New)) {
+            return;
+        }
+        for node in [1, 2] {
+            eventually("the nodes do not wait for the third only", || {
+                cluster.info(node, "founding_waits_for") == "3"
+            });
+            assert_eq!(cluster.info(node, "founded"), "0");
+        }
+        assert_eq!(cluster.leader_within(NO_ELECTION), None);
+        for node in [1, 2] {
+            assert_eq!(cluster.info(node, "ready"), "0");
+            assert_eq!(cluster.shard(node, 0, "term"), 0);
+            eventually("the node does not say what it waits for", || {
+                cluster.logged(node).contains("this node waits for 3.")
+            });
+        }
+        // One of them may end meanwhile, and come back as it likes.
+        cluster.kill(2);
+        assert!(cluster.start(2, Start::New));
+
+        let began = Instant::now();
+        assert!(cluster.start(3, Start::New));
+        let leader = cluster.leader();
+        eprintln!(
+            "three nodes of a new cluster have a leader of every shard after {:?}",
+            began.elapsed()
+        );
+        cluster.write("a", 40);
+        let marks: Vec<_> = (1..=3).map(|node| mark(&cluster, node)).collect();
+        assert!(marks[0].is_some() && marks.iter().all(|mark| *mark == marks[0]));
+        for node in 1..=3 {
+            assert_eq!(catching_up(&cluster, node), None);
+            assert_eq!(cluster.info(node, "founded"), "1");
+            assert_eq!(cluster.info(node, "founding_waits_for"), "");
+        }
+        cluster.caught_up(if leader == 3 { 2 } else { 3 }, leader);
+        cluster.kill(leader);
+        cluster.check("a", 40);
+        cluster.write("b", 10);
+        cluster.check("b", 10);
+    }
+
+    /// A founder ends before or between the file operations of either
+    /// step of the founding. The others wait for it, or begin without it if
+    /// that was the last thing they needed; when it is back, it is a
+    /// founder like the others, in every case.
+    #[test]
+    fn a_founder_that_ends_in_the_middle_of_the_founding_goes_on_with_it() {
+        for place in [
+            "founding-write",
+            "founding-rename",
+            "founding-write:2",
+            "founding-rename:2",
+        ] {
+            let mut cluster = Cluster::new("found-ended", 3);
+            if !(cluster.start(1, Start::New) && cluster.start(2, Start::New)) {
+                return;
+            }
+            cluster.kill_at = Some(place);
+            let status = cluster.start_and_end(3, Start::New);
+            let said = cluster.logged(3);
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "{place}: {said}");
+            assert_eq!(mark(&cluster, 3), None, "{place}");
+
+            cluster.kill_at = None;
+            assert!(cluster.start(3, Start::Again), "{place}");
+            cluster.leader();
+            cluster.write("a", 40);
+            for node in 1..=3 {
+                assert!(mark(&cluster, node).is_some(), "{place}");
+                assert_eq!(mark(&cluster, node), mark(&cluster, 1), "{place}");
+                assert_eq!(catching_up(&cluster, node), None, "{place}");
+            }
+        }
+    }
+
+    /// Before the cluster is founded, a node that loses its directory is
+    /// as new as it was: it is founded with the number it has then.
+    #[test]
+    fn a_founder_that_loses_its_disk_before_the_founding_is_a_founder() {
+        let mut cluster = Cluster::new("found-lost", 3);
+        if !(cluster.start(1, Start::New) && cluster.start(2, Start::New)) {
+            return;
+        }
+        eventually("the nodes do not hear of each other", || {
+            cluster.info(2, "founding_waits_for") == "3"
+        });
+        cluster.kill(1);
+        fs::remove_dir_all(cluster.data(1)).unwrap();
+        assert!(cluster.start(1, Start::New));
+        assert!(cluster.start(3, Start::New));
+        cluster.leader();
+        cluster.write("a", 40);
+        for node in 1..=3 {
+            assert_eq!(catching_up(&cluster, node), None);
+        }
+    }
+
+    /// Nodes that were started with other first nodes found nothing
+    /// together, and say why.
+    #[test]
+    fn nodes_with_other_first_nodes_found_nothing_together() {
+        let mut cluster = Cluster::new("found-differ", 3);
+        if !(cluster.start(1, Start::New) && cluster.start(2, Start::New)) {
+            return;
+        }
+        cluster.founders = 1;
+        assert!(cluster.start(3, Start::New));
+        eventually("the node does not say that the third differs", || {
+            cluster.logged(1).contains(
+                "node 3 was started to found cluster 7 with the nodes 1, 3, and this node with \
+                 the nodes 1, 2, 3",
+            )
+        });
+        assert_eq!(cluster.leader_within(NO_ELECTION), None);
+        for node in 1..=3 {
+            assert_eq!(cluster.info(node, "founded"), "0");
+        }
+    }
+
+    /// Waits for `node` to end because its `--peers` are not the first
+    /// nodes of the cluster, and returns what it said.
+    #[track_caller]
+    fn ends_over_its_peers(cluster: &mut Cluster, node: u64, peers: &str) {
+        assert!(
+            ended_within(cluster, node, Duration::from_secs(40)),
+            "node {node} goes on: {}",
+            cluster.logged(node)
+        );
+        let said = cluster.logged(node);
+        let lists = format!(
+            "was founded by the nodes [1, 2, 3], and this node was started to found one with \
+             the nodes {peers}"
+        );
+        assert!(said.contains(&lists), "{said}");
+        assert!(said.contains("If --peers was wrong"), "{said}");
+    }
+
+    /// A node that comes back empty with other first nodes than those of
+    /// the cluster does not go by them, and ends. Started as the message
+    /// says, it is a member again.
+    #[test]
+    fn a_node_that_comes_back_with_other_first_nodes_ends() {
+        let Some(mut cluster) = Cluster::started("lost-peers", 3) else {
+            return;
+        };
+        cluster.write("a", 40);
+        cluster.leader();
+        cluster.kill(3);
+        fs::remove_dir_all(cluster.data(3)).unwrap();
+        // A leader that never counted on the node.
+        for node in [1, 2] {
+            cluster.kill(node);
+        }
+        for node in [1, 2] {
+            assert!(cluster.start(node, Start::Again));
+        }
+        cluster.leader();
+        cluster.founders = 1;
+        match cluster.try_start(3, Start::New) {
+            Ok(_) => ends_over_its_peers(&mut cluster, 3, "[1, 3]"),
+            Err(status) => panic!("{status}: {}", cluster.logged(3)),
+        }
+
+        cluster.founders = 3;
+        fs::remove_dir_all(cluster.data(3)).unwrap();
+        assert!(cluster.start(3, Start::New));
+        counts_again(&cluster, 3);
+        cluster.check("a", 40);
+    }
+
+    /// Writes `node.meta` of `node` as a server did that knew of no
+    /// founding.
+    fn without_a_mark(cluster: &Cluster, node: u64) {
+        let path = cluster.data(node).join("node.meta");
+        let text = fs::read_to_string(&path).unwrap();
+        let later = ["founding ", "founders ", "founder ", "checksum "];
+        let mut old = String::from("shardcoredb-node-meta 2\n");
+        for line in text.lines().skip(1) {
+            if !later.iter().any(|name| line.starts_with(name)) {
+                old.push_str(line);
+                old.push('\n');
+            }
+        }
+        let checksum = xxhash_rust::xxh3::xxh3_64(old.as_bytes());
+        old.push_str(&format!("checksum {checksum:016x}\n"));
+        fs::write(path, old).unwrap();
+    }
+
+    /// In a cluster without a mark, a node that joined cannot say with
+    /// which nodes the cluster began. A node that comes back empty and is
+    /// told of the cluster by that one goes by no list: it takes the
+    /// members from the cluster. If its own list was wrong, it ends when
+    /// it meets a node that knows better.
+    #[test]
+    fn a_node_that_is_told_by_one_that_joined_goes_by_no_list() {
+        for right in [true, false] {
+            let Some(mut cluster) = Cluster::started("lost-unsure", 4) else {
+                return;
+            };
+            cluster.leader();
+            for node in 1..=3 {
+                cluster.kill(node);
+                without_a_mark(&cluster, node);
+            }
+            for node in 1..=3 {
+                assert!(cluster.start(node, Start::Again));
+            }
+            cluster.leader();
+            assert!(cluster.start(4, Start::Join));
+            let add = ["MEMBER", "ADD", "4", &cluster.address(4)];
+            assert_eq!(cluster.member(&add), ok());
+            cluster.promote(4);
+            cluster.agree(&[1, 2, 3, 4], 2, &[1, 2, 3, 4], &[]);
+            cluster.write("a", 40);
+            let leader = cluster.leader();
+            cluster.caught_up(4, leader);
+            for node in 1..=4 {
+                cluster.kill(node);
+            }
+            fs::remove_dir_all(cluster.data(3)).unwrap();
+
+            assert!(cluster.start(4, Start::Again));
+            cluster.founders = if right { 3 } else { 1 };
+            assert!(cluster.start(3, Start::New));
+            eventually("the node is not told of the cluster", || {
+                catching_up(&cluster, 3).as_deref() == Some("catching-up back 0 1")
+            });
+            eventually("the node does not say that it goes by no list", || {
+                cluster
+                    .logged(3)
+                    .contains("this node does not go by --peers")
+            });
+            assert_eq!(meta(&cluster, 3, "peers").as_deref(), Some("0"));
+            eventually("INFO names members that nobody has named", || {
+                cluster.info(3, "cluster_nodes") == "0"
+            });
+            assert_eq!(cluster.info(3, "ready"), "0");
+            assert_eq!(cluster.leader_within(NO_ELECTION), None);
+
+            cluster.founders = 3;
+            if !right {
+                assert!(cluster.start(1, Start::Again));
+                ends_over_its_peers(&mut cluster, 3, "[1, 3]");
+                continue;
+            }
+            for node in [1, 2] {
+                assert!(cluster.start(node, Start::Again));
+            }
+            let leader = cluster.leader();
+            cluster.caught_up(3, leader);
+            counts_again(&cluster, 3);
+            cluster.agree(&[1, 2, 3, 4], 2, &[1, 2, 3, 4], &[]);
+            cluster.check("a", 40);
+        }
+    }
+
+    /// A node that came back empty ends between a shard catching up and
+    /// `node.meta` saying so, before the file is written and before it is
+    /// put in place. The file names both shards still; started again, the
+    /// node says that it is not ready, catches up again, and counts.
+    #[test]
+    fn ended_before_node_meta_says_that_it_has_caught_up_it_catches_up_again() {
+        for place in ["meta-write", "meta-rename"] {
+            let Some(mut cluster) = Cluster::started("found-again", 3) else {
+                return;
+            };
+            cluster.write("a", 40);
+            let first = cluster.leader();
+            let lost = (1..=3).find(|node| *node != first).unwrap();
+            cluster.caught_up(lost, first);
+            cluster.kill(lost);
+            fs::remove_dir_all(cluster.data(lost)).unwrap();
+            // A leader that never counted on the node sends it the log.
+            cluster.kill(first);
+            assert!(cluster.start(first, Start::Again));
+            let leader = cluster.leader();
+
+            cluster.kill_at = Some(place);
+            let status = cluster.start_and_end(lost, Start::New);
+            let said = cluster.logged(lost);
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "{place}: {said}");
+            assert_eq!(
+                catching_up(&cluster, lost).as_deref(),
+                Some("catching-up back 0 1"),
+                "{place}"
+            );
+
+            cluster.kill_at = None;
+            assert!(cluster.start(lost, Start::Again), "{place}");
+            cluster.caught_up(lost, leader);
+            counts_again(&cluster, lost);
+            eventually("the node is not ready", || {
+                cluster.info(lost, "shards_catching_up") == "0"
+                    && cluster.info(lost, "ready") == "1"
+            });
+            cluster.kill(leader);
+            cluster.check("a", 40);
+            cluster.write("b", 10);
+            cluster.check("b", 10);
+        }
+    }
+
+    /// A cluster that began with one node and grew to three. The first
+    /// node loses its disk and is started by the command it was first
+    /// started with. Nobody is there to ask but itself, so it founds
+    /// another cluster. As soon as the two meet it ends with a message;
+    /// the cluster goes on, and takes nothing from it.
+    #[test]
+    fn the_only_founder_of_a_grown_cluster_that_comes_back_empty_ends() {
+        let mut cluster = Cluster::new("found-alone", 3);
+        cluster.founders = 1;
+        if !cluster.start(1, Start::New) {
+            return;
+        }
+        for node in 2..=3u64 {
+            let id = node.to_string();
+            assert!(cluster.start(node, Start::Join));
+            let add = ["MEMBER", "ADD", &id, &cluster.address(node)];
+            assert_eq!(cluster.member(&add), ok());
+            cluster.promote(node);
+        }
+        cluster.agree(&[1, 2, 3], 4, &[1, 2, 3], &[]);
+        cluster.write("a", 40);
+        let first = mark(&cluster, 1);
+        assert!(first.is_some() && first == mark(&cluster, 2) && first == mark(&cluster, 3));
+        cluster.kill(1);
+        fs::remove_dir_all(cluster.data(1)).unwrap();
+        cluster.leader();
+        cluster.write("b", 40);
+
+        // The command it is started with every day does not take the empty
+        // directory: nobody has said that the cluster is new.
+        assert!(!cluster.start_and_end(1, Start::Again).success());
+        let said = cluster.logged(1);
+        assert!(said.contains("does not exist"), "{said}");
+        assert!(said.contains("if nodes were added since"), "{said}");
+        assert!(
+            said.contains("Do not start it with --cluster-state new"),
+            "{said}"
+        );
+
+        assert!(cluster.start(1, Start::New));
+        let addr = cluster.addr(1);
+        let mut answered = 0;
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while !cluster.gone(1) {
+            assert!(
+                Instant::now() < deadline,
+                "node 1 goes on: {}",
+                cluster.logged(1)
+            );
+            let set = |client: &mut Client| client.try_call(&["SET", "other:cluster", "x"]);
+            let reply = Client::new(addr).and_then(|mut client| set(&mut client));
+            answered += usize::from(reply.ok() == Some(ok()));
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!cluster.exited(1).success());
+        let said = cluster.logged(1);
+        assert!(said.contains("and counts this node as a member"), "{said}");
+        assert_ne!(mark(&cluster, 1), first);
+        eprintln!("the other cluster answered {answered} writes before it ended");
+
+        // Nothing of it is in the cluster, which goes on.
+        cluster.check("a", 40);
+        cluster.check("b", 40);
+        let leader = cluster.leader();
+        let get = cluster.call(leader, &["GET", "other:cluster"]);
+        assert_eq!(get, Reply::Bulk(None));
+        assert_eq!(mark(&cluster, leader), first);
+        cluster.write("c", 10);
+    }
 }
