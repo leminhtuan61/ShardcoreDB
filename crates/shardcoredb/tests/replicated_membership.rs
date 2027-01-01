@@ -863,11 +863,6 @@ fn a_node_that_was_alone_gets_a_second_node() {
     assert!(cluster.start(2, &[1, 2], Start::Join));
     let add = format!("add 2 {}", cluster.address(2));
     cluster.change(&add, 1, &[1, 2]);
-    assert!(
-        cluster.logged(1).contains("listening for them on"),
-        "{}",
-        cluster.logged(1)
-    );
     cluster.caught_up(2, 1);
     cluster.change("promote 2", 2, &[1, 2]);
     cluster.write("b", 100);

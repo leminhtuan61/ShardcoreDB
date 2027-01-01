@@ -64,7 +64,9 @@ pub use lock::DirLock;
 #[cfg(feature = "replication")]
 mod meta;
 #[cfg(feature = "replication")]
-pub use meta::{Claim, NodeMeta, Opened, Roster, discard_first_start, peers_of, table_of};
+pub use meta::{
+    CatchingUp, Claim, NodeMeta, Opened, Roster, discard_first_start, peers_of, table_of,
+};
 #[cfg(feature = "replication")]
 pub mod names;
 #[cfg(feature = "replication")]
@@ -72,7 +74,7 @@ pub mod reach;
 #[cfg(feature = "replication")]
 mod status;
 #[cfg(feature = "replication")]
-pub use status::{MemberFigures, NodeStatus, ShardFigures, ShardMembers};
+pub use status::{FoundingStatus, MemberFigures, NodeStatus, ShardFigures, ShardMembers};
 
 /// Name of the file in the data directory.
 pub const META_NAME: &str = "node.meta";
@@ -80,8 +82,9 @@ pub const META_NAME: &str = "node.meta";
 pub const META_TMP_NAME: &str = "node.meta.tmp";
 /// Version of the format of `node.meta` itself. A file of version 1, which
 /// has the members the node was started with and nothing of what became of
-/// them, is read and written anew in this version.
-pub const META_VERSION: u32 = 2;
+/// them, and one of version 2, which says nothing of how the cluster was
+/// founded, are read and written anew in this version.
+pub const META_VERSION: u32 = 3;
 /// Name of the file in the data directory that a running server holds a
 /// lock on.
 pub const LOCK_NAME: &str = "LOCK";
@@ -698,6 +701,16 @@ pub enum Error {
         /// What says so: `node.meta`, or the directory of a shard.
         holds: String,
     },
+    /// The cluster of the data directory is not founded yet, and the node
+    /// is started with other nodes than it is to be founded with.
+    Unfounded {
+        /// The data directory.
+        path: PathBuf,
+        /// The nodes it was started with first.
+        stored: Vec<Peer>,
+        /// The nodes of this start.
+        given: Vec<Peer>,
+    },
     /// The node was told that it joins a cluster, and its data directory
     /// is not empty.
     NotEmpty {
@@ -760,7 +773,7 @@ impl fmt::Display for Error {
             } => write!(f, "cannot {action} {}: {error}", path.display()),
             Self::MetaVersion { path, found } => write!(
                 f,
-                "{} has format version {found}, this server reads the versions 1 and {META_VERSION}",
+                "{} has format version {found}, this server reads the versions 1 to {META_VERSION}",
                 path.display()
             ),
             Self::Damaged { path, reason } => write!(
@@ -812,6 +825,22 @@ impl fmt::Display for Error {
                  directory {} is a node's already: it holds {holds}. Start the node without \
                  --cluster-state new; to start a new cluster, give it a directory of its own",
                 path.display()
+            ),
+            Self::Unfounded {
+                path,
+                stored,
+                given,
+            } => write!(
+                f,
+                "the cluster of this node is not founded yet: that needs every node that its \
+                 first start named in --peers, and these were {} ({}). This start names {}. \
+                 Start the node with the --peers it had; or, to found the cluster with other \
+                 nodes, stop every node of it, empty the data directory of each, and start \
+                 all of them with the same new --peers and --cluster-state new. Nothing is \
+                 lost by that: no node has taken a write before the cluster is founded",
+                peer_list(stored),
+                path.display(),
+                peer_list(given),
             ),
             Self::NotEmpty { path, holds } => write!(
                 f,

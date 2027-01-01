@@ -503,15 +503,39 @@ Options:
 
             // Told so, the node makes the directory its own; and that is
             // said once, not with every start.
-            started(&node(&dir, &NEW));
+            let exit = node(&dir, &NEW);
+            started(&exit);
             let written = fs::read_to_string(dir.meta()).unwrap();
+            // Alone it founds nothing, and says whom it waits for. Until
+            // the cluster is founded it is as new as it was,
+            let said = "cluster 7 is not founded yet. That needs all of its first nodes (1, 2, 3) \
+                        up at the same time, once; this node waits for 2, 3.";
+            assert!(exit.stderr.contains(said), "{}", exit.stderr);
+            started(&node(&dir, &NEW));
+            // and can only be founded between the nodes it began with.
+            let two = "1=127.0.0.1:7000,2=127.0.0.1:7010";
             refused_at_start(
-                &node(&dir, &NEW),
-                &["--cluster-state new is for the first start", "node.meta"],
+                &node(&dir, &["--peers", two]),
+                &[
+                    "is not founded yet",
+                    PEERS,
+                    two,
+                    "empty the data directory of each",
+                ],
             );
             started(&node(&dir, &[]));
             started(&node(&dir, &["--cluster-state", "existing"]));
             assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
+
+            // The cluster of a node that is alone is founded at once.
+            let alone = TempDir::new();
+            let one = ["--peers", "1=127.0.0.1:7000"];
+            started(&node(&alone, &[&one[..], &NEW[..]].concat()));
+            refused_at_start(
+                &node(&alone, &[&one[..], &NEW[..]].concat()),
+                &["--cluster-state new is for the first start", "node.meta"],
+            );
+            started(&node(&alone, &one));
 
             // A directory with logs and no `node.meta` is neither.
             fs::remove_file(dir.meta()).unwrap();
@@ -711,6 +735,20 @@ Options:
             fs::read_to_string(dir.meta()).unwrap()
         }
 
+        /// Two `node.meta` of the same node agree in all but the number
+        /// that each first start draws.
+        #[track_caller]
+        fn same_node(one: &str, two: &str) {
+            let drawn =
+                |line: &&str| line.starts_with("founding ") || line.starts_with("checksum ");
+            let fixed = |text: &str| {
+                let lines = text.lines().filter(|line| !drawn(line));
+                lines.map(str::to_owned).collect::<Vec<_>>()
+            };
+            assert_eq!(fixed(one), fixed(two));
+            assert_eq!(one.lines().count(), two.lines().count());
+        }
+
         #[test]
         fn with_peers_the_server_starts_as_a_node_of_its_cluster() {
             let dir = TempDir::new();
@@ -736,7 +774,7 @@ Options:
             // The directory is the node's from then on.
             let written = fs::read_to_string(dir.meta()).unwrap();
             let fresh = TempDir::new();
-            assert_eq!(written, written_by_a_running_node(&fresh));
+            same_node(&written, &written_by_a_running_node(&fresh));
             started(&node(&dir, &["--hot-keys", "off"]));
         }
 
@@ -746,7 +784,7 @@ Options:
             let written = written_by_a_running_node(&dir);
             assert!(
                 written
-                    .starts_with("shardcoredb-node-meta 2\ncluster-id 7\nnode-id 1\nthreads 2\n"),
+                    .starts_with("shardcoredb-node-meta 3\ncluster-id 7\nnode-id 1\nthreads 2\n"),
                 "{written}"
             );
             started(&node(&dir, &[]));
@@ -779,12 +817,14 @@ Options:
         #[test]
         fn other_peers_at_a_later_start_are_said_and_not_refused() {
             let dir = TempDir::new();
-            let written = written_by_a_running_node(&dir);
-            let fewer = "1=127.0.0.1:7000,2=127.0.0.1:7010";
-            let exit = node(&dir, &["--peers", fewer]);
+            // Of a cluster that is founded: with one node it is at once.
+            let alone = "1=127.0.0.1:7000";
+            started(&node(&dir, &["--peers", alone, "--cluster-state", "new"]));
+            let written = fs::read_to_string(dir.meta()).unwrap();
+            let exit = node(&dir, &[]);
             started(&exit);
             let warning = format!(
-                "--peers names {fewer}, and the members of the cluster are {PEERS} as the \
+                "--peers names {PEERS}, and the members of the cluster are {alone} as the \
                  data directory last knew them"
             );
             assert!(exit.stderr.contains(&warning), "{}", exit.stderr);
@@ -795,7 +835,7 @@ Options:
                 &["--node-id is 2 for this start and 1 in the file"],
             );
             // and the same list is nothing to speak of.
-            let exit = node(&dir, &[]);
+            let exit = node(&dir, &["--peers", alone]);
             started(&exit);
             assert!(!exit.stderr.contains("--peers names"), "{}", exit.stderr);
         }
@@ -833,7 +873,7 @@ Options:
             refused_at_start(&node(&dir, &[]), &["is empty", "--cluster-state new"]);
             assert!(tmp.exists() && !dir.meta().exists());
             started(&node(&dir, &NEW));
-            assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
+            same_node(&fs::read_to_string(dir.meta()).unwrap(), &written);
             assert!(!tmp.exists());
             started(&node(&dir, &[]));
         }
@@ -911,7 +951,7 @@ Options:
             // The data directory is that of the node, wherever it listens:
             let written = fs::read_to_string(dir.meta()).unwrap();
             let fresh = TempDir::new();
-            assert_eq!(written, written_by_a_running_node(&fresh));
+            same_node(&written, &written_by_a_running_node(&fresh));
             // the next start may listen elsewhere,
             started(&node(&dir, &["--peer-listen", "0.0.0.0:7410"]));
             // or where the node is reached.

@@ -63,7 +63,7 @@ type Network struct {
 // connection is closed, and the run is of no use (see Unusable).
 const (
 	helloLen     = 64
-	helloVersion = 2
+	helloVersion = 3
 )
 
 var helloMagic = []byte("SCDBPEER")

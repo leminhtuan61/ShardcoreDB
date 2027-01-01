@@ -38,8 +38,12 @@
 //!   snapshot durable once it has arrived;
 //! * `meta-write` and `meta-rename`: `node.meta` is about to be written
 //!   under its temporary name with the members of today, and to be put in
-//!   place; also at the start of a server on a directory whose `node.meta`
-//!   is of an earlier version;
+//!   place; also when a shard has caught up that had not since the node
+//!   was empty, and at the start of a server on a directory whose
+//!   `node.meta` is of an earlier version;
+//! * `founding-write` and `founding-rename`: the same with a step of the
+//!   founding of the cluster, which a node waits for. A founder comes here
+//!   twice, for the numbers of all founders and for the mark;
 //! * `member-propose`: the thread of the first shard is about to propose
 //!   a change of the members that a `MEMBER` command asked for;
 //! * `member-applied`: the first shard has applied that change, and the
