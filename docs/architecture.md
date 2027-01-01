@@ -162,8 +162,8 @@ after every reply and after every result of another thread, not once per iterati
 loop, which can bring all the replies of a connection at once (results of other threads for
 a connection that is not paused, or one turn of the log on a replicated node): a connection
 is closed holding the limit and one reply more at most. `INFO` reports
-`connected_clients`, `clients_paused_for_output` and
-`client_output_buffer_limit_disconnections`.
+`connected_clients`, `clients_paused_for_output`, `total_watched_keys` (the keys that some
+connection [watches](#watch)) and `client_output_buffer_limit_disconnections`.
 
 ### Turns of connections
 
@@ -282,8 +282,7 @@ struct CommandSpec {
 | Other types | Hash, Set ([Data types](#data-types)) | Implemented |
 | Other types | List, Sorted Set | Planned |
 | Other types | Stream | Future |
-| Transactions | `MULTI`, `EXEC`, `DISCARD` (see [Transactions](#transactions)) | Implemented |
-| Transactions | `WATCH`, `UNWATCH` (see [WATCH](#watch)) | Planned |
+| Transactions | `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` (see [Transactions](#transactions)) | Implemented |
 | Scripting | Lua and functions | Future |
 
 ## Sharding and cross-core dispatch
@@ -757,9 +756,7 @@ it can contain commands received after the `BGSAVE`.
 
 ### Transactions
 
-*Status: `MULTI`, `EXEC` and `DISCARD` are implemented and tested, and not measured. `WATCH`
-and `UNWATCH` are planned: what is said about them and about watched keys below is the
-design, and the server answers both with an `unknown command` error.*
+*Status: implemented and tested, and not measured.*
 
 `MULTI`, `EXEC`, `DISCARD`, `WATCH` and `UNWATCH` with the semantics of Redis, on keys of
 any shards. What is said about Redis below was asked of a Redis 8.12.2 server; where a
@@ -839,14 +836,15 @@ from first entry to last. Otherwise:
 
 1. *Reserve* works as for an `MSET`, with the same ages, the same giving way and so the
    same argument that there is no deadlock and no starvation.
-2. *Accepted.* A shard whose turn has come compares the numbers of the watched keys. If one
-   differs it answers *changed*, the coordinator withdraws the command everywhere, and the
-   client gets the null array. Else it sets aside the memory of the share and answers
-   *accepted*, with the earliest deadline among its watched keys.
+2. *Accepted.* A shard whose turn has come compares the numbers of the watched keys, sets
+   aside the memory of the share, and answers *accepted* with the earliest deadline among
+   its watched keys. If a number differs it sets nothing aside and the deadline is 0. The
+   numbers are compared again at the moment of the answer, which is later if copies of hot
+   keys have to be taken back first.
 3. *Decided.* When all have accepted, the coordinator reads the time. If a deadline of a
-   watched key has passed, the key has expired and the transaction fails as if it had
-   changed. Otherwise it sends *run* with that time, by which every shard carries out its
-   share.
+   watched key has passed, the key has expired or has changed: the coordinator withdraws the
+   command, and the client gets the null array. Otherwise it sends *run* with that time, by
+   which every shard carries out its share.
 4. *Replies.* Each shard sends back the encoded reply of each entry, and the coordinator
    puts the array together. **The client is answered now**, not at the decision as an
    `MSET` is: one more message per shard, and a second round trip before the reply.
@@ -866,6 +864,15 @@ executed in order, each seeing what the earlier ones did: `INCR n`, `GET n`, `SE
 `INCR n`, `DEL n`, `EXISTS n` answers 6, 6, OK, 10, 1, 0 if `n` was 5. Entries on
 different shards do not see each other, and need not: all keys are held, so no order
 between them can be observed.
+
+**Why a changed key is not answered at once.** The first shard that finds one could end the
+transaction. But the null array tells the client that the change has happened, so the
+transaction needs a place in the order of all commands, behind what its connection has sent
+before. If it were answered while an earlier `MSET` of the connection still waits for its
+turn, a `GET` behind it in the pipeline could be carried out before that `MSET`, and find
+what was there before the change. When all shards have accepted, all keys are held at one
+moment, and that is the place. A refusal for want of memory says nothing about other
+commands, and is answered at once.
 
 *Not taken:* `MSETNX` on keys of several shards. It is the one command today whose effect
 on one shard depends on another one. The shares would have to stop there: each shard
@@ -900,38 +907,52 @@ entries never read from a copy, as for an `MSET` and `MGET` today.
 
 #### WATCH
 
-*Status: Planned.*
+*Status: Implemented. The code is in
+[`engine/watch.rs`](../crates/storage/src/engine/watch.rs) and
+[`dispatch/transaction.rs`](../crates/shardcoredb/src/dispatch/transaction.rs).*
 
-Each shard has a table of the keys that are watched on it: the key, how many connections
-watch it, and a number that is raised by every change. `WATCH` sends each shard its keys;
-the shard enters them and answers with their numbers, which the connection keeps. The keys
-of one `WATCH` are entered shard by shard, not at one moment, but all of them before `+OK`,
-so no change made after the reply is missed. To find out whether a key has changed, `EXEC`
-looks it up, which removes it if it has expired, and compares the number.
+Each shard has a table of the keys that are watched on it: the hash of the key, how many
+connections watch it, and a number that is another one after every change. (Two keys with
+the same 64-bit hash share an entry: a change of one then counts for the other as well, so
+a transaction can fail for nothing, and is never carried out wrongly.) `WATCH` sends each
+shard its keys; the shard enters them and answers with their numbers, which the connection
+keeps. The keys of one `WATCH` are entered shard by shard, not at one moment, but all of
+them before `+OK`, so no change made after the reply is missed. To find out whether a key
+has changed, `EXEC` looks it up, which removes it if it has expired, and compares the
+number.
 
 The number is raised where the storage engine changes a key, and only if it does: there are
-four such places (a new item, an item written over, a new deadline, a removal), and one
-test of a flag in each while nothing is watched. A key that the shard itself removes,
-because it has expired or to make room, has its number raised in the same call that removes
-it, never later. That gives what Redis does:
+four such places (an item of a key written or its deadline changed, a chunk of a split
+collection, a removal, and the sweep, which removes expired keys by itself), and one test
+of a pointer in each while nothing is watched. A key that the shard itself removes, because
+it has expired or to make room, has its number raised in the same call that removes it,
+never later. That gives what Redis does:
 
 | Between `WATCH` and `EXEC` | `EXEC` |
 |---|---|
 | The key was written by anyone, also by this connection before `MULTI`, also with the same value; got, lost or changed a deadline; was created; was created and deleted again | Null array, nothing is carried out |
 | The key expired, whether or not anything has removed it yet | Null array |
 | The key was evicted | Null array |
-| A command changed nothing: `DEL` of a missing key, `SET NX` on an existing one, `INCR` of a text, `PERSIST` without a deadline | Carried out |
+| A command changed nothing: `DEL` of a missing key, `SET NX` on an existing one, `SET` of a missing key with a deadline that is past, `INCR` of a text, `PERSIST` without a deadline, `SADD` of a member that is there, `SREM` or `HDEL` of one that is not | Carried out |
 | The key had already expired when `WATCH` was sent | Carried out |
 | Watched again after a change | Null array: the first number counts |
 
 `EXEC`, whatever its outcome, `DISCARD` and the end of the connection give up all watched
 keys, and so does `UNWATCH`. An `EXEC` after a queueing error answers `EXECABORT`, also if a
-watched key has changed. An `EXEC` with an empty queue still looks at the watched keys.
+watched key has changed. An `EXEC` with an empty queue still looks at the watched keys. The
+coordinator sends the shards a message for it, or, for an `EXEC` with everything on one
+shard, that shard does it when it has compared the numbers. `INFO` has the number of keys
+that are watched, `total_watched_keys`.
 
 A `WATCH` is like a read on the shard: if a key is held for a write, it waits until that
 has run, or a write answered earlier would count as a change. It is taken from the pipeline
 when the connection's earlier commands have been answered, for the same reason, and an
-`EXEC` or `UNWATCH` when the `WATCH` before it has been.
+`EXEC` when the `WATCH` before it has been.
+
+A client that reads a watched key after the `+OK` and finds a value sees the one that the
+number stands for, or a later one, also if the value comes from its thread's
+[copy of a hot key](#hot-keys): the numbers travel in the same queue as the updates of the
+copies, behind them.
 
 *Not taken:* a version in every stored item, which needs no table but costs bytes for every
 key in the store, and says nothing about a key that is missing; and holding the watched
@@ -1016,9 +1037,9 @@ Per other shard that has a share:
 | Transaction on one shard | 0, or 2 if it is another thread's | 0 or 1 |
 | Transaction across shards | 4 (reserve, accepted, run, replies) | 2 |
 | With `DBSIZE` or `INFO` in it, however many | 2 more, for every other thread | 1 more |
-| `EXEC` that fails because a key changed | 3 (reserve, accepted or changed, withdraw) | 1 |
+| `EXEC` that fails because a key changed | 3 (reserve, accepted, withdraw); 2 if everything is on that shard | 1 |
 | `WATCH` | 2 | 1 |
-| Giving up watched keys | 1, in the batch that is sent anyway | |
+| Giving up watched keys | 1 per shard with such keys, in the batch that is sent anyway; 0 after an `EXEC` with everything on one shard | |
 
 #### Differences from Redis
 
@@ -1042,25 +1063,31 @@ Per other shard that has a share:
 8. A `GET` answered from a copy of a hot key can, for a transaction on one shard as for a
    single write, be answered with the old value on one thread while another has the new
    one (see [Hot keys](#hot-keys)). A transaction across shards does not have this window.
-9. The window of a key that expires just while a transaction runs, under *Time*.
+9. The window of a key that expires just while a transaction runs, under *Time*. It is there
+   for a watched key as well: one that expires between the decision and the moment its shard
+   runs the share can be missing for a `GET` in a transaction that was carried out.
 10. `RESET` and `QUIT`, which end a transaction in Redis, are not commands of this server.
     When they are added they have to.
 
-#### How it will be tested
+#### How it is tested
 
-- The model test of the ordering (`tests/ordering.rs`) gets transactions with and without
+- The model test of the ordering (`tests/ordering.rs`) has transactions with and without
   watched keys among its commands: under every order of messages there must be one
-  sequential order of all commands that explains all replies, and a transaction may fail
-  only if that order has a change between the `WATCH` and the `EXEC`.
+  sequential order of all commands that explains all replies, and a transaction must fail
+  if that order has a change between the `WATCH` and the `EXEC`, and must not otherwise.
+- The model test of the storage engine compares the number of a watched key with what the
+  random commands did to it, strings and hashes of both forms, with expiry, the sweep, the
+  cleaner and snapshots: another number after every change, the same one without any.
 - The differential test sends the same transactions to Redis, with wrong commands, watched
   keys changed by a second connection, expiry, and every row of the tables above.
 - On a real server: transfers between accounts on several shards, by transactions and by
   `WATCH` with retries, while others add up all accounts with `MGET`; the sum must never
-  differ. Connections cut at every stage; afterwards no key may be held or watched.
+  differ, and no transfer may be lost. Connections cut at every stage; afterwards no key may be held or watched.
 - Faults put in on purpose, each of which a test has to find: no comparison of the numbers,
   no number raised when the shard removes an expired key or evicts one, or raised only
-  later than the removal, a deadline judged by each shard's own time, a memory bound that
-  ignores an earlier entry.
+  later than the removal, a `WATCH` that does not wait for a held key, watched keys that are
+  not given up, a deadline judged by each shard's own time, a memory bound that ignores an
+  earlier entry.
 - With `--peers`: `SET`, `MULTI`, `SET`, `EXEC` in one write gives the four replies in that
   order, and the second `SET` is not stored; after `EXEC` and after `DISCARD` commands work
   again.
@@ -1951,11 +1978,11 @@ store:
    members once: what one write replaces is free for the next, so the collection takes what it
    grows by, and once more the part that is there twice while it is written. `HDEL` and `SREM`
    need nothing.
-3. *One place to notice a change*, for `WATCH`, which is not built. Every change of a key
-   goes through one of three functions of the engine: `mark` (an item of a key was written,
-   in place or anew, or its deadline changed), `remove` (the key is gone, also because it has
-   expired) and `begin_change` (a chunk of a split collection is about to change). Moving items,
-   by the cleaner, goes through none of them.
+3. *One place to notice a change*, for [`WATCH`](#watch). Every change of a key goes through
+   one of four functions of the engine: `mark` (an item of a key was written, in place or
+   anew, or its deadline changed), `remove` (the key is gone, also because it has expired),
+   `sweep` (which removes expired keys by itself) and `begin_change` (a chunk of a split
+   collection is about to change). Moving items, by the cleaner, goes through none of them.
 
 **Sorted sets and lists** use the same chunks, chosen differently. A sorted set keeps
 member to score in hashed chunks like a hash, and the order in a counted B+ tree: its

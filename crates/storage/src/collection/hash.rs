@@ -328,11 +328,13 @@ impl Engine {
     /// Has to be called before chunks of the split collection at `found` are
     /// changed: writes the record of its key to the snapshot in progress,
     /// if that still needs it, and marks the item so that the walk leaves
-    /// it out.
+    /// it out. Notes the change if the key is watched.
     fn begin_change(&mut self, found: Found) {
         if self.snapshot_active() {
             self.preserve(found.pos.segment(), found.item);
             self.mark(found.item);
+        } else {
+            self.note_change(found.item);
         }
     }
 
@@ -875,7 +877,6 @@ impl Engine {
                 }
                 upper += more;
             }
-            self.begin_change(found);
             loop {
                 let chunks = self.collections.get(id).len();
                 if count <= PAIRS_PER_CHUNK * chunks
@@ -883,6 +884,7 @@ impl Engine {
                 {
                     break;
                 }
+                self.begin_change(found);
                 self.divide(found, id)?;
             }
         }

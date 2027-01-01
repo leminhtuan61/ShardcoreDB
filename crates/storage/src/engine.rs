@@ -1,6 +1,7 @@
 //! [`Engine`]: the log-and-segments implementation of [`ShardStore`].
 
 pub(crate) mod evict;
+mod watch;
 
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -70,6 +71,9 @@ pub struct Engine {
     /// one that walked them, and items the number of the one during which
     /// they were last written.
     epoch: u16,
+    /// The keys that are watched, if there are any; see
+    /// [`watch`](Engine::watch).
+    watched: Option<Box<watch::Watched>>,
     /// What the cleaner has done since the engine was created.
     cleaned: CleanerStats,
     /// What eviction keeps, switched off unless
@@ -283,6 +287,7 @@ impl Engine {
             scratch: Vec::new(),
             snapshot: None,
             epoch: 0,
+            watched: None,
             cleaned: CleanerStats::default(),
             eviction: evict::Eviction::default(),
         }
@@ -302,6 +307,7 @@ impl Engine {
                 + size_of::<Self>()
                 + self.scratch.capacity()
                 + self.eviction.memory_bytes()
+                + self.watched_bytes()
                 + self.work.memory_bytes(),
             collections: self.collections.memory_bytes(),
             snapshot: self.snapshot.as_ref().map_or(0, |snapshot| {
@@ -809,9 +815,11 @@ impl Engine {
 
     /// Called after the item at `item_ref` has been written or changed:
     /// marks it as written during the snapshot in progress, if there is
-    /// one, so that the walk leaves it out.
+    /// one, so that the walk leaves it out, and notes the change if its key
+    /// is watched.
     #[inline]
     pub(crate) fn mark(&mut self, item_ref: ItemRef) {
+        self.note_change(item_ref);
         if let Some(snapshot) = &self.snapshot {
             self.log.set_version(item_ref, u32::from(snapshot.epoch));
         }
@@ -820,6 +828,7 @@ impl Engine {
     /// Removes the entry at `pos` and releases its item. The items of a
     /// split collection are released by the cleaner.
     pub(crate) fn remove(&mut self, pos: Pos, item_ref: ItemRef) {
+        self.note_change(item_ref);
         self.preserve(pos.segment(), item_ref);
         let item = Item::parse(self.log.bytes(item_ref));
         if item.tag().is_split() {
@@ -952,6 +961,9 @@ impl ShardStore for Engine {
                         .retire_from(id, key, self.snapshot.as_deref());
                 }
             }
+            // The key was missing and still is, so for who watches it nothing
+            // has changed.
+            None if deadline_ms.is_some_and(|deadline| is_expired(deadline, now_ms)) => {}
             None => {
                 let new_ref = self.log.append(Target::Head, key, value, deadline_ms)?;
                 self.expiring += usize::from(deadline_ms.is_some());
@@ -1048,6 +1060,7 @@ impl ShardStore for Engine {
                 expiring,
                 snapshot,
                 collections,
+                watched,
                 ..
             } = self;
             let mut snapshot = snapshot.as_deref_mut();
@@ -1066,6 +1079,9 @@ impl ShardStore for Engine {
                     }
                     if item.tag().is_split() {
                         retire(collections, snapshot.as_deref(), &item);
+                    }
+                    if let Some(watched) = watched {
+                        watched.note_change(&item);
                     }
                     let size = item.size();
                     log.free(item_ref, size);

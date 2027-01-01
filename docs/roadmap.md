@@ -31,11 +31,11 @@ the on-disk format and the command set can all change.
 | Memory limit (`--max-memory`): a full shard refuses writes with `-OOM`; writes clean the log on demand before they are refused | Implemented | [`crates/shardcoredb`](../crates/shardcoredb), [`crates/storage`](../crates/storage) |
 | [Eviction](architecture.md#eviction) (`--max-memory-policy`): a full shard evicts keys that have not been used lately, among all keys or those with a time to live; not with `--peers` | Implemented | [`crates/shardcoredb`](../crates/shardcoredb), [`crates/storage`](../crates/storage) |
 | Hashes: `HSET`, `HSETNX`, `HGET`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSTRLEN`, `HINCRBY`; sets: `SADD`, `SREM`, `SISMEMBER`, `SCARD`, `SMEMBERS`; `TYPE`. Not with `--peers` | Implemented | [`crates/shardcoredb`](../crates/shardcoredb), [`crates/storage`](../crates/storage) |
-| [Transactions](architecture.md#transactions): `MULTI`, `EXEC`, `DISCARD`, on keys of any shards; not with `--peers` | Implemented | [`crates/shardcoredb`](../crates/shardcoredb) |
+| [Transactions](architecture.md#transactions): `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`, on keys of any shards; not with `--peers` | Implemented | [`crates/shardcoredb`](../crates/shardcoredb) |
 | Automatic snapshots, configuration file, graceful shutdown | Planned | — |
 | [Replication](replication.md), behind the cargo feature `replication` (off by default): a write-ahead log per shard, Raft per shard over three nodes, one leader node, per-shard snapshots and log cuts, snapshots sent to a node that is behind, nodes added, promoted and removed one at a time with the `MEMBER` commands | Implemented | [`crates/replication`](../crates/replication), [`crates/shardcoredb`](../crates/shardcoredb) |
 | Replication: nodes on more than one machine, `--wal-sync interval` | Future | — |
-| A write-ahead log without replication, cluster mode, lists and sorted sets, `WATCH`, RESP3, TLS and ACLs, tiering | Future | — |
+| A write-ahead log without replication, cluster mode, lists and sorted sets, RESP3, TLS and ACLs, tiering | Future | — |
 
 ## Roadmap
 

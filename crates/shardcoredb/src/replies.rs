@@ -87,7 +87,7 @@ use std::ops::Range;
 use shardcoredb_resp::encode;
 
 use crate::info::{ShardStats, StatsReply};
-use crate::transaction::Queued;
+use crate::transaction::{Queued, Watching, numbers_in};
 
 /// The result of one remote operation, as delivered to a [`ReplyQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +130,9 @@ pub enum Body<'a> {
     /// The results of the commands of a transaction that one shard carried
     /// out; see [`Results`].
     Share(&'a [u8]),
+    /// A shard has entered keys the connection watches: the index and the
+    /// number of each; see [`Watching`].
+    Watched(&'a [u8]),
 }
 
 impl Body<'_> {
@@ -141,6 +144,7 @@ impl Body<'_> {
             Body::Uncharge(_) | Body::Restart => 0,
             Body::Elements(elements) => Elements::new(elements).count(),
             Body::Share(results) => Results::new(results).map(|(_, body)| body.results()).sum(),
+            Body::Watched(numbers) => numbers_in(numbers).len(),
             Body::Count { keys, .. }
             | Body::Status { keys, .. }
             | Body::Failed { keys, .. }
@@ -327,6 +331,10 @@ pub enum ResultKind {
 impl<'a> Results<'a> {
     const HEAD: usize = 17;
 
+    /// In place of the slot of a command: the shard has compared watched
+    /// keys, which is a result without a reply.
+    pub const NO_SLOT: u32 = u32::MAX;
+
     pub fn new(bytes: &'a [u8]) -> Self {
         Self { rest: bytes }
     }
@@ -447,6 +455,9 @@ pub struct ReplyQueue {
     /// a transaction. Here because this is what the dispatcher keeps for a
     /// connection; it has nothing to do with the replies.
     queued: Option<Box<Queued>>,
+    /// The keys the connection watches, if there are any. They stay here
+    /// when the replies are given up: their shards have to be told.
+    watching: Option<Box<Watching>>,
 }
 
 impl Default for ReplyQueue {
@@ -466,6 +477,7 @@ impl Default for ReplyQueue {
             waits: Waits::No,
             spare: Vec::new(),
             queued: None,
+            watching: None,
         }
     }
 }
@@ -551,6 +563,11 @@ impl ReplyQueue {
     /// since its `MULTI`.
     pub(crate) fn queued(&mut self) -> &mut Option<Box<Queued>> {
         &mut self.queued
+    }
+
+    /// The keys the connection watches.
+    pub(crate) fn watching(&mut self) -> &mut Option<Box<Watching>> {
+        &mut self.watching
     }
 
     /// `true` if no result is outstanding. Everything requested so far is
@@ -875,6 +892,19 @@ impl ReplyQueue {
         if let Body::Restart = body {
             return self.restart(slot);
         }
+        let body = match body {
+            Body::Watched(numbers) => {
+                // They are gone if the connection has sent `UNWATCH` since.
+                if let Some(watching) = &mut self.watching {
+                    watching.learn(numbers);
+                }
+                Body::Status {
+                    error: &[],
+                    keys: numbers_in(numbers).len() as u32,
+                }
+            }
+            body => body,
+        };
         let index = slot
             .checked_sub(self.first)
             .and_then(|index| usize::try_from(index).ok());
@@ -1066,7 +1096,9 @@ impl ReplyQueue {
                     results = 0;
                     for (slot, body) in Results::new(received) {
                         results += body.results();
-                        inner.complete(u64::from(slot), body);
+                        if slot != Results::NO_SLOT {
+                            inner.complete(u64::from(slot), body);
+                        }
                     }
                 } else if let Body::Stats(stats) = body {
                     inner.complete_stats(stats);
@@ -1189,7 +1221,11 @@ impl ReplyQueue {
             Body::Status { error, .. } => error.len(),
             Body::Count { .. } | Body::Stats(_) => 0,
             Body::Failed { error, .. } => error.len(),
-            Body::Abort { .. } | Body::Uncharge(_) | Body::Restart | Body::Decided => 0,
+            Body::Abort { .. }
+            | Body::Uncharge(_)
+            | Body::Restart
+            | Body::Decided
+            | Body::Watched(_) => 0,
         };
         // A peak that decays: see `pending_output`. A part of a multi-key
         // command counts as that many results of its average size.

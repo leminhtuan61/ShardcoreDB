@@ -13,7 +13,11 @@
 //!
 //! One of the mixes has transactions as well: a `MULTI`, up to five of these
 //! commands and an `EXEC`, sent in one go. A transaction is one command of
-//! the history, and its reply the replies of all of its commands.
+//! the history, and its reply the replies of all of its commands. In some of
+//! them the clients `WATCH` keys at times: then the sequential execution has
+//! to carry a transaction out if none of the keys its client watches has
+//! changed by then, and must not if one has, which is what the replies have
+//! to say as well.
 //!
 //! What every client saw is then checked against a sequential execution:
 //! there must be one order of all the commands in which each returns the
@@ -119,7 +123,25 @@ impl Item {
     }
 }
 
-type State = [Item; KEYS];
+/// The most clients of a run.
+const CLIENTS: usize = 5;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct State {
+    items: [Item; KEYS],
+    /// The keys each client watches, one bit for each; none once one of them
+    /// has changed.
+    watched: [u8; CLIENTS],
+    /// One of them has changed.
+    changed: [bool; CLIENTS],
+}
+
+impl State {
+    fn unwatch(&mut self, client: usize) {
+        self.watched[client] = 0;
+        self.changed[client] = false;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
@@ -143,8 +165,13 @@ enum Command {
     /// Not a command: the time limit of a key has run out, which the event
     /// with the given index has set.
     Expired(usize, u64, usize),
-    /// `MULTI`, the commands, `EXEC`. The keys of all of them.
-    Exec(Vec<Command>, Vec<usize>),
+    /// `MULTI`, the commands, `EXEC`. The keys of all of them and those that
+    /// are watched, and the client if it watches any.
+    Exec(Vec<Command>, Vec<usize>, Option<usize>),
+    /// The same with `DISCARD` at the end.
+    Discard(Vec<Command>, usize),
+    Watch(Vec<usize>, usize),
+    Unwatch(usize),
 }
 
 impl Command {
@@ -164,24 +191,44 @@ impl Command {
             | Command::Mset(keys, _)
             | Command::Mget(keys)
             | Command::Msetnx(keys, _)
-            | Command::Exec(_, keys) => keys,
-            Command::Bgsave | Command::Dbsize => &[],
+            | Command::Exec(_, keys, _)
+            | Command::Watch(keys, _) => keys,
+            Command::Bgsave | Command::Dbsize | Command::Discard(..) | Command::Unwatch(_) => &[],
         }
     }
 
     fn only_reads(&self) -> bool {
         matches!(
             self,
-            Command::Get(_) | Command::Exists(_) | Command::Mget(_) | Command::Dbsize
+            Command::Get(_)
+                | Command::Exists(_)
+                | Command::Mget(_)
+                | Command::Dbsize
+                | Command::Watch(..)
+        )
+    }
+
+    /// `true` for the commands about watched keys: those of one client have
+    /// the order in which it sent them, whatever their keys. (Two
+    /// transactions without watched keys have one only if they share a key.)
+    fn is_about_watched_keys(&self) -> bool {
+        matches!(
+            self,
+            Command::Exec(_, _, Some(_))
+                | Command::Discard(..)
+                | Command::Watch(..)
+                | Command::Unwatch(_)
         )
     }
 
     /// `true` if a transaction that was answered `reply` changes nothing in
     /// whatever state it is carried out. One that stores a key and removes
     /// it again changes nothing if the key was missing, and removes it
-    /// otherwise, with the same replies.
+    /// otherwise, with the same replies. (What its client watches is not the
+    /// matter: that is settled by the commands of the client, whose order is
+    /// known.)
     fn never_changes(&self, reply: &Reply) -> bool {
-        let (Command::Exec(commands, _), Reply::Each(replies)) = (self, reply) else {
+        let (Command::Exec(commands, ..), Reply::Each(replies)) = (self, reply) else {
             return true;
         };
         commands.iter().zip(replies).all(|(command, reply)| {
@@ -199,6 +246,21 @@ impl Command {
 
     fn shares_a_key(&self, other: &Command) -> bool {
         self.keys().iter().any(|key| other.keys().contains(key))
+    }
+
+    fn writes(&self, key: usize) -> bool {
+        match self {
+            Command::Exec(commands, ..) => commands.iter().any(|command| command.writes(key)),
+            _ => !self.only_reads() && self.keys().contains(&key),
+        }
+    }
+
+    /// `true` if one of them writes a key that the other names: only then
+    /// does one wait for the other.
+    fn conflicts_with(&self, other: &Command) -> bool {
+        let both = self.keys().iter().filter(|key| other.keys().contains(key));
+        both.copied()
+            .any(|key| self.writes(key) || other.writes(key))
     }
 }
 
@@ -283,6 +345,18 @@ impl ServerStore for Watched {
         usize::from(self.capacity != usize::MAX)
     }
 
+    fn watch(&mut self, key: &[u8]) {
+        self.inner.watch(key);
+    }
+
+    fn unwatch(&mut self, key: &[u8]) {
+        self.inner.unwatch(key);
+    }
+
+    fn watched_number(&mut self, key: &[u8], now_ms: u64) -> u64 {
+        self.inner.watched_number(key, now_ms)
+    }
+
     fn begin_snapshot(&mut self, generation: u64, now_ms: u64) {
         let mut image = [None; KEYS];
         for (key, name) in self.names.iter().enumerate() {
@@ -301,12 +375,63 @@ enum Reply {
     Values(Vec<Option<u32>>),
     /// The replies of the commands of a transaction.
     Each(Vec<Reply>),
+    /// The null array: a watched key has changed.
+    NotDone,
     Other(String),
 }
 
 impl Command {
     /// What a single thread executing the commands one by one replies.
     fn apply(&self, state: &mut State) -> Reply {
+        match self {
+            Command::Watch(keys, client) => {
+                if !state.changed[*client] {
+                    for key in keys {
+                        state.watched[*client] |= 1 << key;
+                    }
+                }
+                Reply::Ok
+            }
+            Command::Unwatch(client) | Command::Discard(_, client) => {
+                state.unwatch(*client);
+                Reply::Ok
+            }
+            Command::Exec(commands, _, client) => {
+                if let Some(client) = *client {
+                    let changed = state.changed[client];
+                    state.unwatch(client);
+                    if changed {
+                        return Reply::NotDone;
+                    }
+                }
+                Reply::Each(
+                    commands
+                        .iter()
+                        .map(|command| command.apply(state))
+                        .collect(),
+                )
+            }
+            command => {
+                let before = state.items;
+                let reply = command.apply_to_items(&mut state.items);
+                // No command stores what is there already.
+                for (key, before) in before.iter().enumerate() {
+                    let item = &state.items[key];
+                    if (item.value, item.deadline) != (before.value, before.deadline) {
+                        for client in 0..CLIENTS {
+                            if state.watched[client] >> key & 1 != 0 {
+                                state.watched[client] = 0;
+                                state.changed[client] = true;
+                            }
+                        }
+                    }
+                }
+                reply
+            }
+        }
+    }
+
+    fn apply_to_items(&self, state: &mut [Item; KEYS]) -> Reply {
         match self {
             Command::Set(key, value) => {
                 state[*key] = Item::new(*value, 0);
@@ -386,19 +511,17 @@ impl Command {
             // See `explains`.
             Command::Dbsize => Reply::Integer(0),
             Command::Bgsave => Reply::Ok,
-            Command::Exec(commands, _) => Reply::Each(
-                commands
-                    .iter()
-                    .map(|command| command.apply(state))
-                    .collect(),
-            ),
+            Command::Exec(..) | Command::Discard(..) | Command::Watch(..) | Command::Unwatch(_) => {
+                unreachable!("not about the items")
+            }
         }
     }
 
     /// The state after the command, which was sent at `now_ms`, if `reply`
     /// is what it replies in `state`; `None` if it is not.
     fn explains(&self, state: &State, reply: &Reply, now_ms: u64) -> Option<State> {
-        let gone = |key: &usize| state[*key].gone_since(now_ms);
+        let items = &state.items;
+        let gone = |key: &usize| items[*key].gone_since(now_ms);
         // Keys that may count although they have run out.
         let more = match self {
             Command::Exists(keys) => keys.iter().filter(|key| gone(key).is_some()).count(),
@@ -410,13 +533,13 @@ impl Command {
         match (self, reply) {
             (Command::Mget(keys), Reply::Values(values)) => {
                 let fits = |(key, value): (&usize, &Option<u32>)| {
-                    *value == state[*key].value || value.is_some() && *value == gone(key)
+                    *value == items[*key].value || value.is_some() && *value == gone(key)
                 };
                 (keys.len() == values.len() && keys.iter().zip(values).all(fits)).then_some(*state)
             }
             (Command::Msetnx(keys, _), Reply::Integer(0)) => keys
                 .iter()
-                .any(|key| state[*key].value.is_some() || gone(key).is_some())
+                .any(|key| items[*key].value.is_some() || gone(key).is_some())
                 .then_some(*state),
             (Command::Exists(_) | Command::Del(_), Reply::Integer(found)) => {
                 let mut after = *state;
@@ -433,10 +556,14 @@ impl Command {
             {
                 Some(*state)
             }
-            (Command::Exec(..), Reply::Other(error))
+            (Command::Exec(_, _, client), Reply::Other(error))
                 if error.starts_with("-EXECABORT") && error.contains("OOM") =>
             {
-                Some(*state)
+                let mut after = *state;
+                if let Some(client) = *client {
+                    after.unwatch(client);
+                }
+                Some(after)
             }
             // Started, or refused because one is under way.
             (Command::Bgsave, Reply::Other(_)) => Some(*state),
@@ -452,10 +579,13 @@ impl Command {
     /// The requests the client sends for the command.
     fn requests(&self, names: &[Vec<u8>], fill: usize) -> Vec<Vec<u8>> {
         match self {
-            Command::Exec(commands, _) => {
+            Command::Exec(commands, ..) | Command::Discard(commands, _) => {
                 let mut requests = vec![request(&[b"MULTI"])];
                 requests.extend(commands.iter().map(|command| command.encode(names, fill)));
-                requests.push(request(&[b"EXEC"]));
+                requests.push(match self {
+                    Command::Exec(..) => request(&[b"EXEC"]),
+                    _ => request(&[b"DISCARD"]),
+                });
                 requests
             }
             command => vec![command.encode(names, fill)],
@@ -466,7 +596,7 @@ impl Command {
     /// `+QUEUED` for each command of a transaction.
     fn replies_before(&self) -> usize {
         match self {
-            Command::Exec(commands, _) => 1 + commands.len(),
+            Command::Exec(commands, ..) | Command::Discard(commands, _) => 1 + commands.len(),
             _ => 0,
         }
     }
@@ -509,8 +639,12 @@ impl Command {
             Command::Get(key) => request(&[b"GET", &names[*key]]),
             Command::Del(keys) => listed(b"DEL", keys),
             Command::Exists(keys) => listed(b"EXISTS", keys),
-            Command::Mget(keys) => {
-                let mut args: Vec<&[u8]> = vec![b"MGET"];
+            Command::Mget(keys) | Command::Watch(keys, _) => {
+                let name = match self {
+                    Command::Mget(_) => &b"MGET"[..],
+                    _ => b"WATCH",
+                };
+                let mut args: Vec<&[u8]> = vec![name];
                 args.extend(keys.iter().map(|&key| &names[key][..]));
                 request(&args)
             }
@@ -533,8 +667,11 @@ impl Command {
             Command::Persist(key) => request(&[b"PERSIST", &names[*key]]),
             Command::Dbsize => request(&[b"DBSIZE"]),
             Command::Bgsave => request(&[b"BGSAVE"]),
+            Command::Unwatch(_) => request(&[b"UNWATCH"]),
             Command::Expired(..) => unreachable!("no client sends it"),
-            Command::Exec(..) => unreachable!("transactions are not nested"),
+            Command::Exec(..) | Command::Discard(..) => {
+                unreachable!("transactions are not nested")
+            }
         }
     }
 }
@@ -567,6 +704,7 @@ fn parse_replies(stream: &mut Vec<u8>) -> Vec<Reply> {
                 let (value, rest) = bulk(bytes)?;
                 (Reply::Value(value), rest)
             }
+            b'*' if head == b"*-1" => (Reply::NotDone, rest),
             b'*' => {
                 let mut rest = rest;
                 let mut each = Vec::new();
@@ -613,6 +751,8 @@ struct Client {
     /// Replies that have come for the next command to be answered and are
     /// not the one that counts ([`Command::replies_before`]).
     before: usize,
+    /// The keys it watches.
+    watches: Vec<usize>,
     /// The command sent last, if the dispatcher has asked for it again when
     /// the replies to those before it are in.
     again: Option<usize>,
@@ -633,9 +773,9 @@ struct Event {
 }
 
 impl Event {
-    /// Refused for want of memory.
+    /// Refused for want of memory, a command or a transaction.
     fn is_refused(&self) -> bool {
-        matches!(&self.reply, Some(Reply::Other(error)) if error.starts_with("-OOM"))
+        matches!(&self.reply, Some(Reply::Other(error)) if error.contains("OOM"))
     }
 }
 
@@ -665,18 +805,62 @@ enum Mix {
     /// least two shards.
     HotTransactions,
     RoughTransactions,
+    /// The same three with watched keys.
+    Watches,
+    HotWatches,
+    RoughWatches,
 }
 
 impl Mix {
     /// The mix of the commands that are not transactions.
     fn base(self) -> Mix {
         match self {
-            Mix::Transactions => Mix::Msetnx,
-            Mix::HotTransactions => Mix::Hot,
-            Mix::RoughTransactions => Mix::Rough,
+            Mix::Transactions | Mix::Watches => Mix::Msetnx,
+            Mix::HotTransactions | Mix::HotWatches => Mix::Hot,
+            Mix::RoughTransactions | Mix::RoughWatches => Mix::Rough,
             mix => mix,
         }
     }
+
+    fn has_watches(self) -> bool {
+        matches!(self, Mix::Watches | Mix::HotWatches | Mix::RoughWatches)
+    }
+}
+
+/// What a client, given by its number and the keys it watches, sends next.
+fn random_command_of(
+    (client, watches): (usize, &mut Vec<usize>),
+    rng: &mut Rng,
+    mix: Mix,
+    next_value: &mut u32,
+    names: &[Vec<u8>],
+    threads: usize,
+    limits: &mut TimeLimits,
+) -> Command {
+    if mix.has_watches() {
+        match rng.below(24) {
+            0..=5 => {
+                let keys: Vec<usize> = (0..rng.between(1, 3)).map(|_| rng.below(KEYS)).collect();
+                watches.extend(&keys);
+                return Command::Watch(keys, client);
+            }
+            6 => {
+                watches.clear();
+                return Command::Unwatch(client);
+            }
+            _ => {}
+        }
+    }
+    let command = random_command(rng, mix, next_value, names, threads, limits, watches);
+    let Command::Exec(commands, keys, _) = command else {
+        return command;
+    };
+    let watching = !watches.is_empty();
+    watches.clear();
+    if mix.has_watches() && rng.below(12) == 0 {
+        return Command::Discard(commands, client);
+    }
+    Command::Exec(commands, keys, watching.then_some(client))
 }
 
 /// A transaction of one to five commands.
@@ -686,6 +870,7 @@ fn random_transaction(
     next_value: &mut u32,
     names: &[Vec<u8>],
     threads: usize,
+    watches: &[usize],
 ) -> Command {
     loop {
         let commands: Vec<Command> = (0..rng.between(1, 5))
@@ -711,13 +896,14 @@ fn random_transaction(
             })
             .collect();
         let mut keys: Vec<usize> = commands.iter().flat_map(Command::keys).copied().collect();
+        keys.extend(watches);
         keys.sort_unstable();
         keys.dedup();
         let shard = |key: usize| shard_of(&names[key], threads);
         // On one shard it has the limits of a single-shard command; see
         // `random_command`.
         if mix == Mix::Msetnx || keys.iter().any(|&key| shard(key) != shard(keys[0])) {
-            return Command::Exec(commands, keys);
+            return Command::Exec(commands, keys, None);
         }
     }
 }
@@ -752,11 +938,12 @@ fn random_command(
     names: &[Vec<u8>],
     threads: usize,
     limits: &mut TimeLimits,
+    watches: &[usize],
 ) -> Command {
     let transactions = mix != mix.base();
     let mix = mix.base();
     if transactions && rng.below(3) == 0 {
-        return random_transaction(rng, mix, next_value, names, threads);
+        return random_transaction(rng, mix, next_value, names, threads, watches);
     }
     let some_keys = |rng: &mut Rng| -> Vec<usize> {
         loop {
@@ -850,6 +1037,10 @@ struct Did {
     /// The most commands of one thread that overtook a command; see
     /// [`most_overtaken`].
     overtaken: usize,
+    /// Transactions with watched keys that were carried out, and those that
+    /// were not because one had changed.
+    unchanged: u64,
+    changed: u64,
 }
 
 fn add(total: &mut OrderedStats, stats: OrderedStats) {
@@ -1014,6 +1205,7 @@ fn run_as(seed: u64, mix: Mix, multi_key: MultiKey, total: &mut Did) -> Vec<Even
             sent: Vec::new(),
             answered: 0,
             before: 0,
+            watches: Vec::new(),
             again: None,
             gone: false,
         })
@@ -1139,8 +1331,10 @@ fn run_as(seed: u64, mix: Mix, multi_key: MultiKey, total: &mut Did) -> Vec<Even
         let choice = rng.below(choices);
         if let Some(&c) = senders.get(choice) {
             let client = &mut clients[c];
-            let event = client.again.take().unwrap_or_else(|| {
-                let command = random_command(
+            let again = client.again.take();
+            let event = again.unwrap_or_else(|| {
+                let command = random_command_of(
+                    (c, &mut client.watches),
                     &mut rng,
                     full_mix,
                     &mut next_value,
@@ -1164,7 +1358,12 @@ fn run_as(seed: u64, mix: Mix, multi_key: MultiKey, total: &mut Did) -> Vec<Even
                 });
                 history.len() - 1
             });
-            for raw in history[event].command.requests(&names, history[event].fill) {
+            let mut requests = history[event].command.requests(&names, history[event].fill);
+            if again.is_some() {
+                // Of a transaction only the `EXEC` was not taken.
+                requests.drain(..requests.len() - 1);
+            }
+            for raw in requests {
                 let Ok(Parsed::Request(parsed)) = parser.parse(&raw) else {
                     panic!("an incomplete request");
                 };
@@ -1197,6 +1396,7 @@ fn run_as(seed: u64, mix: Mix, multi_key: MultiKey, total: &mut Did) -> Vec<Even
             if mix.is_rough() && rng.below(40) == 0 {
                 clients[c].gone = true;
                 clients[c].queue.abandon();
+                dispatchers[clients[c].thread].unwatch_all(&mut clients[c].queue);
             }
         } else if let Some(&(from, to)) = full.get(choice - senders.len()) {
             let batch = std::mem::take(dispatchers[from].outgoing_mut(to));
@@ -1271,7 +1471,28 @@ fn run_as(seed: u64, mix: Mix, multi_key: MultiKey, total: &mut Did) -> Vec<Even
             }
         }
     }
+    // The clients go, with the keys they still watch.
+    for client in &mut clients {
+        dispatchers[client.thread].unwatch_all(&mut client.queue);
+    }
+    for from in 0..threads {
+        for to in (0..threads).filter(|&to| to != from) {
+            let mut batch = std::mem::take(dispatchers[from].outgoing_mut(to));
+            dispatchers[to].receive(from, &mut batch, |_, _| panic!("seed {seed}: a result"));
+        }
+    }
+    for event in &history {
+        if let Command::Exec(_, _, Some(_)) = event.command {
+            total.unchanged += u64::from(matches!(event.reply, Some(Reply::Each(_))));
+            total.changed += u64::from(event.reply == Some(Reply::NotDone));
+        }
+    }
     for (id, dispatcher) in dispatchers.iter().enumerate() {
+        assert_eq!(
+            dispatcher.store().inner.watched_keys(),
+            0,
+            "seed {seed}: thread {id} is left with watched keys"
+        );
         assert!(
             dispatcher.ordered_idle(),
             "seed {seed}: thread {id} is left with a reservation, a held key, a waiting \
@@ -1313,7 +1534,55 @@ fn run_as(seed: u64, mix: Mix, multi_key: MultiKey, total: &mut Did) -> Vec<Even
             total.overtaken = total.overtaken.max(number);
         }
     }
+    if full_mix.has_watches() {
+        return watch_by_shard(history, &names, threads);
+    }
     history
+}
+
+/// Makes an event of its own of what each shard does for a `WATCH`. That is
+/// what is promised: each enters its keys at a moment before the reply, and
+/// not all do so at the same one. A client that does not wait for the reply
+/// could tell, by a command on a key of one of them. What no transaction
+/// that was answered looked at is left out.
+fn watch_by_shard(history: Vec<Event>, names: &[Vec<u8>], threads: usize) -> Vec<Event> {
+    let matters: Vec<bool> = (0..history.len())
+        .map(|i| {
+            let ends = history[i + 1..].iter().find(|other| {
+                other.client == history[i].client
+                    && other.command.is_about_watched_keys()
+                    && !matches!(other.command, Command::Watch(..))
+            });
+            ends.is_some_and(|end| {
+                matches!(end.command, Command::Exec(..))
+                    && matches!(end.reply, Some(Reply::Each(_) | Reply::NotDone))
+            })
+        })
+        .collect();
+    let mut all = Vec::new();
+    for (event, matters) in history.into_iter().zip(matters) {
+        if matches!(event.command, Command::Watch(..)) && !matters {
+            continue;
+        }
+        let Command::Watch(keys, client) = &event.command else {
+            all.push(event);
+            continue;
+        };
+        for shard in 0..threads {
+            let keys = keys.iter().copied();
+            let keys: Vec<usize> = keys
+                .filter(|&key| shard_of(&names[key], threads) == shard)
+                .collect();
+            if !keys.is_empty() {
+                all.push(Event {
+                    command: Command::Watch(keys, *client),
+                    reply: event.reply.clone(),
+                    ..event
+                });
+            }
+        }
+    }
+    all
 }
 
 /// For each of `watched` that is a command across shards and was carried
@@ -1333,6 +1602,8 @@ fn most_overtaken<'w>(
     let is_ordered = |event: &Event| {
         let keys = event.command.keys();
         event.client < clients
+            && !matches!(event.command, Command::Watch(..))
+            && event.reply != Some(Reply::NotDone)
             && keys
                 .iter()
                 .any(|&key| shard_of(&names[key], threads) != shard_of(&names[keys[0]], threads))
@@ -1355,8 +1626,7 @@ fn most_overtaken<'w>(
                         && other.sent_at > arrived_at
                         && other.answered_at < watch.decided_at
                         && !other.is_refused()
-                        && one.command.shares_a_key(&other.command)
-                        && !(one.command.only_reads() && other.command.only_reads())
+                        && one.command.conflicts_with(&other.command)
                 })
                 .count();
             let allowed = (0..clients)
@@ -1385,20 +1655,43 @@ fn explained(history: &[Event]) -> bool {
         .filter(|&i| history[i].reply.is_some())
         .fold(0u128, |mask, i| mask | 1 << i);
     // The commands of each client before each command that name one of
-    // its keys. One that was refused has no place among them: it may be
-    // refused at once while those before it still wait for their turn.
+    // its keys. One that was refused for want of memory has no place among
+    // them: it may be refused at once while those before it still wait for
+    // their turn. A transaction that fails because a watched key has changed
+    // has one.
+    // The parts of a `WATCH` have no order, those of two neither.
+    let in_order = |one: &Command, other: &Command| {
+        let both = [one, other];
+        both.iter().all(|command| command.is_about_watched_keys())
+            && !both.iter().all(|it| matches!(it, Command::Watch(..)))
+    };
     let earlier: Vec<u128> = (0..history.len())
         .map(|i| {
             (0..i)
                 .filter(|&j| {
                     history[j].client == history[i].client
                         && history[j].reply.is_some()
-                        && !history[j].is_refused()
-                        && history[j].command.shares_a_key(&history[i].command)
+                        && (history[j].command.shares_a_key(&history[i].command)
+                            && !history[j].is_refused()
+                            || in_order(&history[j].command, &history[i].command))
                 })
                 .fold(set_by(i), |mask, j| mask | 1 << j)
         })
         .collect();
+    // A watched key has changed and the next transaction of the client was
+    // carried out: what follows need not be looked at.
+    let hopeless = |state: &State, done: u128| {
+        (0..CLIENTS).any(|client| {
+            state.changed[client]
+                && (0..history.len())
+                    .filter(|&i| done >> i & 1 == 0 && history[i].client == client)
+                    .find(|&i| {
+                        let command = &history[i].command;
+                        command.is_about_watched_keys() && !matches!(command, Command::Watch(..))
+                    })
+                    .is_some_and(|i| matches!(history[i].reply, Some(Reply::Each(_))))
+        })
+    };
     let mut dead: HashSet<(u128, State)> = HashSet::new();
     // The commands placed so far, and the state after each.
     let mut stack: Vec<(usize, State, bool)> = Vec::new();
@@ -1438,8 +1731,10 @@ fn explained(history: &[Event]) -> bool {
         let candidate = changes_nothing.or_else(|| {
             (next..history.len()).find(|&i| {
                 can_be_next(i)
-                    && after(&history[i], &state)
-                        .is_some_and(|after| !dead.contains(&(done | 1 << i, after)))
+                    && after(&history[i], &state).is_some_and(|after| {
+                        let done = done | 1 << i;
+                        !dead.contains(&(done, after)) && !hopeless(&after, done)
+                    })
             })
         });
         match candidate {
@@ -1766,6 +2061,32 @@ fn transactions_are_carried_out_whole_or_not_at_all_when_things_go_wrong() {
     );
 }
 
+#[test]
+fn watched_keys_are_explained_by_a_sequential_execution() {
+    let did = check(Mix::Watches, 9_000_000);
+    if !is_replay() {
+        assert!(did.changed > 1000 && did.unchanged > 1000, "{did:?}");
+    }
+}
+
+#[test]
+fn watched_keys_are_explained_with_copies_of_hot_keys() {
+    let did = check(Mix::HotWatches, 10_000_000);
+    if !is_replay() {
+        assert!(did.changed > 1000 && did.unchanged > 1000, "{did:?}");
+        assert!(did.hits > 0, "no copy was read: {did:?}");
+    }
+}
+
+#[test]
+fn watched_keys_are_explained_and_given_up_when_things_go_wrong() {
+    let did = check(Mix::RoughWatches, 11_000_000);
+    if !is_replay() {
+        assert!(did.changed > 500 && did.unchanged > 500, "{did:?}");
+        assert!(did.ordered.refused > 0, "{did:?}");
+    }
+}
+
 /// The check itself: it accepts what one thread would have replied and
 /// refuses a reply that mixes two writes.
 #[test]
@@ -1857,8 +2178,8 @@ fn the_check_tells_a_mixed_reply_from_a_whole_one() {
         let done = Reply::Each(vec![Reply::Ok, Reply::Ok]);
         let values = Reply::Each(values.map(Reply::Value).to_vec());
         explained(&[
-            event(0, Command::Exec(sets, vec![0, 1]), 0, 10, done),
-            event(1, Command::Exec(gets, vec![0, 1]), 0, 10, values),
+            event(0, Command::Exec(sets, vec![0, 1], None), 0, 10, done),
+            event(1, Command::Exec(gets, vec![0, 1], None), 0, 10, values),
         ])
     };
     assert!(seen([None, None]) && seen([Some(1), Some(1)]));
@@ -1869,9 +2190,48 @@ fn the_check_tells_a_mixed_reply_from_a_whole_one() {
     let replies = Reply::Each(vec![Reply::Ok, Reply::Integer(1)]);
     assert!(explained(&[
         event(0, Command::Set(0, 1), 0, 10, Reply::Ok),
-        event(1, Command::Exec(removes, vec![0]), 0, 10, replies),
+        event(1, Command::Exec(removes, vec![0], None), 0, 10, replies),
         event(2, Command::Get(0), 12, 14, Reply::Value(None)),
     ]));
+
+    // Client 1 watches key 0 and reads key 1 in a transaction, while client
+    // 0 sends `between`.
+    let watched = |between: Command, sent_at, answered_at, reply| {
+        let gets = vec![Command::Get(1)];
+        explained(&[
+            event(1, Command::Watch(vec![0], 1), 10, 12, Reply::Ok),
+            event(0, between, sent_at, answered_at, Reply::Ok),
+            event(1, Command::Exec(gets, vec![0, 1], Some(1)), 30, 32, reply),
+        ])
+    };
+    let done = || Reply::Each(vec![Reply::Value(None)]);
+    let set = || Command::Set(0, 1);
+    // Before, after, in between, and at the same time as either.
+    assert!(watched(set(), 0, 2, done()) && !watched(set(), 0, 2, Reply::NotDone));
+    assert!(watched(set(), 40, 42, done()) && !watched(set(), 40, 42, Reply::NotDone));
+    assert!(!watched(set(), 14, 16, done()) && watched(set(), 14, 16, Reply::NotDone));
+    for (sent_at, answered_at) in [(8, 20), (20, 31)] {
+        assert!(watched(set(), sent_at, answered_at, done()));
+        assert!(watched(set(), sent_at, answered_at, Reply::NotDone));
+    }
+    // Another key does not matter, and neither does a key after `UNWATCH`.
+    assert!(watched(Command::Set(2, 1), 14, 16, done()));
+    assert!(!watched(Command::Set(2, 1), 14, 16, Reply::NotDone));
+    let unwatched = |reply| {
+        explained(&[
+            event(1, Command::Watch(vec![0], 1), 10, 30, Reply::Ok),
+            event(0, Command::Set(0, 1), 32, 34, Reply::Ok),
+            event(1, Command::Unwatch(1), 36, 50, Reply::Ok),
+            event(
+                1,
+                Command::Exec(Vec::new(), Vec::new(), Some(1)),
+                37,
+                50,
+                reply,
+            ),
+        ])
+    };
+    assert!(unwatched(Reply::Each(Vec::new())) && !unwatched(Reply::NotDone));
 }
 
 /// The shard of the coordinator itself has no memory for its part, and the

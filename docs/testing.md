@@ -172,7 +172,9 @@ of compared. CI runs it with a fresh seed on every run. Details are in
 [`docker/dev/`](../docker/dev/README.md).
 
 With `TRANSACTIONS=1` some of the commands are sent between `MULTI` and `EXEC` or
-`DISCARD`, wrong ones among them, and the replies to all of them are compared.
+`DISCARD`, wrong ones among them, and the replies to all of them are compared. Some
+connections `WATCH` keys before, which the other connections change meanwhile: both servers
+must carry out the same transactions.
 
 The summary at the end counts the commands by name, and the replies that were not compared
 by command and by what kind of reply each server gave, so that a run shows what it covered
@@ -227,11 +229,14 @@ SHARDCOREDB_ORDERING_SEEDS=200000 cargo test -p shardcoredb --release --test ord
 SHARDCOREDB_ORDERING_SEED=3000069 cargo test -p shardcoredb --test ordering  # one seed again
 ```
 
-Three of the mixes have transactions of one to five commands among the others. A transaction
-is one step of the order, in which its commands are applied one after another.
+Six of the mixes have transactions of one to five commands among the others. A transaction
+is one step of the order, in which its commands are applied one after another. In three of
+these the clients watch keys: the order has to say for every transaction of such a client
+whether it was carried out.
 `tests/transactions.rs` checks transactions on a real server: the sum of several accounts
-stays the same for every reader while money is moved between them, and a connection that is
-lost has carried out all of its transaction or nothing.
+stays the same for every reader while money is moved between them, by transactions and by
+`WATCH` with retries; a connection that is lost has carried out all of its transaction or
+nothing, and leaves no key watched.
 
 `DBSIZE` is part of the runs, but its replies are not checked there, since the shards are
 counted at different moments; a unit test checks that it counts what has been answered.

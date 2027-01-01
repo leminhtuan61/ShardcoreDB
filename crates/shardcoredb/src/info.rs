@@ -115,6 +115,8 @@ pub struct ShardStats {
     /// Keys among them that had been used since the eviction last came by:
     /// they went because a write could not wait.
     pub evicted_used_keys: u64,
+    /// Keys that some connection watches.
+    pub watched_keys: u64,
     /// Keys of the shard copied to the other threads as hot keys.
     pub hot_keys: u64,
     /// Copies of other shards' hot keys the thread holds, and their bytes
@@ -147,6 +149,7 @@ impl ShardStats {
         self.cleaner_expired_keys += other.cleaner_expired_keys;
         self.evicted_keys += other.evicted_keys;
         self.evicted_used_keys += other.evicted_used_keys;
+        self.watched_keys += other.watched_keys;
         self.hot_keys += other.hot_keys;
         self.hot_copies += other.hot_copies;
         self.hot_copy_bytes += other.hot_copy_bytes;
@@ -598,6 +601,10 @@ impl ServerState {
 pub enum Section {
     /// Text that was complete when the command was received.
     Text(String),
+    /// `# Clients`: text that was complete when the command was received,
+    /// and a figure from the shards. A replicated node watches no keys, so
+    /// there it does not wait for the log to be able to say 0.
+    Clients(String),
     /// `# Persistence`: text that was complete when the command was
     /// received, and a figure from the shards.
     Persistence(String),
@@ -665,7 +672,7 @@ impl StatsReply {
         if clients {
             let mut text = String::new();
             state.clients_section(&mut text);
-            sections.push(Section::Text(text));
+            sections.push(Section::Clients(text));
         }
         if memory {
             sections.push(Section::Memory(state.max_memory, state.policy));
@@ -699,6 +706,13 @@ impl StatsReply {
             }
             match section {
                 Section::Text(section) => text.push_str(section),
+                Section::Clients(section) => {
+                    let _ = write!(
+                        text,
+                        "{section}total_watched_keys:{}\r\n",
+                        total.watched_keys
+                    );
+                }
                 Section::Persistence(section) => {
                     let _ = write!(
                         text,
@@ -825,6 +839,7 @@ mod tests {
         cleaner_expired_keys: 12,
         evicted_keys: 800,
         evicted_used_keys: 3,
+        watched_keys: 8,
         hot_keys: 2,
         hot_copies: 6,
         hot_copy_bytes: 300,
@@ -864,6 +879,7 @@ mod tests {
             "# Clients",
             "connected_clients:2",
             "clients_paused_for_output:1",
+            "total_watched_keys:8",
             "# Memory",
             "used_memory:3145728",
             "used_memory_human:3.00M",
