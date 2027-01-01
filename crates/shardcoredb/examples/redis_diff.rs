@@ -17,7 +17,7 @@
 //! `SET` with every option, `SETEX`, `PSETEX`, `MSET`, `MSETNX`, `DEL`,
 //! `EXISTS`, the `INCR`
 //! and `EXPIRE` families, `TTL`, `PTTL`, `PERSIST`, `DBSIZE`, the commands
-//! on hashes and `TYPE`, valid and
+//! on hashes and sets and `TYPE`, valid and
 //! invalid, over a few dozen keys, so that commands collide on the same keys all the
 //! time. Every fourth key has the hash tag `{t}`, so those keys are on one
 //! shard of ShardcoreDB. `MSETNX` is sent with those keys, with one key, or
@@ -28,22 +28,23 @@
 //! connections, used one at a time: each batch is answered in full by both
 //! servers before the next one is sent, so both see the same sequence.
 //!
-//! # Hashes
+//! # Collections
 //!
-//! Every type of command is sent to every key, so commands meet keys of the
-//! other type all the time. One key in four is mostly left alone by the
-//! commands that are not about hashes: the hashes on those keys live long
-//! enough to gain hundreds of fields and to lose them again.
+//! Every type of command is sent to every key, so commands meet keys of
+//! another type all the time. One key in four is mostly left to the
+//! commands of one of the types of collections: what is in those keys lives
+//! long enough to gain hundreds of fields or members and to lose them again.
 //!
-//! Neither server promises an order of the fields. The replies to
-//! `HGETALL`, `HKEYS` and `HVALS` are compared as sorted lists, of pairs in
-//! the case of `HGETALL`; all other replies are compared as they are.
+//! Neither server promises an order of fields or members. The replies to
+//! `HGETALL`, `HKEYS`, `HVALS` and `SMEMBERS` are compared as sorted lists,
+//! of pairs in the case of `HGETALL`; all other replies are compared as they
+//! are.
 //!
-//! An `HDEL` that removes the last field removes the key, and with it the
-//! deadline. The harness does not follow the fields, so after an `HDEL` it
-//! accepts two kinds of replies to `TTL` and `PTTL`: within the bounds of
-//! the deadline on both servers, or the same reply without a time to live
-//! on both.
+//! An `HDEL` or `SREM` that removes the last element removes the key, and
+//! with it the deadline. The harness does not follow the elements, so after
+//! one it accepts two kinds of replies to `TTL` and `PTTL`: within the
+//! bounds of the deadline on both servers, or the same reply without a time
+//! to live on both.
 //!
 //! A replicated node (`--replicated-node`) refuses these commands; none is
 //! sent to it.
@@ -132,7 +133,7 @@ Options:
       --redis-version <V>       Fail unless the Redis server reports this version
       --replicated-node         ShardcoreDB is a replicated node: its DBSIZE may count a key
                                 that has run out until a write names the key, and it is
-                                sent no commands on hashes, which it refuses
+                                sent no commands on collections, which it refuses
       --multi-key <atomic|split>
                                 What ShardcoreDB was started with: with split, as on a
                                 replicated node, MSETNX is not sent on keys of several
@@ -323,12 +324,12 @@ enum Kind {
     Expire { when: Expiry, compares: bool },
     /// `PERSIST`.
     Persist,
-    /// `INCR`, `DECR`, `INCRBY`, `DECRBY`, and `HSET`, `HSETNX` and
-    /// `HINCRBY`: change the key or create it, and keep its deadline.
+    /// `INCR`, `DECR`, `INCRBY`, `DECRBY`, and `HSET`, `HSETNX`,
+    /// `HINCRBY` and `SADD`: change the key or create it, and keep its deadline.
     Incr,
-    /// `HDEL`: like `Incr`, but it may also remove the key.
-    Hdel,
-    /// `HKEYS` and `HVALS`, or `HGETALL` if `pairs`: a read whose reply is a
+    /// `HDEL` and `SREM`: like `Incr`, but it may also remove the key.
+    Remove,
+    /// `HKEYS`, `HVALS` and `SMEMBERS`, or `HGETALL` if `pairs`: a read whose reply is a
     /// list in no particular order.
     Unordered { pairs: bool },
     /// `DBSIZE`: depends on every key, names none.
@@ -377,8 +378,8 @@ struct Generator {
     start_ms: i64,
     /// `MSETNX` is also sent with keys of several shards.
     msetnx_across_shards: bool,
-    /// Whether commands on hashes are part of the stream.
-    hashes: bool,
+    /// Whether commands on collections are part of the stream.
+    collections: bool,
 }
 
 /// A time argument of a command and what it means.
@@ -388,8 +389,17 @@ struct Time {
     amount: Option<i64>,
 }
 
+/// The types of collections, as far as the keys kept for them go.
+#[derive(Clone, Copy)]
+enum Type {
+    Hash,
+    Set,
+}
+
+const TYPES: usize = 2;
+
 impl Generator {
-    fn new(seed: u64, keys: usize, start_ms: i64, hashes: bool) -> Self {
+    fn new(seed: u64, keys: usize, start_ms: i64, collections: bool) -> Self {
         Self {
             rng: Rng(seed),
             // Names of different lengths, so that the items differ in size.
@@ -401,26 +411,29 @@ impl Generator {
                 .collect(),
             start_ms,
             msetnx_across_shards: false,
-            hashes,
+            collections,
         }
     }
 
-    /// Any key. Those that are kept for hashes come up less often.
+    /// Any key. Those that are kept for collections come up less often.
     fn key(&mut self) -> usize {
         let key = self.rng.below(self.keys.len() as u64) as usize;
-        if self.hashes && key % 4 == 1 && !self.rng.one_in(8) {
+        if self.collections && key % 4 == 1 && !self.rng.one_in(8) {
             return key - 1;
         }
         key
     }
 
-    /// The key of a command on a hash: mostly one of those kept for hashes.
-    fn hash_key(&mut self) -> usize {
+    /// The key of a command on a collection of this type: mostly one of
+    /// those kept for it.
+    fn kept_key(&mut self, of: Type) -> usize {
         let kept = (self.keys.len() + 2) / 4;
-        if kept == 0 || self.rng.one_in(6) {
+        if kept <= of as usize || self.rng.one_in(6) {
             return self.key();
         }
-        self.rng.below(kept as u64) as usize * 4 + 1
+        let key = self.rng.below(kept as u64) as usize;
+        let key = key - key % TYPES + of as usize;
+        (if key < kept { key } else { of as usize }) * 4 + 1
     }
 
     fn several_keys(&mut self, most: i64) -> Vec<usize> {
@@ -638,17 +651,17 @@ impl Generator {
         (0..count).map(|_| self.field()).collect()
     }
 
-    /// `NAME key`, for a command on a hash.
-    fn hash_simple(&mut self, name: &str, kind: Kind) -> Command {
-        let key = self.hash_key();
+    /// `NAME key`, for a command on a collection.
+    fn on_key(&mut self, of: Type, name: &str, kind: Kind) -> Command {
+        let key = self.kept_key(of);
         self.simple(name, vec![key], kind)
     }
 
-    /// `NAME key field [field ...]`.
-    fn hash_fields(&mut self, name: &str, fields: Vec<Vec<u8>>, kind: Kind) -> Command {
-        let key = self.hash_key();
+    /// `NAME key argument [argument ...]`.
+    fn on_elements(&mut self, of: Type, name: &str, rest: Vec<Vec<u8>>, kind: Kind) -> Command {
+        let key = self.kept_key(of);
         let mut args = vec![self.name(name), self.keys[key].clone()];
-        args.extend(fields);
+        args.extend(rest);
         Command::new(args, vec![key], kind)
     }
 
@@ -665,7 +678,7 @@ impl Generator {
                 self.value()
             });
         }
-        self.hash_fields("HSET", args, Kind::Incr)
+        self.on_elements(Type::Hash, "HSET", args, Kind::Incr)
     }
 
     /// A command on a hash, or `TYPE`.
@@ -674,59 +687,94 @@ impl Generator {
             0..20 => self.hset(),
             20..26 => {
                 let args = vec![self.field(), self.value()];
-                self.hash_fields("HSETNX", args, Kind::Incr)
+                self.on_elements(Type::Hash, "HSETNX", args, Kind::Incr)
             }
             26..38 => {
                 let field = self.field();
-                self.hash_fields("HGET", vec![field], Kind::Plain)
+                self.on_elements(Type::Hash, "HGET", vec![field], Kind::Plain)
             }
             38..46 => {
                 let fields = self.fields(6);
-                self.hash_fields("HMGET", fields, Kind::Plain)
+                self.on_elements(Type::Hash, "HMGET", fields, Kind::Plain)
             }
-            46..51 => self.hash_simple("HGETALL", Kind::Unordered { pairs: true }),
-            51..54 => self.hash_simple("HKEYS", Kind::Unordered { pairs: false }),
-            54..57 => self.hash_simple("HVALS", Kind::Unordered { pairs: false }),
+            46..51 => self.on_key(Type::Hash, "HGETALL", Kind::Unordered { pairs: true }),
+            51..54 => self.on_key(Type::Hash, "HKEYS", Kind::Unordered { pairs: false }),
+            54..57 => self.on_key(Type::Hash, "HVALS", Kind::Unordered { pairs: false }),
             57..70 => {
                 let fields = self.fields(5);
-                self.hash_fields("HDEL", fields, Kind::Hdel)
+                self.on_elements(Type::Hash, "HDEL", fields, Kind::Remove)
             }
             70..75 => {
                 let field = self.field();
-                self.hash_fields("HEXISTS", vec![field], Kind::Plain)
+                self.on_elements(Type::Hash, "HEXISTS", vec![field], Kind::Plain)
             }
             75..80 => {
                 let field = self.field();
-                self.hash_fields("HSTRLEN", vec![field], Kind::Plain)
+                self.on_elements(Type::Hash, "HSTRLEN", vec![field], Kind::Plain)
             }
-            80..84 => self.hash_simple("HLEN", Kind::Plain),
+            80..84 => self.on_key(Type::Hash, "HLEN", Kind::Plain),
             84..95 => {
                 let args = vec![self.field(), self.delta()];
-                self.hash_fields("HINCRBY", args, Kind::Incr)
+                self.on_elements(Type::Hash, "HINCRBY", args, Kind::Incr)
             }
-            95..98 => self.hash_simple("TYPE", Kind::Plain),
-            _ => self.malformed_hash_command(),
+            95..98 => self.on_key(Type::Hash, "TYPE", Kind::Plain),
+            _ => self.malformed_on(
+                Type::Hash,
+                &[
+                    ("HSET", &[0, 1, 2, 4, 6]),
+                    ("HSETNX", &[0, 1, 2, 4]),
+                    ("HGET", &[0, 1, 3]),
+                    ("HMGET", &[0, 1]),
+                    ("HGETALL", &[0, 2]),
+                    ("HKEYS", &[0, 2]),
+                    ("HVALS", &[0, 2]),
+                    ("HDEL", &[0, 1]),
+                    ("HEXISTS", &[0, 1, 3]),
+                    ("HSTRLEN", &[0, 1, 3]),
+                    ("HLEN", &[0, 2]),
+                    ("HINCRBY", &[0, 1, 2, 4]),
+                    ("TYPE", &[0, 2]),
+                ],
+            ),
         }
     }
 
-    /// A command on a hash with the wrong number of arguments.
-    fn malformed_hash_command(&mut self) -> Command {
-        let key = self.hash_key();
-        let (name, counts) = [
-            ("HSET", &[0, 1, 2, 4, 6][..]),
-            ("HSETNX", &[0, 1, 2, 4]),
-            ("HGET", &[0, 1, 3]),
-            ("HMGET", &[0, 1]),
-            ("HGETALL", &[0, 2]),
-            ("HKEYS", &[0, 2]),
-            ("HVALS", &[0, 2]),
-            ("HDEL", &[0, 1]),
-            ("HEXISTS", &[0, 1, 3]),
-            ("HSTRLEN", &[0, 1, 3]),
-            ("HLEN", &[0, 2]),
-            ("HINCRBY", &[0, 1, 2, 4]),
-            ("TYPE", &[0, 2]),
-        ][self.rng.below(13) as usize];
+    /// A command on a set.
+    fn set_command(&mut self) -> Command {
+        match self.rng.below(100) {
+            0..34 => {
+                let members = self.fields(6);
+                self.on_elements(Type::Set, "SADD", members, Kind::Incr)
+            }
+            34..56 => {
+                let members = self.fields(6);
+                self.on_elements(Type::Set, "SREM", members, Kind::Remove)
+            }
+            56..76 => {
+                let member = self.field();
+                self.on_elements(Type::Set, "SISMEMBER", vec![member], Kind::Plain)
+            }
+            76..86 => self.on_key(Type::Set, "SCARD", Kind::Plain),
+            86..96 => self.on_key(Type::Set, "SMEMBERS", Kind::Unordered { pairs: false }),
+            96..98 => self.on_key(Type::Set, "TYPE", Kind::Plain),
+            _ => self.malformed_on(
+                Type::Set,
+                &[
+                    ("SADD", &[0, 1]),
+                    ("SREM", &[0, 1]),
+                    ("SISMEMBER", &[0, 1, 3]),
+                    ("SCARD", &[0, 2]),
+                    ("SMEMBERS", &[0, 2]),
+                ],
+            ),
+        }
+    }
+
+    /// One of `commands`, each with the numbers of arguments it does not
+    /// take.
+    fn malformed_on(&mut self, of: Type, commands: &[(&str, &[usize])]) -> Command {
+        let key = self.kept_key(of);
+        let (name, counts) = commands[self.rng.below(commands.len() as u64) as usize];
         let count = counts[self.rng.below(counts.len() as u64) as usize];
         let mut args = vec![self.name(name)];
         args.extend((0..count).map(|n| {
@@ -740,8 +788,12 @@ impl Generator {
     }
 
     fn next(&mut self) -> Command {
-        if self.hashes && self.rng.below(100) < 40 {
-            return self.hash_command();
+        if self.collections {
+            match self.rng.below(100) {
+                0..30 => return self.hash_command(),
+                30..50 => return self.set_command(),
+                _ => {}
+            }
         }
         match self.rng.below(1000) {
             0..80 => {
@@ -1029,7 +1081,7 @@ struct KeyState {
     /// no command has looked it up since: a server may still count it in
     /// `DBSIZE`.
     lingering: bool,
-    /// An `HDEL` since `deadline` was noted may have removed the key, and
+    /// An `HDEL` or `SREM` since `deadline` was noted may have removed the key, and
     /// its deadline with it.
     maybe_removed: bool,
 }
@@ -1087,7 +1139,7 @@ impl Default for ByName {
 
 /// The commands the stream is made of, in the order the summary lists
 /// them.
-const COMMAND_NAMES: [&str; 36] = [
+const COMMAND_NAMES: [&str; 41] = [
     "GET",
     "MGET",
     "EXISTS",
@@ -1124,6 +1176,11 @@ const COMMAND_NAMES: [&str; 36] = [
     "HSTRLEN",
     "HINCRBY",
     "TYPE",
+    "SADD",
+    "SREM",
+    "SISMEMBER",
+    "SCARD",
+    "SMEMBERS",
 ];
 
 /// Where `command` is counted in [`Stats::by_name`].
@@ -1462,7 +1519,7 @@ fn judge(
                 state.set_deadline(None);
             }
         }
-        Kind::Hdel => {
+        Kind::Remove => {
             let state = &mut keys[command.keys[0]];
             if expiring && !failed {
                 taint(state);
@@ -1471,8 +1528,8 @@ fn judge(
             }
         }
         Kind::Incr => {
-            // A counter or a hash keeps its deadline; one that is created has none,
-            // and then the key had none before either.
+            // A counter or a collection keeps its deadline; one that is created
+            // has none, and then the key had none before either.
             if expiring && !failed {
                 taint(&mut keys[command.keys[0]]);
             }
@@ -1932,13 +1989,15 @@ fn run(options: &Options) -> io::Result<bool> {
     // The state the stream left behind: every key's value and time to live.
     let mut last = harness.resync(&generator);
     for &key in &all_keys {
-        // `GET` of a hash is an error on both servers, `HGETALL` of a string
-        // as well.
+        // `GET` of a collection is an error on both servers, `HGETALL` of a
+        // string as well.
         last.push(generator.simple("GET", vec![key], Kind::Plain));
-        if generator.hashes {
+        if generator.collections {
             last.push(generator.simple("TYPE", vec![key], Kind::Plain));
             last.push(generator.simple("HLEN", vec![key], Kind::Plain));
             last.push(generator.simple("HGETALL", vec![key], Kind::Unordered { pairs: true }));
+            last.push(generator.simple("SCARD", vec![key], Kind::Plain));
+            last.push(generator.simple("SMEMBERS", vec![key], Kind::Unordered { pairs: false }));
         }
         last.push(generator.simple("PTTL", vec![key], Kind::Ttl { unit_ms: 1 }));
         last.push(generator.simple("TTL", vec![key], Kind::Ttl { unit_ms: 1000 }));
