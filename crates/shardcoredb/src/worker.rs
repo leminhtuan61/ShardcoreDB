@@ -1820,9 +1820,11 @@ mod tests {
     }
 
     /// There is one `Worker` per thread. Replication adds a pointer to it,
-    /// one to its dispatcher and one to its shard, whether or not the
-    /// server is replicated; everything else is behind them. The rest
-    /// includes what the engine keeps for eviction, whatever the policy.
+    /// one to its dispatcher and one to its shard, and to the shard a list
+    /// that stays empty, whether or not the server is replicated; everything
+    /// else is behind them. Of the rest, 256 bytes are what the engine keeps
+    /// for eviction, whatever the policy, and 56 bytes what `Spare` counts to
+    /// hand batches back.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn replication_adds_three_pointers_to_a_worker() {
@@ -1831,9 +1833,13 @@ mod tests {
             size_of::<Option<Box<replicated::Replication>>>(),
             size_of::<usize>()
         );
-        let pointers = if cfg!(feature = "replication") { 3 } else { 0 };
+        let replication = if cfg!(feature = "replication") {
+            3 * size_of::<usize>() + size_of::<Vec<usize>>()
+        } else {
+            0
+        };
         assert!(
-            size_of::<Worker>() <= 2424 + pointers * size_of::<usize>(),
+            size_of::<Worker>() <= 2456 + replication,
             "{}",
             size_of::<Worker>()
         );
