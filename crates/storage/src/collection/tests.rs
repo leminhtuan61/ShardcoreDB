@@ -519,7 +519,7 @@ fn more_runs() -> u64 {
 fn hashes_behave_like_the_model() {
     let mut seen = Seen::default();
     let (seeds, ops) = if cfg!(miri) {
-        (2, 200)
+        (2, 120)
     } else {
         (60 * more_runs(), 4_000)
     };
@@ -706,7 +706,7 @@ fn a_refused_write_changes_nothing() {
             hset(&mut model, b"h", field.as_bytes(), b"old");
         }
         let live = engine.log_stats().live_bytes;
-        for _ in 0..3 {
+        for _ in 0..if cfg!(miri) { 1 } else { 3 } {
             let answer = write(&mut engine, 0, |engine| {
                 engine.hash_set(b"h", &too_many, false, 0)
             });
@@ -1051,7 +1051,7 @@ fn a_hash_that_is_not_complete_is_noticed() {
         Ok(engine.hash_size(b"h", 0).unwrap().fields)
     };
     assert_eq!(load(&entries), Ok(500));
-    for missing in 1..entries.len() {
+    for missing in (1..entries.len()).step_by(if cfg!(miri) { 4 } else { 1 }) {
         let mut some = entries.clone();
         some.remove(missing);
         assert_eq!(load(&some), Err(LoadError::WrongCount));

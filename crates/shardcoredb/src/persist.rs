@@ -1466,6 +1466,22 @@ impl ServerStore for Shard {
         self.engine.eviction_stats()
     }
 
+    fn evicts(&self) -> bool {
+        self.engine.evicts()
+    }
+
+    fn make_free(&mut self, bytes: usize, now_ms: u64) -> bool {
+        let mut demand = Demand::default();
+        loop {
+            // A step can copy keys for a snapshot in progress.
+            self.relieve();
+            match self.engine.evict_until_free(bytes, &mut demand, now_ms) {
+                Room::Working => {}
+                room => return room == Room::Made,
+            }
+        }
+    }
+
     fn hold(&mut self, key: &[u8]) {
         self.engine.hold(key);
     }

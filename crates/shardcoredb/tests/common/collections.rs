@@ -1,9 +1,18 @@
 //! The commands on collections for a store that wraps an engine.
 
 /// Implements `CollectionStore` for `$store` by what its field `$engine`
-/// does.
+/// does, but for `hash_set` if a function for that is given.
 macro_rules! collections_of_field {
     ($store:ty, $engine:tt) => {
+        $crate::common::collections::collections_of_field!(
+            $store,
+            $engine,
+            |store: &mut $store, key, pairs, only_new, now_ms| {
+                store.$engine.hash_set(key, pairs, only_new, now_ms)
+            }
+        );
+    };
+    ($store:ty, $engine:tt, $hash_set:expr) => {
         const _: () = {
             use shardcoredb_storage as storage;
             use std::ops::ControlFlow;
@@ -28,7 +37,7 @@ macro_rules! collections_of_field {
                     only_new: bool,
                     now_ms: u64,
                 ) -> Result<usize, storage::CollectionError> {
-                    self.$engine.hash_set(key, pairs, only_new, now_ms)
+                    ($hash_set)(self, key, pairs, only_new, now_ms)
                 }
 
                 fn hash_del(

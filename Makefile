@@ -24,11 +24,11 @@ check:
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
 	SHARDCOREDB_TEST_MULTI_KEY=split cargo test -p shardcoredb \
-		--test server --test multicore --test backpressure --test hotkeys
+		--test server --test multicore --test backpressure --test hotkeys --test turns
 	cargo clippy -p shardcoredb --all-targets --features replication -- -D warnings
 	cargo test -p shardcoredb --features replication
 	SHARDCOREDB_TEST_REPLICATED=1 cargo test -p shardcoredb --features replication \
-		--test server --test multicore --test backpressure --test hotkeys
+		--test server --test multicore --test backpressure --test hotkeys --test turns
 
 # The same checks inside the Linux development container, where the server and
 # its integration tests can run, followed by redis-cli and go-redis against the

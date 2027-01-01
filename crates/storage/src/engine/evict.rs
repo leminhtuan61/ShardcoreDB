@@ -296,11 +296,11 @@ impl Engine {
     ///
     /// let mut shard = Engine::with_memory_limit(8 << 20);
     /// shard.set_eviction(EvictionPolicy::AllKeysClock);
-    /// for i in 0..100_000u32 {
-    ///     shard.set_evicting(&i.to_le_bytes(), &[0; 200], SetOptions::new(), 0).unwrap();
+    /// for i in 0..500u32 {
+    ///     shard.set_evicting(&i.to_le_bytes(), &[0; 50_000], SetOptions::new(), 0).unwrap();
     /// }
     /// assert!(shard.eviction_stats().evicted_keys > 0);
-    /// assert_eq!(shard.len() as u64, 100_000 - shard.eviction_stats().evicted_keys);
+    /// assert_eq!(shard.len() as u64, 500 - shard.eviction_stats().evicted_keys);
     /// ```
     ///
     /// # Panics
