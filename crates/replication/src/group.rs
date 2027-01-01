@@ -48,6 +48,47 @@
 //! entries themselves is not held back: it says where the logs agree, and
 //! what follows it is sent at once.
 //!
+//! # What is under way
+//!
+//! The protocol sends a follower the entries behind those it has sent
+//! already without waiting for the answers, and limits how many messages
+//! may be under way ([`GroupConfig::max_inflight_messages`]). With small
+//! entries that is little. With messages of the longest kind it is far more
+//! than a connection takes: one answer could then make the leader read
+//! hundreds of megabytes from its log in one call, most of which the
+//! connection drops, with the heartbeats among them, and which is sent
+//! again later.
+//!
+//! So there is a limit in bytes as well,
+//! [`GroupConfig::max_under_way_bytes`]: a follower for which that much or
+//! more is under way is sent no entries. The message that reaches the limit
+//! still goes, however long it is, so a follower for which nothing is under
+//! way is always sent something.
+//!
+//! **Nothing is counted up and down.** What is under way to a follower
+//! ([`Group::under_way`]) is the stretch of the log between the last entry
+//! it has acknowledged and the last one it was sent, both of which the
+//! protocol keeps. Whatever moves one of them gives back what is no longer
+//! under way: an answer, a refusal, a change of the leader, a snapshot.
+//! Three things the protocol does not see, and is told
+//! ([`Group::unreachable`]): that the connection was lost, that it was
+//! replaced, and that entries were dropped for want of room. It then goes
+//! back to the last acknowledged entry and sends one message to find out
+//! where the follower's log ends.
+//!
+//! A follower at the limit is sent nothing that it could refuse, so entries
+//! that were lost in any other way would never be noticed. If it has
+//! acknowledged nothing for ten election timeouts, the leader takes the
+//! entries for lost. That is long, because entries that are only late must
+//! not be taken for lost: they would be sent again behind those that are
+//! still on their way, and on a connection that is full already, where that
+//! makes the next ones late too. And it can be long, because nothing that
+//! is known to lose entries is left to it.
+//!
+//! Heartbeats and votes are not entries and are never held back, and
+//! neither are the pieces of a snapshot, of which the owner sends one at a
+//! time.
+//!
 //! # A member that comes back without its log
 //!
 //! A member whose data directory was emptied and that is started under
@@ -209,8 +250,16 @@ use raft::{Progress, ProgressState, RawNode, ReadOnlyOption, SnapshotStatus, Sta
 
 pub use raft::eraftpb::Message;
 
-use crate::log::{Members, ShardLog, kept_entry};
+use crate::log::{ENTRY_OVERHEAD, Members, ShardLog, kept_entry};
 use crate::wal::{HardState, RecordWriter, SnapshotMark};
+
+/// How long a follower to which enough is under way may acknowledge nothing
+/// before that is taken for lost, in election timeouts. See *What is under
+/// way* in the [module](self) documentation.
+pub(crate) const LOST_AFTER_ELECTIONS: u64 = 10;
+
+/// The default of [`GroupConfig::max_under_way_bytes`].
+pub const MAX_UNDER_WAY_BYTES: u64 = 6 << 20;
 
 /// How a member of a group is set up.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,6 +283,11 @@ pub struct GroupConfig {
     /// At most this many messages with entries are on their way to one
     /// follower at a time.
     pub max_inflight_messages: usize,
+    /// A follower is sent no entries while this many bytes of them, or
+    /// more, are on their way to it; see *What is under way* in the
+    /// [module](self) documentation. Together with the longest message it
+    /// should fit into what a connection takes.
+    pub max_under_way_bytes: u64,
     /// Where the random part of the election timeout comes from. `None`:
     /// from the operating system, so that members started together do not
     /// time out together. `Some`: a sequence that follows from this seed
@@ -273,8 +327,8 @@ pub enum Began {
 impl GroupConfig {
     /// The settings of member `id` with the defaults for everything else:
     /// an election after 10 to 19 ticks of silence, a heartbeat every tick,
-    /// nothing applied, 1 MiB of entries per message, 256 messages on
-    /// their way, and committed entries handed out with the ready.
+    /// nothing applied, 1 MiB of entries per message, 256 messages and 6
+    /// MiB on their way, and committed entries handed out with the ready.
     pub fn new(id: u64) -> Self {
         Self {
             id,
@@ -283,6 +337,7 @@ impl GroupConfig {
             applied: 0,
             max_message_bytes: 1 << 20,
             max_inflight_messages: 256,
+            max_under_way_bytes: MAX_UNDER_WAY_BYTES,
             election_seed: None,
             contact_ticks: 10,
             committed_in_ready: true,
@@ -853,6 +908,16 @@ impl Sequence {
     }
 }
 
+/// A follower that is sent no entries because enough is under way to it.
+#[derive(Clone, Copy, Debug)]
+struct Full {
+    id: u64,
+    /// The last entry it has acknowledged,
+    matched: u64,
+    /// and the tick at which that was last another one.
+    since: u64,
+}
+
 /// One member of the group that replicates a shard. See the
 /// [module](self).
 pub struct Group {
@@ -881,6 +946,11 @@ pub struct Group {
     /// with the tick at which that last happened; see
     /// *A member that is behind* in the [module](self) documentation.
     resent: Vec<(u64, u64)>,
+    max_under_way: u64,
+    max_messages: usize,
+    /// The followers that are sent no entries because enough is under way
+    /// to them.
+    full: Vec<Full>,
     /// Read requests taken as the leader of `read_term`, in three stages:
     /// those that wait for the first commit of the term, those the protocol
     /// has and will answer, and those that are lost and not yet reported.
@@ -978,6 +1048,9 @@ impl Group {
             heard_term: 0,
             fresh: Vec::new(),
             resent: Vec::new(),
+            max_under_way: config.max_under_way_bytes,
+            max_messages: config.max_inflight_messages,
+            full: Vec::new(),
             reads_waiting: Vec::new(),
             reads_asked: Vec::new(),
             reads_lost: Vec::new(),
@@ -1126,6 +1199,8 @@ impl Group {
         self.now += 1;
         self.raw.tick();
         self.ask_heir();
+        self.give_up_lost();
+        self.pace();
         self.draw_timeout();
     }
 
@@ -1200,8 +1275,22 @@ impl Group {
             heartbeat && self.waits_for_entries_of(from) && self.resent.contains(&(from, self.now));
         self.raw.store().hold_sends(hold);
         let append = (kind == MessageType::MsgAppend).then_some(message.commit);
+        // The protocol would answer with everything that the number of
+        // messages allows, or with nothing if the follower was full.
+        let acknowledged = kind == MessageType::MsgAppendResponse && !message.reject;
+        let was_full = acknowledged && self.full.iter().any(|full| full.id == from);
+        let fills = was_full || acknowledged && self.could_fill(from, message.index);
+        if fills {
+            self.close(from);
+        }
+        let committed = self.raw.raft.raft_log.committed;
         let result = self.raw.step(message).map_err(StepError::Refused);
         self.raw.store().hold_sends(false);
+        if fills {
+            // A full follower was not told of what was committed meanwhile.
+            let tell = was_full || self.raw.raft.raft_log.committed > committed;
+            self.fill(from, tell);
+        }
         if first_answer && result.is_ok() {
             self.announce_commit(from);
         }
@@ -1229,6 +1318,7 @@ impl Group {
             self.resent.retain(|(id, _)| *id != from);
             self.resent.push((from, self.now));
         }
+        self.pace();
         if answers && result.is_ok() && term == self.raw.raft.term {
             if term != self.heard_term {
                 self.heard_term = term;
@@ -1308,6 +1398,179 @@ impl Group {
         self.answered.retain(|member| *member != id);
     }
 
+    /// What was sent to member `id` and not acknowledged may be lost: the
+    /// connection with it has ended or was replaced, or entries for it
+    /// were dropped on their way. As the leader, this member goes back to
+    /// the last entry that `id` has acknowledged, and sends what follows
+    /// it once more with the next entry, or when `id` answers a heartbeat.
+    ///
+    /// Nothing changes if nothing is under way: the protocol would go back
+    /// all the same, and would not find out that `id` holds everything
+    /// before there is another entry to send. Until then `id` would not
+    /// count as one that has caught up.
+    pub fn unreachable(&mut self, id: u64) {
+        let sent = |progress: &Progress| progress.next_idx > progress.matched + 1;
+        if self.raw.raft.prs().get(id).is_some_and(sent) {
+            self.raw.report_unreachable(id);
+        }
+        self.pace();
+        self.draw_timeout();
+    }
+
+    /// As the leader, the bytes of entries that are on their way to member
+    /// `id`: sent, and neither acknowledged nor given up. See *What is
+    /// under way* in the [module](self) documentation.
+    pub fn under_way(&self, id: u64) -> u64 {
+        let raft = &self.raw.raft;
+        match raft.prs().get(id) {
+            Some(progress)
+                if raft.state == StateRole::Leader
+                    && id != raft.id
+                    && progress.state == ProgressState::Replicate =>
+            {
+                self.bytes_between(progress.matched, progress.next_idx - 1)
+            }
+            // One message at most, or a snapshot.
+            _ => 0,
+        }
+    }
+
+    /// What the entries behind `after` up to `to` count for, also those
+    /// that were proposed since the last ready.
+    fn bytes_between(&self, after: u64, to: u64) -> u64 {
+        let log = &self.raw.raft.raft_log;
+        let stored = log.store.last_index();
+        let mut bytes = log.store.bytes_between(after, to);
+        if to > stored {
+            let new = |entry: &&raft::eraftpb::Entry| {
+                entry.index > stored.max(after) && entry.index <= to
+            };
+            let size = |entry: &raft::eraftpb::Entry| entry.data.len() as u64 + ENTRY_OVERHEAD;
+            bytes += log
+                .unstable
+                .entries
+                .iter()
+                .filter(new)
+                .map(size)
+                .sum::<u64>();
+        }
+        bytes
+    }
+
+    /// `true` if the entries behind `acknowledged` are enough to take what
+    /// is under way to follower `id` to the limit.
+    fn could_fill(&self, id: u64, acknowledged: u64) -> bool {
+        let raft = &self.raw.raft;
+        let Some(progress) = raft
+            .prs()
+            .get(id)
+            .filter(|_| raft.state == StateRole::Leader)
+        else {
+            return false;
+        };
+        let after = progress.matched.max(acknowledged);
+        self.bytes_between(after, raft.raft_log.last_index()) >= self.max_under_way
+    }
+
+    /// Has the protocol send no more entries to follower `id`.
+    fn close(&mut self, id: u64) {
+        if let Some(progress) = self.raw.raft.mut_prs().get_mut(id)
+            && !self.full.iter().any(|full| full.id == id)
+        {
+            progress.ins.set_cap(0);
+            self.full.push(Full {
+                id,
+                matched: progress.matched,
+                since: self.now,
+            });
+        }
+    }
+
+    /// Has the protocol send entries to `id` again.
+    fn open(&mut self, id: u64) {
+        let before = self.full.len();
+        self.full.retain(|full| full.id != id);
+        if self.full.len() < before
+            && let Some(progress) = self.raw.raft.mut_prs().get_mut(id)
+        {
+            progress.ins.set_cap(self.max_messages);
+        }
+    }
+
+    /// Sends follower `id` entries until enough is under way to it or there
+    /// are no more. With `tell`, it is sent a message in any case, if it
+    /// may be sent one: for the commit index.
+    fn fill(&mut self, id: u64, mut tell: bool) {
+        // When it last acknowledged something is kept if it stays full.
+        let was = self.full.iter().find(|full| full.id == id).copied();
+        self.open(id);
+        while self.under_way(id) < self.max_under_way {
+            let raft = &mut self.raw.raft;
+            let last = raft.raft_log.last_index();
+            let next = |raft: &raft::Raft<ShardLog>| {
+                let progress = raft.prs().get(id).filter(|progress| !progress.is_paused());
+                progress.map(|progress| progress.next_idx)
+            };
+            let Some(before) = next(raft).filter(|_| raft.state == StateRole::Leader) else {
+                break;
+            };
+            if before > last && !tell {
+                break;
+            }
+            raft.send_append(id);
+            tell = false;
+            if next(raft) == Some(before) {
+                break;
+            }
+        }
+        if self.under_way(id) >= self.max_under_way {
+            self.close(id);
+            if let (Some(was), Some(full)) = (was, self.full.iter_mut().find(|full| full.id == id))
+                && was.matched == full.matched
+            {
+                full.since = was.since;
+            }
+        }
+    }
+
+    /// Closes the followers to which enough is under way, and opens those
+    /// to which it is not any more. To be called after everything that may
+    /// have the protocol send entries; it sends each follower one message
+    /// at a time there.
+    fn pace(&mut self) {
+        if self.raw.raft.state != StateRole::Leader {
+            return;
+        }
+        for at in 0..self.heard.len() {
+            let id = self.heard[at].0;
+            if self.under_way(id) < self.max_under_way {
+                self.open(id);
+                continue;
+            }
+            self.close(id);
+            let matched = self.raw.raft.prs().get(id).map(|progress| progress.matched);
+            if let (Some(matched), Some(full)) =
+                (matched, self.full.iter_mut().find(|full| full.id == id))
+                && full.matched != matched
+            {
+                full.matched = matched;
+                full.since = self.now;
+            }
+        }
+    }
+
+    /// Takes the entries under way to a follower for lost if it is full
+    /// and has acknowledged nothing for [`LOST_AFTER_ELECTIONS`].
+    fn give_up_lost(&mut self) {
+        let patience = LOST_AFTER_ELECTIONS * self.election_ticks as u64;
+        let now = self.now;
+        while let Some(full) = self.full.iter().find(|full| now - full.since >= patience) {
+            let id = full.id;
+            self.raw.report_unreachable(id);
+            self.open(id);
+        }
+    }
+
     /// `true` if this member would hold a snapshot for `id` back: it
     /// counts entries as held by `id`, and `id` has not answered a
     /// heartbeat since its connection was last lost.
@@ -1343,6 +1606,7 @@ impl Group {
     /// has the term this member had when it proposed.
     pub fn propose(&mut self, data: Vec<u8>) -> Result<u64, Dropped> {
         let result = self.raw.propose(Vec::new(), data);
+        self.pace();
         self.draw_timeout();
         match result {
             Ok(()) => Ok(self.raw.raft.raft_log.last_index()),
@@ -1402,6 +1666,7 @@ impl Group {
         let before = self.raw.raft.raft_log.last_index();
         let encoded = change.encode(self.raw.store().members());
         let result = self.raw.propose_conf_change(Vec::new(), encoded);
+        self.pace();
         self.draw_timeout();
         if result.is_err() {
             return Err(ConfError::Dropped);
@@ -1495,6 +1760,7 @@ impl Group {
         self.raw.mut_store().set_members(index, members.clone());
         self.look_caught_up();
         self.heard = others(&members, self.raw.raft.id, &self.heard);
+        self.pace();
         if self.raw.raft.state == StateRole::Leader && !self.raw.raft.promotable() {
             self.step_down_removed(&members);
         }
@@ -1669,6 +1935,7 @@ impl Group {
             SnapshotStatus::Failure
         };
         self.raw.report_snapshot(to, status);
+        self.pace();
         self.draw_timeout();
     }
 
@@ -1767,6 +2034,7 @@ impl Group {
     /// dropped until that has happened or an election timeout has passed.
     pub fn transfer_leader(&mut self, to: u64) {
         self.raw.transfer_leader(to);
+        self.pace();
         self.draw_timeout();
     }
 
@@ -1937,6 +2205,7 @@ impl Group {
     pub fn persisted(&mut self, number: u64) -> Vec<Message> {
         assert!(number <= self.number, "ready {number} was not handed out");
         self.raw.on_persist_ready(number);
+        self.pace();
         self.persisted = number;
         self.settle_reached();
         let mut messages = Vec::new();
@@ -1949,6 +2218,7 @@ impl Group {
     /// The shard has applied the entries up to and including `index`.
     pub fn applied(&mut self, index: u64) {
         self.raw.advance_apply_to(index);
+        self.pace();
     }
 
     /// Drops the log's entries up to and including `index` from memory; see

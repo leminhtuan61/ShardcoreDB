@@ -29,7 +29,7 @@ use std::rc::Rc;
 
 use super::*;
 use crate::commit::ClientError;
-use crate::group::Message;
+use crate::group::{LOST_AFTER_ELECTIONS, Message};
 use crate::peer::{Frame, FrameKind, HELLO_LEN, Hello, encode_frame};
 use crate::sim::check::{Kind, Violation};
 use crate::sim::disk::{Disk, DiskConfig, DiskOp};
@@ -50,6 +50,25 @@ const SECOND: Micros = 1_000_000;
 const SPAN: Micros = 30 * SECOND;
 
 type Settings = Config<ShardNodeConfig>;
+
+/// How long it can take until entries that were lost are sent again, if
+/// nobody says that they were. Connections say what was lost with them.
+/// Packets do not, and then a leader waits before it takes the entries
+/// under way to a follower for lost.
+fn unsaid(node: &ShardNodeConfig) -> Micros {
+    let ticks = LOST_AFTER_ELECTIONS * node.election_ticks.max(node.shard_election_ticks) as u64;
+    match node.transport {
+        Transport::Stream => 0,
+        Transport::Datagram => ticks * node.tick_ms * 1000,
+    }
+}
+
+/// How long a group has to come to rest when the faults of a run have
+/// ended, for [`World::quiesce`], which starts the nodes again in the
+/// middle.
+fn rest_of(node: &ShardNodeConfig) -> Micros {
+    2 * (10 * SECOND + unsaid(node))
+}
 
 fn node(fault: Fault) -> ShardNodeConfig {
     ShardNodeConfig {
@@ -344,6 +363,10 @@ struct Tally {
     stalls_over_late: u64,
     ticks_made_up: u64,
     ticks_dropped: u64,
+    /// Comparisons of what was under way to a member with what was sent
+    /// to it, and those that found it at the limit.
+    compared: u64,
+    full: u64,
 }
 
 impl Tally {
@@ -382,6 +405,8 @@ impl Tally {
         self.stalls_over_late += other.stalls_over_late;
         self.ticks_made_up += other.ticks_made_up;
         self.ticks_dropped += other.ticks_dropped;
+        self.compared += other.compared;
+        self.full += other.full;
     }
 }
 
@@ -493,7 +518,7 @@ fn finish(world: &mut World<ShardNode>) -> Result<Tally, Violation> {
     // The counters of a node end with it; these are of the nodes that
     // lived through the faults.
     let before = counters(world);
-    world.settle(20 * SECOND)?;
+    world.settle(rest_of(world.node_config()))?;
     conclude(world, before, down_at)
 }
 
@@ -573,6 +598,8 @@ fn conclude(
         stalls_over_late: before.stalls_over_late.max(after.stalls_over_late),
         ticks_made_up: before.ticks_made_up.max(after.ticks_made_up),
         ticks_dropped: before.ticks_dropped.max(after.ticks_dropped),
+        compared: before.compared.max(after.compared),
+        full: before.full.max(after.full),
     })
 }
 
@@ -697,6 +724,8 @@ fn every_preset_violates_nothing() {
     assert!(all.late_feeds > 0 && all.stalls > 0, "{all:?}");
     assert!(all.stalls_over_late > 0, "{all:?}");
     assert!(all.ticks_made_up > 0 && all.ticks_dropped > 0, "{all:?}");
+    // Followers were sent as much as may be under way.
+    assert!(all.compared > 1000 && all.full > 10, "{all:?}");
 }
 
 fn seeds_from_env() -> std::ops::Range<u64> {

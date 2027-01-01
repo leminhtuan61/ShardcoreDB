@@ -771,12 +771,24 @@ fn a_peer_that_does_not_read_is_sent_a_bounded_amount() {
             Event::Dropped {
                 node: Some(2),
                 frames,
+                entries: false,
                 ..
             } => frames,
             other => panic!("{other:?}"),
         })
         .sum();
     assert_eq!(reported, stats.frames_dropped);
+    // A message with an entry, as the protocol writes it, is dropped too,
+    // and said to be one.
+    let append = [0x08, 0x03, 0x3a, 0x04, 0x10, 0x01, 0x18, 0x01];
+    let mut bytes = Vec::new();
+    encode_frame(&mut bytes, FrameKind::Message, 0, &append).unwrap();
+    bytes.extend_from_slice(&frame(FRAMES, FRAME));
+    side.send_frames(2, bytes);
+    let event = side.peers.events().next();
+    let entries = matches!(event, Some(Event::Dropped { entries: true, .. }));
+    assert!(entries, "{event:?}");
+    let stats = side.peers.stats();
     assert_eq!(stats.closed, 0);
 
     // What was not dropped arrives, whole and in order, once the node

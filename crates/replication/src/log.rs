@@ -229,6 +229,54 @@ impl Members {
     }
 }
 
+/// What an entry counts for on its way to another member on top of its
+/// payload: its index, its term and what frames them.
+pub const ENTRY_OVERHEAD: u64 = 24;
+
+/// How long the entries of a log are, as running totals, so that the length
+/// of any stretch of them is the difference of two numbers.
+#[derive(Clone, Debug, Default)]
+struct Sizes {
+    /// The total in front of the first entry held.
+    before: u64,
+    /// The total at the end of every entry held.
+    ends: VecDeque<u64>,
+}
+
+impl Sizes {
+    fn push(&mut self, payload: usize) {
+        let end = self.up_to(self.ends.len());
+        self.ends.push_back(end + payload as u64 + ENTRY_OVERHEAD);
+    }
+
+    fn truncate(&mut self, entries: usize) {
+        self.ends.truncate(entries);
+    }
+
+    fn drop_first(&mut self, entries: usize) {
+        self.before = self.up_to(entries);
+        self.ends.drain(..entries);
+    }
+
+    /// The total at the end of the first `entries` entries.
+    fn up_to(&self, entries: usize) -> u64 {
+        match entries {
+            0 => self.before,
+            entries => self.ends[entries - 1],
+        }
+    }
+}
+
+/// Logs that hold the same entries are equal. Where the totals begin
+/// depends on what a log held before, and says nothing about it.
+impl PartialEq for Sizes {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Sizes {}
+
 /// The log of one shard: the entries behind its latest snapshot, the hard
 /// state and the members of the group. See the [module](self).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +296,8 @@ pub struct ShardLog {
     base: SnapshotMark,
     /// The entries `base.index + 1`, `base.index + 2`, and so on.
     entries: VecDeque<StoredEntry>,
+    /// How long those entries are.
+    sizes: Sizes,
     /// Where the latest snapshot of the shard ends that can be sent to
     /// another member; at or behind `base`.
     snapshot: Option<SnapshotMark>,
@@ -285,6 +335,7 @@ impl ShardLog {
             hard_state: HardState::default(),
             base: SnapshotMark::default(),
             entries: VecDeque::new(),
+            sizes: Sizes::default(),
             snapshot: None,
             wanted: Cell::new(0),
             name_committed: Cell::new(false),
@@ -387,6 +438,7 @@ impl ShardLog {
                     });
                 }
                 log.entries.push_back(entry.clone());
+                log.sizes.push(entry.data.len());
             }
         }
         if let Some(hard_state) = state.hard_state() {
@@ -566,8 +618,12 @@ impl ShardLog {
                 data: &entry.data,
             }),
         );
-        self.entries
-            .truncate((first.index - self.first_index()) as usize);
+        let kept = (first.index - self.first_index()) as usize;
+        self.entries.truncate(kept);
+        self.sizes.truncate(kept);
+        for entry in &entries {
+            self.sizes.push(entry.data.len());
+        }
         // The payloads are moved, not copied: the log keeps the very
         // allocation the protocol handed over.
         self.entries
@@ -602,6 +658,7 @@ impl ShardLog {
     ) {
         wal.snapshot(out, mark);
         self.entries.clear();
+        self.sizes = Sizes::default();
         self.base = mark;
         self.changes.clear();
         self.base_members = members.clone();
@@ -708,6 +765,19 @@ impl ShardLog {
         at.max(self.base.index)
     }
 
+    /// What the entries behind `after` up to and including `to` count for
+    /// on their way to another member: their payloads and
+    /// [`ENTRY_OVERHEAD`] for each. Entries this log does not hold count
+    /// for nothing. Takes the same time for any number of entries.
+    pub fn bytes_between(&self, after: u64, to: u64) -> u64 {
+        let place = |index: u64| index.clamp(self.base.index, self.last_index()) - self.base.index;
+        let (after, to) = (place(after), place(to));
+        if after >= to {
+            return 0;
+        }
+        self.sizes.up_to(to as usize) - self.sizes.up_to(after as usize)
+    }
+
     /// Drops the entries up to and including `index` from memory, after a
     /// snapshot of the shard that ends there or later was made. A member
     /// that still needs one of them can then only be brought up to date
@@ -739,7 +809,9 @@ impl ShardLog {
         let members = self.members_at(index).clone();
         self.changes.retain(|(at, _)| *at > index);
         self.base_members = members;
-        self.entries.drain(..(index - self.base.index) as usize);
+        let dropped = (index - self.base.index) as usize;
+        self.entries.drain(..dropped);
+        self.sizes.drop_first(dropped);
         self.base = SnapshotMark { index, term };
     }
 }
@@ -1155,6 +1227,56 @@ mod tests {
         assert_eq!(log.keep_before(5, 11), 3);
         assert_eq!(log.keep_before(5, 1 << 30), 0);
         assert_eq!(log.keep_before(9, 20), 4);
+    }
+
+    #[test]
+    fn the_length_of_a_stretch_is_that_of_its_entries() {
+        // Against the entries themselves, for every stretch, also one that
+        // begins before the log or ends behind it.
+        fn check(log: &ShardLog) {
+            let end = log.last_index() + 3;
+            for after in 0..end {
+                for to in 0..end {
+                    let entries = (after + 1).max(log.first_index())..=to.min(log.last_index());
+                    let expected: u64 = entries
+                        .map(|index| {
+                            let entry = &log.entries[(index - log.first_index()) as usize];
+                            entry.data.len() as u64 + ENTRY_OVERHEAD
+                        })
+                        .sum();
+                    assert_eq!(log.bytes_between(after, to), expected, "({after}, {to}]");
+                }
+            }
+        }
+        let (mut bytes, mut wal) = segment();
+        let mut log = ShardLog::new(&[1]);
+        check(&log);
+        let run = |from: u64, to: u64, term: u64| -> Vec<Entry> {
+            let data = |index: u64| vec![7; (index * 10 * term) as usize];
+            (from..=to).map(|i| entry(i, term, &data(i))).collect()
+        };
+        log.append(&mut wal, &mut bytes, run(1, 8, 1));
+        check(&log);
+        // A run replaces what it overlaps.
+        log.append(&mut wal, &mut bytes, run(5, 9, 2));
+        check(&log);
+        committed(&mut log, &mut wal, &mut bytes, 9);
+        let mark = SnapshotMark { index: 7, term: 2 };
+        log.checkpoint(&mut wal, &mut bytes, mark);
+        for index in [3, 7] {
+            log.compact(index);
+            check(&log);
+        }
+        log.append(&mut wal, &mut bytes, run(10, 11, 3));
+        check(&log);
+        let recovered = ShardLog::recover(&[1], &replay(&bytes), mark).unwrap();
+        assert_eq!(recovered.last_index(), 11);
+        check(&recovered);
+        let mark = SnapshotMark { index: 20, term: 3 };
+        log.install_snapshot(&mut wal, &mut bytes, mark);
+        check(&log);
+        log.append(&mut wal, &mut bytes, run(21, 23, 3));
+        check(&log);
     }
 
     #[test]

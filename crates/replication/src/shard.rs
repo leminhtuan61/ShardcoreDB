@@ -369,7 +369,8 @@ use crate::commit::{ClientError, CommitQueue, Step};
 use crate::entry::{Entry, EntryError, EntryWriter, OpKind};
 use crate::founding::{Mark, Record, Says, Stage};
 use crate::group::{
-    Began, Behind, Committed, ConfChange, ConfError, Group, Message, Role, StepError,
+    Began, Behind, Committed, ConfChange, ConfError, Group, MAX_UNDER_WAY_BYTES, Message, Role,
+    StepError,
 };
 use crate::log::{KIND_NORMAL, Members, RecoverError, ShardLog};
 use crate::members::{Follow, MemberChange, MemberError, MemberTable, Standing};
@@ -408,6 +409,8 @@ pub struct ShardConfig {
     pub max_memory: u64,
     /// See [`GroupConfig::max_message_bytes`](crate::group::GroupConfig::max_message_bytes).
     pub max_message_bytes: u64,
+    /// See [`GroupConfig::max_under_way_bytes`](crate::group::GroupConfig::max_under_way_bytes).
+    pub max_under_way_bytes: u64,
     /// The writes of one iteration go into one log entry until it has this
     /// many bytes; the next write begins another entry. A single request
     /// may be longer, up to [`MAX_REQUEST_LEN`].
@@ -482,6 +485,7 @@ impl ShardConfig {
             snapshot_format: 0,
             max_memory: 0,
             max_message_bytes: 1 << 20,
+            max_under_way_bytes: MAX_UNDER_WAY_BYTES,
             max_entry_bytes: 1 << 20,
             admit_leading: false,
             snapshot_bytes: 1 << 30,
@@ -1644,6 +1648,7 @@ impl<T> Shard<T> {
         }
         let mut group_config = config.node.group(config.shard);
         group_config.max_message_bytes = config.max_message_bytes;
+        group_config.max_under_way_bytes = config.max_under_way_bytes;
         group_config.applied = mark.index;
         // Entries are taken from the log as they are applied.
         group_config.committed_in_ready = false;
@@ -2178,6 +2183,13 @@ impl<T> Shard<T> {
         self.group.unheard(node);
     }
 
+    /// Entries for `node` were dropped for want of room, or may have been
+    /// lost with an older connection: they are not under way any more; see
+    /// [`Group::unreachable`].
+    pub fn entries_lost(&mut self, node: u64) {
+        self.group.unreachable(node);
+    }
+
     /// Whether an operation is taken now, or what its client is told.
     fn admits(&self) -> Result<(), Refusal> {
         if self.empty {
@@ -2594,6 +2606,7 @@ impl<T> Shard<T> {
     /// to that node or from it is given up; frames of it may be lost.
     pub fn peer_lost(&mut self, node: u64) {
         self.group.unheard(node);
+        self.group.unreachable(node);
         self.fail_transfer(node);
         self.outbox.retain(|(to, _)| *to != node);
         // What the owner holds in full does not depend on the connection,
@@ -4061,6 +4074,7 @@ impl Links {
             self.accepted += 1;
             link.accepted = self.accepted;
             shard.peer_changed(node);
+            shard.entries_lost(node);
         }
         // The node may have been started again since it made an older
         // connection, and what is still on its way there is not what the

@@ -2431,7 +2431,15 @@ flowchart LR
   the one with the lower id connects. A connection starts with a handshake (cluster id,
   number of threads, shard layout, snapshot format) and then carries length-prefixed,
   checksummed frames. A frame for a node that is not connected is dropped, and the
-  protocol sends again what matters.
+  protocol sends again what matters. A connection takes 8 MiB of output that is not sent
+  yet, and drops what would go beyond it, so a leader has at most 6 MiB of entries of a
+  shard, and one message more, on their way to a follower. A message has up to 1 MiB, or
+  one entry that is longer, and is always sent when nothing else is on its way. What is on
+  its way is the part of the log between what the follower has acknowledged and what it
+  was sent; the log is not read for more until an acknowledgement makes room. Entries that
+  were dropped, or whose connection was lost, no longer count and are sent again.
+  Heartbeats, votes and the pieces of a snapshot, of which one at a time is sent, are
+  outside the limit.
 
 Where the code is: `crates/replication` (the member, the log format, the policy, the
 simulation), and in the server `worker/replicated.rs` (the loop), `dispatch/replicated.rs`
