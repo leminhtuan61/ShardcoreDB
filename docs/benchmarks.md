@@ -32,6 +32,30 @@ Fifteen sets of results are published. All come from one laptop, not from real L
 | Why the bound on spare batches cost a plain server throughput with 4096-byte values, and the repair: the old limit, 4, 8 and 16 MiB, and surplus batches handed back | [The bound on spare batches: cause and repair, 2027-01-01](#the-bound-on-spare-batches-cause-and-repair-2027-01-01) |
 | Memory per key and after deletes, against Valkey and Dragonfly | [Memory](#memory) |
 
+**Date and commit.** A table holds for the commit it was measured on. Where a section below
+compares builds, its "before" and "after" are these:
+
+| Section | Measured | ShardcoreDB at |
+|---|---|---|
+| Local results | 2026-12-23 | `6a1ebfd` |
+| Storage microbenchmarks; the cost of a snapshot under load | 2026-12-24, one run on 2026-12-27 | `3b92edf` |
+| Other workloads | 2026-12-28 | `1c7d3ee` for skew, values, multi-key commands and connections; `b3ee5f0` for the rest |
+| Multi-key commands: one operation per shard | 2026-12-28 | before: `c56622c`; after: `427dc61` and `8ee5fb7`, commits of the change |
+| Faster index lookups | 2026-12-28 and 2026-12-29 | before: `9a944f8` in the microbenchmarks, `c56622c` in the throughput table; after: `b84eb72`, a commit of the change |
+| The io_uring network path | 2026-12-29 | before: `c56622c` or `c471d1c`, as each table says; after: commits of the change, listed in its [README](../bench/baselines/2026-12-29-docker-desktop-io/README.md#builds) |
+| Hot keys | 2026-12-29 | pipeline 1: `de1f891` over `c471d1c`; pipeline 16: `7c06ab6` over `1ef6674` |
+| Three replicated nodes | 2026-12-30 | `e626112` |
+| The replicated write path | 2026-12-30 | before: `1cdaaa1`; after: the change merged in `157888b` (recorded by the sha256 of the binary) |
+| The four performance changes together | 2026-12-30 | `77b89fe` over `83d3e5b` |
+| A two-hour run with overwrites and expiry | 2026-12-31 | `77b89fe` |
+| A plain server before and after three changes | 2026-12-31 | `1993490` over `e86c67d`; `ea5c8c3` over `9e2a975` |
+| The hard output limit looked at after every reply | 2026-12-31 | `62d026b`, a commit of the change, over `84fa363` |
+| Two of these measurements repeated | 2026-12-31 | `ea5c8c3` over `9e2a975`; `7bc82f0` over `84fa363` |
+| The bound on spare batches: cause and repair | 2027-01-01 | before: `63641ef`; the others are that commit with the one change named |
+| Memory | 2026-12-21 | `09ef185c`; the earlier engine in "Storage engine change": `970aa877` |
+
+"Commits of the change" are those of a branch, before it was merged.
+
 Earlier throughput runs (2026-12-20 to 2026-12-22, on 2 cores, with an older harness and an
 older build of the server) are replaced by the results below. Their files stay in
 [`bench/baselines/`](../bench/baselines/README.md).

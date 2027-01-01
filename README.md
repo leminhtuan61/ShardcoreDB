@@ -571,6 +571,7 @@ design questions.
 | [`crates/storage`](crates/storage) | Per-shard storage interface and implementations |
 | [`crates/spsc`](crates/spsc) | Bounded single-producer/single-consumer ring that connects each pair of server threads |
 | [`crates/replication`](crates/replication) | Per-shard replication: the Raft member of a shard, its log format, the policy that keeps the leaders on one node, and a deterministic simulation. Used by the server only with the feature `replication` |
+| [`crates/loadgen`](crates/loadgen) | Load client of the benchmark harness for [latency with a hot key](bench/README.md#latency-with-a-hot-key). Not part of the server |
 
 Next to the crates, [`bench/`](bench/README.md) holds the benchmark
 harness and its published results, and
