@@ -485,6 +485,7 @@ impl Engine {
         let size = crate::item::item_size(key, value, true);
         let replaces =
             options.condition == SetCondition::Always && options.expiry != SetExpiry::Keep;
+        self.log.begin_write();
         self.eviction.writing = hash;
         self.eviction.replaces = replaces && (self.eviction.in_batch || self.log.is_large(size));
         if self.log.short_of_room() {
@@ -507,6 +508,7 @@ impl Engine {
     /// to write the item anew.
     #[inline(never)]
     pub(super) fn before_set_expiry(&mut self, hash: u64, key: &[u8], now_ms: u64) {
+        self.log.begin_write();
         self.eviction.writing = hash;
         self.eviction.replaces = false;
         if self.log.short_of_room() {
@@ -1205,6 +1207,11 @@ impl Engine {
     /// What [`free_bytes`](Engine::free_bytes) can be made at most.
     pub(crate) fn log_free_bytes_at_most(&self) -> usize {
         self.log.free_bytes_at_most()
+    }
+
+    /// Bytes of the live items that no policy lets go.
+    pub(crate) fn log_lasting_bytes(&self) -> usize {
+        self.log.lasting_bytes()
     }
 
     /// Bytes the log takes of the limit.

@@ -28,6 +28,8 @@ mod load_tests;
 #[cfg(test)]
 mod measure;
 #[cfg(test)]
+mod promise_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 use std::ops::ControlFlow;
