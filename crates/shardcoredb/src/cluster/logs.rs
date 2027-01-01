@@ -110,15 +110,25 @@ fn look(dir: &Path, identity: Identity) -> io::Result<Held> {
 /// `node.meta`.
 ///
 /// Without that line, in a file that an earlier version of the server
-/// wrote or that a first start left before it had made the logs, nothing
-/// says which shards have run. If one has, all were opened by the same
-/// start, and each has a log. If none has, the start is taken for the
-/// first.
-pub(crate) fn check(dir: &Path, of: Identity, recorded: Option<&[u64]>) -> io::Result<Vec<String>> {
+/// wrote (`earlier`) or that a first start left before it had made the
+/// logs, nothing says which shards have run. If one has, all were opened by
+/// the same start, and each has a log. If none has, the start is taken for
+/// the first, with one exception: an earlier server began the log files
+/// right after it had written `node.meta`. If its file is there and no log
+/// file of any shard is, they are taken for lost. Should that server have
+/// ended between the two, nothing is lost by the refusal.
+pub(crate) fn check(
+    dir: &Path,
+    of: Identity,
+    recorded: Option<&[u64]>,
+    earlier: bool,
+) -> io::Result<Vec<String>> {
     let held: Vec<Held> = (0..of.shards)
         .map(|shard| look(dir, Identity { shard, ..of }))
         .collect::<Result<_, _>>()?;
-    if recorded.is_none() && !held.iter().any(|held| held.ran) {
+    let begun = |held: &Held| held.newest.is_some() || held.unread.is_some();
+    let first = !held.iter().any(|held| held.ran) && (!earlier || held.iter().any(begun));
+    if recorded.is_none() && first {
         return Ok(Vec::new());
     }
     let mut missing = Vec::new();

@@ -319,9 +319,16 @@ starts. Give every node the same, or the weakest setting is what the cluster has
   change between starts.
 
   A file of version 1, which a server before this one wrote, is read as that of a cluster
-  whose members never changed. One of an earlier version has no `logs` line: if one of the
-  shards has run, each has to have a log. Every such file is written again as version 4 at the
-  start.
+  whose members never changed. One of the versions 1 to 3 has no `logs` line, and does not say
+  whether the shards were opened. The servers that wrote them began the log files right after
+  it, so the first start with this server goes by the files: with a log in every shard it goes
+  on, writes the file again as version 4 and has the `logs` line from then on. If a shard has
+  run and another has no log, or if no shard has a log file, the start is refused. Only if
+  none of the files has a record, as after a first start that ended early, are the missing
+  ones made. An older file that is lost by then is found when the shard is opened; that the
+  newest files are gone cannot be told at this one start. A node whose very first start ended
+  between `node.meta` and the first log file, some hundredths of a second, is refused as well:
+  it has promised nothing, and is begun again on an empty directory.
 
   **Give every node the same `--peers` at the first start of a cluster**, address for
   address: the members of the shards begin as that list, and are passed on whole from
@@ -1461,7 +1468,7 @@ A supervisor that starts a node again should therefore use the command without
 
 A server reads the data directory of the version before it and brings it forward at its
 first start. The version before does not read a directory that a newer server has
-written (`/data/n1/node.meta has format version 4, this server reads the versions 1 and 2`), so
+written (`/data/n1/node.meta has format version 4, this server reads the versions 1 to 3`), so
 there is no way back, and nodes of two versions of the protocol between nodes refuse
 each other:
 

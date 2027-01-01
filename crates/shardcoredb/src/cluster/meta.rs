@@ -14,7 +14,7 @@
 //! checksum of everything before it:
 //!
 //! ```text
-//! shardcoredb-node-meta 3
+//! shardcoredb-node-meta 4
 //! cluster-id 7
 //! node-id 1
 //! threads 4
@@ -37,6 +37,7 @@
 //! founder 1 9a2b64f00c1d7e35
 //! founder 2 07e6b1524cf8a390
 //! founder 3 c05d7719e28b346f
+//! logs 1 4 2 1
 //! checksum 0123456789abcdef
 //! ```
 //!
@@ -149,9 +150,10 @@
 //! The file is written under a temporary name, synced, renamed, and the
 //! directory is synced: at the first start, with every stage of the
 //! founding, whenever the members have changed, when a shard has caught up
-//! and when a shard has begun another log file. A server that dies before the first rename leaves no `node.meta`,
-//! and its next start is a first start again; one that dies before a later
-//! rename leaves the file as it was.
+//! and when a shard has begun another log file. A server that dies before
+//! the first rename leaves no `node.meta`, and its next start is a first
+//! start again; one that dies before a later rename leaves the file as it
+//! was.
 
 use std::fs::{self, File};
 use std::io::{self, Write as _};
@@ -411,7 +413,8 @@ impl Settings {
                         members: members.collect(),
                     });
                 }
-                let missing = logs::check(dir, stored.identity(), stored.logs.as_deref());
+                let (recorded, earlier) = (stored.logs.as_deref(), version != META_VERSION);
+                let missing = logs::check(dir, stored.identity(), recorded, earlier);
                 let missing = missing.map_err(|error| Error::Io {
                     action: "look for the logs of the shards in",
                     path: dir.clone(),
@@ -644,8 +647,8 @@ pub struct NodeMeta {
     /// `None` if all have.
     pub catching_up: Option<CatchingUp>,
     /// How many files the log of each shard has been through that are known
-    /// to have been synced with records in them. `None` before the logs were made: no shard has run then, if
-    /// the file is of this version.
+    /// to have been synced with records in them. `None` before the logs
+    /// were made: no shard has run then, if the file is of this version.
     pub logs: Option<Vec<u64>>,
 }
 
@@ -2248,7 +2251,9 @@ mod tests {
             ..NodeMeta::of(&settings, 4)
         };
         assert_eq!(read, expected);
-        // The start makes the logs, and writes down that it has.
+        // That server had begun the logs, and the start writes down that
+        // they are there.
+        logs::create(&dir.0, read.identity()).unwrap();
         expected.logs = Some(vec![0; 4]);
         // Checked like any other, and left alone until the server starts.
         let error = settings.prepare(8, client(6379)).unwrap_err();
@@ -2422,6 +2427,14 @@ mod tests {
             let (read, version) = NodeMeta::read(&dir.0).unwrap().unwrap();
             assert_eq!((read.logs, version), (Some(vec![0, 0]), META_VERSION));
             assert_eq!(fs::read(&cut).unwrap().len(), wal::SEGMENT_HEADER_LEN);
+
+            // No log file at all: the server of this version makes them
+            // later than the file, one before it did so at once.
+            begin();
+            let none =
+                ["shard-0", "shard-1"].map(|name| format!("the directory {name} is not there"));
+            let earlier = !text.starts_with(&format!("{META_MAGIC} {META_VERSION}\n"));
+            assert_eq!(missing(&settings), if earlier { &none[..] } else { &[] });
 
             // One shard has run, so both have: the other one is missed.
             begin();
