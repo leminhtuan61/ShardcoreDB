@@ -48,6 +48,70 @@
 //! entries themselves is not held back: it says where the logs agree, and
 //! what follows it is sent at once.
 //!
+//! # A member that comes back without its log
+//!
+//! A member whose data directory was emptied and that is started under
+//! its id has forgotten what it acknowledged and whom it voted for. Three
+//! things keep it from doing harm with that:
+//!
+//! * A heartbeat carries how far its leader counts on the member, and a
+//!   member whose log does not reach that far stops ([`Behind`]).
+//! * A leader takes care that the heartbeat gets there before anything that
+//!   would fill the member up again. A refusal of entries that says the
+//!   member's log ends before what it has acknowledged in this term is
+//!   dropped ([`Short`]); an answer that arrives behind a later one looks
+//!   the same, so nothing is said about it. And a snapshot for a member
+//!   that the leader counts entries of waits until the member has answered
+//!   a heartbeat since its connection was last lost or a snapshot for it
+//!   last failed on its way ([`Group::unheard`]). A request for a snapshot
+//!   counts as that answer: it is what a member that waits for one answers
+//!   a heartbeat with, and it says where the member's log ends. The leader
+//!   sends a heartbeat at once, and the protocol names the snapshot again
+//!   when the answer comes; an answer that is lost is made up for by the
+//!   next heartbeat. A member that holds what it acknowledged answers. A
+//!   member that the leader counts nothing of (a new learner, a member of a
+//!   new group that starts late) is sent its snapshot at once.
+//! * A member that knows it started empty stands back until it has caught
+//!   up ([`GroupConfig::began`]): it grants no vote, also none that only
+//!   says how it would vote, asks for none and is not handed leadership.
+//!   It has caught up when its log holds everything up to a commit index
+//!   that the leader of its term sent with entries, at an entry of that
+//!   term, and the records that say so are on the disk; a snapshot that
+//!   ends at an entry of the leader's term does the same. A member that
+//!   does not know the members of its group has not caught up, whatever it
+//!   holds: it could not ask to be elected. Until then it records the
+//!   leader whose term it takes as the member it voted for, so that after a
+//!   restart it cannot vote for another in that term, and it follows no
+//!   other in that term.
+//!
+//!   When the member finds that it has caught up, its owner records that
+//!   ([`Group::take_caught_up`], [`Group::recorded`]). The member does not
+//!   wait for its owner: it goes on taking and acknowledging entries, and
+//!   only its vote waits. A member that is stopped in between has either
+//!   caught up by what its owner recorded, or has not, and catches up
+//!   again: its leader answers the first heartbeat reply of a member that
+//!   holds the whole log with an empty append, which carries the commit
+//!   index.
+//!
+//! The members that begin a group have no part in this: a new cluster is
+//! founded by all of them before they vote for the first time
+//! ([`founding`](crate::founding)).
+//!
+//! # One leader per term
+//!
+//! The protocol elects one leader in a term, as long as no member votes
+//! twice. Should one have done so all the same, its group must not go on
+//! with two: a member takes the entries and heartbeats of a term from one
+//! leader only, and a leader that hears of another in its own term stops
+//! ([`StepError::Rival`]).
+//!
+//! What the leader of an earlier term cannot know stays open: a leader
+//! that has counted nothing of the member in its term sends it the log,
+//! and counts its answers. If that leader was kept from running while the
+//! member voted for another, and the member lost its disk in between, the
+//! two can form a majority that the member has already given to somebody
+//! else.
+//!
 //! # Members
 //!
 //! The members of a group change one at a time, by entries of the log
@@ -190,6 +254,20 @@ pub struct GroupConfig {
     /// was behind, the entries to apply are a long stretch of the log, and
     /// a ready that carried them would be a copy of it.
     pub committed_in_ready: bool,
+    /// `Some`: the member started on an empty data directory and has not
+    /// caught up since; see *A member that comes back without its log*
+    /// in the [module](self) documentation.
+    pub began: Option<Began>,
+}
+
+/// How a member that started on an empty data directory was started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Began {
+    /// As one of the members the group began with: it is to be one of them
+    /// again.
+    Back,
+    /// As a member that a group is to add.
+    Join,
 }
 
 impl GroupConfig {
@@ -208,6 +286,7 @@ impl GroupConfig {
             election_seed: None,
             contact_ticks: 10,
             committed_in_ready: true,
+            began: None,
         }
     }
 }
@@ -582,6 +661,64 @@ pub enum StepError {
     /// It shows that this member has lost entries it had acknowledged; see
     /// [`Behind`]. The message was not handed to the protocol.
     Behind(Behind),
+    /// As the leader: the member that sent it says that its log ends
+    /// before entries it has acknowledged in this term; see [`Short`]. The
+    /// message was not handed to the protocol.
+    Short(Short),
+    /// As the leader: another member leads in the same term. One member has
+    /// voted for both, and the entries of the two cannot be told apart by
+    /// their index and term. The message was not handed to the protocol,
+    /// and the member must not go on.
+    Rival {
+        /// The other leader.
+        from: u64,
+        /// The term both lead in.
+        term: u64,
+    },
+    /// Another member than the one this member follows leads in the same
+    /// term. The message was not handed to the protocol.
+    SecondLeader {
+        /// The member that sent the message.
+        from: u64,
+        /// The term both lead in.
+        term: u64,
+    },
+}
+
+/// A member refused entries and says that its log ends before the index
+/// up to which it has acknowledged this leader's log in this term.
+///
+/// Either the answer was sent before that acknowledgement and arrives
+/// behind it, or the member has come back without what it had, on a data
+/// directory that was emptied or put back from a copy. The leader cannot
+/// tell the two apart and acts on neither: nothing is sent because of the
+/// message. For an answer that is late there is nothing to do. A member
+/// that lost its log would be sent the log again, or a snapshot, and
+/// would then count towards majorities although it may have forgotten a
+/// vote; the leader's next heartbeat tells that member, which stops
+/// ([`Behind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Short {
+    /// The member that sent the message.
+    pub from: u64,
+    /// The term this member leads in.
+    pub term: u64,
+    /// The index up to which the member has acknowledged the log.
+    pub matched: u64,
+    /// The index at which it says its log ends.
+    pub ends: u64,
+}
+
+impl std::fmt::Display for Short {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "member {} has acknowledged the log up to entry {} in term {}, and an answer of \
+             it says that its log ends at entry {}: the answer is late, or the member has \
+             lost entries that it had acknowledged; nothing is sent for it",
+            self.from, self.matched, self.term, self.ends
+        )
+    }
 }
 
 /// A leader counts entries as held by this member that its log does not
@@ -629,6 +766,16 @@ impl std::fmt::Display for StepError {
             Self::Snapshot => write!(f, "the message is not of the kind for a snapshot"),
             Self::Refused(error) => write!(f, "the message was refused: {error}"),
             Self::Behind(behind) => behind.fmt(f),
+            Self::Short(short) => short.fmt(f),
+            Self::Rival { from, term } => write!(
+                f,
+                "member {from} leads term {term}, and so does this member: a member of the group \
+                 has voted twice in that term"
+            ),
+            Self::SecondLeader { from, term } => write!(
+                f,
+                "member {from} leads term {term}, in which this member follows another"
+            ),
         }
     }
 }
@@ -747,6 +894,32 @@ pub struct Group {
     /// As a member that led and was removed: the voter it asks to take
     /// over, the term it led in, and for how many more ticks it asks.
     heir: Option<(u64, u64, usize)>,
+    /// The members that have answered a heartbeat of this member, as the
+    /// leader of `answered_term`, since the connection with them was last
+    /// lost or a snapshot for them last failed; see *A member that comes
+    /// back without its log* in the [module](self) documentation.
+    answered: Vec<u64>,
+    answered_term: u64,
+    /// Snapshots that were held back because the member they were for had
+    /// not answered a heartbeat.
+    snapshots_held: u64,
+    /// `Some` while the member has not caught up since it started on an
+    /// empty data directory.
+    began: Option<Began>,
+    /// The number of the ready whose records must be on the disk for the
+    /// member to have caught up: its log reaches a commit index that the
+    /// leader of its term gave with an append, at an entry of that term.
+    reached: Option<u64>,
+    /// The last ready whose records are on the disk.
+    persisted: u64,
+    /// The commit index that came with the last append of the leader, and
+    /// the term of that leader, while the member has not caught up.
+    announced: (u64, u64),
+    /// The member has caught up, and the caller was not told yet.
+    caught_up: bool,
+    /// The member has caught up, and its owner has not recorded that yet
+    /// ([`Group::recorded`]).
+    waits: bool,
 }
 
 impl Group {
@@ -812,6 +985,15 @@ impl Group {
             committed_in_ready: config.committed_in_ready,
             voted,
             heir: None,
+            answered: Vec::new(),
+            answered_term: 0,
+            snapshots_held: 0,
+            began: config.began,
+            reached: None,
+            persisted: 0,
+            announced: (0, 0),
+            waits: false,
+            caught_up: false,
         };
         group.draw_timeout();
         Ok(group)
@@ -834,8 +1016,113 @@ impl Group {
         }
     }
 
+    /// `Some` while the member has not caught up since it started on an
+    /// empty data directory, with how it was started. It grants no vote
+    /// and asks for none; see the [module](self) documentation.
+    pub fn catching_up(&self) -> Option<Began> {
+        self.began
+    }
+
+    /// Sets [`GroupConfig::began`] for a member that was opened before its
+    /// owner knew it, and that has neither taken a message nor a tick.
+    pub fn begin(&mut self, began: Option<Began>) {
+        self.began = began;
+    }
+
+    /// `true` once, when the member has caught up and the records that
+    /// show it are on the disk. The owner records that where it keeps how
+    /// the member was started, durably, and then calls
+    /// [`recorded`](Self::recorded). Until then the member goes on as
+    /// before: it takes and acknowledges entries and hands out what is
+    /// committed, and only its vote waits.
+    pub fn take_caught_up(&mut self) -> bool {
+        std::mem::take(&mut self.caught_up)
+    }
+
+    /// The owner has recorded that the member has caught up:
+    /// [`catching_up`](Self::catching_up) is `None` from here on.
+    ///
+    /// # Panics
+    ///
+    /// If the member has not said that it has caught up.
+    pub fn recorded(&mut self) {
+        assert!(self.waits, "the member has not caught up");
+        self.waits = false;
+        self.began = None;
+    }
+
+    /// Looks whether the member has caught up with the leader of its term,
+    /// by the commit index that this leader gave with its last append. One
+    /// at an entry of its own term says that everything before it is
+    /// committed, and no candidate that lacks any of it can be elected.
+    fn look_caught_up(&mut self) {
+        if self.began.is_none() || self.reached.is_some() || self.waits {
+            return;
+        }
+        let raft = &self.raw.raft;
+        let (term, commit) = self.announced;
+        let holds = term == raft.term
+            && raft.raft_log.last_index() >= commit
+            && raft.raft_log.term(commit).is_ok_and(|at| at == term);
+        // Without members it could not ask to be elected, and is looked at
+        // again when it has been told them.
+        if holds && raft.prs().get(raft.id).is_some() {
+            self.reach();
+        }
+    }
+
+    /// The member has caught up once everything it has taken in so far is
+    /// on the disk.
+    fn reach(&mut self) {
+        self.reached = Some(self.number + u64::from(self.raw.has_ready()));
+        self.settle_reached();
+    }
+
+    fn settle_reached(&mut self) {
+        if self
+            .reached
+            .is_some_and(|reached| reached <= self.persisted)
+        {
+            self.reached = None;
+            self.waits = true;
+            self.caught_up = true;
+        }
+    }
+
+    /// As the leader, sends `to` an append without entries if it holds the
+    /// whole log, at its first answer to a heartbeat since the connection
+    /// with it was last lost. A member that has not caught up learns the
+    /// commit index from an append only, and one that holds the log is not
+    /// sent another until there is an entry to send.
+    fn announce_commit(&mut self, to: u64) {
+        let raft = &mut self.raw.raft;
+        let last = raft.raft_log.last_index();
+        let whole = raft
+            .prs()
+            .get(to)
+            .is_some_and(|progress| progress.matched == last);
+        if raft.state == StateRole::Leader && whole {
+            raft.send_append(to);
+        }
+    }
+
+    /// A member that has not caught up records the leader of its term as
+    /// the member it voted for, if it has voted for nobody in that term:
+    /// after a restart it would otherwise be free to vote for another,
+    /// and it does not know whether it has done so before it lost what it
+    /// had.
+    fn vote_for_leader(&mut self) {
+        let raft = &mut self.raw.raft;
+        if self.began.is_some() && raft.vote == 0 && raft.leader_id != 0 {
+            raft.vote = raft.leader_id;
+        }
+    }
+
     /// One unit of time has passed. The caller chooses how long that is.
     pub fn tick(&mut self) {
+        if self.began.is_some() {
+            return self.tick_behind();
+        }
         self.now += 1;
         self.raw.tick();
         self.ask_heir();
@@ -857,9 +1144,48 @@ impl Group {
             _ => false,
         };
         let (from, term) = (message.from, message.term);
+        let kind = message.get_msg_type();
         // Before the protocol sees it: the protocol would take the term of
         // the message, and then fail on the commit index.
         let last_index = self.raw.raft.raft_log.last_index();
+        if self.began.is_some() {
+            match kind {
+                // No vote, also none that only says how the member would
+                // vote.
+                MessageType::MsgRequestVote | MessageType::MsgRequestPreVote => return Ok(()),
+                // Leadership is not handed to it: whoever hands it over has
+                // seen this member hold the log, before it lost it.
+                MessageType::MsgTimeoutNow => return Ok(()),
+                _ => {}
+            }
+        }
+        self.one_leader(&message)?;
+        let mut first_answer = false;
+        if self.raw.raft.state == StateRole::Leader && term == self.raw.raft.term {
+            if self.answered_term != term {
+                self.answered_term = term;
+                self.answered.clear();
+            }
+            match kind {
+                MessageType::MsgHeartbeatResponse if !self.answered.contains(&from) => {
+                    self.answered.push(from);
+                    first_answer = true;
+                }
+                MessageType::MsgAppendResponse if message.reject => {
+                    if let Some(short) = self.short_of(&message) {
+                        return Err(StepError::Short(short));
+                    }
+                    // A member that waits for a snapshot answers a
+                    // heartbeat with its request, and with nothing else.
+                    // The request says where its log ends, which is not
+                    // before what this leader counts.
+                    if message.request_snapshot != 0 && !self.answered.contains(&from) {
+                        self.answered.push(from);
+                    }
+                }
+                _ => {}
+            }
+        }
         if message.get_msg_type() == MessageType::MsgHeartbeat && message.commit > last_index {
             return Err(StepError::Behind(Behind {
                 from,
@@ -873,8 +1199,23 @@ impl Group {
         let hold =
             heartbeat && self.waits_for_entries_of(from) && self.resent.contains(&(from, self.now));
         self.raw.store().hold_sends(hold);
+        let append = (kind == MessageType::MsgAppend).then_some(message.commit);
         let result = self.raw.step(message).map_err(StepError::Refused);
         self.raw.store().hold_sends(false);
+        if first_answer && result.is_ok() {
+            self.announce_commit(from);
+        }
+        if self.began.is_some() && result.is_ok() {
+            self.vote_for_leader();
+            let raft = &self.raw.raft;
+            if let Some(commit) = append
+                && term == raft.term
+                && from == raft.leader_id
+            {
+                self.announced = (term, commit);
+                self.look_caught_up();
+            }
+        }
         if hold {
             // The protocol ended the wait to send the entries again, and
             // sent nothing.
@@ -903,6 +1244,86 @@ impl Group {
         }
         self.draw_timeout();
         result
+    }
+
+    /// Whether `message`, if it is one that only a leader sends, is from
+    /// the leader of its term as far as this member knows; see *One leader
+    /// per term* in the [module](self) documentation.
+    fn one_leader(&self, message: &Message) -> Result<(), StepError> {
+        let leads = matches!(
+            message.get_msg_type(),
+            MessageType::MsgAppend | MessageType::MsgHeartbeat | MessageType::MsgSnapshot
+        );
+        let (raft, from, term) = (&self.raw.raft, message.from, message.term);
+        if !leads || term != raft.term || from == raft.id {
+            return Ok(());
+        }
+        if raft.state == StateRole::Leader {
+            return Err(StepError::Rival { from, term });
+        }
+        // What a member that has not caught up voted for is the leader it
+        // followed in this term, before a restart too.
+        let followed = match self.began {
+            Some(_) if raft.vote != 0 => raft.vote,
+            _ => raft.leader_id,
+        };
+        if followed != 0 && followed != from {
+            return Err(StepError::SecondLeader { from, term });
+        }
+        Ok(())
+    }
+
+    /// As the leader of the term of `message`, a refusal of entries:
+    /// `Some` if it answers what this member last sent and says that the
+    /// log of the sender ends before what the sender has acknowledged.
+    fn short_of(&self, message: &Message) -> Option<Short> {
+        let raft = &self.raw.raft;
+        let progress = raft.prs().get(message.from)?;
+        if progress.matched == 0 || message.reject_hint >= progress.matched {
+            return None;
+        }
+        // An answer to entries sent before the member acknowledged what
+        // it has is not looked at, as in the protocol. A refusal of the
+        // entries right behind what it acknowledged is: the protocol
+        // would take it for an old one, and here it says the same as the
+        // others. A request for a snapshot is never an old one.
+        let current = message.request_snapshot != 0
+            || match progress.state {
+                ProgressState::Replicate => message.index >= progress.matched,
+                _ => progress.next_idx > 0 && message.index == progress.next_idx - 1,
+            };
+        current.then_some(Short {
+            from: message.from,
+            term: raft.term,
+            matched: progress.matched,
+            ends: message.reject_hint,
+        })
+    }
+
+    /// The connection with member `id` has ended, another one has taken
+    /// its place, or a snapshot for `id` was given up on its way: what
+    /// `id` answered before does not say that the member behind the
+    /// connection of now holds what the leader counts.
+    pub fn unheard(&mut self, id: u64) {
+        self.answered.retain(|member| *member != id);
+    }
+
+    /// `true` if this member would hold a snapshot for `id` back: it
+    /// counts entries as held by `id`, and `id` has not answered a
+    /// heartbeat since its connection was last lost.
+    fn holds_snapshot_for(&self, id: u64) -> bool {
+        let raft = &self.raw.raft;
+        let counted = raft
+            .prs()
+            .get(id)
+            .is_some_and(|progress| progress.matched > 0);
+        counted && !(self.answered_term == raft.term && self.answered.contains(&id))
+    }
+
+    /// Snapshots that were held back so far, because the member they were
+    /// for had not answered a heartbeat since its connection was lost.
+    pub fn snapshots_held(&self) -> u64 {
+        self.snapshots_held
     }
 
     /// `true` if this member leads, has sent `id` entries without knowing
@@ -1071,6 +1492,7 @@ impl Group {
         let members = Members::from_conf_state(&state);
         assert_eq!(members, named, "the members behind entry {index}");
         self.raw.mut_store().set_members(index, members.clone());
+        self.look_caught_up();
         self.heard = others(&members, self.raw.raft.id, &self.heard);
         if self.raw.raft.state == StateRole::Leader && !self.raw.raft.promotable() {
             self.step_down_removed(&members);
@@ -1189,6 +1611,7 @@ impl Group {
         if message.get_msg_type() != MessageType::MsgSnapshot {
             return Err(StepError::Snapshot);
         }
+        self.one_leader(&message)?;
         let index = message.get_snapshot().get_metadata().index;
         let result = self.raw.step(message).map_err(StepError::Refused);
         self.draw_timeout();
@@ -1253,7 +1676,7 @@ impl Group {
     /// Asks to be elected now, without waiting for the election timeout.
     /// A member that does not [vote](Self::votes) does not ask.
     pub fn campaign(&mut self) {
-        if !self.raw.raft.promotable() {
+        if !self.raw.raft.promotable() || self.began.is_some() {
             // The protocol would let it, and count the votes of members it
             // does not have.
             return;
@@ -1270,6 +1693,9 @@ impl Group {
     /// leadership from a leader that may be alive. A member that does not
     /// [vote](Self::votes) does not ask.
     pub fn take_over(&mut self) {
+        if self.began.is_some() {
+            return;
+        }
         let raft = &mut self.raw.raft;
         if raft.state == StateRole::Leader || !raft.promotable() {
             return;
@@ -1368,6 +1794,14 @@ impl Group {
             log.install_snapshot_with(wal, out, mark, members);
             snapshot = Some(mark);
         }
+        // A member that was sent a snapshot has caught up when the snapshot
+        // ends at an entry of the term of the leader that sent it: it holds
+        // everything up to there.
+        let sent = snapshot.is_some_and(|mark| mark.term == self.raw.raft.term);
+        let member = self.raw.raft.prs().get(self.raw.raft.id).is_some();
+        if sent && member && self.began.is_some() && self.reached.is_none() && !self.waits {
+            self.reached = Some(ready.number());
+        }
         // The protocol has its own copy of the entries until they are
         // persisted; this one is the log's to keep.
         //
@@ -1437,6 +1871,27 @@ impl Group {
                 .map(|state| (role(state.raft_state), state.leader_id)),
         };
         self.raw.advance_append_async(ready);
+        // A snapshot for a member that this leader counts entries of waits
+        // until that member has answered a heartbeat: the protocol is
+        // told that it did not arrive, and names it again at the member's
+        // next answer to a heartbeat.
+        let mut held = Vec::new();
+        result.messages.retain(|message| {
+            let hold = message.get_msg_type() == MessageType::MsgSnapshot
+                && self.holds_snapshot_for(message.to);
+            if hold {
+                held.push(message.to);
+            }
+            !hold
+        });
+        if !held.is_empty() {
+            for to in held {
+                self.snapshots_held += 1;
+                self.raw.report_snapshot(to, SnapshotStatus::Failure);
+            }
+            // Asked at once, not at the next tick with a heartbeat.
+            self.raw.ping();
+        }
         self.settle_reads();
         result.reads_lost = std::mem::take(&mut self.reads_lost);
         Some(result)
@@ -1452,6 +1907,8 @@ impl Group {
     pub fn persisted(&mut self, number: u64) -> Vec<Message> {
         assert!(number <= self.number, "ready {number} was not handed out");
         self.raw.on_persist_ready(number);
+        self.persisted = number;
+        self.settle_reached();
         let mut messages = Vec::new();
         while let Some((_, held)) = self.held.pop_front_if(|(of, _)| *of <= number) {
             messages.extend(held);

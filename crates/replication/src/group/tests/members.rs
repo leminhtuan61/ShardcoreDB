@@ -1125,6 +1125,7 @@ fn random_changes(seed: u64) -> Had {
         node.auto_sync = false;
     }
     cluster.hold = true;
+    cluster.reorders = true;
     let mut had = Had::default();
     let mut down: Vec<u64> = Vec::new();
     let mut writes = 0u32;
