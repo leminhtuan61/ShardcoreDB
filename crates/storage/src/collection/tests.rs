@@ -604,7 +604,7 @@ pub(super) fn more_runs() -> u64 {
 fn collections_behave_like_the_model() {
     let mut seen = Seen::default();
     let (seeds, ops) = if cfg!(miri) {
-        (2, 120)
+        (2, 80)
     } else {
         (72 * more_runs(), 4_000)
     };
@@ -702,8 +702,9 @@ fn a_hash_changes_its_form_at_the_limits() {
 
 #[test]
 fn values_of_the_same_size_are_changed_in_place() {
+    let n = if cfg!(miri) { 200 } else { 1_000 };
     let mut engine = Engine::new();
-    for i in 0..1_000 {
+    for i in 0..n {
         hset(&mut engine, b"h", format!("field:{i}").as_bytes(), b"100");
         hset(
             &mut engine,
@@ -713,7 +714,7 @@ fn values_of_the_same_size_are_changed_in_place() {
         );
     }
     let dead = engine.log_stats().dead_bytes;
-    for i in 0..1_000 {
+    for i in 0..n {
         hset(&mut engine, b"h", format!("field:{i}").as_bytes(), b"127");
         hset(
             &mut engine,
@@ -724,7 +725,7 @@ fn values_of_the_same_size_are_changed_in_place() {
     }
     assert_eq!(engine.log_stats().dead_bytes, dead);
     let size = engine.hash_size(b"h", 0).unwrap();
-    assert_eq!((size.fields, size.value_bytes), (1_000, 3_000));
+    assert_eq!((size.fields, size.value_bytes), (n, 3 * n));
     assert_eq!(engine.hash_size(b"p", 0).unwrap().value_bytes, 40);
     engine.check_invariants();
 }
@@ -774,7 +775,7 @@ fn a_set_changes_its_form_at_the_limits() {
 /// for a snapshot, and no room is needed for it.
 #[test]
 fn adding_what_is_there_changes_nothing() {
-    for count in [5, 500] {
+    for count in [5, if cfg!(miri) { 120 } else { 500 }] {
         let mut engine = engine(TINY, SMALL);
         let names: Vec<Vec<u8>> = (0..count).map(|i| format!("m{i}").into_bytes()).collect();
         let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
@@ -802,7 +803,7 @@ fn adding_what_is_there_changes_nothing() {
 
 #[test]
 fn many_members_at_once() {
-    let n = if cfg!(miri) { 300 } else { 50_000 };
+    let n = if cfg!(miri) { 200 } else { 50_000 };
     let names: Vec<Vec<u8>> = (0..n).map(|i| format!("m{i}").into_bytes()).collect();
     let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
     let mut engine = Engine::new();
@@ -836,7 +837,7 @@ fn many_members_at_once() {
 #[test]
 fn a_collection_of_another_kind_is_refused() {
     let mut engine = Engine::new();
-    for count in [3, 300] {
+    for count in [3, if cfg!(miri) { 120 } else { 300 }] {
         for i in 0..count {
             let name = format!("{i}");
             hset(&mut engine, b"h", name.as_bytes(), b"v");
@@ -868,7 +869,7 @@ fn a_collection_of_another_kind_is_refused() {
 /// and the hash has the form it would have had field by field.
 #[test]
 fn many_fields_at_once() {
-    let n = if cfg!(miri) { 300 } else { 50_000 };
+    let n = if cfg!(miri) { 200 } else { 50_000 };
     let names: Vec<Vec<u8>> = (0..n).map(|i| format!("f{i}").into_bytes()).collect();
     let pairs: Vec<(&[u8], &[u8])> = names
         .iter()
@@ -988,7 +989,7 @@ fn writes_whose_need_is_free_are_stored() {
         let mut engine = engine(config, limits);
         let mut model = HashMapStore::new();
         let fields = [6, 40, 200, 1_000][rng.below(4) as usize];
-        for round in 0..if cfg!(miri) { 20 } else { 300 } {
+        for round in 0..if cfg!(miri) { 12 } else { 300 } {
             let context = format!("seed {seed}, round {round}");
             // A batch of writes, accepted against what is free now.
             let free = engine.free_bytes();
@@ -1087,9 +1088,9 @@ fn writes_whose_need_is_free_are_stored() {
 /// still be removed, until nothing is left.
 #[test]
 fn removing_fields_needs_no_memory() {
-    for fields in [6, 300] {
+    for fields in [6, if cfg!(miri) { 80 } else { 300 }] {
         let config = Config {
-            max_segments: 8,
+            max_segments: if cfg!(miri) { 5 } else { 8 },
             ..TINY
         };
         let mut engine = engine(config, SMALL);
@@ -1111,7 +1112,10 @@ fn removing_fields_needs_no_memory() {
             let field = format!("f{i}");
             assert_eq!(engine.hash_del(b"h", &[field.as_bytes()], 0), Ok(1), "{i}");
             assert_eq!(engine.hash_size(b"h", 0).unwrap().fields, fields - i - 1);
-            engine.check_invariants();
+            // Looks at every item there is.
+            if !cfg!(miri) || i % 20 == 0 || i + 1 == fields {
+                engine.check_invariants();
+            }
         }
         assert_eq!(engine.key_type(b"h", 0), None);
     }
@@ -1187,7 +1191,7 @@ fn fields_that_collide_share_a_chunk() {
 /// cleaner, a bounded number per step.
 #[test]
 fn a_removed_hash_is_released_in_steps() {
-    let n = if cfg!(miri) { 300 } else { 20_000 };
+    let n = if cfg!(miri) { 200 } else { 20_000 };
     for how in 0..3 {
         let mut engine = Engine::new();
         for i in 0..n {
@@ -1254,7 +1258,7 @@ fn the_memory_outside_the_log_is_small() {
 
 #[test]
 fn a_reader_stops_when_it_is_told_to() {
-    for n in [10, 500] {
+    for n in [10, if cfg!(miri) { 150 } else { 500 }] {
         let mut engine = Engine::new();
         for i in 0..n {
             hset(&mut engine, b"h", format!("{i}").as_bytes(), b"v");
@@ -1285,7 +1289,8 @@ fn a_reader_stops_when_it_is_told_to() {
 #[test]
 fn a_hash_that_is_not_complete_is_noticed() {
     let mut engine = Engine::new();
-    for i in 0..500 {
+    let n = if cfg!(miri) { 300 } else { 500 };
+    for i in 0..n {
         hset(&mut engine, b"h", format!("{i}").as_bytes(), b"v");
     }
     engine.snapshot_begin(0);
@@ -1303,7 +1308,7 @@ fn a_hash_that_is_not_complete_is_noticed() {
         engine.check_invariants();
         Ok(engine.hash_size(b"h", 0).unwrap().fields)
     };
-    assert_eq!(load(&entries), Ok(500));
+    assert_eq!(load(&entries), Ok(n));
     for missing in (1..entries.len()).step_by(if cfg!(miri) { 4 } else { 1 }) {
         let mut some = entries.clone();
         some.remove(missing);
