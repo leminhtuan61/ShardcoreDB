@@ -324,10 +324,14 @@
 //! **`BGSAVE`, `SAVE`, `LASTSAVE`.** The thread that takes `BGSAVE` or
 //! `SAVE` asks every shard, as on a server that stands alone, and each
 //! answers when a snapshot it began after the question is durable, or at
-//! once if its store holds nothing that its last snapshot does not. There
-//! is no manifest to write: `SAVE` is answered when every shard has
-//! answered. `LASTSAVE` is the oldest of the times at which the shards'
-//! last snapshots were begun.
+//! once if its store holds nothing that its last snapshot does not. A shard
+//! that has applied a part of the log and not yet the entry that names the
+//! members ([`Replica::without_members`]) answers at once that it failed:
+//! a snapshot file names them. It is not due for a snapshot of its own
+//! accord either, and is as soon as it has members. There is no manifest
+//! to write: `SAVE` is answered when every shard has answered. `LASTSAVE`
+//! is the oldest of the times at which the shards' last snapshots were
+//! begun.
 //!
 //! **Starting.** A shard is loaded from its newest snapshot file that is
 //! intact, with every key it holds whatever the clock says, and the member
@@ -1981,6 +1985,7 @@ impl Worker {
         let begun = replica.begin_snapshot();
         let whole = replica.applied_mark().is_some();
         let gone = replica.empty() || replica.stopped() || !replica.started();
+        let unnamed = replica.without_members();
         // What whoever asked every shard is told now, if anything.
         let mut answer = None;
         match begun {
@@ -2022,6 +2027,19 @@ impl Worker {
                         };
                         snapshots.retry_at = Some(Instant::now() + wait);
                     }
+                }
+            }
+            // The member asks again when it has members. A client is told
+            // now: nobody knows when the log gets there.
+            None if unnamed => {
+                snapshots.wanted = false;
+                if let Some(asked) = snapshots.asked.take() {
+                    eprintln!(
+                        "shardcoredb: shard {id}: no snapshot on request: this node has not \
+                         caught up as far as the log entry that names the members of the \
+                         cluster; ask again when it has"
+                    );
+                    answer = Some((asked, None));
                 }
             }
             // The store holds nothing that the last snapshot does not.
