@@ -226,6 +226,13 @@ SHARDCOREDB_ORDERING_SEED=3000069 cargo test -p shardcoredb --test ordering  # o
 
 `DBSIZE` is part of the runs, but its replies are not checked there, since the shards are
 counted at different moments; a unit test checks that it counts what has been answered.
+`tests/eviction_ordering.rs` does the same with full shards that evict: no write across shards
+is refused while keys may go, no reader sees values of two writes, no key that an accepted
+command names is evicted before the command has run, although everything else on the shard is
+replaced twice over in between, and nothing stays held. Hashes among the keys are never evicted
+and lose no field, and a write to one evicts strings without using what is set aside. Without a
+policy, or with no key that may go, such writes are refused as before.
+
 Copies of hot keys and moving clocks are not combined. `tests/ordering_cost.rs` checks what
 these commands cost: `DEL` of many keys and the letting go of many keys that others wait for
 take time in proportion to the keys, a command with 200,000 keys leaves no memory behind, and

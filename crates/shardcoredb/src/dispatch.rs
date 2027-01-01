@@ -123,8 +123,8 @@ use std::sync::Arc;
 
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
 use shardcoredb_storage::{
-    CleanerStats, CollectionStore, EvictionStats, HashMapStore, KeyExpiry, LogStats, SetExpiry,
-    ShardStore, StoreError, Sweep,
+    CleanerStats, CollectionStore, Demand, EvictionStats, HashMapStore, KeyExpiry, LogStats, Room,
+    SetExpiry, ShardStore, StoreError, Sweep,
 };
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -261,6 +261,20 @@ pub trait ServerStore: ShardStore + CollectionStore {
         EvictionStats::default()
     }
 
+    /// `true` if the store evicts keys when it is full.
+    fn evicts(&self) -> bool {
+        false
+    }
+
+    /// Makes [`free_bytes`](Self::free_bytes) at least `bytes`, if need be
+    /// by evicting keys that are not [held](Self::hold). `false` if that
+    /// many are not free and nothing more may be evicted; a store that does
+    /// not evict only looks.
+    fn make_free(&mut self, bytes: usize, now_ms: u64) -> bool {
+        let _ = now_ms;
+        self.free_bytes() >= bytes
+    }
+
     /// Keeps `key` from being evicted until [`unhold`](Self::unhold) has
     /// been called as often as this.
     fn hold(&mut self, key: &[u8]) {
@@ -381,6 +395,20 @@ impl ServerStore for shardcoredb_storage::Engine {
 
     fn eviction_stats(&self) -> EvictionStats {
         shardcoredb_storage::Engine::eviction_stats(self)
+    }
+
+    fn evicts(&self) -> bool {
+        shardcoredb_storage::Engine::evicts(self)
+    }
+
+    fn make_free(&mut self, bytes: usize, now_ms: u64) -> bool {
+        let mut demand = Demand::default();
+        loop {
+            match self.evict_until_free(bytes, &mut demand, now_ms) {
+                Room::Working => {}
+                room => return room == Room::Made,
+            }
+        }
     }
 
     fn hold(&mut self, key: &[u8]) {

@@ -553,13 +553,22 @@ from one small type so that it could be exchanged.
 **Memory limit.** A shard accepts a write only if its free memory covers the pairs it was
 sent, on top of what it has set aside for writes accepted earlier, and sets that much
 aside until the part has run; other writes on the shard are refused meanwhile if they
-would use it. If a shard cannot, it refuses with `-OOM`, the coordinator withdraws the
+would use it. With a [policy that evicts](#eviction) the shard first evicts other keys until
+that much is free, for the command and for the other writes alike, and refuses only if it may
+not evict enough. If a shard cannot, it refuses with `-OOM`, the coordinator withdraws the
 command everywhere, and nothing is stored. A part that runs therefore cannot fail, which
 is why the client can be answered at the decision point. What is free has to be known
 without trying, so it is the lower bound a replicated shard uses as well (see
 [Replication: memory](replication.md#memory)): a command across shards is refused up to
 two segments (2 MiB) and 1/256 of the live bytes before a shard is full, where a command
 on one shard is still stored.
+
+**Eviction.** From the moment a shard accepts a part until the part has run or is
+withdrawn, the store evicts none of the keys it names, read or written. So a key that an
+`MSETNX` has found missing or an `EXISTS` has counted is still so when the command takes
+effect, and no pair goes to make room for a later pair of the same command. Before that, keys
+are evicted as at any other time: a reservation that waits for its turn protects nothing, and
+what an `MSET` replaces may be evicted to make its room.
 
 **Copies of hot keys.** An `MGET` or `EXISTS` across shards reads on the shards that own
 the keys, never from a thread's copies. A shard that is about to accept a write to a key
@@ -1197,11 +1206,11 @@ are held, and nothing while none is. Held are:
   more than the values they replace, the shard's part is answered with `-OOM` before anything
   is written or evicted for it;
 - the key of the write that needs the room, so that `INCR`, `SET ... KEEPTTL` and `EXPIRE`
-  do not evict what they are about to change.
-
-A command that needs room on several shards at once can use the same table
-(`Engine::hold`, `unhold`) for its keys, and `Engine::evict_until_free` to have the room
-before it says that it does. Nothing uses the second today.
+  do not evict what they are about to change;
+- the keys that a command across shards names, from when the shard has accepted its part until
+  the part has run ([Atomic across shards](#atomic-across-shards)). The room for its pairs is
+  made before the shard accepts (`Engine::evict_until_free`): as many bytes as the pairs
+  need on top of what is set aside already, and no more.
 
 **Collections are not evicted.** A large [hash](#data-types) is many entries of the log, and
 one of them must not go without the others, so a walk copies every entry of a collection,
