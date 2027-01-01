@@ -1470,6 +1470,45 @@ as the cleaning of one or more segments (about 1 MiB copied at most per segment)
 writes are what keeps a burst of overwrites from being refused while most of the log is
 garbage.
 
+**Loading above the limit.** A full shard has to start with its own snapshot, and what fitted
+under the limit does not always fit under it when it is written again. Two things are
+different. The cleaner fills the segment that is kept for it, so that more can be live than
+writes alone could have stored. And a snapshot has the items in another order, which leaves
+other ends of segments unused: items of 4000 and of 96 bytes that were written in turn fill
+every segment to the last byte, and in the order of the index they do not. So while a snapshot
+is loaded there are two rules instead of the limit:
+
+1. The live bytes, with the items too large for the log, may be as many as the share. A shard
+   within its limit never has more, since what is live is part of what is taken. So whatever a
+   shard with this limit has held is accepted, with every policy and in any order, and nothing
+   is evicted for it. What is larger is refused (or strings go for it, with a policy).
+2. What the log takes may be more than the share by one segment and 1/255 of the share. This
+   refuses nothing that the first rule accepts. While a snapshot is loaded nothing dies. A
+   segment is closed when the next item does not fit, and that item has 4096 bytes at most, so
+   the segment has at most 4095 bytes unused: full segments take at most 1/255 more than the
+   live bytes in them (4095 / (1,048,576 − 4095)). An item too large for the log takes its
+   size. What is left is the one segment that is being filled.
+
+So a share of up to 255 MiB is exceeded by less than two segments, and a larger one by less than
+one more for every 255 MiB. A number that is the same for every share would not do: with enough
+segments their unused ends add up to more than any such number.
+
+A shard above its limit is a full one. When its head is full it can open no other, and no
+large item finds room, so writes are refused or evict, and reads, deletes and writes in place
+go on. The
+segment kept for the cleaner is in use, so the cleaner may open one beyond the limit to copy
+to, one at a time, until the shard is back; that is the one segment that can come on top of the
+bound above. If no segment has 4096 dead bytes, the cleaner has nothing to do and the thread
+sleeps, above the limit, until something is deleted or expires. With a policy nothing is
+evicted for the limit alone: that begins when something is written or removed, so a restart by
+itself costs no key. Writes cannot break the first rule either, which is checked for every
+append until the shard is back under its limit. So the next snapshot of such a shard loads as
+well.
+
+Shards of a node with `--peers` do not need this. They load their snapshots with the writes
+that execute the log, which go beyond the limit if they have to
+([Replication](#replication)), because every copy has to hold what the log says.
+
 **Prior art.** The log follows three papers, each for a different part:
 
 - Rumble, Kejriwal and Ousterhout, *Log-structured Memory for DRAM-based Storage*
@@ -2015,8 +2054,9 @@ collection ("a record has unknown flags"), and reads every file without one.
 The key record of a split collection holds no elements but how many there are, how many parts
 they come in, and the key of the hash that says which chunk a field is in. Each part begins
 with the number of its chunk, and a chunk without elements has a part as well. So the loader
-writes every chunk once, as it was: loading takes no more room than the collection took, and
-what fitted under a limit fits under it again. Hashing the fields anew instead would change
+writes every chunk once, as it was: loading stores no more bytes than the collection had, and
+what fitted under a limit is loaded under it again
+([Loading above the limit](#log-and-cleaner)). Hashing the fields anew instead would change
 nearly every chunk with every part, for which there would have to be room twice.
 
 The file decides about the layout then, so the loader takes nothing in it on trust. A chunk is

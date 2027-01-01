@@ -94,6 +94,12 @@ beyond the limit. `crates/shardcoredb/tests/memory_limit.rs` runs the last three
 real node as well, across restarts. `REPLICATED=1 docker/dev/redis-diff.sh` compares the
 replies of a single replicated node with those of Redis.
 
+`crates/storage/src/collection/restart_tests.rs` fills shards of several sizes with strings,
+hashes and sets of several lengths until they refuse writes or evict, loads the snapshot of
+each under the same limit, with every policy, and goes on with the shard that was loaded. It
+also loads as many bytes as the limit in the order that wastes the most, and holds the log to
+the [bound](architecture.md#log-and-cleaner) on what it may take for that.
+
 `crates/shardcoredb/tests/replicated_cluster.rs` starts three server processes on one host
 as one cluster: what was written on the leader is there on the node that leads after the
 leader is killed, a node that was down catches up from the logs of the others (shown by

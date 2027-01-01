@@ -97,6 +97,15 @@ equal share, rounded down to whole megabytes, and at least 4 MiB per thread is r
   room before any of them stores a pair. Such a command is answered with `-OOM` when one
   of its shards has less than about 2 MiB left. With a policy that evicts, each shard makes
   the room first; see [Eviction](#eviction).
+- **A restart.** A server starts with the snapshot it has saved if `--max-memory` and
+  `--threads` are the same, and no key is evicted for that. The same keys can take more
+  memory when they are loaded than they did before, so a shard may be above its share
+  afterwards: by less than 2 MiB (two segments of its log) if the share is not more than
+  255 MiB, and by less than one more for every further 255 MiB of it
+  ([why](architecture.md#log-and-cleaner)). Until enough has been deleted it behaves like a
+  full one, and the cleaner can take one segment more while it makes room. A snapshot with
+  more in it than the share is refused; with a higher `--max-memory`, or fewer threads, it
+  loads.
 - **Shares are per shard.** Keys are spread over the shards by hash, so the shares fill
   evenly when there are many keys; a single shard can still be full, and refuse writes to
   its keys, while others have room.
@@ -150,9 +159,11 @@ shardcoredb --threads 4 --max-memory 1073741824 --max-memory-policy allkeys-cloc
 - **Every shard evicts for itself**, when its own share is full. If values differ much in
   size, or [hash tags](commands.md#hash-tags) put many keys on one shard, a shard evicts while
   others have room.
-- **Snapshots.** A snapshot that does not fit into the limit is loaded as far as it fits, and
-  a line on standard error says how many keys were evicted. With `noeviction` the server does
-  not start with it.
+- **Snapshots.** A server that starts again with its own snapshot and the same limit has all
+  keys. If loading has taken a little more than the limit, keys are evicted for that once
+  something is written or removed, and not before. A snapshot that does not fit into the
+  limit is loaded as far as it fits, and a line on standard error says how many keys were
+  evicted. With `noeviction` the server does not start with it.
 - **Not with `--peers`.** The nodes of a cluster have to hold the same keys, and what is
   evicted depends on the reads a node has seen. A policy that evicts is refused at startup.
 
