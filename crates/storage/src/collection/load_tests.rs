@@ -47,7 +47,12 @@ fn write<T>(
 
 /// Adds entry `i` to the collection `key` holds, which is of this kind.
 fn add(engine: &mut Engine, kind: Kind, key: &[u8], i: usize) -> bool {
-    let (field, value) = (format!("field{i:08}"), format!("value-{i:08}"));
+    add_wide(engine, kind, key, i, 8)
+}
+
+/// The same with a field whose number has `width` digits.
+fn add_wide(engine: &mut Engine, kind: Kind, key: &[u8], i: usize, width: usize) -> bool {
+    let (field, value) = (format!("field{i:0width$}"), format!("value-{i:08}"));
     let stored = write(engine, |engine| match kind {
         Kind::Hash => engine.hash_set(key, &[(field.as_bytes(), value.as_bytes())], false, 0),
         Kind::Set => engine.set_add(key, &[field.as_bytes()], 0),
@@ -57,6 +62,11 @@ fn add(engine: &mut Engine, kind: Kind, key: &[u8], i: usize) -> bool {
     }
     stored.0
 }
+
+/// How many digits make a field as long as it is best for a test that fills
+/// memory: under Miri few long ones do that, as what a test costs there is
+/// their number.
+const WIDTH: usize = if cfg!(miri) { 90 } else { 8 };
 
 const KINDS: [Kind; 2] = [Kind::Hash, Kind::Set];
 
@@ -68,14 +78,21 @@ fn a_snapshot_loads_under_the_limit_it_was_taken_under() {
     // Of the limit in percent: the strings, and all; 100 is until nothing
     // more goes in.
     let mixes = [(0, 60), (0, 100), (20, 75), (50, 90)];
-    let segments = if cfg!(miri) { 8 } else { 40 };
+    let segments = if cfg!(miri) { 5 } else { 40 };
     let tiny = Config {
         max_segments: segments,
         ..TINY
     };
     let limit = segments * TINY.segment_size;
+    let (mixes, policies) = match cfg!(miri) {
+        true => (&mixes[2..3], &[EvictionPolicy::AllKeysClock][..]),
+        false => (
+            &mixes[..],
+            &[EvictionPolicy::NoEviction, EvictionPolicy::AllKeysClock][..],
+        ),
+    };
     for kind in KINDS {
-        for (strings, share) in mixes.into_iter().take(if cfg!(miri) { 2 } else { 4 }) {
+        for &(strings, share) in mixes {
             let context = format!("{kind:?}, {strings} and {share} percent");
             let mut source = engine(tiny, SMALL);
             let mut keys = 0u32;
@@ -88,14 +105,14 @@ fn a_snapshot_loads_under_the_limit_it_was_taken_under() {
             }
             let mut i = 0;
             while source.log_stats().live_bytes < limit * share / 100 {
-                if !add(&mut source, kind, b"h", i) {
+                if !add_wide(&mut source, kind, b"h", i, WIDTH) {
                     break;
                 }
                 i += 1;
             }
             assert!(source.split_hash_id(b"h", 0).is_some(), "{context}");
             let stream = taken(&mut source);
-            for policy in [EvictionPolicy::NoEviction, EvictionPolicy::AllKeysClock] {
+            for &policy in policies {
                 let mut loaded = engine(tiny, SMALL);
                 loaded.set_eviction(policy);
                 load(&mut loaded, &stream).unwrap_or_else(|error| {
@@ -338,8 +355,9 @@ fn what_a_file_says_about_a_small_collection_is_checked() {
 /// fields that the hash would get more chunks for them.
 #[test]
 fn a_refused_write_takes_no_memory() {
+    let (segments, count) = if cfg!(miri) { (5, 300) } else { (12, 8_000) };
     let tiny = Config {
-        max_segments: 12,
+        max_segments: segments,
         ..TINY
     };
     for kind in KINDS {
@@ -359,7 +377,7 @@ fn a_refused_write_takes_no_memory() {
             )
         };
         let before = held(&engine);
-        let fields: Vec<String> = (0..8_000).map(|i| format!("more{i}")).collect();
+        let fields: Vec<String> = (0..count).map(|i| format!("more{i:0WIDTH$}")).collect();
         let pairs: Vec<(&[u8], &[u8])> = (fields.iter())
             .map(|field| (field.as_bytes(), &b"v"[..]))
             .collect();
@@ -383,8 +401,8 @@ fn a_large_write_is_not_tried_for_every_segment() {
         ..TINY
     };
     let mut engine = engine(tiny, SMALL);
-    let count = tiny.max_segments * TINY.segment_size * 6 / 10 / 22;
-    let fields: Vec<String> = (0..count).map(|i| format!("{i:08}a")).collect();
+    let count = tiny.max_segments * TINY.segment_size * 6 / 10 / (14 + WIDTH);
+    let fields: Vec<String> = (0..count).map(|i| format!("{i:0WIDTH$}a")).collect();
     let pairs: Vec<(&[u8], &[u8])> = (fields.iter())
         .map(|field| (field.as_bytes(), &b"0123456"[..]))
         .collect();
