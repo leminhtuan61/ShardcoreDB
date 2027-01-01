@@ -62,6 +62,10 @@ impl Tag {
     pub(crate) const HASH: Self = Self(1 << 4);
     /// A split hash.
     pub(crate) const SPLIT_HASH: Self = Self(1 << 4 | 1 << 3);
+    /// A packed list.
+    pub(crate) const LIST: Self = Self(2 << 4);
+    /// A split list.
+    pub(crate) const SPLIT_LIST: Self = Self(2 << 4 | 1 << 3);
     /// A packed set.
     pub(crate) const SET: Self = Self(3 << 4);
     /// A split set.

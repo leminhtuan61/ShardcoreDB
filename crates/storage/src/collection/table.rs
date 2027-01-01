@@ -7,14 +7,17 @@
 //!
 //! The chunk of a field follows from a hash of the field and the number of
 //! chunks (linear hashing), so the chunk table is all the directory there
-//! is, and it grows by one entry at a time.
+//! is, and it grows by one entry at a time. The chunks of a list are in a
+//! [`Sequence`] instead, in their order.
 
 use std::collections::BTreeMap;
 
-use super::Kind;
 use super::field_key::FieldKey;
+use super::sequence::Sequence;
+use super::{End, Kind, element};
 use crate::engine::Snapshot;
 use crate::log::{ALLOC_OVERHEAD, ItemRef};
+use crate::snapshot::encode_part;
 
 /// The sizes that decide about the form of a collection.
 #[derive(Clone, Copy, Debug)]
@@ -92,9 +95,10 @@ pub(crate) struct Totals {
     pub(crate) entries: usize,
     /// Sum of [`Limits::weight`] of their encoded sizes.
     pub(crate) load: usize,
-    /// Lengths of all fields or members, as the client sees them.
+    /// Lengths of all fields, members or elements of a list, as the client
+    /// sees them.
     pub(crate) field_bytes: usize,
-    /// Lengths of all values, as the client sees them. 0 in a set.
+    /// Lengths of all values of a hash, as the client sees them.
     pub(crate) value_bytes: usize,
 }
 
@@ -220,15 +224,20 @@ impl ChunkTable {
 /// The chunks of a collection that is being loaded, as far as they have come:
 /// in any order, and no more is held than that.
 struct Incoming {
-    chunks: BTreeMap<usize, ItemRef>,
+    /// By number, each with how many entries it has.
+    chunks: BTreeMap<usize, (ItemRef, usize)>,
     /// How many there will be, and how many entries in all.
     expected: usize,
     entries: u64,
 }
 
-/// The chunks of a collection, by number.
+/// The chunks of a collection.
 enum Chunks {
-    Table(ChunkTable),
+    /// Of a hash or a set: the number of a chunk is its place.
+    Hashed(ChunkTable),
+    /// Of a list.
+    Listed(Sequence),
+    /// Of any, which is being loaded.
     Incoming(Incoming),
 }
 
@@ -259,15 +268,20 @@ impl Collection {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         match &self.chunks {
-            Chunks::Table(table) => table.len,
+            Chunks::Hashed(table) => table.len,
+            Chunks::Listed(sequence) => sequence.len(),
             Chunks::Incoming(incoming) => incoming.chunks.len(),
         }
     }
 
-    /// The highest number of a chunk.
+    /// The number of the last chunk.
     pub(crate) fn last(&self) -> Option<usize> {
         match &self.chunks {
-            Chunks::Table(table) => table.len.checked_sub(1),
+            Chunks::Hashed(table) => table.len.checked_sub(1),
+            Chunks::Listed(sequence) => {
+                let last = sequence.len().checked_sub(1)?;
+                Some(sequence.number(last))
+            }
             Chunks::Incoming(incoming) => incoming.chunks.keys().next_back().copied(),
         }
     }
@@ -276,8 +290,19 @@ impl Collection {
     /// got them all.
     pub(super) fn expected_chunks(&self) -> Option<usize> {
         match &self.chunks {
-            Chunks::Table(_) => None,
+            Chunks::Hashed(_) | Chunks::Listed(_) => None,
             Chunks::Incoming(incoming) => Some(incoming.expected),
+        }
+    }
+
+    /// The number of the chunk at `at`, which is below [`len`](Self::len):
+    /// the number in its key.
+    #[inline]
+    pub(super) fn number(&self, at: usize) -> usize {
+        match &self.chunks {
+            Chunks::Hashed(_) => at,
+            Chunks::Listed(sequence) => sequence.number(at),
+            Chunks::Incoming(_) => unreachable!("the collection is being loaded"),
         }
     }
 
@@ -287,8 +312,9 @@ impl Collection {
     #[inline]
     pub(crate) fn chunk(&self, number: usize) -> Option<ItemRef> {
         let item = match &self.chunks {
-            Chunks::Table(table) => (number < table.len).then(|| table.get(number)),
-            Chunks::Incoming(incoming) => incoming.chunks.get(&number).copied(),
+            Chunks::Hashed(table) => (number < table.len).then(|| table.get(number)),
+            Chunks::Listed(sequence) => sequence.item(number),
+            Chunks::Incoming(incoming) => incoming.chunks.get(&number).map(|&(item, _)| item),
         };
         item.filter(|&item| item != RELEASED)
     }
@@ -296,11 +322,63 @@ impl Collection {
     /// Points at another item for a chunk there is.
     fn set_chunk(&mut self, number: usize, item: ItemRef) {
         match &mut self.chunks {
-            Chunks::Table(table) => *table.slot(number) = item,
+            Chunks::Hashed(table) => *table.slot(number) = item,
+            Chunks::Listed(sequence) => sequence.set_item(number, item),
             Chunks::Incoming(incoming) => {
-                incoming.chunks.insert(number, item);
+                let chunk = incoming.chunks.get_mut(&number);
+                chunk.expect("no chunk has this number").0 = item;
             }
         }
+    }
+
+    /// The chunks of a list.
+    pub(super) fn sequence(&self) -> &Sequence {
+        match &self.chunks {
+            Chunks::Listed(sequence) => sequence,
+            _ => unreachable!("the collection is not a list"),
+        }
+    }
+
+    pub(super) fn sequence_mut(&mut self) -> &mut Sequence {
+        match &mut self.chunks {
+            Chunks::Listed(sequence) => sequence,
+            _ => unreachable!("the collection is not a list"),
+        }
+    }
+
+    /// The record of the key is written to snapshot `epoch`, which from
+    /// then on needs the chunks.
+    pub(crate) fn record(&mut self, epoch: u16) {
+        self.recorded = epoch;
+        if let Chunks::Listed(sequence) = &mut self.chunks {
+            sequence.record();
+        }
+    }
+
+    /// The number of the chunk that the walk of a snapshot comes to after
+    /// `walked` others, `None` after the last. There may be no such chunk
+    /// any more: then it has been written to the snapshot before it went.
+    pub(crate) fn walk(&self, walked: usize) -> Option<usize> {
+        match &self.chunks {
+            // The last chunk goes into another one, which is written first.
+            Chunks::Hashed(table) => (walked < table.len).then_some(walked),
+            // The ends move while the walk is on its way.
+            Chunks::Listed(sequence) => {
+                (walked < sequence.recorded_len()).then(|| sequence.recorded_number(walked))
+            }
+            Chunks::Incoming(_) => unreachable!("the collection is being loaded"),
+        }
+    }
+
+    /// Writes chunk `number`, whose item has the value `value`, to a
+    /// snapshot as a part of `key`.
+    pub(crate) fn encode_chunk(&self, out: &mut Vec<u8>, key: &[u8], number: usize, value: &[u8]) {
+        let part = match &self.chunks {
+            Chunks::Listed(sequence) => sequence.part_of(number),
+            _ => number,
+        };
+        let elements = element::in_chunk(value, self.kind);
+        encode_part(out, self.kind, key, part, elements);
     }
 
     /// The key is gone.
@@ -311,10 +389,11 @@ impl Collection {
 
     fn memory_bytes(&self) -> usize {
         let chunks = match &self.chunks {
-            Chunks::Table(table) => table.memory_bytes(),
+            Chunks::Hashed(table) => table.memory_bytes(),
+            Chunks::Listed(sequence) => sequence.memory_bytes(),
             // The nodes of the tree are at least half full, or nearly so.
             Chunks::Incoming(incoming) => {
-                2 * incoming.chunks.len() * size_of::<(usize, ItemRef)>() + ALLOC_OVERHEAD
+                2 * incoming.chunks.len() * size_of::<(usize, (ItemRef, usize))>() + ALLOC_OVERHEAD
             }
         };
         size_of::<Self>() + ALLOC_OVERHEAD + chunks
@@ -323,7 +402,7 @@ impl Collection {
 
 /// Stands in the chunk table for a chunk that has been released before the
 /// table is: no item of the log has this reference.
-const RELEASED: ItemRef = ItemRef::from_raw((1 << ItemRef::BITS) - 1);
+pub(super) const RELEASED: ItemRef = ItemRef::from_raw((1 << ItemRef::BITS) - 1);
 
 /// Whose chunk an entry of the log is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -400,7 +479,7 @@ impl Collections {
     pub(super) fn draw_key(&self) -> FieldKey {
         #[cfg(test)]
         if self.test_hash.is_some() {
-            return FieldKey::ZERO;
+            return FieldKey::NONE;
         }
         FieldKey::random()
     }
@@ -436,7 +515,10 @@ impl Collections {
             recorded: 0,
             dying: false,
             key: None,
-            chunks: Chunks::Table(ChunkTable::default()),
+            chunks: match kind {
+                Kind::Hash | Kind::Set => Chunks::Hashed(ChunkTable::default()),
+                Kind::List => Chunks::Listed(Sequence::default()),
+            },
         });
         self.record_bytes += collection.memory_bytes();
         match self.vacant.pop() {
@@ -500,12 +582,12 @@ impl Collections {
         result
     }
 
-    /// Adds chunk number `len` of a collection, an item of `size` bytes.
+    /// Adds chunk number `len` of a hash or a set, an item of `size` bytes.
     pub(crate) fn push_chunk(&mut self, id: u32, item: ItemRef, size: usize) {
         self.resize(id, |collection| {
             match &mut collection.chunks {
-                Chunks::Table(table) => table.push(item),
-                Chunks::Incoming(_) => unreachable!("the collection is being loaded"),
+                Chunks::Hashed(table) => table.push(item),
+                _ => unreachable!("the collection is a list or is being loaded"),
             }
             collection.stored += size;
         });
@@ -513,12 +595,25 @@ impl Collections {
 
     /// Takes the last chunk, of `size` bytes, off a collection.
     pub(crate) fn pop_chunk(&mut self, id: u32, size: usize) {
+        self.pop_chunk_at(id, End::Back, size);
+    }
+
+    /// Takes the chunk at an end, of `size` bytes, off a collection: of a
+    /// list with the elements counted for it, of any other the last.
+    pub(super) fn pop_chunk_at(&mut self, id: u32, end: End, size: usize) {
         self.resize(id, |collection| {
-            let chunk = match &mut collection.chunks {
-                Chunks::Table(table) => table.pop(),
-                Chunks::Incoming(incoming) => incoming.chunks.pop_last().map(|(_, item)| item),
-            };
-            chunk.expect("the collection has a chunk");
+            match &mut collection.chunks {
+                Chunks::Hashed(table) => {
+                    debug_assert_eq!(end, End::Back);
+                    table.pop().expect("the collection has a chunk");
+                }
+                Chunks::Listed(sequence) => sequence.pop(end),
+                Chunks::Incoming(incoming) => {
+                    debug_assert_eq!(end, End::Back);
+                    let chunk = incoming.chunks.pop_last();
+                    chunk.expect("the collection has a chunk");
+                }
+            }
             collection.stored -= size;
         });
     }
@@ -552,17 +647,25 @@ impl Collections {
             let Chunks::Incoming(incoming) = &mut collection.chunks else {
                 unreachable!("the collection is not being loaded");
             };
-            incoming.chunks.insert(number, item);
+            incoming.chunks.insert(number, (item, totals.entries));
             debug_assert!(number < incoming.expected);
             if incoming.chunks.len() < incoming.expected {
                 return true;
             }
             let complete = collection.totals.entries as u64 == incoming.entries;
-            let mut table = ChunkTable::default();
-            for &item in incoming.chunks.values() {
-                table.push(item);
-            }
-            collection.chunks = Chunks::Table(table);
+            let chunks = incoming.chunks.values();
+            collection.chunks = match collection.kind {
+                Kind::Hash | Kind::Set => {
+                    let mut table = ChunkTable::default();
+                    chunks.for_each(|&(item, _)| table.push(item));
+                    Chunks::Hashed(table)
+                }
+                Kind::List => {
+                    let mut sequence = Sequence::default();
+                    chunks.for_each(|&(item, count)| sequence.push(End::Back, item, count));
+                    Chunks::Listed(sequence)
+                }
+            };
             complete
         })
     }
@@ -571,6 +674,22 @@ impl Collections {
     pub(super) fn any_incomplete(&self) -> bool {
         let mut collections = self.slots.iter().flatten();
         collections.any(|collection| !collection.dying && collection.expected_chunks().is_some())
+    }
+
+    /// Adds a chunk of `count` elements, an item of `size` bytes, at an end
+    /// of a list.
+    pub(super) fn push_chunk_at(
+        &mut self,
+        id: u32,
+        end: End,
+        item: ItemRef,
+        size: usize,
+        count: usize,
+    ) {
+        self.resize(id, |collection| {
+            collection.sequence_mut().push(end, item, count);
+            collection.stored += size;
+        });
     }
 
     /// Points at another item for a chunk: a copy of the same size.
@@ -675,7 +794,10 @@ impl Collections {
     /// The items of all chunks that are not released.
     pub(crate) fn chunk_items(&self) -> impl Iterator<Item = ItemRef> + '_ {
         self.slots.iter().flatten().flat_map(|collection| {
-            let numbers = 0..collection.last().map_or(0, |last| last + 1);
+            let numbers: Box<dyn Iterator<Item = usize>> = match &collection.chunks {
+                Chunks::Incoming(incoming) => Box::new(incoming.chunks.keys().copied()),
+                _ => Box::new((0..collection.len()).map(|at| collection.number(at))),
+            };
             numbers.filter_map(|number| collection.chunk(number))
         })
     }

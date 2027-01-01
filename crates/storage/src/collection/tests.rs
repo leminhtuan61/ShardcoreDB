@@ -1,8 +1,8 @@
 //! Tests of collections in the engine.
 //!
 //! The model tests run random operations on an [`Engine`] and on the
-//! [`HashMapStore`] model, whose hashes and sets are those of the standard
-//! library: strings, hashes and sets share the keys, collections grow over
+//! [`HashMapStore`] model, whose collections are those of the standard
+//! library: strings, hashes, sets and lists share the keys, collections grow over
 //! the limits of both forms and shrink back, and steps of the cleaner and of the sweep and
 //! snapshots at random moments come in between. Whatever the engine answers
 //! must be what the model answers, a snapshot must load as what the model
@@ -32,6 +32,7 @@ pub(crate) enum Held {
     String(Vec<u8>),
     Hash(BTreeMap<Vec<u8>, Vec<u8>>),
     Set(BTreeSet<Vec<u8>>),
+    List(Vec<Vec<u8>>),
 }
 
 pub(super) const TINY: Config = Config {
@@ -83,7 +84,9 @@ impl Engine {
                     count == 1 || (count <= limits.packed_entries && used <= limits.packed_bytes),
                     "a packed collection of {count} entries and {used} bytes"
                 );
-                check_distinct(item.value(), kind);
+                if kind != Kind::List {
+                    check_distinct(item.value(), kind);
+                }
                 continue;
             }
             let id = split_id(&item);
@@ -92,6 +95,10 @@ impl Engine {
             assert!(!collection.is_dying());
             assert_eq!(collection.kind, kind);
             assert_eq!(collection.key_hash, crate::engine::hash_key(item.key()));
+            if kind == Kind::List {
+                self.check_list(id);
+                continue;
+            }
             assert!(collection.len() >= 2);
             let mut totals = super::table::Totals::default();
             let mut stored = 0;
@@ -121,8 +128,30 @@ impl Engine {
         }
     }
 
+    fn check_list(&self, id: u32) {
+        let list = self.collections.get(id);
+        let mut totals = super::table::Totals::default();
+        let mut stored = 0;
+        for at in 0..list.len() {
+            let number = list.number(at);
+            let chunk = list.chunk(number).expect("a chunk is missing");
+            let chunk = Item::parse(self.log.bytes(chunk));
+            assert_eq!(chunk.tag(), Tag::CHUNK);
+            assert_eq!(parse_chunk_key(chunk.key()), (id, number));
+            stored += chunk.size();
+            let elements = element::in_chunk(chunk.value(), Kind::List);
+            let chunk = super::hash::totals_of(&self.collections, elements, Kind::List);
+            assert!(chunk.entries > 0, "an empty chunk");
+            assert_eq!(chunk.entries, list.sequence().count(at));
+            totals += chunk;
+        }
+        assert_eq!(totals, list.totals);
+        assert_eq!(totals.entries, list.sequence().elements());
+        assert_eq!(stored, list.stored);
+    }
+
     /// The number of chunks of the hash `key` holds; 1 if it is packed.
-    fn chunks(&mut self, key: &[u8]) -> usize {
+    pub(super) fn chunks(&mut self, key: &[u8]) -> usize {
         match self.split_hash_id(key, 0) {
             Some(id) => self.collections.get(id).len(),
             None => 1,
@@ -146,7 +175,7 @@ fn check_distinct(elements: &[u8], kind: Kind) {
     }
 }
 
-fn text(element: Element<'_>) -> Vec<u8> {
+pub(super) fn text(element: Element<'_>) -> Vec<u8> {
     element.bytes(&mut ElementBuffer::default()).to_vec()
 }
 
@@ -179,6 +208,46 @@ pub(super) fn members(
     Ok(members)
 }
 
+/// All elements of a list; an error if the key holds something else.
+pub(super) fn elements(
+    store: &mut impl ListStore,
+    key: &[u8],
+    now: u64,
+) -> Result<Vec<Vec<u8>>, WrongType> {
+    range(store, key, 0, usize::MAX, now)
+}
+
+pub(super) fn range(
+    store: &mut impl ListStore,
+    key: &[u8],
+    from: usize,
+    count: usize,
+    now: u64,
+) -> Result<Vec<Vec<u8>>, WrongType> {
+    let mut elements = Vec::new();
+    store.list_range(key, from, count, now, &mut |element| {
+        elements.push(text(element));
+        ControlFlow::Continue(())
+    })?;
+    Ok(elements)
+}
+
+/// Takes elements off a list and returns them.
+pub(super) fn pop(
+    store: &mut impl ListStore,
+    key: &[u8],
+    end: End,
+    count: usize,
+    now: u64,
+) -> Result<Vec<Vec<u8>>, WrongType> {
+    let mut elements = Vec::new();
+    let taken = store.list_pop(key, end, count, now, &mut |element| {
+        elements.push(text(element));
+    })?;
+    assert_eq!(taken, elements.len());
+    Ok(elements)
+}
+
 pub(super) fn get(
     store: &mut impl CollectionStore,
     key: &[u8],
@@ -198,7 +267,7 @@ fn hset(store: &mut impl CollectionStore, key: &[u8], field: &[u8], value: &[u8]
 }
 
 /// Checks that `store` holds exactly `expected` at `now`.
-fn assert_holds(store: &mut Engine, expected: &Contents, now: u64, context: &str) {
+pub(super) fn assert_holds(store: &mut Engine, expected: &Contents, now: u64, context: &str) {
     for (key, (value, deadline_ms)) in expected {
         match value {
             Held::String(value) => assert_eq!(
@@ -211,6 +280,13 @@ fn assert_holds(store: &mut Engine, expected: &Contents, now: u64, context: &str
             }
             Held::Set(expected) => {
                 assert_eq!(members(store, key, now).as_ref(), Ok(expected), "{context}");
+            }
+            Held::List(expected) => {
+                assert_eq!(
+                    elements(store, key, now).as_ref(),
+                    Ok(expected),
+                    "{context}"
+                );
             }
         }
         let expiry = deadline_ms.map_or(KeyExpiry::Never, KeyExpiry::At);
@@ -365,6 +441,8 @@ struct Seen {
     /// other way.
     split_sets: usize,
     sets_packed_again: usize,
+    split_lists: usize,
+    lists_packed_again: usize,
     refused: usize,
     max_chunks: usize,
 }
@@ -421,9 +499,11 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
         let number = rng.below(KEYS);
         let key = format!("key{number}").into_bytes();
         let key = &key[..];
-        // Every other key is mostly a set, and now and then either is
-        // taken for the other.
-        let on_set = number.is_multiple_of(2) != rng.one_in(40);
+        // Each key is mostly of one type, and now and then taken for
+        // another.
+        let kind = (number + u64::from(rng.one_in(40))) % 3;
+        let (on_set, on_list) = (kind == 1, kind == 2);
+        let end = [End::Front, End::Back][rng.below(2) as usize];
         if rng.one_in(40) {
             watching.toggle(&mut engine, &mut model, key, now);
         }
@@ -453,6 +533,40 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
             other => other,
         };
         match choice {
+            0 if on_list => {
+                let values: Vec<Vec<u8>> = (0..count).map(|_| value(&mut rng)).collect();
+                let values: Vec<&[u8]> = values.iter().map(|value| &value[..]).collect();
+                let answer = write(&mut engine, now, |engine| {
+                    engine.list_push(key, end, &values, now)
+                });
+                if answer == Err(StoreError::OutOfMemory.into()) {
+                    assert_ne!(config.max_segments, usize::MAX);
+                    seen.refused += 1;
+                    watching.wrote(key, false);
+                } else {
+                    assert_eq!(answer, model.list_push(key, end, &values, now), "{context}");
+                    if answer.is_ok() && !values.is_empty() {
+                        watching.wrote(key, true);
+                    }
+                }
+            }
+            1 if on_list => {
+                let popped = pop(&mut engine, key, end, count as usize, now);
+                let expected = pop(&mut model, key, end, count as usize, now);
+                assert_eq!(popped, expected, "{context}");
+                if popped.is_ok_and(|popped| !popped.is_empty()) {
+                    watching.wrote(key, true);
+                }
+            }
+            12 if on_list => {
+                let size = engine.list_size(key, now);
+                assert_eq!(size, model.list_size(key, now), "{context}");
+                let elements = size.map_or(0, |size| size.elements);
+                let from = rng.below(elements as u64 + 2) as usize;
+                let found = range(&mut engine, key, from, count as usize, now);
+                let expected = range(&mut model, key, from, count as usize, now);
+                assert_eq!(found, expected, "{context}");
+            }
             0 if on_set => {
                 let names: Vec<Vec<u8>> = (0..count)
                     .map(|_| match rng.one_in(60) {
@@ -627,8 +741,10 @@ fn run(seed: u64, config: Config, limits: Limits, fields: u64, ops: usize, seen:
         let packed_again = split && chunks.is_none();
         seen.packed_again += usize::from(packed_again && key_type == Some(KeyType::Hash));
         seen.sets_packed_again += usize::from(packed_again && key_type == Some(KeyType::Set));
-        seen.split_sets +=
-            usize::from(!split && chunks.is_some() && key_type == Some(KeyType::Set));
+        seen.lists_packed_again += usize::from(packed_again && key_type == Some(KeyType::List));
+        let new = !split && chunks.is_some();
+        seen.split_sets += usize::from(new && key_type == Some(KeyType::Set));
+        seen.split_lists += usize::from(new && key_type == Some(KeyType::List));
         if step % 29 == 0 {
             engine.check_invariants();
             assert_holds(&mut engine, &model.contents(now), now, &context);
@@ -675,7 +791,7 @@ fn config_of(config: Config) -> Config {
 
 /// Runs a write as the server does: again after the cleaner has made room,
 /// until it finds none.
-fn write<T>(
+pub(super) fn write<T>(
     engine: &mut Engine,
     now: u64,
     mut write: impl FnMut(&mut Engine) -> Result<T, CollectionError>,
@@ -1172,9 +1288,19 @@ fn a_refused_write_changes_nothing() {
 /// however full the log is, and take no more than that.
 #[test]
 fn writes_whose_need_is_free_are_stored() {
-    /// One key in four, named `key:0` to `key:3`.
+    /// One key in four each, named `key:0` to `key:3`.
     fn is_set(key: &[u8]) -> bool {
         key.ends_with(b"1")
+    }
+    fn is_list(key: &[u8]) -> bool {
+        key.ends_with(b"2")
+    }
+    /// The end of the list that a write with these values is for.
+    fn end_of(values: &[&[u8]]) -> End {
+        match values[0].len() % 2 {
+            0 => End::Front,
+            _ => End::Back,
+        }
     }
     let (mut accepted, mut refused, mut grown, mut tight) = (0, 0, 0, 0);
     let seeds = if cfg!(miri) { 2 } else { 24 * more_runs() };
@@ -1215,7 +1341,10 @@ fn writes_whose_need_is_free_are_stored() {
                     .collect();
                 let borrowed: Vec<(&[u8], &[u8])> =
                     pairs.iter().map(|(f, v)| (&f[..], &v[..])).collect();
-                let own = if is_set(&key) {
+                let values: Vec<&[u8]> = borrowed.iter().map(|(_, value)| *value).collect();
+                let own = if is_list(&key) {
+                    engine.list_push_need(&key, end_of(&values), &values, 0)
+                } else if is_set(&key) {
                     let members: Vec<&[u8]> = borrowed.iter().map(|(field, _)| *field).collect();
                     engine.set_add_need(&key, &members, 0)
                 } else {
@@ -1235,13 +1364,16 @@ fn writes_whose_need_is_free_are_stored() {
                 let pairs: Vec<(&[u8], &[u8])> =
                     pairs.iter().map(|(f, v)| (&f[..], &v[..])).collect();
                 let members: Vec<&[u8]> = pairs.iter().map(|(field, _)| *field).collect();
-                let answer = write(&mut engine, 0, |engine| match is_set(key) {
-                    true => engine.set_add(key, &members, 0),
-                    false => engine.hash_set(key, &pairs, false, 0),
+                let values: Vec<&[u8]> = pairs.iter().map(|(_, value)| *value).collect();
+                let answer = write(&mut engine, 0, |engine| match key {
+                    key if is_list(key) => engine.list_push(key, end_of(&values), &values, 0),
+                    key if is_set(key) => engine.set_add(key, &members, 0),
+                    key => engine.hash_set(key, &pairs, false, 0),
                 });
-                let expected = match is_set(key) {
-                    true => model.set_add(key, &members, 0),
-                    false => model.hash_set(key, &pairs, false, 0),
+                let expected = match key {
+                    key if is_list(key) => model.list_push(key, end_of(&values), &values, 0),
+                    key if is_set(key) => model.set_add(key, &members, 0),
+                    key => model.hash_set(key, &pairs, false, 0),
                 };
                 assert_eq!(answer, expected, "{context}");
             }
@@ -1266,6 +1398,12 @@ fn writes_whose_need_is_free_are_stored() {
                 let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
                 if rng.one_in(8) {
                     assert_eq!(engine.del(&key, 0), model.del(&key, 0));
+                } else if is_list(&key) {
+                    let (end, count) = (end_of(&[&key[..names.len() % 2]]), names.len());
+                    assert_eq!(
+                        pop(&mut engine, &key, end, count, 0),
+                        pop(&mut model, &key, end, count, 0)
+                    );
                 } else if is_set(&key) {
                     assert_eq!(
                         engine.set_remove(&key, &names, 0),

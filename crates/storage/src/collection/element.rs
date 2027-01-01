@@ -3,7 +3,7 @@
 //! A packed collection and a chunk of a split one are the same thing: a
 //! sequence of *elements*, each a tag byte and its payload, one after the
 //! other. A hash is pairs of them, a field and its value; a set is its
-//! members. What belongs together is an *entry* ([`Kind`] says how many
+//! members, and a list what it says. What belongs together is an *entry* ([`Kind`] says how many
 //! elements that is).
 //!
 //! ```text
@@ -22,7 +22,8 @@
 //!
 //! The unused rest exists so that a collection can be made smaller without
 //! memory for a new item: the item keeps its size and what is left of the
-//! value is marked as unused.
+//! value is marked as unused. In a chunk of a list it is also room for more,
+//! and there can be such a part in front too ([`in_chunk`]).
 
 use super::Kind;
 
@@ -39,7 +40,7 @@ pub(super) const TAG_UNUSED: u8 = 0xFF;
 const MAX_DIGITS: usize = 20;
 
 /// One element of a collection: a field or a value of a hash, a member of a
-/// set.
+/// set, an element of a list.
 ///
 /// Every element is a byte string to the outside. One that is the decimal
 /// form of an integer is stored as the integer, and handed out as one, so
@@ -246,8 +247,9 @@ pub(super) fn is_canonical(encoded: &[u8]) -> bool {
 
 /// Where an entry of a collection is in a sequence of elements: the field of
 /// a hash starts at `start`, its value at `value`, and the entry ends at
-/// `end`. A member of a set is a field without a value: `value` is `end`,
-/// which it never is in a hash, as an empty value is encoded too.
+/// `end`. A member of a set or an element of a list is a field without a
+/// value: `value` is `end`, which it never is in a hash, as an empty value is
+/// encoded too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Entry {
     pub(super) start: usize,
@@ -262,7 +264,7 @@ impl Entry {
         let value = skip(elements, at)?;
         let end = match kind {
             Kind::Hash => skip(elements, value).expect("a field without a value"),
-            Kind::Set => value,
+            Kind::Set | Kind::List => value,
         };
         Some(Self {
             start: at,
@@ -271,19 +273,19 @@ impl Entry {
         })
     }
 
-    /// The encoded field, or member.
+    /// The encoded field, member, or element of a list.
     #[inline]
     pub(super) fn field<'a>(&self, elements: &'a [u8]) -> &'a [u8] {
         &elements[self.start..self.value]
     }
 
-    /// The encoded value. Empty in a set.
+    /// The encoded value. Empty but in a hash.
     #[inline]
     pub(super) fn value<'a>(&self, elements: &'a [u8]) -> &'a [u8] {
         &elements[self.value..self.end]
     }
 
-    /// The length of the value as the client sees it; 0 in a set.
+    /// The length of the value as the client sees it; 0 but in a hash.
     pub(super) fn value_len(&self, elements: &[u8]) -> usize {
         match self.value(elements) {
             [] => 0,
@@ -316,6 +318,22 @@ pub(crate) fn used(elements: &[u8]) -> &[u8] {
         end = next;
     }
     &elements[..end]
+}
+
+/// The elements in the value of a chunk. A chunk of a list can have an
+/// unused part before them as well, every byte of which is
+/// [`TAG_UNUSED`]: it has at least one element, so that this is no end.
+pub(super) fn in_chunk(value: &[u8], kind: Kind) -> &[u8] {
+    let start = match kind {
+        Kind::Hash | Kind::Set => 0,
+        Kind::List => unused_before(value),
+    };
+    used(&value[start..])
+}
+
+/// The length of the unused part before the elements of a chunk of a list.
+pub(super) fn unused_before(value: &[u8]) -> usize {
+    value.iter().take_while(|&&tag| tag == TAG_UNUSED).count()
 }
 
 /// Checks a sequence of elements that comes from outside: whole entries of
