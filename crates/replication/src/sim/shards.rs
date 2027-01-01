@@ -2819,6 +2819,11 @@ impl Node for ShardNode {
                 founders.clear();
             }
             let on_disk = stored.is_some();
+            if on_disk {
+                // It may still be one that a power loss takes, like a
+                // snapshot: the log must not get further than it.
+                out.sync(NOTHING, FOUNDING_FILE);
+            }
             let record = stored.map(|(record, _)| record).unwrap_or_else(|| {
                 let record = match founders.is_empty() {
                     true => Record::joining(),

@@ -162,6 +162,18 @@ fn node_of_line(line: &str) -> Option<&str> {
         .find(|word| word.starts_with('n') && word[1..].parse::<usize>().is_ok())
 }
 
+/// A node goes down before the file of its founding is synced, reads the
+/// file at its next start and goes on as founded. A power loss must not
+/// take the file then and leave the log that was written since: the node
+/// would be told of the founding a second time, with a group that has
+/// begun. In this run it did, until a start synced the file it had read.
+#[test]
+fn a_founding_that_a_start_has_read_outlasts_a_power_loss() {
+    let seed = 1264;
+    let (_, result) = run(seed, settings_of(DISK_ERRORS, seed));
+    result.unwrap();
+}
+
 /// A shard stops at the first error of its file, and its node ends and
 /// starts over from what the disk holds: the part of a record that a
 /// short write left is cut off like a torn tail, and nothing that was
