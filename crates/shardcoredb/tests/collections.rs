@@ -761,6 +761,8 @@ fn hashes_under_a_memory_limit() {
 #[test]
 fn a_hash_that_fills_a_shard_is_there_after_a_restart() {
     const LIMIT: usize = 8 << 20;
+    // A fifth of the limit, next to a hash of half of it.
+    const STRINGS: i64 = 15_000;
     if replicated() {
         return;
     }
@@ -803,29 +805,37 @@ fn a_hash_that_fills_a_shard_is_there_after_a_restart() {
                 assert_eq!(client.reply(), Reply::Integer(20));
             }
         }
-        let mut strings = 0;
-        while live(&mut client) < LIMIT / 10 * 7 {
-            for _ in 0..1_000 {
-                client.send(&[b"SET", format!("s:{strings}").as_bytes(), &[b's'; 100]]);
-                strings += 1;
+        // A number of them, and not until so much is live: a server that evicts
+        // does so ahead of need and by segments, of which there are only eight.
+        // Whether it takes all of these first depends on when it gets to clean;
+        // once it evicts, it may never hold as much again, whatever is written.
+        for from in (0..STRINGS).step_by(1_000) {
+            for i in from..from + 1_000 {
+                client.send(&[b"SET", format!("s:{i}").as_bytes(), &[b's'; 100]]);
             }
             for _ in 0..1_000 {
                 assert_eq!(client.reply(), Reply::Simple("OK".to_owned()));
             }
         }
-        let keys = client.say("DBSIZE");
-        assert!(
-            matches!(keys, Reply::Integer(keys) if keys > strings / 2),
-            "{keys:?} keys with {policy}"
-        );
+        if policy == "noeviction" {
+            assert!(live(&mut client) > LIMIT / 10 * 7);
+        }
         assert!(matches!(client.say("BGSAVE"), Reply::Simple(_)));
         client.wait_for_save();
+        // Not `DBSIZE`: a server that evicts goes on with that on its own.
+        let saved = client.info("persistence", "snapshot_last_keys");
+        let saved: i64 = saved.parse().unwrap();
+        match policy {
+            "noeviction" => assert_eq!(saved, 1 + STRINGS),
+            _ => assert!(saved > 1, "no string next to the hash"),
+        }
         drop((client, server));
 
         let server = Server::start(&args).expect("the server starts again");
         let mut client = Client::new(&server);
         assert_eq!(client.say("HLEN large"), Reply::Integer(fields), "{policy}");
-        assert_eq!(client.say("DBSIZE"), keys, "{policy}");
+        assert_eq!(client.say("DBSIZE"), Reply::Integer(saved), "{policy}");
+        assert_eq!(client.info("stats", "evicted_keys"), "0", "{policy}");
         let last = format!("HGET large field:{:08}", fields - 1);
         let value = Reply::Bulk(b"value of 16 byte".to_vec());
         assert_eq!(client.say(&last), value, "{policy}");
