@@ -1127,7 +1127,8 @@ were closed: segments filled at the head hold new keys, survivor segments hold w
 has kept. While the first are at least 30% of the segments held, the oldest of them is the
 victim, otherwise the oldest of the second. So what has been kept once stays for as long as
 no other key is used: keys that are only written do not push it out. A segment is only taken if an eighth of it is
-dead or may be evicted, or, when none has that much, 4096 bytes. Garbage comes before keys:
+dead or may be evicted, or, when none has that much, 4096 bytes (with `volatile-clock` also
+less, as long as the keys that may go are at least 2 MiB in all). Garbage comes before keys:
 while the dead bytes are over the threshold of the cleaner (a fifth of the log), segments
 are cleaned by benefit and cost as without a policy, and nothing is evicted. Below it a full
 shard evicts instead of cleaning segments for the last of their garbage.
@@ -1145,30 +1146,44 @@ compromise. Segcache ranks the items of several segments by a counter of several
 | | |
 |---|---|
 | Ahead, on the event loop | The cleaner step of an iteration (64 KiB of log) runs an evicting walk while the head could not open another segment. |
-| Ahead, on a write | In the same state a write first walks 8 times the size of its item, at least 256 bytes and at most 32 KiB. That paces the writers to the walk. |
+| Ahead, on a write | In the same state a write first walks 8 times the size of its item, at least 256 bytes and at most 32 KiB. That paces the writers to the walk. With `volatile-clock` it is twice what a walk has to look at on average to free as much as the item takes, and at most 1 MiB: with few keys that may go, every write pays its share instead of one write for thousands. |
 | On demand | A write that finds no room all the same finishes the segment being walked, or walks one, sparing the items that carry the mark, and then one more of which it keeps nothing that may go. |
 
 For an item the log stores, a write that finds no room therefore walks two segments at most
 under `allkeys-clock`, plus what is held (below), which is copied. A larger item takes as many
-segments, or large items, as it needs. The last step is the only one that evicts keys that
-carry the mark; `INFO` counts them as `evicted_used_keys`.
+segments, or large items, as it needs, and spares marked items in up to 17 of them. The last
+step is the only one that evicts keys that carry the mark; `INFO` counts them as
+`evicted_used_keys`.
 
-**`-OOM` with a policy.** A write is refused if nothing more may be evicted for it, or if
-its item could not fit even then; in the second case nothing is evicted for it. Replacing a
-value needs room for the old and the new one, as without a policy. The search always ends:
-everything is looked at once without sparing anything, held keys included, and then the
-write is refused.
+**`-OOM` with a policy.** Before anything is evicted for a write, the shard works out
+whether that can lead to room for it. What has to stay, which is the held keys and with
+`volatile-clock` those without a time to live, is copied into as few segments as it fills.
+Next to those a large item needs its own size, and a segment each for the head, for the
+cleaner and for the copies. If that is more than the share, the write is refused and nothing
+is evicted for it. So the largest value is 3 MiB smaller than the share; without a policy it is
+2 MiB, but the next write that needs a segment would evict such a value again. An item that the
+log stores is refused when everything that may go has gone; if that is less than 2 MiB, it can
+go and still not be enough.
+
+A write that replaces a large value does not need room for the old one, which may be evicted
+for it, unless it goes on from it (`KEEPTTL`, `XX`). If the limit has room but the allocator
+has no memory, the write is refused at once. And one write
+should not look at more than 256 MiB of the log beyond its own size: a large value for which
+that is not expected to be enough, going by the share of the shard that may go, is refused
+with nothing evicted. That only happens with `volatile-clock`.
 
 **`volatile-clock`** evicts only keys with a time to live, chosen the same way. Each segment
 counts the live bytes of such items (4 bytes per segment). What a walk gives back is what
-they take up in the segment, so with few of them a write can walk as many segments as it
-takes to add up to one, the whole log in the worst case, and copies nearly all it sees. If no
-key has a time to live, a full shard answers `-OOM` at once.
+they take up in the segment, and the rest of it is copied. If keys with a time to live are
+spread so thinly that no segment has 4096 bytes of them, and are less than 2 MiB in all, they
+are left alone and a full shard answers `-OOM`: the whole log would have to be copied for the
+room of a few thousand small keys. If no key has a time to live, it does so at once.
 
 **Items over 4096 bytes** are not in a segment. The clock has a second hand over their
 table, which turns as fast as the one over the log: after each segment it visits large items
 worth the same share of the large bytes. A marked one loses its mark, and nothing is copied;
-an unmarked one is freed.
+an unmarked one is freed. In a step of a walk a large item that goes counts with its size, as
+it may have to be copied for a snapshot in progress.
 
 **Keys that stay.** The engine keeps a table of the hashes of keys that are *held*. A walk
 copies them whatever their mark. It pays one lookup by hash per item for that, however many
@@ -1178,15 +1193,15 @@ are held, and nothing while none is. Held are:
   never reach the owner, so its most read keys would look unused to it, and a copy would
   outlive its key;
 - the keys that an `MSET` or `MSETNX` has written so far, until its last pair is stored. If
-  the pairs of a shard would not fit into it even if everything else were evicted, the
-  shard's part is answered with `-OOM` before anything is written or evicted for it;
+  the pairs of a shard are not certain to fit into it next to what has to stay, and take
+  more than the values they replace, the shard's part is answered with `-OOM` before anything
+  is written or evicted for it;
 - the key of the write that needs the room, so that `INCR`, `SET ... KEEPTTL` and `EXPIRE`
   do not evict what they are about to change.
 
-A command that reserves room on several shards at once can use the same table
-(`Engine::hold`, `unhold`) for its keys and set bytes aside (`Engine::set_aside`), which the
-log then counts as used before it lets the head or a large item take more. Nothing sets
-bytes aside today.
+A command that needs room on several shards at once can use the same table
+(`Engine::hold`, `unhold`) for its keys, and `Engine::evict_until_free` to have the room
+before it says that it does. Nothing uses the second today.
 
 **Collections.** The walk decides about an entry in one place, from the mark, the deadline
 and the holds of the key it belongs to. For a value that is stored as several entries that
