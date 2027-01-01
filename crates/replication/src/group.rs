@@ -146,6 +146,16 @@
 //! leader only, and a leader that hears of another in its own term stops
 //! ([`StepError::Rival`]).
 //!
+//! # One log
+//!
+//! What is committed is the same on every member. A member that compares
+//! what it is sent with what it has committed, and finds a difference,
+//! stops ([`Diverged`]). The protocol leaves that comparison out where the
+//! entries begin before the commit index of the member, and has the leader
+//! count the member for entries that it does not hold.
+//!
+//! # What stays open
+//!
 //! What the leader of an earlier term cannot know stays open: a leader
 //! that has counted nothing of the member in its term sends it the log,
 //! and counts its answers. If that leader was kept from running while the
@@ -716,6 +726,9 @@ pub enum StepError {
     /// It shows that this member has lost entries it had acknowledged; see
     /// [`Behind`]. The message was not handed to the protocol.
     Behind(Behind),
+    /// The log of the sender is not the one this member has committed; see
+    /// [`Diverged`]. The message was not handed to the protocol.
+    Diverged(Diverged),
     /// As the leader: the member that sent it says that its log ends
     /// before entries it has acknowledged in this term; see [`Short`]. The
     /// message was not handed to the protocol.
@@ -810,6 +823,46 @@ impl std::fmt::Display for Behind {
     }
 }
 
+/// A leader has another entry at an index up to which this member has
+/// committed its own log: one of the two has committed what a majority of
+/// the group never held. A member gets there by leading without the entries
+/// and the votes it had given before, as one that has lost the log of a
+/// shard does.
+///
+/// The protocol does not see it. Entries that begin before the commit index
+/// of a follower are answered with that index and not looked at, and the
+/// leader takes the answer for the length of the log that the follower has
+/// in common with it. It would count the follower towards majorities for
+/// entries that the follower does not hold, and send it none of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Diverged {
+    /// The member that sent the message.
+    pub from: u64,
+    /// The term of that member.
+    pub term: u64,
+    /// The first index the message has at which the two differ.
+    pub index: u64,
+    /// The term of the entry there in the log of the sender,
+    pub theirs: u64,
+    /// and in the log of this member. The same if only the contents of
+    /// the two entries differ.
+    pub ours: u64,
+    /// The index up to which this member has committed its log.
+    pub commit: u64,
+}
+
+impl std::fmt::Display for Diverged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "member {} leads term {} and has another entry {} (of term {}) than this member (of \
+             term {}), which has committed its log up to entry {}: the two have not been \
+             members of one group all the time",
+            self.from, self.term, self.index, self.theirs, self.ours, self.commit
+        )
+    }
+}
+
 impl std::fmt::Display for StepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -821,6 +874,7 @@ impl std::fmt::Display for StepError {
             Self::Snapshot => write!(f, "the message is not of the kind for a snapshot"),
             Self::Refused(error) => write!(f, "the message was refused: {error}"),
             Self::Behind(behind) => behind.fmt(f),
+            Self::Diverged(diverged) => diverged.fmt(f),
             Self::Short(short) => short.fmt(f),
             Self::Rival { from, term } => write!(
                 f,
@@ -1235,6 +1289,7 @@ impl Group {
             }
         }
         self.one_leader(&message)?;
+        self.same_log(&message)?;
         let mut first_answer = false;
         if self.raw.raft.state == StateRole::Leader && term == self.raw.raft.term {
             if self.answered_term != term {
@@ -1361,6 +1416,61 @@ impl Group {
             return Err(StepError::SecondLeader { from, term });
         }
         Ok(())
+    }
+
+    /// Whether `message`, if it carries entries or names a snapshot, goes
+    /// with the log that this member has committed; see [`Diverged`]. A
+    /// leader of this member's term or a later one holds every entry that
+    /// was ever committed, so there is no honest way to differ. What lies
+    /// before this member's log cannot be compared.
+    pub fn same_log(&self, message: &Message) -> Result<(), StepError> {
+        let raft = &self.raw.raft;
+        if message.term < raft.term || message.from == raft.id {
+            return Ok(());
+        }
+        let commit = raft.raft_log.committed;
+        let log = &raft.raft_log;
+        let differs = |index: u64, theirs: u64, data: Option<&[u8]>| {
+            if index == 0 || index > commit {
+                return None;
+            }
+            // 0 for an entry that is not held any more.
+            let ours = log.term(index).ok().filter(|term| *term != 0)?;
+            // From the offset on the entries are on their way to the store,
+            // which may still hold those that they replace. So may it below
+            // the offset if a snapshot is on its way: what it then holds at
+            // the end of the snapshot is of another term.
+            let stored = || {
+                log.store
+                    .entry(index)
+                    .filter(|entry| index < log.unstable.offset && entry.term == ours)
+            };
+            let other = |data: &[u8]| stored().is_some_and(|entry| entry.data != data);
+            (ours != theirs || data.is_some_and(other)).then_some(Diverged {
+                from: message.from,
+                term: message.term,
+                index,
+                theirs,
+                ours,
+                commit,
+            })
+        };
+        let found = match message.get_msg_type() {
+            MessageType::MsgAppend => {
+                differs(message.index, message.log_term, None).or_else(|| {
+                    let entries = message.entries.iter();
+                    entries
+                        .take_while(|entry| entry.index <= commit)
+                        .find_map(|entry| differs(entry.index, entry.term, Some(&entry.data)))
+                })
+            }
+            MessageType::MsgSnapshot => {
+                let snapshot = message.get_snapshot().get_metadata();
+                differs(snapshot.index, snapshot.term, None)
+            }
+            _ => None,
+        };
+        found.map_or(Ok(()), |diverged| Err(StepError::Diverged(diverged)))
     }
 
     /// As the leader of the term of `message`, a refusal of entries:
@@ -1908,6 +2018,7 @@ impl Group {
             return Err(StepError::Snapshot);
         }
         self.one_leader(&message)?;
+        self.same_log(&message)?;
         let index = message.get_snapshot().get_metadata().index;
         let result = self.raw.step(message).map_err(StepError::Refused);
         self.draw_timeout();

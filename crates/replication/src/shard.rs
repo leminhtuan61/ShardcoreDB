@@ -369,8 +369,8 @@ use crate::commit::{ClientError, CommitQueue, Step};
 use crate::entry::{Entry, EntryError, EntryWriter, OpKind};
 use crate::founding::{Mark, Record, Says, Stage};
 use crate::group::{
-    Began, Behind, Committed, ConfChange, ConfError, Group, MAX_UNDER_WAY_BYTES, Message, Role,
-    StepError,
+    Began, Behind, Committed, ConfChange, ConfError, Diverged, Group, MAX_UNDER_WAY_BYTES, Message,
+    Role, StepError,
 };
 use crate::log::{KIND_NORMAL, Members, RecoverError, ShardLog};
 use crate::members::{Follow, MemberChange, MemberError, MemberTable, Standing};
@@ -890,6 +890,10 @@ pub enum Fatal {
     /// record for its log, also not for what arrived earlier in the same
     /// iteration.
     Behind(Behind),
+    /// This member has committed another log than the leader of its group;
+    /// see [`Diverged`]. Nothing of what arrived is handed out, as for
+    /// [`Fatal::Behind`].
+    Diverged(Diverged),
     /// This node started on an empty data directory to join the cluster,
     /// and a member of the cluster has it as a voter of this shard's
     /// group: the node was a member before and has lost what it held.
@@ -978,6 +982,7 @@ impl std::fmt::Display for Fatal {
                 "the committed log entry {index} cannot be applied: {error}"
             ),
             Self::Behind(behind) => behind.fmt(f),
+            Self::Diverged(diverged) => diverged.fmt(f),
             Self::Emptied { epoch } => write!(
                 f,
                 "a member of the cluster has this node as a voter of the shard's group (after \
@@ -2444,7 +2449,14 @@ impl<T> Shard<T> {
         };
         match message.get_msg_type() {
             // It waits for the store to hold the snapshot it names.
-            MessageType::MsgSnapshot => self.inbox.push(Incoming::Message(Box::new(message))),
+            // Whether it goes with what this member has committed is asked
+            // now: a snapshot of less than that is not loaded.
+            MessageType::MsgSnapshot => match self.group.same_log(&message) {
+                Err(StepError::Diverged(diverged)) => {
+                    self.failed = Some(Fatal::Diverged(diverged));
+                }
+                _ => self.inbox.push(Incoming::Message(Box::new(message))),
+            },
             // Leadership is not handed to a member without contents.
             MessageType::MsgTimeoutNow if self.empty => self.stats.messages_refused += 1,
             // The sender of a snapshot goes on with the entries behind it
@@ -2457,6 +2469,9 @@ impl<T> Shard<T> {
                 // The end: the next `finish` says so, and hands out
                 // nothing of what the protocol has taken in so far.
                 Err(StepError::Behind(behind)) => self.failed = Some(Fatal::Behind(behind)),
+                Err(StepError::Diverged(diverged)) => {
+                    self.failed = Some(Fatal::Diverged(diverged));
+                }
                 Err(StepError::Rival { from, term }) => {
                     self.failed = Some(Fatal::Rival { from, term });
                 }

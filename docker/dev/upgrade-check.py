@@ -24,10 +24,11 @@ What is checked, each on directories of its own:
    (`SHARDCOREDB_KILL_AT`); started again, it goes on.
 4. `mixed`: on directories of OLD, two nodes run NEW and one runs OLD, and
    then the other way round with the roles of the binaries swapped on new
-   directories. The nodes of the same version go on and take writes, the
-   log of NEW names the two versions of the peer protocol, and
-   NEW on all three directories afterwards has every write, also those
-   the two nodes took meanwhile.
+   directories. The nodes of the same version go on and take writes. If
+   the two speak different versions of the peer protocol, the log of NEW
+   names both; if they speak the same one, the third node takes the
+   writes as well. NEW on all three directories afterwards has every
+   write, also those taken meanwhile.
 5. `back`: OLD is started on a directory that NEW has written. It refuses,
    and no file of the directory is changed but `LOCK`, in which every
    server that takes a directory writes its process id.
@@ -496,16 +497,23 @@ def step_mixed(base, old, new, name, most, one):
     cluster.start(most, 1, (1, 2, 3))
     cluster.start(most, 2, (1, 2, 3))
     started = cluster.start(one, 3, (1, 2, 3), may_end=True)
-    cluster.check("a", WRITES, among=(1, 2))
-    cluster.write("m", 300, among=(1, 2))
-    # NEW names both versions. What OLD says of it is OLD's and is only
-    # shown.
+    cluster.check("a", WRITES)
+    cluster.write("m", 300)
+    # NEW names both versions, unless the two speak the same one and node 3
+    # takes part. What OLD says of it is OLD's and is only shown.
     newer = 1 if most == new else 3
+
+    def refused():
+        return versions_named(cluster.nodes[newer].logged().split("--- run")[-1])
+
     cluster.eventually(
-        "node %d (NEW) does not name both versions: %s"
-        % (newer, cluster.nodes[newer].logged()[-1500:]),
-        lambda: versions_named(cluster.nodes[newer].logged().split("--- run")[-1]),
+        "node 3 takes no part, and node %d (NEW) does not name both versions" % newer,
+        lambda: refused() or (started and all_have_all(cluster)),
     )
+    if not refused():
+        say("  %s: %s on nodes 1 and 2 and %s on node 3 speak the same version of the peer "
+            "protocol and go on together" % (name, names[most], names[one]))
+        return mixed_ends(cluster, new)
     say("  %s: %s on nodes 1 and 2 goes on and takes writes; %s on node 3 %s"
         % (name, names[most], names[one], "runs" if started else "ended"))
     for node, binary in ((1, most), (3, one)):
@@ -518,8 +526,22 @@ def step_mixed(base, old, new, name, most, one):
         info = cluster.info(3)
         require(info is not None and info.get("ready") == "0", "node 3 is ready: %s" % info)
         cluster.stop(3)
-    # Neither is harmed: NEW on all three directories has every write,
-    # also those the two nodes took meanwhile.
+    return mixed_ends(cluster, new)
+
+
+def all_have_all(cluster):
+    """Whether each node has applied what the leader has committed."""
+    leader = cluster.leader()
+    return all(
+        0 < cluster.shard(leader, shard, "commit") <= cluster.shard(node, shard, "applied")
+        for shard in range(THREADS)
+        for node in (1, 2, 3)
+    )
+
+
+def mixed_ends(cluster, new):
+    """Neither is harmed: NEW on all three directories has every write, also
+    those taken meanwhile."""
     cluster.stop_all()
     for node in (1, 2, 3):
         cluster.start(new, node, (1, 2, 3))

@@ -1475,10 +1475,15 @@ fn a_node_that_dies_while_it_records_the_members_records_them_at_its_next_start(
     }
     assert!(cluster.start(2, &[1, 2], Start::Join));
     let meta = cluster.data(1).join("node.meta");
-    let before = fs::read_to_string(&meta).unwrap();
-    assert!(before.contains("\nmembers-epoch 0\n"), "{before}");
     assert_eq!(cluster.leader(), 1);
     cluster.write("a", 20);
+    // The file follows the logs to their first records, and then only the
+    // members change.
+    eventually("node.meta does not follow the logs", || {
+        fs::read_to_string(&meta).is_ok_and(|text| text.contains("\nlogs 1 1\n"))
+    });
+    let before = fs::read_to_string(&meta).unwrap();
+    assert!(before.contains("\nmembers-epoch 0\n"), "{before}");
 
     let add = format!("add 2 {}", cluster.address(2));
     fs::write(cluster.data(1).join("member-change"), &add).unwrap();

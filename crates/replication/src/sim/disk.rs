@@ -476,6 +476,12 @@ impl Disk {
         });
     }
 
+    /// The files that `gone` names are lost, as if they had never been
+    /// written, and everything else stays. For a node that is down.
+    pub fn lose(&mut self, gone: impl Fn(&str) -> bool) {
+        self.files.retain(|name, _| !gone(name));
+    }
+
     /// Flips the bit `bit` of a file, in what reading gives and in what the
     /// disk holds. Returns `false` if the file has no such bit.
     pub fn flip(&mut self, file: &str, bit: u64) -> bool {

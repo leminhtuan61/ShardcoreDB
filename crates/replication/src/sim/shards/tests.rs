@@ -1279,8 +1279,9 @@ fn lone_node(id: NodeId, seed: u64) -> ShardNode {
     let mut node = ShardNode::start(boot, &mut out);
     // The members the node is first started with: the length of their
     // file, the table and a sync. Then a new file of the log: its length,
-    // its header, and the sync that the shard waits for. Then the
-    // directory.
+    // its header, and a sync. Then the directory. When the log is synced,
+    // the file that says so: its length, its contents, and the sync that
+    // the shard waits for.
     let tokens: Vec<u64> = out.disk_ops().iter().map(|(token, _)| *token).collect();
     let synced = 1;
     let members = [NOTHING, NOTHING, NOTHING];
@@ -1288,11 +1289,17 @@ fn lone_node(id: NodeId, seed: u64) -> ShardNode {
     assert_eq!(tokens[3..], [NOTHING, NOTHING, synced, NOTHING]);
     assert_eq!(segment_file(0, 0), "wal-0-00000000");
     assert!(!node.shards.shard(0).started());
-    let done = Input::Storage {
-        token: synced,
+    let done = |token| Input::Storage {
+        token,
         result: Ok(()),
     };
-    node.step(now, done, &mut Output::new());
+    let mut out = Output::new();
+    node.step(now, done(synced), &mut out);
+    let tokens: Vec<u64> = out.disk_ops().iter().map(|(token, _)| *token).collect();
+    let recorded = 2;
+    assert_eq!(tokens, [NOTHING, NOTHING, recorded]);
+    assert!(!node.shards.shard(0).started());
+    node.step(now, done(recorded), &mut Output::new());
     assert!(node.shards.shard(0).started());
     node
 }

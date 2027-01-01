@@ -992,6 +992,16 @@ impl Operator {
         self.done.wiped += 1;
     }
 
+    /// The node loses what it has of `shard`, its log and its snapshots,
+    /// and keeps the rest of its disk ([`World::lose_files`]). It does not
+    /// start again, and is lost to the cluster like one without a disk.
+    pub fn lose_shard(&mut self, world: &mut World<ShardNode>, node: NodeId, shard: u32) {
+        world.lose_files(node, |file| super::shards::in_directory_of(shard, file));
+        self.lost.insert(node as u64 + 1);
+        self.ready.remove(&(node as u64 + 1));
+        self.done.wiped += 1;
+    }
+
     /// Remembers the nodes that have caught up in every shard.
     fn look(&mut self, world: &World<ShardNode>) {
         for node in 0..world.nodes() {

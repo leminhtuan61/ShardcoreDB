@@ -121,6 +121,8 @@ use shardcoredb_replication::wal::{
     Identity, Invalid, Replay, ReplayError, Scanner, SegmentHeader, Stop, written_len,
 };
 
+use crate::cluster::logs::parse_segment_name;
+pub(crate) use crate::cluster::logs::segment_name;
 use crate::filejob::{Finished, Job, Step, c_name};
 
 /// The space reserved for a segment at a time unless the owner says
@@ -171,25 +173,6 @@ impl WalConfig {
     fn reserve_for(&self, len: u64) -> u64 {
         (len / self.reserve_bytes + 1).saturating_mul(self.reserve_bytes)
     }
-}
-
-/// The name of the segment whose header has this first index.
-pub(crate) fn segment_name(first_index: u64) -> String {
-    format!("wal-{first_index:016x}.log")
-}
-
-/// The first index in the name of a segment file, or `None` for any other
-/// file.
-fn parse_segment_name(name: &str) -> Option<u64> {
-    let digits = name.strip_prefix("wal-")?.strip_suffix(".log")?;
-    let plain = digits.len() == 16
-        && digits
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-    if !plain {
-        return None;
-    }
-    u64::from_str_radix(digits, 16).ok()
 }
 
 /// What is wrong with a segment file.

@@ -671,6 +671,31 @@ fn lost_disk_settings(seed: u64, nodes: usize) -> Settings {
 /// those the cluster began with. Nobody waits for anything, and nobody
 /// keeps the machine from starting again when it has ended.
 fn lost_disk(seed: u64) -> Run {
+    loses(seed, |cluster, victim| {
+        cluster.operator.wipe(&mut cluster.world, victim);
+        if seed.is_multiple_of(2) {
+            cluster.world.enlist(victim, seed.is_multiple_of(4))?;
+            cluster.hits += 1;
+        }
+        Ok(())
+    })
+}
+
+/// A node loses the log and the snapshots of one of its shards, and nothing
+/// else, and is started again and again by whoever starts nodes: it ends
+/// each time, until it is replaced.
+fn lost_shard(seed: u64) -> Run {
+    let shard = (seed / 2) as u32 % member_node(seed).shards;
+    loses(seed, |cluster, victim| {
+        (cluster.operator).lose_shard(&mut cluster.world, victim, shard);
+        cluster.hits += 1;
+        cluster.world.restart(victim)
+    })
+}
+
+/// What [`lost_disk`] and [`lost_shard`] have in common: `lose` has a node
+/// lose what it loses, and perhaps starts it again.
+fn loses(seed: u64, lose: impl FnOnce(&mut Cluster, NodeId) -> Result<(), Violation>) -> Run {
     let nodes = [3, 5, 4][(seed % 3) as usize];
     scripted(seed, lost_disk_settings(seed, nodes), |cluster| {
         cluster.world.run_for(3 * SECOND)?;
@@ -690,11 +715,7 @@ fn lost_disk(seed: u64) -> Run {
             }
             cluster.world.run_for(SECOND / 10)?;
         }
-        cluster.operator.wipe(&mut cluster.world, victim);
-        if seed.is_multiple_of(2) {
-            cluster.world.enlist(victim, seed.is_multiple_of(4))?;
-            cluster.hits += 1;
-        }
+        lose(cluster, victim)?;
         cluster.world.run_for(SECOND)?;
         cluster.remove(victim)?;
         let new = cluster.add_on(Some(victim))?;
@@ -826,7 +847,7 @@ fn one(seed: u64) -> Run {
 
 type MemberPreset = (&'static str, fn(u64) -> Run);
 
-const MEMBER_PRESETS: [MemberPreset; 11] = [
+const MEMBER_PRESETS: [MemberPreset; 12] = [
     ("members-calm", calm),
     ("members-chaos", chaos_members),
     ("members-partial", partial),
@@ -834,6 +855,7 @@ const MEMBER_PRESETS: [MemberPreset; 11] = [
     ("members-snapshot", snapshot),
     ("members-joins-long", joins_long),
     ("members-lost-disk", lost_disk),
+    ("members-lost-shard", lost_shard),
     ("members-returns", returns),
     ("members-peers", peers),
     ("members-two", two),
@@ -1299,6 +1321,66 @@ fn a_node_that_forgets_that_it_started_empty_is_caught() {
                 caught += 1;
             }
         }
+    }
+    assert!(caught >= 6, "caught in {caught} of 8 runs");
+}
+
+/// A leader and a node acknowledge writes that the third node does not
+/// get. The node that acknowledged loses what it has of one shard, and is
+/// started beside the node that is behind, as it is started every day.
+/// Returns whether that shard had a leader, and how the run ended.
+fn a_shard_is_lost(seed: u64, fault: Fault) -> (bool, Vec<String>, Result<MemberTally, Violation>) {
+    let settings = Config {
+        record_trace: true,
+        ..quiet(seed, 3, connected(fault))
+    };
+    let mut led = false;
+    let (cluster, result) = scripted(seed, settings, |cluster| {
+        cluster.world.run_for(3 * SECOND)?;
+        let leader = cluster.leader()?;
+        let (behind, lost) = ((leader + 1) % 3, (leader + 2) % 3);
+        let shard = seed as u32 % cluster.count;
+        cluster.world.isolate(behind);
+        cluster.world.run_for(3 * SECOND)?;
+        (cluster.operator).lose_shard(&mut cluster.world, lost, shard);
+        cluster.world.crash(leader, Crash::Process);
+        cluster.world.heal();
+        cluster.world.restart(lost)?;
+        let leads = |world: &World<ShardNode>| {
+            let of = |node| world.node(node).map(|up| up.group_of(shard).role());
+            (0..3).any(|node| of(node) == Some(Role::Leader))
+        };
+        led = cluster.until(5 * SECOND, leads)?;
+        cluster.world.restart(leader)?;
+        cluster.world.run_for(3 * SECOND)?;
+        cluster.remove(lost)?;
+        let new = cluster.add_on(Some(lost))?;
+        cluster.promote(new)
+    });
+    (led, cluster.world.trace().to_vec(), result)
+}
+
+/// A node that finds the log of a shard gone ends, and says which.
+#[test]
+fn a_node_that_lost_one_shard_does_not_start() {
+    for seed in 0..8 {
+        let (led, trace, result) = a_shard_is_lost(seed, Fault::None);
+        let tally = result.unwrap_or_else(|v| panic!("seed {seed}: {v}"));
+        assert!(!led, "seed {seed}: the shard had a leader");
+        assert_eq!((tally.voters, tally.learners), (3, 0), "seed {seed}");
+        let said = |line: &String| line.contains(" exit: ") && line.contains("are gone");
+        assert!(trace.iter().any(said), "seed {seed}");
+    }
+}
+
+/// With a node that opens such a shard as if it had never run, the same run
+/// loses what was acknowledged, or two logs meet that differ.
+#[test]
+fn a_node_that_opens_a_lost_shard_as_a_new_one_is_caught() {
+    let mut caught = 0;
+    for seed in 0..8 {
+        let run = std::panic::catch_unwind(|| a_shard_is_lost(seed, Fault::ForgetOpened));
+        caught += u64::from(!matches!(run, Ok((_, _, Ok(_)))));
     }
     assert!(caught >= 6, "caught in {caught} of 8 runs");
 }
