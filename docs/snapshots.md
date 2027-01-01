@@ -30,7 +30,9 @@ The thread does not wait for the disk, except as a last resort:
   the file does not do it all at once.
 - A thread that is busy with clients gives the walk a fortieth of its time; an idle thread
   walks as fast as the disk allows. Under load a snapshot therefore takes longer, rather
-  than taking the time from the clients.
+  than taking the time from the clients, but each part of the walk (about 3,500 keys) keeps
+  the next one waiting for 200 ms at most. Once no client has sent anything for 10 ms the
+  thread counts as idle.
 - What writes add meanwhile is one record per changed key (some 60 bytes for small keys).
 - A burst of writes can copy keys faster than the disk takes them. When the waiting records
   of a thread exceed a 32nd of its store (at least 8 MiB), the server takes no further write

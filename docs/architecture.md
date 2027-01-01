@@ -1421,7 +1421,9 @@ sequenceDiagram
   in flight instead of being waited for. The walk only goes on when no block is queued, so
   it advances at the speed of the disk, and in an iteration that served clients it may take
   no more than a fortieth of the time since the snapshot began; an idle thread walks as
-  fast as the disk allows.
+  fast as the disk allows. A step is timed by the wall clock and charged with 5 ms at most,
+  so that a thread that loses its processor in the middle of one is not made to wait forty
+  times as long; and a thread whose walk is not due looks after 10 ms whether it is idle.
 - **Bounded extra memory.** What a snapshot holds is the records waiting for the disk: the
   keys writes copied meanwhile, some 60 bytes per write for small keys, plus about two
   buffers. If a burst of writes makes the queued blocks exceed a 32nd of the store's

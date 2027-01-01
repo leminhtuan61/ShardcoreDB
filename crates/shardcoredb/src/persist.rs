@@ -61,6 +61,10 @@
 //!   that served clients, the walk may take no more than one
 //!   [`WALK_SHARE_INV`]th of the time since the snapshot began. When the
 //!   thread has nothing else to do, it walks as fast as the disk allows.
+//!   A step is charged with no more than [`MAX_STEP_CHARGE`], so that a
+//!   thread that loses its processor does not pay for it many times over:
+//!   a busy thread is through after 200 ms per step at the latest, as far
+//!   as the disk allows.
 //!   Serializing the store costs the same CPU time either way, so under
 //!   load the snapshot takes longer instead of taking that time from the
 //!   clients in one go.
@@ -199,6 +203,27 @@ const LAST_RESORT: usize = 2;
 /// `WALK_SHARE_INV`th of its time: 2.5%.
 const WALK_SHARE_INV: u32 = 40;
 
+/// What one step of the walk is charged with at most. Steps are timed by
+/// the clock on the wall, and a thread can lose its processor in the middle
+/// of one, for seconds on a machine that is overloaded; paid back
+/// [`WALK_SHARE_INV`] times over, a second lost would be 40 seconds in
+/// which the walk stands still. So a step keeps the walk waiting for 200 ms
+/// at most.
+///
+/// A step that really computes for longer than this is charged too little,
+/// and the walk takes more than its share: the step's time in every 200 ms,
+/// so 5% with steps of 10 ms and 25% with steps of 50 ms. A step copies at
+/// most one segment of the index, some 3500 keys with their values; it
+/// takes that long only if the values are large (or the build is not
+/// optimized), and then it fills the buffer with megabytes, which the disk
+/// has to take before the next step.
+const MAX_STEP_CHARGE: Duration = Duration::from_millis(5);
+
+/// How long a thread whose walk is not due yet sleeps at most. If nothing
+/// has happened when it wakes up, it is idle, and the walk goes on at once
+/// ([`Shard::note_iteration`]).
+const IDLE_AFTER: Duration = Duration::from_millis(10);
+
 /// Bytes of the log one step of the cleaner looks at when a write has found
 /// the log full and waits for room (see `Shard::make_room`): the same as a
 /// step of the event loop.
@@ -262,7 +287,8 @@ struct Saving {
     unsynced: usize,
     /// When the snapshot began.
     begun: Instant,
-    /// Time the walk has taken in iterations that served clients.
+    /// Time the walk has taken in iterations that served clients, as far as
+    /// it is charged for it.
     walk_time: Duration,
     /// Memory held by the blocks queued or being written.
     queued: usize,
@@ -277,6 +303,12 @@ struct Saving {
 }
 
 impl Saving {
+    /// Charges the walk with a step that took `elapsed` and was done in an
+    /// iteration that served clients.
+    fn charge(&mut self, elapsed: Duration) {
+        self.walk_time += elapsed.min(MAX_STEP_CHARGE);
+    }
+
     /// What the walk itself can have waiting for the disk: one block in
     /// flight and one behind it, since it does not go on before that one
     /// has its turn. A block holds a whole segment of the index, which is
@@ -917,7 +949,7 @@ impl Shard {
                         let progress = self.engine.snapshot_step(STEP_SLOTS);
                         saving.walk_in_buffer = true;
                         if !self.idle {
-                            saving.walk_time += now.elapsed();
+                            saving.charge(now.elapsed());
                         }
                         saving.walked = progress == SnapshotProgress::Complete;
                     }
@@ -1013,7 +1045,8 @@ impl Shard {
     }
 
     /// How long the event loop may sleep at most because of the snapshot in
-    /// progress: until the walk may take more of the thread's time. `None`
+    /// progress: until the walk may take more of the thread's time, and no
+    /// longer than it takes to find out that the thread is idle. `None`
     /// if the snapshot sets no limit (it waits for a completion, or there
     /// is none).
     pub fn snapshot_wait(&self) -> Option<Duration> {
@@ -1027,7 +1060,7 @@ impl Shard {
             return None;
         }
         let delay = saving.walk_delay(Instant::now());
-        (!delay.is_zero()).then_some(delay)
+        (!delay.is_zero()).then_some(delay.min(IDLE_AFTER))
     }
 
     /// Starts writing a snapshot file of this shard under `name`: the image
@@ -1434,5 +1467,76 @@ mod tests {
             assert_eq!(shard.engine.evictable_bytes(), 0);
             assert!(!shard.exhausted());
         }
+    }
+
+    /// A shard with `keys` keys, and a snapshot of it that has just begun,
+    /// in a directory of its own.
+    fn saving(name: &str, keys: usize) -> Option<(Shard, PathBuf)> {
+        let path =
+            std::env::temp_dir().join(format!("scdb-persist-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        let dir = Arc::new(SnapshotDir::open(&path).unwrap());
+        let mut shard = shard(Engine::new())?;
+        shard.dir = Some(dir);
+        for key in 0..keys {
+            let key = format!("key:{key}");
+            shard
+                .set(key.as_bytes(), b"value", SetOptions::default(), 1)
+                .unwrap();
+        }
+        shard.begin_snapshot(1, 1);
+        Some((shard, path))
+    }
+
+    /// A step in which the thread lost its processor for a minute keeps the
+    /// walk waiting for a moment, not for forty minutes.
+    #[test]
+    fn a_step_that_lost_the_processor_is_not_paid_forty_times() {
+        let Some((mut shard, path)) = saving("charge", 10) else {
+            return;
+        };
+        let saving = shard.saving.as_mut().unwrap();
+        let begun = saving.begun;
+        saving.charge(Duration::from_millis(2));
+        assert_eq!(saving.walk_delay(begun), Duration::from_millis(80));
+        saving.charge(Duration::from_secs(60));
+        assert_eq!(saving.walk_delay(begun), Duration::from_millis(280));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Whatever the walk has been charged with while the thread was busy:
+    /// once no client talks to it, the thread finds that out at once, and
+    /// the snapshot ends as fast as the disk allows.
+    #[test]
+    fn a_snapshot_ends_when_the_clients_are_gone() {
+        let Some((mut shard, path)) = saving("idle", 100_000) else {
+            return;
+        };
+        shard.note_iteration(false, true);
+        shard.saving.as_mut().unwrap().walk_time = Duration::from_secs(3_600);
+        let mut slept = 0;
+        while shard.take_outcome().is_none() {
+            if !shard.busy() {
+                // The event loop: it sleeps until something completes, or
+                // for as long as the snapshot allows.
+                match shard.snapshot_wait() {
+                    Some(wait) => {
+                        assert!(wait <= IDLE_AFTER, "the thread sleeps for {wait:?}");
+                        slept += 1;
+                        assert!(slept < 1_000, "the walk does not go on");
+                        std::thread::sleep(wait);
+                        shard.ring.submit().unwrap();
+                    }
+                    None => {
+                        shard.ring.submit_and_wait(1).unwrap();
+                    }
+                }
+                shard.reap();
+                shard.note_iteration(true, false);
+            }
+            shard.tick();
+        }
+        assert!(slept > 0, "the walk never had to wait");
+        fs::remove_dir_all(path).unwrap();
     }
 }
