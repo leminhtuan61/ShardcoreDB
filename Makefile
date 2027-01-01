@@ -1,4 +1,4 @@
-.PHONY: baseline bench-smoke bench-test check check-linux
+.PHONY: baseline bench-smoke bench-test check check-feature check-node check-clients check-linux
 
 # Full baseline: every target, RUNS=2, prints the table and writes raw CSV to
 # bench/results/<run-id>/. Override knobs via env, e.g. `make baseline RUNS=3`.
@@ -25,10 +25,26 @@ check:
 	cargo test --workspace
 	SHARDCOREDB_TEST_MULTI_KEY=split cargo test -p shardcoredb \
 		--test server --test multicore --test backpressure --test hotkeys
+	$(MAKE) check-feature
+	$(MAKE) check-node
+
+# The parts of `check` and `check-linux` that are about the `replication`
+# feature, each a target of its own: the workflow Replication runs them as
+# separate jobs. TEST_FLAGS adds options of `cargo test`, e.g.
+# `make check-node TEST_FLAGS=--no-fail-fast`.
+check-feature:
 	cargo clippy -p shardcoredb --all-targets --features replication -- -D warnings
-	cargo test -p shardcoredb --features replication
-	SHARDCOREDB_TEST_REPLICATED=1 cargo test -p shardcoredb --features replication \
+	cargo test -p shardcoredb --features replication $(TEST_FLAGS)
+
+check-node:
+	SHARDCOREDB_TEST_REPLICATED=1 cargo test -p shardcoredb --features replication $(TEST_FLAGS) \
 		--test server --test multicore --test backpressure --test hotkeys
+
+# Needs redis-cli and Go, and Linux.
+check-clients:
+	crates/shardcoredb/tests/clients/run.sh
+	crates/shardcoredb/tests/clients/run.sh --replicated
+	crates/shardcoredb/tests/clients/run.sh --cluster
 
 # The same checks inside the Linux development container, where the server and
 # its integration tests can run, followed by redis-cli and go-redis against the
@@ -38,7 +54,5 @@ check:
 # (about 75 seconds; see linearizability/README.md). Needs Docker; see
 # docker/dev/README.md.
 check-linux:
-	docker/dev/run.sh sh -c 'make check && crates/shardcoredb/tests/clients/run.sh \
-		&& crates/shardcoredb/tests/clients/run.sh --replicated \
-		&& crates/shardcoredb/tests/clients/run.sh --cluster \
+	docker/dev/run.sh sh -c 'make check && make check-clients \
 		&& SERVER_PROFILE=dev linearizability/campaign.sh -short'
