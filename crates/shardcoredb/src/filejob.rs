@@ -263,9 +263,24 @@ impl Job {
         self.error.get_or_insert(error);
     }
 
-    /// Handles the completion of the current step. A write, a read or a
-    /// sync that was interrupted (`EINTR`, `EAGAIN`) is started again; any
-    /// other error fails the job.
+    /// Handles the completion of the current step. A step that was
+    /// interrupted (`EINTR`) is started again, and so is a write, a read or
+    /// a sync that ends with `EAGAIN`; any other error fails the job.
+    ///
+    /// A signal to the process is enough for an interruption: stopping and
+    /// continuing it ends an `fallocate` on tmpfs with `EINTR`. That says
+    /// nothing about the disk, and each step may be made twice:
+    ///
+    /// - a write or a read that moved bytes reports how many instead, and
+    ///   goes on at an offset of its own;
+    /// - a sync has not promised anything;
+    /// - an open has not handed out a descriptor, and a file that is
+    ///   created is cut to nothing again before anything is written to it;
+    /// - reserving space that is reserved, and starting a writeback that
+    ///   has started, change nothing;
+    /// - a rename or a removal has not happened. If it had, the second
+    ///   rename would fail the job for want of the file, and the second
+    ///   removal would find nothing to do.
     pub fn complete(&mut self, result: i32) -> Option<Finished> {
         let step = self.current.take()?;
         let error = || io::Error::from_raw_os_error(-result);
@@ -337,12 +352,16 @@ impl Job {
                 self.file = Some(unsafe { File::from_raw_fd(result) });
                 self.offset = offset;
             }
-            Step::Remove(_) => {}
             Step::Sync | Step::SyncData | Step::SyncDir if interrupted => {
                 // Nothing was promised yet; ask again.
                 self.steps.push_front(step);
                 return None;
             }
+            _ if result == -libc::EINTR => {
+                self.steps.push_front(step);
+                return None;
+            }
+            Step::Remove(_) => {}
             _ if result < 0 => {
                 self.fail(error());
                 return None;
@@ -431,6 +450,16 @@ impl<const N: usize> IndexMut<u32> for JobTable<N> {
 
 pub(crate) fn c_name(name: &str) -> CString {
     CString::new(name).expect("file names have no NUL bytes")
+}
+
+/// Submits what is queued in the ring of a test and waits for `want`
+/// completions. A signal ends the wait early, also the two that stop and
+/// continue the process: it is made again, as the event loop does.
+#[cfg(test)]
+pub(crate) fn wait_for(ring: &mut io_uring::IoUring, want: usize) {
+    while let Err(error) = ring.submit_and_wait(want) {
+        assert_eq!(error.raw_os_error(), Some(libc::EINTR), "{error}");
+    }
 }
 
 #[cfg(test)]
@@ -733,6 +762,40 @@ mod tests {
     }
 
     #[test]
+    fn every_step_that_is_interrupted_is_made_again() {
+        let mut steps = file_steps();
+        steps.extend(log_steps());
+        steps.push(Step::Reopen(c_name("log"), 700));
+        let count = steps.len();
+        let mut plain = job(steps);
+        let (made, _) = run(&mut plain, |_, rest| rest as i32);
+        assert_eq!(made.len(), count);
+
+        let mut steps = file_steps();
+        steps.extend(log_steps());
+        steps.push(Step::Reopen(c_name("log"), 700));
+        let mut job = job(steps);
+        let mut calls = 0;
+        let (log, _) = run(&mut job, |_, rest| {
+            calls += 1;
+            if calls % 2 == 1 {
+                -libc::EINTR
+            } else {
+                rest as i32
+            }
+        });
+        assert!(job.is_idle() && job.error.is_none(), "{:?}", job.error);
+        assert_eq!((job.offset, job.done), (700, count));
+        // Each step twice, the second time with what it gives undisturbed.
+        assert_eq!(log.len(), 2 * count, "{log:?}");
+        for (pair, made) in log.chunks(2).zip(&made) {
+            let what = |line: &str| line.split(" -> ").next().unwrap().to_owned();
+            assert_eq!(what(&pair[0]), what(made));
+            assert_eq!(pair[1], *made);
+        }
+    }
+
+    #[test]
     fn short_and_interrupted_reads_continue_where_they_stopped() {
         let mut job = job(vec![
             Step::Open(c_name("f")),
@@ -1025,7 +1088,7 @@ mod tests {
             if in_flight == 0 {
                 return finished;
             }
-            ring.submit_and_wait(in_flight).unwrap();
+            wait_for(&mut ring, in_flight);
             let completions: Vec<(u64, i32)> = ring
                 .completion()
                 .map(|cqe| (cqe.user_data(), cqe.result()))

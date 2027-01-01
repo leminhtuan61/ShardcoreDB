@@ -156,6 +156,12 @@ done
 Every test prints how many commands were refused and how many got no reply so far in the
 run. The test that is skipped stops nodes itself and expects them to stay stopped.
 
+A test of several nodes that ends with "no node leads every shard" on a machine whose disk
+is very busy may have met a limit of the cluster and not a fault: no election succeeds
+while a sync takes about as long as the election timeout
+([why](replication.md#the-election-timeout-and-the-disk)). Waiting longer does not help
+then; a longer timeout does, e.g. `SHARDCOREDB_TEST_ELECTION_TICKS=500`.
+
 The workspace builds everywhere, but the server and its integration tests need Linux. On
 other hosts `make check` covers only the portable parts; run the full set in the development
 container (see [`docker/dev/`](../docker/dev/README.md)):
@@ -249,6 +255,12 @@ Six of the mixes have transactions of one to five commands among the others. A t
 is one step of the order, in which its commands are applied one after another. In three of
 these the clients watch keys: the order has to say for every transaction of such a client
 whether it was carried out.
+
+`tests/lost_wakeups.rs` has a socket keep input to itself, as a kernel does that loses a
+wake-up (`SO_RCVLOWAT` does that), and checks that the server finds it, that nothing is
+received twice or out of order when the receive is made anew while more input arrives, and
+that a paused connection is left alone.
+
 `tests/transactions.rs` checks transactions on a real server: the sum of several accounts
 stays the same for every reader while money is moved between them, by transactions and by
 `WATCH` with retries; a connection that is lost has carried out all of its transaction or
