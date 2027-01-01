@@ -932,7 +932,8 @@ impl Engine {
             }
             let suits = self.collections.limits.chunks_for(&upper);
             let suits = suits.min(count.div_ceil(PAIRS_PER_CHUNK));
-            if suits > chunks {
+            let adds = upper.entries > self.collections.get(id).totals.entries;
+            if suits > chunks && (adds || !only_new) {
                 let added = self.rebuild(found, id, work, only_new, suits)?;
                 self.settle(found, id, key, count);
                 return Ok(added);
