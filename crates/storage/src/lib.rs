@@ -19,8 +19,9 @@
 //! | [`ShardStore::sweep`] | none: called by the event loop to collect expired keys |
 //!
 //! [`CollectionStore`] adds what `TYPE` and the commands on hashes need,
-//! [`SetStore`] what those on sets need, and [`ListStore`] what those on lists
-//! need. A key holds a string, a hash, a set or a list; the methods above work on any of them, except that
+//! [`SetStore`] what those on sets need, [`ListStore`] what those on lists need,
+//! and [`SortedSetStore`] what those on sorted sets need. A key holds a string or
+//! one collection; the methods above work on any of them, except that
 //! [`ShardStore::get`] finds only strings ([`CollectionStore::get_string`]
 //! tells them from the others).
 //!
@@ -328,7 +329,8 @@ mod snapshot_tests;
 
 pub use collection::{
     CollectionError, CollectionStore, Element, ElementBuffer, End, HashSize, KeyType, Kind,
-    ListSize, ListStore, LoadError, SetSize, SetStore, WrongType,
+    ListSize, ListStore, LoadError, ScoreBound, SetSize, SetStore, SortedAddRule, SortedAdded,
+    SortedSetSize, SortedSetStore, WrongType,
 };
 pub use engine::evict::{Demand, EvictionPolicy, EvictionStats, Room};
 pub use engine::{CleanStep, CleanerStats, Engine, MemoryUsage, SnapshotProgress};

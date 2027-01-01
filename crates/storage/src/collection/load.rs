@@ -11,11 +11,14 @@
 //! for what has not been read.
 
 use super::field_key::FieldKey;
-use super::hash::totals_of;
-use super::table::{CHUNK_KEY_LEN, chunk_of};
+use super::hash::{chunk_item, totals_of};
+use super::order::{FIRST_LEAF, Leaf};
+use super::sorted::{Place, places};
+use super::table::{CHUNK_KEY_LEN, Totals, chunk_of};
 use super::{End, Kind, element, split_id};
 use crate::engine::{Engine, hash_key};
 use crate::item::{Item, item_size};
+use crate::log::ItemRef;
 use crate::snapshot::Entry;
 use crate::{Demand, Room, SetCondition, SetExpiry, SetOptions, ShardStore, StoreError};
 
@@ -56,9 +59,11 @@ fn entries_are_sound(elements: &[u8], kind: Kind) -> bool {
     for entry in element::entries(elements, kind) {
         let value = entry.value(elements);
         fields.push(entry.field(elements));
-        if !element::is_canonical(entry.field(elements))
-            || !(value.is_empty() || element::is_canonical(value))
-        {
+        let value_is_canonical = match kind {
+            Kind::SortedSet => element::is_canonical_score(value),
+            _ => value.is_empty() || element::is_canonical(value),
+        };
+        if !element::is_canonical(entry.field(elements)) || !value_is_canonical {
             return false;
         }
     }
@@ -135,7 +140,7 @@ impl Engine {
                 // A split hash or set has two chunks at least, a list can come
                 // down to one. The numbers of chunks have 32 bits.
                 let (least, sound) = match kind {
-                    Kind::Hash | Kind::Set => (2, true),
+                    Kind::Hash | Kind::Set | Kind::SortedSet => (2, true),
                     Kind::List => (1, field_key == FieldKey::NONE),
                 };
                 if entries == 0 || !(least..=1 << 32).contains(&parts) || !sound {
@@ -203,7 +208,7 @@ impl Engine {
             engine.with_work(kind, |engine, work| {
                 work.push_elements(elements);
                 match kind {
-                    Kind::Hash | Kind::Set => {
+                    Kind::Hash | Kind::Set | Kind::SortedSet => {
                         engine.set_in_packed(None, key, hash, work, false)?;
                     }
                     Kind::List => {
@@ -250,7 +255,12 @@ impl Engine {
             Kind::Hash | Kind::Set => element::entries(elements, kind).all(belongs),
             // A chunk without elements is not kept.
             Kind::List => !elements.is_empty(),
+            // This is known, and checked, when all are there.
+            Kind::SortedSet => true,
         };
+        if kind == Kind::SortedSet && number >= FIRST_LEAF {
+            return self.load_leaf(id, elements, now_ms);
+        }
         if number >= chunks
             || collection.chunk(number).is_some()
             || !placed()
@@ -261,11 +271,87 @@ impl Engine {
         let chunk = self.with_room(now_ms, |engine| engine.append_chunk(id, number, elements))?;
         let totals = totals_of(&self.collections, elements, kind);
         let size = item_size(CHUNK_KEY_LEN, elements.len(), false);
-        if self.collections.take_in(id, number, chunk, size, totals) {
+        self.take_in(id, number, chunk, size, totals)
+    }
+
+    /// Makes `elements` a leaf of a sorted set, whose number in the file says
+    /// nothing but that.
+    fn load_leaf(&mut self, id: u32, elements: &[u8], now_ms: u64) -> Result<(), LoadError> {
+        let collection = self.collections.get(id);
+        let number = FIRST_LEAF + collection.order().end();
+        if collection.expected_chunks().is_none()
+            || elements.is_empty()
+            || !entries_are_sound(elements, Kind::SortedSet)
+        {
+            return Err(LoadError::Inconsistent);
+        }
+        let chunk = self.with_room(now_ms, |engine| engine.append_chunk(id, number, elements))?;
+        let size = item_size(CHUNK_KEY_LEN, elements.len(), false);
+        self.take_in(id, number, chunk, size, Totals::default())
+    }
+
+    fn take_in(
+        &mut self,
+        id: u32,
+        number: usize,
+        chunk: ItemRef,
+        size: usize,
+        totals: Totals,
+    ) -> Result<(), LoadError> {
+        let sound = self.collections.take_in(id, number, chunk, size, totals);
+        let collection = self.collections.get(id);
+        let complete = collection.expected_chunks().is_none();
+        if sound && (collection.kind != Kind::SortedSet || !complete || self.put_in_order(id)) {
             Ok(())
         } else {
             Err(LoadError::Inconsistent)
         }
+    }
+
+    /// Finds the order of the leaves of a sorted set when all its chunks have
+    /// been loaded. Returns `false` if they do not have the same entries as the
+    /// other chunks, each once: then the members are in the right ones of those
+    /// as well.
+    fn put_in_order(&mut self, id: u32) -> bool {
+        let collection = self.collections.get(id);
+        if collection.len() < 2 {
+            return false;
+        }
+        let elements = |number: u32| {
+            let number = FIRST_LEAF + number as usize;
+            chunk_item(&self.log, &self.collections, id, number)
+                .1
+                .value()
+        };
+        let mut leaves: Vec<Leaf> = (0..collection.order().end() as u32)
+            .map(|number| Leaf {
+                number,
+                count: places(elements(number)).count() as u32,
+                score: Place::first(elements(number)).score,
+            })
+            .collect();
+        leaves.sort_unstable_by(|a, b| {
+            Place::first(elements(a.number)).compare(&Place::first(elements(b.number)))
+        });
+        let (mut entries, mut last) = (0, None::<Place<'_>>);
+        for place in leaves.iter().flat_map(|leaf| places(elements(leaf.number))) {
+            let chunk = self.collections.chunk_for(id, place.member);
+            let (_, item) = chunk_item(&self.log, &self.collections, id, chunk);
+            let in_order = last.is_none_or(|last| last.compare(&place).is_lt());
+            let same = element::find(item.value(), place.member, Kind::SortedSet)
+                .map(|entry| element::score_of(entry.value(item.value())))
+                .is_some_and(|score| score.to_bits() == place.score.to_bits());
+            if !in_order || !same {
+                return false;
+            }
+            (entries, last) = (entries + 1, Some(place));
+        }
+        if entries != collection.totals.entries {
+            return false;
+        }
+        self.collections
+            .change_order(id, |order| order.replace(0, &leaves));
+        true
     }
 
     /// Runs `write`, and again for as long as it fails for want of memory
