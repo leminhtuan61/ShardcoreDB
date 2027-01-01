@@ -23,11 +23,13 @@
 //! test keeps.
 
 use super::script::{Rng, Script, request};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -80,26 +82,54 @@ impl Drop for TempDir {
     }
 }
 
+/// The first of the ports on which the node of `data_dir` listens for
+/// other nodes: with enough of them for its threads, below the range from
+/// which the kernel gives a port to whoever asks for any.
+fn peer_port(data_dir: &Path) -> u16 {
+    static GIVEN: Mutex<BTreeMap<PathBuf, u16>> = Mutex::new(BTreeMap::new());
+    const COUNT: u16 = 64;
+    const RANGES: u16 = 340;
+    let mut given = GIVEN.lock().unwrap_or_else(|held| held.into_inner());
+    if let Some(port) = given.get(data_dir) {
+        return *port;
+    }
+    // Another test binary that runs at the same time begins elsewhere.
+    let begin = (std::process::id() as u16).wrapping_mul(53);
+    let port = (given.len() as u16..)
+        .map(|slot| 10_000 + begin.wrapping_add(slot) % RANGES * COUNT)
+        .filter(|port| !given.values().any(|taken| taken == port))
+        .find(|port| {
+            let all: Vec<_> = (*port..port + COUNT)
+                .map(|port| TcpListener::bind(("127.0.0.1", port)))
+                .collect();
+            all.iter().all(Result::is_ok)
+        })
+        .expect("free ports");
+    given.insert(data_dir.to_owned(), port);
+    port
+}
+
 /// The options that make the server a single replicated node with its data
-/// in `data_dir`. The peer port is never listened on: a node that is alone
-/// has nobody to listen for.
+/// in `data_dir`, and say that its cluster is new if the directory is not a
+/// node's yet. It listens for other nodes although it is alone, so each
+/// directory has ports of its own, the same at every start.
 pub fn node_args(data_dir: &Path) -> Vec<String> {
-    [
+    let peers = format!("1=127.0.0.1:{}", peer_port(data_dir));
+    let mut args = vec![
         "--peers",
-        "1=127.0.0.1:1",
+        &peers,
         "--node-id",
         "1",
         "--cluster-id",
         "1",
         "--data-dir",
         data_dir.to_str().expect("a path that is text"),
-    ]
-    .map(str::to_owned)
-    .to_vec()
+    ];
+    args.extend(first_start_args(data_dir));
+    args.into_iter().map(str::to_owned).collect()
 }
 
-/// What a node of a cluster of several is told at its first start and at
-/// no other: that the cluster is new, if its data directory `data_dir` is
+/// What a node is told at its first start and at no other: that the cluster is new, if its data directory `data_dir` is
 /// not a node's yet.
 pub fn first_start_args(data_dir: &Path) -> &'static [&'static str] {
     if data_dir.join("node.meta").exists() {

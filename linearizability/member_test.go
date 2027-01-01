@@ -127,7 +127,7 @@ func TestNetworkHandshake(t *testing.T) {
 	if _, err := raw.Read(make([]byte, 1)); err == nil {
 		t.Fatal("a connection with an unknown handshake was carried")
 	}
-	if err := network.Unusable(); err == nil || !strings.Contains(err.Error(), "version 2") {
+	if err := network.Unusable(); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("version %d", helloVersion+1)) {
 		t.Fatalf("the network after an unknown handshake: %v", err)
 	}
 }

@@ -41,6 +41,7 @@ use raft::protocompat::PbMessage;
 
 mod driving;
 mod faults;
+mod founding;
 mod members;
 mod votes;
 
@@ -70,7 +71,8 @@ fn node(fault: Fault) -> ShardNodeConfig {
 /// decides what the threads of the shards do: how often requests are
 /// handed in after a pass has ended, how often a thread is kept from
 /// running, and which of the two ways the ticks are given in that were
-/// due meanwhile; each of the first two is off in one run of three.
+/// due meanwhile; each of the first two is off in one run of three. Nodes
+/// with lasting connections found their cluster first, as servers do.
 fn node_of(seed: u64) -> ShardNodeConfig {
     let shards = [1, 3, 1, 2, 1][(seed % 5) as usize];
     ShardNodeConfig {
@@ -93,6 +95,7 @@ fn node_of(seed: u64) -> ShardNodeConfig {
         late_permille: [250, 0, 500][(seed / 5 % 3) as usize],
         stall_permille: [40, 100, 0][(seed / 3 % 3) as usize],
         ticks: [Ticks::MadeUp, Ticks::OneLate][(seed / 2 % 2) as usize],
+        founding: seed % 3 == 1,
         ..ShardNodeConfig::default()
     }
 }
@@ -1184,6 +1187,8 @@ fn a_start_syncs_every_file_of_a_log_that_it_keeps() {
             founders: 3,
             join: false,
             emptied: false,
+            peers: None,
+            life: 1,
             seed,
             now: world.clock(0),
             disk,
@@ -1234,6 +1239,8 @@ fn lone_node(id: NodeId, seed: u64) -> ShardNode {
         founders: 3,
         join: false,
         emptied: false,
+        peers: None,
+        life: 1,
         seed,
         now,
         disk: &disk,

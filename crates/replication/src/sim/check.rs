@@ -65,6 +65,14 @@ pub enum Kind {
     /// each begun in the group of shard 0, make them; see
     /// [`members`](super::members).
     Members,
+    /// A node that lost its disk takes entries, under the id it had, from
+    /// the leader of a term below one that it had already been in with a
+    /// leader or a vote: it has forgotten that term, and that leader does
+    /// not know.
+    /// The protocol has nothing that tells either of them; see *A member
+    /// that comes back without its log* in [`group`](crate::group) for
+    /// when this can lose what was acknowledged.
+    ForgottenTerm,
 }
 
 /// A property that does not hold, with what was found.
@@ -94,6 +102,7 @@ impl fmt::Display for Violation {
             Kind::NotConverged => "not converged",
             Kind::Linearizability => "linearizability",
             Kind::Members => "members",
+            Kind::ForgottenTerm => "forgotten term",
         };
         write!(f, "{name}: {}", self.detail)
     }

@@ -449,6 +449,13 @@ impl ShardLog {
         }
     }
 
+    /// The members the group began with, in a log that was opened without
+    /// any and holds nothing.
+    pub(crate) fn set_first_members(&mut self, members: Members) {
+        debug_assert!(self.base.index == 0 && self.changes.is_empty());
+        self.base_members = members;
+    }
+
     /// The entry `index` was applied and changed the members to `members`.
     ///
     /// # Panics

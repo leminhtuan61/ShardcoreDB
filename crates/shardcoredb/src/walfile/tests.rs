@@ -1725,7 +1725,7 @@ impl Node {
     ) -> Result<Self, WalError> {
         let id = config.node.id;
         let (mut disk, recovered) = Disk::open(data, config.identity(), reserve)?;
-        let links = Links::new(config.hello());
+        let links = Links::new(config.hello(), config.node.id);
         let base = snapshot.as_ref().map(|(meta, _)| meta);
         let (shard, start) = match Shard::open(config, base, &recovered.segments(), &silent()) {
             Ok(opened) => opened,

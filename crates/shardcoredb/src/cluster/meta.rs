@@ -14,7 +14,7 @@
 //! checksum of everything before it:
 //!
 //! ```text
-//! shardcoredb-node-meta 2
+//! shardcoredb-node-meta 3
 //! cluster-id 7
 //! node-id 1
 //! threads 4
@@ -32,6 +32,11 @@
 //! member 1 10.0.0.1:7000 voter
 //! member 2 10.0.0.2:7000 voter
 //! member 4 10.0.0.4:7000 learner
+//! founding founded 9a2b64f00c1d7e35 4410d9c1e07f2b68
+//! founders 3
+//! founder 1 9a2b64f00c1d7e35
+//! founder 2 07e6b1524cf8a390
+//! founder 3 c05d7719e28b346f
 //! checksum 0123456789abcdef
 //! ```
 //!
@@ -45,7 +50,12 @@
 //! **`peer` lines: the members the node began with.** They are the
 //! `--peers` of the first start of a node of a new cluster, and there are
 //! none for a node that joined a cluster later
-//! ([`ClusterState::Join`]). They are written once and never change. A
+//! ([`ClusterState::Join`]). They are written once and never change, with
+//! one exception: a node that came back empty, and was told of its cluster
+//! by one that cannot name the first nodes of it, strikes its list out,
+//! together with the members of today, in the write that says that it came
+//! back ([`NodeMeta::founded`]). Its list may not be that of the cluster,
+//! and it learns the members as a node that joins does. A
 //! shard that has no snapshot executes its log from the first entry, the
 //! changes of the members among them, and has to begin with the members
 //! the log began with ([`Roster::first`]); the members of today would make
@@ -67,16 +77,69 @@
 //!
 //! A file of version 1 has the `peer` lines and no members of today. It
 //! is read as the file of a cluster whose members never changed, which is
-//! what the servers that wrote it had, and written anew in version 2 by
-//! the start that reads it.
+//! what the servers that wrote it had.
+//!
+//! # The founding
+//!
+//! The `founding` line says how far the node is with the founding of its
+//! cluster ([`founding`](shardcoredb_replication::founding)): the stage,
+//! the number of the node and the mark of the cluster, both hexadecimal
+//! and 0 where there is none. The `founder` lines are the founders with
+//! the number of each, which a node that joined has as well, from the one
+//! that told it of the cluster. There are none in a cluster without a mark.
+//!
+//! | Stage | The node |
+//! |---|---|
+//! | `joining` | was started to join a cluster and has not been told whose member it is |
+//! | `alone` | is one of the nodes that found the cluster, and has written down its number |
+//! | `prepared` | has written down the numbers of all of them |
+//! | `founded` | is of the cluster with this mark |
+//!
+//! No shard of the node takes part in anything before the last stage. The
+//! number is drawn by the first start and stands for this directory: a
+//! node that is `founded`, and whose own number is not the one that its
+//! `founder` line has, has lost its directory since.
+//!
+//! The servers that wrote the versions 1 and 2 did not found their
+//! clusters this way. Such a file is read as that of a founded node of a
+//! cluster without a mark, `founding founded` with two zeros, and the
+//! nodes of such a cluster take each other for what they are. The start
+//! that reads a file of an earlier version writes it anew in this one.
+//!
+//! # Shards that have not caught up
+//!
+//! **The `catching-up` line: the node is a member that holds nothing, and
+//! these shards have not caught up since.** It names how that came about
+//! (`join`: it was started to join the cluster; `back`: it was started as
+//! one of the first members of a cluster that was founded already, so it
+//! was a member before and has lost its directory) and the shards, in
+//! ascending order:
+//!
+//! ```text
+//! catching-up join 1 3
+//! ```
+//!
+//! It is written with every shard, by the first start of a node that
+//! joins, and together with the mark for a node that came back empty:
+//! before any shard takes part. Until a shard has caught up with a leader
+//! of its group it grants no vote and asks for none
+//! ([`ShardConfig::began`](shardcoredb_replication::shard::ShardConfig::began)),
+//! and that has to hold over a restart. A shard that has caught up is
+//! taken off the line when the file is next written, and the line is
+//! gone with the last one. A server that goes down between a shard
+//! catching up and the writing of the file starts with that shard named
+//! still; the shard catches up again with the first entries its leader
+//! sends it. A founder, which has promised nothing before, has no such
+//! line.
 //!
 //! # Writing
 //!
 //! The file is written under a temporary name, synced, renamed, and the
-//! directory is synced, at the first start and whenever the members have
-//! changed. A server that dies before the first rename leaves no
-//! `node.meta`, and its next start is a first start again; one that dies
-//! before a later rename leaves the file as it was.
+//! directory is synced: at the first start, with every stage of the
+//! founding, whenever the members have changed and when a shard has caught
+//! up. A server that dies before the first rename leaves no `node.meta`,
+//! and its next start is a first start again; one that dies before a later
+//! rename leaves the file as it was.
 
 use std::fs::{self, File};
 use std::io::{self, Write as _};
@@ -84,6 +147,8 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::str::FromStr;
 
+use shardcoredb_replication::founding::{Founding, Mark, Numbers, Record, Stage};
+use shardcoredb_replication::group::Began;
 use shardcoredb_replication::members::{Member, MemberRole, MemberTable};
 use shardcoredb_replication::{entry, wal};
 use xxhash_rust::xxh3::xxh3_64;
@@ -97,6 +162,10 @@ use crate::snapshot::{REPLICATED_FORMAT_VERSION, REPLICATED_IDS_FORMAT_VERSION};
 
 /// The version of the file that has no members of today.
 const META_VERSION_1: u32 = 1;
+
+/// The version of the file that says nothing of a founding, and of no
+/// shard that it has not caught up.
+const META_VERSION_2: u32 = 2;
 
 /// The members a cluster begins with when it is started with these
 /// `--peers`: all of them vote, each at its address, and nothing has
@@ -121,7 +190,7 @@ pub fn peers_of(table: &MemberTable) -> Vec<Peer> {
 
 /// What a start knows of the members of the cluster before a shard has
 /// read its files; see the [module](self).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Roster {
     /// The members the node began with; none for a node that joined.
     pub first: MemberTable,
@@ -136,9 +205,71 @@ pub struct Roster {
     /// node's own entry in `--peers`. Never what the members say of this
     /// node, which is where the others reach it.
     pub listen: Option<SocketAddr>,
+    /// The shards that have not caught up since the node was empty, as
+    /// `node.meta` has them.
+    pub catching_up: Option<CatchingUp>,
+    /// How far the node is with the founding of its cluster, as
+    /// `node.meta` has it.
+    pub founding: Record,
+}
+
+impl Default for Roster {
+    fn default() -> Self {
+        Self {
+            first: MemberTable::default(),
+            known: MemberTable::default(),
+            hints: Vec::new(),
+            listen: None,
+            catching_up: None,
+            founding: Record::unmarked(),
+        }
+    }
+}
+
+/// The shards of a node that have not caught up since the node was empty;
+/// see the [module](self).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatchingUp {
+    /// How the node came to be a member that holds nothing.
+    pub began: Began,
+    /// The shards, in ascending order; at least one.
+    pub shards: Vec<u32>,
+}
+
+impl CatchingUp {
+    /// Every shard of a node with `threads` threads; `None` for none.
+    pub fn all(began: Began, threads: u32) -> Option<Self> {
+        (threads > 0).then(|| Self {
+            began,
+            shards: (0..threads).collect(),
+        })
+    }
+
+    /// What is left of `of` when `shard` has caught up.
+    pub fn without(of: &Option<Self>, shard: u32) -> Option<Self> {
+        let mut left = of.clone()?;
+        left.shards.retain(|other| *other != shard);
+        (!left.shards.is_empty()).then_some(left)
+    }
 }
 
 impl Roster {
+    /// The part of `node`, the node of this data directory, in the
+    /// founding of its cluster.
+    pub fn founding(&self, node: u64) -> Founding {
+        Founding::new(node, &self.first.voters(), self.founding.clone())
+    }
+
+    /// `Some` if `shard` has not caught up since the node was empty, with
+    /// how that came about.
+    pub fn began(&self, shard: u32) -> Option<Began> {
+        let catching_up = self.catching_up.as_ref()?;
+        catching_up
+            .shards
+            .contains(&shard)
+            .then_some(catching_up.began)
+    }
+
     /// The other nodes to connect to for a shard whose group has the
     /// members `table` (none, on a node that joins and has not been
     /// told), each with the address to reach it at: the members, and
@@ -177,7 +308,7 @@ impl Settings {
         self.validate().map_err(Error::Invalid)?;
         self.validate_ports(threads, client)
             .map_err(Error::Invalid)?;
-        let given = NodeMeta::of(self, threads);
+        let mut given = NodeMeta::of(self, threads);
         let dir = &self.data_dir;
         let lock = DirLock::acquire(dir)?;
         let stored = NodeMeta::read(dir)?;
@@ -191,10 +322,26 @@ impl Settings {
             }
         }
         let found = stored.is_some();
+        // A start that ended before the cluster was founded has left a
+        // node that is as new as before: no shard has taken part.
+        let unfounded = stored.as_ref().is_some_and(|(stored, _)| {
+            matches!(stored.founding.stage, Stage::Alone | Stage::Prepared(_))
+        });
+        if let (true, Some((stored, _))) = (unfounded, &stored) {
+            // It can only be founded between the nodes that the directory
+            // and every other node has written down.
+            if stored.peers != given.peers {
+                return Err(Error::Unfounded {
+                    path: dir.clone(),
+                    stored: stored.peers.clone(),
+                    given: given.peers,
+                });
+            }
+        }
         let new = self.cluster_state == ClusterState::New;
         let join = self.cluster_state == ClusterState::Join;
         let shard = shard_directory(dir);
-        if found && new {
+        if found && new && !unfounded {
             return Err(Error::NotNew {
                 path: dir.clone(),
                 holds: format!("{META_NAME}, the file of a node that has started"),
@@ -221,7 +368,7 @@ impl Settings {
                 });
             }
         }
-        if !found && !new && !join && self.peers.len() > 1 {
+        if !found && !new && !join {
             let found = match (&lock, shard.is_some() || holds_files(dir)) {
                 (None, _) => Found::Missing,
                 (Some(_), false) => Found::Empty,
@@ -252,13 +399,18 @@ impl Settings {
                 warnings.extend(stored.peers_warning(self));
                 (stored, Some(version))
             }
-            None => (given, None),
+            None => {
+                given.founding = self.founding(crate::cluster::random());
+                (given, None)
+            }
         };
         let roster = Roster {
             first: table_of(&meta.peers),
             known: meta.members.clone(),
             hints: self.peers.clone(),
             listen: self.listens_at(client.ip()),
+            catching_up: meta.catching_up.clone(),
+            founding: meta.founding.clone(),
         };
         Ok(Claim {
             meta,
@@ -267,6 +419,18 @@ impl Settings {
             roster,
             warnings,
         })
+    }
+
+    /// What the first start of a node with these settings writes down of
+    /// the founding, with the number it has drawn.
+    fn founding(&self, number: u64) -> Record {
+        match self.cluster_state {
+            ClusterState::Join => Record::joining(),
+            ClusterState::New | ClusterState::Existing => {
+                let founders: Vec<u64> = self.peers.iter().map(|peer| peer.id).collect();
+                Record::founder(self.node_id, &founders, number)
+            }
+        }
     }
 }
 
@@ -437,6 +601,11 @@ pub struct NodeMeta {
     /// The members of today, as the group of the first shard had applied
     /// them when the file was written.
     pub members: MemberTable,
+    /// How far the node is with the founding of its cluster.
+    pub founding: Record,
+    /// The shards that have not caught up since the node was empty;
+    /// `None` if all have.
+    pub catching_up: Option<CatchingUp>,
 }
 
 /// Whether [`NodeMeta::open`] found the data directory new.
@@ -450,7 +619,9 @@ pub enum Opened {
 
 impl NodeMeta {
     /// What a server with these settings and `threads` threads records,
-    /// with the layout and the format versions of this build.
+    /// with the layout and the format versions of this build. The number of
+    /// a node that founds a cluster is 1 here; [`Settings::prepare`] draws
+    /// one.
     pub fn of(settings: &Settings, threads: usize) -> Self {
         // A node that joins begins with no members: it is told them.
         let mut peers = match settings.cluster_state {
@@ -458,16 +629,48 @@ impl NodeMeta {
             ClusterState::New | ClusterState::Existing => settings.peers.clone(),
         };
         peers.sort_by_key(|peer| peer.id);
+        let threads = u32::try_from(threads).unwrap_or(u32::MAX);
+        // What the first start of a node that joins writes: no shard has
+        // caught up with anybody.
+        let catching_up = match settings.cluster_state {
+            ClusterState::Join => CatchingUp::all(Began::Join, threads),
+            ClusterState::New | ClusterState::Existing => None,
+        };
         Self {
             cluster_id: settings.cluster_id,
             node_id: settings.node_id,
-            threads: u32::try_from(threads).unwrap_or(u32::MAX),
+            threads,
             shard_layout: SHARD_LAYOUT,
             log_format: wal::FORMAT_VERSION,
             entry_format: u32::from(entry::FORMAT_VERSION),
             snapshot_format: REPLICATED_FORMAT_VERSION,
             members: table_of(&peers),
             peers,
+            founding: settings.founding(1),
+            catching_up,
+        }
+    }
+
+    /// Takes over what the founding has come to, to be written with the
+    /// next [`write`](Self::write). A node that came back empty to a
+    /// cluster that is founded has no shard that has caught up.
+    ///
+    /// With `unsure` it does not know which nodes have founded the cluster
+    /// ([`Founding::unsure`]), and the members it was started with are
+    /// struck out.
+    pub fn founded(&mut self, record: Record, unsure: bool) {
+        let was = self.founding.mark();
+        self.founding = record;
+        let back = was.is_none()
+            && self.founding.mark().is_some()
+            && !self.founding.founder_of(self.node_id)
+            && self.catching_up.is_none();
+        if back {
+            self.catching_up = CatchingUp::all(Began::Back, self.threads);
+        }
+        if unsure {
+            self.peers.clear();
+            self.members = MemberTable::default();
         }
     }
 
@@ -515,14 +718,49 @@ impl NodeMeta {
                 text.push_str(&format!("member {} {} {role}\n", member.id, member.address));
             }
         }
+        if version != META_VERSION_1 && version != META_VERSION_2 {
+            self.encode_founding(&mut text);
+            if let Some(catching_up) = &self.catching_up {
+                let began = match catching_up.began {
+                    Began::Back => "back",
+                    Began::Join => "join",
+                };
+                text.push_str(&format!("catching-up {began}"));
+                for shard in &catching_up.shards {
+                    text.push_str(&format!(" {shard}"));
+                }
+                text.push('\n');
+            }
+        }
         let checksum = xxh3_64(text.as_bytes());
         text.push_str(&format!("checksum {checksum:016x}\n"));
         text
     }
 
+    /// Appends the lines of the founding.
+    fn encode_founding(&self, text: &mut String) {
+        let (stage, numbers) = match &self.founding.stage {
+            Stage::Joining => ("joining", None),
+            Stage::Alone => ("alone", None),
+            Stage::Prepared(numbers) => ("prepared", Some(numbers)),
+            Stage::Founded { numbers, .. } => ("founded", numbers.as_ref()),
+        };
+        let mark = self.founding.mark().unwrap_or(Mark::NONE);
+        let founders: Vec<(u64, u64)> = numbers.map_or_else(Vec::new, |all| all.iter().collect());
+        text.push_str(&format!(
+            "founding {stage} {:016x} {mark}\nfounders {}\n",
+            self.founding.number,
+            founders.len()
+        ));
+        for (node, number) in founders {
+            text.push_str(&format!("founder {node} {number:016x}\n"));
+        }
+    }
+
     /// Reads the contents of the file `path`; the path is only for the
     /// error. A file of version 1 is read as that of a cluster whose
-    /// members never changed.
+    /// members never changed, and one of version 1 or 2 as that of a
+    /// cluster without a mark.
     pub fn decode(bytes: &[u8], path: &Path) -> Result<Self, Error> {
         Self::decode_version(bytes, path).map(|(meta, _)| meta)
     }
@@ -539,6 +777,7 @@ impl NodeMeta {
             None if text.is_empty() => return Err(damaged("it is empty".to_owned())),
             None => return Err(damaged("it does not begin as a node.meta file".to_owned())),
             Some(version) if version == META_VERSION.to_string() => META_VERSION,
+            Some(version) if version == META_VERSION_2.to_string() => META_VERSION_2,
             Some(version) if version == META_VERSION_1.to_string() => META_VERSION_1,
             Some(version) => {
                 return Err(Error::MetaVersion {
@@ -583,7 +822,7 @@ impl NodeMeta {
             ));
         }
 
-        let mut lines = body.lines().skip(1);
+        let mut lines = body.lines().skip(1).peekable();
         let mut field = |name: &str| {
             lines
                 .next()
@@ -657,6 +896,45 @@ impl NodeMeta {
             MemberTable::new(epoch, highest_id, members)
                 .ok_or("its members are not those of a cluster")?
         };
+        let founding = match version {
+            META_VERSION_1 | META_VERSION_2 => Record::unmarked(),
+            _ => {
+                let line = field("founding")?;
+                let count: usize = number("founders", field("founders")?)?;
+                let mut founders = Vec::new();
+                for _ in 0..count {
+                    let founder = field("founder")?;
+                    let read = || {
+                        let (node, number) = founder.split_once(' ')?;
+                        let number = u64::from_str_radix(number, 16).ok()?;
+                        Some((node.parse::<u64>().ok()?, number))
+                    };
+                    let invalid = || format!("the field 'founder' has the value '{founder}'");
+                    founders.push(read().ok_or_else(invalid)?);
+                }
+                decode_founding(line, founders)
+                    .ok_or_else(|| format!("the field 'founding' has the value '{line}'"))?
+            }
+        };
+        // Not in every file: only while a shard has not caught up.
+        let mut catching_up = None;
+        if let Some(line) = lines.next_if(|line| line.starts_with("catching-up ")) {
+            let invalid = || format!("the field 'catching-up' has the value '{line}'");
+            let mut parts = line.split(' ').skip(1);
+            let began = match parts.next() {
+                Some("back") => Began::Back,
+                Some("join") => Began::Join,
+                _ => return Err(invalid()),
+            };
+            let shards: Result<Vec<u32>, _> = parts.map(str::parse).collect();
+            let shards = shards.map_err(|_| invalid())?;
+            let below = |shard: &u32| *shard < threads;
+            if shards.is_empty() || !shards.is_sorted_by(|a, b| a < b) || !shards.iter().all(below)
+            {
+                return Err(invalid());
+            }
+            catching_up = Some(CatchingUp { began, shards });
+        }
         Ok(Self {
             cluster_id,
             node_id,
@@ -667,6 +945,8 @@ impl NodeMeta {
             snapshot_format,
             peers,
             members,
+            founding,
+            catching_up,
         })
     }
 
@@ -791,9 +1071,20 @@ impl NodeMeta {
     /// goes down. For the members of today, after a change of them, and
     /// for a file of an earlier version at the start; one call at a time.
     pub fn write(&self, dir: &Path) -> io::Result<()> {
-        crate::cluster::place("meta-write");
+        self.write_at(dir, ["meta-write", "meta-rename"])
+    }
+
+    /// As [`write`](Self::write), for a step of the founding.
+    pub fn write_founding(&self, dir: &Path) -> io::Result<()> {
+        self.write_at(dir, ["founding-write", "founding-rename"])
+    }
+
+    /// Writes the file anew; `places` are the names of the two places at
+    /// which a test may end the server.
+    fn write_at(&self, dir: &Path, places: [&str; 2]) -> io::Result<()> {
+        crate::cluster::place(places[0]);
         self.write_temporary(dir)?;
-        crate::cluster::place("meta-rename");
+        crate::cluster::place(places[1]);
         publish(dir)
     }
 
@@ -829,6 +1120,34 @@ impl NodeMeta {
         file.write_all(self.encode().as_bytes())?;
         file.sync_all()
     }
+}
+
+/// Reads the value of the field `founding` with the founders that follow
+/// it. `None` if that is nothing a node writes.
+fn decode_founding(line: &str, founders: Vec<(u64, u64)>) -> Option<Record> {
+    let mut parts = line.split(' ');
+    let (stage, number, mark) = (parts.next()?, parts.next()?, parts.next()?);
+    let number = u64::from_str_radix(number, 16).ok()?;
+    let mark = Mark(u64::from_str_radix(mark, 16).ok()?);
+    let none = founders.is_empty();
+    let numbers = Numbers::new(founders)?;
+    let stage = match stage {
+        "joining" if none => Stage::Joining,
+        "alone" if none => Stage::Alone,
+        "prepared" => Stage::Prepared(numbers),
+        "founded" => Stage::Founded {
+            mark,
+            numbers: (!none).then_some(numbers),
+        },
+        _ => return None,
+    };
+    let record = Record { number, stage };
+    // The rest of what makes one is checked where it is read from other
+    // nodes.
+    let mut bytes = Vec::new();
+    record.encode(&mut bytes);
+    let (read, _) = Record::decode(&bytes)?;
+    (read == record && parts.next().is_none()).then_some(record)
 }
 
 /// Second half of writing the file: the rename, which is what makes the
@@ -944,13 +1263,21 @@ mod tests {
         settings.cluster_state = ClusterState::New;
         let claim = settings.prepare(4, client(6379)).unwrap();
         let meta = claim.meta().clone();
-        assert_eq!(meta, NodeMeta::of(&settings, 4));
-        assert!(claim.first_start());
+        // All of it follows from the settings but the number it has drawn.
+        let number = meta.founding.number;
+        let expected = NodeMeta {
+            founding: settings.founding(number),
+            ..NodeMeta::of(&settings, 4)
+        };
+        assert_eq!(meta, expected);
+        assert!(claim.first_start() && number != 0);
         assert!(!settings.data_dir.exists());
         drop(claim);
         settings.data_dir = dir.0.clone();
         meta.write_temporary(&dir.0).unwrap();
-        assert_eq!(settings.prepare(4, client(6379)).unwrap().meta(), &meta);
+        let again = settings.prepare(4, client(6379)).unwrap();
+        assert_ne!(again.meta().founding.number, number, "drawn anew");
+        drop(again);
         assert!(!meta.check(&dir.0).unwrap());
         assert!(!dir.meta().exists());
         assert!(dir.0.join(META_TMP_NAME).is_file());
@@ -1022,6 +1349,15 @@ mod tests {
         let lock = claim.open(&settings.data_dir).unwrap();
         assert_eq!(names(&settings.data_dir), [LOCK_NAME, META_NAME]);
         drop(lock);
+        // As long as the cluster is not founded it is as new as before,
+        // and a start may say so.
+        let (mut meta, _) = NodeMeta::read(&settings.data_dir).unwrap().unwrap();
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(!claim.first_start() && claim.meta() == &meta);
+        drop(claim);
+        let numbers = vec![(1, meta.founding.number), (2, 22), (3, 33)];
+        meta.founded(founded(numbers), false);
+        meta.write(&settings.data_dir).unwrap();
         let error = settings.prepare(4, client(6379)).unwrap_err();
         assert!(matches!(error, Error::NotNew { .. }), "{error}");
         assert!(error.to_string().contains("without --cluster-state new"));
@@ -1049,14 +1385,193 @@ mod tests {
         );
     }
 
+    /// What node 1 writes down whose cluster was founded with `numbers`.
+    fn founded(numbers: Vec<(u64, u64)>) -> Record {
+        let number = numbers.iter().find(|(node, _)| *node == 1).unwrap().1;
+        let numbers = Numbers::new(numbers).unwrap();
+        let mark = Mark::of(&numbers);
+        let numbers = Some(numbers);
+        let stage = Stage::Founded { mark, numbers };
+        Record { number, stage }
+    }
+
     #[test]
-    fn a_node_that_is_alone_starts_on_an_empty_directory() {
+    fn every_stage_of_the_founding_is_written_and_read() {
+        let dir = TempDir::new();
+        let mut settings = settings();
+        settings.data_dir = dir.0.clone();
+        settings.cluster_state = ClusterState::New;
+        drop(
+            settings
+                .prepare(4, client(6379))
+                .unwrap()
+                .open(&dir.0)
+                .unwrap(),
+        );
+        let (mut meta, _) = NodeMeta::read(&dir.0).unwrap().unwrap();
+        let number = meta.founding.number;
+        let lines = |meta: &NodeMeta| {
+            let text = meta.encode();
+            let from = text.find("founding ").unwrap();
+            let to = text.find("checksum ").unwrap();
+            text[from..to].to_owned()
+        };
+        let none = "0000000000000000";
+        let alone = format!("founding alone {number:016x} {none}\nfounders 0\n");
+        assert_eq!(lines(&meta), alone);
+        let given = vec![(1, number), (2, 0x22), (3, 0x33)];
+        let numbers = Numbers::new(given.clone()).unwrap();
+        let founders = format!(
+            "founders 3\nfounder 1 {number:016x}\nfounder 2 0000000000000022\n\
+             founder 3 0000000000000033\n"
+        );
+        meta.founded(
+            Record {
+                number,
+                stage: Stage::Prepared(numbers),
+            },
+            false,
+        );
+        let prepared = format!("founding prepared {number:016x} {none}\n{founders}");
+        assert_eq!(lines(&meta), prepared);
+        meta.write(&dir.0).unwrap();
+        assert_eq!(NodeMeta::read(&dir.0).unwrap().unwrap().0, meta);
+
+        // Until it is founded, it is so with the nodes it began with only.
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(!claim.roster().founding(1).founder());
+        drop(claim);
+        let first = settings.peers.clone();
+        settings.peers.pop();
+        let error = settings.prepare(4, client(6379)).unwrap_err();
+        assert!(matches!(error, Error::Unfounded { .. }), "{error}");
+        for part in [
+            PEERS,
+            "1=10.0.0.1:7000,2=10.0.0.2:7000. ",
+            "empty the data directory",
+        ] {
+            assert!(error.to_string().contains(part), "'{part}': {error}");
+        }
+
+        // A founder is a member like any other, whatever `--peers` says
+        // from now on.
+        meta.founded(founded(given), false);
+        let mark = meta.founding.mark().unwrap();
+        let text = format!("founding founded {number:016x} {mark}\n{founders}");
+        assert_eq!(lines(&meta), text);
+        assert_eq!(meta.catching_up, None);
+        meta.write(&dir.0).unwrap();
+        assert_eq!(NodeMeta::read(&dir.0).unwrap().unwrap().0, meta);
+        settings.cluster_state = ClusterState::Existing;
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(claim.roster().founding(1).founder());
+        drop(claim);
+        settings.peers = first;
+
+        // One that comes back empty finds another number for itself, and
+        // has every shard to catch up, by the very write that says so.
+        meta.founding = Record {
+            number: 0x44,
+            stage: Stage::Alone,
+        };
+        let mut lost = founded(vec![(1, number), (2, 0x22), (3, 0x33)]);
+        lost.number = 0x44;
+        meta.founded(lost, false);
+        assert_eq!(meta.catching_up, CatchingUp::all(Began::Back, 4));
+        assert!(lines(&meta).ends_with("founder 3 0000000000000033\ncatching-up back 0 1 2 3\n"));
+        meta.write(&dir.0).unwrap();
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(!claim.roster().founding(1).founder());
+        assert_eq!(claim.roster().began(3), Some(Began::Back));
+
+        // It had the members it was started with. If it is not known that
+        // they are those of the cluster, it has none from now on, and has
+        // come back all the same.
+        assert_eq!(claim.roster().first, table_of(&meta.peers));
+        drop(claim);
+        let mut unsure = meta.clone();
+        unsure.founding = Record {
+            number: 0x44,
+            stage: Stage::Alone,
+        };
+        unsure.catching_up = None;
+        let told = Record {
+            number: 0x44,
+            stage: Record::unmarked().stage,
+        };
+        unsure.founded(told, true);
+        unsure.write(&dir.0).unwrap();
+        assert_eq!(NodeMeta::read(&dir.0).unwrap().unwrap().0, unsure);
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        let roster = claim.roster();
+        assert!(roster.first.is_empty() && roster.known.is_empty());
+        assert_eq!(roster.began(3), Some(Began::Back));
+        assert_eq!(roster.hints, settings.peers);
+        assert!(roster.founding(1).says().founders.is_empty());
+        drop(claim);
+
+        // One that joins has the founders from the node that told it.
+        let mut joins = unsure.clone();
+        joins.founding = Record::joining();
+        joins.catching_up = CatchingUp::all(Began::Join, 4);
+        let mut told = meta.founding.clone();
+        told.number = 0;
+        joins.founded(told, false);
+        assert!(lines(&joins).contains("\nfounders 3\nfounder 1 "));
+        assert_eq!(joins.catching_up, CatchingUp::all(Began::Join, 4));
+        joins.write(&dir.0).unwrap();
+        assert_eq!(NodeMeta::read(&dir.0).unwrap().unwrap().0, joins);
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!(!claim.roster().founding(1).founder());
+        assert_eq!(claim.roster().founding(1).says().founders, [1, 2, 3]);
+        drop(claim);
+
+        // What no node writes is a damaged file.
+        let good = lines(&meta);
+        let path = Path::new("f");
+        let with = |lines: &str| {
+            sealed(
+                &meta
+                    .encode()
+                    .split("checksum ")
+                    .next()
+                    .unwrap()
+                    .replace(&good, lines),
+            )
+        };
+        assert!(NodeMeta::decode(with(&good).as_bytes(), path).is_ok());
+        let one = format!("{none}\nfounders 0\n");
+        for line in [
+            String::new(),
+            format!("founding alone {one}"),
+            format!("founding joining 0000000000000001 {one}"),
+            format!("founding prepared 0000000000000001 {one}"),
+            format!("founding begun 0000000000000001 {one}"),
+            format!("founding founded 0000000000000001 {one} x"),
+            good.replace("founders 3", "founders 2"),
+            good.replace("founder 2 ", "founder 4 "),
+            good.replace("founder 2 ", "founder x "),
+            good.replace(&mark.to_string(), none),
+            good.replace("000022", "000023"),
+        ] {
+            let error = NodeMeta::decode(with(&line).as_bytes(), path).unwrap_err();
+            assert!(matches!(error, Error::Damaged { .. }), "{line}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_node_that_is_alone_is_told_that_it_is_new_like_any_other() {
         let dir = TempDir::new();
         let mut settings = with(&["--peers", "1=10.0.0.1:7000"]).unwrap().unwrap();
         settings.data_dir = dir.0.join("data");
+        // Its cluster may have grown, and it may have lost its disk.
+        let error = settings.prepare(4, client(6379)).unwrap_err();
+        assert!(matches!(error, Error::NoMeta { .. }), "{error}");
+        settings.cluster_state = ClusterState::New;
         let claim = settings.prepare(4, client(6379)).unwrap();
         assert!(claim.first_start());
         drop(claim.open(&settings.data_dir).unwrap());
+        settings.cluster_state = ClusterState::Existing;
         assert!(!settings.prepare(4, client(6379)).unwrap().first_start());
         // The first start of a cluster is the first start of any cluster.
         settings.cluster_state = ClusterState::New;
@@ -1106,12 +1621,13 @@ mod tests {
         assert_eq!(meta.snapshot_format, REPLICATED_FORMAT_VERSION);
         let text = meta.encode();
         let expected = format!(
-            "shardcoredb-node-meta 2\ncluster-id 7\nnode-id 1\nthreads 4\n\
+            "shardcoredb-node-meta 3\ncluster-id 7\nnode-id 1\nthreads 4\n\
              shard-layout {SHARD_LAYOUT:016x}\nlog-format 2\nentry-format 1\n\
              snapshot-format 3\npeers 3\npeer 1 10.0.0.1:7000\npeer 2 10.0.0.2:7000\n\
              peer 3 10.0.0.3:7000\nmembers-epoch 0\nhighest-id 3\nmembers 3\n\
              member 1 10.0.0.1:7000 voter\nmember 2 10.0.0.2:7000 voter\n\
-             member 3 10.0.0.3:7000 voter\nchecksum "
+             member 3 10.0.0.3:7000 voter\n\
+             founding alone 0000000000000001 0000000000000000\nfounders 0\nchecksum "
         );
         assert!(text.starts_with(&expected), "{text}");
         assert_eq!(text.len(), expected.len() + 17);
@@ -1426,7 +1942,7 @@ mod tests {
         );
         damaged(
             field("members 3", "members 2").as_bytes(),
-            "not in the form the server writes",
+            "the field 'founding' is missing",
         );
         damaged(
             field(
@@ -1479,6 +1995,7 @@ mod tests {
     fn the_members_of_today_are_written_beside_those_the_node_began_with() {
         let dir = TempDir::new();
         let mut meta = NodeMeta::of(&settings(), 4);
+        meta.founding = Record::unmarked();
         meta.open(&dir.0).unwrap();
         let first = meta.peers.clone();
         meta.members = changed();
@@ -1488,7 +2005,8 @@ mod tests {
         let expected = "peers 3\npeer 1 10.0.0.1:7000\npeer 2 10.0.0.2:7000\n\
              peer 3 10.0.0.3:7000\nmembers-epoch 2\nhighest-id 4\nmembers 3\n\
              member 1 10.0.0.1:7000 voter\nmember 2 10.0.0.2:7000 voter\n\
-             member 4 10.0.0.4:7000 learner\nchecksum ";
+             member 4 10.0.0.4:7000 learner\nfounding founded 0000000000000000 0000000000000000\n\
+             founders 0\nchecksum ";
         assert!(text.contains(expected), "{text}");
         let (read, version) = NodeMeta::read(&dir.0).unwrap().unwrap();
         assert_eq!((&read, version), (&meta, META_VERSION));
@@ -1565,7 +2083,79 @@ mod tests {
     }
 
     #[test]
-    fn a_file_of_version_1_is_read_and_brought_forward() {
+    fn the_shards_that_have_not_caught_up_are_named_until_they_have() {
+        let dir = TempDir::new();
+        let mut settings = settings();
+        settings.data_dir = dir.0.clone();
+        settings.cluster_state = ClusterState::Join;
+        // The first start of a node that joins names every shard, before
+        // any of them runs.
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        for shard in 0..4 {
+            assert_eq!(claim.roster().began(shard), Some(Began::Join));
+        }
+        assert_eq!(claim.roster().began(4), None);
+        drop(claim.open(&dir.0).unwrap());
+        let (mut meta, _) = NodeMeta::read(&dir.0).unwrap().unwrap();
+        assert_eq!(meta.catching_up, CatchingUp::all(Began::Join, 4));
+
+        // A shard that has caught up is taken off, and the next start
+        // knows which have not.
+        meta.catching_up = CatchingUp::without(&meta.catching_up, 2);
+        meta.catching_up = CatchingUp::without(&meta.catching_up, 0);
+        meta.write(&dir.0).unwrap();
+        let text = fs::read_to_string(dir.meta()).unwrap();
+        assert!(
+            text.contains("founders 0\ncatching-up join 1 3\nchecksum "),
+            "{text}"
+        );
+        settings.cluster_state = ClusterState::Existing;
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        let began: Vec<_> = (0..4).map(|shard| claim.roster().began(shard)).collect();
+        assert_eq!(began, [None, Some(Began::Join), None, Some(Began::Join)]);
+        drop(claim);
+
+        // With the last one the line is gone, and stays gone.
+        meta.catching_up = CatchingUp::without(&meta.catching_up, 3);
+        meta.catching_up = CatchingUp::without(&meta.catching_up, 1);
+        assert_eq!(meta.catching_up, None);
+        meta.write(&dir.0).unwrap();
+        let text = fs::read_to_string(dir.meta()).unwrap();
+        assert!(!text.contains("catching-up"), "{text}");
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert!((0..4).all(|shard| claim.roster().began(shard).is_none()));
+        assert_eq!(NodeMeta::read(&dir.0).unwrap().unwrap().0, meta);
+
+        // A line that the server would not write is a damaged file.
+        let good = "catching-up join 1 3\n";
+        let with = |line: &str| {
+            let mut meta = NodeMeta::of(&settings, 4);
+            meta.catching_up = Some(CatchingUp {
+                began: Began::Join,
+                shards: vec![1, 3],
+            });
+            let text = meta.encode();
+            let body = text.split("checksum ").next().unwrap().replace(good, line);
+            sealed(&body)
+        };
+        let path = Path::new("f");
+        assert!(NodeMeta::decode(with(good).as_bytes(), path).is_ok());
+        for line in [
+            "catching-up join\n",
+            "catching-up join 3 1\n",
+            "catching-up join 1 1\n",
+            "catching-up join 1 4\n",
+            "catching-up again 1 3\n",
+            "catching-up join 1 x\n",
+            "catching-up join 1 3\ncatching-up join 1 3\n",
+        ] {
+            let error = NodeMeta::decode(with(line).as_bytes(), path).unwrap_err();
+            assert!(matches!(error, Error::Damaged { .. }), "{line}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_an_earlier_version_is_read_and_brought_forward() {
         let dir = TempDir::new();
         let mut settings = settings();
         settings.data_dir = dir.0.clone();
@@ -1579,7 +2169,12 @@ mod tests {
         // Read as the file of a cluster whose members never changed.
         let (read, version) = NodeMeta::read(&dir.0).unwrap().unwrap();
         assert_eq!(version, META_VERSION_1);
-        assert_eq!(read, NodeMeta::of(&settings, 4));
+        // It is founded, without a mark.
+        let expected = NodeMeta {
+            founding: Record::unmarked(),
+            ..NodeMeta::of(&settings, 4)
+        };
+        assert_eq!(read, expected);
         // Checked like any other, and left alone until the server starts.
         let error = settings.prepare(8, client(6379)).unwrap_err();
         assert!(matches!(error, Error::Mismatch { .. }), "{error}");
@@ -1587,16 +2182,31 @@ mod tests {
         assert!(!claim.first_start() && claim.warnings().is_empty());
         assert_eq!(claim.roster().first, claim.roster().known);
         assert_eq!(fs::read_to_string(dir.meta()).unwrap(), text);
+        assert!(claim.roster().catching_up.is_none());
+        assert_eq!(claim.roster().founding.mark(), Some(Mark::NONE));
         drop(claim.open(&dir.0).unwrap());
-        assert_eq!(
-            fs::read_to_string(dir.meta()).unwrap(),
-            NodeMeta::of(&settings, 4).encode()
-        );
+        assert_eq!(fs::read_to_string(dir.meta()).unwrap(), expected.encode());
         assert_eq!(
             NodeMeta::read(&dir.0).unwrap().unwrap().1,
             META_VERSION,
             "written anew"
         );
+        // So is a file of version 2, which has the members of today.
+        old.snapshot_format = REPLICATED_FORMAT_VERSION;
+        let text = old.encode_as(META_VERSION_2);
+        assert!(text.contains("\nhighest-id 3\n") && !text.contains("founding"));
+        fs::write(dir.meta(), &text).unwrap();
+        let claim = settings.prepare(4, client(6379)).unwrap();
+        assert_eq!(claim.roster().founding, Record::unmarked());
+        drop(claim.open(&dir.0).unwrap());
+        assert_eq!(fs::read_to_string(dir.meta()).unwrap(), expected.encode());
+        // A start that says the cluster is new is refused.
+        settings.cluster_state = ClusterState::New;
+        let error = settings.prepare(4, client(6379)).unwrap_err();
+        assert!(matches!(error, Error::NotNew { .. }), "{error}");
+        settings.cluster_state = ClusterState::Existing;
+        old.snapshot_format = REPLICATED_IDS_FORMAT_VERSION;
+        let text = old.encode_as(META_VERSION_1);
         // A file of version 1 with something of version 2 in it is not
         // one.
         let mixed = text.replace("checksum", "members-epoch 0\nchecksum");
@@ -1630,7 +2240,11 @@ mod tests {
         drop(claim.open(&settings.data_dir).unwrap());
         let text = fs::read_to_string(settings.data_dir.join(META_NAME)).unwrap();
         assert!(
-            text.contains("\npeers 0\nmembers-epoch 0\nhighest-id 0\nmembers 0\nchecksum "),
+            text.contains(
+                "\npeers 0\nmembers-epoch 0\nhighest-id 0\nmembers 0\n\
+                 founding joining 0000000000000000 0000000000000000\nfounders 0\n\
+                 catching-up join 0 1 2 3\nchecksum "
+            ),
             "{text}"
         );
 
@@ -1711,14 +2325,14 @@ mod tests {
         let dir = TempDir::new();
         fs::write(
             dir.meta(),
-            sealed("shardcoredb-node-meta 3\ncluster-id 7\n"),
+            sealed("shardcoredb-node-meta 4\ncluster-id 7\n"),
         )
         .unwrap();
         let error = NodeMeta::of(&settings(), 4).open(&dir.0).unwrap_err();
         let message = error.to_string();
         assert!(matches!(error, Error::MetaVersion { .. }), "{message}");
         assert!(
-            message.contains("has format version 3, this server reads the versions 1 and 2"),
+            message.contains("has format version 4, this server reads the versions 1 to 3"),
             "{message}"
         );
     }

@@ -14,10 +14,10 @@
 //! A server started with `--peers` (and built with the feature
 //! `replication`) makes the data directory its own, and each thread opens
 //! its shard from the shard's newest snapshot and its log there before the
-//! server serves anything; see the module `replicated` of the worker. With
-//! more nodes than this one in the list, each thread also listens for the
-//! same thread of the other nodes, and the threads share what the node
-//! knows of itself ([`NodeStatus`](crate::cluster::NodeStatus)).
+//! server serves anything; see the module `replicated` of the worker. Each
+//! thread also listens for the same thread of other nodes, and the threads
+//! share what the node knows of itself
+//! ([`NodeStatus`](crate::cluster::NodeStatus)).
 //!
 //! Such a server holds a lock on its data directory for as long as it
 //! runs, taken before anything in the directory is read. And it creates
@@ -438,7 +438,7 @@ impl Server {
             // Where the node listens is where --peers says it is reached,
             // unless --peer-listen says otherwise; never what the members
             // say of it.
-            if let (false, Some(listens)) = (others.is_empty(), roster.listen) {
+            if let Some(listens) = roster.listen {
                 let unreachable =
                     |error: &dyn std::fmt::Display| StartError::Peers(error.to_string());
                 // One wait for all of them: a server that has just ended

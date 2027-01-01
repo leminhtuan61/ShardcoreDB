@@ -13,6 +13,7 @@ use std::thread;
 use std::time::Instant;
 
 use io_uring::IoUring;
+use shardcoredb_replication::founding::{Record, Says};
 use shardcoredb_replication::group::silent;
 use shardcoredb_replication::node::{NodeConfig, NodeView, ShardStatus};
 use shardcoredb_replication::peer::{Event as Wire, FrameKind, Hello, Inbound, encode_frame};
@@ -127,7 +128,7 @@ impl Side {
                 .register_buf_ring_with_flags(bufs.ring_addr() as u64, bufs.entries(), GROUP, 0)
                 .unwrap();
         }
-        let links = Links::new(config.hello());
+        let links = Links::new(config.hello(), config.node.id);
         let (mut shard, start) = Shard::open(config, None, &[], &silent()).unwrap();
         shard.wal_synced(start.segment, start.end);
         let mut side = Self {
@@ -574,6 +575,9 @@ impl Fake {
     fn hello_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         self.hello.encode(&mut bytes);
+        let mut said = [7u64.to_le_bytes(), 0u64.to_le_bytes()].concat();
+        Says::of(Record::unmarked()).encode(&mut said);
+        encode_frame(&mut bytes, FrameKind::Founding, 0, &said).unwrap();
         bytes
     }
 }
@@ -785,8 +789,10 @@ fn a_peer_that_does_not_read_is_sent_a_bounded_amount() {
         loop {
             match inbound.next_event().unwrap() {
                 Some(Wire::Hello(hello)) => assert_eq!(hello.node, 1),
-                // The members, which a node says after its hello.
-                Some(Wire::Frame(frame)) if frame.kind == FrameKind::Members => {}
+                // The mark and the members, which a node says after its
+                // hello.
+                Some(Wire::Frame(frame))
+                    if matches!(frame.kind, FrameKind::Founding | FrameKind::Members) => {}
                 Some(Wire::Frame(frame)) => {
                     assert_eq!(frame.payload.len(), FRAME);
                     let id = frame.payload.first_chunk::<8>().unwrap();
@@ -1432,7 +1438,8 @@ fn a_connection_is_closed_once_what_it_was_sent_has_left() {
         loop {
             match inbound.next_event().unwrap() {
                 Some(Wire::Hello(hello)) => assert_eq!(hello.node, 1),
-                Some(Wire::Frame(frame)) if frame.kind == FrameKind::Members => {}
+                Some(Wire::Frame(frame))
+                    if matches!(frame.kind, FrameKind::Founding | FrameKind::Members) => {}
                 Some(Wire::Frame(frame)) => {
                     assert_eq!(frame.payload.len(), FRAME);
                     let id = frame.payload.first_chunk::<8>().unwrap();
