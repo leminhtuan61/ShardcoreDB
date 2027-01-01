@@ -166,12 +166,15 @@ fn node_of_line(line: &str) -> Option<&str> {
 /// file at its next start and goes on as founded. A power loss must not
 /// take the file then and leave the log that was written since: the node
 /// would be told of the founding a second time, with a group that has
-/// begun. In this run it did, until a start synced the file it had read.
+/// begun. In these runs it did, until a start synced the file it had read:
+/// in the first when it was found, in the second with the writes that a
+/// node makes at its start since.
 #[test]
 fn a_founding_that_a_start_has_read_outlasts_a_power_loss() {
-    let seed = 1264;
-    let (_, result) = run(seed, settings_of(DISK_ERRORS, seed));
-    result.unwrap();
+    for seed in [1264, 2164] {
+        let (_, result) = run(seed, settings_of(DISK_ERRORS, seed));
+        result.unwrap_or_else(|violation| panic!("seed {seed}: {violation:?}"));
+    }
 }
 
 /// A shard stops at the first error of its file, and its node ends and
