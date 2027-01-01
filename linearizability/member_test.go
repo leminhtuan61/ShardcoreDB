@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -182,6 +183,40 @@ func (s *scripted) ended(node int) bool {
 	return false
 }
 
+// missed waits until the leader lists the node as one that does not answer.
+func (s *scripted) missed(leader, node int) {
+	s.t.Helper()
+	var last string
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		table, err := askMembers(s.servers.node(leader).addr, memberTimeout)
+		if err == nil && table.leader == leader {
+			if line := table.line(node); line != nil && !line.connected {
+				return
+			}
+		}
+		last = fmt.Sprintf("%+v, %v", table, err)
+	}
+	s.t.Fatalf("node %d still counts node %d as one that answers: %s", leader, node, last)
+}
+
+// handedOver waits until another node than the given one leads, and returns
+// it. The leader was asked to hand over; the election that follows may be
+// won by the same node again, which is then asked again.
+func (s *scripted) handedOver(from int) int {
+	s.t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		switch leader := findLeader(s.servers.Endpoints(), 300*time.Millisecond); leader {
+		case 0:
+		case from:
+			s.member(from, "REMOVE", strconv.Itoa(from))
+		default:
+			return leader
+		}
+	}
+	s.t.Fatalf("no node but node %d leads", from)
+	return 0
+}
+
 func (s *scripted) agree() {
 	s.t.Helper()
 	if err := checkMembers(s.servers, time.Now().Add(10*time.Second)); err != nil {
@@ -259,8 +294,9 @@ func TestFakeMemberCommands(t *testing.T) {
 	if err := servers.node(followers[1]).Kill(); err != nil {
 		t.Fatal(err)
 	}
-	// The leader has to have missed it for a while.
-	time.Sleep(2 * fakeSilence)
+	// The leader counts it among those that answer until it has missed it
+	// for a while, and would remove the other one.
+	s.missed(leader, followers[1])
 	s.expect(leader, "-ERR removing node 4 would leave 2 voters of which 1 answers: the cluster would stop", "REMOVE", four)
 	if err := servers.node(followers[1]).Start(); err != nil {
 		t.Fatal(err)
@@ -269,7 +305,7 @@ func TestFakeMemberCommands(t *testing.T) {
 	// The leader does not remove itself: it hands leadership over, and the
 	// node that leads then removes it.
 	s.expect(leader, "-TRYAGAIN node "+strconv.Itoa(leader)+" is handing leadership to node ", "REMOVE", strconv.Itoa(leader))
-	next := s.leader(leader)
+	next := s.handedOver(leader)
 	servers.node(leader).leave()
 	s.expect(next, "+OK", "REMOVE", strconv.Itoa(leader))
 	servers.Remove(leader, s.history.AddRemoval(leader))
@@ -288,12 +324,12 @@ func TestFakeMemberCommands(t *testing.T) {
 	}
 }
 
-// removeLeader has the leader removed and returns its number, or 0 if no
-// node answered +OK in time.
-func removeLeader(s *scripted) int {
+// removeLeader has the leader removed and returns its number, or why that
+// did not come about.
+func removeLeader(s *scripted) (int, string) {
 	leader, _ := s.leaderAmong(1, 2, 3)
-	if s.at(leader, opSet, "1").Outcome != outcomeOK {
-		return 0
+	if op := s.at(leader, opSet, "1"); op.Outcome != outcomeOK {
+		return 0, unexpected("the first write", op)
 	}
 	s.servers.node(leader).leave()
 	order := []int{leader}
@@ -303,39 +339,57 @@ func removeLeader(s *scripted) int {
 		}
 	}
 	for deadline, i := time.Now().Add(10*time.Second), 0; ; i++ {
-		if s.member(order[i%len(order)], "REMOVE", strconv.Itoa(leader)) == "+OK" {
+		reply := s.member(order[i%len(order)], "REMOVE", strconv.Itoa(leader))
+		if reply == "+OK" {
 			break
 		}
 		if time.Now().After(deadline) {
-			return 0
+			return 0, "no node removed the leader; the last one said " + reply
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	s.servers.Remove(leader, s.history.AddRemoval(leader))
-	return leader
+	return leader, ""
 }
 
 // A leader that is removed and goes on answering reads from what it holds,
 // after the others have elected a leader and that one has taken a write.
-func removedServesScript(s *scripted, unsafe bool) bool {
-	removed := removeLeader(s)
-	if removed == 0 {
-		return false
+func removedServesScript(s *scripted, unsafe bool) string {
+	removed, spoiled := removeLeader(s)
+	if spoiled != "" {
+		return spoiled
 	}
 	successor, _ := s.leaderAmong(s.servers.voters()...)
-	if s.at(successor, opSet, "2").Outcome != outcomeOK {
-		return false
+	if op := s.at(successor, opSet, "2"); op.Outcome != outcomeOK {
+		return unexpected("the write at the new leader", op)
 	}
+	node := endpoint{removed, s.servers.node(removed).addr}
 	if !unsafe {
 		// The node has ended, and there is nobody to ask.
 		if !s.ended(removed) {
-			return false
+			return "the removed node still runs"
 		}
-		_, asked := s.load.probe(endpoint{removed, s.servers.node(removed).addr}, s.key)
-		return !asked
+		if op, asked := s.load.probe(node, s.key); asked {
+			return unexpected("the read at the removed node, which has ended,", op)
+		}
+		return ""
 	}
-	stale, asked := s.load.probe(endpoint{removed, s.servers.node(removed).addr}, s.key)
-	return asked && stale.Outcome == outcomeOK && stale.Reply == "$1"
+	// The removal may have been acknowledged by the new leader, before the
+	// old one has heard of it. Until it has, it refuses reads.
+	var stale Op
+	asked := false
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if stale, asked = s.load.probe(node, s.key); asked && stale.Outcome == outcomeOK {
+			break
+		}
+	}
+	if !asked {
+		return "the removed node takes no connection"
+	}
+	if stale.Outcome != outcomeOK || stale.Reply != "$1" {
+		return unexpected("the read at the removed node", stale)
+	}
+	return ""
 }
 
 // A stand-in whose removed nodes go on serving reads is caught, by the read
@@ -352,12 +406,13 @@ func TestRemovedNodeThatServesIsRejected(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for attempt := 1; ; attempt++ {
 				s := startScripted(t, name, nodeOptions...)
-				played := removedServesScript(s, unsafe)
+				spoiled := removedServesScript(s, unsafe)
 				ops := s.history.Ops()
 				removed := s.servers.Removed()
 				_, running, nodesErr := checkRemovedNodes(s.servers, s.load)
 				s.servers.Close()
-				if !played {
+				if spoiled != "" {
+					t.Logf("attempt %d: %s", attempt, spoiled)
 					if attempt == 5 {
 						t.Fatalf("the script did not play out in %d attempts; last history: %+v", attempt, ops)
 					}
@@ -410,7 +465,13 @@ func TestStaleMembersAreRejected(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.servers.SetRole(added.id, roleLearner)
-			err = checkMembers(s.servers, time.Now().Add(3*time.Second))
+			// The safe stand-in gets the time it needs. The unsafe one never
+			// agrees, and is waited for long enough to have done so.
+			patience := 10 * time.Second
+			if unsafe {
+				patience = 3 * time.Second
+			}
+			err = checkMembers(s.servers, time.Now().Add(patience))
 			if unsafe && (!errors.Is(err, errMembership) || !strings.Contains(err.Error(), "lists the members 1=voter 2=voter 3=voter, and the commands that were acknowledged make them 1=voter 2=voter 3=voter 4=learner")) {
 				t.Fatalf("the members of the unsafe stand-in: %v", err)
 			}
