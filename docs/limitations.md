@@ -228,7 +228,11 @@ account, with what was run, is in
   promoted and removed with the `MEMBER` commands, sent to the leader; nothing promotes a
   learner or removes a dead node by itself, and an id is never used again. A node must
   come back with the data directory it had: one with an emptied directory is not started, and
-  one whose log ends before what the leader counts on stops with an error. A data
+  one whose log ends before what the leader counts on stops with an error. A node that is
+  started on an emptied directory all the same, with `--cluster-state new` or `join`,
+  gives no vote until it holds what the cluster has committed; the cases this does not
+  cover are under
+  [A node that starts on an empty directory](replication.md#a-node-that-starts-on-an-empty-directory). A data
   directory must never be put back from a copy: after a change of leader an older copy is
   not recognised. A lost majority cannot be recovered.
 - **One node serves all clients**, reads included; the others answer `-READONLY` with the

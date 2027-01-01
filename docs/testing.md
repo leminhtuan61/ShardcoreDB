@@ -346,30 +346,43 @@ SIM_PRESET=chaos SIM_SEED=17 cargo test -p shardcoredb-replication -- --ignored 
 ### Changing members
 
 A second set of presets changes the members of the cluster while it runs
-(`crates/replication/src/sim/members.rs`, `crates/replication/src/sim/shards/tests/members.rs`).
-A cluster begins with three to five nodes and has eight more in reserve, whose disks are
-empty. A node reads the members it was first started with from a file on its disk and the
-members of today from its snapshots and logs; nothing in a run is told how many nodes there
-are. An operator drawn from the seed asks the node that leads shard 0 for one change at a
-time, as the server's command will: it adds a node in reserve as a learner (started before
-or after it is added), promotes it, removes a voter, the learner or the node that leads,
-and empties the disk of a member, which is then removed under its id while the machine comes
+(`crates/replication/src/sim/members.rs`,
+`crates/replication/src/sim/shards/tests/members.rs`). A cluster begins with three to
+five nodes and has eight more in reserve, whose disks are empty. A node reads the
+members it was first started with from a file on its disk and the members of today from
+its snapshots and logs; nothing in a run is told how many nodes there are. An operator
+drawn from the seed asks the node that leads shard 0 for one change at a time, as the
+server's command will: it adds a node in reserve as a learner (started before or after
+it is added), promotes it, removes a voter, the learner or the node that leads, and
+empties the disk of a member, which is then removed under its id while the machine comes
 back under a new id, or under the old one, where it is told that the id was removed and
-ends. It sends commands twice and to nodes that do not lead, and asks for changes that the
-members do not allow. A removed node ends by itself once all its shards know. Until then it
-stays up, as a server does, however long that takes: the others may have stopped talking to
-it before it heard of the last removal. The operator stops such a node once every member
-that stays has the removal in every shard, and the machine is not started again: with the
-members it last knew, and others like it, it could elect a leader of a group that is no
-more. A machine that came back under the id it lost and was refused is not started again
-either.
+ends. In the preset `members-returns` the machine comes back at once under the id it
+had, before anything is removed, as a node that joins or, if the cluster began with it,
+as one of a new cluster. In the presets the members of the founding are members from
+the first moment; the founding itself has runs of its own ([below](#founding-a-cluster)),
+and is part of a third of the runs of the presets of faults above. It sends commands twice and to nodes that do not lead, and asks
+for changes that the members do not allow. A removed node ends by itself once all its
+shards know. Until then it stays up, as a server does, however long that takes: the
+others may have stopped talking to it before it heard of the last removal. The operator
+stops such a node once every member that stays has the removal in every shard, and the
+machine is not started again: with the members it last knew, and others like it, it
+could elect a leader of a group that is no more.
 
-The machine that lost its disk comes back under the id it had only when every member has
-applied the removal of that id in every shard. Before that the simulation does not start
-it: a member that has the removal in its log and has not applied it, the leader of another
-shard for one, still takes the machine for the member it knew, sends it the log and counts
-what it acknowledges. That happens right after the removal is reported as done, and it is
-not covered by these runs.
+A node that joins, or comes back on an empty disk, marks every shard on that disk as not
+caught up, as the server does in `node.meta`, and clears the mark of a shard in a write of
+its own when the shard has caught up
+([Replication](replication.md#a-node-that-starts-on-an-empty-directory)). A machine that
+lost its disk is started under the id it had at any moment, also while the id is a member
+and while a member has its removal in the log and has not applied it; the script waits for
+nothing, and a machine that was stopped by what a member told it is left where it is. A
+machine that came back as one of a new cluster and was not stopped goes on as a follower
+that has to catch up, and stays a member if it does before it is removed.
+
+The operator loses a disk, removes a voter or leaves a node down only while a majority of
+the voters that would remain are up and have caught up: a voter that has not gives no
+vote, and one that has not made the last change of the members in every shard may still need
+a voter of before. Nor does it lose a disk while a node goes on as the leader of a term that the others
+have left, which is the open case of the last check below.
 
 Besides the checks of every other run, in every shard, these hold after every step:
 
@@ -382,8 +395,15 @@ Besides the checks of every other run, in every shard, these hold after every st
   made a change that shard 0 has not, or is more than one change behind it;
 - a member that leads is a voter by the members it has applied, and had applied every
   change of its group but the last when it was elected;
-- a node that lost its disk leads nothing under the id it had, and no leader counts an entry
-  as held by that id that the node did not hold when the disk was lost.
+- a node that lost its disk leads no shard under the id it had before that shard has
+  caught up, and no leader counts an entry as held by that id that the node did not hold
+  when the disk was lost;
+- a node that came back under its id and takes entries of a leader has not forgotten a
+  term: a leader of a term before the one the node had reached when it lost its disk is
+  reported as `forgotten term`. This is the case that stays open
+  ([Replication](replication.md#a-node-that-starts-on-an-empty-directory)): the leader of
+  an earlier term that never counted on the node. The presets keep away from it; two tests
+  of their own show it, see below.
 
 At the end the faults and the changes stop, and the cluster has to come to rest: every
 member is up, every shard of every member has the members of shard 0, a node that is up
@@ -397,7 +417,9 @@ the replies the clients got are those of a single store.
 | `members-partial` | The node that drives a change goes down when none, some or all of its shards have made it; another node finishes |
 | `members-leader` | The node that leads every shard is removed, then a node that leads shard 0 and not every other shard |
 | `members-snapshot` | A learner is added behind a cut log and caught up with a snapshot; the leader or the learner goes down while it arrives, or the learner is removed |
-| `members-lost-disk` | A member loses its disk under crashes and cut links, is removed and replaced; in half of the runs the machine first comes back under the id it had |
+| `members-lost-disk` | A member loses its disk under crashes and cut links, is removed and replaced; in half of the runs the machine comes back at once under the id it had, to join or as one of a new cluster |
+| `members-returns` | The changes of `members-chaos` with its faults, in which every machine that loses its disk comes back at once under the id it had |
+| `members-one` | A cluster that begins with one node grows to three and more under the faults of `members-chaos`, and its machines come back under the id they had; the first node comes back to join, since as one of a new cluster it would found another |
 | `members-two` | Down to two voters while one of them is cut off and the node that drove the removal goes down, and back to three |
 
 Nodes that acknowledge entries before they are synced lose no power in these runs, as in
@@ -418,16 +440,72 @@ again on a shard whose snapshot no longer names it. A node that refuses to start
 snapshot (the fault `RefuseRemovedSnapshot`) leaves the cluster stopped, and the test shows
 both.
 
+A node that comes back empty has tests of its own beside the presets
+(`crates/replication/src/sim/shards/tests/members.rs`, and on the member alone in
+`crates/replication/src/group/tests.rs`):
+
+- a node that comes back empty beside a node that is behind elects nobody, as a node that
+  joins and as one of a new cluster, and a node that forgets that it started empty (the
+  fault `ForgetEmptyStart`) is caught by the checks;
+- a node that comes back empty beside nodes that have founded the cluster and hold nothing
+  yet elects nobody with them until it has caught up;
+- a node that starts late goes down with a part of the log: it gives no vote when it is
+  back, nobody is elected while the leader is down, and it votes once it holds what the
+  leader has committed;
+- a write that is cut short at every byte leaves no entries on the disk without the
+  commit index that came with them;
+- a leader that is kept from running beyond an election, while the disk of the third node
+  is lost and the second node is away: a leader that had counted on the node stops it when
+  it is back; one that never had is followed, and the checks report `forgotten term`.
+
 What these runs do not cover is the owner's part that the simulated node does not have: a
-promotion is not held back until the learner has caught up, and a removal is not refused
-because too few of the voters that would be left answer; the operator of the runs never
-asks for a change that leaves fewer voters with their disks than a majority. Two ways of
-bringing a machine back are wrong and nothing in the replication crate refuses them. A
-node that is started on an emptied disk under an id that is still a member is told by the
-leader's first message that it has lost entries it had acknowledged, and ends; until then
-it can grant a vote that it had given to another. And a node that is started as one of the
-nodes the cluster began with, on an emptied disk, goes by the members of then: the checks
-see its members at once, but the node itself is told nothing if those members are gone.
+removal is not refused because too few of the voters that would be left answer; the
+operator of the runs never asks for a change that leaves fewer voters that have caught up
+than a majority. A promotion is asked for only when every shard's leader has heard from the
+learner, as the server does.
+
+### Founding a cluster
+
+Before its first election a cluster is founded
+([Replication](replication.md#founding-a-cluster)). The protocol of that is a state machine
+without any input or output of its own (`crates/replication/src/founding.rs`), and is tested
+in two ways.
+
+**Every state.** A test goes through all states that two and three nodes can get into
+(`crates/replication/src/founding/tests.rs`). In every state any node can go down and come
+back, with its disk or, a limited number of times, without; any connection can be made or
+lost, with what was sent on the one before still on its way; any message can arrive, late
+or twice, or never; and what a node writes is on its disk or not when it goes down. It
+checks in every state that there are no two clusters of which each could have answered a
+write while a majority kept its disks, and from every state that the founding ends once all
+nodes are up and nothing fails any more. Taking out any one rule of the protocol makes it
+fail (`every_step_is_needed`). Two nodes are part of `cargo test`; three are an ignored test,
+with the number of lost disks from the environment:
+
+```sh
+FOUNDING_LOSSES=1 cargo test -p shardcoredb-replication --release -- --ignored --nocapture three_founders_found
+```
+
+**In the simulation**, where nodes with their files and connections found the cluster as the
+server does, and go on to elect leaders and serve clients
+(`crates/replication/src/sim/shards/tests/founding.rs`). Two to five nodes go down, lose
+power, links and disks, most of them in the first moments of the cluster; a disk may be lost
+at any time as long as it holds no list of the numbers of all, since no cluster can have
+been founded with its node. Once a node has written such a list, the others may found the
+cluster with it, and its disk is lost only if a majority of the nodes in the list keep
+theirs or have caught up since. At the end every node is up, except one that a leader has
+stopped because it counted on the log it lost, and which is removed; the cluster serves, and
+the history of the clients is checked. Besides: three nodes
+that all go down after every single event of their founding, with and without power; a
+founder that loses its disk right after its first vote; two first nodes of a cluster whose
+members have changed, which both come back empty and reach each other first; and the only
+founder of a cluster that has grown, which stops when it meets the cluster, and serves one of
+its own as long as it does not.
+
+```sh
+SIM_SEEDS=0..1000 cargo test -p shardcoredb-replication --release -- --ignored --nocapture foundings_many
+SIM_SEED=17 cargo test -p shardcoredb-replication -- --ignored --nocapture foundings_one
+```
 
 ### Flipped bits in a log file
 
@@ -798,7 +876,7 @@ Each layer of the server has its own kind of test. Status labels are defined in
 | Multi-core | A deterministic simulation of several dispatchers with a seeded scheduler, and tests against the real server: random pipelines mixing local, cross-shard and multi-key commands from concurrent connections, compared reply by reply with a model, over many seeds and thread counts (including 16 threads, more than the cores of the CI machine, pinned and not); pipelines, multi-key commands, `DBSIZE`, `INFO` and a snapshot with a restart over 16 shards; clients disconnecting with results pending; signals; the SPSC ring under Miri with several schedules | Implemented |
 | Commands on keys of several shards | The simulation [above](#order-of-commands-on-keys-of-several-shards): strict serializability of `MSET`, `MGET`, `DEL`, `EXISTS`, `MSETNX` and the commands on one key over many seeds, with withdrawals, refusals for memory, lost clients and snapshots, and nothing left behind. Unit tests of the rules of a shard (who holds a key, who waits, who gives way, whose age a waiting command inherits) and of deadlines judged by one time. Against the real server on 4 threads: no `MGET` or `EXISTS` sees half of an `MSET` or `DEL`, one of the clients competing with `MSETNX` wins, a pipeline keeps its order, `DBSIZE` counts what has been answered, clients that are lost or closed leave no key held; the server suites with both values of `--multi-key` | Implemented |
 | Replication: the per-shard driver | Unit tests of the per-shard driver on hand-driven nodes. A deterministic simulation of a group of replicas that runs that driver: the consensus protocol, write-ahead log, recovery, peer handshake and frames and request queue as they are, on simulated clocks, disks (lost unsynced data, torn writes, renames lost without a directory sync) and network (delay, loss, duplication, partitions), under crashes, power losses, stalls, clock jumps and disks that fail, write short and cannot be read, with one or several shards per node and their leaders kept on one node. Election safety, log matching, commit safety, leader completeness and state machine safety are checked for every shard after every step, convergence and the linearizability of the client history at the end. Log compaction and catching a member up with a snapshot run in most seeds, with the state of every store compared across replicas at every index, also after it was loaded from a snapshot. Bits flipped in a log file before its last sync mark: the member refuses to start and the others violate nothing; from the last sync mark on is the stated limit ([above](#flipped-bits-in-a-log-file)). Bounded apply, apply held by the owner, entries of the time alone, logs synced late, requests handed in after a pass and threads of single shards kept from running, with the ticks they missed given at once or dropped, run in part of the seeds, with every vote looked for on the disk when it is said; replicas with one rule left out show that the checks fire | Implemented |
-| Replication: the server | Against the real binary, with the `replication` feature: a single replicated node across restarts, kills and damaged logs (`replicated_node`), its snapshots and log cuts with kills at every file operation (`replicated_snapshots`), the time and memory rules (`replicated_rules`, `memory_limit`), three nodes on one host through the loss of the leader, refusals, mismatched nodes, expiry and the memory limit (`replicated_cluster`), snapshots sent between nodes with kills on either side (`replicated_transfer`), nodes that listen elsewhere than where they are reached (`replicated_peer_listen`), nodes that are added, promoted and removed, through restarts, a kill while the members are recorded, a name server that is slow or does not know a member, a node that comes back at another address behind its host name and is found by the nodes that went on running, a whole cluster that comes back at other addresses before its names follow (the names are in a file that the test changes, `SHARDCOREDB_TEST_HOSTS`; the rules of looking a name up again, of the turns of two addresses and of a name that does not resolve have unit tests with a resolver of their own in `cluster/names.rs` and `cluster/reach.rs`), a first peer that is set up differently, and a removed leader that is cut off from the node that stays or stopped between its shards (`replicated_membership`), the `MEMBER` commands on three to seven nodes: a cluster moved to other nodes, the refusals, a removal right after another voter has ended, ids and ports that are not taken, what `MEMBER LIST` and `INFO` say on every thread right after a `+OK`, commands on keys and on the members in one write, a node added under a host name that does not exist, a node that was down during two changes, and the nodes ended before a change is proposed, when the first shard has applied it, before another shard follows, while the members are recorded and while a learner takes a snapshot in (`replicated_member_commands`); the existing server suites and the client checks against a single replicated node; go-redis following the leader of three nodes; the [linearizability test](../linearizability/README.md) against three nodes, of which `make check-linux` runs a short campaign. Not covered: power loss, real disks, more than one host ([Replication](replication.md#limits-and-what-has-not-been-verified)) | Implemented |
+| Replication: the server | Against the real binary, with the `replication` feature: a single replicated node across restarts, kills and damaged logs (`replicated_node`), its snapshots and log cuts with kills at every file operation (`replicated_snapshots`), the time and memory rules (`replicated_rules`, `memory_limit`), three nodes on one host through the loss of the leader, refusals, mismatched nodes, expiry and the memory limit (`replicated_cluster`), snapshots sent between nodes with kills on either side (`replicated_transfer`), nodes that listen elsewhere than where they are reached (`replicated_peer_listen`), nodes that are added, promoted and removed, through restarts, a kill while the members are recorded, a name server that is slow or does not know a member, a node that comes back at another address behind its host name and is found by the nodes that went on running, a whole cluster that comes back at other addresses before its names follow (the names are in a file that the test changes, `SHARDCOREDB_TEST_HOSTS`; the rules of looking a name up again, of the turns of two addresses and of a name that does not resolve have unit tests with a resolver of their own in `cluster/names.rs` and `cluster/reach.rs`), a first peer that is set up differently, and a removed leader that is cut off from the node that stays or stopped between its shards (`replicated_membership`), the `MEMBER` commands on three to seven nodes: a cluster moved to other nodes, the refusals, a removal right after another voter has ended, ids and ports that are not taken, what `MEMBER LIST` and `INFO` say on every thread right after a `+OK`, commands on keys and on the members in one write, a node added under a host name that does not exist, a node that was down during two changes, and the nodes ended before a change is proposed, when the first shard has applied it, before another shard follows, while the members are recorded and while a learner takes a snapshot in, and a node that comes back on an emptied directory under the id it had, started to join or as one of a new cluster, beside a node that is behind, beside the leader it had, beside a leader that never counted on it, right after its removal, as a learner, with a part of the log and a restart in it, and ended before `node.meta` says that it has caught up; the founding of a cluster whose third node comes late, ends between its steps, loses its disk before it, or was started with other nodes; and the only founder of a grown cluster that comes back empty (`replicated_member_commands`, the tests `lost_disk`); the existing server suites and the client checks against a single replicated node; go-redis following the leader of three nodes; the [linearizability test](../linearizability/README.md) against three nodes, of which `make check-linux` runs a short campaign. Not covered: power loss, real disks, more than one host ([Replication](replication.md#limits-and-what-has-not-been-verified)) | Implemented |
 | Cluster of nodes | Black box: three server processes whose links go through the linearizability test program, under slow links, partitions (also in one direction, of the leader node, and coming and going), kills of the leader node and of a majority, a leader node stopped for longer than an election, stepped clocks, and nodes caught up by a snapshot; clients on single keys, on several shards at once, on counters and on keys with a time to live; every key's history checked for linearizability, counters for lost and doubled increments, refused commands for effects; a node started without its data or on an older copy of it must not go on. The one finding so far is fixed ([above](#what-the-campaigns-have-found)) | Implemented |
 | Long run of a cluster | One cluster of three real nodes under a moderate load for a given time, with nodes killed, stopped, kept away until they need a snapshot and replaced with the `MEMBER` commands ([above](#a-long-run-of-one-cluster)): every reply against what its key must hold, all keys read back and the nodes compared with the load standing still, every node read as the leader at the end, memory, open files, threads and files judged by their trend, throughput and latency over time, the servers' logs line by line; the checks fail against a stand-in that drops a write, lets a node differ or grows | Implemented; run for 30 minutes so far |
 | Hot keys | Unit tests of the sketch (a key read far more than others is found; uniform reads over 250,000 keys promote nothing) and of the rounds that hold a write's reply. Dispatcher tests with hand-overs in a chosen order: a read from a copy needs no round trip; a write is answered only once every copy has it, while a thread that has not seen it may still return the old value; a pipelined read behind a write or a read of the same connection goes to the owner; `DEL`, `PEXPIRE` and a deadline closer than the margin reach the copies; `MSET` and `DEL` over several shards and `MSET` on the owner's shard alone are answered after the copies have the result; a key with a hash tag is copied and written through the shard of its tag; a key read no more loses its copies; copies are not counted by `DBSIZE`. A randomized dispatcher test: one write at a time from random threads, reads from every thread, batches handed over in random order, over 200 seeds; no read dispatched after a write was answered returns an older value, and no reader sees a value go back. The multi-core simulation runs every interleaving a second time with copies made after three reads. Against the server: the same property with readers in pipelines on 4 threads while 2,000 writes come from every thread; `DEL`, `PEXPIRE`, `SET ... PX`, `PERSIST` and `INCR` of hot keys seen on every thread; a snapshot after writes to hot keys restores each key once with its last value; `--hot-keys off` | Implemented |

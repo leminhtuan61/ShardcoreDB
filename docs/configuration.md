@@ -237,8 +237,11 @@ shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcore
   --peers 1=127.0.0.1:7000
 ```
 
-Nothing is replicated to anywhere, and no peer port is listened on. What such a server does
-differently from one without `--peers`:
+Nothing is replicated to anywhere. The server listens on its peer ports all the same, so
+they have to be free and it has to be allowed to use them: a node that once founded a larger
+cluster and lost its directory is found there ([Founding a
+cluster](replication.md#founding-a-cluster)). What such a server does differently from one
+without `--peers`:
 
 - **Every shard has a write-ahead log** in `<data-dir>/shard-<i>/`. A command that writes
   is put into the log of its shard, and is executed and answered once its log entry is
@@ -358,7 +361,9 @@ shardcoredb --threads 4 --node-id 1 --cluster-id 7 --data-dir /var/lib/shardcore
 
 Every node is started with the same `--peers`, `--cluster-id` and `--threads`, and its own
 `--node-id` and data directory. `--cluster-state new` is given at the first start of a new
-cluster and at no other: without it a node starts only on the data directory it had. Afterwards nodes are added, promoted and removed one at a time with the `MEMBER`
+cluster and at no other, never in a start script: without it a node starts only on the data
+directory it had. That first start needs every node up at the same time, once
+([Founding a cluster](replication.md#founding-a-cluster)). Afterwards nodes are added, promoted and removed one at a time with the `MEMBER`
 commands; see [Changing the members](replication.md#changing-the-members). What a node does on top of what a single replicated node
 does:
 
@@ -414,8 +419,8 @@ does:
   `node_id` and `leader_node_id` (0 while none is known). **`INFO replication`** (also part
   of `INFO` without arguments) has `role` (`master` or `slave`), `node_id`,
   `leader_node_id`, `cluster_nodes`, `cluster_voters`, `cluster_learners`, `members_epoch`, `members_diverged`, `shards_led`, `shards_served`, `shards_ready`,
-  `ready`, one line per shard
-  (`shard_0:role=leader,serving=1,leader=1,term=3,commit=120,applied=120,peers_connected=2,ready=1,sending=0,loading=0,members_epoch=0`),
+  `ready`, `shards_catching_up`, `founded`, `founding_waits_for`, one line per shard
+  (`shard_0:role=leader,serving=1,leader=1,term=3,commit=120,applied=120,peers_connected=2,ready=1,sending=0,loading=0,catching_up=0,members_epoch=0`),
   one line per member
   (`member_4:addr=10.0.0.4:7000,role=learner,shards=2/2,connected=1,behind=0`),
   `peer_frames_dropped`, and what the members of the shards have counted, added up over
@@ -455,7 +460,8 @@ does:
   the entries that a node needs which was down for long, or which starts for the first
   time when the others have run for a while. (A node that had been part of the cluster
   and comes back with an emptied data directory, or a copy of an older one, is another
-  matter: it is not started, or stops when the leader shows that it has lost entries; see
+  matter: it is not started, or stops when the leader shows that it has lost entries, or
+  gives no vote until it has caught up; see
   [What does not change](replication.md#what-does-not-change).) It then sends that node
   the snapshot file of the shard, in pieces of 64 KiB between its other messages and
   only as fast as the node takes them. The file is read through the thread's io_uring:
@@ -510,7 +516,7 @@ without it.
 | `--node-id N` | This node's id, 1 or higher; one of the ids of `--peers`. Required with `--peers` |
 | `--cluster-id ID` | A number that all nodes of one cluster share, and that tells it apart from another cluster. Required with `--peers` |
 | `--data-dir DIR` | Directory for the logs and snapshots of the node. Required with `--peers`. One server at a time runs on it: a server holds an exclusive lock on the file `LOCK` in it for as long as it runs. `--snapshot-dir` is refused together with `--peers` |
-| `--cluster-state new\|existing\|join` | `new`: this is the first start of a new cluster, the data directory is empty or missing (it is created) and becomes this node's; refused on a directory that is a node's already. `existing` (the default): the node starts only on the data directory it had; an empty or missing one is refused, because a node that lost its data cannot rejoin. A node that is alone in `--peers` starts on an empty directory with either. `join`: the first start of a node that a running cluster is to add, on an empty or missing data directory, with `--peers` naming it and nodes of the cluster; it holds nothing until it is added (see [Replication](replication.md#changing-the-members)) |
+| `--cluster-state new\|existing\|join` | `new`: this is the first start of a new cluster, the data directory is empty or missing (it is created) and becomes this node's; refused on the directory of a node whose cluster is founded. The cluster begins when every node of `--peers` is up ([Founding a cluster](replication.md#founding-a-cluster)). `existing` (the default): the node starts only on the data directory it had; an empty or missing one is refused, because a node that lost its data cannot rejoin. A node that is alone in `--peers` starts on an empty directory with either. `join`: the first start of a node that a running cluster is to add, on an empty or missing data directory, with `--peers` naming it and nodes of the cluster; it holds nothing until it is added (see [Replication](replication.md#changing-the-members)) |
 | `--wal-sync always\|interval:MS\|never` | When the log is synced to the disk: before a write is answered, at most every `MS` milliseconds, or never (default `always`). `interval:MS` is not available yet. Not recorded in `node.meta`: give every node the same. What `never` risks in a cluster is under [Replication](replication.md#--wal-sync) |
 | `--raft-tick-ms MS` | Length of one tick, the unit of the two options below (default 100) |
 | `--raft-election-ticks N` | Ticks without a leader after which a node asks to be elected (default 10); greater than `--raft-heartbeat-ticks` |
