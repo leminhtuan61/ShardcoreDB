@@ -332,10 +332,7 @@ fn counters_and_deadlines_survive_their_own_writes() {
 #[test]
 fn a_multi_key_write_keeps_its_own_keys_or_is_refused() {
     const THREADS: usize = 2;
-    // Each shard makes room for its own part. With `atomic` a write across
-    // shards is refused instead, because nothing is evicted for it.
-    let split = ["--multi-key", "split"];
-    let Some(server) = start(THREADS, 16 * MIB, "allkeys-clock", &split) else {
+    let Some(server) = start(THREADS, 16 * MIB, "allkeys-clock", &[]) else {
         return;
     };
     let mut conn = Conn::new(&server);

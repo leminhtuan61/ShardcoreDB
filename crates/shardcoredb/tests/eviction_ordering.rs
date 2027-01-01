@@ -15,7 +15,7 @@
 
 mod common;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use common::script::{Rng, request};
@@ -24,8 +24,8 @@ use shardcoredb::info::ServerState;
 use shardcoredb::replies::ReplyQueue;
 use shardcoredb_resp::{Parsed, Parser};
 use shardcoredb_storage::{
-    Engine, EvictionPolicy, EvictionStats, KeyExpiry, SetExpiry, SetOptions, SetOutcome,
-    ShardStore, StoreError, Sweep,
+    CollectionError, CollectionStore, Demand, Engine, EvictionPolicy, EvictionStats, KeyExpiry,
+    Room, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
 };
 
 const MIB: usize = 1 << 20;
@@ -58,16 +58,55 @@ impl Checked {
         }
     }
 
+    /// A string or a hash.
+    fn has(&self, key: &[u8]) -> bool {
+        self.engine.peek_expiry(key, 0) != KeyExpiry::Missing
+    }
+
     fn check(&self) {
         for (key, &(_, there)) in &self.held {
             let name = String::from_utf8_lossy(key);
             assert!(
-                !there || self.engine.peek(key, 0).is_some(),
+                !there || self.has(key),
                 "{name} is held and has been evicted"
             );
         }
     }
+
+    /// As the server does it: room is made until there is enough or no more
+    /// to be had.
+    fn hash_set_evicting(
+        &mut self,
+        key: &[u8],
+        pairs: &[(&[u8], &[u8])],
+        only_new: bool,
+        now_ms: u64,
+    ) -> Result<usize, CollectionError> {
+        let mut demand = Demand::default();
+        let result = loop {
+            match self.engine.hash_set(key, pairs, only_new, now_ms) {
+                Err(CollectionError::Store(StoreError::OutOfMemory)) => {}
+                result => break result,
+            }
+            let room = loop {
+                match self.engine.evict_step(&mut demand, now_ms) {
+                    Room::Working => {}
+                    room => break room,
+                }
+            };
+            if room == Room::Full {
+                break Err(StoreError::OutOfMemory.into());
+            }
+        };
+        if result.is_ok() {
+            self.note(key, true);
+        }
+        self.check();
+        result
+    }
 }
+
+common::collections::collections_of_field!(Checked, engine, Checked::hash_set_evicting);
 
 impl ShardStore for Checked {
     fn get(&mut self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
@@ -150,7 +189,7 @@ impl ServerStore for Checked {
     }
 
     fn hold(&mut self, key: &[u8]) {
-        let there = self.engine.peek(key, 0).is_some();
+        let there = self.has(key);
         self.held.entry(key.to_vec()).or_insert((0, there)).0 += 1;
         self.engine.hold(key);
     }
@@ -164,9 +203,9 @@ impl ServerStore for Checked {
         self.engine.unhold(key);
     }
 
-    fn begin_batch(
+    fn begin_batch<'k>(
         &mut self,
-        pairs: impl Iterator<Item = (usize, usize)>,
+        pairs: impl Iterator<Item = (&'k [u8], usize)> + Clone,
     ) -> Result<(), StoreError> {
         self.engine.begin_batch(pairs)
     }
@@ -185,6 +224,10 @@ impl ServerStore for Checked {
 
     fn set_expiry_need(&self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> usize {
         ServerStore::set_expiry_need(&self.engine, key, expiry, now_ms)
+    }
+
+    fn hash_set_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
+        ServerStore::hash_set_need(&self.engine, key, pairs, now_ms)
     }
 }
 
@@ -286,7 +329,7 @@ impl Net {
 
     fn has(&self, key: &[u8]) -> bool {
         let shard = shard_of(key, self.threads.len());
-        self.store(shard).peek(key, 0).is_some()
+        self.store(shard).has(key)
     }
 
     fn evicted(&self) -> u64 {
@@ -318,11 +361,16 @@ impl Net {
         refused
     }
 
-    /// Writes a value to `shard` for which everything else has to go.
+    /// Writes a value to `shard`, next to one on the other of two shards,
+    /// for which everything else has to go.
     fn fill(&mut self, shard: usize) {
-        let all = vec![b'a'; LIMIT - MIB - 1_000];
-        let key = key_on(shard, "all");
-        assert_eq!(self.call(shard, &[b"SET", &key, &all]), OK);
+        let (here, there) = (key_on(shard, "all"), key_on(1 - shard, "all"));
+        let mut all = vec![b'a'; USABLE / 256 * 255];
+        // The longest that is accepted leaves no room for another key.
+        while self.call(shard, &[b"MSET", &here, &all, &there, b"1"]) != OK {
+            all.truncate(all.len() - 4);
+            assert!(all.len() > USABLE / 256 * 250);
+        }
         assert_eq!(self.store(shard).len(), 1);
     }
 }
@@ -370,11 +418,12 @@ fn a_full_shard_makes_room_for_a_command_across_shards() {
             let expected = if name == b"MSET" { OK } else { ":0\r\n" };
             assert_eq!(reply, expected, "round {round}");
         }
-        // Room was made for these pairs, twice, and no more: both commands
-        // need 100 kB on each shard, and the keys there have 4 kB each.
+        // Both commands need 100 kB on each shard, where the keys have 4 kB
+        // each. When the pairs are written the shard can evict up to a
+        // segment ahead, as for any write.
         assert!(keys.iter().all(|key| net.has(key)), "round {round}");
         let gone = net.evicted() - evicted;
-        assert!(gone <= 2 * 2 * 30 + 300, "{gone} keys evicted");
+        assert!(gone <= 2 * 2 * (30 + 262), "{gone} keys evicted");
     }
     assert!(net.evicted() > 1_000);
     net.assert_idle();
@@ -481,6 +530,123 @@ fn a_reserved_key_stays_until_the_command_has_run() {
     }
 }
 
+/// Writes a hash of `fields` fields with values of 1,000 bytes, one by one.
+fn write_hash(net: &mut Net, client: usize, key: &[u8], fields: usize) {
+    for field in 0..fields {
+        let field = format!("field:{field}");
+        let reply = net.call(client, &[b"HSET", key, field.as_bytes(), &[b'h'; 1_000]]);
+        assert_eq!(reply, ":1\r\n", "{field}");
+    }
+}
+
+/// A hash is never evicted, named by a command across shards or not, and
+/// it is whole as long as it is there.
+#[test]
+fn a_hash_stays_whole_next_to_commands_across_shards() {
+    for name in ["EXISTS", "DEL", "MSET", "MSETNX"] {
+        // One item, and many.
+        for fields in [3, 500] {
+            let case = format!("{name}, {fields} fields");
+            let mut net = full(EvictionPolicy::AllKeysClock);
+            let (near, far, other) = (key_on(0, "near"), key_on(1, "far"), key_on(1, "other"));
+            let evicted = net.evicted();
+            write_hash(&mut net, 1, &far, fields);
+            write_hash(&mut net, 0, &other, fields);
+            if fields > 3 {
+                assert!(net.evicted() > evicted, "{case}: strings make room");
+            }
+            let mut args = vec![name.as_bytes()];
+            for key in [&near, &far] {
+                args.push(key);
+                if name.starts_with("MSET") {
+                    args.push(b"new");
+                }
+            }
+            net.send(0, &args);
+            net.deliver(0, 1);
+            assert!(net.store(1).held.contains_key(&far), "{case}");
+            assert_eq!(net.flood(1, "new", 2 * LIMIT), 0, "{case}");
+            net.deliver(1, 0);
+            assert_eq!(net.flood(1, "newer", 2 * LIMIT), 0, "{case}");
+            assert!(net.has(&far), "{case}");
+            net.settle();
+            let reply = String::from_utf8(net.take(0)).unwrap();
+            let expected = match name {
+                "EXISTS" | "DEL" => ":1\r\n",
+                "MSET" => OK,
+                _ => ":0\r\n",
+            };
+            assert_eq!(reply, expected, "{case}");
+            net.assert_idle();
+            let all = format!(":{fields}\r\n");
+            match name {
+                "DEL" => assert!(!net.has(&far), "{case}"),
+                "MSET" => assert_eq!(net.call(0, &[b"GET", &far]), "$3\r\nnew\r\n", "{case}"),
+                _ => assert_eq!(net.call(0, &[b"HLEN", &far]), all, "{case}"),
+            }
+            // The one no command named, after the shard has been replaced
+            // several times over.
+            assert_eq!(net.call(0, &[b"HLEN", &other]), all, "{case}");
+        }
+    }
+}
+
+/// Writes to a hash evict strings next to what is promised and do not use
+/// it. Where there is nothing but hashes, a command across shards is
+/// refused as without a policy.
+#[test]
+fn hash_writes_make_room_next_to_what_is_promised() {
+    let mut net = full(EvictionPolicy::AllKeysClock);
+    let (near, far, hash) = (key_on(0, "near"), key_on(1, "far"), key_on(1, "hash"));
+    let big = vec![b'b'; 3 * MIB];
+    net.send(0, &[b"MSET", &near, b"1", &far, &big]);
+    net.deliver(0, 1);
+    // 3 of 5 MiB are promised.
+    let (mut stored, mut refused) = (0, 0);
+    let value = [b'h'; 1_000];
+    while refused < 10 {
+        let field = format!("field:{}", stored + refused);
+        net.send(1, &[b"HSET", &hash, field.as_bytes(), &value]);
+        let reply = String::from_utf8(net.take(1)).unwrap();
+        if reply == ":1\r\n" {
+            stored += 1;
+        } else {
+            assert!(is_oom(&reply), "{reply}");
+            refused += 1;
+        }
+        assert!(stored * 1_000 < 2 * MIB, "{stored} fields next to the pair");
+    }
+    assert!(stored * 1_000 > 3 * MIB / 2, "{stored} fields");
+    net.settle();
+    assert_eq!(net.take(0), OK.as_bytes());
+    assert_eq!(net.store(1).peek(&far, 0), Some(&big[..]));
+    assert_eq!(
+        net.call(1, &[b"HLEN", &hash]),
+        format!(":{stored}\r\n").as_str()
+    );
+    net.assert_idle();
+
+    // Now the pair may go and the hash can have its room, until the shard
+    // holds nothing else.
+    for field in 0.. {
+        let field = format!("more:{field}");
+        let reply = net.call(1, &[b"HSET", &hash, field.as_bytes(), &value]);
+        if reply != ":1\r\n" {
+            assert!(is_oom(&reply), "{reply}");
+            break;
+        }
+        stored += 1;
+    }
+    assert!(!net.has(&far));
+    let reply = net.call(0, &[b"MSET", &near, &value, &far, &vec![b'b'; MIB]]);
+    assert!(is_oom(&reply), "{reply}");
+    assert_eq!(
+        net.call(1, &[b"HLEN", &hash]),
+        format!(":{stored}\r\n").as_str()
+    );
+    net.assert_idle();
+}
+
 /// What a command was promised is not used by plain writes, which make
 /// their own room or are refused.
 #[test]
@@ -574,11 +740,12 @@ fn replies(mut stream: &[u8]) -> Vec<Vec<Option<Vec<u8>>>> {
 /// Clients write, read and delete groups of keys, each only as a whole, and
 /// single keys on top, in a random order of messages. Keys of a group can be
 /// evicted one by one, so a reader may miss some; but it never sees values
-/// of two writes. Returns how many commands were refused, and how many keys
+/// of two writes. Each client also has a hash of its own, which never loses
+/// a field. Returns how many commands were refused, and how many keys
 /// evicted.
 fn run(seed: u64, policy: EvictionPolicy) -> (usize, u64) {
     const GROUPS: usize = 30;
-    const COMMANDS: usize = 1_500;
+    const COMMANDS: usize = 2_500;
     let mut rng = Rng::new(seed);
     let threads = rng.between(2, 4);
     let clients = rng.between(2, 6);
@@ -599,8 +766,10 @@ fn run(seed: u64, policy: EvictionPolicy) -> (usize, u64) {
         .filter(whole)
         .take(GROUPS)
         .collect();
-    // The commands of each client that are not answered: their names.
-    let mut sent: Vec<VecDeque<&str>> = vec![VecDeque::new(); clients];
+    // The commands of each client that are not answered: their names, and
+    // the fields they write.
+    let mut sent: Vec<VecDeque<(&str, usize)>> = vec![VecDeque::new(); clients];
+    let mut hashes: Vec<HashSet<usize>> = vec![HashSet::new(); clients];
     let (mut commands, mut refused) = (0, 0);
     loop {
         let senders: Vec<usize> = (0..clients)
@@ -632,11 +801,18 @@ fn run(seed: u64, policy: EvictionPolicy) -> (usize, u64) {
                 9 => "EXISTS",
                 10 => "MSETNX",
                 11 => "GET",
+                12..14 => "HSET",
+                14 => "HLEN",
                 _ => "SET",
             };
             let single = format!("single:{commands}").into_bytes();
+            let hash = format!("hash:{client}").into_bytes();
+            let number = rng.below(200);
+            let field = format!("field:{number}").into_bytes();
             let mut args = vec![name.as_bytes()];
             match name {
+                "HSET" => args.extend([&hash[..], &field, &value[..value.len().min(3_000)]]),
+                "HLEN" => args.push(&hash),
                 "SET" => args.extend([&single[..], &value]),
                 "GET" => args.push(&group[0]),
                 _ => {
@@ -649,7 +825,7 @@ fn run(seed: u64, policy: EvictionPolicy) -> (usize, u64) {
                 }
             }
             net.send(client, &args);
-            sent[client].push_back(name);
+            sent[client].push_back((name, number));
         } else {
             let (from, to, full) = ways[choice - senders.len()];
             if full {
@@ -663,11 +839,22 @@ fn run(seed: u64, policy: EvictionPolicy) -> (usize, u64) {
         }
         for (client, sent) in sent.iter_mut().enumerate() {
             for reply in replies(&net.take(client)) {
-                let name = sent.pop_front().expect("a reply nobody waits for");
+                let (name, field) = sent.pop_front().expect("a reply nobody waits for");
                 let first = reply[0].as_deref().unwrap_or_default();
                 if first.starts_with(b"-") {
                     assert!(first.starts_with(b"-OOM "), "seed {seed}: {name}");
                     refused += 1;
+                } else if name == "HSET" {
+                    let new = hashes[client].insert(field);
+                    let expected = format!(":{}", usize::from(new));
+                    assert_eq!(first, expected.as_bytes(), "seed {seed}: field {field}");
+                } else if name == "HLEN" {
+                    let expected = format!(":{}", hashes[client].len());
+                    assert_eq!(
+                        first,
+                        expected.as_bytes(),
+                        "seed {seed}: a hash has changed"
+                    );
                 } else if name == "MGET" {
                     let mut seen = reply.iter().flatten();
                     let one = seen.next();
@@ -680,6 +867,10 @@ fn run(seed: u64, policy: EvictionPolicy) -> (usize, u64) {
         }
     }
     assert!(sent.iter().all(VecDeque::is_empty), "seed {seed}");
+    for (client, hash) in hashes.iter().enumerate() {
+        let reply = net.call(client, &[b"HLEN", format!("hash:{client}").as_bytes()]);
+        assert_eq!(reply, format!(":{}\r\n", hash.len()), "seed {seed}");
+    }
     net.assert_idle();
     (refused, net.evicted())
 }

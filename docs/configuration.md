@@ -95,9 +95,8 @@ equal share, rounded down to whole megabytes, and at least 4 MiB per thread is r
   [keys of several threads](#commands-on-keys-of-several-threads), with `--multi-key
   atomic`) are stored whole or refused whole, so each shard has to be certain that it has
   room before any of them stores a pair. Such a command is answered with `-OOM` when one
-  of its shards has less than about 2 MiB left. With a policy that evicts that is so as
-  well, because no key is evicted to make this room: once a shard has become full, writes
-  across threads are refused (see [Limitations](limitations.md)).
+  of its shards has less than about 2 MiB left. With a policy that evicts, each shard makes
+  the room first; see [Eviction](#eviction).
 - **Shares are per shard.** Keys are spread over the shards by hash, so the shares fill
   evenly when there are many keys; a single shard can still be full, and refuse writes to
   its keys, while others have room.
@@ -141,6 +140,12 @@ shardcoredb --threads 4 --max-memory 1073741824 --max-memory-policy allkeys-cloc
   keys it has written for the later ones. After the reply they are keys like any other new
   ones: if a command fills more than about a third of a shard, its first keys can be the next
   to go.
+- **Commands on keys of several threads.** With `--multi-key atomic` each thread evicts other
+  keys until it has room for its pairs of an `MSET` or `MSETNX`, and the command is refused
+  only if one of them may not evict enough. Once a thread has accepted its part, none of the
+  keys the command names there is evicted until the command has taken effect; what an `MSET`
+  is about to replace may go before that. Commands under way need their room at the same
+  time, so many large ones at once can be refused where one is not.
 - **Every shard evicts for itself**, when its own share is full. If values differ much in
   size, or [hash tags](commands.md#hash-tags) put many keys on one shard, a shard evicts while
   others have room.

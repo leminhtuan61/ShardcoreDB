@@ -33,17 +33,11 @@ of the code on `main`, then those of a [replicated cluster](#replication).
     reach the shard and get its turn there. The other way round, an `MGET` that has to wait
     on one shard can return a value of another shard whose time limit has run out since the
     `MGET` was sent, although a `GET` in between has already found that key gone.
-  - With `--max-memory`, a write across shards is refused with `-OOM` when one of its
-    shards has less than about 2 MiB left, although a write on one shard still fits:
-    whether there is room has to be certain before any shard stores anything.
-  - With a [policy that evicts](configuration.md#eviction) that is so as well: no key is
-    evicted to make the room for a write across shards. A shard that has become full once
-    stays near its limit with such a policy, so writes across shards are refused with
-    `-OOM` from then on, while writes on one shard evict other keys and go on working.
-    `--multi-key split` evicts for both.
-  - With such a policy a key that a command across shards has reserved is not protected
-    either: it can be evicted for another write before the command has run, and the
-    command then finds it missing.
+  - With `--max-memory` and no [policy that evicts](configuration.md#eviction), a write
+    across shards is refused with `-OOM` when one of its shards has less than about 2 MiB
+    left, although a write on one shard still fits: whether there is room has to be certain
+    before any shard stores anything. With a policy each shard evicts other keys for it. If
+    one shard then refuses, the others have evicted for nothing.
   - A `GET` of a [hot key](configuration.md#hot-keys) answered from a thread's copy has
     the window described below, as before: the owner takes the copies back before it
     accepts a multi-key write, which closes the window for those writes only.
@@ -161,7 +155,9 @@ of the code on `main`, then those of a [replicated cluster](#replication).
     time to live are left in it and they are spread thinly, less than 4096 bytes in each
     1 MiB segment. With both policies the same holds for strings between hashes.
   - A large value needs 3 MiB of a shard's share next to it, so with a share of 64 MiB the
-    largest is 61 MiB. Without a policy it is 62 MiB.
+    largest is 61 MiB. Without a policy it is 62 MiB. What may not be evicted counts as next
+    to it: with `volatile-clock` a large value can be refused while up to about 2 MiB of other
+    values with a time to live are left.
   - Keys are evicted a segment at a time and ahead of need, so `evicted_keys` grows in steps,
     and a full shard has up to a segment free.
   - A `SET` with `KEEPTTL` or `XX` of a value over 4096 bytes needs room for the old value and
