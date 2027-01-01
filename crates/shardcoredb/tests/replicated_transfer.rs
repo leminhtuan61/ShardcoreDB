@@ -30,7 +30,8 @@
 //!   [`a_snapshot_of_hundreds_of_megabytes_is_sent_and_loaded`]).
 //!
 //! A node ends itself at a chosen place when it is started with
-//! `SHARDCOREDB_KILL_AT` (see the server's module `killpoint`). The ticks
+//! `SHARDCOREDB_KILL_AT`, and stands still there with
+//! `SHARDCOREDB_STOP_AT` (see the server's module `killpoint`). The ticks
 //! are shortened to 20 ms, with an election timeout of 50 of them, so that
 //! elections take a second or two, and in the tests with little data the
 //! logs are cut every 256 KiB.
@@ -1284,22 +1285,21 @@ enum Sender {
     /// It stays. The third node is down, so that it needs the one that is
     /// behind to keep its place.
     Stays,
-    /// It ends itself after [`BROKEN_OFF`] pieces, and the third node is
-    /// down.
+    /// It stands still after [`BROKEN_OFF`] pieces and is killed when one
+    /// of them waits for the disk. The third node is down.
     Ends,
-    /// It ends itself after as many, and the third node, which has a newer
-    /// snapshot of each shard, leads after it.
+    /// The same, and the third node, which has a newer snapshot of each
+    /// shard, leads after it.
     IsReplaced,
 }
 
-/// What the node misses in the tests in which the one that sends ends
-/// itself: about 5 MiB per shard, which is 80 pieces.
+/// What the node misses in the tests in which the one that sends ends:
+/// about 5 MiB per shard, which is 80 pieces.
 const BROKEN_OFF_MB: usize = 10;
 
 /// Pieces that are sent before that: fewer than either snapshot has, so
 /// that neither has arrived in full, and less than the node keeps in
-/// memory, so that it goes on reading and sees that the other is gone; but
-/// many, since what the other had sent last can be lost with it.
+/// memory, so that it goes on reading and sees that the other is gone.
 const BROKEN_OFF: usize = 56;
 
 impl Behind {
@@ -1317,7 +1317,7 @@ impl Behind {
         let place = format!("send-chunk:{}", BROKEN_OFF + 1);
         let ends: &[(&str, &str)] = match sender {
             Sender::Stays => &[],
-            Sender::Ends | Sender::IsReplaced => &[("SHARDCOREDB_KILL_AT", &place)],
+            Sender::Ends | Sender::IsReplaced => &[("SHARDCOREDB_STOP_AT", &place)],
         };
         if !cluster.all().all(|node| cluster.start(node, ends)) {
             return None;
@@ -1378,15 +1378,29 @@ impl Behind {
 
     /// The same with a disk that takes nothing of either snapshot, at the
     /// moment when a write of each waits for it, or of at least one if the
-    /// node that sends them has ended itself before it was through.
+    /// node that sends them is killed before it is through. The pipes of
+    /// snapshots that have not begun to arrive by then are taken away: they
+    /// would be in the place of the files of later ones.
     fn jammed(name: &str, missed: Missed, sender: Sender) -> Option<(Self, Vec<Jam>)> {
         let mut jams = Vec::new();
         let mut behind = Self::new(name, missed, sender, |path| jams.push(Jam::at(path)))?;
         if sender == Sender::Stays {
             eventually("no snapshot arrives", || jams.iter().all(Jam::full));
         } else {
-            behind.cluster.killed_itself(behind.leader);
+            // It is there as long as nothing waits for the disk. If it went
+            // before, the node could give the snapshots up with nothing of
+            // them written.
             eventually("no snapshot arrives", || jams.iter().any(Jam::full));
+            behind.cluster.kill(behind.leader);
+            jams.retain(|jam| {
+                // Unless the node has just begun and given up the snapshot,
+                // and removed the file itself.
+                let waits = jam.full();
+                if !waits && let Err(error) = std::fs::remove_file(&jam.path) {
+                    assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+                }
+                waits
+            });
         }
         Some((behind, jams))
     }
@@ -1601,13 +1615,7 @@ fn a_newer_snapshot_replaces_one_whose_writes_wait_for_the_disk() {
         failed > 0 && count("raft_loads_begun") >= Some(failed + THREADS as u64)
     });
     assert!(jams.iter().any(|jam| jam.full() && jam.path.exists()));
-    for jam in jams {
-        // The pipe of a snapshot that had not begun to arrive is not the
-        // node's.
-        if !jam.full() {
-            std::fs::remove_file(&jam.path).expect("remove the pipe");
-        }
-    }
+    drop(jams);
     behind.cluster.wait_ready(node);
     assert_eq!(
         newer,

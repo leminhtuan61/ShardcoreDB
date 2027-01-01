@@ -46,8 +46,9 @@ disk takes, which holds the log back and never the thread; and `BGSAVE`, `SAVE` 
 `SHARDCOREDB_KILL_AT=<place>[:<n>]` in its environment it sends itself `SIGKILL` the `n`th
 time it is about to start the file operation of that name (`snapshot-syncdir`,
 `log-cut-write`, `log-remove-remove`, ...; see `crates/shardcoredb/src/killpoint.rs`). A
-signal from outside does not hit the moment between two file operations on purpose. The
-variable has no effect unless it is set, and is not an option of the server.
+signal from outside does not hit the moment between two file operations on purpose.
+`SHARDCOREDB_STOP_AT` has it stand still there (`SIGSTOP`) instead. Neither variable has an
+effect unless it is set, and neither is an option of the server.
 
 `crates/shardcoredb/tests/replicated_transfer.rs` is about snapshots that travel between
 three nodes: a node that was down while the other two wrote more than their logs keep is
