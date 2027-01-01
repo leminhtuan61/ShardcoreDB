@@ -104,8 +104,8 @@ shardcoredb: cluster 7 is founded, with the mark 4410d9c1e07f2b68
   names the nodes there are, and `--cluster-state new`. Nothing is lost by that, since no
   write was taken. To change `--peers` of a node alone is refused while the cluster is not
   founded.
-- **A node that goes down before the cluster is founded** is started again, with or without
-  `--cluster-state new`, on its directory or on an empty one. The others wait for it.
+- **A node that goes down before the cluster is founded** is started again on its directory,
+  with or without `--cluster-state new`, or on an empty one with it. The others wait for it.
 - **Nodes that were started with other ids in `--peers`** say so and found nothing. Only the
   ids are compared. If the same node has another address in the list of another one, the
   cluster is founded, and the nodes warn about the difference afterwards.
@@ -1156,9 +1156,10 @@ waits.
   shard has applied one, so that every shard ends with the same members. A node that
   ends between the two leaves shards with different members, and whichever node leads
   them next finishes the change.
-- A node that is started with `--cluster-state new` by mistake where `join` was meant
-  forms a cluster of its own with what `--peers` names, and stops when the real cluster
-  tells it otherwise.
+- A node that is started with `--cluster-state new` by mistake where `join` was meant stops
+  if `--peers` names nodes of the cluster: they tell it that other nodes have founded it.
+  Alone in `--peers` it founds a cluster of its own, and stops when a node of the real
+  cluster that counts it as a member reaches it.
 - Every thread connects to the members of its own shard, at the addresses the members
   have, and stops connecting to a node that was removed. The node with the lower id connects, as before; a node that has had
   no connection to one with a lower id for 50 ticks connects itself, so that a node which
@@ -1417,11 +1418,16 @@ reads its snapshots of the older format until the shards write new ones. A start
 is interrupted where `node.meta` is written anew leaves the old file, and the next start
 goes on.
 
-**A cluster of which only some nodes ever started before the upgrade has to be begun anew.**
-The nodes that had started are taken as founded; the others find that the cluster exists, take
-themselves for nodes that lost their disks, and give no vote. If those that had started are
-not a majority, no leader is ever elected. Such a cluster has taken no write: stop every
+**A cluster of which fewer than a majority of the nodes ever started before the upgrade has
+to be begun anew.** The nodes that had started are taken as founded; the others find that the
+cluster exists, take themselves for nodes that lost their disks, and give no vote. So no leader
+is ever elected, as there was none before the upgrade, and no write was ever taken: stop every
 node, empty the data directory of each, and start all of them with `--cluster-state new`.
+
+**Never empty a cluster that ever had a leader: it may hold writes.** If a majority of its
+nodes had started before the upgrade, 2 of 3 for instance, it may have had one. Such a cluster
+goes on with the nodes that had started, and the others catch up when they are started with
+it.
 
 A cluster that was begun by a server before the founding was recorded has no mark, and is
 taken as founded. Its nodes go on among themselves and take in nodes that join, and a node
