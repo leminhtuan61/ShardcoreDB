@@ -10,6 +10,15 @@ Runs recorded before the project was renamed to ShardcoreDB name the server `ove
 their recorded files (target names, image names, directory names); the READMEs call it
 `shardcoredb`.
 
+## 2027-01-01-docker-desktop-spare-batches
+
+Why the bound on a thread's spare batches costs a plain server throughput with 4096-byte
+values at 4 cores, and the repair: builds of ShardcoreDB with the old limit, 4, 8 and 16 MiB,
+and 16 MiB with surplus batches handed back, in three interleaved invocations of 5 or 6 runs
+per build, with the resident memory of each build and the counts of freed batches and page
+faults: the source of
+[`docs/benchmarks.md`](../../docs/benchmarks.md#the-bound-on-spare-batches-cause-and-repair-2027-01-01).
+
 ## 2026-12-31-docker-desktop-longrun
 
 Two hours of overwrites and expiry on 2 server cores, one run per server: ShardcoreDB

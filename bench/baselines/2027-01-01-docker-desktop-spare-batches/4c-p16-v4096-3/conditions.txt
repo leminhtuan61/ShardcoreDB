@@ -1,0 +1,58 @@
+start: 2027-01-01 07:35:37
+macOS load average: { 7.96 14.38 21.03 }
+macOS swap: total = 16384.00M  used = 15592.81M  free = 791.19M  (encrypted)
+power: Now drawing from 'AC Power'
+lid: No
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+scdb-evict-dev shardcoredb-dev Up 17 minutes (Paused)
+scdb-snapstall-dev shardcoredb-dev Up 17 minutes (Paused)
+scdb-review114-dev shardcoredb-dev Up 19 minutes (Paused)
+scdb-spare-check shardcoredb-dev Up 40 minutes (Paused)
+scdb-dtypes-dev shardcoredb-dev Up About an hour (Paused)
+leader-stall shardcoredb-dev Up 8 hours (Paused)
+scdb-spare-dev shardcoredb-dev Up 10 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  scdb-evict-dev 88MiB / 7.667GiB
+  scdb-snapstall-dev 48.29MiB / 4GiB
+  scdb-review114-dev 31.86MiB / 3GiB
+  scdb-spare-check 129.9MiB / 7.667GiB
+  scdb-dtypes-dev 192.9MiB / 7.667GiB
+  leader-stall 681.5MiB / 7.667GiB
+  scdb-spare-dev 99.23MiB / 7.667GiB
+docker VM: memavailable_mb=6894 loadavg=0.53/4.73/12.80 pswpin=6075334 pswpout=9894607
+end: 2027-01-01 08:07:08
+macOS load average: { 12.30 25.57 26.26 }
+macOS swap: total = 16384.00M  used = 15508.88M  free = 875.12M  (encrypted)
+power: Now drawing from 'AC Power'
+lid: No
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+scdb-snapstall-dev shardcoredb-dev Up 49 minutes (Paused)
+scdb-review114-dev shardcoredb-dev Up 50 minutes (Paused)
+scdb-spare-check shardcoredb-dev Up About an hour (Paused)
+scdb-dtypes-dev shardcoredb-dev Up 2 hours (Paused)
+leader-stall shardcoredb-dev Up 8 hours (Paused)
+scdb-spare-dev shardcoredb-dev Up 11 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  scdb-snapstall-dev 48.3MiB / 4GiB
+  scdb-review114-dev 31.86MiB / 3GiB
+  scdb-spare-check 129.9MiB / 7.667GiB
+  scdb-dtypes-dev 192.9MiB / 7.667GiB
+  leader-stall 681.5MiB / 7.667GiB
+  scdb-spare-dev 99.23MiB / 7.667GiB
+docker VM: memavailable_mb=6973 loadavg=5.31/6.89/7.95 pswpin=6075463 pswpout=9894607
+pmset -g log from 2027-01-01 07:35:53 to 2027-01-01 08:07:20: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (32 samples):
+  macOS load average (1 min): lowest 6.72, mean 23.52, highest 68.59
+  containers of other work seen running:  
+  containers of other work seen paused:  leader-stall scdb-dtypes-dev scdb-evict-dev scdb-review114-dev scdb-snapstall-dev scdb-spare-check scdb-spare-dev 
+server binaries in the images after the invocation (sha256):
+  scdb-spare-shardcoredb:local c6b540a9279d55d3543cbacd57687c9a760288091e61acd15bb97394cf43befa
+  scdb-spare-shardcoredb-base:local 572523f955769ce568d629b3afc78f20f8ba83b86f30f325a75e2fc5cd0f3040
+  scdb-spare-shardcoredb-base2:local 35ac127675d9800b48d092d830c4810db232cc01d6c96d5d006b4620b32a64a1
+  scdb-spare-shardcoredb-base3:local f6444a00900438b0c15d2c21650c4a79d0a3891a388e7a6ce2cf479339fbc12a
+exit status: 0
