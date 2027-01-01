@@ -815,11 +815,15 @@ impl Engine {
         // command that is refused leaves no garbage behind. The cleaner
         // could otherwise collect that, and the command be tried again,
         // without end.
-        let sizes = images
-            .iter()
-            .map(|image| item_size(CHUNK_KEY_LEN, image.len(), false));
+        let sizes = || {
+            images
+                .iter()
+                .map(|image| item_size(CHUNK_KEY_LEN, image.len(), false))
+                .chain((extra > 0).then_some(extra))
+        };
         if images.len() > 1
-            && let Err(bytes) = self.log.takes(sizes.chain((extra > 0).then_some(extra)))
+            && let Err(bytes) =
+                (self.log.may_hold_all(sizes())).and_then(|()| self.log.takes(sizes()))
         {
             self.log.refuse(bytes);
             return Err(StoreError::OutOfMemory);

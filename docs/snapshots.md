@@ -103,7 +103,11 @@ A snapshot is one file per thread plus `snapshot.manifest`. A new snapshot
 replaces the old one atomically, so a crash while saving leaves the previous snapshot in
 place. Files carry checksums; the server refuses to start on a damaged or incomplete
 snapshot rather than load part of it, and names the file in the error. A snapshot can be
-loaded by a server with a different `--threads`. The format is ShardcoreDB's own, not RDB.
+loaded by a server with a different `--threads`. With `--max-memory` more threads mean a
+smaller share of the memory for each, and a hash or set is in one share whole, so a snapshot
+that loads with few threads may not fit with more. With the same `--threads` and
+`--max-memory` a server always loads what it has saved
+([Memory limit](configuration.md#memory-limit)). The format is ShardcoreDB's own, not RDB.
 
 A snapshot from before there were hashes and sets loads as it did. The other way round, a
 server from a time before a type refuses to start on a snapshot that holds one

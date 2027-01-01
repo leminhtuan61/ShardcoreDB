@@ -43,7 +43,7 @@ use crate::collections::CollectionCommand;
 use crate::command::{self, Command, Engine, Routing};
 use crate::hot::{ByHash, Held, HeldBody, HotKeys};
 use crate::info::StatsReply;
-use crate::replies::{ReplyQueue, ResultKind, Results};
+use crate::replies::{Elements, ReplyQueue, ResultKind, Results};
 use crate::transaction::{MAX_BYTES, MAX_ENTRIES, Queued, Watching, push_number};
 
 const NESTED: &str = "ERR MULTI calls can not be nested";
@@ -324,6 +324,12 @@ impl<S: ServerStore> Dispatcher<S> {
         request: Request<'_, '_>,
     ) {
         if !control.arity_ok(request.len()) {
+            // As in Redis, where the number of its arguments is looked at
+            // before there has to be a `MULTI`.
+            if control == Control::Exec {
+                self.unwatch_all(queue);
+                return encode::error(queue.local(), EXEC_ARITY);
+            }
             return command::wrong_arity(queue.local(), control.name());
         }
         match control {
@@ -542,7 +548,7 @@ impl<S: ServerStore> Dispatcher<S> {
         // The numbers of the watched keys are compared, so they have to be
         // here. And commands that look at all shards wait for the replies to
         // those sent before them; see `server_command`.
-        if !complete || self.atomic && queued.looks && queue.outstanding() > 0 {
+        if !complete || queued.looks && queue.outstanding() > 0 {
             *queue.queued() = Some(queued);
             return queue.wait_for_replies(true);
         }
@@ -838,32 +844,30 @@ impl<S: ServerStore> Dispatcher<S> {
             encode::null_array(&mut reply);
             return self.refuse_share(from, ticket, share, reply);
         }
-        let need = self.share_need(share);
-        let bytes = self.ordered.set_aside().saturating_add(need);
-        if need == 0 || self.engine.store().free_bytes() >= bytes {
-            return self.answer_share(from, ticket, share);
-        }
+        // What one of its commands has read or written is still there for
+        // the next. Also if what it needs is free: the free bytes are not
+        // all in one place, and a write can evict to get at them.
+        let mut held = Vec::new();
         if self.engine.store().evicts() {
-            // What one of its commands has read or written is still there
-            // for the next.
-            let keys = Share::new(share).keys();
-            for (key, _) in &keys {
-                self.engine.store_mut().hold(key);
-            }
-            let made = self.make_free(need);
-            if made {
-                self.answer_share(from, ticket, share);
-            }
-            for (key, _) in &keys {
-                self.engine.store_mut().unhold(key);
-            }
-            if made {
-                return;
+            held = Share::new(share).keys();
+            if !held.iter().any(|&(_, write)| write) {
+                held.clear();
             }
         }
-        let mut error = Vec::new();
-        out_of_memory(&mut error);
-        self.refuse_share(from, ticket, share, error);
+        for (key, _) in &held {
+            self.engine.store_mut().hold(key);
+        }
+        let need = self.share_need(share);
+        if need == 0 || self.make_free(need) {
+            self.answer_share(from, ticket, share);
+        } else {
+            let mut error = Vec::new();
+            out_of_memory(&mut error);
+            self.refuse_share(from, ticket, share, error);
+        }
+        for (key, _) in &held {
+            self.engine.store_mut().unhold(key);
+        }
     }
 
     /// Answers a share that is not carried out with `error`, the reply of its
@@ -929,8 +933,15 @@ impl<S: ServerStore> Dispatcher<S> {
     }
 
     /// Executes the entries of a share in their order and appends their
-    /// [`Results`] to `out`.
+    /// [`Results`] to `out`. All of them are carried out, but once the
+    /// replies are longer than a connection may hold, those that follow are
+    /// not kept, and what only reads is left out: the connection will be
+    /// closed when the results arrive.
     fn execute_share(&mut self, share: &[u8], out: &mut Vec<u8>) {
+        let limit = self.engine.limit();
+        // The bytes of the replies, without those of an `MSET`: of its
+        // errors only one is kept.
+        let mut kept = 0;
         let mut parser = Parser::new();
         if Share::new(share).watched().next().is_some() {
             let start = Results::begin(out, Results::NO_SLOT);
@@ -943,15 +954,26 @@ impl<S: ServerStore> Dispatcher<S> {
             let start = Results::begin(out, slot);
             let kind = if what == What::Whole {
                 match parser.parse(bytes) {
+                    Ok(Parsed::Request(request)) if kept > limit => {
+                        let command = request.name().and_then(Command::parse);
+                        if command.is_some_and(|command| !command.is_read()) {
+                            self.engine.execute(request, out);
+                            out.truncate(start);
+                        }
+                    }
                     Ok(Parsed::Request(request)) => self.engine.execute(request, out),
                     _ => debug_assert!(false, "a request that was parsed before is malformed"),
                 }
+                kept += out.len() - start;
                 ResultKind::Bytes
             } else {
-                match Self::execute_keys(&mut self.engine, what.list(), bytes, out) {
+                match Self::execute_keys(&mut self.engine, what.list(), bytes, kept, out) {
                     Outcome::Count { found, keys } => ResultKind::Count { found, keys },
                     Outcome::Status { keys, .. } => ResultKind::Status { keys },
-                    _ => ResultKind::Elements,
+                    _ => {
+                        kept += Elements::new(&out[start..]).bytes();
+                        ResultKind::Elements
+                    }
                 }
             };
             Results::end(out, start, kind);
@@ -1152,7 +1174,8 @@ mod tests {
             ),
             "-ERR EXEC without MULTI\r\n-ERR DISCARD without MULTI\r\n\
              -ERR wrong number of arguments for 'multi' command\r\n\
-             -ERR wrong number of arguments for 'exec' command\r\n"
+             -EXECABORT Transaction discarded because of: wrong number of arguments for \
+             'exec' command\r\n"
         );
     }
 
@@ -1404,6 +1427,69 @@ mod tests {
             "{replies}"
         );
         assert!(state.saving());
+    }
+
+    /// The replies of a transaction that are longer than a connection may
+    /// hold: each shard keeps the limit and one reply more, so much that the
+    /// connection is closed, and carries out all the same what comes behind.
+    #[test]
+    fn a_share_keeps_no_more_replies_than_the_limit() {
+        const LIMIT: usize = 10_000;
+        let keys = keys_by_shard(3);
+        let value = "v".repeat(1_000);
+        for shards in [1, 3] {
+            for (a, b) in [(0, 0), (1, 1), (0, 1), (1, 2)] {
+                let (a, b) = (&keys[a][0], &keys[b][1]);
+                let mut d = threads(shards);
+                d.iter_mut().for_each(|d| d.set_reply_limit(LIMIT));
+                let mut queue = ReplyQueue::new();
+                let sets = [format!("SET {a} {value}"), format!("SET {b} {value}")];
+                let gets = [format!("GET {a}"), format!("GET {b}")];
+                let mget = format!("MGET{}", format!(" {a} {b}").repeat(50));
+                let mut commands = vec!["MULTI", &sets[0], &sets[1]];
+                for _ in 0..50 {
+                    commands.extend([&*gets[0], &gets[1]]);
+                }
+                // The first of these is within the limit for a share, and
+                // the sum of both is not.
+                commands.push(&mget);
+                commands.extend([&*gets[0], &gets[1]]);
+                let (incr, end) = (format!("INCR n:{a}"), format!("SET {b} end"));
+                commands.extend([&*incr, &mget, &end, "EXEC"]);
+                let replies = send(&mut d, &mut queue, &commands);
+                let kept = replies.len() - QUEUED.len() * (commands.len() - 2);
+                let parts = if shards == 1 || a == b { 1 } else { 2 };
+                assert!(kept > LIMIT, "{kept}");
+                // A reply is an `MGET` of one of the keys at most, and it
+                // stops at the limit as well.
+                let most = 2 * (LIMIT + 1_000) + 2_000;
+                assert!(kept <= most.max(parts * most), "{kept}");
+
+                let (mut queue, get) = (ReplyQueue::new(), format!("GET {b}"));
+                let replies = send(&mut d, &mut queue, &[&format!("INCR n:{a}"), &get]);
+                assert_eq!(replies, ":2\r\n$3\r\nend\r\n");
+            }
+        }
+    }
+
+    /// As in Redis, `EXEC` with an argument ends the transaction and the
+    /// watch, also if there is no transaction.
+    #[test]
+    fn exec_with_an_argument_gives_up_the_watched_keys() {
+        for multi in [false, true] {
+            let mut d = threads(1);
+            let mut queue = ReplyQueue::new();
+            let mut commands = vec!["WATCH k", "SET k 1", "EXEC x", "MULTI", "GET k", "EXEC"];
+            if multi {
+                commands.insert(2, "MULTI");
+            }
+            let begun = if multi { "+OK\r\n" } else { "" };
+            assert_eq!(
+                send(&mut d, &mut queue, &commands),
+                format!("+OK\r\n+OK\r\n{begun}-{EXEC_ARITY}\r\n+OK\r\n{QUEUED}*1\r\n$1\r\n1\r\n")
+            );
+            assert_eq!(d[0].store().watched_keys(), 0);
+        }
     }
 
     /// Without an order across shards, a transaction has to be on one.

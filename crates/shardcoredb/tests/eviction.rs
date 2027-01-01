@@ -412,6 +412,71 @@ fn a_multi_key_write_keeps_its_own_keys_or_is_refused() {
     assert_eq!(conn.line_of(&[b"SET", b"after", b"v"]), "+OK");
 }
 
+/// What a command of a transaction has written is there for those behind it,
+/// also if the shard has to evict in the middle of the transaction. With one
+/// thread the shard carries it out without being asked first.
+#[test]
+fn a_transaction_keeps_its_own_keys() {
+    for (policy, options) in [
+        ("allkeys-clock", &[][..]),
+        ("volatile-clock", &[&b"EX"[..], b"100000"][..]),
+    ] {
+        let Some(server) = start(1, 8 * MIB, policy, &["--hot-keys", "off"]) else {
+            return;
+        };
+        let mut conn = Conn::new(&server);
+        let mut rng = Rng::new(1);
+        let set = |rng: &mut Rng, key: &str, len: usize| {
+            let mut args: Vec<&[u8]> = vec![b"SET", key.as_bytes()];
+            let value = value_of(key, len.max(1 + rng.below(20_000)));
+            args.push(&value);
+            args.extend(options);
+            request(&args)
+        };
+        let (mut carried_out, mut lost) = (0, 0);
+        for round in 0..600 {
+            let fill: Vec<_> = (0..20)
+                .map(|_| {
+                    let key = format!("k{}", rng.below(2_000));
+                    set(&mut rng, &key, 0)
+                })
+                .collect();
+            conn.pipeline(&fill);
+            let (own, counter) = (format!("own{round}"), format!("counter{round}"));
+            let mut commands = vec![request(&[b"MULTI"]), set(&mut rng, &own, 15_000)];
+            commands.push(request(&[b"INCR", counter.as_bytes()]));
+            for _ in 0..60 {
+                let key = format!("k{}", rng.below(2_000));
+                commands.push(set(&mut rng, &key, 0));
+            }
+            commands.push(request(&[b"EXISTS", own.as_bytes()]));
+            commands.push(request(&[b"INCR", counter.as_bytes()]));
+            conn.pipeline(&commands);
+            let head = conn.pipeline(&[request(&[b"EXEC"])]);
+            let Reply::Line(head) = &head[0] else {
+                panic!("{head:?}")
+            };
+            if head.starts_with("-EXECABORT") {
+                continue;
+            }
+            assert_eq!(head, "*64");
+            let replies: Vec<Reply> = (0..64).map(|_| conn.reply()).collect();
+            carried_out += 1;
+            let line = |at: usize| match &replies[at] {
+                Reply::Line(line) => line.as_str(),
+                Reply::Bulk(_) => "a value",
+            };
+            assert!(
+                (0..1).chain(2..62).all(|at| line(at) == "+OK"),
+                "{replies:?}"
+            );
+            lost += usize::from((line(1), line(62), line(63)) != (":1", ":1", ":2"));
+        }
+        assert!(carried_out > 300, "{carried_out} with {policy}");
+        assert_eq!(lost, 0, "of {carried_out} with {policy}");
+    }
+}
+
 /// What is refused has cost no other key, and what was stored without a
 /// policy is with one.
 #[test]

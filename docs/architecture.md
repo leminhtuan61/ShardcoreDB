@@ -161,7 +161,26 @@ and half as much with every short one. A connection that nevertheless holds more
 after every reply and after every result of another thread, not once per iteration of the
 loop, which can bring all the replies of a connection at once (results of other threads for
 a connection that is not paused, or one turn of the log on a replicated node): a connection
-is closed holding the limit and one reply more at most. `INFO` reports
+is closed holding the limit and one reply more at most.
+
+Two kinds of requests make many replies at once: an `MGET`, and an `EXEC`, each of whose
+commands has one. There the limit applies while the reply is made. Once a shard has more
+than the limit of values or replies for the request, it reads no more of them, and of a
+transaction it still carries out every write, without keeping what that answers. What it
+has is enough for the connection to be closed when it arrives, and it is not copied any
+more then. So such a request takes at most, in units of the hard limit, each time with one
+reply more:
+
+| The keys are on | At most | What it is |
+|---|---|---|
+| One shard | 3 | What the shard has made, the replies put together by the connection's thread, and the reply ready to be sent. The last two only exist together if the reply is within the limit, or if the shard is the thread's own |
+| *n* shards | *n* + 1, and 3 at least | The limit from every shard, if all of them answer at the same time, and what the connection's thread has put together before |
+
+A buffer that grows can be there twice for the moment in which it is copied. With the
+default of 64 MiB and keys on one shard that is 192 MiB, whatever the client asks for. With
+`--output-buffer-hard-limit 0` there is no bound.
+
+`INFO` reports
 `connected_clients`, `clients_paused_for_output`, `total_watched_keys` (the keys that some
 connection [watches](#watch)) and `client_output_buffer_limit_disconnections`.
 
@@ -734,7 +753,9 @@ keep them where they belong:
 - *In the pipeline.* Such a command is handled when the replies to all commands its
   connection sent before it are there, and after a `DBSIZE` or `INFO` the connection's
   next command is taken when that has been answered. A connection that sends one of them
-  alone does not wait.
+  alone does not wait. It is the same with `split`, where a
+  [transaction](#commands-without-a-key-and-blocking-commands) with one of these commands
+  in it holds keys.
 - *After what has been answered.* The figures of a shard wait, like its snapshot, for the
   writes the shard has accepted, so `DBSIZE` never misses a key of an `MSET` whose reply
   any client has seen. It is still not one instant across shards: of a command that has not
@@ -805,7 +826,7 @@ and for nothing else. A command outside a transaction pays one test of a flag.
 |---|---|---|
 | A known command with a valid number of arguments | `+QUEUED` | Carries it out |
 | An unknown command, or a wrong number of arguments (also of `MULTI`, `DISCARD`, `WATCH`, `UNWATCH`) | The error it has outside | `-EXECABORT Transaction discarded because of previous errors.`, nothing is carried out |
-| `EXEC` with an argument | `-EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command`; the transaction is over | |
+| `EXEC` with an argument | `-EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command`; the transaction is over, and no key is watched any more. The same outside a transaction | |
 | `MULTI` | `-ERR MULTI calls can not be nested` | Not affected |
 | `WATCH` | `-ERR WATCH inside MULTI is not allowed` | Not affected |
 | `UNWATCH` | `+QUEUED` | Element `+OK`; a watched key that had changed still makes `EXEC` fail |
@@ -899,7 +920,8 @@ covered: when a transaction removes fields of a hash or members of a set and the
 it, the chunks that were put together can need more for a moment; on a shard that is full to
 that point, this write fails with the `OOM` error and the others take effect. With eviction,
 the bytes are set aside by evicting keys that are not held. The keys the share names, read or
-written, are held until it has run. A command added to the server has to bring two things:
+written, are held until it has run, also if the bytes it needs were free from the start: a
+write can evict all the same, because free bytes are not all in one place. A command added to the server has to bring two things:
 which keys it writes, and an upper bound for the memory it takes.
 
 **Copies of hot keys** are taken back before a share that writes them is accepted, and
@@ -975,7 +997,7 @@ removed already.
 | Bytes of the queued requests and the watched keys | 16 MiB per connection | The same |
 | Time between `MULTI` and `EXEC` | None: an open transaction holds no key and keeps nobody waiting, only its bytes | |
 | Time a shard is taken up by one share | None of its own; at most 16,384 entries. Less than 10 ms with small values is the aim. To be measured: a share of 16,384 small writes, and the longest wait of another client of that thread meanwhile. If it takes longer, the limit is lowered or the time is stated here | |
-| Size of the reply | `--output-buffer-hard-limit`, as for every command. The transaction has been carried out when the connection is closed | |
+| Size of the reply | `--output-buffer-hard-limit`, as for every command. The transaction has been carried out when the connection is closed. What the replies take until then: [Clients that do not read](#clients-that-do-not-read) | |
 
 Libraries send ordinary pipelines as transactions (redis-py does by default), with
 thousands of commands, hence a limit in the thousands. With C connections the queues take
@@ -1469,6 +1491,45 @@ its memory comes from the share next to them. A write that had to clean first ta
 as the cleaning of one or more segments (about 1 MiB copied at most per segment); such
 writes are what keeps a burst of overwrites from being refused while most of the log is
 garbage.
+
+**Loading above the limit.** A full shard has to start with its own snapshot, and what fitted
+under the limit does not always fit under it when it is written again. Two things are
+different. The cleaner fills the segment that is kept for it, so that more can be live than
+writes alone could have stored. And a snapshot has the items in another order, which leaves
+other ends of segments unused: items of 4000 and of 96 bytes that were written in turn fill
+every segment to the last byte, and in the order of the index they do not. So while a snapshot
+is loaded there are two rules instead of the limit:
+
+1. The live bytes, with the items too large for the log, may be as many as the share. A shard
+   within its limit never has more, since what is live is part of what is taken. So whatever a
+   shard with this limit has held is accepted, with every policy and in any order, and nothing
+   is evicted for it. What is larger is refused (or strings go for it, with a policy).
+2. What the log takes may be more than the share by one segment and 1/255 of the share. This
+   refuses nothing that the first rule accepts. While a snapshot is loaded nothing dies. A
+   segment is closed when the next item does not fit, and that item has 4096 bytes at most, so
+   the segment has at most 4095 bytes unused: full segments take at most 1/255 more than the
+   live bytes in them (4095 / (1,048,576 − 4095)). An item too large for the log takes its
+   size. What is left is the one segment that is being filled.
+
+So a share of up to 255 MiB is exceeded by less than two segments, and a larger one by less than
+one more for every 255 MiB. A number that is the same for every share would not do: with enough
+segments their unused ends add up to more than any such number.
+
+A shard above its limit is a full one. When its head is full it can open no other, and no
+large item finds room, so writes are refused or evict, and reads, deletes and writes in place
+go on. The
+segment kept for the cleaner is in use, so the cleaner may open one beyond the limit to copy
+to, one at a time, until the shard is back; that is the one segment that can come on top of the
+bound above. If no segment has 4096 dead bytes, the cleaner has nothing to do and the thread
+sleeps, above the limit, until something is deleted or expires. With a policy nothing is
+evicted for the limit alone: that begins when something is written or removed, so a restart by
+itself costs no key. Writes cannot break the first rule either, which is checked for every
+append until the shard is back under its limit. So the next snapshot of such a shard loads as
+well.
+
+Shards of a node with `--peers` do not need this. They load their snapshots with the writes
+that execute the log, which go beyond the limit if they have to
+([Replication](#replication)), because every copy has to hold what the log says.
 
 **Prior art.** The log follows three papers, each for a different part:
 
@@ -2015,8 +2076,9 @@ collection ("a record has unknown flags"), and reads every file without one.
 The key record of a split collection holds no elements but how many there are, how many parts
 they come in, and the key of the hash that says which chunk a field is in. Each part begins
 with the number of its chunk, and a chunk without elements has a part as well. So the loader
-writes every chunk once, as it was: loading takes no more room than the collection took, and
-what fitted under a limit fits under it again. Hashing the fields anew instead would change
+writes every chunk once, as it was: loading stores no more bytes than the collection had, and
+what fitted under a limit is loaded under it again
+([Loading above the limit](#log-and-cleaner)). Hashing the fields anew instead would change
 nearly every chunk with every part, for which there would have to be room twice.
 
 The file decides about the layout then, so the loader takes nothing in it on trust. A chunk is

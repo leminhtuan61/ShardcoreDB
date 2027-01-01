@@ -76,14 +76,34 @@ impl Engine {
     /// A caller may leave keys out, for instance those that have expired.
     /// The parts of a collection that is not there are ignored.
     ///
-    /// If the memory limit is reached, the cleaner is run until there is room
-    /// or nothing left to reclaim. An engine that evicts keeps what fits: it
-    /// evicts strings it has loaded, but no collection.
+    /// # The memory limit
+    ///
+    /// What an engine with the same [limit](Engine::with_memory_limit) held
+    /// is loaded, all of it, and nothing is evicted for it, whatever the
+    /// policy. It can take more room here than it took there, since its items
+    /// come in another order and leave other ends of segments unused. So
+    /// loading may take more than the limit: one segment, and 1/255 of the
+    /// limit. The engine is [over its limit](Engine::over_limit) then, and
+    /// behaves like a full one until enough has gone: writes that need
+    /// room are refused or evict, and [`clean`](Engine::clean) brings it
+    /// back. It takes up to one segment more for that while it copies.
+    ///
+    /// The items of a snapshot that are larger together than the limit do not
+    /// fit. Then the cleaner is run until there is room or nothing left to
+    /// reclaim. An engine that evicts keeps what fits: it evicts strings it
+    /// has loaded, but no collection.
     ///
     /// # Errors
     ///
     /// [`LoadError`]. The engine is then not to be used.
     pub fn load(&mut self, entry: Entry<'_>, now_ms: u64) -> Result<(), LoadError> {
+        self.log.set_loading(true);
+        let result = self.load_entry(entry, now_ms);
+        self.log.set_loading(false);
+        result
+    }
+
+    fn load_entry(&mut self, entry: Entry<'_>, now_ms: u64) -> Result<(), LoadError> {
         match entry {
             Entry::String(record) => {
                 let options = SetOptions {
@@ -133,6 +153,10 @@ impl Engine {
     /// Finishes what [`load`](Self::load) has begun: checks that every
     /// collection is complete.
     ///
+    /// An engine that evicts and has no room left does not evict ahead of
+    /// need until something has been written or removed: a restart costs no
+    /// key.
+    ///
     /// # Errors
     ///
     /// [`LoadError`]. The engine is then not to be used.
@@ -140,6 +164,7 @@ impl Engine {
         if self.collections.any_incomplete() {
             return Err(LoadError::Inconsistent);
         }
+        self.log.set_barren();
         Ok(())
     }
 

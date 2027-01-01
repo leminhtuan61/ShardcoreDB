@@ -41,6 +41,8 @@ type soakFake struct {
 	// with as many keys as the others.
 	skipOnlyReplacements bool
 	writes               map[string]int
+	// How much longer every answer takes.
+	slower time.Duration
 }
 
 type soakFakeNode struct {
@@ -104,7 +106,9 @@ func (f *soakFake) serve(node *soakFakeNode, c net.Conn) {
 		if err != nil {
 			return
 		}
-		if _, err := io.WriteString(c, f.execute(node, core, args)); err != nil {
+		reply := f.execute(node, core, args)
+		time.Sleep(f.slower)
+		if _, err := io.WriteString(c, reply); err != nil {
 			return
 		}
 	}
@@ -455,6 +459,97 @@ func TestJudge(t *testing.T) {
 	}
 }
 
+// Two clusters that take the load in turns: a cluster that is as fast as
+// the new one is not called slow, one that takes longer for every command is.
+func TestSoakTakesTurnsWithANewCluster(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		old, fresh time.Duration
+		slower     bool
+	}{
+		{"both-slow", 20 * time.Millisecond, 20 * time.Millisecond, false},
+		{"old-slow", 40 * time.Millisecond, 5 * time.Millisecond, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			oldFake, freshFake := newSoakFake(t), newSoakFake(t)
+			oldFake.slower, freshFake.slower = c.old, c.fresh
+			s := soakOnFake(t, "soak-turns-"+c.name, oldFake, nil)
+			fresh := soakOnFake(t, "soak-turns-"+c.name+"-new", freshFake, nil)
+			s.rate.Store(200)
+			ctx, stop := context.WithCancel(context.Background())
+			clients := s.startAll(ctx)
+			result := s.takeTurns(ctx, fresh, soakTurns{fill: 200 * time.Millisecond, lead: 50 * time.Millisecond, turn: 200 * time.Millisecond, pairs: 6})
+			// The load of the old one goes on afterwards.
+			before := s.load.answered.Load()
+			time.Sleep(300 * time.Millisecond)
+			if s.load.answered.Load() == before {
+				t.Error("the load did not go on")
+			}
+			stop()
+			clients.Wait()
+			text, slower, _, open := result.verdict()
+			if open || slower != c.slower {
+				t.Fatalf("slower=%v, open=%v: %s", slower, open, text)
+			}
+			if failures := append(s.failed(), fresh.failed()...); len(failures) > 0 {
+				t.Fatalf("failures: %v", failures)
+			}
+			t.Log(text)
+		})
+	}
+}
+
+// A load that became slower fails the run unless a new cluster is as slow.
+func TestSoakJudgesTheLoad(t *testing.T) {
+	pairs := func(n int, old, fresh, oldRate float64) *soakComparison {
+		c := &soakComparison{}
+		for i := 0; i < n; i++ {
+			c.pairs = append(c.pairs, soakPair{old: soakInterval{p99: old + float64(i%3), perSecond: oldRate}, fresh: soakInterval{p99: fresh + float64(i%3), perSecond: 600}})
+		}
+		return c
+	}
+	for _, c := range []struct {
+		name     string
+		rises    bool
+		short    bool
+		compared *soakComparison
+		failure  string
+	}{
+		{"steady", false, false, nil, ""},
+		{"too short for a trend, the new cluster is faster", false, true, pairs(11, 160, 50, 590), "became slow with time"},
+		{"rises, the new cluster does a little more", true, false, pairs(11, 160, 150, 480), ""},
+		{"rises, not compared", true, false, nil, "latency rose"},
+		{"rises, the new cluster is as slow", true, false, pairs(11, 160, 150, 590), ""},
+		{"rises, the new cluster is faster", true, false, pairs(11, 160, 50, 590), "became slow with time"},
+		{"rises, the new cluster does more", true, false, pairs(11, 160, 150, 300), "does less than a new one"},
+		{"rises, slower by a part of little", true, false, pairs(11, 6, 3, 590), ""},
+		{"rises, too few turns", true, false, pairs(4, 160, 150, 590), "latency rose"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := soakOnFake(t, "soak-judge-load", newSoakFake(t), nil)
+			for i := 0; i < 60; i++ {
+				interval := soakInterval{at: float64(i + 1), perSecond: 600, p99: 50 + float64(i%5)}
+				if c.rises {
+					interval.p99 += 3 * float64(i)
+				}
+				s.intervals = append(s.intervals, interval)
+			}
+			if s.suspect() != c.rises {
+				t.Errorf("suspect: %v, want %v", !c.rises, c.rises)
+			}
+			if c.short {
+				s.intervals = s.intervals[:4]
+			}
+			s.compared = c.compared
+			lines := s.judgeLoad()
+			failures := strings.Join(s.failed(), "\n")
+			if (c.failure == "") != (failures == "") || !strings.Contains(failures, c.failure) {
+				t.Errorf("failures %q, want %q; lines %v", failures, c.failure, lines)
+			}
+		})
+	}
+}
+
 // What a key may hold, and what a read of it may give.
 func TestSoakKey(t *testing.T) {
 	now := time.Now()
@@ -545,6 +640,7 @@ func TestSortLines(t *testing.T) {
 			"shardcoredb: cluster 1 is founded, with the mark 4410d9c1e07f2b68",
 			"shardcoredb: shard 1 has caught up with the leader of its group: it holds what that leader has committed, and votes from here on",
 			"shardcoredb: shard 1: connected to node 3",
+			"shardcoredb: replication: stepped down to follower since quorum is not active",
 			"shardcoredb: shard 0: the connection to node 2 is gone (Ended)",
 			"shardcoredb: shard 0: the connection to node 2 is gone (Io(104))",
 			"shardcoredb: shard 1: node 2 is no longer a member of the shard's group: the connection to it is given up",

@@ -61,7 +61,6 @@ pub struct Engine {
     pub(crate) collections: Collections,
     /// Buffers of the operations on collections.
     pub(crate) work: Work,
-    /// Set while collections are being loaded; see [`Engine::load`].
     /// Holds a copy of a value while its item is rewritten.
     scratch: Vec<u8>,
     /// The snapshot being taken, if any.
@@ -1282,8 +1281,8 @@ impl Engine {
     /// `true` if the shard holds more than a [`set`](ShardStore::set)
     /// could have brought it to: [`apply_set`](Self::apply_set) or
     /// [`apply_set_expiry`](Self::apply_set_expiry) has stored a write
-    /// beyond the memory limit, and what has been deleted and cleaned
-    /// since has not made up for it yet. Cheap.
+    /// beyond the memory limit, or [`load`](Self::load) an entry, and what
+    /// has been deleted and cleaned since has not made up for it yet. Cheap.
     pub fn over_limit(&self) -> bool {
         self.log.over_limit()
     }
