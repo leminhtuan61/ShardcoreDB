@@ -35,17 +35,26 @@ enum Staying {
 /// what is refused is what there is no room for.
 #[test]
 fn a_write_that_is_refused_has_evicted_nothing() {
-    const SEGMENTS: usize = 16;
+    const SEGMENTS: usize = segments(16, 8);
     use Staying::*;
-    for (policy, every) in [
+    let policies = [
         (EvictionPolicy::AllKeysClock, 0),
         (EvictionPolicy::VolatileClock, 2),
         (EvictionPolicy::VolatileClock, 5),
-    ] {
-        for staying in [Nothing, Old, OldNeeded, Held, Much] {
+    ];
+    let all = [Nothing, Old, OldNeeded, Held, Much];
+    // Under Miri half of the limit, which is stored next to what is held or
+    // is not, and all of it, which is refused.
+    let (policies, all, first, step) = if cfg!(miri) {
+        (&policies[..2], &all[2..], 4 * SEGMENTS - 1, 4 * SEGMENTS)
+    } else {
+        (&policies[..], &all[..], 2, 1)
+    };
+    for &(policy, every) in policies {
+        for &staying in all {
             let case = format!("{policy:?}, every {every}, {staying:?}");
             let mut refused = None;
-            for eighth in 2..8 * SEGMENTS + 3 {
+            for eighth in (first..8 * SEGMENTS + 3).step_by(step) {
                 let mut engine = engine(SEGMENTS, policy);
                 if matches!(staying, Much) {
                     write(&mut engine, b"held", &[1; 2 * SEGMENT], TTL, 0).unwrap();
@@ -62,7 +71,9 @@ fn a_write_that_is_refused_has_evicted_nothing() {
                         engine.hold(b"held");
                     }
                     Much => {
-                        (0..2_000).step_by(3).for_each(|i| engine.hold(&key(i)));
+                        (0..2 * SEGMENTS as u32 * PER_SEGMENT)
+                            .step_by(3)
+                            .for_each(|i| engine.hold(&key(i)));
                     }
                 }
                 let (keys, gone) = (engine.len(), evicted(&engine));
@@ -108,9 +119,10 @@ fn a_write_that_is_refused_has_evicted_nothing() {
 /// event loop has done what it does on its own.
 #[test]
 fn a_large_value_is_not_evicted_for_the_next_small_ones() {
-    for segments in [8, 16, 64] {
+    let limits: &[usize] = if cfg!(miri) { &[8] } else { &[8, 16, 64] };
+    for &segments in limits {
         let mut stored = 0;
-        for eighth in 8 * (segments - 6)..8 * segments {
+        for eighth in (8 * (segments - 6)..8 * segments).step_by(or_miri(1, 8) as usize) {
             let mut engine = allkeys(segments);
             write(&mut engine, b"x", b"y", PLAIN, 0).unwrap();
             let value = vec![2; eighth * SEGMENT / 8];
@@ -128,7 +140,7 @@ fn a_large_value_is_not_evicted_for_the_next_small_ones() {
             assert!(engine.peek(b"big", 0).is_some(), "{segments}: {eighth}/8");
             engine.check_invariants();
         }
-        assert!(stored > 16, "{stored} stored");
+        assert!(stored > or_miri(16, 2), "{stored} stored");
     }
 }
 
@@ -137,15 +149,17 @@ fn a_large_value_is_not_evicted_for_the_next_small_ones() {
 /// stored whenever it is without one.
 #[test]
 fn a_batch_over_its_own_keys_is_stored() {
-    const SEGMENTS: usize = 16;
+    const SEGMENTS: usize = segments(16, 8);
+    let all = SEGMENTS as u32 * PER_SEGMENT;
     for (policy, options) in [
         (EvictionPolicy::NoEviction, PLAIN),
         (EvictionPolicy::AllKeysClock, PLAIN),
         (EvictionPolicy::VolatileClock, PLAIN),
         (EvictionPolicy::VolatileClock, TTL),
     ] {
-        for count in (8 * PER_SEGMENT..15 * PER_SEGMENT).step_by(16) {
-            for shorter in [0, 8] {
+        for count in (all / 2..all - PER_SEGMENT).step_by(or_miri(16, 32) as usize) {
+            let shorter: &[usize] = if cfg!(miri) { &[8] } else { &[0, 8] };
+            for &shorter in shorter {
                 let mut engine = engine(SEGMENTS, policy);
                 if (0..count).any(|i| engine.set(&key(i), &VALUE, options, 0).is_err()) {
                     continue;
@@ -162,7 +176,7 @@ fn a_batch_over_its_own_keys_is_stored() {
                     let result = write(&mut engine, key, value, PLAIN, 0);
                     // At the very edge there may be no segment to write
                     // the first ones to, whatever the policy.
-                    if count < 14 * PER_SEGMENT - 64 {
+                    if count < all - 2 * PER_SEGMENT - 64 {
                         assert!(result.is_ok(), "{case}");
                     }
                 }
@@ -178,9 +192,10 @@ fn a_batch_over_its_own_keys_is_stored() {
 #[test]
 fn a_batch_next_to_keys_that_stay_is_stored_whole_or_refused() {
     const SEGMENTS: usize = 16;
+    let all = SEGMENTS as u32 * PER_SEGMENT;
     for every in [2, 4] {
         let (mut stored, mut refused) = (0, 0);
-        for count in (16..14 * PER_SEGMENT).step_by(16) {
+        for count in (16..all - 2 * PER_SEGMENT).step_by(or_miri(16, 96) as usize) {
             let mut engine = engine(SEGMENTS, EvictionPolicy::VolatileClock);
             fill(&mut engine, every);
             let (keys, gone) = (engine.len(), evicted(&engine));
@@ -200,9 +215,12 @@ fn a_batch_next_to_keys_that_stay_is_stored_whole_or_refused() {
             stored += 1;
         }
         // Half of the keys may go, or a quarter.
-        let most = 4 * SEGMENTS as u32 / every;
-        assert!(stored >= most - 12, "every {every}: {stored} stored");
-        assert!(refused > 10, "{refused} refused");
+        let most = all / 16 / every;
+        assert!(
+            stored >= or_miri(most.saturating_sub(12), 1),
+            "every {every}: {stored} stored"
+        );
+        assert!(refused > or_miri(10, 0), "{refused} refused");
     }
 }
 
@@ -235,12 +253,13 @@ fn a_value_of_more_than_half_the_engine_can_be_replaced() {
 /// item's worth of them are found all the same.
 #[test]
 fn thinly_spread_keys_with_a_deadline_are_evicted() {
-    const SEGMENTS: usize = 256;
+    const SEGMENTS: usize = segments(256, 48);
     let mut engine = volatile(SEGMENTS);
-    // Three of every 64: 216 of 4,096 bytes.
+    // Three of every 64: 216 of 4,096 bytes. Under Miri less than one of the
+    // 16 in a segment, and too few in all to say how many are left.
     fill(&mut engine, 21);
     let evictable = engine.evictable_bytes();
-    assert!(evictable > 10 * SEGMENT, "{evictable} bytes");
+    assert!(evictable > SEGMENTS * SEGMENT / 25, "{evictable} bytes");
     // All but the last two segments of them go for as many new keys.
     let mut written = 0;
     while put(&mut engine, 1_000_000 + written).is_ok() {
@@ -248,7 +267,8 @@ fn thinly_spread_keys_with_a_deadline_are_evicted() {
     }
     let left = engine.evictable_bytes();
     assert!(left < 4 * SEGMENT, "{left} of {evictable} bytes are left");
-    assert!(written as usize * ITEM > evictable - 5 * SEGMENT);
+    assert!(written > 0);
+    assert!(written as usize * ITEM + 5 * SEGMENT > evictable);
     engine.check_invariants();
 }
 
@@ -256,9 +276,11 @@ fn thinly_spread_keys_with_a_deadline_are_evicted() {
 /// share, and none the whole engine.
 #[test]
 fn no_write_walks_the_whole_engine() {
-    let mut engine = Engine::with_memory_limit(64 << 20);
+    // Under Miri fewer and larger ones, but none too large for the log.
+    let (limit, len) = if cfg!(miri) { (6, 4_000) } else { (64, 200) };
+    let mut engine = Engine::with_memory_limit(limit << 20);
     engine.set_eviction(EvictionPolicy::VolatileClock);
-    let value = [1; 200];
+    let value = vec![1; len];
     let mut next = 0u32;
     while evicted(&engine) == 0 {
         let options = if next.is_multiple_of(20) { TTL } else { PLAIN };
@@ -279,7 +301,7 @@ fn no_write_walks_the_whole_engine() {
         most = most.max(copied);
         all += copied;
     }
-    assert!(all > 20 << 20, "{all} bytes copied");
+    assert!(all > (limit as u64) << 20 >> 2, "{all} bytes copied");
     assert!(most <= 1 << 20, "{most} bytes copied for one write");
 }
 
@@ -287,7 +309,7 @@ fn no_write_walks_the_whole_engine() {
 /// worth of the log and one large item.
 #[test]
 fn a_step_copies_no_more_than_one_large_item_for_a_snapshot() {
-    const VALUE: usize = 10_000;
+    const VALUE: usize = if cfg!(miri) { 2_500 } else { 10_000 };
     for count in [40, 70] {
         let mut engine = allkeys(256);
         for i in 0..count {
@@ -306,21 +328,23 @@ fn a_step_copies_no_more_than_one_large_item_for_a_snapshot() {
         assert_eq!(result, Ok(SetOutcome::Stored));
         assert!(most > 0, "nothing was copied");
         assert!(most <= 64 * 1024 + 2 * VALUE, "{most} bytes in one step");
-        assert!(steps > 3, "{steps} steps");
+        assert!(steps > or_miri(3, 1) as usize, "{steps} steps");
         engine.snapshot_end();
     }
 }
 
 /// A command on very many keys does not leave its table of them behind.
 #[test]
+#[cfg_attr(miri, ignore = "nothing is given back below 4096 keys")]
 fn what_a_batch_has_held_is_given_back() {
+    const KEYS: u32 = 100_000;
     let mut engine = allkeys(2_000);
-    begin(&mut engine, 0..100_000).unwrap();
-    for i in 0..100_000 {
+    begin(&mut engine, 0..KEYS).unwrap();
+    for i in 0..KEYS {
         put(&mut engine, i).unwrap();
     }
     let during = engine.held_bytes();
-    assert!(during > 100_000 * 16, "{during} bytes");
+    assert!(during > KEYS as usize * 16, "{during} bytes");
     engine.end_batch();
     assert_eq!(engine.held_keys(), 0);
     let after = engine.held_bytes();
@@ -334,7 +358,7 @@ fn used_keys_go_for_a_value_that_fits() {
     for uses in 0..3 {
         let mut engine = allkeys(16);
         put(&mut engine, 0).unwrap();
-        for i in 1..40 * PER_SEGMENT {
+        for i in 1..or_miri(40, 18) * PER_SEGMENT {
             if uses > 0 {
                 engine.get(&key(0), 0);
             }
