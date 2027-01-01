@@ -37,6 +37,14 @@ fn member_sizes<'a>(members: &[&'a [u8]]) -> Vec<(&'a [u8], usize)> {
     members.iter().map(size).collect()
 }
 
+/// What a collection takes at most while it is written in pieces, if `most`
+/// is what writing all of it at once takes: it grows by so much, and as much
+/// is there twice while the last of it is written. A chunk that was written
+/// in pieces can have an eighth of it unused.
+fn most_of_changes(most: usize) -> usize {
+    2 * most + most / 4
+}
+
 impl Engine {
     /// What a [`hash_set`](super::CollectionStore::hash_set) of these pairs
     /// takes from [`free_bytes`](Self::free_bytes) at most, given what `key`
@@ -103,10 +111,7 @@ impl Engine {
     ) -> usize {
         let present = self.need(kind, key, entries, now_ms);
         let most = present.max(self.need_from(kind, key, None, entries));
-        // By so much the collection grows, and as much is there twice while
-        // the last of it is written. A chunk that was written in pieces can
-        // have an eighth of it unused.
-        2 * most + most / 4 + self.log.need(MAX_HEADER)
+        most_of_changes(most) + self.log.need(MAX_HEADER)
     }
 
     /// [`hash_set_need`](Self::hash_set_need) for a
@@ -116,6 +121,36 @@ impl Engine {
     /// and the one at the end, which is copied if it is not full and not
     /// used any more.
     pub fn list_push_need(&self, key: &[u8], end: End, elements: &[&[u8]], now_ms: u64) -> usize {
+        self.need_list(key, self.live_item(key, now_ms).as_ref(), &[end], elements)
+    }
+
+    /// [`hash_changes_need`](Self::hash_changes_need) for pushing these
+    /// elements to the list `key`, each at either end. Elements may be taken
+    /// off in between, too, without an exception.
+    pub fn list_changes_need(&self, key: &[u8], elements: &[&[u8]], now_ms: u64) -> usize {
+        if elements.is_empty() {
+            return 0;
+        }
+        let ends = [End::Front, End::Back];
+        let item = self.live_item(key, now_ms);
+        let most = self
+            .need_list(key, item.as_ref(), &ends, elements)
+            .max(self.need_list(key, None, &ends, elements));
+        // If enough is taken off a split list, it is packed, and what is
+        // left is written with the next push.
+        let packed = self.log.need(self.collections.limits.packed_bytes);
+        most_of_changes(most + packed) + self.log.need(MAX_HEADER)
+    }
+
+    /// The need of adding `elements` at `ends` if `item` is what the key
+    /// holds.
+    fn need_list(
+        &self,
+        key: &[u8],
+        item: Option<&Item<'_>>,
+        ends: &[End],
+        elements: &[&[u8]],
+    ) -> usize {
         if elements.is_empty() {
             return 0;
         }
@@ -124,9 +159,10 @@ impl Engine {
             .iter()
             .map(|element| encoded_bound(element.len()))
             .sum();
-        let (mut count, mut last) = (elements.len(), limit + CHUNK_OVERHEAD);
-        let item = self.live_item(key, now_ms);
-        match &item {
+        // The chunk at an end, or a new one there, with its room.
+        let mut last = ends.len() * (limit + CHUNK_OVERHEAD);
+        let mut count = elements.len();
+        match item {
             None => {}
             Some(item) if item.tag() == Kind::List.packed() => {
                 let used = element::used(item.value());
@@ -135,9 +171,12 @@ impl Engine {
             }
             Some(item) if item.tag() == Kind::List.split() => {
                 let id = split_id(item);
-                let number = self.collections.get(id).sequence().number_at(end);
-                let (_, chunk) = chunk_item(&self.log, &self.collections, id, number);
-                last = last.max(chunk.size());
+                let size_at = |&end: &End| {
+                    let number = self.collections.get(id).sequence().number_at(end);
+                    let (_, chunk) = chunk_item(&self.log, &self.collections, id, number);
+                    chunk.size().max(limit + CHUNK_OVERHEAD)
+                };
+                last = ends.iter().map(size_at).sum();
             }
             // The write is refused for the type.
             Some(_) => return 0,
@@ -146,7 +185,7 @@ impl Engine {
         // new elements, and the last one has room for up to `limit`.
         let chunks = count.min(2 * bytes.div_ceil(limit) + 1);
         let key_item = item_size(key.len(), 4, true);
-        let size = key_item + bytes + chunks * CHUNK_OVERHEAD + limit + last;
+        let size = key_item + bytes + chunks * CHUNK_OVERHEAD + ends.len() * limit + last;
         self.log.need(size)
     }
 

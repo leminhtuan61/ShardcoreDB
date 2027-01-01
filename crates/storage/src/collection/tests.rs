@@ -1425,21 +1425,29 @@ fn writes_whose_need_is_free_are_stored() {
     }
 }
 
-/// [`Engine::hash_changes_need`] and [`Engine::set_changes_need`]: before
-/// each of many changes of one hash or set that are made one after the
+/// [`Engine::hash_changes_need`] and the same for sets and lists: before
+/// each of many changes of one collection that are made one after the
 /// other, what the ones before it have taken and what it needs itself are no
 /// more than was said for all of them.
 #[test]
 fn many_changes_of_a_collection_take_no_more_than_their_need() {
-    /// A set has members without a value, which differ in length instead.
+    /// A set has members without a value, which differ in length instead; a
+    /// list has the values.
     enum Change {
         Set(Vec<(Vec<u8>, Vec<u8>)>),
         Remove(Vec<Vec<u8>>),
         Expiry(SetExpiry),
         Del,
     }
-    let (mut most, mut changes_made) = ([0.0f64; 2], 0);
-    let seeds = if cfg!(miri) { 2 } else { 24 * more_runs() };
+    /// The end of the list that this change is for.
+    fn end_of(values: &[&[u8]]) -> End {
+        match values[0].len() % 2 {
+            0 => End::Front,
+            _ => End::Back,
+        }
+    }
+    let (mut most, mut changes_made) = ([0.0f64; 3], 0);
+    let seeds = if cfg!(miri) { 2 } else { 36 * more_runs() };
     for seed in 0..seeds {
         let mut rng = Rng(seed);
         let limits = if seed % 3 == 0 {
@@ -1454,8 +1462,9 @@ fn many_changes_of_a_collection_take_no_more_than_their_need() {
         let mut engine = engine(config, limits);
         let fields = [6, 40, 200, 1_000][rng.below(4) as usize];
         for round in 0..if cfg!(miri) { 4 } else { 60 } {
-            let is_set = rng.one_in(2);
-            let key = format!("{}:{}", if is_set { "set" } else { "key" }, rng.below(3));
+            let kind = rng.below(3) as usize;
+            let (is_set, is_list) = (kind == 1, kind == 2);
+            let key = format!("{}:{}", ["hash", "set", "list"][kind], rng.below(3));
             let key = key.into_bytes();
             let longest = [1, 12, 30, 2_000][rng.below(4) as usize];
             let count = [3, 30, 200][rng.below(3) as usize];
@@ -1494,7 +1503,10 @@ fn many_changes_of_a_collection_take_no_more_than_their_need() {
                 .map(|(field, value)| (&field[..], &value[..]))
                 .collect();
             let members: Vec<&[u8]> = all.iter().map(|pair| pair.0).collect();
-            let need = if is_set {
+            let values: Vec<&[u8]> = all.iter().map(|pair| pair.1).collect();
+            let need = if is_list {
+                engine.list_changes_need(&key, &values, 0)
+            } else if is_set {
                 engine.set_changes_need(&key, &members, 0)
             } else {
                 engine.hash_changes_need(&key, &all, 0)
@@ -1506,6 +1518,13 @@ fn many_changes_of_a_collection_take_no_more_than_their_need() {
                 engine.clean_to_quiescence(10_000, 0);
                 let taken = free.saturating_sub(engine.free_bytes());
                 let own = match change {
+                    Change::Set(pairs) if is_list => {
+                        let values: Vec<&[u8]> = pairs.iter().map(|pair| &pair.1[..]).collect();
+                        let end = end_of(&values);
+                        let own = engine.list_push_need(&key, end, &values, 0);
+                        engine.list_push(&key, end, &values, 0).unwrap();
+                        own
+                    }
                     Change::Set(pairs) if is_set => {
                         let members: Vec<&[u8]> = pairs.iter().map(|pair| &pair.0[..]).collect();
                         let own = engine.set_add_need(&key, &members, 0);
@@ -1521,12 +1540,15 @@ fn many_changes_of_a_collection_take_no_more_than_their_need() {
                     }
                     Change::Remove(names) => {
                         let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
-                        if is_set {
+                        if is_list {
+                            pop(&mut engine, &key, end_of(&names), names.len(), 0).unwrap();
+                        } else if is_set {
                             engine.set_remove(&key, &names, 0).unwrap();
                         } else {
                             engine.hash_del(&key, &names, 0).unwrap();
                         }
-                        removed = true;
+                        // (Lists have no such case.)
+                        removed = !is_list;
                         0
                     }
                     Change::Expiry(expiry) => {
@@ -1548,7 +1570,7 @@ fn many_changes_of_a_collection_take_no_more_than_their_need() {
                         taken + own <= need,
                         "seed {seed}, round {round}, change {nth}: {taken} + {own} of {need}"
                     );
-                    let most = &mut most[usize::from(is_set)];
+                    let most = &mut most[kind];
                     *most = most.max((taken + own) as f64 / need as f64);
                 }
                 changes_made += 1;
