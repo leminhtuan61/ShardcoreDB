@@ -1053,16 +1053,20 @@ fn replay(trace: &Trace, name: &str, pacing: Pacing, capacity: usize, segments: 
     }
 }
 
+/// Bytes of an item of [`replay_engine`], or one less. Under Miri, which
+/// takes long for each of them, the items are large.
+const ENGINE_ITEM: usize = if cfg!(miri) { 64_016 } else { 1_016 };
+
 /// Items of [`replay_engine`] in one segment of the engine's log.
-const ENGINE_ITEMS: usize = (1 << 20) / 1_016;
+const ENGINE_ITEMS: usize = (1 << 20) / ENGINE_ITEM;
 
 /// [`replay`] against the engine itself, with a limit of `segments` MiB and
-/// items of 1,015 or 1,016 bytes: each write of a key that is there changes
+/// items of [`ENGINE_ITEM`] bytes or one less: each write of a key that is there changes
 /// the length, so that it is not made in place.
 fn replay_engine(trace: &Trace, segments: usize) -> f64 {
     let mut engine = Engine::with_memory_limit(segments << 20);
     engine.set_eviction(EvictionPolicy::AllKeysClock);
-    let value = [7u8; 1_000];
+    let value = [7u8; ENGINE_ITEM - 16];
     let mut longer = vec![false; trace.universe];
     let warm = trace.requests.len() / 10;
     let (mut hits, mut counted) = (0u64, 0u64);
@@ -1215,6 +1219,7 @@ fn small() -> (usize, Vec<Trace>) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "runs models alone, which have no unsafe code")]
 fn the_chosen_policy_is_close_to_lru_and_above_fifo() {
     let (keys, traces) = small();
     for trace in &traces {
@@ -1237,6 +1242,7 @@ fn the_chosen_policy_is_close_to_lru_and_above_fifo() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "runs models alone, which have no unsafe code")]
 fn the_chosen_policy_keeps_the_hot_set_through_a_scan() {
     let (keys, _) = small();
     let size = keys / 10;
@@ -1256,6 +1262,7 @@ fn the_chosen_policy_keeps_the_hot_set_through_a_scan() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "runs models alone, which have no unsafe code")]
 fn the_walk_on_demand_is_rare_and_no_write_is_refused() {
     let (keys, traces) = small();
     for trace in &traces {
@@ -1273,13 +1280,15 @@ fn the_walk_on_demand_is_rare_and_no_write_is_refused() {
 }
 
 /// The model of the chosen policy is one of the engine: both have the same
-/// hit ratio on the same requests.
+/// hit ratio on the same requests. Under Miri there are too few of them for a
+/// ratio, and the engine alone is what is run.
 #[test]
 fn the_engine_does_what_the_model_does() {
-    for segments in [8, 16] {
+    let limits: &[usize] = if cfg!(miri) { &[8] } else { &[8, 16] };
+    for &segments in limits {
         let capacity = segments * ENGINE_ITEMS;
-        let keys = 10 * capacity;
-        let len = 40 * capacity;
+        let (keys, len) = if cfg!(miri) { (2, 2) } else { (10, 40) };
+        let (keys, len) = (keys * capacity, len * capacity);
         for trace in [
             zipf_trace(keys, 1.0, len, 71),
             scan_trace(keys, 1.0, len, len / 10, keys / 4, 72),
@@ -1287,6 +1296,9 @@ fn the_engine_does_what_the_model_does() {
             write_trace(keys, 1.0, len, 0.5, 74),
         ] {
             let engine = replay_engine(&trace, segments);
+            if cfg!(miri) {
+                continue;
+            }
             let model = replay(&trace, CHOSEN, PACED, capacity, segments).hit_ratio;
             println!(
                 "{:<45} {segments:>3} segments: engine {:.2}%, model {:.2}%",

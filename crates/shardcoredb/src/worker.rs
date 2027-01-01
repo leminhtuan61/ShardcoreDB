@@ -82,6 +82,33 @@
 //! (the ring is set up to say so in memory the thread can read), so a
 //! thread that polls for results does not keep its own connections waiting.
 //!
+//! # Turns
+//!
+//! What a connection may have handled in one iteration, its *turn*, is
+//! limited: [`TURN_BYTES`] of input, each command counted as
+//! [`COMMAND_COST`] bytes more, and the command that reaches the limit is
+//! the last. A connection that has used up its turn is stopped: what is
+//! left of its input is kept, unparsed, in its [`Session`], and its receive
+//! is cancelled. The iteration goes on with the other connections, sends
+//! the replies there are, and the next one begins the connection's next turn
+//! ([`Worker::take_turns`]); the thread does not sleep before. A connection
+//! that sends less than a turn per iteration never notices.
+//!
+//! That alone is not enough, because the kernel hands out the receive
+//! buffers: a multishot receive goes on for as long as its socket has data
+//! and there are buffers, so one connection can take all of them, and the
+//! receives of the others end with `ENOBUFS`. So a connection that was
+//! stopped with its receive going on, or was refused a buffer, next
+//! receives one buffer only ([`NextRecv`]), and goes back to the multishot
+//! receive when a buffer comes back that is not full: its socket is empty.
+//! And the receives of an iteration are queued at its end and in order:
+//! those that were refused a buffer, the others for one buffer, the
+//! multishot receives ([`Worker::arm_receives`]). The kernel starts
+//! requests in the order in which they were queued, and before it goes on
+//! with receives that wait for data. So up to as many connections as there
+//! are buffers can be refused in one iteration, and all of them get a
+//! buffer in the next.
+//!
 //! # Replies to a pipeline
 //!
 //! The requests of one pipeline can go to several threads, and their results
@@ -127,7 +154,7 @@
 //! does is look for segments in which every item has expired.
 //!
 //! The step is fixed, the amount of garbage an iteration produces is not:
-//! one iteration executes everything the receive buffers hold. With a
+//! one iteration executes up to a turn of every connection. With a
 //! memory limit the log can therefore fill up with garbage. A write that
 //! finds it full runs the cleaner itself until a segment is free
 //! ([`Shard::set`]) and is refused only if there is nothing to reclaim.
@@ -217,6 +244,7 @@ use std::io;
 use std::mem;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::ptr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -299,6 +327,18 @@ const SWEEP_BUSY_WAIT: Duration = Duration::from_millis(1);
 /// would be a waste, so an idle sweep slows down to 50 steps per second
 /// until a step finds something again.
 const SWEEP_IDLE_WAIT: Duration = Duration::from_millis(20);
+
+/// Input of one connection that is handled in one iteration, each command
+/// counted as [`COMMAND_COST`] bytes more: 1 MiB or 4096 commands, whichever
+/// comes first, and the command that reaches the limit is handled whole.
+///
+/// This is what one connection can add to the time another one waits for
+/// its next reply, per iteration: of the order of a millisecond. A pipeline
+/// of a thousand small commands is well below it, so that it is neither
+/// split nor costs a request to cancel its receive.
+const TURN_BYTES: u32 = 1024 * 1024;
+/// What a command counts for in a turn on top of its bytes.
+const COMMAND_COST: u32 = TURN_BYTES / 4096;
 
 /// Ready replies of a connection are not held back for the rest of their
 /// pipeline once there are this many bytes of them.
@@ -498,6 +538,18 @@ enum DiskHold {
     Listed,
 }
 
+/// How a connection receives next, in the order in which the receives of an
+/// iteration are queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NextRecv {
+    /// One buffer, before all others: the last receive found none free.
+    Refused,
+    /// One buffer: there is probably more in the socket than that.
+    One,
+    /// As much as comes, until there is no free buffer (multishot).
+    Many,
+}
+
 struct Conn {
     stream: TcpStream,
     session: Session,
@@ -520,6 +572,12 @@ struct Conn {
     /// A request to cancel the receive is on its way, and the receive has
     /// not ended yet.
     recv_cancelling: bool,
+    /// What the next receive asks for.
+    next_recv: NextRecv,
+    /// What is left of the turn of this iteration; see [`TURN_BYTES`].
+    turn_left: u32,
+    /// The turn is used up: as if paused, until the next iteration.
+    turn_over: bool,
     /// The pending output is over the soft limit: requests are neither read
     /// from the socket nor parsed until it has drained. Input that arrives
     /// anyway is held in `session`.
@@ -564,6 +622,9 @@ impl Conn {
             holding: false,
             recv_armed: false,
             recv_cancelling: false,
+            next_recv: NextRecv::Many,
+            turn_left: TURN_BYTES,
+            turn_over: false,
             paused: false,
             counted: false,
             disk: DiskHold::No,
@@ -603,7 +664,7 @@ impl Conn {
 
     /// No requests are taken from this connection for now.
     fn stopped(&self) -> bool {
-        self.paused || self.disk != DiskHold::No
+        self.paused || self.disk != DiskHold::No || self.turn_over
     }
 
     /// Pauses the connection for its pending output, or lets it go on,
@@ -611,6 +672,7 @@ impl Conn {
     fn set_paused(&mut self, paused: bool, state: &ServerState) {
         if !paused {
             self.disk = DiskHold::No;
+            self.turn_over = false;
         }
         if self.paused != paused {
             self.paused = paused;
@@ -626,9 +688,9 @@ impl Conn {
     }
 
     /// Parses the input held in the session followed by `data`, and
-    /// dispatches the requests, until the input is used up or the pending
-    /// output is over the limit; pauses the connection in that case. What
-    /// is not parsed stays in the session.
+    /// dispatches the requests, until the input is used up, the pending
+    /// output is over the limit (which pauses the connection) or its turn
+    /// is over. What is not parsed stays in the session.
     fn feed(
         &mut self,
         slot: u32,
@@ -692,6 +754,11 @@ impl Conn {
         // right after a snapshot has begun do no harm.
         let mut saving = AHEAD && state.saving();
         let mut held = false;
+        // Input is charged to the turn in which it was received, and what
+        // was kept from an earlier turn when it is handled.
+        let kept = data.is_empty();
+        let received = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        let mut turn_left = self.turn_left.saturating_sub(received);
         let handle = |input: Input<'_, '_, '_>| match input {
             Input::Request(request, raw) => {
                 if AHEAD && saving && writes_wait(dispatcher, state) && is_write(&request) {
@@ -699,6 +766,9 @@ impl Conn {
                     return Flow::Again;
                 }
                 dispatch(dispatcher, slot, replies, request, raw);
+                let bytes = if kept { raw.len() } else { 0 };
+                let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+                turn_left = turn_left.saturating_sub(bytes.saturating_add(COMMAND_COST));
                 // Beyond the hard limit the connection is about to be closed
                 // (by `advance`): no point in taking more of its requests.
                 if limits.is_over(replies, unsent) || limits.is_exceeded(replies, unsent) {
@@ -707,6 +777,8 @@ impl Conn {
                     } else {
                         Flow::Stop
                     }
+                } else if turn_left == 0 {
+                    Flow::Stop
                 } else {
                     Flow::Continue
                 }
@@ -722,11 +794,15 @@ impl Conn {
         } else {
             self.session.feed_once(data, parser, handle)
         };
+        self.turn_left = turn_left;
         match fed {
             Ok(()) => {
                 let over = limits.is_over(&self.replies, unsent);
                 self.set_paused(over, state);
                 self.disk = if held { DiskHold::New } else { DiskHold::No };
+                // Stopped for one reason at a time: each has its own way
+                // to go on, and all of them begin a new turn.
+                self.turn_over = turn_left == 0 && !over && !held;
                 // The end of the stream was seen while requests were held
                 // back, and now the last of them has been parsed.
                 if self.eof && !self.stopped() {
@@ -786,6 +862,12 @@ pub(crate) struct Worker {
     /// Connections held back with a write until the disk has caught up with
     /// a snapshot, the one that has waited longest first.
     disk_held: VecDeque<u32>,
+    /// Connections whose turn was over in the last iteration: the next one
+    /// takes them up again.
+    turns: Vec<u32>,
+    /// Connections whose receive is to be queued at the end of this
+    /// iteration.
+    arming: Vec<u32>,
     /// What this thread has told the others about its shard:
     /// [`Shard::behind_disk`].
     behind_disk: bool,
@@ -974,6 +1056,8 @@ impl Worker {
             dirty: Vec::new(),
             holding: Vec::new(),
             disk_held: VecDeque::new(),
+            turns: Vec::new(),
+            arming: Vec::new(),
             behind_disk: false,
             now_ms: 0,
             parser: Parser::new(),
@@ -1039,11 +1123,13 @@ impl Worker {
             // Do not block if there is something to do right away:
             // completions already reaped (a full submission queue forces an
             // early submit), a batch that did not fit into its ring, a
-            // snapshot with more to serialize or a block to write, or
-            // garbage in the log to collect.
+            // connection whose input waits for its next turn, a snapshot
+            // with more to serialize or a block to write, or garbage in the
+            // log to collect.
             let block = self.dispatcher.store().completions.is_empty()
                 && !self.backlog
                 && !self.clean_pending
+                && self.turns.is_empty()
                 && !self.dispatcher.store().busy()
                 && !self.log_wants_loop()
                 && self.prepare_to_block();
@@ -1109,6 +1195,7 @@ impl Worker {
                 self.shard().completions = batch;
             }
 
+            self.take_turns();
             self.publish_backlog();
             self.drain_inboxes();
             #[cfg(feature = "replication")]
@@ -1127,6 +1214,7 @@ impl Worker {
                 self.advance(slot)?;
             }
             self.dirty = dirty;
+            self.arm_receives()?;
             // Forget the connections that have just sent their replies, so
             // that they do not limit how long the thread may sleep.
             self.release_held(false);
@@ -1306,6 +1394,40 @@ impl Worker {
         Ok(())
     }
 
+    /// Begins the next turn of the connections that had used up their last
+    /// one. Every connection in the list is taken out of it and goes through
+    /// [`advance`](Self::advance) in this iteration, which puts it back if
+    /// its turn is over again.
+    ///
+    /// This is done after the completions, so that connections with new
+    /// input come first, and before a replicated shard looks at what it was
+    /// handed.
+    fn take_turns(&mut self) {
+        let mut turns = mem::take(&mut self.turns);
+        for slot in turns.drain(..) {
+            // The connection may have been released, and its slot reused.
+            let Some(conn) = self.conns.get_mut(slot as usize).and_then(Option::as_mut) else {
+                continue;
+            };
+            if !conn.turn_over {
+                continue;
+            }
+            conn.turn_over = false;
+            if !conn.dead && !conn.closing {
+                conn.feed(
+                    slot,
+                    &[],
+                    &mut self.dispatcher,
+                    &mut self.parser,
+                    &self.limits,
+                    &self.state,
+                );
+            }
+            self.mark_dirty(slot);
+        }
+        self.turns = turns;
+    }
+
     /// How long the thread may sleep before the next sweep step is due, or
     /// `None` if the shard holds no key with a deadline.
     fn sweep_wait(&self) -> Option<Duration> {
@@ -1408,19 +1530,49 @@ impl Worker {
         self.arm_wake()
     }
 
-    fn arm_recv(&mut self, slot: u32) -> io::Result<()> {
+    /// Has the connection receive again: queued by
+    /// [`arm_receives`](Self::arm_receives) at the end of this iteration.
+    fn arm_recv(&mut self, slot: u32) {
         let conn = self.conns[slot as usize].as_mut().expect("live connection");
-        let fd = types::Fd(conn.stream.as_raw_fd());
-        let sqe = opcode::RecvMulti::new(fd, RECV_GROUP)
-            .build()
-            .user_data(user_data(OP_RECV, slot));
         conn.recv_armed = true;
-        // SAFETY: the request carries no pointers of its own. The kernel
-        // writes received data into buffers of the registered ring, which is
-        // never freed, and only into buffers currently published in it; those
-        // are not accessed by this process until a completion hands them back
-        // (see `on_recv`).
-        unsafe { self.push(sqe) }
+        self.arming.push(slot);
+    }
+
+    /// Queues the receives of this iteration, in the order that lets every
+    /// connection get a buffer; see "Turns" in the module documentation.
+    fn arm_receives(&mut self) -> io::Result<()> {
+        if self.arming.is_empty() {
+            return Ok(());
+        }
+        let mut arming = mem::take(&mut self.arming);
+        // A slot is not released while its receive is armed.
+        let conns = &self.conns;
+        let next = |slot: u32| conns[slot as usize].as_ref().expect("live connection");
+        // Stable: those that were refused stay in the order in which they
+        // asked.
+        arming.sort_by_key(|&slot| next(slot).next_recv);
+        for slot in arming.drain(..) {
+            let conn = self.conns[slot as usize].as_ref().expect("live connection");
+            let fd = types::Fd(conn.stream.as_raw_fd());
+            let sqe = match conn.next_recv {
+                NextRecv::Many => opcode::RecvMulti::new(fd, RECV_GROUP).build(),
+                NextRecv::One | NextRecv::Refused => {
+                    let len = u32::try_from(self.bufs.buf_len()).expect("checked by `BufRing`");
+                    opcode::Recv::new(fd, ptr::null_mut(), len)
+                        .buf_group(RECV_GROUP)
+                        .build()
+                        .flags(squeue::Flags::BUFFER_SELECT)
+                }
+            };
+            // SAFETY: the request carries no pointers of its own. The kernel
+            // writes received data into buffers of the registered ring, which
+            // is never freed, and only into buffers currently published in
+            // it; those are not accessed by this process until a completion
+            // hands them back (see `on_recv`).
+            unsafe { self.push(sqe.user_data(user_data(OP_RECV, slot))) }?;
+        }
+        self.arming = arming;
+        Ok(())
     }
 
     fn on_accept(&mut self, result: i32, flags: u32) -> io::Result<()> {
@@ -1435,7 +1587,7 @@ impl Worker {
             // for Nagle's algorithm to coalesce; it would only add latency.
             let _ = stream.set_nodelay(true);
             let slot = self.insert(Conn::new(stream, self.result_estimate, self.quick_estimate));
-            self.arm_recv(slot)?;
+            self.arm_recv(slot);
         } else {
             match -result {
                 // The connection went away before it was accepted, or the
@@ -1458,11 +1610,13 @@ impl Worker {
         Ok(())
     }
 
-    /// Asks the kernel to end the multishot receive of a connection. The
-    /// receive then completes one last time, which clears `recv_armed`.
+    /// Asks the kernel to end the receive of a connection that is stopped.
+    /// The receive then completes one last time, which clears `recv_armed`.
     fn cancel_recv(&mut self, slot: u32) -> io::Result<()> {
         let conn = self.conns[slot as usize].as_mut().expect("live connection");
         conn.recv_cancelling = true;
+        // By the time the connection goes on its socket may hold a lot.
+        conn.next_recv = NextRecv::One;
         let sqe = opcode::AsyncCancel::new(user_data(OP_RECV, slot))
             .build()
             .user_data(user_data(OP_CANCEL, slot));
@@ -1499,6 +1653,15 @@ impl Worker {
         if !cqueue::more(flags) {
             conn.recv_armed = false;
             conn.recv_cancelling = false;
+            if result > 0 {
+                conn.next_recv = if result as usize == bufs.buf_len() {
+                    NextRecv::One
+                } else {
+                    NextRecv::Many
+                };
+            } else if result == -libc::ENOBUFS {
+                conn.next_recv = NextRecv::Refused;
+            }
         }
         if result > 0 {
             match cqueue::buffer_select(flags) {
@@ -1537,9 +1700,17 @@ impl Worker {
         } else {
             match -result {
                 // ENOBUFS: every buffer was in use when data arrived. They
-                // are all recycled by the time the receive is armed again
-                // (by `advance`) and submitted. ECANCELED: the receive was
-                // cancelled because the connection is paused.
+                // are all recycled by the time the receive is queued again
+                // (by `arm_receives`), before those that were not refused.
+                // The place in that queue is taken here, so that whoever
+                // asked first is first again: `advance` comes in the order
+                // in which anything happened to the connections, and one
+                // that also gets replies sent would overtake the others.
+                libc::ENOBUFS if !conn.stopped() && !conn.closing && !conn.dead => {
+                    self.arm_recv(slot);
+                }
+                // ECANCELED: the receive was cancelled because the
+                // connection is stopped.
                 libc::ENOBUFS | libc::EINTR | libc::EAGAIN | libc::ECANCELED => {}
                 _ => conn.dead = true,
             }
@@ -1682,6 +1853,7 @@ impl Worker {
         let Self {
             conns,
             disk_held,
+            turns,
             dispatcher,
             parser,
             limits,
@@ -1706,6 +1878,13 @@ impl Worker {
             {
                 *fed_late = true;
             }
+        }
+        // Everything this iteration handles of the connection's input has
+        // been handled.
+        conn.turn_left = TURN_BYTES;
+        if conn.turn_over {
+            debug_assert!(!conn.paused && conn.disk == DiskHold::No);
+            turns.push(slot);
         }
         if conn.disk == DiskHold::New {
             conn.disk = DiskHold::Listed;
@@ -1747,7 +1926,7 @@ impl Worker {
                     self.cancel_recv(slot)?;
                 }
             } else if !conn.recv_armed {
-                self.arm_recv(slot)?;
+                self.arm_recv(slot);
             }
         }
 
@@ -1965,8 +2144,8 @@ mod tests {
     /// needs is kept out of it.
     #[cfg(target_pointer_width = "64")]
     #[test]
-    fn a_connection_is_240_bytes() {
-        assert_eq!(size_of::<Conn>(), 240);
+    fn a_connection_is_248_bytes() {
+        assert_eq!(size_of::<Conn>(), 248);
     }
 
     /// There is one `Worker` per thread. Replication adds a pointer to it,
@@ -1978,7 +2157,9 @@ mod tests {
     /// across shards and for the hot keys whose copies they take back,
     /// 40 bytes the list of connections whose writes wait while the disk is
     /// slow to take a snapshot, and the size of the largest block of one,
-    /// and 248 bytes what it takes to hold collections.
+    /// 48 bytes the lists of connections whose turn was over and of those
+    /// that are to receive again, and 248 bytes what it takes to hold
+    /// collections.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn replication_adds_three_pointers_to_a_worker() {
@@ -1993,7 +2174,7 @@ mod tests {
             0
         };
         assert!(
-            size_of::<Worker>() <= 2800 + replication,
+            size_of::<Worker>() <= 2848 + replication,
             "{}",
             size_of::<Worker>()
         );

@@ -89,6 +89,22 @@
 //! message and its answer take: a shard that is told to drop one answers
 //! with its counter too ([`Step::Cancel`]).
 //!
+//! # Memory
+//!
+//! A command is answered before it has run, so a shard that accepts one
+//! must be certain to have the memory for its pairs. It sets aside what
+//! they need ([`Ordered::set_aside`]), and no plain write gets to use that
+//! ([`Dispatcher::make_room`]). Without a policy for eviction a shard that
+//! has less free than that refuses the command. With one it evicts other
+//! keys until there is enough, and refuses only if nothing more may be
+//! evicted.
+//!
+//! The store evicts nothing that an accepted reservation names, read or
+//! written, from before the coordinator is told until the part has run or
+//! the command is withdrawn ([`Dispatcher::keep_keys`]). So what a shard has
+//! told about a key stays true, and of the pairs of one command none goes
+//! to make room for another.
+//!
 //! All of this is plain data and function calls, like the rest of the
 //! dispatcher: messages to another thread go into its batch, and messages
 //! of a thread to its own shard into [`Ordered::local`].
@@ -356,6 +372,8 @@ struct Reservation {
     asked: bool,
     /// Bytes set aside for it.
     need: usize,
+    /// The store does not evict its keys; see [`Dispatcher::keep_keys`].
+    kept: bool,
     /// The count of arrivals when it was accepted; see [`Barrier`].
     accepted_at: u64,
 }
@@ -577,7 +595,7 @@ fn keys_of<'r, 'k>(
     command: Command,
     routing: Routing,
     request: &'r Request<'_, 'k>,
-) -> impl Iterator<Item = &'k [u8]> + 'r {
+) -> impl Iterator<Item = &'k [u8]> + Clone + 'r {
     let (step, most) = match routing {
         Routing::Anywhere => (1, 0),
         Routing::Key => (1, 1),
@@ -589,6 +607,22 @@ fn keys_of<'r, 'k>(
     request.args().skip(1).step_by(step).take(most)
 }
 
+/// The keys of a plain write whose present values must not be evicted to
+/// make room for it: it may go on from them, as a counter does. Those an
+/// `MSET` replaces may go.
+fn kept_keys<'r, 'k>(
+    command: Command,
+    routing: Routing,
+    request: &'r Request<'_, 'k>,
+) -> impl Iterator<Item = &'k [u8]> + Clone + 'r {
+    let most = if command == Command::Mset {
+        0
+    } else {
+        usize::MAX
+    };
+    keys_of(command, routing, request).take(most)
+}
+
 /// The command of a request on keys of one shard and the keys it names.
 fn parse_whole(bytes: &[u8]) -> Option<(Command, Vec<&[u8]>)> {
     let mut parser = Parser::new();
@@ -598,6 +632,16 @@ fn parse_whole(bytes: &[u8]) -> Option<(Command, Vec<&[u8]>)> {
     let command = Command::parse(request.name()?)?;
     let keys = keys_of(command, command.routing(request.len()), &request).collect();
     Some((command, keys))
+}
+
+/// The keys of the part of a shard, as often as they are named.
+fn keys_in(what: What, payload: &[u8]) -> Vec<&[u8]> {
+    match what {
+        What::Whole => parse_whole(payload)
+            .map(|(_, keys)| keys)
+            .unwrap_or_default(),
+        _ => KeyList::keys(what.list(), payload).collect(),
+    }
 }
 
 /// The head of every message: the command and the attempt it is about.
@@ -1366,7 +1410,8 @@ impl<S: ServerStore> Dispatcher<S> {
     ///   it: it is reserved on its shard and decided after it.
     /// - A command on keys of this shard waits if one of them is held.
     /// - A write on this shard is refused if it would use memory that is
-    ///   set aside for accepted reservations.
+    ///   set aside for accepted reservations, and no other can be made free
+    ///   by eviction.
     pub(super) fn dispatch_busy(
         &mut self,
         conn: u32,
@@ -1427,7 +1472,8 @@ impl<S: ServerStore> Dispatcher<S> {
             self.wait(self.id, ticket, Plain::Command, raw, keys.to_vec());
             return true;
         }
-        if self.short_of(self.plain_need(command, request)) {
+        let need = self.plain_need(command, request);
+        if !self.make_room(need, kept_keys(command, routing, &request)) {
             command::store_error(queue.local(), StoreError::OutOfMemory);
             return true;
         }
@@ -1473,7 +1519,9 @@ impl<S: ServerStore> Dispatcher<S> {
             self.wait(from, ticket, Plain::Command, raw, keys.to_vec());
             return true;
         }
-        self.refuse_if_short(from, ticket, self.plain_need(command, request), None)
+        let need = self.plain_need(command, request);
+        let kept = kept_keys(command, routing, &request);
+        self.refuse_if_short(from, ticket, need, kept, None)
     }
 
     /// [`receive_busy`](Self::receive_busy) for the keys of a multi-key
@@ -1542,10 +1590,12 @@ impl<S: ServerStore> Dispatcher<S> {
                     debug_assert!(false, "a request that was parsed before is malformed");
                     return;
                 };
-                let command = request.name().and_then(Command::parse);
-                let need = command.map_or(0, |command| self.plain_need(command, request));
-                if self.refuse_if_short(from, ticket, need, None) {
-                    return;
+                if let Some(command) = request.name().and_then(Command::parse) {
+                    let need = self.plain_need(command, request);
+                    let kept = kept_keys(command, command.routing(request.len()), &request);
+                    if self.refuse_if_short(from, ticket, need, kept, None) {
+                        return;
+                    }
                 }
                 if from == self.id {
                     self.execute_ticket(ticket, request);
@@ -1578,11 +1628,29 @@ impl<S: ServerStore> Dispatcher<S> {
         self.released.push(Held::Local { ticket, body });
     }
 
-    /// `true` if storing `need` bytes would use memory that is set aside.
-    fn short_of(&self, need: usize) -> bool {
-        need > 0
-            && self.ordered.set_aside > 0
-            && self.engine.store().free_bytes() < self.ordered.set_aside.saturating_add(need)
+    /// Makes certain that a plain write can store `need` bytes without
+    /// using memory that is set aside: `false` if it cannot, and no other
+    /// key may be evicted for it. `kept` are keys of its own that it needs
+    /// as they are.
+    fn make_room<'k>(&mut self, need: usize, kept: impl Iterator<Item = &'k [u8]> + Clone) -> bool {
+        if need == 0 || self.ordered.set_aside == 0 {
+            return true;
+        }
+        let bytes = self.ordered.set_aside.saturating_add(need);
+        if self.engine.store().free_bytes() >= bytes {
+            return true;
+        }
+        if !self.engine.store().evicts() {
+            return false;
+        }
+        for key in kept.clone() {
+            self.engine.store_mut().hold(key);
+        }
+        let made = self.make_free(need);
+        for key in kept {
+            self.engine.store_mut().unhold(key);
+        }
+        made
     }
 
     /// What the pairs of `payload` take from the free memory at most.
@@ -1656,21 +1724,24 @@ impl<S: ServerStore> Dispatcher<S> {
             return false;
         }
         let keys = KeyList::keys(multi, bytes).count() as u32;
-        self.refuse_if_short(from, ticket, self.pairs_need(bytes), Some(keys))
+        let need = self.pairs_need(bytes);
+        self.refuse_if_short(from, ticket, need, std::iter::empty(), Some(keys))
     }
 
     /// Answers a plain write that stores `need` bytes with the
-    /// out-of-memory error if it would use memory that is set aside; `true`
-    /// if it did. `keys` is how many pairs it has if it is the part of this
-    /// shard of an `MSET`.
-    fn refuse_if_short(
+    /// out-of-memory error if it would use memory that is set aside and
+    /// [`make_room`](Self::make_room) finds no other; `true` if it did.
+    /// `keys` is how many pairs it has if it is the part of this shard of an
+    /// `MSET`.
+    fn refuse_if_short<'k>(
         &mut self,
         from: usize,
         ticket: Ticket,
         need: usize,
+        kept: impl Iterator<Item = &'k [u8]> + Clone,
         keys: Option<u32>,
     ) -> bool {
-        if !self.short_of(need) {
+        if self.make_room(need, kept) {
             return false;
         }
         let mut error = Vec::new();
@@ -1722,6 +1793,7 @@ impl<S: ServerStore> Dispatcher<S> {
         let before = self.ordered.take(age);
         if let Some(before) = &before {
             debug_assert!(before.attempt < attempt, "a command is reserved twice");
+            self.let_keys_go(before);
             self.passed(before);
         }
         let ordered = &mut *self.ordered;
@@ -1743,6 +1815,7 @@ impl<S: ServerStore> Dispatcher<S> {
                 stuck_at: 0,
                 asked: false,
                 need: 0,
+                kept: false,
                 accepted_at: 0,
             },
         );
@@ -1796,32 +1869,75 @@ impl<S: ServerStore> Dispatcher<S> {
 
     /// The turn of the reservation `age` has come: its keys are held from
     /// here on, and the memory its pairs need is set aside. A shard that
-    /// has not got that memory refuses.
+    /// has not got that memory, and cannot get it by evicting other keys,
+    /// refuses.
     fn shard_hold(&mut self, age: u64) {
         let Some(placed) = self.ordered.placed.get(&age) else {
             return;
         };
-        let (attempt, ticket) = (placed.attempt, placed.ticket);
-        let need = if placed.what.stores() {
+        let (attempt, ticket, what) = (placed.attempt, placed.ticket, placed.what);
+        let need = if what.stores() {
             self.pairs_need(&placed.payload)
         } else {
             0
         };
+        // What an `MSET` replaces may go for its own pairs. An `MSETNX` must
+        // not evict the key that it is about to find.
+        let replaces = what == What::Mset;
+        if !replaces {
+            self.keep_keys(age);
+        }
         // Other than for a plain write, the shard's own free bytes count
         // even when nothing is set aside.
-        if need > 0
-            && self.engine.store().free_bytes() < self.ordered.set_aside.saturating_add(need)
-        {
+        if need > 0 && !self.make_free(need) {
             self.ordered.stats.refused += 1;
-            self.ordered.take(age);
+            if let Some(placed) = self.ordered.take(age) {
+                self.let_keys_go(&placed);
+            }
             let mut bytes = answer_head(age, attempt, &self.ordered.ages).to_vec();
             command::store_error(&mut bytes, StoreError::OutOfMemory);
             return self.post(Ages::thread(age), Step::Refused, ticket, &bytes);
+        }
+        if replaces {
+            self.keep_keys(age);
         }
         self.ordered.hold(age, need);
         if !self.take_copies_back(age, attempt) {
             self.shard_accept(age, attempt);
         }
+    }
+
+    /// From here on the store evicts no key of the reservation `age`.
+    fn keep_keys(&mut self, age: u64) {
+        let store = self.engine.store_mut();
+        if !store.evicts() {
+            return;
+        }
+        if let Some(placed) = self.ordered.placed.get_mut(&age) {
+            debug_assert!(!placed.kept, "the keys are kept already");
+            placed.kept = true;
+            for key in keys_in(placed.what, &placed.payload) {
+                store.hold(key);
+            }
+        }
+    }
+
+    /// The reservation is off the shard: its keys may be evicted again.
+    fn let_keys_go(&mut self, placed: &Reservation) {
+        if placed.kept {
+            let store = self.engine.store_mut();
+            for key in keys_in(placed.what, &placed.payload) {
+                store.unhold(key);
+            }
+        }
+    }
+
+    /// Makes room for `need` bytes next to what is set aside, by eviction if
+    /// the store evicts. `false` if there is none to be had.
+    fn make_free(&mut self, need: usize) -> bool {
+        let bytes = self.ordered.set_aside.saturating_add(need);
+        let now_ms = self.engine.now_ms();
+        self.engine.store_mut().make_free(bytes, now_ms)
     }
 
     /// No thread may answer from a copy of a key once the command that
@@ -1838,14 +1954,8 @@ impl<S: ServerStore> Dispatcher<S> {
         if !placed.writes {
             return false;
         }
-        let keys: Vec<&[u8]> = match placed.what {
-            What::Whole => parse_whole(&placed.payload)
-                .map(|(_, keys)| keys)
-                .unwrap_or_default(),
-            what => KeyList::keys(what.list(), &placed.payload).collect(),
-        };
         let mut copied: Vec<(u64, Vec<u8>)> = Vec::new();
-        for key in keys {
+        for key in keys_in(placed.what, &placed.payload) {
             let hash = key_hash(key);
             if hot.is_replicated(hash, key) && !copied.iter().any(|found| found.0 == hash) {
                 hot.take_back(hash);
@@ -1988,6 +2098,8 @@ impl<S: ServerStore> Dispatcher<S> {
             }
             What::Mget | What::Exists => debug_assert!(false, "a read has nothing to run"),
         }
+        // Not before all of it has run: a pair must not go for a later one.
+        self.let_keys_go(&placed);
         self.passed(&placed);
         self.shard_settle();
     }
@@ -1999,6 +2111,7 @@ impl<S: ServerStore> Dispatcher<S> {
         let age = Fields(bytes).u64();
         // A shard that refused has dropped the reservation itself.
         let placed = self.ordered.take(age)?;
+        self.let_keys_go(&placed);
         self.passed(&placed);
         self.shard_settle();
         Some(placed.state)
@@ -2137,6 +2250,7 @@ mod tests {
             stuck_at: 0,
             asked: false,
             need: 0,
+            kept: false,
             accepted_at: 0,
         };
         ordered.placed.insert(age, reservation);

@@ -33,7 +33,7 @@ check:
 # `cargo test`, e.g. `make check-node TEST_FLAGS=--no-fail-fast`.
 check-split:
 	SHARDCOREDB_TEST_MULTI_KEY=split cargo test -p shardcoredb $(TEST_FLAGS) \
-		--test server --test multicore --test backpressure --test hotkeys
+		--test server --test multicore --test backpressure --test hotkeys --test turns
 
 check-feature:
 	cargo clippy -p shardcoredb --all-targets --features replication -- -D warnings
@@ -41,7 +41,7 @@ check-feature:
 
 check-node:
 	SHARDCOREDB_TEST_REPLICATED=1 cargo test -p shardcoredb --features replication $(TEST_FLAGS) \
-		--test server --test multicore --test backpressure --test hotkeys
+		--test server --test multicore --test backpressure --test hotkeys --test turns
 
 # Needs redis-cli and Go, and Linux.
 check-clients:
