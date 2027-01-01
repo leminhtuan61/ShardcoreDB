@@ -5,14 +5,16 @@
 //!
 //! Times are compared with each other, not with a clock: sixteen times the
 //! keys may take a few times sixteen times as long, where a step that goes
-//! through all keys for each of them takes 256 times as long.
+//! through all keys for each of them takes 256 times as long. On Linux it
+//! is the time the processor has worked for the test, so that other programs
+//! on the machine do not count.
 
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::script::request;
 use shardcoredb::dispatch::{Batch, Dispatcher, MultiKey, key_hash, shard_of};
@@ -20,22 +22,30 @@ use shardcoredb::replies::ReplyQueue;
 use shardcoredb_resp::{Parsed, Parser};
 use shardcoredb_storage::Engine;
 
-/// The allocator of the system, counting.
+/// The allocator of the system, counting for each thread. A test runs its
+/// dispatchers on its own thread, and sees nothing of what the test harness
+/// allocates meanwhile to start other tests and to report on them.
 struct Counting;
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    // Without a destructor and without an allocation of their own, so the
+    // allocator can use them at any time.
+    /// Bytes this thread has allocated less those it has freed.
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
 
 // SAFETY: every call is passed on to the allocator of the system as it is.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        LIVE.fetch_add(layout.size(), Relaxed);
-        ALLOCATIONS.fetch_add(1, Relaxed);
+        LIVE.set(LIVE.get() + layout.size() as isize);
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
         // SAFETY: the caller's promise is the one `System` asks for.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, memory: *mut u8, layout: Layout) {
-        LIVE.fetch_sub(layout.size(), Relaxed);
+        LIVE.set(LIVE.get() - layout.size() as isize);
         // SAFETY: as above.
         unsafe { System.dealloc(memory, layout) }
     }
@@ -44,8 +54,7 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// The tests of this file run one at a time: they count what the whole
-/// process allocates, and measure.
+/// The tests of this file run one at a time, because they measure times.
 fn alone() -> MutexGuard<'static, ()> {
     static ONE: Mutex<()> = Mutex::new(());
     ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -104,6 +113,27 @@ fn settle(d: &mut [Thread], queues: &mut [ReplyQueue]) {
     assert!(d.iter().all(Dispatcher::ordered_idle));
 }
 
+/// How long the processor has worked for this thread.
+#[cfg(target_os = "linux")]
+fn cpu_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` can be written to for the length of the call.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    assert_eq!(result, 0, "the clock of the thread cannot be read");
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// Time since the first call, where the clock of a thread is not read.
+#[cfg(not(target_os = "linux"))]
+fn cpu_time() -> Duration {
+    use std::{sync::OnceLock, time::Instant};
+    static FIRST: OnceLock<Instant> = OnceLock::new();
+    FIRST.get_or_init(Instant::now).elapsed()
+}
+
 /// Fails if `run` takes much more than sixteen times as long for sixteen
 /// times `n` keys. Each size has three tries.
 fn grows_with_its_keys(what: &str, n: usize, run: impl Fn(usize) -> Duration) {
@@ -150,10 +180,10 @@ fn a_del_takes_time_in_proportion_to_its_keys() {
             if twice {
                 keys.extend_from_within(..);
             }
-            let start = Instant::now();
+            let start = cpu_time();
             send(&mut d[0], 0, &mut queues[0], &with_keys(b"DEL", &keys));
             settle(&mut d, &mut queues);
-            let took = start.elapsed();
+            let took = cpu_time() - start;
             assert_eq!(*queues[0].ready_mut(), format!(":{n}\r\n").into_bytes());
             took
         });
@@ -211,9 +241,9 @@ fn keys_are_let_go_in_proportion_to_their_number() {
             hand_over(&mut d, &mut queues, 1, 0);
             hand_over(&mut d, &mut queues, 2, 0);
             assert_eq!(*queues[0].ready_mut(), b"+OK\r\n");
-            let start = Instant::now();
+            let start = cpu_time();
             hand_over(&mut d, &mut queues, 0, 1);
-            let took = start.elapsed();
+            let took = cpu_time() - start;
             assert!(queues[2].ready_mut().is_empty());
             settle(&mut d, &mut queues);
             assert_eq!(*queues[2].ready_mut(), b"+OK\r\n");
@@ -238,9 +268,9 @@ fn a_command_after_one_with_many_keys_is_compared_in_proportion() {
             .collect();
         send(&mut d[0], 0, &mut queues[0], &with_keys(b"EXISTS", &far));
         let args = with_keys(b"EXISTS", &near);
-        let start = Instant::now();
+        let start = cpu_time();
         send(&mut d[0], 0, &mut queues[0], &args);
-        let took = start.elapsed();
+        let took = cpu_time() - start;
         settle(&mut d, &mut queues);
         assert_eq!(*queues[0].ready_mut(), b":0\r\n:0\r\n");
         took
@@ -257,7 +287,7 @@ fn a_command_with_many_keys_leaves_no_memory_behind() {
     let kept = |multi_key| {
         let mut d = threads(4, multi_key);
         let mut queues = [ReplyQueue::new()];
-        let before = LIVE.load(Relaxed);
+        let before = LIVE.get();
         for name in [&b"EXISTS"[..], b"DEL"] {
             send(&mut d[0], 0, &mut queues[0], &with_keys(name, &keys));
             settle(&mut d, &mut queues);
@@ -269,7 +299,7 @@ fn a_command_with_many_keys_leaves_no_memory_behind() {
                 }
             }
         }
-        LIVE.load(Relaxed).saturating_sub(before)
+        LIVE.get() - before
     };
     let (split, atomic) = (kept(MultiKey::Split), kept(MultiKey::Atomic));
     println!("kept: {split} bytes split, {atomic} atomic");
@@ -302,9 +332,9 @@ fn a_plain_command_next_to_a_reservation_allocates_nothing() {
             send(&mut d[0], 2, &mut queues[2], &[b"GET", &other]);
         }
         let mut batch = std::mem::take(d[0].outgoing_mut(1));
-        let before = ALLOCATIONS.load(Relaxed);
+        let before = ALLOCATIONS.get();
         d[1].receive(0, &mut batch, |_, _| unreachable!("nothing was asked"));
-        allocated.push(ALLOCATIONS.load(Relaxed) - before);
+        allocated.push(ALLOCATIONS.get() - before);
         // The batch for the way back is emptied and keeps its memory.
         let mut back = std::mem::take(d[1].outgoing_mut(0));
         d[0].receive(1, &mut back, |ticket, body| {
