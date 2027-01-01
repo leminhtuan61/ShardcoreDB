@@ -834,7 +834,8 @@ impl Engine {
                 .map(|image| item_size(CHUNK_KEY_LEN, image.len(), false))
                 .chain((extra > 0).then_some(extra))
         };
-        if images.len() > 1
+        // A list that is split can have a single chunk, next to its key.
+        if images.len() + usize::from(extra > 0) > 1
             && let Err(bytes) =
                 (self.log.may_hold_all(sizes())).and_then(|()| self.log.takes(sizes()))
         {

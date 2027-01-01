@@ -598,3 +598,50 @@ fn a_hash_with_long_values_gets_the_room_it_was_promised() {
     assert!(taken > 6 << 16 && hashes < 200, "{hashes} hashes");
     assert!(engine.eviction_stats().evicted_keys > 0);
 }
+
+/// A list of many short elements under a key too long for the log: one chunk,
+/// and the item of the key. The room for both is asked for before the first.
+#[test]
+fn a_list_of_one_chunk_with_a_long_key_gets_the_room_it_was_promised() {
+    let config = Config {
+        max_segments: 12,
+        ..TINY
+    };
+    for policy in [EvictionPolicy::AllKeysClock, EvictionPolicy::VolatileClock] {
+        let mut engine = engine_with(config, SMALL);
+        engine.set_eviction(policy);
+        let item = engine.log.max_item();
+        let mut lists = 0;
+        for number in 0..100 {
+            for fill in 0..number % 7 {
+                let key = format!("fill:{number}:{fill}").into_bytes();
+                let write = Write::Set(key, item * 3 / 4, SetExpiry::At(1 << 40));
+                carry_out(&mut engine, &write, 0).unwrap();
+            }
+            let mut key = format!("list:{number}").into_bytes();
+            key.resize(2 * item, b'.');
+            let elements = vec![b"e".to_vec(); SMALL.packed_entries + 1];
+            let writes = [Write::Push(key, End::Back, elements)];
+            let need = need_of(&engine, &writes, 0);
+            let mut demand = Demand::default();
+            let room = loop {
+                match engine.evict_until_free(need, &mut demand, 0) {
+                    Room::Working => {}
+                    room => break room,
+                }
+            };
+            if room == Room::Full {
+                break;
+            }
+            let result = carry_out(&mut engine, &writes[0], 0);
+            assert!(
+                result.is_ok(),
+                "{policy:?}, list {number}, {need} bytes: {result:?}"
+            );
+            lists += 1;
+        }
+        assert!((20..100).contains(&lists), "{lists} lists");
+        assert!(engine.eviction_stats().evicted_keys > 0);
+        engine.check_invariants();
+    }
+}
