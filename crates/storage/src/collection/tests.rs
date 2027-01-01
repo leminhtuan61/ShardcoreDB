@@ -104,7 +104,9 @@ impl Engine {
                 let elements = chunk.value();
                 totals += super::hash::totals_of(&self.collections, elements, kind);
                 for entry in element::entries(elements, kind) {
-                    let hash = self.collections.hash_field(entry.field(elements));
+                    let hash = self
+                        .collections
+                        .hash_field(collection.field_key, entry.field(elements));
                     assert_eq!(chunk_of(hash, collection.len()), number);
                 }
                 check_distinct(elements, kind);
@@ -263,12 +265,13 @@ impl Taking {
         let mut keys = HashSet::new();
         let mut loaded = Engine::with_config(config);
         loaded.collections.limits = limits;
+        loaded.collections.hash_like(&engine.collections);
         for entry in entries {
             // The record of a key is there once, and before its parts.
             assert_eq!(keys.insert(entry.key()), !entry.is_part(), "{context}");
             loaded.load(entry, self.began_at).unwrap();
         }
-        loaded.load_end(self.began_at).unwrap();
+        loaded.load_end().unwrap();
         loaded.check_invariants();
         assert_eq!(keys.len(), self.expected.len(), "{context}");
         assert_eq!(loaded.len(), self.expected.len(), "{context}");
@@ -1551,7 +1554,7 @@ fn a_hash_that_is_not_complete_is_noticed() {
         for entry in entries {
             engine.load(*entry, 0).unwrap();
         }
-        engine.load_end(0)?;
+        engine.load_end()?;
         engine.check_invariants();
         Ok(engine.hash_size(b"h", 0).unwrap().fields)
     };
@@ -1559,7 +1562,7 @@ fn a_hash_that_is_not_complete_is_noticed() {
     for missing in (1..entries.len()).step_by(if cfg!(miri) { 4 } else { 1 }) {
         let mut some = entries.clone();
         some.remove(missing);
-        assert_eq!(load(&some), Err(LoadError::WrongCount));
+        assert_eq!(load(&some), Err(LoadError::Inconsistent));
     }
     // Without the record of the key, as if it had expired: nothing.
     assert_eq!(load(&entries[1..]), Ok(0));

@@ -14,6 +14,7 @@
 //! * [`need`]: how much of the memory limit a write can take.
 
 mod element;
+mod field_key;
 mod hash;
 mod load;
 mod need;
@@ -22,6 +23,8 @@ mod table;
 
 #[cfg(test)]
 mod evict_tests;
+#[cfg(test)]
+mod load_tests;
 #[cfg(test)]
 mod measure;
 #[cfg(test)]
@@ -34,9 +37,9 @@ use crate::{ShardStore, StoreError};
 
 pub use element::{Element, ElementBuffer};
 pub(crate) use element::{is_well_formed, used};
+pub(crate) use field_key::FIELD_KEY_LEN;
 pub(crate) use hash::{Work, split_id};
 pub use load::LoadError;
-pub(crate) use load::Loading;
 pub(crate) use table::{Collection, Collections, Owner, parse_chunk_key};
 
 /// What a key holds.

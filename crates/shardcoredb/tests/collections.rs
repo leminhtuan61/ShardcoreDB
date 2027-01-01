@@ -623,6 +623,83 @@ fn hashes_under_a_memory_limit() {
     }
 }
 
+/// A server starts again with its own snapshot and the same limit, also if
+/// one hash takes up most of it; and with a policy no string is evicted for
+/// it.
+#[test]
+fn a_hash_that_fills_a_shard_is_there_after_a_restart() {
+    const LIMIT: usize = 8 << 20;
+    if replicated() {
+        return;
+    }
+    for policy in ["noeviction", "allkeys-clock"] {
+        let dir = TempDir::new("collections-full");
+        let limit = LIMIT.to_string();
+        let args = [
+            "--threads",
+            "1",
+            "--max-memory",
+            &limit,
+            "--max-memory-policy",
+            policy,
+            "--snapshot-dir",
+            dir.path().to_str().unwrap(),
+        ];
+        let Some(server) = Server::start(&args) else {
+            return;
+        };
+        let mut client = Client::new(&server);
+        let live = |client: &mut Client| -> usize {
+            client.info("memory", "log_live_bytes").parse().unwrap()
+        };
+        // The hash comes first: changes of it leave garbage, and a server that
+        // evicts would let strings go for that.
+        let mut fields = 0;
+        while live(&mut client) < LIMIT / 2 {
+            for _ in 0..50 {
+                let names: Vec<String> = (fields..fields + 20)
+                    .map(|i| format!("field:{i:08}"))
+                    .collect();
+                let mut args: Vec<&[u8]> = vec![b"HSET", b"large"];
+                for name in &names {
+                    args.extend([name.as_bytes(), b"value of 16 byte"]);
+                }
+                client.send(&args);
+                fields += 20;
+            }
+            for _ in 0..50 {
+                assert_eq!(client.reply(), Reply::Integer(20));
+            }
+        }
+        let mut strings = 0;
+        while live(&mut client) < LIMIT / 10 * 7 {
+            for _ in 0..1_000 {
+                client.send(&[b"SET", format!("s:{strings}").as_bytes(), &[b's'; 100]]);
+                strings += 1;
+            }
+            for _ in 0..1_000 {
+                assert_eq!(client.reply(), Reply::Simple("OK".to_owned()));
+            }
+        }
+        let keys = client.say("DBSIZE");
+        assert!(
+            matches!(keys, Reply::Integer(keys) if keys > strings / 2),
+            "{keys:?} keys with {policy}"
+        );
+        assert!(matches!(client.say("BGSAVE"), Reply::Simple(_)));
+        client.wait_for_save();
+        drop((client, server));
+
+        let server = Server::start(&args).expect("the server starts again");
+        let mut client = Client::new(&server);
+        assert_eq!(client.say("HLEN large"), Reply::Integer(fields), "{policy}");
+        assert_eq!(client.say("DBSIZE"), keys, "{policy}");
+        let last = format!("HGET large field:{:08}", fields - 1);
+        let value = Reply::Bulk(b"value of 16 byte".to_vec());
+        assert_eq!(client.say(&last), value, "{policy}");
+    }
+}
+
 /// A full server that evicts any key: hashes, packed and split, stay whole
 /// and can be changed while four times the limit in strings goes through.
 /// When they have taken all there is, a write is refused, and a removed hash

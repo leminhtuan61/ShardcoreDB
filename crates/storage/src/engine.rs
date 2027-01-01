@@ -5,7 +5,7 @@ mod watch;
 
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::collection::{self, Collections, Kind, Loading, Owner, Work, parse_chunk_key};
+use crate::collection::{self, Collections, Kind, Owner, Work, parse_chunk_key};
 use crate::index::{Cursor, Index, IndexConfig, Pos};
 use crate::item::{self, Item, Tag};
 use crate::log::{ALLOC_OVERHEAD, DEFAULT_SEGMENT_SIZE, ItemRef, Log, LogStats, Target};
@@ -62,7 +62,6 @@ pub struct Engine {
     /// Buffers of the operations on collections.
     pub(crate) work: Work,
     /// Set while collections are being loaded; see [`Engine::load`].
-    pub(crate) loading: Option<Box<Loading>>,
     /// Holds a copy of a value while its item is rewritten.
     scratch: Vec<u8>,
     /// The snapshot being taken, if any.
@@ -283,7 +282,6 @@ impl Engine {
             expiring: 0,
             collections: Collections::new(),
             work: Work::default(),
-            loading: None,
             scratch: Vec::new(),
             snapshot: None,
             epoch: 0,
@@ -483,10 +481,10 @@ impl Engine {
         while *budget > 0
             && let Some(id) = self.collections.next_dying()
         {
-            match self.collections.get(id).len() {
-                0 => self.collections.finish_dying(),
-                len => {
-                    self.release_chunk(id, len - 1);
+            match self.collections.get(id).last() {
+                None => self.collections.finish_dying(),
+                Some(last) => {
+                    self.release_chunk(id, last);
                     self.collections.drop_released(id);
                 }
             }
@@ -514,6 +512,7 @@ impl Engine {
                 &mut snapshot.buffer,
                 collection.kind,
                 key.expect("the key is kept for the snapshot"),
+                chunk,
                 collection::used(item.value()),
             );
         }
@@ -1485,9 +1484,9 @@ fn encode_item(collections: &mut Collections, snapshot: &mut Snapshot, item: Ite
         Some(kind) if item.tag().is_split() => {
             let collection = collections.get_mut(collection::split_id(&item));
             collection.recorded = snapshot.epoch;
-            let totals = &collection.totals;
-            let (entries, load) = (totals.entries as u64, totals.load as u64);
-            encode_split(buffer, kind, key, entries, load, deadline_ms);
+            let counts = (collection.totals.entries as u64, collection.len() as u64);
+            let field_key = collection.field_key.to_bytes();
+            encode_split(buffer, kind, key, counts, field_key, deadline_ms);
         }
         Some(kind) => {
             let elements = collection::used(item.value());
@@ -1543,7 +1542,7 @@ fn serialize_chunks(
         };
         let elements = collection::used(item.value());
         left = left.saturating_sub(elements.len() / SNAPSHOT_SLOT_BYTES);
-        encode_part(&mut snapshot.buffer, collection.kind, key, elements);
+        encode_part(&mut snapshot.buffer, collection.kind, key, chunk, elements);
         snapshot.records += 1;
         snapshot.parts += 1;
         log.set_version(item_ref, u32::from(snapshot.epoch));

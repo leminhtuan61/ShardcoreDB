@@ -4,7 +4,7 @@
 
 use super::element;
 use super::hash::{PAIRS_PER_CHUNK, chunk_item, totals_of};
-use super::table::{CHUNK_KEY_LEN, Totals, chunk_of, partner};
+use super::table::{CHUNK_KEY_LEN, Totals, partner};
 use super::{Kind, split_id};
 use crate::engine::Engine;
 use crate::item::{Item, MAX_HEADER, item_size};
@@ -193,7 +193,7 @@ impl Engine {
         let touched = distinct(entries.iter().map(|(name, _)| {
             field.clear();
             element::encode(&mut field, name);
-            chunk_of(self.collections.hash_field(&field), chunks)
+            self.collections.chunk_for(id, &field)
         }));
 
         // Chunks are divided until their number suits the hash; one more

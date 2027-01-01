@@ -1908,8 +1908,8 @@ and a split hash has at least two chunks.
 **What bounds a chunk.** The average is bounded by the rule above; a single chunk is bounded
 by how evenly the hash spreads the fields. Linear hashing adds an unevenness of its own:
 chunks that are not divided yet in the current round hold twice what the divided ones do. The
-hash is SipHash with a random key that every shard draws when it starts and that no command
-reveals, so a client cannot choose fields that fall into one chunk, however it chooses them,
+hash is SipHash with a random key, one for each collection, drawn when it is split, which no
+command reveals, so a client cannot choose fields that fall into one chunk, however it chooses them,
 and chance alone does not put more than a few times the average there. If fields do collide,
 in all the bits that count, no number of chunks separates them, and nothing splits their
 chunk: it grows with them. The hash stays correct then; a read of such a field scans, and a
@@ -2009,17 +2009,25 @@ The file keeps format number 1: the reading of string records and of everything 
 records does not change. A server from before this work refuses a file that holds a
 collection ("a record has unknown flags"), and reads every file without one.
 
-The key record of a split collection holds no elements but how many there are and their
-bytes. A loader makes room for the right number of chunks at once, and at the end it checks
-that every element has come: a file that lacks a part is refused.
+The key record of a split collection holds no elements but how many there are, how many parts
+they come in, and the key of the hash that says which chunk a field is in. Each part begins
+with the number of its chunk, and a chunk without elements has a part as well. So the loader
+writes every chunk once, as it was: loading takes no more room than the collection took, and
+what fitted under a limit fits under it again. Hashing the fields anew instead would change
+nearly every chunk with every part, for which there would have to be room twice.
+
+The file decides about the layout then, so the loader takes nothing in it on trust. A chunk is
+made when its part has been read, not when the key record claims it. Every field is hashed and
+has to belong to the chunk it is in, and to be there once; every part has to come once, and
+at the end the parts and the elements have to be as many as the key record says. Anything else
+is refused.
 
 The walk goes through the index of keys as before and then through the chunk tables, a
 bounded number of chunks per step. The rule for changes is the one for keys: a chunk that
 the walk has not reached and that was not written since the snapshot began is serialised
 before it is changed, divided, merged or released, and every chunk written meanwhile carries
 the snapshot's number and is left out. The key record of a collection is always written
-before its first part. A loader adds the elements of each part to the collection its key
-record created; if the key record's deadline has passed, the parts are skipped with it.
+before its first part. If the key record's deadline has passed, the parts are skipped with it.
 Parts carry the key, so a snapshot loads with another number of threads as before.
 
 A server with `--peers` stores no collections (the commands are refused there) and refuses

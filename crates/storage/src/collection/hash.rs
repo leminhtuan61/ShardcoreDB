@@ -21,6 +21,7 @@
 use std::ops::ControlFlow;
 
 use super::element::{self, Element, Entry};
+use super::field_key::FieldKey;
 use super::table::{CHUNK_KEY_LEN, Collections, Shape, Totals, chunk_key, chunk_of, partner};
 use super::{CollectionError, CollectionStore, HashSize, KeyType, Kind, WrongType};
 use crate::engine::{Engine, hash_key};
@@ -88,11 +89,6 @@ pub(crate) struct Work {
 impl Work {
     pub(crate) fn memory_bytes(&self) -> usize {
         self.arena.capacity() + self.image.capacity() + self.pairs.capacity() * size_of::<Pair>()
-    }
-
-    /// What the operation is on.
-    pub(super) fn kind(&self) -> Kind {
-        self.kind
     }
 
     fn clear(&mut self) {
@@ -315,8 +311,7 @@ impl Engine {
             return item.value();
         }
         let id = split_id(item);
-        let hash = self.collections.hash_field(field);
-        let chunk = chunk_of(hash, self.collections.get(id).len());
+        let chunk = self.collections.chunk_for(id, field);
         chunk_item(&self.log, &self.collections, id, chunk)
             .1
             .value()
@@ -359,6 +354,7 @@ impl Engine {
                 &mut snapshot.buffer,
                 found.kind,
                 key,
+                chunk,
                 element::used(item.value()),
             );
             log.set_version(item_ref, u32::from(snapshot.epoch));
@@ -410,7 +406,7 @@ impl Engine {
         Ok(())
     }
 
-    fn append_chunk(
+    pub(super) fn append_chunk(
         &mut self,
         id: u32,
         chunk: usize,
@@ -479,14 +475,15 @@ impl Engine {
     /// so a hash never takes more for having been divided than the header
     /// of an item and what [`keeps_item`] leaves unused.
     fn divide(&mut self, found: Found, id: u32) -> Result<(), StoreError> {
-        let new = self.collections.get(id).len();
+        let collection = self.collections.get(id);
+        let (new, field_key) = (collection.len(), collection.field_key);
         let source = partner(new);
         let (_, item) = chunk_item(&self.log, &self.collections, id, source);
         let elements = item.value();
         let old_len = elements.len();
         let (mut stay, mut go) = (Vec::new(), Vec::new());
         for entry in element::entries(elements, found.kind) {
-            let hash = self.collections.hash_field(entry.field(elements));
+            let hash = (self.collections).hash_field(field_key, entry.field(elements));
             let side = if chunk_of(hash, new + 1) == new {
                 &mut go
             } else {
@@ -561,8 +558,6 @@ impl Engine {
             let step = match self.collections.limits.shape(&collection.totals, chunks) {
                 Shape::Fits => return,
                 Shape::Crowded => self.divide(found, id),
-                // Created with the chunks it will need.
-                Shape::Sparse if self.loading.is_some() => return,
                 Shape::Sparse if chunks > 2 => self.merge(found, id),
                 Shape::Sparse => {
                     // Whether that worked or not, there is nothing more to
@@ -659,7 +654,7 @@ impl Engine {
                 debug_assert!(!arena.is_empty());
                 work.push_elements(&image);
                 work.pairs.extend(rest);
-                let entries = self.split(found, key, hash, work, only_new)?;
+                let entries = self.split(found, key, work, only_new)?;
                 return Ok(entries - before);
             }
         }
@@ -688,7 +683,6 @@ impl Engine {
         &mut self,
         found: Option<Found>,
         key: &[u8],
-        hash: u64,
         work: &mut Work,
         only_new: bool,
     ) -> Result<usize, StoreError> {
@@ -697,10 +691,11 @@ impl Engine {
             totals += pair.totals(&self.collections);
         }
         let limits = self.collections.limits;
+        let field_key = self.collections.draw_key();
         let (mut chunks, mut images);
         loop {
             chunks = limits.chunks_for(&totals);
-            self.sort_pairs(work, chunks);
+            self.sort_pairs(work, chunks, field_key);
             totals = Totals::default();
             images = Images::default();
             let mut next = 0;
@@ -720,7 +715,7 @@ impl Engine {
             }
         }
 
-        let id = self.link_split(work.kind, found, key, hash, &images, None)?;
+        let id = self.link_split(work.kind, found, key, field_key, &images, None)?;
         self.collections.get_mut(id).totals = totals;
         Ok(totals.entries)
     }
@@ -734,17 +729,18 @@ impl Engine {
         kind: Kind,
         found: Option<Found>,
         key: &[u8],
-        hash: u64,
+        field_key: FieldKey,
         images: &Images,
         deadline_ms: Option<u64>,
     ) -> Result<u32, StoreError> {
+        let hash = hash_key(key);
         let deadline_ms = match found {
             Some(found) => Item::parse(self.log.bytes(found.item)).deadline_ms(),
             None => deadline_ms,
         };
         // The number of the collection is needed for the items; the record
         // is dropped again if the items cannot be had.
-        let id = self.collections.add(kind, hash);
+        let id = self.collections.add(kind, hash, field_key);
         let number = id.to_le_bytes();
         let key_size = item_size(key.len(), number.len(), deadline_ms.is_some());
         let result = self
@@ -777,28 +773,29 @@ impl Engine {
         }
     }
 
-    /// Makes `key`, which must be missing, hold a split hash of `chunks`
-    /// chunks without any field: only for loading, which adds them.
+    /// Makes `key`, which must be missing, hold a split collection whose
+    /// `chunks` chunks with `entries` entries are yet to come: only for loading.
     pub(super) fn create_split(
         &mut self,
         kind: Kind,
         key: &[u8],
-        chunks: usize,
+        field_key: FieldKey,
+        (chunks, entries): (usize, u64),
         deadline_ms: Option<u64>,
-    ) -> Result<u32, StoreError> {
-        let mut images = Images::default();
-        for _ in 0..chunks {
-            images.push(&[]);
-        }
-        self.link_split(kind, None, key, hash_key(key), &images, deadline_ms)
+    ) -> Result<(), StoreError> {
+        let none = Images::default();
+        let id = self.link_split(kind, None, key, field_key, &none, deadline_ms)?;
+        self.collections.expect(id, chunks, entries);
+        Ok(())
     }
 
     /// Orders the pairs by the chunk they belong to, and pairs of the same
     /// chunk as they were.
-    fn sort_pairs(&self, work: &mut Work, chunks: usize) {
+    fn sort_pairs(&self, work: &mut Work, chunks: usize, field_key: FieldKey) {
         let Work { arena, pairs, .. } = work;
         for pair in pairs.iter_mut() {
-            let hash = self.collections.hash_field(&arena[pair.start..pair.value]);
+            let field = &arena[pair.start..pair.value];
+            let hash = self.collections.hash_field(field_key, field);
             pair.chunk = chunk_of(hash, chunks);
         }
         pairs.sort_by_key(|pair| pair.chunk);
@@ -858,12 +855,13 @@ impl Engine {
     ) -> Result<usize, StoreError> {
         let count = work.pairs.len();
         let chunks_before = self.collections.get(id).len();
+        let field_key = self.collections.get(id).field_key;
         if count > PAIRS_PER_CHUNK * self.collections.get(id).len() {
             // Many pairs for few chunks: they would make each chunk long,
             // and every pair has to look through the chunk it goes to.
             // Those that are there already need no chunks, or writing a whole
             // collection again would leave its chunks half full.
-            self.sort_pairs(work, self.collections.get(id).len());
+            self.sort_pairs(work, self.collections.get(id).len(), field_key);
             let mut upper = self.collections.get(id).totals;
             for pair in &work.pairs {
                 let (_, item) = chunk_item(&self.log, &self.collections, id, pair.chunk);
@@ -888,7 +886,7 @@ impl Engine {
                 self.divide(found, id)?;
             }
         }
-        self.sort_pairs(work, self.collections.get(id).len());
+        self.sort_pairs(work, self.collections.get(id).len(), field_key);
         if count == 1
             && let Some(added) = self.patch(found, Some((id, work.pairs[0].chunk)), work, only_new)
         {
@@ -1034,8 +1032,7 @@ impl Engine {
         for field in fields {
             arena.clear();
             element::encode(arena, field);
-            let hash = self.collections.hash_field(arena);
-            let chunk = chunk_of(hash, self.collections.get(id).len());
+            let chunk = self.collections.chunk_for(id, arena);
             let (_, item) = chunk_item(&self.log, &self.collections, id, chunk);
             let elements = item.value();
             let Some(entry) = element::find(elements, arena, found.kind) else {
