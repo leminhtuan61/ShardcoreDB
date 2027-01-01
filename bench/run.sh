@@ -1344,8 +1344,10 @@ write_env() {
 start_target() {
   case "$1" in
     valkey-io[0-9]*) VALKEY_IO_THREADS="${1#valkey-io}" scompose up -d valkey ;;
-    # shellcheck disable=SC2046  # one word per node
-    *) scompose up -d $(nodes_of "$1") ;;
+    *)
+      # shellcheck disable=SC2046  # one word per node
+      scompose up -d $(nodes_of "$1")
+      ;;
   esac
 }
 
