@@ -1544,10 +1544,11 @@ impl Worker {
             .map(|to| self.dispatcher.not_handed_over(to))
             .fold((0, 0), |sum, of| (sum.0 + of.0, sum.1 + of.1));
         let mut text = format!(
-            "thread={} connections={} awaiting={} hot_rounds={} operations_not_handed_over={} \
+            "thread={} ring={} connections={} awaiting={} hot_rounds={} operations_not_handed_over={} \
              results_not_handed_over={} ring_was_full={} rings_with_work={} turns={} \
              held_for_disk={} holding={}\r\n",
             self.id,
+            self.dispatcher.store().ring.as_raw_fd(),
             self.live_conns,
             self.dispatcher.awaiting(),
             self.dispatcher.hot_rounds(),

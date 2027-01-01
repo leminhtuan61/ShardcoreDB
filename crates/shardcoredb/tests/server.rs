@@ -777,7 +777,8 @@ fn debug_connections_shows_what_is_held_for_a_connection() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let line = loop {
         let said = text(&mut c, &[b"DEBUG", b"CONNECTIONS"]);
-        assert!(said.starts_with("thread=0 connections=2 "), "{said}");
+        assert!(said.starts_with("thread=0 ring="), "{said}");
+        assert!(said.contains(" connections=2 "), "{said}");
         let line = said.lines().find(|line| line.starts_with(&peer));
         let line = line.expect("the connection is listed").to_owned();
         if !line.contains(" unparsed=0 ") {
