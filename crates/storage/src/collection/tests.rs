@@ -875,7 +875,7 @@ fn chosen_fields_do_not_share_a_chunk() {
     let mut i = 0u64;
     while fields.len() < 4_000 {
         let field = format!("{i:x}-").into_bytes();
-        if crate::engine::hash_key(&field) % 256 == 0 {
+        if crate::engine::hash_key(&field).is_multiple_of(256) {
             fields.push(field);
         }
         i += 1;
