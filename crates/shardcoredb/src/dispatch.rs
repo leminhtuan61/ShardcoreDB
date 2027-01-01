@@ -124,7 +124,7 @@ use std::sync::Arc;
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
 use shardcoredb_storage::{
     CleanerStats, Demand, End, EvictionStats, HashMapStore, KeyExpiry, ListStore, LogStats, Room,
-    SetExpiry, SetStore, StoreError, Sweep,
+    SetExpiry, SetStore, SortedSetStore, StoreError, Sweep,
 };
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -219,7 +219,7 @@ pub fn shard_of_hashed(key: &[u8], hash: u64, shards: usize) -> usize {
 
 /// What the server needs from the store of a shard on top of the data
 /// operations.
-pub trait ServerStore: SetStore + ListStore {
+pub trait ServerStore: SetStore + ListStore + SortedSetStore {
     /// Bytes of memory the store uses, by its own accounting.
     fn used_memory(&self) -> usize {
         0
@@ -425,6 +425,25 @@ pub trait ServerStore: SetStore + ListStore {
         let _ = (key, elements, now_ms);
         0
     }
+
+    /// The same as [`hash_set_need`](Self::hash_set_need) for adding these
+    /// members to the sorted set `key` holds, each with its score unless that
+    /// is not known yet.
+    fn sorted_add_need(&self, key: &[u8], members: &[(&[u8], Option<f64>)], now_ms: u64) -> usize {
+        let _ = (key, members, now_ms);
+        0
+    }
+
+    /// The same for several writes one after the other.
+    fn sorted_changes_need(
+        &self,
+        key: &[u8],
+        members: &[(&[u8], Option<f64>)],
+        now_ms: u64,
+    ) -> usize {
+        let _ = (key, members, now_ms);
+        0
+    }
 }
 
 impl ServerStore for HashMapStore {
@@ -549,6 +568,19 @@ impl ServerStore for shardcoredb_storage::Engine {
 
     fn list_changes_need(&self, key: &[u8], elements: &[&[u8]], now_ms: u64) -> usize {
         shardcoredb_storage::Engine::list_changes_need(self, key, elements, now_ms)
+    }
+
+    fn sorted_add_need(&self, key: &[u8], members: &[(&[u8], Option<f64>)], now_ms: u64) -> usize {
+        shardcoredb_storage::Engine::sorted_add_need(self, key, members, now_ms)
+    }
+
+    fn sorted_changes_need(
+        &self,
+        key: &[u8],
+        members: &[(&[u8], Option<f64>)],
+        now_ms: u64,
+    ) -> usize {
+        shardcoredb_storage::Engine::sorted_changes_need(self, key, members, now_ms)
     }
 }
 
@@ -2316,7 +2348,7 @@ mod tests {
 
     use shardcoredb_storage::{
         CollectionError, CollectionStore, Element, HashMapStore, HashSize, KeyType, ListSize,
-        SetSize, ShardStore, WrongType,
+        ScoreBound, SetSize, ShardStore, SortedAddRule, SortedAdded, SortedSetSize, WrongType,
     };
 
     use super::*;
@@ -4157,6 +4189,70 @@ mod tests {
             visit: &mut dyn FnMut(Element<'_>) -> ControlFlow<()>,
         ) -> Result<(), WrongType> {
             self.store.list_range(key, from, count, now_ms, visit)
+        }
+    }
+
+    impl SortedSetStore for Recording {
+        fn sorted_add(
+            &mut self,
+            key: &[u8],
+            members: &[(&[u8], f64)],
+            rule: SortedAddRule,
+            now_ms: u64,
+        ) -> Result<SortedAdded, CollectionError> {
+            self.store.sorted_add(key, members, rule, now_ms)
+        }
+
+        fn sorted_remove(
+            &mut self,
+            key: &[u8],
+            members: &[&[u8]],
+            now_ms: u64,
+        ) -> Result<usize, WrongType> {
+            self.store.sorted_remove(key, members, now_ms)
+        }
+
+        fn sorted_score(
+            &mut self,
+            key: &[u8],
+            member: &[u8],
+            now_ms: u64,
+        ) -> Result<Option<f64>, WrongType> {
+            self.store.sorted_score(key, member, now_ms)
+        }
+
+        fn sorted_rank(
+            &mut self,
+            key: &[u8],
+            member: &[u8],
+            now_ms: u64,
+        ) -> Result<Option<(usize, f64)>, WrongType> {
+            self.store.sorted_rank(key, member, now_ms)
+        }
+
+        fn sorted_before(
+            &mut self,
+            key: &[u8],
+            bound: ScoreBound,
+            now_ms: u64,
+        ) -> Result<usize, WrongType> {
+            self.store.sorted_before(key, bound, now_ms)
+        }
+
+        fn sorted_size(&mut self, key: &[u8], now_ms: u64) -> Result<SortedSetSize, WrongType> {
+            self.store.sorted_size(key, now_ms)
+        }
+
+        fn sorted_range(
+            &mut self,
+            key: &[u8],
+            from_and_count: (usize, usize),
+            reversed: bool,
+            now_ms: u64,
+            visit: &mut dyn FnMut(Element<'_>, f64) -> ControlFlow<()>,
+        ) -> Result<(), WrongType> {
+            self.store
+                .sorted_range(key, from_and_count, reversed, now_ms, visit)
         }
     }
 

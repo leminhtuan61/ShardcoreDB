@@ -1,8 +1,8 @@
 //! The commands on collections, so far hashes (`HSET`, `HSETNX`, `HGET`,
 //! `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`,
 //! `HSTRLEN` and `HINCRBY`), sets (`SADD`, `SREM`, `SISMEMBER`, `SCARD`
-//! and `SMEMBERS`) and lists (`LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`,
-//! `LLEN` and `LINDEX`); and `TYPE`.
+//! and `SMEMBERS`), lists (`LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`,
+//! `LLEN` and `LINDEX`) and sorted sets, which are in [`sorted`]; and `TYPE`.
 //!
 //! Each of them has one key, so each is executed as a whole by the shard
 //! that owns it, like the commands in [`command`](crate::command), from
@@ -10,7 +10,8 @@
 //! errors are those of Redis in RESP2. Where they differ:
 //!
 //! * `HSET` stores all of its fields or, if there is no memory for all of
-//!   them, none; and so do `SADD`, `LPUSH` and `RPUSH` with what they add.
+//!   them, none; and so do `SADD`, `LPUSH`, `RPUSH` and `ZADD` with what
+//!   they add.
 //! * A reply that alone exceeds the hard limit of the output buffer is an
 //!   error instead ([`Engine::set_reply_limit`]): it would cost the client
 //!   its connection, and the server the work and the memory of building it.
@@ -18,6 +19,8 @@
 //!
 //! A server that replicates its shards (`--peers`) refuses these commands
 //! ([`CollectionCommand::refuse`]).
+
+mod sorted;
 
 use std::ops::ControlFlow;
 
@@ -58,11 +61,18 @@ pub(crate) enum CollectionCommand {
     Lrange,
     Llen,
     Lindex,
+    Zadd,
+    Zincrby,
+    Zrem,
+    Zscore,
+    Zrank,
+    Zcard,
+    Zrange,
 }
 
 impl CollectionCommand {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 25] = [
+    pub(crate) const ALL: [Self; 32] = [
         Self::Type,
         Self::Hset,
         Self::Hsetnx,
@@ -88,6 +98,13 @@ impl CollectionCommand {
         Self::Lrange,
         Self::Llen,
         Self::Lindex,
+        Self::Zadd,
+        Self::Zincrby,
+        Self::Zrem,
+        Self::Zscore,
+        Self::Zrank,
+        Self::Zcard,
+        Self::Zrange,
     ];
 
     /// Looks a command up by its name in upper case.
@@ -118,6 +135,13 @@ impl CollectionCommand {
             b"LRANGE" => Self::Lrange,
             b"LLEN" => Self::Llen,
             b"LINDEX" => Self::Lindex,
+            b"ZADD" => Self::Zadd,
+            b"ZINCRBY" => Self::Zincrby,
+            b"ZREM" => Self::Zrem,
+            b"ZSCORE" => Self::Zscore,
+            b"ZRANK" => Self::Zrank,
+            b"ZCARD" => Self::Zcard,
+            b"ZRANGE" => Self::Zrange,
             _ => return None,
         })
     }
@@ -150,6 +174,13 @@ impl CollectionCommand {
             Self::Lrange => "lrange",
             Self::Llen => "llen",
             Self::Lindex => "lindex",
+            Self::Zadd => "zadd",
+            Self::Zincrby => "zincrby",
+            Self::Zrem => "zrem",
+            Self::Zscore => "zscore",
+            Self::Zrank => "zrank",
+            Self::Zcard => "zcard",
+            Self::Zrange => "zrange",
         }
     }
 
@@ -166,6 +197,9 @@ impl CollectionCommand {
                 | Self::Rpush
                 | Self::Lpop
                 | Self::Rpop
+                | Self::Zadd
+                | Self::Zincrby
+                | Self::Zrem
         )
     }
 
@@ -181,7 +215,14 @@ impl CollectionCommand {
             Self::Lpop | Self::Rpop => args == 2 || args == 3,
             Self::Hsetnx | Self::Hincrby | Self::Lrange => args == 4,
             Self::Hmget | Self::Hdel | Self::Sadd | Self::Srem => args >= 3,
-            Self::Lpush | Self::Rpush => args >= 3,
+            Self::Lpush | Self::Rpush | Self::Zrem => args >= 3,
+            Self::Zcard => args == 2,
+            Self::Zscore => args == 3,
+            // With the score or without it.
+            Self::Zrank => args == 3 || args == 4,
+            Self::Zincrby => args == 4,
+            // And options.
+            Self::Zadd | Self::Zrange => args >= 4,
             // The key, and pairs of field and value.
             Self::Hset => args >= 4 && args.is_multiple_of(2),
         }
@@ -218,6 +259,11 @@ impl CollectionCommand {
                 let elements = (2..request.len()).map(arg);
                 with_slice(elements, Default::default(), |elements| {
                     store.list_push_need(arg(1), self.end(), elements, now_ms)
+                })
+            }
+            Self::Zadd | Self::Zincrby => {
+                with_slice(self.scored(request), Default::default(), |members| {
+                    store.sorted_add_need(arg(1), members, now_ms)
                 })
             }
             // Removing fields, members or elements takes nothing.
@@ -376,6 +422,7 @@ impl<S: ServerStore> Engine<S> {
                     Some(KeyType::Hash) => "hash",
                     Some(KeyType::Set) => "set",
                     Some(KeyType::List) => "list",
+                    Some(KeyType::SortedSet) => "zset",
                 };
                 encode::simple_string(out, name);
             }
@@ -507,6 +554,14 @@ impl<S: ServerStore> Engine<S> {
                 Err(_) => encode::error(out, WRONG_TYPE),
             },
             CollectionCommand::Lindex => self.lindex(key, arg(2), out),
+            CollectionCommand::Zadd | CollectionCommand::Zincrby => {
+                self.zadd(command, request, out);
+            }
+            CollectionCommand::Zrem => self.zrem(request, out),
+            CollectionCommand::Zscore => self.zscore(key, arg(2), out),
+            CollectionCommand::Zrank => self.zrank(request, out),
+            CollectionCommand::Zcard => self.zcard(key, out),
+            CollectionCommand::Zrange => self.zrange(request, out),
         }
     }
 
@@ -793,13 +848,13 @@ mod tests {
     /// Runs one command, given as words, on both stores: the model, and the
     /// storage engine, whose replies must be the same but for the order of
     /// fields and members. Returns the reply of the first.
-    struct Both {
-        model: Engine<HashMapStore>,
-        real: Engine<shardcoredb_storage::Engine>,
+    pub(super) struct Both {
+        pub(super) model: Engine<HashMapStore>,
+        pub(super) real: Engine<shardcoredb_storage::Engine>,
     }
 
     impl Both {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let mut both = Self {
                 model: Engine::new(HashMapStore::new()),
                 real: Engine::new(shardcoredb_storage::Engine::new()),
@@ -813,7 +868,7 @@ mod tests {
             self.real.set_now_ms(now_ms);
         }
 
-        fn run(&mut self, command: &str) -> String {
+        pub(super) fn run(&mut self, command: &str) -> String {
             let argv: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
             let model = run(&mut self.model, &argv);
             let real = run(&mut self.real, &argv);
@@ -822,9 +877,9 @@ mod tests {
                 lines.sort();
                 lines
             };
-            // The commands on lists, and no others, answer in an order.
+            // The commands on lists and on sorted sets answer in an order.
             match command.as_bytes()[0].to_ascii_uppercase() {
-                b'L' | b'R' => assert_eq!(model, real, "{command}"),
+                b'L' | b'R' | b'Z' => assert_eq!(model, real, "{command}"),
                 _ => assert_eq!(sorted(&model), sorted(&real), "{command}"),
             }
             model
@@ -843,7 +898,8 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
-    const WRONG: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    pub(super) const WRONG: &str =
+        "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 
     #[test]
     fn fields_are_set_read_and_removed() {
