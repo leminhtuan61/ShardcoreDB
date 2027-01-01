@@ -1224,10 +1224,13 @@ fn a_snapshot_that_arrives_while_the_node_writes_one_of_its_own_replaces_it() {
 
 /// A disk that takes nothing, for the file of a snapshot that is about to
 /// arrive: a pipe where the node creates that file. A write into it waits
-/// once the pipe is full, which is so after 64 KiB, until somebody reads
-/// from it or nobody can any more.
+/// once the pipe is full, until somebody reads from it or nobody can any
+/// more. The pipe is far shorter than a piece of a snapshot, so that the
+/// first piece does not fit and one that has filled it waits.
 struct Jam {
     pipe: std::fs::File,
+    /// What the pipe takes, in bytes: two pages.
+    room: libc::c_int,
     path: PathBuf,
 }
 
@@ -1243,17 +1246,24 @@ impl Jam {
             .custom_flags(libc::O_NONBLOCK)
             .open(&path)
             .expect("open the pipe");
-        Self { pipe, path }
+        // SAFETY: the descriptor is open; no pointers.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let two = libc::c_int::try_from(2 * page).expect("the length of two pages");
+        // SAFETY: as above.
+        let room = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETPIPE_SZ, two) };
+        assert!(room > 0, "F_SETPIPE_SZ: {}", io::Error::last_os_error());
+        Self { pipe, room, path }
     }
 
-    /// `true` if what is in the pipe leaves no room for another piece.
+    /// `true` if a write into the pipe waits. What was written before the
+    /// first piece can have a page for itself.
     fn full(&self) -> bool {
         let mut bytes: libc::c_int = 0;
         // SAFETY: the descriptor is open, and the kernel writes one
         // `c_int` to where the pointer leads.
         let asked = unsafe { libc::ioctl(self.pipe.as_raw_fd(), libc::FIONREAD, &mut bytes) };
         assert_eq!(asked, 0, "FIONREAD: {}", io::Error::last_os_error());
-        bytes >= 60 * 1024
+        bytes >= self.room / 2
     }
 
     /// Takes everything that is written, until the node closes the file.
