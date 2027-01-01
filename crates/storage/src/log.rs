@@ -1295,7 +1295,7 @@ impl Log {
     /// segment of the cleaner and the two open segments, of which nothing is
     /// known to be usable by the next item.
     pub(crate) fn usable(&self) -> usize {
-        (self.max_segments - 3) * self.segment_size
+        (self.max_segments - 3).saturating_mul(self.segment_size)
     }
 
     /// What `size` bytes of items take from [`free_bytes`](Self::free_bytes):

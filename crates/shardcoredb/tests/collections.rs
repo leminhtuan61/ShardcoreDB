@@ -1,5 +1,5 @@
-//! Collections against the real server: hashes and sets read and written over every
-//! thread, in snapshots taken while they change and loaded by another
+//! Collections against the real server: read and written over every thread, in
+//! snapshots taken while they change and loaded by another
 //! number of threads, under a memory limit, and next to the limits on
 //! replies.
 //!
@@ -11,7 +11,7 @@
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -100,6 +100,7 @@ impl Client {
                 bytes.truncate(bytes.len() - 2);
                 Reply::Bulk(bytes)
             }
+            "*" if rest == "-1" => Reply::Null,
             "*" => Reply::Array((0..rest.parse().unwrap()).map(|_| self.reply()).collect()),
             _ => panic!("unexpected reply {line:?}"),
         }
@@ -312,6 +313,137 @@ fn sets_are_shared_by_all_threads_and_survive_a_restart() {
             Reply::Integer(live as i64),
             "{context}"
         );
+    };
+    let mut client = clients.swap_remove(0);
+    check(&mut client, "at the end");
+    client.wait_for_save();
+    assert_eq!(client.say("SAVE"), Reply::Simple("OK".to_owned()));
+    drop((client, clients));
+    assert!(server.stop(libc::SIGTERM).success());
+    let server = start("3").unwrap();
+    check(&mut Client::new(&server), "after a restart");
+}
+
+/// The same with lists, which are queues here as often as stacks.
+#[test]
+fn lists_are_shared_by_all_threads_and_survive_a_restart() {
+    if replicated() {
+        return;
+    }
+    const KEYS: usize = 12;
+    let dir = TempDir::new("lists");
+    let path = dir.path().to_str().unwrap().to_owned();
+    let start = |threads: &str| {
+        let limit = [
+            "--max-memory",
+            "100000000",
+            "--max-memory-policy",
+            "allkeys-clock",
+        ];
+        Server::start(&[&["--threads", threads, "--snapshot-dir", &path], &limit[..]].concat())
+    };
+    let Some(server) = start("4") else {
+        return;
+    };
+    let bulks =
+        |elements: Vec<Vec<u8>>| Reply::Array(elements.into_iter().map(Reply::Bulk).collect());
+    let mut clients: Vec<Client> = (0..8).map(|_| Client::new(&server)).collect();
+    let mut rng = Rng::new(0x1157);
+    let mut model: Vec<VecDeque<Vec<u8>>> = vec![VecDeque::new(); KEYS];
+    let element = |rng: &mut Rng| match rng.below(20) {
+        // A number, a name, and one that takes a chunk of its own.
+        0..8 => rng.below(900).to_string().into_bytes(),
+        8..19 => vec![b'e'; rng.below(120)],
+        _ => vec![b'e'; 2_000 + rng.below(20)],
+    };
+    for round in 0..500 {
+        let client = &mut clients[round % 8];
+        if round % 100 == 50 {
+            client.wait_for_save();
+            assert!(matches!(client.say("BGSAVE"), Reply::Simple(_)));
+        }
+        let mut requests = Vec::new();
+        let mut expected = Vec::new();
+        for _ in 0..rng.between(1, 20) {
+            let at = rng.below(KEYS);
+            let key = format!("list:{at}").into_bytes();
+            let list = &mut model[at];
+            let front = rng.below(2) == 0;
+            // A few keys stay small.
+            let most = if at < 4 { 3 } else { 60 };
+            match rng.below(10) {
+                0..4 if at >= 4 || list.len() < 20 => {
+                    let elements: Vec<_> = (0..rng.between(1, most))
+                        .map(|_| element(&mut rng))
+                        .collect();
+                    let mut args: Vec<&[u8]> = vec![if front { b"LPUSH" } else { b"RPUSH" }, &key];
+                    args.extend(elements.iter().map(Vec::as_slice));
+                    requests.extend(request(&args));
+                    for element in elements {
+                        match front {
+                            true => list.push_front(element),
+                            false => list.push_back(element),
+                        }
+                    }
+                    expected.push(Reply::Integer(list.len() as i64));
+                }
+                0..7 => {
+                    let count = rng.between(1, most);
+                    let digits = count.to_string();
+                    let name: &[u8] = if front { b"LPOP" } else { b"RPOP" };
+                    requests.extend(request(&[name, &key, digits.as_bytes()]));
+                    let popped: Vec<_> = (0..count)
+                        .map_while(|_| match front {
+                            true => list.pop_front(),
+                            false => list.pop_back(),
+                        })
+                        .collect();
+                    expected.push(match popped.is_empty() {
+                        true => Reply::Null,
+                        false => bulks(popped),
+                    });
+                }
+                7 => {
+                    requests.extend(request(&[b"LLEN", &key]));
+                    expected.push(Reply::Integer(list.len() as i64));
+                }
+                8 => {
+                    let index = rng.below(list.len() + 2);
+                    requests.extend(request(&[b"LINDEX", &key, index.to_string().as_bytes()]));
+                    let element = list.get(index).cloned();
+                    expected.push(element.map_or(Reply::Null, Reply::Bulk));
+                }
+                _ => {
+                    let (from, to) = (rng.below(list.len() + 2), rng.below(list.len() + 2));
+                    let range = [from, to].map(|index| index.to_string());
+                    requests.extend(request(&[
+                        b"LRANGE",
+                        &key,
+                        range[0].as_bytes(),
+                        range[1].as_bytes(),
+                    ]));
+                    let elements = list.iter().take(to + 1).skip(from).cloned();
+                    expected.push(bulks(elements.collect()));
+                }
+            }
+        }
+        client.stream.write_all(&requests).unwrap();
+        for (at, expected) in expected.into_iter().enumerate() {
+            assert_eq!(client.reply(), expected, "round {round}, command {at}");
+        }
+    }
+    let check = |client: &mut Client, context: &str| {
+        for (at, list) in model.iter().enumerate() {
+            let read = client.say(&format!("LRANGE list:{at} 0 -1"));
+            let expected = bulks(list.iter().cloned().collect());
+            assert_eq!(read, expected, "{context}: list:{at}");
+            let name = if list.is_empty() { "none" } else { "list" };
+            let of = client.say(&format!("TYPE list:{at}"));
+            assert_eq!(of, Reply::Simple(name.to_owned()));
+        }
+        let live = model.iter().filter(|list| !list.is_empty()).count();
+        let size = client.say("DBSIZE");
+        assert_eq!(size, Reply::Integer(live as i64), "{context}");
     };
     let mut client = clients.swap_remove(0);
     check(&mut client, "at the end");
@@ -884,6 +1016,13 @@ fn a_replicated_server_refuses_collections() {
         "SISMEMBER key m",
         "SCARD key",
         "SMEMBERS key",
+        "LPUSH new e",
+        "RPUSH new e",
+        "LPOP key",
+        "RPOP key 2",
+        "LRANGE key 0 -1",
+        "LLEN key",
+        "LINDEX key 0",
     ] {
         let name = command.split(' ').next().unwrap().to_lowercase();
         assert_eq!(
