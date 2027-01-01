@@ -724,41 +724,58 @@ impl Log {
     }
 
     /// Whether items of these sizes can be appended at the head, one after
-    /// the other, within the limit. If not, the size of an item that has
-    /// [room](Self::has_room_for) as soon as these have: of one that the log
-    /// stores if it takes no more than a segment, and otherwise of a large
-    /// one, as large as the segments and blocks it takes. What it leaves out of
-    /// account is what a single [`append`](Self::append) falls back to when
-    /// it finds no segment: the rest of the survivor segment.
-    pub(crate) fn takes(&self, sizes: impl Iterator<Item = usize>) -> Result<(), usize> {
+    /// the other, within the limit. If so, they can until the next write
+    /// begins, each large item included (see
+    /// [`large_reserve`](Self::large_reserve)). If not, the size of an item
+    /// that has [room](Self::has_room_for) as soon as these have: of one that
+    /// the log stores if they take no more than a segment, and otherwise of a
+    /// large one. What it leaves out of account is what a single
+    /// [`append`](Self::append) falls back to when it finds no segment: the
+    /// rest of the survivor segment.
+    ///
+    /// In a log that evicts, the large one is no larger than what these items
+    /// [need](Self::need_of) from [`free_bytes`](Self::free_bytes). Whoever
+    /// has been promised as much would otherwise be told later that there can
+    /// never be enough.
+    pub(crate) fn takes(&mut self, sizes: impl Iterator<Item = usize>) -> Result<(), usize> {
         let mut left = match self.open[Target::Head as usize] {
             NONE => 0,
             head => self.segment_size - self.segments[head as usize].mem.len(),
         };
-        let (mut bytes, mut sum, mut large) = (0, 0, false);
+        // `fresh` counts the segments for a head that is closed until then,
+        // so that nothing is left in it.
+        let (mut segments, mut fresh, mut fresh_left) = (0, 0, 0);
+        let (mut small, mut large) = (0, 0);
         for size in sizes {
-            sum += size;
             if size > self.max_item {
-                large = true;
-                bytes += size;
-            } else {
-                if size > left {
-                    bytes += self.segment_size;
-                    left = self.segment_size;
+                large += size;
+                continue;
+            }
+            small += size;
+            for (count, left) in [(&mut segments, &mut left), (&mut fresh, &mut fresh_left)] {
+                if size > *left {
+                    *count += 1;
+                    *left = self.segment_size;
                 }
-                left -= size;
+                *left -= size;
             }
         }
+        let bytes = large + segments * self.segment_size;
         if bytes == 0 || self.has_room(bytes, 1) {
+            self.turn.admitted = true;
             Ok(())
-        } else if !large && sum <= self.segment_size {
+        } else if large == 0 && small <= self.segment_size {
             // One new segment holds them all, whatever becomes of the head
             // until then.
-            Err(sum.min(self.max_item))
-        } else {
-            // A large item leaves a segment for the head as well: should
-            // the head be closed meanwhile, it takes one more.
+            Err(small.min(self.max_item))
+        } else if self.turn.evicts == Evicts::Nothing {
             Err(bytes)
+        } else {
+            // A large item leaves a segment for the head as well, and that is
+            // the last of these. The others are as full as `need` assumes at
+            // the least: an item that did not fit was the reason to go on to
+            // the next.
+            Err(large + fresh.saturating_sub(1) * self.segment_size)
         }
     }
 
@@ -769,6 +786,7 @@ impl Log {
     pub(crate) fn refuse(&mut self, bytes: usize) {
         self.starved = true;
         self.turn.wanted = bytes;
+        self.turn.admitted = false;
         self.refused();
         let head = self.open[Target::Head as usize];
         if head != NONE {
