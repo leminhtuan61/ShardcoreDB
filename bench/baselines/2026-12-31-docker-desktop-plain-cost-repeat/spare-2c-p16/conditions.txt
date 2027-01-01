@@ -1,0 +1,46 @@
+waited 75s for the macOS load average and the containers of other work before the start
+start: 2027-01-01 02:37:02
+macOS load average: { 7.71 14.99 14.58 }
+macOS swap: total = 16384.00M  used = 15083.62M  free = 1300.38M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  scdb-evict-dev shardcoredb-dev Up 10 minutes (Paused)
+  scdb-dtypes-dev shardcoredb-dev Up About an hour (Paused)
+  leader-stall shardcoredb-dev Up 3 hours (Paused)
+  scdb-spare-dev shardcoredb-dev Up 5 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  scdb-evict-dev 341MiB / 7.667GiB
+  scdb-dtypes-dev 316.1MiB / 7.667GiB
+  leader-stall 491.2MiB / 7.667GiB
+  scdb-spare-dev 978.6MiB / 7.667GiB
+docker VM: loadavg=10.03/23.47/18.90 memavailable_mb=6149 pswpin=6031451 pswpout=9785259 
+note: first try refused by the preflight (VM load average above 1, see preflight-first-try.txt); run again with PREFLIGHT_MAX_LOAD=3
+end: 2027-01-01 03:12:53
+macOS load average: { 7.71 8.74 9.59 }
+macOS swap: total = 14336.00M  used = 13275.56M  free = 1060.44M  (encrypted)
+power: Now drawing from 'AC Power'
+thermal: Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded 
+containers (docker ps):
+  scdb-evict-dev shardcoredb-dev Up 46 minutes (Paused)
+  scdb-dtypes-dev shardcoredb-dev Up 2 hours (Paused)
+  leader-stall shardcoredb-dev Up 4 hours (Paused)
+  scdb-spare-dev shardcoredb-dev Up 6 hours (Paused)
+containers of other work in state running: 
+containers of other work in state paused, with their memory (docker stats):
+  scdb-evict-dev 337.6MiB / 7.667GiB
+  scdb-dtypes-dev 312.9MiB / 7.667GiB
+  leader-stall 489.3MiB / 7.667GiB
+  scdb-spare-dev 956.4MiB / 7.667GiB
+docker VM: loadavg=3.44/4.50/5.99 memavailable_mb=6165 pswpin=6031458 pswpout=9785359 
+pmset -g log from 2027-01-01 02:37:11 to 2027-01-01 03:12:53: sleep, wake, thermal or CPU limit events:
+  none
+during the invocation, sampled once a minute (38 samples):
+  macOS load average (1 min): lowest 4.21, mean 8.75, highest 11.93, above 8 in 28 of 38 samples
+  containers of other work seen running: dreamy_germain,
+  containers of other work seen paused: leader-stall,scdb-dtypes-dev,scdb-evict-dev,scdb-spare-dev,
+server binaries in the images after the invocation (sha256):
+  scbench-shardcoredb-base:local c65fdfba46a68b7d219301933f681e1eee1d252301bd337fdbc5dcae4edeaae2
+  scbench-shardcoredb:local d287d32fb93527c01ff11e01efa9af9d7820d72cf8847352c1b07d70d7776217
+run.sh exit status: 0
