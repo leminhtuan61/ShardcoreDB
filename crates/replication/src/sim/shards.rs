@@ -1735,6 +1735,9 @@ impl ShardNode {
             let token = self.tokens.token(Done::Founding);
             write_founding(&record, founding.unsure_next(), token, out);
         }
+        if let Some((founding, _)) = &self.founding {
+            self.shards.links_mut(0).ask(&founding.waits_for(), false);
+        }
     }
 
     /// The side that makes the connection to `peer` names the node it

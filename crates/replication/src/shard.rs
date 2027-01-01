@@ -3516,7 +3516,7 @@ impl std::error::Error for LinkError {}
 /// of them ([`LinkNews::CountedBy`]), and whether it was removed. Nodes
 /// with different marks are of different clusters and take nothing from
 /// each other ([`LinkError::Stranger`], [`LinkNews::Displaced`]).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Link {
     ours: Hello,
     expected: Option<u64>,
@@ -3528,10 +3528,13 @@ pub struct Link {
     /// ([`Shard::members_version`]); 0 if none was.
     told: u64,
     refused: bool,
-    /// Its place among all connections that were opened, from 1.
+    /// The place of its question among all that were asked, from 1: when
+    /// it was opened, or last asked again ([`Links::ask`]).
     order: u64,
-    /// The number this side has given the connection.
+    /// The number of the question, which an answer repeats.
     nonce: u64,
+    /// The other side has answered it.
+    answered: bool,
     /// The number the other side has given it; 0 until it has.
     their_nonce: u64,
     /// The mark the other node has said, once it has said anything of the
@@ -3563,6 +3566,7 @@ impl Link {
             refused: false,
             order: 0,
             nonce: 0,
+            answered: false,
             their_nonce: 0,
             their_mark: None,
             their_stage: None,
@@ -3603,7 +3607,7 @@ impl Link {
         if nonce == 0 {
             return Err(self.fail(LinkError::Founding));
         }
-        // Another one than before asks again ([`Links::forget`]): what this
+        // Another one than before asks again ([`Links::ask`]): what this
         // side says is said once more, with the new number.
         self.their_nonce = nonce;
         self.their_stage = Some(says.record.stage.clone());
@@ -3613,6 +3617,7 @@ impl Link {
             self.their_mark = mark;
             self.told = 0;
         }
+        self.answered |= echo == self.nonce;
         Ok((echo == self.nonce).then_some(says))
     }
 
@@ -3741,17 +3746,17 @@ pub enum LinkNews {
     Says {
         /// The node.
         from: u64,
-        /// The place of the connection among those that were opened.
+        /// The place of the question it answers among those that were asked.
         order: u64,
         /// What it said.
         says: Says,
     },
-    /// The connection of this order to a node is gone
+    /// The connection to a node with the question of this order is gone
     /// ([`Founding::lost`](crate::founding::Founding::lost)).
     Lost {
         /// The node.
         from: u64,
-        /// The place of the connection among those that were opened.
+        /// The place of the question.
         order: u64,
     },
     /// This node has no mark, and a node that has written this down counts
@@ -3777,15 +3782,15 @@ pub enum LinkNews {
 /// A connection has a number of the owner's choice. The owner says when
 /// one is opened and closed and hands in the bytes that arrive on it;
 /// [`route`](Self::route) says which bytes to send on which.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Links {
     ours: Hello,
     /// In the order they were opened.
     links: Vec<(u64, Link)>,
     /// Handshakes accepted so far.
     accepted: u64,
-    /// Connections opened so far.
-    opened: u64,
+    /// Questions asked so far, one at least for every connection.
+    asked: u64,
     /// What the numbers of the connections are made from.
     seed: u64,
     /// What this node says of the founding of its cluster, and how often
@@ -3806,7 +3811,7 @@ impl Links {
             ours,
             links: Vec::new(),
             accepted: 0,
-            opened: 0,
+            asked: 0,
             seed,
             says: Says::of(Record::unmarked()),
             says_version: 1,
@@ -3844,42 +3849,58 @@ impl Links {
         std::mem::take(&mut self.news)
     }
 
-    /// Forgets the connection at a place of the list.
+    /// Asks the nodes `missing` anew what they say of the founding: those
+    /// it waits for ([`Founding::waits_for`](crate::founding::Founding::waits_for)).
+    /// To be called whenever the [news](Self::take_news) have been taken.
     ///
-    /// If it was the newest with its node, an older one may stay: of two
-    /// connections that two nodes make to each other at the same time, one
-    /// is closed, and that may be the one that was opened later. Nothing
-    /// said on an older one counts for the founding, since the node behind
-    /// it may have been started again since. So the one that stays takes
-    /// the place of a new one: what was heard on it is forgotten, and the
-    /// node is asked again, with a new number. What answers that number was
-    /// said after the other connection was gone.
-    fn forget(&mut self, at: usize) {
-        let (_, gone) = self.links.remove(at);
-        let Some(theirs) = gone.theirs else {
-            return;
-        };
-        let from = theirs.node;
-        let order = gone.order;
-        self.news.push(LinkNews::Lost { from, order });
+    /// What a node says counts only if it answers the newest question that
+    /// any of its connections has an answer to. So an answer may not count,
+    /// or not any more: of two connections with a node one is closed, which
+    /// may be the newer one, before or after anything arrives on the other.
+    /// A node that has answered on a connection and is waited for all the
+    /// same is asked there again, with a new number, which makes that the
+    /// newest question. Whatever the order in which two connections are
+    /// opened, used and closed, every one that stays has a question that is
+    /// not answered yet, or the node was heard.
+    ///
+    /// Asking too often does no harm. The process at the other end was there
+    /// before the question, so an answer to a later one is never from a
+    /// process that had ended before.
+    ///
+    /// With `again` a question that has no answer yet is asked again too.
+    /// Nothing is known that loses one on a connection that stays; the owner
+    /// does so after a long time without an answer.
+    pub fn ask(&mut self, missing: &[u64], again: bool) {
         for at in 0..self.links.len() {
             let link = &self.links[at].1;
-            if link.theirs.is_some_and(|theirs| theirs.node == from) && link.order < order {
-                let order = link.order;
-                self.news.push(LinkNews::Lost { from, order });
+            let waited = link.peer().is_some_and(|node| missing.contains(&node));
+            if waited && (again || link.answered) {
                 let (order, nonce) = self.place();
                 let link = &mut self.links[at].1;
-                (link.order, link.nonce, link.said) = (order, nonce, None);
+                (link.order, link.nonce) = (order, nonce);
+                (link.answered, link.said) = (false, None);
             }
         }
     }
 
-    /// The place of a connection among those that were opened, and the
-    /// number that tells it from all others.
+    /// Forgets the connection at a place of the list.
+    fn forget(&mut self, at: usize) {
+        let (_, link) = self.links.remove(at);
+        if let Some(theirs) = link.theirs {
+            self.news.push(LinkNews::Lost {
+                from: theirs.node,
+                order: link.order,
+            });
+        }
+    }
+
+    /// The place of a question among those that were asked, the first of
+    /// every connection when it is opened, and the number that tells it from
+    /// all others.
     fn place(&mut self) -> (u64, u64) {
-        self.opened += 1;
-        let drawn = xxh3_64_with_seed(&self.opened.to_le_bytes(), self.seed);
-        (self.opened, drawn.max(1))
+        self.asked += 1;
+        let drawn = xxh3_64_with_seed(&self.asked.to_le_bytes(), self.seed);
+        (self.asked, drawn.max(1))
     }
 
     /// A frame of a node that has not the mark of this one, or that says

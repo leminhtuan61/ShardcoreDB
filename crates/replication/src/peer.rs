@@ -731,7 +731,7 @@ pub enum Event<'a> {
 /// arrives. A caller that takes every event out after each
 /// [`push`](Self::push) never has more kept here than one incomplete frame,
 /// which is bounded by [`MAX_PAYLOAD_LEN`].
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Inbound {
     /// Bytes received and not given out yet, from `start` on.
     buf: Vec<u8>,

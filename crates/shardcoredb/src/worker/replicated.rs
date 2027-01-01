@@ -1492,6 +1492,7 @@ impl Worker {
             if replication.founding_say_in == 0 {
                 replication.founding_say_in = FOUNDING_SAY_TICKS;
                 say_founding(founding, replication.cluster);
+                replication.links.ask(&founding.waits_for(), true);
             }
         }
         if let Some(dir) = &replication.test_changes {
@@ -2300,7 +2301,9 @@ fn follow_founding(replication: &mut Replication, replica: &mut Replica) -> io::
                 named: !founding.unsure(),
             });
         }
-        replication.status.set_founding_waits(founding.waits_for());
+        let missing = founding.waits_for();
+        replication.links.ask(&missing, false);
+        replication.status.set_founding_waits(missing);
         let differ = founding.differ();
         if differ != replication.differ {
             for (node, theirs) in &differ {

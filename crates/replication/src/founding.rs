@@ -68,8 +68,10 @@
 //! one of these nodes would have to take the older number for the newer.
 //! It cannot, because it hears a number only in answer to something it
 //! asked itself on the same connection, and goes by the newest connection
-//! only: `order` in [`Founding::hear`]. An older connection that stays when
-//! the newest is closed is asked anew, and is the newest from then on.
+//! only: `order` in [`Founding::hear`]. A connection becomes the newest when
+//! the node asks again on it, which it does on every one that stays, as long
+//! as it waits for the node at the other end
+//! ([`Links::ask`](crate::shard::Links::ask)).
 //!
 //! Step 4 lets a node that has gone on to the second list come back to the
 //! first. That is needed, or the nodes of the first would wait for it for
@@ -402,9 +404,9 @@ pub struct Founding {
     /// What was given out to be written and is not reported as written.
     writing: Option<Record>,
     /// What the other founders said last, over a connection that is open,
-    /// with the order of the connection.
+    /// with the order of the question it answers.
     heard: BTreeMap<u64, (u64, Says)>,
-    /// The order of the newest connection each node was heard on.
+    /// The order of the newest question each node has answered.
     newest: BTreeMap<u64, u64>,
     /// What a node has written down that counts this one, which joins, as
     /// a member.
@@ -492,20 +494,17 @@ impl Founding {
     }
 
     /// Another node says something, in answer to what this node asked on
-    /// the same connection. `order` is the place of the connection among
-    /// those of this node, in the order in which they were made: a
-    /// connection that is older than the newest one the node was heard on
-    /// is one that a process before it has left behind.
+    /// the same connection. `order` is the place of the question among those
+    /// this node asked, on any connection. An answer to an older question
+    /// than one that the node has answered may be of a process before the one
+    /// that is there now, and does not count.
     pub fn hear(&mut self, from: u64, order: u64, says: Says) -> Result<(), FoundingError> {
-        let newest = self.newest.entry(from).or_default();
-        if order < *newest || from == self.node {
-            return Ok(());
-        }
-        *newest = order;
         let founded = self.record.mark().is_some();
-        if self.founders.is_empty() || (founded && !self.unsure) {
+        if self.founders.is_empty() || (founded && !self.unsure) || from == self.node {
             return Ok(());
         }
+        // Who has founded a cluster never changes: that counts whenever it
+        // was said.
         if says.record.mark().is_some()
             && says.founders != self.founders
             && !says.founders.is_empty()
@@ -516,13 +515,15 @@ impl Founding {
                 ours: self.founders.clone(),
             });
         }
-        if !founded {
+        let newest = self.newest.entry(from).or_default();
+        if !founded && order >= *newest {
+            *newest = order;
             self.heard.insert(from, (order, says));
         }
         Ok(())
     }
 
-    /// The connection of this order to a node is gone.
+    /// The connection to a node with the question of this order is gone.
     pub fn lost(&mut self, from: u64, order: u64) {
         if self.heard.get(&from).is_some_and(|(at, _)| *at == order) {
             self.heard.remove(&from);
@@ -608,6 +609,13 @@ impl Founding {
             return Some(Stage::Prepared(numbers));
         }
         same.then(|| founded(numbers))
+    }
+
+    /// The number `node` was heard with last, over a connection that is open.
+    #[cfg(test)]
+    pub(crate) fn number_of(&self, node: u64) -> Option<u64> {
+        let (_, says) = self.heard.get(&node)?;
+        Some(says.record.number)
     }
 
     /// The founders this node has not heard from over a connection that is

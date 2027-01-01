@@ -2,6 +2,10 @@
 //! killed and started again, and every shard of every node ends up with
 //! the members that shard 0 was given.
 
+use std::collections::HashSet;
+
+use xxhash_rust::xxh3::xxh3_64;
+
 use super::*;
 use crate::founding::Founding;
 use crate::group::ConfChange;
@@ -1640,55 +1644,238 @@ fn learn(founding: &mut Founding, news: Vec<LinkNews>) {
     }
 }
 
-/// Two nodes that connect to each other at the same time keep one of the
-/// two connections: the one on which the handshake is accepted last, which
-/// may be the one that was opened first. What is said on it counts all the
-/// same, whichever node closes the other first.
-#[test]
-fn the_connection_that_stays_is_heard_whichever_was_opened_first() {
-    for first in 0..2 {
-        let all = [1, 2, 3];
-        let members = MemberTable::from_ids(&all, &[]);
-        let start = |node: u64| Founding::new(node, &all, Record::founder(node, &all, 10 + node));
-        let mut founding = [start(1), start(2)];
-        let says = [founding[0].says(), founding[1].says()];
-        let mut pair = Pair::new(says, [members.clone(), members]);
-        // Node 1 dials node 2, and what is sent there is slow. Node 2
-        // dials node 1.
-        pair.connect(5);
-        pair.route();
-        let slow = std::mem::take(&mut pair.sent);
-        pair.links[1].open(6, Some(1));
-        pair.links[0].open(6, None);
-        let mut news = pair.talk();
-        for at in [0, 1] {
-            learn(&mut founding[at], std::mem::take(&mut news[at]));
-            assert_eq!(founding[at].waits_for(), [3]);
-        }
-        // What was slow arrives, and each node closes the other connection.
-        for (to, late) in pair.sent.iter_mut().zip(slow) {
-            to.extend(late);
-        }
-        for at in [first, 1 - first] {
-            let news = pair.arrive(at).unwrap();
-            learn(&mut founding[at], news);
-            pair.links[at].close(6);
-            let news = pair.links[at].take_news();
-            learn(&mut founding[at], news);
-            // Nothing that was said before counts.
-            assert_eq!(founding[at].waits_for(), [2 - at as u64, 3]);
-            if at == first {
-                // The other node hears of it before it closes its own.
-                pair.route();
-            }
-        }
-        let mut news = pair.talk();
-        for at in [0, 1] {
-            learn(&mut founding[at], std::mem::take(&mut news[at]));
-            assert_eq!(pair.links[at].len(), 1);
-            assert_eq!(founding[at].waits_for(), [3], "node {}", at + 1);
+/// Two nodes of three that found a cluster, and the connections between
+/// them, in the middle of an order of events.
+#[derive(Clone, Debug)]
+struct Talk {
+    links: [Links; 2],
+    founding: [Founding; 2],
+    /// By node and connection: what is on its way to the node, in pieces;
+    /// an empty one is the end of the connection.
+    sent: [Vec<VecDeque<Vec<u8>>>; 2],
+    /// By node and connection: whether the node has it, had it, or is still
+    /// to learn of it.
+    has: [Vec<Option<bool>>; 2],
+    /// Node 2 was started again, on an empty disk.
+    again: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Turn {
+    /// The node learns that the connection is there.
+    Open(usize, usize),
+    /// The next piece arrives.
+    Arrive(usize, usize),
+    /// The node ends the connection.
+    Close(usize, usize),
+    /// Node 2 ends, and is started on an empty disk.
+    Again,
+}
+
+const FOUNDERS: [u64; 3] = [1, 2, 3];
+
+/// What node `at + 1` begins with, with the number `number`.
+fn begins(at: usize, number: u64) -> (Links, Founding) {
+    let node = at as u64 + 1;
+    let founding = Founding::new(node, &FOUNDERS, Record::founder(node, &FOUNDERS, number));
+    let mut links = Links::new(hello(node), number);
+    links.say(founding.says());
+    (links, founding)
+}
+
+impl Talk {
+    fn new(connections: usize) -> Self {
+        let [(one, first), (two, second)] = [begins(0, 11), begins(1, 12)];
+        Self {
+            links: [one, two],
+            founding: [first, second],
+            sent: [
+                vec![VecDeque::new(); connections],
+                vec![VecDeque::new(); connections],
+            ],
+            has: [vec![None; connections], vec![None; connections]],
+            again: false,
         }
     }
+
+    /// What can happen next. `closes` is the connection that either node
+    /// may end at any time; with `restarts`, the last connection is made by
+    /// node 2 after it was started again.
+    fn turns(&self, closes: Option<usize>, restarts: bool) -> Vec<Turn> {
+        let mut turns = Vec::new();
+        let last = self.has[0].len() - 1;
+        for at in 0..2 {
+            for (connection, has) in self.has[at].iter().enumerate() {
+                let there = !restarts || self.again || connection != last;
+                match has {
+                    None if there => turns.push(Turn::Open(at, connection)),
+                    Some(true) => {
+                        if !self.sent[at][connection].is_empty() {
+                            turns.push(Turn::Arrive(at, connection));
+                        }
+                        if closes == Some(connection) {
+                            turns.push(Turn::Close(at, connection));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if restarts && !self.again {
+            turns.push(Turn::Again);
+        }
+        turns
+    }
+
+    fn take(&mut self, turn: Turn, shards: &mut [Shard<u32>; 2]) {
+        let at = match turn {
+            Turn::Open(at, connection) => {
+                // Each node has made every second one.
+                let expected = (connection % 2 == at).then_some(2 - at as u64);
+                self.links[at].open(connection as u64, expected);
+                self.has[at][connection] = Some(true);
+                at
+            }
+            Turn::Arrive(at, connection) => {
+                let piece = self.sent[at][connection].pop_front().unwrap();
+                if piece.is_empty() {
+                    self.close(at, connection);
+                } else {
+                    let links = &mut self.links[at];
+                    links
+                        .received(connection as u64, &piece, &mut shards[at])
+                        .unwrap();
+                }
+                at
+            }
+            Turn::Close(at, connection) => {
+                self.close(at, connection);
+                self.sent[1 - at][connection].push_back(Vec::new());
+                at
+            }
+            Turn::Again => {
+                // What it had sent may still arrive.
+                for connection in 0..self.has[1].len() - 1 {
+                    self.has[1][connection] = Some(false);
+                    self.sent[1][connection].clear();
+                    self.sent[0][connection].push_back(Vec::new());
+                }
+                (self.links[1], self.founding[1]) = begins(1, 22);
+                self.again = true;
+                1
+            }
+        };
+        let news = self.links[at].take_news();
+        learn(&mut self.founding[at], news);
+        self.links[at].ask(&self.founding[at].waits_for(), false);
+        let mut out = Output::new();
+        self.links[at].route(&mut out, &shards[at]);
+        for (connection, mut bytes) in out.sends {
+            let to = &mut self.sent[1 - at][connection as usize];
+            // The handshake may arrive before what follows it.
+            let first = bytes.starts_with(b"SCDBPEER");
+            if first && bytes.len() > HELLO_LEN {
+                let rest = bytes.split_off(HELLO_LEN);
+                to.push_back(bytes);
+                to.push_back(rest);
+            } else {
+                to.push_back(bytes);
+            }
+        }
+    }
+
+    fn close(&mut self, at: usize, connection: usize) {
+        self.links[at].close(connection as u64);
+        self.has[at][connection] = Some(false);
+        self.sent[at][connection].clear();
+    }
+}
+
+/// Goes through every order in which the events of `connections`
+/// connections can reach two nodes, and returns the number of states. In
+/// each in which nothing is on its way, a connection is open on both sides,
+/// and each node has heard the other on it. With `restarts`, a node that was
+/// heard after it lost its disk is not taken for the one before.
+fn every_order(connections: usize, closes: Option<usize>, restarts: bool) -> usize {
+    let mut shards = [1, 2].map(|node| {
+        let mut config = settings(node, 1, 0);
+        config.node.members = MemberTable::from_ids(&FOUNDERS, &[]);
+        config.founded = false;
+        Shard::open(config, None, &[], &silent()).unwrap().0
+    });
+    let mut seen = HashSet::new();
+    let mut left = vec![(Talk::new(connections), Vec::new())];
+    let mut ends = 0;
+    while let Some((talk, way)) = left.pop() {
+        // They do not ask each other for ever.
+        assert!(way.len() < 80, "{way:?}");
+        let turns = talk.turns(closes, restarts);
+        let waits = turns.iter().all(|turn| matches!(turn, Turn::Close(..)));
+        if waits {
+            ends += 1;
+            let open = |connection| talk.has.iter().all(|has| has[connection] == Some(true));
+            assert!((0..connections).any(open), "{way:?}");
+            for founding in &talk.founding {
+                assert_eq!(founding.waits_for(), [3], "{way:?}");
+            }
+            let number = if restarts { 22 } else { 12 };
+            assert_eq!(talk.founding[0].number_of(2), Some(number), "{way:?}");
+        }
+        for turn in turns {
+            let mut next = talk.clone();
+            next.take(turn, &mut shards);
+            let mut way: Vec<Turn> = way.clone();
+            way.push(turn);
+            let before = talk.founding[0].number_of(2);
+            let now = next.founding[0].number_of(2);
+            assert!((before, now) != (Some(22), Some(12)), "{way:?}");
+            if seen.insert(xxh3_64(format!("{next:?}").as_bytes())) {
+                left.push((next, way));
+            }
+        }
+    }
+    assert!(ends > 0);
+    seen.len()
+}
+
+/// As long as one connection between two nodes stays, each hears the other,
+/// in whatever order the two connections that they make to each other at the
+/// same time are opened, used and closed.
+#[test]
+fn a_connection_that_stays_is_heard_in_every_order_of_events() {
+    for closes in [None, Some(0), Some(1)] {
+        let states = every_order(2, closes, false);
+        println!("two connections, {closes:?} may end: {states} states");
+    }
+    for (connections, closes) in [(2, None), (2, Some(0)), (3, None)] {
+        let states = every_order(connections, closes, true);
+        println!("{connections} connections, {closes:?} may end, a lost disk: {states} states");
+    }
+}
+
+/// A question or its answer that is lost, which nothing known does on a
+/// connection that stays, is asked again when the owner says so.
+#[test]
+fn a_question_without_an_answer_is_asked_again() {
+    let [(one, mut founding), (two, _)] = [begins(0, 11), begins(1, 12)];
+    let none = MemberTable::from_ids(&FOUNDERS, &[]);
+    let mut pair = Pair::new([one.says.clone(), two.says.clone()], [none.clone(), none]);
+    pair.connect(5);
+    pair.route();
+    // The handshake arrives, and nothing behind it.
+    for (_, bytes) in pair.sent.iter_mut().flatten() {
+        bytes.truncate(HELLO_LEN);
+    }
+    let [news, _] = pair.talk();
+    learn(&mut founding, news);
+    pair.links[0].ask(&founding.waits_for(), false);
+    let [news, _] = pair.talk();
+    learn(&mut founding, news);
+    assert_eq!(founding.waits_for(), [2, 3]);
+    pair.links[0].ask(&founding.waits_for(), true);
+    let [news, _] = pair.talk();
+    learn(&mut founding, news);
+    assert_eq!(founding.waits_for(), [3]);
 }
 
 #[test]
