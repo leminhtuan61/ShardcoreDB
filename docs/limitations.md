@@ -208,6 +208,9 @@ of the code on `main`, then those of a [replicated cluster](#replication).
     ([Data types](architecture.md#large-collections-chunks-in-the-log)).
   - A field shares such a part with other fields, so a change of a small field next to a
     value of many kilobytes copies that value. So do the members of a set.
+  - One command that adds or changes fields in most parts of a large hash needs room for a second
+    copy of those parts while it runs. Near the memory limit it is refused, or strings are evicted
+    for it, where commands with a few fields each are not.
   - `HGETALL`, `HKEYS`, `HVALS`, `SMEMBERS`, and `HMGET`, `HSET`, `HDEL`, `SADD` and `SREM`
     with many fields or members run in one piece on the thread of the shard, which serves nothing else meanwhile, as in Redis.
   - The memory of a large hash or set that was deleted, replaced or has expired is released in steps

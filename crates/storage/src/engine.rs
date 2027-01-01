@@ -568,6 +568,15 @@ impl Engine {
         self.clean_pending() || (self.expiring > 0 && self.log.has_expired_segment(now_ms))
     }
 
+    /// Whether there is room now for what the last write that was refused
+    /// with [`StoreError::OutOfMemory`] asked for. A write of many items
+    /// asks for all of them at once, and prepares all before it asks: while
+    /// this is `false` it is better not tried again. It can be `false` for a
+    /// write that would just fit.
+    pub fn refused_fits(&self) -> bool {
+        self.log.has_room_for(self.log.wanted())
+    }
+
     /// Starts a snapshot: a consistent image of every key that is live at
     /// `now_ms`, produced a piece at a time while the engine stays in use.
     ///

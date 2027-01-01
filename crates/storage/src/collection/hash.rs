@@ -843,8 +843,63 @@ impl Engine {
         }
     }
 
+    /// Sets the pairs in `work` in a split hash and gives it `chunks` chunks,
+    /// more than it has. All of them are written anew: that is for so many
+    /// pairs that nearly every chunk changes anyway. Nothing has changed if
+    /// it fails.
+    fn rebuild(
+        &mut self,
+        found: Found,
+        id: u32,
+        work: &mut Work,
+        only_new: bool,
+        chunks: usize,
+    ) -> Result<usize, StoreError> {
+        let collection = self.collections.get(id);
+        let (had, field_key) = (collection.len(), collection.field_key);
+        let mut totals = collection.totals;
+        let before = totals.entries;
+        self.sort_pairs(work, chunks, field_key);
+        let mut old = Vec::with_capacity(before);
+        for number in 0..had {
+            let (_, item) = chunk_item(&self.log, &self.collections, id, number);
+            let elements = item.value();
+            old.extend(element::entries(elements, found.kind).map(|entry| {
+                let hash = (self.collections).hash_field(field_key, entry.field(elements));
+                (chunk_of(hash, chunks), &elements[entry.start..entry.end])
+            }));
+        }
+        old.sort_by_key(|&(chunk, _)| chunk);
+
+        let mut images = Images::default();
+        let (mut old, mut next) = (old.into_iter().peekable(), 0);
+        for chunk in 0..chunks {
+            work.image.clear();
+            while let Some((_, entry)) = old.next_if(|&(of, _)| of == chunk) {
+                work.image.extend_from_slice(entry);
+            }
+            while next < work.pairs.len() && work.pairs[next].chunk == chunk {
+                work.put(next, only_new, &self.collections, &mut totals);
+                next += 1;
+            }
+            images.push(&work.image);
+        }
+        drop(old);
+        let items = self.append_chunks(id, &images, 0..chunks, 0)?;
+        self.begin_change(found);
+        for (number, (image, (item, size))) in images.iter().zip(items).enumerate() {
+            if number < had {
+                self.replace_chunk(found, id, number, item, image.len());
+            } else {
+                self.collections.push_chunk(id, item, size);
+            }
+        }
+        self.collections.get_mut(id).totals = totals;
+        Ok(totals.entries - before)
+    }
+
     /// Sets the pairs in `work` in a split hash. Nothing has changed if it
-    /// fails, except that the hash may have more chunks.
+    /// fails.
     pub(super) fn set_in_split(
         &mut self,
         found: Found,
@@ -854,14 +909,14 @@ impl Engine {
         only_new: bool,
     ) -> Result<usize, StoreError> {
         let count = work.pairs.len();
-        let chunks_before = self.collections.get(id).len();
-        let field_key = self.collections.get(id).field_key;
-        if count > PAIRS_PER_CHUNK * self.collections.get(id).len() {
+        let collection = self.collections.get(id);
+        let (chunks, field_key) = (collection.len(), collection.field_key);
+        self.sort_pairs(work, chunks, field_key);
+        if count > PAIRS_PER_CHUNK * chunks {
             // Many pairs for few chunks: they would make each chunk long,
             // and every pair has to look through the chunk it goes to.
             // Those that are there already need no chunks, or writing a whole
             // collection again would leave its chunks half full.
-            self.sort_pairs(work, self.collections.get(id).len(), field_key);
             let mut upper = self.collections.get(id).totals;
             for pair in &work.pairs {
                 let (_, item) = chunk_item(&self.log, &self.collections, id, pair.chunk);
@@ -875,18 +930,14 @@ impl Engine {
                 }
                 upper += more;
             }
-            loop {
-                let chunks = self.collections.get(id).len();
-                if count <= PAIRS_PER_CHUNK * chunks
-                    || self.collections.limits.shape(&upper, chunks) != Shape::Crowded
-                {
-                    break;
-                }
-                self.begin_change(found);
-                self.divide(found, id)?;
+            let suits = self.collections.limits.chunks_for(&upper);
+            let suits = suits.min(count.div_ceil(PAIRS_PER_CHUNK));
+            if suits > chunks {
+                let added = self.rebuild(found, id, work, only_new, suits)?;
+                self.settle(found, id, key, count);
+                return Ok(added);
             }
         }
-        self.sort_pairs(work, self.collections.get(id).len(), field_key);
         if count == 1
             && let Some(added) = self.patch(found, Some((id, work.pairs[0].chunk)), work, only_new)
         {
@@ -930,8 +981,7 @@ impl Engine {
                     append_to.push(chunk);
                 }
             }
-            let nothing_to_write = overwrite.is_empty() && append_to.is_empty();
-            if nothing_to_write && self.collections.get(id).len() == chunks_before {
+            if overwrite.is_empty() && append_to.is_empty() {
                 return Ok(0);
             }
             let items = self.append_chunks(id, &appended, append_to.iter().copied(), 0)?;
@@ -1000,19 +1050,31 @@ impl Engine {
     ) -> usize {
         let Work { arena, image, .. } = work;
         let item = Item::parse(self.log.bytes(found.item));
-        image.extend_from_slice(element::used(item.value()));
+        let elements = element::used(item.value());
         let mut removed = 0;
         for field in fields {
             arena.clear();
             element::encode(arena, field);
-            if let Some(entry) = element::find(image, arena, found.kind) {
+            // The elements are copied for the first field that is there: they
+            // can be a single one of hundreds of megabytes.
+            let now = if removed == 0 { elements } else { &image[..] };
+            let Some(entry) = element::find(now, arena, found.kind) else {
+                continue;
+            };
+            if removed == 0 {
+                image.extend_from_slice(&elements[..entry.start]);
+                image.extend_from_slice(&elements[entry.end..]);
+            } else {
                 image.drain(entry.start..entry.end);
-                removed += 1;
             }
+            removed += 1;
+        }
+        if removed == 0 {
+            return 0;
         }
         if image.is_empty() {
             self.remove(found.pos, found.item);
-        } else if removed > 0 {
+        } else {
             self.write_packed(found, key, image)
                 .expect("removing fields needs no memory");
         }

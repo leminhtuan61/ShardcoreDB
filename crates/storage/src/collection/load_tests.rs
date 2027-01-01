@@ -37,7 +37,7 @@ fn write<T>(
             }
             let step = engine.log.segment_size() / 4;
             made |= engine.clean(step, 0).made_room();
-            if made {
+            if made && engine.refused_fits() {
                 break;
             }
         }
@@ -332,4 +332,94 @@ fn what_a_file_says_about_a_small_collection_is_checked() {
     snapshot::encode_packed(&mut empty, Kind::Set, b"k", b"", None);
     let error = Some(Err(RecordError::BadElements));
     assert_eq!(snapshot::entries(&empty).next(), error);
+}
+
+/// A write that is refused leaves everything as it was, also one of so many
+/// fields that the hash would get more chunks for them.
+#[test]
+fn a_refused_write_takes_no_memory() {
+    let tiny = Config {
+        max_segments: 12,
+        ..TINY
+    };
+    for kind in KINDS {
+        let mut engine = engine(tiny, SMALL);
+        for i in 0..40 {
+            assert!(add(&mut engine, kind, b"h", i));
+        }
+        while engine.clean(usize::MAX, 0).pending {}
+        let id = engine.split_hash_id(b"h", 0).unwrap();
+        let held = |engine: &Engine| {
+            let collection = engine.collections.get(id);
+            (
+                collection.len(),
+                collection.stored,
+                engine.log_stats().live_bytes,
+                engine.memory_usage().collections,
+            )
+        };
+        let before = held(&engine);
+        let fields: Vec<String> = (0..8_000).map(|i| format!("more{i}")).collect();
+        let pairs: Vec<(&[u8], &[u8])> = (fields.iter())
+            .map(|field| (field.as_bytes(), &b"v"[..]))
+            .collect();
+        let names: Vec<&[u8]> = fields.iter().map(|field| field.as_bytes()).collect();
+        let (stored, _) = write(&mut engine, |engine| match kind {
+            Kind::Hash => engine.hash_set(b"h", &pairs, false, 0),
+            Kind::Set => engine.set_add(b"h", &names, 0),
+        });
+        assert!(!stored);
+        assert_eq!(held(&engine), before, "{kind:?}");
+        engine.check_invariants();
+    }
+}
+
+/// A large write where a large hash has just been deleted waits until there
+/// is room for all of it, instead of being prepared for every segment.
+#[test]
+fn a_large_write_is_not_tried_for_every_segment() {
+    let tiny = Config {
+        max_segments: if cfg!(miri) { 12 } else { 200 },
+        ..TINY
+    };
+    let mut engine = engine(tiny, SMALL);
+    let count = tiny.max_segments * TINY.segment_size * 6 / 10 / 22;
+    let fields: Vec<String> = (0..count).map(|i| format!("{i:08}a")).collect();
+    let pairs: Vec<(&[u8], &[u8])> = (fields.iter())
+        .map(|field| (field.as_bytes(), &b"0123456"[..]))
+        .collect();
+    let set = |engine: &mut Engine| {
+        let result = write(engine, |engine| engine.hash_set(b"h", &pairs, false, 0));
+        engine.check_invariants();
+        result
+    };
+    assert_eq!(set(&mut engine), (true, 1));
+    assert!(engine.del(b"h", 0));
+    let (stored, tries) = set(&mut engine);
+    assert!(
+        stored && (2..=3).contains(&tries),
+        "{stored}, {tries} tries"
+    );
+}
+
+/// Looking for fields that are not there copies nothing, however large the
+/// value is that they are looked for next to.
+#[test]
+fn removing_what_is_not_there_copies_nothing() {
+    for kind in KINDS {
+        let mut engine = Engine::new();
+        let large = vec![b'x'; 50_000];
+        match kind {
+            Kind::Hash => engine.hash_set(b"h", &[(b"f", &large)], false, 0),
+            Kind::Set => engine.set_add(b"h", &[&large], 0),
+        }
+        .unwrap();
+        engine.work = Work::default();
+        let missing: [&[u8]; 3] = [b"a", b"b", b"17"];
+        assert_eq!(engine.remove_entries(b"h", kind, &missing, 0), Ok(0));
+        assert!(engine.work.memory_bytes() < 1_000);
+        let some: [&[u8]; 3] = [b"a", if kind == Kind::Hash { b"f" } else { &large }, b"b"];
+        assert_eq!(engine.remove_entries(b"h", kind, &some, 0), Ok(1));
+        assert_eq!(engine.len(), 0);
+    }
 }

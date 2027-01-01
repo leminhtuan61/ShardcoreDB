@@ -1934,7 +1934,10 @@ one chunk) is refused like one that finds no memory.
 works out what it will append (the new packed item, or every chunk it changes, once each) and
 asks the log for the room for all of it before it writes the first. What is there already
 counts as such: an `SADD` of members the set has changes nothing, and makes no room for them.
-If the room is not there it has changed nothing, and the answer is `-OOM`. The division of
+If the room is not there it has changed nothing, and the answer is `-OOM`; a shard that has
+garbage to clean first makes room for all of it, and tries again then. So many fields that the
+chunks there are would get long (more than eight new ones for each) are written together with
+the chunks they need, the whole collection anew. Otherwise the division of
 chunks comes after the fields are stored; one that finds no room is left for a later change.
 
 **Memory.** Chunks are items of the log, so they are under `--max-memory` like strings and
