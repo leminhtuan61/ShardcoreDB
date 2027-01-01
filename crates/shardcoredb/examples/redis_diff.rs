@@ -19,8 +19,11 @@
 //! and `EXPIRE` families, `TTL`, `PTTL`, `PERSIST` and `DBSIZE`, valid and
 //! invalid, over a few dozen keys, so that commands collide on the same keys all the
 //! time. Every fourth key has the hash tag `{t}`, so those keys are on one
-//! shard of ShardcoreDB; `MSETNX`, which ShardcoreDB executes only on keys
-//! of one shard, is sent with those keys, or with one key. Commands are sent in pipelined batches of random size over several
+//! shard of ShardcoreDB. `MSETNX` is sent with those keys, with one key, or
+//! with any keys, which are then on several shards; a replicated node
+//! (`--replicated-node`) and a server started with `--multi-key split`
+//! (`--multi-key split` here too) refuse `MSETNX` on keys of several shards
+//! and are only sent the first two. Commands are sent in pipelined batches of random size over several
 //! connections, used one at a time: each batch is answered in full by both
 //! servers before the next one is sent, so both see the same sequence.
 //!
@@ -108,6 +111,10 @@ Options:
       --redis-version <V>       Fail unless the Redis server reports this version
       --replicated-node         ShardcoreDB is a replicated node: its DBSIZE may count a key
                                 that has run out until a write names the key
+      --multi-key <atomic|split>
+                                What ShardcoreDB was started with: with split, as on a
+                                replicated node, MSETNX is not sent on keys of several
+                                shards [default: atomic]
 ";
 
 /// How far a server's idea of the time may lag behind the harness clock, in
@@ -154,6 +161,8 @@ struct Options {
     connections: usize,
     redis_version: Option<String>,
     replicated_node: bool,
+    /// ShardcoreDB runs with `--multi-key split`.
+    split: bool,
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -176,6 +185,7 @@ fn parse_args() -> Result<Options, String> {
         connections: 4,
         redis_version: None,
         replicated_node: false,
+        split: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(option) = args.next() {
@@ -189,6 +199,13 @@ fn parse_args() -> Result<Options, String> {
             "--connections" => options.connections = value(&option, args.next())?,
             "--redis-version" => options.redis_version = Some(value(&option, args.next())?),
             "--replicated-node" => options.replicated_node = true,
+            "--multi-key" => {
+                options.split = match args.next().as_deref() {
+                    Some("atomic") => false,
+                    Some("split") => true,
+                    _ => return Err("--multi-key takes atomic or split".to_owned()),
+                }
+            }
             "-h" | "--help" => return Err("help requested".to_owned()),
             other => return Err(format!("unknown option '{other}'")),
         }
@@ -330,6 +347,8 @@ struct Generator {
     keys: Vec<Vec<u8>>,
     /// The time the run started, for absolute expiry times.
     start_ms: i64,
+    /// `MSETNX` is also sent with keys of several shards.
+    msetnx_across_shards: bool,
 }
 
 /// A time argument of a command and what it means.
@@ -351,6 +370,7 @@ impl Generator {
                 })
                 .collect(),
             start_ms,
+            msetnx_across_shards: false,
         }
     }
 
@@ -620,7 +640,11 @@ impl Generator {
                 self.mset("MSET", keys, Kind::Mset)
             }
             975..985 => {
-                let keys = self.keys_of_one_shard(3);
+                let keys = if self.msetnx_across_shards && self.rng.one_in(2) {
+                    self.several_keys(4)
+                } else {
+                    self.keys_of_one_shard(3)
+                };
                 self.mset("MSETNX", keys, Kind::Msetnx)
             }
             _ => self.malformed(),
@@ -1581,6 +1605,7 @@ fn run(options: &Options) -> io::Result<bool> {
 
     let started = Instant::now();
     let mut generator = Generator::new(options.seed, options.keys, now_ms());
+    generator.msetnx_across_shards = !options.replicated_node && !options.split;
     // Both servers start without the keys of the test.
     let all_keys: Vec<usize> = (0..options.keys).collect();
     let clear = generator.simple("DEL", all_keys.clone(), Kind::Del);

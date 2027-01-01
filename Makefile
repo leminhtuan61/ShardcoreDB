@@ -14,13 +14,17 @@ bench-test:
 	python3 -m unittest discover -s bench/tests
 
 # The server is checked twice: as it is built by default, and with the
-# `replication` feature, which brings in the replication crate. With the
+# `replication` feature, which brings in the replication crate. As built by
+# default, the suites that start the server run once more against a server
+# that splits commands on keys of several shards (`--multi-key split`). With the
 # feature, the suites that start the server run once more against a single
 # replicated node (on Linux; elsewhere they hold no tests).
 check:
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
+	SHARDCOREDB_TEST_MULTI_KEY=split cargo test -p shardcoredb \
+		--test server --test multicore --test backpressure --test hotkeys
 	cargo clippy -p shardcoredb --all-targets --features replication -- -D warnings
 	cargo test -p shardcoredb --features replication
 	SHARDCOREDB_TEST_REPLICATED=1 cargo test -p shardcoredb --features replication \

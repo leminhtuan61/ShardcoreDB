@@ -616,6 +616,8 @@ impl<S: ServerStore> Dispatcher<S> {
         );
         assert!(self.shards < LOCAL as usize, "too many threads");
         self.set_hot_keys(None);
+        // Commands are not ordered across replicated shards.
+        self.set_multi_key(super::MultiKey::Split);
         self.replicated = Some(Box::new(Replicated {
             replica,
             parked: Parked::default(),
@@ -1222,6 +1224,14 @@ impl<S: ServerStore> Dispatcher<S> {
                 OpKind::HotSet | OpKind::HotDrop => {
                     debug_assert!(false, "a replicated shard is sent no hot-key copy");
                     self.outgoing[from].push_ack(op.ticket.slot);
+                }
+                // Commands are ordered across shards only on a server
+                // without replication, whose threads alone send these.
+                OpKind::Ordered(step) => {
+                    panic!(
+                        "a replicated shard was sent a message of an ordered command \
+                         ({step:?}) by thread {from}"
+                    );
                 }
                 // The thread that sent it has read these very bytes as a
                 // change of the members.

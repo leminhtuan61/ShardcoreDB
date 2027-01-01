@@ -198,6 +198,8 @@ pub struct ServerState {
     /// Connections closed because their replies exceeded the hard limit of
     /// the output buffer, since the server started.
     overflow_closed: AtomicU64,
+    /// What the server does with commands on keys of several shards.
+    multi_key: crate::dispatch::MultiKey,
     /// How the threads' io_uring instances run their completion work; set
     /// by the threads when they create their rings.
     task_run: OnceLock<&'static str>,
@@ -251,6 +253,7 @@ impl ServerState {
             clients: AtomicU64::new(0),
             paused_clients: AtomicU64::new(0),
             overflow_closed: AtomicU64::new(0),
+            multi_key: crate::dispatch::MultiKey::DEFAULT,
             task_run: OnceLock::new(),
             shard_snapshots: None,
         }
@@ -334,6 +337,19 @@ impl ServerState {
     pub fn with_max_memory_policy(mut self, policy: EvictionPolicy) -> Self {
         self.policy = policy;
         self
+    }
+
+    /// Sets what the server does with commands on keys of several shards
+    /// (`--multi-key`); without this it is
+    /// [`MultiKey::DEFAULT`](crate::dispatch::MultiKey::DEFAULT).
+    pub fn with_multi_key(mut self, multi_key: crate::dispatch::MultiKey) -> Self {
+        self.multi_key = multi_key;
+        self
+    }
+
+    /// What the server does with commands on keys of several shards.
+    pub fn multi_key(&self) -> crate::dispatch::MultiKey {
+        self.multi_key
     }
 
     /// Records how the io_uring instances run their completion work, for
@@ -441,7 +457,8 @@ impl ServerState {
              tcp_port:{}\r\n\
              uptime_in_seconds:{uptime_s}\r\n\
              uptime_in_days:{}\r\n\
-             shards:{shards}\r\n",
+             shards:{shards}\r\n\
+             multi_key:{}\r\n",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -449,6 +466,7 @@ impl ServerState {
             std::process::id(),
             self.port,
             uptime_s / 86_400,
+            self.multi_key.name(),
         );
         if let Some(task_run) = self.task_run.get() {
             let _ = write!(out, "io_uring_task_run:{task_run}\r\n");
@@ -797,6 +815,7 @@ mod tests {
             "redis_mode:standalone",
             "tcp_port:6379",
             "shards:2",
+            "multi_key:atomic",
             "# Clients",
             "connected_clients:2",
             "clients_paused_for_output:1",

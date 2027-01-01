@@ -10,12 +10,6 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   Cluster (slots, `-MOVED`, keys spread over nodes).
 - Replication in the default build. It exists behind the cargo feature `replication`, to
   be tested and measured, with limits of its own ([below](#replication)).
-- Atomic multi-key operations across shards: `MGET`, `MSET`, multi-key `DEL` and multi-key
-  `EXISTS` are split by shard and are **not atomic across shards**, only within each shard.
-  Another client can see some keys of a `DEL` gone and others still present, and an `MGET`
-  can return values from different moments. Keys that share a
-  [hash tag](commands.md#hash-tags) are on one shard, and a command on them is atomic.
-- `MSETNX` with keys on more than one shard (it is refused with a `CROSSSLOT` error).
 - Data types other than strings.
 - RESP3.
 - Durability beyond point-in-time snapshots, without `--peers` (no append-only file; the
@@ -24,6 +18,57 @@ of the code on `main`, then those of a [replicated cluster](#replication).
 
 ## Current limitations of the code on `main`
 
+- **Commands on keys of several shards** (`MGET`, `MSET`, `DEL`, `EXISTS`, `MSETNX`) are
+  atomic with `--multi-key atomic`, the default, and what that does not cover is this:
+  - A snapshot is exact per shard and the shards start it at different moments, so it can
+    hold some pairs of an `MSET` that had not been answered when `BGSAVE` arrived and not
+    the others. One that had been answered, or that the same connection sent first, is in
+    it whole.
+  - `DBSIZE` and `INFO` ask every shard at its own moment. They count every command that
+    has been answered, but can count half of one that has not.
+  - A time limit that runs out while such a command is under way is judged by one time on
+    all shards, but a shard whose clock is ahead of that time may have dropped the key
+    already and then counts it as missing. The difference is the time the command takes to
+    reach the shard and get its turn there. The other way round, an `MGET` that has to wait
+    on one shard can return a value of another shard whose time limit has run out since the
+    `MGET` was sent, although a `GET` in between has already found that key gone.
+  - With `--max-memory`, a write across shards is refused with `-OOM` when one of its
+    shards has less than about 2 MiB left, although a write on one shard still fits:
+    whether there is room has to be certain before any shard stores anything.
+  - With a [policy that evicts](configuration.md#eviction) that is so as well: no key is
+    evicted to make the room for a write across shards. A shard that has become full once
+    stays near its limit with such a policy, so writes across shards are refused with
+    `-OOM` from then on, while writes on one shard evict other keys and go on working.
+    `--multi-key split` evicts for both.
+  - With such a policy a key that a command across shards has reserved is not protected
+    either: it can be evicted for another write before the command has run, and the
+    command then finds it missing.
+  - A `GET` of a [hot key](configuration.md#hot-keys) answered from a thread's copy has
+    the window described below, as before: the owner takes the copies back before it
+    accepts a multi-key write, which closes the window for those writes only.
+  - They are slower than with `--multi-key split`: a third message per thread, and keys
+    held in between ([what it costs](architecture.md#atomic-across-shards)).
+  - **Commands that write the same few keys run one at a time**, however many clients send
+    them, and each takes two trips between threads during which the others wait. On 4
+    threads 64 clients that all `MSET` the same 8 keys got 1,500 to 1,600 commands per
+    second, where `split` did 7,600 without a pipeline and 106,000 with 16 commands in
+    one. That was on a busy machine (8 cores, load 27, no CPU limit), where a thread that
+    is woken waits for a core; a quiet machine has not been measured. Commands on
+    different keys, and commands that only read, do not wait for each other.
+  - **A thread that is held up also holds up writers on other threads.** While one thread
+    is busy with a long command, or waits for the disk during a snapshot, the commands
+    across shards that need it stay undecided and keep their keys on the other threads:
+    writes of these keys wait, and reads of those the command writes. With `split` only
+    commands that need the busy thread wait.
+  - The keys and values of such a command count towards `--output-buffer-limit` until it is
+    answered, so a pipeline of large `MSET`s is paused earlier than with `split` (16
+    commands of 16 values of 4096 bytes, not 85, with the default).
+- **With `--multi-key split`** these commands are split by shard and are **not atomic
+  across shards**, only within each shard: another client can see some keys of a `DEL`
+  gone and others still present, and an `MGET` can return values from different moments.
+  `MSETNX` with keys on more than one shard is refused with a `CROSSSLOT` error. Keys that
+  share a [hash tag](commands.md#hash-tags) are on one shard, and a command on them is
+  atomic with either value.
 - Replies on one connection are always in request order, and the commands one connection
   sends for one key take effect in the order it sent them. There is no ordering between
   shards.
@@ -92,15 +137,25 @@ of the code on `main`, then those of a [replicated cluster](#replication).
     ([Architecture](architecture.md#eviction)). In some of them it is behind an exact LRU:
     with many writes that change the size of a value, with some moving hot sets, and with a
     share of less than 16 MiB per thread.
-  - A write that finds no room waits while up to two 1 MiB segments are walked, of which
-    what is in use is copied. With `volatile-clock` it can be more: if few keys have a time
-    to live, a write walks as many segments as it takes until those keys add up to a segment,
-    the whole shard in the worst case.
+  - A write that finds no room waits until there is some, and its thread serves nobody else
+    meanwhile. For a small value that is a few milliseconds. For a large one it is the time
+    to evict as many bytes of other keys, about a quarter of a microsecond per key and more
+    with long keys and values. On a laptop that was busy with other work, a `SET` of 16 MiB
+    into a full shard of 1 GiB took 0.33 s where the others had values of 8 bytes, 0.06 s with
+    64 bytes and 0.01 s with 1,000 bytes; one of 128 MiB took 1.8 s, 0.4 s and 0.14 s, and one
+    of 512 MiB 7 s, 2.1 s and 0.8 s. With `volatile-clock` the keys without a time to live in
+    between are copied as well: with one key in five that has one, 16 MiB took 0.8 s, 0.4 s
+    and 0.07 s, and 60 MiB took 2.2 s with values of 8 bytes. A value for which more than
+    256 MiB beyond its own size would have to be looked at is refused.
+  - With `volatile-clock` a full shard also refuses writes if less than 2 MiB of keys with a
+    time to live are left in it and they are spread thinly, less than 4096 bytes in each
+    1 MiB segment.
+  - A large value needs 3 MiB of a shard's share next to it, so with a share of 64 MiB the
+    largest is 61 MiB. Without a policy it is 62 MiB.
   - Keys are evicted a segment at a time and ahead of need, so `evicted_keys` grows in steps,
     and a full shard has up to a segment free.
-  - A value over 4096 bytes is stored on its own, and replacing it needs room for the old one
-    and the new one. A value of more than about half a shard's share can therefore be stored
-    but not replaced.
+  - A `SET` with `KEEPTTL` or `XX` of a value over 4096 bytes needs room for the old value and
+    the new one. Without these options the old value may be evicted for the new one.
   - With `--peers` nothing is evicted, and a policy that evicts is refused at startup.
 - On a node started with `--peers` the memory
   limit refuses a write before it is logged, by an estimate that errs on the side of
@@ -153,7 +208,9 @@ account, with what was run, is in
 - **A write can stay without an answer.** A leader that loses the majority while a write
   waits in its log does not answer it and closes the connection, about two election
   timeouts later at most. Such a write may still take effect later.
-- **Commands with keys on several shards are not atomic**, as without `--peers`, and after
+- **Commands with keys on several shards are not atomic** (`--multi-key` is `split`, and
+  `atomic` is refused), `MSETNX` on keys of several shards is refused with a `CROSSSLOT`
+  error, and after
   a change of leader in the middle of one the reply can be an error although some shards
   have done their part.
 - **Hot keys are off**, and `--hot-keys on` is refused.

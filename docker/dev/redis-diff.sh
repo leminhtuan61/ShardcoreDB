@@ -5,6 +5,7 @@
 #   docker/dev/redis-diff.sh                               # 100000 commands, random seed
 #   COMMANDS=10000000 SEED=1 docker/dev/redis-diff.sh
 #   REPLICATED=1 docker/dev/redis-diff.sh                  # a single replicated node
+#   MULTI_KEY=split docker/dev/redis-diff.sh               # multi-key commands split by shard
 #
 # Redis runs in a container of its own, from the image named below. On Linux
 # the server and the test program are built and run on the host; elsewhere
@@ -21,6 +22,8 @@
 #   REPLICATED   1: ShardcoreDB runs as a single replicated node, built with
 #                the feature `replication`, with its data in a directory that
 #                is removed afterwards [default: 0]
+#   MULTI_KEY    atomic or split: the server's --multi-key, which the test
+#                program is told too [default: the server's own default]
 #   REDIS_IMAGE  the Redis to compare with [default: the pinned one below]
 set -euo pipefail
 
@@ -39,14 +42,14 @@ if [[ "${1:-}" != "--inner" ]]; then
   trap cleanup EXIT
   redis=(redis-server --save "" --appendonly no)
   export COMMANDS="$commands" THREADS="$threads" REDIS_VERSION="${redis_image##*:}"
-  export SERVER_ARGS="${SERVER_ARGS:-}" REPLICATED="${REPLICATED:-0}"
+  export SERVER_ARGS="${SERVER_ARGS:-}" REPLICATED="${REPLICATED:-0}" MULTI_KEY="${MULTI_KEY:-}"
   if [[ "$(uname -s)" == Linux ]]; then
     docker run --detach --name "$container" --publish 127.0.0.1::6379 "$redis_image" "${redis[@]}" >/dev/null
     port="$(docker port "$container" 6379/tcp | head -n 1 | sed 's/.*://')"
     REDIS_ADDR="127.0.0.1:$port" "$here/redis-diff.sh" --inner
   else
     docker run --detach --name "$container" "$redis_image" "${redis[@]}" >/dev/null
-    DOCKER_ARGS="${DOCKER_ARGS:-} --network container:$container --env COMMANDS --env THREADS --env REDIS_VERSION --env SERVER_ARGS --env REPLICATED --env SEED=${SEED:-}" \
+    DOCKER_ARGS="${DOCKER_ARGS:-} --network container:$container --env COMMANDS --env THREADS --env REDIS_VERSION --env SERVER_ARGS --env REPLICATED --env MULTI_KEY --env SEED=${SEED:-}" \
       "$here/run.sh" docker/dev/redis-diff.sh --inner
   fi
   exit
@@ -64,6 +67,7 @@ target_dir="$(cargo metadata --format-version 1 --no-deps | sed -E 's/.*"target_
 log="$(mktemp)"
 data_dir=""
 read -r -a server_args <<<"${SERVER_ARGS:-}"
+[[ -n "${MULTI_KEY:-}" ]] && server_args+=(--multi-key "$MULTI_KEY")
 if [[ "${REPLICATED:-0}" == 1 ]]; then
   data_dir="$(mktemp -d)"
   # The peer port is never listened on: the node is alone.
@@ -91,6 +95,7 @@ args=(--redis "$redis_addr" --shardcoredb "$shardcoredb_addr" --commands "$comma
 [[ -n "${SEED:-}" ]] && args+=(--seed "$SEED")
 [[ -n "${REDIS_VERSION:-}" ]] && args+=(--redis-version "$REDIS_VERSION")
 [[ "${REPLICATED:-0}" == 1 ]] && args+=(--replicated-node)
+[[ -n "${MULTI_KEY:-}" ]] && args+=(--multi-key "$MULTI_KEY")
 "$target_dir/release/examples/redis_diff" "${args[@]}"
 
 kill -0 "$server_pid" 2>/dev/null || { echo "the server died during the test" >&2; exit 1; }

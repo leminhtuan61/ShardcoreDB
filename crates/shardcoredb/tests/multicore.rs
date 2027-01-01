@@ -641,17 +641,34 @@ fn mset_msetnx_and_hash_tags_cover_every_shard() {
             assert_eq!(value.as_deref(), Some(*key));
         }
 
-        // MSETNX needs its keys on one shard.
-        let reply = request(&[b"MSETNX", &keys[0][0], b"x", &keys[1][0], b"y"]);
-        c.write_all(&reply).unwrap();
-        let mut error = [0; 11];
-        c.read_exact(&mut error).unwrap();
-        assert_eq!(&error, b"-CROSSSLOT ");
-        let mut rest = Vec::new();
-        let mut byte = [0];
-        while !rest.ends_with(b"\r\n") {
-            c.read_exact(&mut byte).unwrap();
-            rest.push(byte[0]);
+        // MSETNX stores nothing if one of its keys exists, on whatever
+        // shards they are; a server that splits multi-key commands needs
+        // its keys on one shard.
+        let splits = common::process::splits_multi_key();
+        let mode = if splits {
+            "split"
+        } else {
+            shardcoredb::dispatch::MultiKey::DEFAULT.name()
+        };
+        assert_eq!(info(&mut c, "server", "multi_key"), mode);
+        if splits {
+            let reply = request(&[b"MSETNX", &keys[0][0], b"x", &keys[1][0], b"y"]);
+            c.write_all(&reply).unwrap();
+            let mut error = [0; 11];
+            c.read_exact(&mut error).unwrap();
+            assert_eq!(&error, b"-CROSSSLOT ");
+            let mut rest = Vec::new();
+            let mut byte = [0];
+            while !rest.ends_with(b"\r\n") {
+                c.read_exact(&mut byte).unwrap();
+                rest.push(byte[0]);
+            }
+        } else {
+            roundtrip(
+                &mut c,
+                &[b"MSETNX", &keys[0][0], b"x", &keys[1][0], b"y"],
+                b":0\r\n",
+            );
         }
         roundtrip(
             &mut c,

@@ -45,6 +45,7 @@ docker/dev/redis-diff.sh                             # 100000 commands, random s
 COMMANDS=10000000 SEED=1 docker/dev/redis-diff.sh    # a long run with a chosen seed
 SERVER_ARGS="--output-buffer-limit 64" docker/dev/redis-diff.sh   # more server options
 REPLICATED=1 docker/dev/redis-diff.sh                # ShardcoreDB as a single replicated node
+MULTI_KEY=split docker/dev/redis-diff.sh             # ShardcoreDB with --multi-key split
 ```
 
 It needs Docker. Redis runs in a container of its own, from the image pinned at the top of
@@ -57,10 +58,11 @@ The test program is
 
 - The stream follows from the seed alone, and the program prints the seed it used. It covers
   `GET`, `MGET`, `SET` with all its options, `SETEX`, `PSETEX`, `MSET`, `MSETNX` (on keys
-  that share a hash tag, or one key), `DEL`, `EXISTS`, `INCR`,
-  `INCRBY`, `DECR`, `DECRBY`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL`,
-  `PERSIST` and `DBSIZE`, well-formed and malformed, on 32 keys, so that commands hit the
-  same keys all the time.
+  that share a hash tag, on one key, or on any keys, which a replicated node and a server
+  with `--multi-key split` are not sent), `DEL`, `EXISTS`, `INCR`, `INCRBY`, `DECR`,
+  `DECRBY`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL`, `PERSIST` and
+  `DBSIZE`, well-formed and malformed, on 32 keys, so that commands hit the same keys all
+  the time.
 - Commands go out in pipelines of random length over several connections, one pipeline at a
   time, so both servers execute the same sequence. ShardcoreDB runs with 4 threads: most
   commands cross to another thread and multi-key commands are gathered from several.

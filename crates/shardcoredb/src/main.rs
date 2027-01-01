@@ -56,6 +56,14 @@ Options:
                                  every thread, which then answers reads of them itself;
                                  a write to such a key is answered once every copy has
                                  it [default: on; off with --peers]
+      --multi-key <atomic|split> What happens to MGET, MSET, DEL, EXISTS and MSETNX on
+                                 keys of more than one thread. atomic: other clients
+                                 see such a command whole or not at all, at the price
+                                 of a third message between threads. split: every
+                                 thread does its part at its own time, and MSETNX on
+                                 such keys is refused with CROSSSLOT
+                                 [default: atomic; split with --peers, which refuses
+                                 atomic]
       --exact-queue-size         Fail to start, instead of running with smaller io_uring
                                  queues, if the kernel cannot allocate the preferred
                                  size; use it when measuring performance
@@ -235,6 +243,13 @@ fn parse_args(
                     None => return Err("--hot-keys needs a value".to_owned()),
                 });
             }
+            "--multi-key" => {
+                config.multi_key = Some(match args.next() {
+                    Some(given) => shardcoredb::dispatch::MultiKey::parse(&given)
+                        .ok_or_else(|| format!("invalid value '{given}' for --multi-key"))?,
+                    None => return Err("--multi-key needs a value".to_owned()),
+                });
+            }
             "--snapshot-dir" => {
                 config.snapshot_dir = Some(value::<std::path::PathBuf>(&option, args.next())?);
             }
@@ -254,6 +269,14 @@ fn parse_args(
         }
     }
     config.replication = replication.finish(config.snapshot_dir.is_some(), hot_keys)?;
+    if config.replication.is_some()
+        && config.multi_key == Some(shardcoredb::dispatch::MultiKey::Atomic)
+    {
+        return Err(format!(
+            "--multi-key atomic cannot be used with --peers: {}",
+            shardcoredb::server::NO_ATOMIC_MULTI_KEY
+        ));
+    }
     // On unless the command line says otherwise or the server replicates.
     config.hot_keys = hot_keys.unwrap_or(config.hot_keys && config.replication.is_none());
     config.addr = SocketAddr::new(ip, port);

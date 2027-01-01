@@ -614,6 +614,27 @@ fn the_same_log_gives_the_same_contents_whatever_the_sweep_and_the_cleaner_do() 
 /// by the time of the log; and a shard that gets no writes has its time
 /// moved by the leader once it is a second behind, as long as it holds a
 /// key with a deadline.
+/// Nobody has told these dispatchers what to do with commands on keys of
+/// several shards, and by default they would order them, which the shard of
+/// a replication group cannot: `replicate` has them split, also for a
+/// caller that uses `dispatch`.
+#[test]
+fn a_replicated_dispatcher_does_not_order_commands_across_shards() {
+    let mut node = Node::start(2, 0);
+    let (a, b) = (&keys_of("k", 0, 2, 1)[0], &keys_of("k", 1, 2, 1)[0]);
+    let mut raw = Vec::new();
+    encode::command(&mut raw, [&b"MSETNX"[..], a, b"1", b, b"1"]);
+    let Parsed::Request(request) = node.parser.parse(&raw).unwrap() else {
+        panic!("incomplete request");
+    };
+    let dispatcher = &mut node.threads[0].dispatcher;
+    dispatcher.dispatch(0, &mut node.replies, request, &raw);
+    assert!(dispatcher.ordered_idle());
+    node.settle();
+    let refused = node.replies();
+    assert!(refused.starts_with("-CROSSSLOT "), "{refused:?}");
+}
+
 #[test]
 fn keys_expire_by_the_time_of_the_log_and_an_idle_shard_still_loses_them() {
     let mut node = Node::start(1, 0);
