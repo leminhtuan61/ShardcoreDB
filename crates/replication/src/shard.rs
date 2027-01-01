@@ -3535,6 +3535,9 @@ pub struct Link {
     nonce: u64,
     /// The other side has answered it.
     answered: bool,
+    /// The place of the question that the last answer was handed on with
+    /// ([`LinkNews::Says`]); 0 before the first one.
+    heard: u64,
     /// The number the other side has given it; 0 until it has.
     their_nonce: u64,
     /// The mark the other node has said, once it has said anything of the
@@ -3567,6 +3570,7 @@ impl Link {
             order: 0,
             nonce: 0,
             answered: false,
+            heard: 0,
             their_nonce: 0,
             their_mark: None,
             their_stage: None,
@@ -3887,9 +3891,15 @@ impl Links {
     fn forget(&mut self, at: usize) {
         let (_, link) = self.links.remove(at);
         if let Some(theirs) = link.theirs {
+            // What was heard on it goes with it, also if it was asked
+            // again since.
             self.news.push(LinkNews::Lost {
                 from: theirs.node,
-                order: link.order,
+                order: if link.heard == 0 {
+                    link.order
+                } else {
+                    link.heard
+                },
             });
         }
     }
@@ -3917,6 +3927,7 @@ impl Links {
         if kind == FrameKind::Founding {
             if let Some(says) = link.hear(payload)? {
                 let order = link.order;
+                link.heard = order;
                 news.push(LinkNews::Says { from, order, says });
             }
             return Ok(false);

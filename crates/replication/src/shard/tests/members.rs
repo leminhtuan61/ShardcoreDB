@@ -1878,6 +1878,23 @@ fn a_question_without_an_answer_is_asked_again() {
     assert_eq!(founding.waits_for(), [3]);
 }
 
+/// An answer that is taken only after its connection was asked again goes
+/// with that connection all the same.
+#[test]
+fn an_answer_taken_after_asking_again_goes_with_its_connection() {
+    let [(one, mut founding), (two, _)] = [begins(0, 11), begins(1, 12)];
+    let none = MemberTable::from_ids(&FOUNDERS, &[]);
+    let mut pair = Pair::new([one.says.clone(), two.says.clone()], [none.clone(), none]);
+    pair.connect(5);
+    let [news, _] = pair.talk();
+    pair.links[0].ask(&founding.waits_for(), true);
+    learn(&mut founding, news);
+    assert_eq!(founding.waits_for(), [3]);
+    pair.links[0].close(5);
+    learn(&mut founding, pair.links[0].take_news());
+    assert_eq!(founding.waits_for(), [2, 3], "node 2 is gone");
+}
+
 #[test]
 fn a_node_without_a_mark_learns_from_the_members_whose_it_is() {
     let marked = only(1, 11);

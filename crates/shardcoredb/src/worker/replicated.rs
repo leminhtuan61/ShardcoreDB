@@ -930,6 +930,8 @@ pub(super) struct Replication {
     founding: Option<Founding>,
     /// the ticks until it says again what it waits for,
     founding_say_in: u32,
+    /// whether it then asks them again,
+    founding_ask_again: bool,
     /// and the founders that it has said were started with others.
     differ: Vec<(u64, Vec<u64>)>,
     /// What this thread has seen of the founding
@@ -1213,6 +1215,7 @@ impl Worker {
             members_differ: false,
             founding,
             founding_say_in: FOUNDING_SAY_TICKS,
+            founding_ask_again: false,
             differ: Vec::new(),
             // The thread of the first shard may have gone on since the
             // configuration of this one was made: it is looked at again.
@@ -1492,7 +1495,7 @@ impl Worker {
             if replication.founding_say_in == 0 {
                 replication.founding_say_in = FOUNDING_SAY_TICKS;
                 say_founding(founding, replication.cluster);
-                replication.links.ask(&founding.waits_for(), true);
+                replication.founding_ask_again = true;
             }
         }
         if let Some(dir) = &replication.test_changes {
@@ -2255,8 +2258,11 @@ fn follow_founding(replication: &mut Replication, replica: &mut Replica) -> io::
                  started with --cluster-state new where no node of that cluster was there to \
                  say so: it founded another one. The server stops. What it has answered since \
                  is in its data directory and not in that cluster, and nothing is merged. \
-                 {REPLACE}",
-                replication.cluster
+                 {REPLACE}. That is not so if this node never was in the cluster of node {from} \
+                 and its own cluster is healthy: then node {from} is a stray one of another \
+                 cluster that was given the id {} too. Stop node {from}, and start this node \
+                 again on its directory",
+                replication.cluster, replication.cluster
             )));
         }
         let Some(founding) = &mut replication.founding else {
@@ -2302,7 +2308,9 @@ fn follow_founding(replication: &mut Replication, replica: &mut Replica) -> io::
             });
         }
         let missing = founding.waits_for();
-        replication.links.ask(&missing, false);
+        // Behind the news, which may have the answer.
+        let again = std::mem::take(&mut replication.founding_ask_again);
+        replication.links.ask(&missing, again);
         replication.status.set_founding_waits(missing);
         let differ = founding.differ();
         if differ != replication.differ {
