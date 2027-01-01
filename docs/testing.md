@@ -19,11 +19,11 @@ development container and the CI runners do too. The server alone
 
 The server uses the replication crate only with its cargo feature `replication`, which is off
 by default. `make check` lints the server and runs its tests a second time with the feature
-on; as built by default, the suites `server`, `multicore`, `backpressure` and `hotkeys` also
-run against a server that splits commands on keys of several shards
+on; as built by default, the suites `server`, `multicore`, `backpressure`, `hotkeys` and `turns`
+also run against a server that splits commands on keys of several shards
 (`SHARDCOREDB_TEST_MULTI_KEY=split` starts it with `--multi-key split`). The tests of the log files of a replicated shard (`crates/shardcoredb/src/walfile.rs`) are
 among them and need Linux. With the feature, the suites that start the server (`server`,
-`multicore`, `backpressure`, `hotkeys`) then run a third time against a single replicated
+`multicore`, `backpressure`, `hotkeys`, `turns`) then run a third time against a single replicated
 node (`SHARDCOREDB_TEST_REPLICATED=1`; see `crates/shardcoredb/tests/common/process.rs`),
 and `make check-linux` runs the redis-cli and go-redis checks against one as well.
 `crates/shardcoredb/tests/replicated_node.rs` holds the tests of what such a node promises
@@ -789,7 +789,7 @@ Each layer of the server has its own kind of test. Status labels are defined in
 | Layer | Technique | Status |
 |---|---|---|
 | Protocol | Unit tests at every split point, round-trip property tests, `cargo-fuzz` targets built and run in CI | Implemented |
-| Server I/O | Integration tests against the real binary: pipelining, partial reads, tiny receive buffers, large values with a slow reader, disconnects; clients that never read or read late, with the server's memory checked against a bound; the hard limit; Miri on the buffer ring; `redis-cli` and go-redis client checks | Implemented |
+| Server I/O | Integration tests against the real binary: pipelining, partial reads, tiny receive buffers, large values with a slow reader, disconnects; clients that never read or read late, with the server's memory checked against a bound; the hard limit; a request next to connections that send without end, where what it waited for is counted in commands executed meanwhile and not in time; connections stopped for all the reasons there are, with their input, their end or their loss coming at any time, which must all go on; Miri on the buffer ring; `redis-cli` and go-redis client checks | Implemented |
 | Storage interface | Behavioural conformance tests written against the trait and instantiated per implementation | Implemented |
 | Storage engine | The same conformance tests; property tests of random set/get/del/expiry/time-advance sequences, with sweep and cleaner steps, against `HashMapStore`; random operations on strings and hashes together, with cleaner and sweep steps, snapshots loaded into another engine and a memory limit, against `HashMapStore`; the test suite under Miri; a bytes-per-key test with an upper bound | Implemented |
 | Log and cleaner | Model tests: random sets, overwrites of the same and of another size, deletes, deadline changes, sweep steps, cleaner steps and snapshot steps interleaved over many seeds; after every step every key reads back as the model says, every index entry points at a well-formed log entry, and the live bytes counted per log segment equal a recount. Overwrites of the same size must leave the log byte for byte as it was. A log limited to a few segments refuses writes with an error and recovers. Memory, by the engine's accounting: after a random 90% of the keys are deleted or expire the log shrinks to the live data plus a stated slack; a hot-counter workload does not grow the log; an overwrite-heavy workload with changing sizes reaches a steady state. A step of the cleaner is bounded by its budget, moving an entry during a snapshot serializes its index segment first, and a step serializes at most one. The model test also runs under two thousand seeds in release mode in CI. A server test deletes most keys and checks through `INFO` that the idle server gives the segments back. The parts of the log's dead bytes that `INFO` reports are recounted from the segments after every step of the model test | Implemented |
