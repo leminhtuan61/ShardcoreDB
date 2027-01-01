@@ -1285,6 +1285,38 @@ fn frames_go_out_on_the_newest_connection_to_their_node() {
     assert!(links.is_empty());
 }
 
+/// What was sent and not acknowledged is not under way any more when its
+/// connection is lost, and when another one replaces it.
+#[test]
+fn a_connection_that_is_lost_or_replaced_gives_back_what_was_under_way() {
+    for replaced in [false, true] {
+        let mut cluster = Cluster::new(1);
+        let leader = cluster.serving(0);
+        let follower = leader % 3 + 1;
+        cluster.cut.push(follower);
+        cluster.host(leader).shard(0).write(1, b"SET k v");
+        cluster.settle();
+        let host = cluster.host(leader);
+        assert!(host.shard(0).group.under_way(follower) > 0);
+        if replaced {
+            let mut theirs = Vec::new();
+            hello(follower).encode(&mut theirs);
+            host.node.links_mut(0).open(20, None);
+            host.node.received(0, 20, &theirs).unwrap();
+        } else {
+            host.shard(0).peer_lost(follower);
+        }
+        assert_eq!(host.shard(0).group.under_way(follower), 0);
+
+        cluster.host(leader).node.links_mut(0).close(20);
+        cluster.cut.clear();
+        cluster.tick();
+        cluster.tick();
+        let stored = [b"SET k v".to_vec()];
+        assert_eq!(cluster.host(follower).stores[0], stored);
+    }
+}
+
 #[test]
 fn frames_that_are_not_messages_of_the_shard_are_counted() {
     let (mut shard, start) = Shard::<u32>::open(settings(1, 2, 1), None, &[], &silent()).unwrap();
