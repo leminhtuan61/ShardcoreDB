@@ -2,6 +2,8 @@
 # Build context is the repository root (see docker-compose.yml).
 FROM rust:1-bookworm AS build
 WORKDIR /src
+# The machine that builds is often shared with other work.
+ENV CARGO_BUILD_JOBS=4
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 # Cargo features of the server to build with, comma separated; none by default.

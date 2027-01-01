@@ -1,0 +1,5 @@
+# Only the workspace manifest and the crates are needed to build the server.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
