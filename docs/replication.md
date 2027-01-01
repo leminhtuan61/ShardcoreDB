@@ -152,6 +152,30 @@ data directory. `--multi-key` is `split` on a replicated node and `--multi-key a
 refused: every shard carries out its part of a command through its own log
 ([below](#multi-key-commands)).
 
+### The election timeout and the disk
+
+A node answers a vote only when it has synced it, so an election takes a few syncs of the
+log. The election timeout (`--raft-tick-ms` times `--raft-election-ticks`, one second by
+default) has to be much longer than one sync takes on the slowest disk. If it is not, the
+nodes ask for the next vote before the last one is counted, and a cluster without a leader
+stays without one until the disk is faster. `term` in the lines of the shards in
+`INFO replication` then rises all the time.
+
+Measured with three nodes of two threads in one container, a debug build and a timeout of
+1 to 2 seconds, with all nodes on one disk that was held to a number of writes a second:
+
+| Writes a second | A sync of 4 KiB took | Leaders |
+|---|---|---|
+| 20 | not measured | stable |
+| 10 | 0.6 s, at most 1.5 s | come and go |
+| 5 | 1.6 s, at most 2.9 s | none for two minutes and more |
+| 5, with ten times the timeout | 1.9 s, at most 2.8 s | after 36 s, then stable |
+
+With other writers on the disk, a sync took 2.3 s and the leaders were lost; five seconds
+after the writers had stopped, every shard had a leader again. Too little processor time
+did not have this effect: with a twentieth of a processor for the three nodes the leaders
+stayed.
+
 ### A cluster id of its own for every cluster
 
 Before a cluster is founded, its id is all that tells its nodes from those of another

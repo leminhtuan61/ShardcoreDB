@@ -276,6 +276,11 @@ account, with what was run, is in
 - **A write can stay without an answer.** A leader that loses the majority while a write
   waits in its log does not answer it and closes the connection, about two election
   timeouts later at most. Such a write may still take effect later.
+- **A disk that is too slow leaves the cluster without a leader.** A vote is answered only
+  when it is synced, so while a sync takes about as long as the election timeout (one second
+  by default) no election succeeds, and no writes are taken. Answered writes are not lost,
+  and leaders come back once the disk is faster; a longer timeout helps
+  ([measurements](replication.md#the-election-timeout-and-the-disk)).
 - **Commands with keys on several shards are not atomic** (`--multi-key` is `split`, and
   `atomic` is refused), `MSETNX` on keys of several shards is refused with a `CROSSSLOT`
   error, and after

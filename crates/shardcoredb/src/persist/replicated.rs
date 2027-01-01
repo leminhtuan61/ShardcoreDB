@@ -568,7 +568,7 @@ mod tests {
 
     use super::*;
     use crate::dispatch::{FinishedSave, SHARD_LAYOUT, ServerStore, shard_of};
-    use crate::filejob::OP_FILE;
+    use crate::filejob::{OP_FILE, wait_for};
     use crate::persist::{JOB_COMMIT, SnapshotDir};
     use crate::shardsnap::{Restored, recover_engine, shard_dir_name};
     use crate::snapshot::{
@@ -768,7 +768,7 @@ mod tests {
         if matches!(act, Act::Stop) {
             return false;
         }
-        shard.ring.submit_and_wait(1).unwrap();
+        wait_for(&mut shard.ring, 1);
         match act {
             Act::Fail(result) => {
                 let done: Vec<u64> = shard.ring.completion().map(|cqe| cqe.user_data()).collect();
@@ -1688,7 +1688,7 @@ mod tests {
             if shard.lane(lane).current.is_none() {
                 return;
             }
-            shard.ring.submit_and_wait(1).unwrap();
+            wait_for(&mut shard.ring, 1);
             shard.reap();
         }
     }
@@ -1755,7 +1755,7 @@ mod tests {
         shard.lane_reset(0);
         shard.lane_queue(0, Step::Open(c_name("other")));
         shard.lane_queue(0, Step::read(Vec::new(), PIECE));
-        shard.ring.submit_and_wait(1).unwrap();
+        wait_for(&mut shard.ring, 1);
         shard.reap();
         assert!(shard.lane_read(0).is_none());
         assert_eq!(
