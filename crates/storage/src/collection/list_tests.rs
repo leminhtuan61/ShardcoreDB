@@ -463,3 +463,44 @@ fn the_table_of_a_list_is_small() {
     let stored = engine.collections.get(id).stored;
     assert!(outside * 28 < stored, "{outside} bytes next to {stored}");
 }
+
+/// Who watches a large list learns of each change, in place, with a chunk more
+/// or fewer, and when it is packed and gone, and of nothing else.
+#[test]
+fn every_change_of_a_large_list_is_noted() {
+    for (end, snapshot) in ENDS.into_iter().zip([false, true]) {
+        let mut engine = engine_with(TINY, SMALL);
+        let names: Vec<String> = (0..60).map(|i| format!("element{i}")).collect();
+        let names: Vec<&[u8]> = names.iter().map(|name| name.as_bytes()).collect();
+        engine.list_push(b"l", end, &names, 0).unwrap();
+        engine.watch(b"l");
+        if snapshot {
+            engine.snapshot_begin(0);
+        }
+        let mut number = engine.watched_number(b"l", 0);
+        let mut changed = |engine: &mut Engine| {
+            let before = std::mem::replace(&mut number, engine.watched_number(b"l", 0));
+            number != before
+        };
+        // Into the room of the chunk at the end, and into new ones.
+        for _ in 0..30 {
+            push(&mut engine, b"l", end, b"more");
+            assert!(changed(&mut engine));
+        }
+        engine.list_push(b"l", end, &names, 0).unwrap();
+        assert!(changed(&mut engine));
+        assert_eq!(range(&mut engine, b"l", 0, 200, 0).unwrap().len(), 150);
+        assert_eq!(engine.list_push(b"l", end, &[], 0), Ok(150));
+        assert_eq!(pop(&mut engine, b"l", end, 0, 0), Ok(vec![]));
+        assert!(!changed(&mut engine));
+        for count in std::iter::repeat_n(1, 40).chain([70, 30, 9, 1]) {
+            assert!(engine.key_type(b"l", 0).is_some());
+            pop(&mut engine, b"l", end, count, 0).unwrap();
+            assert!(changed(&mut engine), "{count}");
+        }
+        assert_eq!(engine.len(), 0);
+        if snapshot {
+            engine.snapshot_end();
+        }
+    }
+}
