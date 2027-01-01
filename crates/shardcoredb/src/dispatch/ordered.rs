@@ -156,6 +156,15 @@ pub(super) enum Step {
     /// Shard to coordinator: the results of a share of a transaction,
     /// ordered or not; see [`Body::Share`].
     Results,
+    /// Not of an ordered command: enter these keys in the table of watched
+    /// keys, each with its index on the connection. Waits like a read.
+    Watch,
+    /// Shard to coordinator: the numbers of these keys; see
+    /// [`Body::Watched`].
+    Watched,
+    /// Coordinator to shard: these keys are not watched any more, once for
+    /// each time they are named.
+    Unwatch,
 }
 
 /// What an ordered command does.
@@ -174,6 +183,8 @@ pub(super) enum What {
     /// A shard's share of a transaction; see the sibling module
     /// `transaction`.
     Share,
+    /// Only in a share: a key that is watched, with its number.
+    Watched,
 }
 
 impl What {
@@ -194,7 +205,8 @@ impl What {
             3 => Self::Del,
             4 => Self::Msetnx,
             5 => Self::Whole,
-            _ => Self::Share,
+            6 => Self::Share,
+            _ => Self::Watched,
         }
     }
 
@@ -204,7 +216,7 @@ impl What {
             Self::Mget => Multi::Mget,
             Self::Exists => Multi::Exists,
             Self::Del => Multi::Del,
-            Self::Mset | Self::Msetnx | Self::Whole | Self::Share => Multi::Mset,
+            Self::Mset | Self::Msetnx | Self::Whole | Self::Share | Self::Watched => Multi::Mset,
         }
     }
 
@@ -334,6 +346,9 @@ pub(super) struct Undecided {
     /// they count as output of the connection.)
     found: u32,
     exists: bool,
+    /// The earliest deadline of the watched keys of a transaction: when it
+    /// has passed, one of them has changed.
+    deadline_ms: Option<u64>,
     /// What a transaction has to do when its shares have been told to run.
     pub(super) after: After,
 }
@@ -360,6 +375,7 @@ impl Undecided {
             hashes,
             found: 0,
             exists: false,
+            deadline_ms: None,
             after: After::default(),
         }
     }
@@ -527,6 +543,8 @@ enum Plain {
     Keys(Multi),
     /// A transaction whose keys are all on this shard.
     Share,
+    /// The keys of a `WATCH` on this shard.
+    Watch,
 }
 
 /// A plain command that waits for a held key.
@@ -1126,6 +1144,12 @@ impl<S: ServerStore> Dispatcher<S> {
                 self.awaiting = self.awaiting.saturating_sub(1);
                 deliver(ticket, Body::Share(bytes));
             }
+            Step::Watch => self.receive_watch(from, ticket, bytes),
+            Step::Watched => {
+                self.awaiting = self.awaiting.saturating_sub(1);
+                deliver(ticket, Body::Watched(bytes));
+            }
+            Step::Unwatch => self.unwatch_keys(bytes),
         }
         self.note_busy();
     }
@@ -1212,6 +1236,7 @@ impl<S: ServerStore> Dispatcher<S> {
         };
         command.found = 0;
         command.exists = false;
+        command.deadline_ms = None;
         let ticket = Ticket {
             conn: command.conn,
             slot: command.slot,
@@ -1317,6 +1342,11 @@ impl<S: ServerStore> Dispatcher<S> {
         }
         command.found += found;
         command.exists |= exists;
+        if command.what == What::Share && !fields.0.is_empty() {
+            let deadline_ms = fields.u64();
+            let earliest = command.deadline_ms.unwrap_or(u64::MAX).min(deadline_ms);
+            command.deadline_ms = Some(earliest);
+        }
         let conn = command.conn;
         if command.what == What::Mget {
             let slot = command.slot;
@@ -1343,6 +1373,7 @@ impl<S: ServerStore> Dispatcher<S> {
             keys: command.keys,
         };
         self.released.push(Held::Local { ticket, body });
+        self.unwatch_parts(&command);
         self.decide_ready(command.conn);
     }
 
@@ -1431,6 +1462,9 @@ impl<S: ServerStore> Dispatcher<S> {
         };
         let keys = command.keys;
         let count = |found| Some(HeldBody::Count { found, keys });
+        // A watched key that has expired has changed.
+        let now_ms = self.engine.now_ms();
+        let expired = command.deadline_ms.is_some_and(|d| now_ms > d);
         let (run, body) = match command.what {
             What::Mget => (false, Some(HeldBody::Decided)),
             What::Exists => (false, count(command.found)),
@@ -1440,6 +1474,15 @@ impl<S: ServerStore> Dispatcher<S> {
                 let error = Vec::new();
                 (true, Some(HeldBody::Status { error, keys }))
             }
+            What::Share if expired => {
+                let mut error = Vec::new();
+                encode::null_array(&mut error);
+                (false, Some(HeldBody::Failed { error, keys }))
+            }
+            What::Watched => {
+                debug_assert!(false, "a watched key is not a command");
+                (false, None)
+            }
             // The shards that run it send the reply.
             What::Whole | What::Share => (true, None),
         };
@@ -1447,7 +1490,7 @@ impl<S: ServerStore> Dispatcher<S> {
         let mut message = head(age, command.attempt).to_vec();
         if command.what == What::Share {
             // The one time of the transaction.
-            message.extend_from_slice(&self.engine.now_ms().to_le_bytes());
+            message.extend_from_slice(&now_ms.to_le_bytes());
         }
         for part in &command.parts {
             if body.is_none() && part.shard != self.id {
@@ -1455,10 +1498,32 @@ impl<S: ServerStore> Dispatcher<S> {
             }
             self.post(part.shard, step, ticket, &message);
         }
+        self.unwatch_parts(&command);
         if let Some(body) = body {
             self.released.push(Held::Local { ticket, body });
         }
-        self.look_after(ticket, &command.after);
+        if run {
+            self.look_after(ticket, &command.after);
+        }
+    }
+
+    /// The watched keys of a transaction that is decided or refused are not
+    /// watched any more. To each shard this goes behind what ends its
+    /// reservation.
+    fn unwatch_parts(&mut self, command: &Undecided) {
+        if command.what != What::Share {
+            return;
+        }
+        for part in &command.parts {
+            let mut list = Vec::new();
+            for (key, _) in Share::new(&part.message[RESERVE_HEAD..]).watched() {
+                KeyList::push(&mut list, key);
+            }
+            if !list.is_empty() {
+                let ticket = Ticket { conn: 0, slot: 0 };
+                self.post(part.shard, Step::Unwatch, ticket, &list);
+            }
+        }
     }
 
     /// A request of connection `conn` that is not ordered, while this
@@ -1651,6 +1716,23 @@ impl<S: ServerStore> Dispatcher<S> {
         self.note_busy();
     }
 
+    /// The keys `bytes` of a `WATCH` of a connection of thread `from`. From
+    /// here on no change of them is missed. Their numbers are read like a
+    /// value: if a key is held for a write, once that has run. It may have
+    /// been answered already, and is not a change after the `WATCH`.
+    pub(super) fn receive_watch(&mut self, from: usize, ticket: Ticket, bytes: &[u8]) {
+        for key in KeyList::keys(Multi::Mget, bytes) {
+            self.engine.store_mut().watch(key);
+        }
+        if !self.ordered.keys.is_empty() {
+            let keys = hashed(KeyList::keys(Multi::Mget, bytes), false);
+            if self.ordered.must_wait(&keys) {
+                return self.wait(from, ticket, Plain::Watch, bytes, keys);
+            }
+        }
+        self.answer_watch(from, ticket, bytes);
+    }
+
     /// Executes a plain command for thread `from` (this thread: for one
     /// of its own connections) and sends the reply to `ticket`.
     fn run_plain(&mut self, from: usize, ticket: Ticket, plain: Plain, bytes: &[u8]) {
@@ -1661,6 +1743,7 @@ impl<S: ServerStore> Dispatcher<S> {
                 }
             }
             Plain::Share => self.run_share(from, ticket, bytes),
+            Plain::Watch => self.answer_watch(from, ticket, bytes),
             Plain::Command => {
                 let mut parser = Parser::new();
                 let Ok(Parsed::Request(request)) = parser.parse(bytes) else {
@@ -1884,6 +1967,7 @@ impl<S: ServerStore> Dispatcher<S> {
                 hashed(KeyList::keys(what.list(), payload), true)
             }
             What::Share => hashed_each(Share::new(payload).keys()),
+            What::Watched => Vec::new(),
         };
         let before = self.ordered.take(age);
         if let Some(before) = &before {
@@ -1971,7 +2055,15 @@ impl<S: ServerStore> Dispatcher<S> {
             return;
         };
         let (attempt, ticket, what) = (placed.attempt, placed.ticket, placed.what);
+        // A transaction whose watched key has changed will store nothing.
+        // But it is accepted like any other, and the coordinator learns of
+        // the change with that: the client is told that the key has changed,
+        // so the transaction has a place in the order of all commands, behind
+        // what its connection has sent before. It has one when every shard
+        // holds its keys, and not when one shard has seen the change.
+        let changed = what == What::Share && Self::is_changed(&mut self.engine, &placed.payload);
         let need = match what {
+            _ if changed => 0,
             What::Share => self.share_need(&placed.payload),
             what if what.stores() => self.pairs_need(&placed.payload),
             _ => 0,
@@ -2001,7 +2093,7 @@ impl<S: ServerStore> Dispatcher<S> {
             self.keep_keys(age);
         }
         self.ordered.hold(age, need);
-        if !self.take_copies_back(age, attempt) {
+        if changed || !self.take_copies_back(age, attempt) {
             self.shard_accept(age, attempt);
         }
     }
@@ -2104,8 +2196,9 @@ impl<S: ServerStore> Dispatcher<S> {
         placed.accepted_at = ordered.arrivals;
         let head = answer_head(age, attempt, &ordered.ages);
         let time_ms = placed.time_ms;
+        let now_ms = self.engine.now_ms();
         let store = self.engine.store_mut();
-        let mut exists = |key: &[u8]| store.expiry(key, time_ms) != KeyExpiry::Missing;
+        let exists = |store: &mut S, key: &[u8]| store.expiry(key, time_ms) != KeyExpiry::Missing;
         let (mut found, mut any) = (0u32, false);
         // The values of an `MGET` are written where they are sent from.
         let to = Ages::thread(age);
@@ -2137,7 +2230,7 @@ impl<S: ServerStore> Dispatcher<S> {
             }
             What::Exists => {
                 let keys = KeyList::keys(Multi::Exists, &placed.payload);
-                found = keys.filter(|key| exists(key)).count() as u32;
+                found = keys.filter(|key| exists(store, key)).count() as u32;
             }
             What::Del => {
                 // A key named twice is removed once. There is none if there
@@ -2147,10 +2240,30 @@ impl<S: ServerStore> Dispatcher<S> {
                     keys.sort_unstable();
                     keys.dedup();
                 }
-                found = keys.into_iter().filter(|key| exists(key)).count() as u32;
+                found = keys.into_iter().filter(|key| exists(store, key)).count() as u32;
             }
-            What::Msetnx => any = KeyList::keys(Multi::Mset, &placed.payload).any(exists),
-            What::Mset | What::Whole | What::Share => {}
+            What::Msetnx => {
+                let mut keys = KeyList::keys(Multi::Mset, &placed.payload);
+                any = keys.any(|key| exists(store, key));
+            }
+            What::Share => {
+                let watched = Share::new(&placed.payload).watched();
+                let deadline_ms = watched.map(|(key, number)| {
+                    // It had changed before the key was held, or it has
+                    // expired since: a deadline that has passed.
+                    if store.watched_number(key, now_ms) != number {
+                        return 0;
+                    }
+                    match store.expiry(key, now_ms) {
+                        KeyExpiry::At(deadline_ms) => deadline_ms,
+                        _ => u64::MAX,
+                    }
+                });
+                if let Some(deadline_ms) = deadline_ms.min() {
+                    bytes.extend_from_slice(&deadline_ms.to_le_bytes());
+                }
+            }
+            What::Mset | What::Whole | What::Watched => {}
         }
         let ticket = placed.ticket;
         bytes[results..results + 4].copy_from_slice(&found.to_le_bytes());
@@ -2212,7 +2325,9 @@ impl<S: ServerStore> Dispatcher<S> {
                 self.answer_share(from, placed.ticket, &placed.payload);
                 self.engine.set_now_ms(own.max(time_ms));
             }
-            What::Mget | What::Exists => debug_assert!(false, "a read has nothing to run"),
+            What::Mget | What::Exists | What::Watched => {
+                debug_assert!(false, "a read has nothing to run");
+            }
         }
         // Not before all of it has run: a pair must not go for a later one.
         self.let_keys_go(&placed);
