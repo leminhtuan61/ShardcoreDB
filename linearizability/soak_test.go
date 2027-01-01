@@ -541,6 +541,9 @@ func TestSortLines(t *testing.T) {
 		{"what a node writes when it starts and runs", []string{
 			"shardcoredb: node 1 of cluster 1, one of 3 nodes, with its snapshots and logs in /data: it serves clients once it leads, and answers -READONLY or -TRYAGAIN until then",
 			listening,
+			"shardcoredb: cluster 1 is not founded yet. That needs all of its first nodes (1, 2, 3) up at the same time, once; this node waits for 2, 3. No shard has a leader before that. If one of them never comes, stop every node, empty the data directory of each and start them with another --peers",
+			"shardcoredb: cluster 1 is founded, with the mark 4410d9c1e07f2b68",
+			"shardcoredb: shard 1 has caught up with the leader of its group: it holds what that leader has committed, and votes from here on",
 			"shardcoredb: shard 1: connected to node 3",
 			"shardcoredb: shard 0: the connection to node 2 is gone (Ended)",
 			"shardcoredb: shard 0: the connection to node 2 is gone (Io(104))",
@@ -561,6 +564,7 @@ func TestSortLines(t *testing.T) {
 			"shardcoredb: shard 0: the connection to node 2 is shardcoredb: --peer-listen: the node listens for the other nodes on 127.0.0.1:1 (ports 1 to 2), and they reach it at '1=127.0.0.1:3' of --peers",
 		}, 0, 2},
 		{"a message the test does not know", []string{"shardcoredb: shard 1: something the test has never seen"}, 1, 0},
+		{"a node that lost its data directory and nobody said so", []string{"shardcoredb: cluster 1 was founded before (mark 4410d9c1e07f2b68), and with this node: its data directory was lost. The node is a member that holds nothing. It gives no vote in a shard before it has caught up there"}, 1, 0},
 		{"a message that says what went wrong", []string{"shardcoredb: shard 1: cannot write a snapshot: No space left on device"}, 1, 0},
 		{"a panic", []string{
 			"thread '<unnamed>' panicked at crates/shardcoredb/src/worker.rs:10:5:",

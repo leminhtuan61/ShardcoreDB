@@ -38,6 +38,7 @@ with the `MEMBER` commands of NEW.
 
 import hashlib
 import os
+import re
 import shutil
 import signal
 import socket
@@ -484,9 +485,8 @@ def step_interrupted(base, old, new):
 
 
 def versions_named(log):
-    return ("protocol version 1" in log and "version 2" in log) or (
-        "protocol version 2" in log and "version 1" in log
-    )
+    said = re.search(r"speaks protocol version (\d+), this server speaks version (\d+)", log)
+    return said is not None and said[1] != said[2]
 
 
 def step_mixed(base, old, new, name, most, one):

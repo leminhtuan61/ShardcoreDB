@@ -307,7 +307,7 @@ impl Stop {
     /// `true` if the member found that it has lost entries of its log that
     /// it had acknowledged.
     pub fn lost_entries(&self) -> bool {
-        matches!(self, Self::Log(Fatal::Behind(_)))
+        matches!(self, Self::Log(Fatal::Behind(_) | Fatal::Emptied { .. }))
     }
 }
 

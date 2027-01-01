@@ -71,6 +71,7 @@
 
 pub mod commit;
 pub mod entry;
+pub mod founding;
 pub mod group;
 pub mod log;
 pub mod members;

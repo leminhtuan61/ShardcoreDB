@@ -10,16 +10,16 @@
 //!
 //! # A directory without `node.meta`
 //!
-//! A node of a cluster of several nodes must come back with the log it
-//! had: the others count on what it acknowledged and on whom it voted for.
+//! A node of a cluster must come back with the log it had: the others count on what it acknowledged and on whom it voted for.
 //! A directory that has no `node.meta` holds none of that, so a node starts
 //! on one only when it is told why there is none: this is the first start
 //! of a new cluster ([`ClusterState::New`], `--cluster-state new`), or the
 //! node joins a cluster that exists, under an id that was never used in it
 //! ([`ClusterState::Join`], `--cluster-state join`). Neither is taken on a
-//! directory that is already a node's. A node that is alone in its cluster
-//! has nobody to break a promise to, and starts on an empty directory as
-//! it is.
+//! directory that is already a node's. A node that is alone in `--peers` is
+//! told so as well: its cluster may have grown since, and then it is not
+//! alone. Having lost its directory, it would begin another cluster and
+//! answer writes that the one it is of never has.
 //!
 //! # `--peers` after the first start
 //!
@@ -64,7 +64,9 @@ pub use lock::DirLock;
 #[cfg(feature = "replication")]
 mod meta;
 #[cfg(feature = "replication")]
-pub use meta::{Claim, NodeMeta, Opened, Roster, discard_first_start, peers_of, table_of};
+pub use meta::{
+    CatchingUp, Claim, NodeMeta, Opened, Roster, discard_first_start, peers_of, table_of,
+};
 #[cfg(feature = "replication")]
 pub mod names;
 #[cfg(feature = "replication")]
@@ -72,7 +74,7 @@ pub mod reach;
 #[cfg(feature = "replication")]
 mod status;
 #[cfg(feature = "replication")]
-pub use status::{MemberFigures, NodeStatus, ShardFigures, ShardMembers};
+pub use status::{FoundingStatus, MemberFigures, NodeStatus, ShardFigures, ShardMembers};
 
 /// Name of the file in the data directory.
 pub const META_NAME: &str = "node.meta";
@@ -80,8 +82,9 @@ pub const META_NAME: &str = "node.meta";
 pub const META_TMP_NAME: &str = "node.meta.tmp";
 /// Version of the format of `node.meta` itself. A file of version 1, which
 /// has the members the node was started with and nothing of what became of
-/// them, is read and written anew in this version.
-pub const META_VERSION: u32 = 2;
+/// them, and one of version 2, which says nothing of how the cluster was
+/// founded, are read and written anew in this version.
+pub const META_VERSION: u32 = 3;
 /// Name of the file in the data directory that a running server holds a
 /// lock on.
 pub const LOCK_NAME: &str = "LOCK";
@@ -698,6 +701,16 @@ pub enum Error {
         /// What says so: `node.meta`, or the directory of a shard.
         holds: String,
     },
+    /// The cluster of the data directory is not founded yet, and the node
+    /// is started with other nodes than it is to be founded with.
+    Unfounded {
+        /// The data directory.
+        path: PathBuf,
+        /// The nodes it was started with first.
+        stored: Vec<Peer>,
+        /// The nodes of this start.
+        given: Vec<Peer>,
+    },
     /// The node was told that it joins a cluster, and its data directory
     /// is not empty.
     NotEmpty {
@@ -760,7 +773,7 @@ impl fmt::Display for Error {
             } => write!(f, "cannot {action} {}: {error}", path.display()),
             Self::MetaVersion { path, found } => write!(
                 f,
-                "{} has format version {found}, this server reads the versions 1 and {META_VERSION}",
+                "{} has format version {found}, this server reads the versions 1 to {META_VERSION}",
                 path.display()
             ),
             Self::Damaged { path, reason } => write!(
@@ -795,8 +808,11 @@ impl fmt::Display for Error {
                  at the first start of a new cluster, which it has to be told: start every \
                  node of a new cluster with --cluster-state new. If this node was part of its \
                  cluster before and has lost its data, it cannot rejoin under its id, because \
-                 the others count on what it had acknowledged and voted for. Replace it: \
-                 start a new node under an id the cluster never had with --cluster-state \
+                 the others count on what it had acknowledged and voted for. Do not start it \
+                 with --cluster-state new: where no other node can tell it that the cluster \
+                 exists, it begins another one, and the writes it then answers are lost. That \
+                 goes for a node that is alone in --peers too, if nodes were added since. \
+                 Replace it: start a new node under an id the cluster never had with --cluster-state \
                  join, add and promote it with MEMBER ADD and MEMBER PROMOTE on the node that \
                  leads, and take the lost one out with MEMBER REMOVE",
                 path.display(),
@@ -812,6 +828,22 @@ impl fmt::Display for Error {
                  directory {} is a node's already: it holds {holds}. Start the node without \
                  --cluster-state new; to start a new cluster, give it a directory of its own",
                 path.display()
+            ),
+            Self::Unfounded {
+                path,
+                stored,
+                given,
+            } => write!(
+                f,
+                "the cluster of this node is not founded yet: that needs every node that its \
+                 first start named in --peers, and these were {} ({}). This start names {}. \
+                 Start the node with the --peers it had; or, to found the cluster with other \
+                 nodes, stop every node of it, empty the data directory of each, and start \
+                 all of them with the same new --peers and --cluster-state new. Nothing is \
+                 lost by that: no node has taken a write before the cluster is founded",
+                peer_list(stored),
+                path.display(),
+                peer_list(given),
             ),
             Self::NotEmpty { path, holds } => write!(
                 f,
@@ -851,6 +883,15 @@ pub(crate) fn place(name: &str) {
     crate::killpoint::reached(name);
     #[cfg(not(target_os = "linux"))]
     let _ = name;
+}
+
+/// A random number, for what has to differ from one start of a node to
+/// the next. Its source is what the standard library seeds its hash maps
+/// from: the operating system.
+#[cfg(feature = "replication")]
+pub fn random() -> u64 {
+    use std::hash::{BuildHasher as _, Hasher as _, RandomState};
+    RandomState::new().build_hasher().finish()
 }
 
 /// What a node says when it finds that it is no longer a member of its

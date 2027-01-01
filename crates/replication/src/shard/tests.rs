@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use super::*;
 use crate::group::silent;
+use crate::peer::HELLO_LEN;
 use crate::wal::SEGMENT_HEADER_LEN;
 
 mod apply;
@@ -126,7 +127,7 @@ impl Host {
         let shards = files.len();
         let mut host = Self {
             id,
-            node: NodeShards::new(Vec::new()),
+            node: NodeShards::new(Vec::new(), 1),
             files: Vec::new(),
             segments: Vec::new(),
             old: Vec::new(),
@@ -182,7 +183,7 @@ impl Host {
             host.stores.push(store);
             host.snapshots.push(snapshot);
         }
-        host.node = NodeShards::new(opened);
+        host.node = NodeShards::new(opened, id);
         host
     }
 
@@ -1188,11 +1189,34 @@ fn a_link_fails_for_good_on_a_node_it_cannot_replicate_with() {
     assert!(matches!(error, LinkError::Inbound(_)), "{error}");
 }
 
+/// What is sent on each connection without what the node says of the
+/// founding of its cluster; a connection on which nothing else is sent is
+/// left out.
+fn besides_founding(sends: &[(u64, Vec<u8>)]) -> Vec<(u64, Vec<u8>)> {
+    let strip = |bytes: &Vec<u8>| {
+        let (mut left, mut kept) = (&bytes[..], Vec::new());
+        if matches!(Hello::decode(left), Ok(Some(_))) {
+            kept.extend_from_slice(&left[..HELLO_LEN]);
+            left = &left[HELLO_LEN..];
+        }
+        while let Ok(Some((frame, len))) = Frame::decode(left) {
+            if frame.kind != FrameKind::Founding {
+                kept.extend_from_slice(&left[..len]);
+            }
+            left = &left[len..];
+        }
+        kept.extend_from_slice(left);
+        kept
+    };
+    let stripped = sends.iter().map(|(to, bytes)| (*to, strip(bytes)));
+    stripped.filter(|(_, bytes)| !bytes.is_empty()).collect()
+}
+
 #[test]
 fn frames_go_out_on_the_newest_connection_to_their_node() {
     let (mut shard, start) = Shard::<u32>::open(settings(1, 1, 0), None, &[], &silent()).unwrap();
     shard.wal_synced(0, start.end);
-    let mut links = Links::new(hello(1));
+    let mut links = Links::new(hello(1), 1);
     let mut out = Output::<u32>::new();
     let frames = |out: &mut Output<u32>| {
         out.frames.push((2, b"to two".to_vec()));
@@ -1217,7 +1241,10 @@ fn frames_go_out_on_the_newest_connection_to_their_node() {
     encode_frame(&mut greeting, FrameKind::Members, 0, &three().to_bytes()).unwrap();
     let mut first = greeting.clone();
     first.extend_from_slice(b"to two");
-    assert_eq!(out.sends, [(10, first), (11, greeting.clone())]);
+    assert_eq!(
+        besides_founding(&out.sends),
+        [(10, first), (11, greeting.clone())]
+    );
 
     // It is node 3.
     let mut theirs = Vec::new();
@@ -1228,7 +1255,7 @@ fn frames_go_out_on_the_newest_connection_to_their_node() {
     frames(&mut out);
     links.route(&mut out, &shard);
     assert_eq!(
-        out.sends,
+        besides_founding(&out.sends),
         [(10, b"to two".to_vec()), (11, b"to three".to_vec())]
     );
 
@@ -1242,7 +1269,10 @@ fn frames_go_out_on_the_newest_connection_to_their_node() {
     links.route(&mut out, &shard);
     let mut newest = greeting.clone();
     newest.extend_from_slice(b"to two");
-    assert_eq!(out.sends, [(12, newest), (11, b"to three".to_vec())]);
+    assert_eq!(
+        besides_founding(&out.sends),
+        [(12, newest), (11, b"to three".to_vec())]
+    );
 
     // A connection that fails is closed here.
     assert_eq!(links.len(), 3);

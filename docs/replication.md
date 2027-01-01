@@ -73,9 +73,44 @@ shardcoredb --port 6383 --threads 2 --node-id 3 --cluster-id 7 --data-dir /data/
 
 `--cluster-state new` is for **the first start of a new cluster only**, on every node. It
 is what allows a node to take an empty data directory. Every later start is the same
-command without it: a node then starts only on the data directory it had, and a start with
-`--cluster-state new` on a directory that is a node's already is refused, so the option
-cannot be left in a start script.
+command without it: a node then starts only on the data directory it had. **Never put the
+option into a start script**: a node that has lost its disk would then be started as one
+of a new cluster ([what that can do](#a-node-that-starts-on-an-empty-directory)). On the
+directory of a node whose cluster is founded the option is refused.
+
+### Founding a cluster
+
+**The first start needs every node of `--peers` up at the same time, once.** The nodes
+exchange a random number each, write all of them down, and only then is the cluster
+*founded* and its first leader elected. From then on a majority is enough, as it always
+is, and the order in which nodes are started and stopped does not matter.
+
+Until then no node serves a key (`-TRYAGAIN`), `INFO replication` has `founded:0`, and
+`founding_waits_for` names the nodes that this node has no connection to. So does
+standard error, when the node starts and every 100 ticks (10 seconds):
+
+```text
+shardcoredb: cluster 7 is not founded yet. That needs all of its first nodes (1, 2, 3) up at the same time, once; this node waits for 3. No shard has a leader before that. If one of them never comes, stop every node, empty the data directory of each and start them with another --peers
+```
+
+and when it is done:
+
+```text
+shardcoredb: cluster 7 is founded, with the mark 4410d9c1e07f2b68
+```
+
+- **If one of the nodes never comes**, its machine being broken for instance: stop every
+  node, empty the data directory of each, and start all of them with a `--peers` that
+  names the nodes there are, and `--cluster-state new`. Nothing is lost by that, since no
+  write was taken. To change `--peers` of a node alone is refused while the cluster is not
+  founded.
+- **A node that goes down before the cluster is founded** is started again on its directory,
+  with or without `--cluster-state new`, or on an empty one with it. The others wait for it.
+- **Nodes that were started with other ids in `--peers`** say so and found nothing. Only the
+  ids are compared. If the same node has another address in the list of another one, the
+  cluster is founded, and the nodes warn about the difference afterwards.
+- The mark follows from the numbers of the nodes and is in the `node.meta` of each. It
+  tells the nodes of this cluster from those of any other that was given the same id.
 
 Each node prints its client address on standard output and the rest on standard error:
 
@@ -88,8 +123,8 @@ shardcoredb: shard 0: connected to node 3
 shardcoredb: shard 1: connected to node 3
 ```
 
-The nodes can be started in any order. Nothing is served until two of the three are up and
-have elected a leader, which takes one to two seconds with the default timing (longer on a
+The nodes can be started in any order. At the first start nothing is served until all three
+are up; at every later one, until two of the three are. Then they elect a leader, which takes one to two seconds with the default timing (longer on a
 busy machine: over three seconds was seen for a cluster of which every node had been
 stopped).
 
@@ -119,7 +154,8 @@ refused: every shard carries out its part of a command through its own log
 
 ### A cluster id of its own for every cluster
 
-The cluster id is all that tells the nodes of two clusters apart. The examples on this
+Before a cluster is founded, its id is all that tells its nodes from those of another
+cluster. The examples on this
 page use 7; do not copy it for a second cluster. Any number that no other cluster of
 yours has will do, for instance a random one, made once and given to every node:
 
@@ -127,14 +163,23 @@ yours has will do, for instance a random one, made once and given to every node:
 CLUSTER_ID=$(od -An -N7 -tu8 /dev/urandom | tr -d ' ')
 ```
 
-Two clusters with the same id take each other's nodes for their own as soon as one
-reaches the other, and the node ids of both begin at 1. This was seen on one machine: a
-new cluster with the id of an older one added a node at an address where a node of the
-older cluster still ran. That node answered as a member of its own cluster and told the
-leader of the new cluster that it had been removed; the leader stopped (`node 3 is no longer a member of cluster 7: it was
-removed`). Nothing in the protocol can tell this from a real removal. So stop the nodes
-of a cluster that is given up before its ports are used again, and never use its id
-again.
+Once it is founded, a cluster has a mark as well, and nodes with different marks take nothing
+from each other ([below](#a-node-that-starts-on-an-empty-directory)). That does not help a
+node that is not founded yet, or that joins: it takes the mark of the first node that tells it
+one. **A new cluster that is started with one wrong address in `--peers`, at which a node of
+an older cluster with the same id answers, is absorbed by the older one.** Its nodes take the
+mark of that cluster for good, say that their data directory was lost although they never
+had one, and do not form the cluster that was meant; the older cluster goes on, and its node
+at that address may be disturbed by their connections. The ids of the nodes are compared,
+their addresses are not, and the ids of both clusters begin at 1. If that happened, stop the
+new nodes, empty their data directories, and start them with the right addresses and another
+cluster id.
+
+Nodes of clusters without a mark, which were begun by an earlier version, take each other for
+their own whenever one reaches the other. A node of a cluster that was given up once told the
+leader of a new one with the same id that it had been removed, and the leader stopped. So
+stop the nodes of a cluster that is given up before its ports are used again, and never use
+its id again.
 
 ### A node that is not reached where it listens
 
@@ -198,7 +243,7 @@ starts. Give every node the same, or the weakest setting is what the cluster has
 - **`node.meta`** is written on the first start and says what the directory belongs to:
 
   ```text
-  shardcoredb-node-meta 2
+  shardcoredb-node-meta 3
   cluster-id 7
   node-id 1
   threads 2
@@ -227,6 +272,28 @@ starts. Give every node the same, or the weakest setting is what the cluster has
   name and renamed, when the members change; a server that dies in between keeps the
   file it had and brings it forward from its logs at the next start.
 
+  Before the checksum the file says how far the founding of the cluster is, with the
+  number of this node, the mark of the cluster, and the nodes that founded it
+  ([above](#founding-a-cluster)):
+
+  ```text
+  founding founded 9a2b64f00c1d7e35 4410d9c1e07f2b68
+  founders 3
+  founder 1 9a2b64f00c1d7e35
+  founder 2 07e6b1524cf8a390
+  founder 3 c05d7719e28b346f
+  ```
+
+  The stages before `founded` are `alone`, `prepared`, and `joining` for a node that waits
+  to be added. A node that joined, or came back to its cluster empty, has one more line
+  until its shards have caught up
+  ([below](#a-node-that-starts-on-an-empty-directory)), with how that came about (`join` or
+  `back`) and the shards that have not:
+
+  ```text
+  catching-up join 0 1
+  ```
+
   Every later start compares the cluster id, the node id, the number of threads and the
   formats with the command line and the build, and refuses any difference. `--peers` is
   not compared: after the first start the members are those of the data directory, and
@@ -240,7 +307,7 @@ starts. Give every node the same, or the weakest setting is what the cluster has
   change between starts.
 
   A file of version 1, which a server before this one wrote, is read as that of a cluster
-  whose members never changed, and written again as version 2 at the start.
+  whose members never changed, and written again as version 3 at the start.
 
   **Give every node the same `--peers` at the first start of a cluster**, address for
   address: the members of the shards begin as that list, and are passed on whole from
@@ -278,9 +345,11 @@ process id in it).
 | `--cluster-state join` on a directory that holds anything | `--cluster-state join is for a node that a cluster is to add, and starts on an empty data directory: /data/n4 holds node.meta ...` (1) |
 | A node that was removed from its cluster | `node 3 is no longer a member of cluster 7: it was removed (members: 1, 2, 4). The server stops; its data directory is of no further use` (1) |
 | `node.meta` edited or damaged | `/data/n3/node.meta is damaged: its checksum is ..., its contents have ... (the server does not start on a data directory it cannot identify)` (1) |
-| An empty or missing directory, without `--cluster-state new` | `the data directory /data/n3 is empty. A node of a cluster starts on such a directory only at the first start of a new cluster, which it has to be told: start every node of a new cluster with --cluster-state new. If this node was part of its cluster before and has lost its data, it cannot rejoin under its id, because the others count on what it had acknowledged and voted for. Replace it: start a new node under an id the cluster never had with --cluster-state join, add and promote it with MEMBER ADD and MEMBER PROMOTE on the node that leads, and take the lost one out with MEMBER REMOVE` (1); `does not exist` for a missing one. Such a node is replaced under a new id: see [Replacing a node](#replacing-a-node) |
+| An empty or missing directory, without `--cluster-state new` | `the data directory /data/n3 is empty. A node of a cluster starts on such a directory only at the first start of a new cluster, which it has to be told: start every node of a new cluster with --cluster-state new. If this node was part of its cluster before and has lost its data, it cannot rejoin under its id, because the others count on what it had acknowledged and voted for. Do not start it with --cluster-state new: where no other node can tell it that the cluster exists, it begins another one, and the writes it then answers are lost. That goes for a node that is alone in --peers too, if nodes were added since. Replace it: start a new node under an id the cluster never had with --cluster-state join, add and promote it with MEMBER ADD and MEMBER PROMOTE on the node that leads, and take the lost one out with MEMBER REMOVE` (1); `does not exist` for a missing one. Such a node is replaced under a new id: see [Replacing a node](#replacing-a-node) |
 | Files but no `node.meta`, with or without `--cluster-state new` | The same message with `has no node.meta: it is not the directory of a node`, or, for a directory with `shard-N` directories and `--cluster-state new`, the next one (1) |
 | `--cluster-state new` on the directory of a node | `--cluster-state new is for the first start of a new cluster, and the data directory /data/n3 is a node's already: it holds node.meta. Start the node without --cluster-state new; to start a new cluster, give it a directory of its own` (1) |
+| Another `--peers` while the cluster is not founded | `the cluster of this node is not founded yet: that needs every node that its first start named in --peers, and these were 1=127.0.0.1:7000,2=127.0.0.1:7010,3=127.0.0.1:7020 (/data/n3). This start names ... Start the node with the --peers it had; or, to found the cluster with other nodes, stop every node of it, empty the data directory of each, ...` (1) |
+| `--cluster-state new` on an empty directory, with a `--peers` that is not the first nodes of the cluster that the others are of | `this node cannot be of cluster 7: node 2 is of a cluster that was founded by the nodes [1], and this node was started to found one with the nodes [5, 6]. ...` (1), once another node has said so; see [A node that starts on an empty directory](#a-node-that-starts-on-an-empty-directory) |
 | A server already runs on the directory | `the data directory is in use by another server (process 4711): it holds the lock on /data/n3/LOCK. Two servers must never run on one data directory` (1) |
 | No `--node-id` | `--peers needs --node-id` (2); the same for `--cluster-id` and `--data-dir` |
 | `--node-id 4` with three nodes | `--node-id 4 is not one of the nodes of --peers (...)` (2) |
@@ -296,8 +365,8 @@ process id in it).
 | A host name in `--peers` that does not resolve, at the first start (`new` or `join`) | `cannot find the other nodes of --peers: node 2 at db2.example:7000: ...` (1). A later start is not refused for a name: see [What carries a change](#what-carries-a-change) |
 | A log damaged where it had been synced | `cannot open shard 0 from its log: /data/n3/shard-0/wal-....log at offset 200: the checksum of a record does not match. The server does not start with a shard it cannot restore completely, and it does not repair one: an operator has to look at the files of the shard before this node can start` (1) |
 
-A node whose `--peers` names it alone has no other node that counts on it and starts on an
-empty directory without `--cluster-state new`.
+A node whose `--peers` names it alone needs `--cluster-state new` at its first start like
+every other, and listens on its peer ports: other nodes may have been added to it since.
 
 **A start waits up to two seconds for a port that is in use.** A node that is started
 right after its process has ended, as a supervisor does after a kill, can find its ports
@@ -389,8 +458,11 @@ shards_led:0
 shards_served:0
 shards_ready:2
 ready:1
-shard_0:role=follower,serving=0,leader=2,term=1,commit=6,applied=6,peers_connected=2,ready=1,sending=0,loading=0,members_epoch=0
-shard_1:role=follower,serving=0,leader=2,term=1,commit=3,applied=3,peers_connected=2,ready=1,sending=0,loading=0,members_epoch=0
+shards_catching_up:0
+founded:1
+founding_waits_for:
+shard_0:role=follower,serving=0,leader=2,term=1,commit=6,applied=6,peers_connected=2,ready=1,sending=0,loading=0,catching_up=0,members_epoch=0
+shard_1:role=follower,serving=0,leader=2,term=1,commit=3,applied=3,peers_connected=2,ready=1,sending=0,loading=0,catching_up=0,members_epoch=0
 member_1:addr=127.0.0.1:7000,role=voter,shards=2/2,connected=1
 member_2:addr=127.0.0.1:7010,role=voter,shards=2/2,connected=1
 member_3:addr=127.0.0.1:7020,role=voter,shards=2/2,connected=1
@@ -411,10 +483,12 @@ max_memory_mismatches:0
 | `members_diverged` | Shards of this node whose members are more than one change away from those of the first shard: 0 unless something is wrong |
 | `member_N` | Per member: its address, `voter` or `learner`, in how many shards of this node it is that, whether every thread is connected to it and, on the node that leads every shard, how far it is behind; see [Watching a change](#watching-a-change) |
 | `shards_led`, `shards_served` | Shards this node leads, and shards it answers commands for. The leader node serves clients fully when `shards_served` equals the number of shards: each shard elects on its own and the nodes then bring the leaders to the node that leads shard 0, so for a moment after an election a node can be `master` and still answer `-TRYAGAIN` or `-READONLY` for the keys of some shards |
-| `shards_ready`, `ready` | Shards that are ready, and `1` when every shard is. A node answers `PING` as soon as it listens, before its shards know a leader. A shard is ready once it knows a leader, has executed its log up to what was committed when it first knew one after the start, and is not in the middle of being sent a snapshot; on the node that leads, once it also serves. Wait for `ready:1` after starting a node rather than sending a command until it is taken. It does not say that a follower has everything the leader has: compare `applied` with the leader's `commit` for that, to within a tick: a thread publishes both at the beginning of a turn of its loop, so a write that the leader has just acknowledged may not be counted in its `commit` until the next turn, a tick later at most |
-| `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), to how many other nodes the thread is connected (2 when all three nodes are up), whether it is ready, to how many nodes it is sending a snapshot (`sending`), whether it is loading one (`loading`), and the number of changes of the members the shard has got to (`members_epoch`; the shards follow the first one). A thread publishes the figures of its shard at the beginning of every turn of its loop, which on a thread without work is once per tick |
+| `shards_ready`, `ready` | Shards that are ready, and `1` when every shard is. A node answers `PING` as soon as it listens, before its shards know a leader. A shard is ready once it knows a leader, has executed its log up to what was committed when it first knew one after the start, and is not in the middle of being sent a snapshot; on the node that leads, once it also serves. A shard of a node that joined, or came back empty, is ready only when it has caught up and `node.meta` says so. Wait for `ready:1` after starting a node rather than sending a command until it is taken. It does not say that a follower has everything the leader has: compare `applied` with the leader's `commit` for that, to within a tick: a thread publishes both at the beginning of a turn of its loop, so a write that the leader has just acknowledged may not be counted in its `commit` until the next turn, a tick later at most |
+| `shards_catching_up` | Shards of this node that have not caught up since the node joined its cluster or came back to it empty. Such a shard gives no vote and is not ready, so this is where a cluster that waits for a leader shows why it has none; see [A node that starts on an empty directory](#a-node-that-starts-on-an-empty-directory) |
+| `founded`, `founding_waits_for` | `founded:0` until the cluster of this node is founded, and for a node that joins until a member has told it whose member it is; then the first nodes of the cluster that this node has no connection to, with commas between them; see [Founding a cluster](#founding-a-cluster) |
+| `shard_N` | Per shard: its role here, whether it serves, its leader, the term, how far the log is committed and executed (`commit`, `applied`), to how many other nodes the thread is connected (2 when all three nodes are up), whether it is ready, to how many nodes it is sending a snapshot (`sending`), whether it is loading one (`loading`), whether it has not caught up since the node was empty (`catching_up`: `join`, or `back` for a node that had been a member before; `0` otherwise), and the number of changes of the members the shard has got to (`members_epoch`; the shards follow the first one). A thread publishes the figures of its shard at the beginning of every turn of its loop, which on a thread without work is once per tick |
 | `peer_frames_dropped` | Messages for other nodes dropped because a connection's output was full; the protocol sends again what matters |
-| `raft_*` | Counters of the shards' members, added up; among them `raft_compactions` (logs cut), `raft_snapshots_sent`, `raft_loads_done` (snapshots of another node loaded), `raft_time_entries` (see [Expiry](#expiry-and-time)), `raft_writes_shed` (writes answered `-TRYAGAIN` under backlog) |
+| `raft_*` | Counters of the shards' members, added up; among them `raft_compactions` (logs cut), `raft_snapshots_sent`, `raft_loads_done` (snapshots of another node loaded), `raft_time_entries` (see [Expiry](#expiry-and-time)), `raft_writes_shed` (writes answered `-TRYAGAIN` under backlog), `raft_short_answers` (answers a leader dropped because the member said that its log ends before entries it had acknowledged) and `raft_snapshots_held` (snapshots held back until the member answered a heartbeat) |
 
 | `max_memory`, `node_N_max_memory`, `max_memory_mismatches` | The `--max-memory` of this node, that of each other node as it said when it last connected (the line is missing until it has), and how many of them differ from this node's; see [Memory](#memory) |
 
@@ -944,7 +1018,9 @@ votes.
 **A node that lost its data directory** is replaced in the same way. It cannot come
 back under its id: a start on the emptied directory is refused
 ([A start that is refused](#a-start-that-is-refused)), because the others count on what
-the node had acknowledged and voted for. Start a new node under the next id with
+the node had acknowledged and voted for, and a start that is forced with
+`--cluster-state join` or `new` ends as said under
+[A node that starts on an empty directory](#a-node-that-starts-on-an-empty-directory). Start a new node under the next id with
 `--cluster-state join`, at an address of its own (that of the lost node stays its
 address until it is removed), add and promote it, and remove the id that is lost. While the old id is a member that does not answer,
 `MEMBER LIST` on the leader has it with `connected=0`:
@@ -1013,6 +1089,11 @@ looked for:
   node under the next id.
 - **One learner at a time, one change at a time.** A change is finished in every shard
   before the next is taken, whichever node leads by then.
+- **After a change, let every node get to it before you give up a machine.** `+OK` says that
+  the node which made the change has it in every shard. Another node goes by the voters of
+  before until it has made the change as well, and if it has to elect a leader meanwhile it
+  may need one of them. So do not empty the directory of a voter before every other node
+  shows the new `members_epoch` in each `shard_N` of `INFO replication`.
 - **Caught up** means, in every shard: the leader has heard from the node, sends it
   entries as they come rather than a snapshot, and the node is within 4096 entries of
   the end of the leader's log. A learner is promoted when it is caught up. A `REMOVE` is
@@ -1079,9 +1160,10 @@ waits.
   shard has applied one, so that every shard ends with the same members. A node that
   ends between the two leaves shards with different members, and whichever node leads
   them next finishes the change.
-- A node that is started with `--cluster-state new` by mistake where `join` was meant
-  forms a cluster of its own with what `--peers` names, and stops when the real cluster
-  tells it otherwise.
+- A node that is started with `--cluster-state new` by mistake where `join` was meant stops
+  if `--peers` names nodes of the cluster: they tell it that other nodes have founded it.
+  Alone in `--peers` it founds a cluster of its own, and stops when a node of the real
+  cluster that counts it as a member reaches it.
 - Every thread connects to the members of its own shard, at the addresses the members
   have, and stops connecting to a node that was removed. The node with the lower id connects, as before; a node that has had
   no connection to one with a lower id for 50 ticks connects itself, so that a node which
@@ -1179,10 +1261,12 @@ waits.
   lose an answered write or elect two leaders for one term: they count on both. The
   server refuses what it can recognise:
   - **An emptied or missing directory is refused at the start**, unless the node is told
-    that this is the first start of a new cluster (`--cluster-state new`; the message is
-    in [the table above](#a-start-that-is-refused)). Do not give `--cluster-state new` to
-    a node of a cluster that exists: it is the one way left to start a node that has
-    forgotten everything, and the damage is the one described here.
+    that this is the first start of a new cluster (`--cluster-state new`) or that it is
+    to join one (`--cluster-state join`; the messages are in
+    [the table above](#a-start-that-is-refused)). Do not give either to a node of a
+    cluster that exists under the id it had. What becomes of a node that is started so all
+    the same is under
+    [A node that starts on an empty directory](#a-node-that-starts-on-an-empty-directory).
   - **A node whose log ends before what the leader counts on stops**, before it votes,
     answers another node or writes anything, and whenever it is started again:
 
@@ -1199,16 +1283,136 @@ waits.
     or between its start and the leader's first message, in which it may already have
     voted. A copy of a data directory is not a backup of a node; a backup of the data is
     what a client reads from the cluster.
+
+### A node that starts on an empty directory
+
+A node whose directory is empty may be new, or it may have been a member under the same
+id and have lost its disk. The second has forgotten the entries it acknowledged and the
+votes it gave, and the others count on both: with its vote, a node that lacks an answered
+write can be elected, and the write is gone. Nothing in an empty directory tells the two
+apart. The other nodes do:
+
+- **A node that is started with `--cluster-state new` votes for nobody before its cluster is
+  founded** ([above](#founding-a-cluster)), which takes every first node at the same time.
+  Nodes that are founded already say so and take part in no second founding. Their list of
+  the first nodes has another number for this node than the one it has just drawn, so the
+  node knows that it has lost its disk:
+
+  ```text
+  shardcoredb: cluster 7 was founded before (mark 4410d9c1e07f2b68), and with this node: its data directory was lost. The node is a member that holds nothing. It gives no vote in a shard before it has caught up there
+  ```
+
+- **`--peers` has to name the nodes that the cluster began with**, in the same way as on the
+  first start of this node, and not the members of today. A node that is told that its
+  cluster was founded by others than it was started with takes nothing and stops:
+
+  ```text
+  shardcoredb: event loop failed: this node cannot be of cluster 7: node 2 is of a cluster that was founded by the nodes [1], and this node was started to found one with the nodes [5, 6]. The server stops. If --peers was wrong, empty the data directory and start the node again with the first nodes of the cluster as --peers; otherwise it is of another cluster
+  ```
+
+  Every node of a cluster with a mark can say who the first nodes were. In a cluster that
+  was begun by an earlier version, a node that joined later cannot. A node that comes back
+  and is told of its cluster by such a one goes by no list, and says so. It has no members
+  (`cluster_nodes:0`) until the cluster names them, with the first change of the members in
+  the log of each shard or with a snapshot, and has not caught up before. If it then meets
+  a node that knows the first nodes, and they are others than its `--peers`, it stops with
+  the message above. After a restart the list is not compared any more.
+- **A node that holds nothing gives no vote in a shard before it has caught up there**,
+  whether it came back like that or joined, and does not ask to be elected. `node.meta`
+  names those shards before any of them runs, and that holds over restarts. A shard has
+  caught up when its log holds everything up to a commit index that a leader sent it, at
+  an entry of that leader's term: what the cluster had committed when that leader was
+  elected is then in its log again. A snapshot that ends at such an entry does the same.
+
+  ```text
+  shardcoredb: shard 0 has caught up with the leader of its group: it holds what that leader has committed, and votes from here on
+  ```
+
+- **A leader that counts on what the node had acknowledged stops it**, as
+  [above](#what-does-not-change).
+- **A node that is started with `--cluster-state join` under an id that a member has as a
+  voter stops**: it was a member before.
+
+  ```text
+  shardcoredb: event loop failed: shard 0 cannot go on: a member of the cluster has this node as a voter of the shard's group (after 0 changes of its members), and the node was started to join with an empty data directory: this member has lost entries that it had acknowledged. ...
+  ```
+
+- **Nodes with different marks take nothing from each other.** Two clusters that were given
+  the same id by mistake stay apart, and say so once per node, with one exception: if a node
+  of the other cluster has this node in its members, and this node does not have that one in
+  its own, this node stops. That is what its own cluster looks like to a node that was
+  founded a second time by mistake, and a healthy node is stopped by it as well when a stray
+  node of another cluster with the same id counts it as a member. Started again, it goes on
+  until it meets that node again; stop the stray node. Give every cluster an id of its own.
+
+A node that was founded with its cluster, or has caught up, is an ordinary member, and
+nothing of this concerns it again. While a member that came back empty has not caught up
+it does not count for what the cluster can lose: before another voter is stopped or
+removed, wait until it says `ready:1`.
+
+**What stays open.**
+
+- **A cluster that began with one node and has grown.** Its first node has nobody to ask
+  when it is founded. If it loses its disk, the command it is started with every day does not
+  take the empty directory. If `--cluster-state new` is in that command, with the `--peers` the
+  node had at first, it founds a cluster of its own and answers writes, until it
+  meets a node of the cluster it was a member of. Then it stops and says so. Nothing is
+  merged: the writes it answered in between are in its directory only. The same goes for
+  the first nodes of a larger cluster if *all* of them come back empty with `new` and none
+  of them reaches a node that was added later, and for a node that comes back with a wrong
+  `--peers` that names only itself, or only nodes that are empty as well, as long as it
+  meets no other. This is the reason to have
+  `--cluster-state new` in no start script.
+- **A node that lost its disk together with a majority of the others.** An answered write is
+  on a majority, and no rule brings it back when that is gone.
+- **A leader of an earlier term that never counted on the node.** A node gives its vote in an
+  election, loses its disk and is started again while the leader it elected cannot reach it.
+  A leader of an earlier term, which has not heard of the election yet and has had no answer
+  of this node in its own term, sends the node its log and counts what it answers. The two
+  can form a majority that the node had already given to the other leader: two leaders answer
+  writes, and those of one of them are lost.
+
+  For the first shard this takes an old leader that was kept from running for longer than an
+  election takes, since the others elect nobody while they hear from it. For the other shards
+  it does not: the node that leads the first shard has their leadership moved to itself by
+  an election that does not wait for the old leader to be silent. So it is enough that a node
+  loses its disk and is started again within about one to two seconds of an election in which
+  it voted, and that the new leader does not reach it in that time.
+
+  It needs both a disk that is lost and a start at once. **A container whose data directory is
+  not on a volume does just that with every restart**, see
+  [below](#the-data-directory-has-to-outlive-the-process).
+- **`--wal-sync never`**: all of this rests on what is synced. A node whose machine lost
+  power may have neither its entries nor its vote.
+
+### The data directory has to outlive the process
+
+`--data-dir` belongs on a disk that is still there when the process is started again: in a
+container on a volume, in Kubernetes on a persistent volume of each node's own, and never on
+the writable layer of a container that is replaced at a restart, on a tmpfs or on the local
+disk of a machine that is given back. What looks like a harmless restart is a lost disk
+otherwise. With the command of every day such a node is refused; with `--cluster-state new`
+in its command it comes back empty every time, and each time it
+
+- gives no vote and is not ready before it has been sent everything again, so that the cluster
+  has one voter less to lose;
+- is stopped by the leader that counted on it, until another leader is elected;
+- may be in one of the cases above that stay open, where answered writes are lost.
+
+A supervisor that starts a node again should therefore use the command without
+`--cluster-state`, and a node whose directory is gone should be
+[replaced](#replacing-a-node).
+
 ## Upgrading
 
 A server reads the data directory of the version before it and brings it forward at its
 first start. The version before does not read a directory that a newer server has
-written (`/data/n1/node.meta has format version 2, this server reads version 1`), so
+written (`/data/n1/node.meta has format version 3, this server reads the versions 1 and 2`), so
 there is no way back, and nodes of two versions of the protocol between nodes refuse
 each other:
 
 ```text
-shardcoredb: shard 0: refused a connection with a node: the peer speaks protocol version 1, this server speaks version 2. Nodes that speak different versions of the peer protocol do not replicate with each other: run the same version of the server on every node
+shardcoredb: shard 0: refused a connection with a node: the peer speaks protocol version 2, this server speaks version 3. Nodes that speak different versions of the peer protocol do not replicate with each other: run the same version of the server on every node
 ```
 
 So a cluster is upgraded as a whole: stop every node, then start every node with the new
@@ -1217,6 +1421,22 @@ has every write it had, writes `node.meta` anew in the version of the new server
 reads its snapshots of the older format until the shards write new ones. A start that
 is interrupted where `node.meta` is written anew leaves the old file, and the next start
 goes on.
+
+**A cluster of which fewer than a majority of the nodes ever started before the upgrade has
+to be begun anew.** The nodes that had started are taken as founded; the others find that the
+cluster exists, take themselves for nodes that lost their disks, and give no vote. So no leader
+is ever elected, as there was none before the upgrade, and no write was ever taken: stop every
+node, empty the data directory of each, and start all of them with `--cluster-state new`.
+
+**Never empty a cluster that ever had a leader: it may hold writes.** If a majority of its
+nodes had started before the upgrade, 2 of 3 for instance, it may have had one. Such a cluster
+goes on with the nodes that had started, and the others catch up when they are started with
+it.
+
+A cluster that was begun by a server before the founding was recorded has no mark, and is
+taken as founded. Its nodes go on among themselves and take in nodes that join, and a node
+of it that comes back empty is told that the cluster exists. A node of a cluster with a
+mark and one without refuse each other.
 
 Nodes that are replaced one after the other also arrive: the first new node is refused
 by the two old ones, which go on; once the second is new, the two new ones are the
@@ -1287,6 +1507,9 @@ Not verified:
   three limits.
 - **An older copy of a data directory after a change of leader**: not recognised, as said
   under [What does not change](#what-does-not-change).
+- **A node that comes back empty under its id** loses no answered write in the tests on
+  real nodes and in the simulation; the cases that stay open are under
+  [A node that starts on an empty directory](#a-node-that-starts-on-an-empty-directory).
 - **A lock on a network file system.**
 - **Clocks that run at different speeds.** Clocks that are stepped by seconds, forwards
   and back, are a fault of the linearizability test (`clock-skew`); a clock that runs
