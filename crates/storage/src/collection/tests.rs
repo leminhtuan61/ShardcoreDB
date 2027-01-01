@@ -1084,6 +1084,143 @@ fn writes_whose_need_is_free_are_stored() {
     }
 }
 
+/// [`Engine::hash_changes_need`] and [`Engine::set_changes_need`]: before
+/// each of many changes of one hash or set that are made one after the
+/// other, what the ones before it have taken and what it needs itself are no
+/// more than was said for all of them.
+#[test]
+fn many_changes_of_a_collection_take_no_more_than_their_need() {
+    /// A set has members without a value, which differ in length instead.
+    enum Change {
+        Set(Vec<(Vec<u8>, Vec<u8>)>),
+        Remove(Vec<Vec<u8>>),
+        Expiry(SetExpiry),
+        Del,
+    }
+    let (mut most, mut changes_made) = ([0.0f64; 2], 0);
+    let seeds = if cfg!(miri) { 2 } else { 24 * more_runs() };
+    for seed in 0..seeds {
+        let mut rng = Rng(seed);
+        let limits = if seed % 3 == 0 {
+            Limits::default()
+        } else {
+            SMALL
+        };
+        let config = Config {
+            max_segments: 4_000,
+            ..TINY
+        };
+        let mut engine = engine(config, limits);
+        let fields = [6, 40, 200, 1_000][rng.below(4) as usize];
+        for round in 0..if cfg!(miri) { 4 } else { 60 } {
+            let is_set = rng.one_in(2);
+            let key = format!("{}:{}", if is_set { "set" } else { "key" }, rng.below(3));
+            let key = key.into_bytes();
+            let longest = [1, 12, 30, 2_000][rng.below(4) as usize];
+            let count = [3, 30, 200][rng.below(3) as usize];
+            let removes = rng.one_in(2);
+            let name = |n: u64| {
+                let padding = if is_set { n * 7 % longest } else { 0 };
+                format!("f{n}{}", "m".repeat(padding as usize)).into_bytes()
+            };
+            let changes: Vec<Change> = (0..1 + rng.below(count))
+                .map(|_| match rng.below(40) {
+                    0 => Change::Del,
+                    1..4 => Change::Expiry(SetExpiry::At(1_000)),
+                    4..7 => Change::Expiry(SetExpiry::Never),
+                    7..12 if removes => Change::Remove(
+                        (0..1 + rng.below(fields))
+                            .map(|_| name(rng.below(fields)))
+                            .collect(),
+                    ),
+                    _ => Change::Set(
+                        (0..[1, 1, 1, 3, 12, 60][rng.below(6) as usize])
+                            .map(|_| {
+                                let field = name(rng.below(fields));
+                                let length = if is_set { 0 } else { rng.below(longest) };
+                                (field, vec![b'v'; length as usize])
+                            })
+                            .collect(),
+                    ),
+                })
+                .collect();
+            let all: Vec<(&[u8], &[u8])> = changes
+                .iter()
+                .flat_map(|change| match change {
+                    Change::Set(pairs) => &pairs[..],
+                    _ => &[],
+                })
+                .map(|(field, value)| (&field[..], &value[..]))
+                .collect();
+            let members: Vec<&[u8]> = all.iter().map(|pair| pair.0).collect();
+            let need = if is_set {
+                engine.set_changes_need(&key, &members, 0)
+            } else {
+                engine.hash_changes_need(&key, &all, 0)
+            };
+            let free = engine.free_bytes();
+            let mut removed = false;
+            for (nth, change) in changes.iter().enumerate() {
+                // As a write does that finds the log full.
+                engine.clean_to_quiescence(10_000, 0);
+                let taken = free.saturating_sub(engine.free_bytes());
+                let own = match change {
+                    Change::Set(pairs) if is_set => {
+                        let members: Vec<&[u8]> = pairs.iter().map(|pair| &pair.0[..]).collect();
+                        let own = engine.set_add_need(&key, &members, 0);
+                        engine.set_add(&key, &members, 0).unwrap();
+                        own
+                    }
+                    Change::Set(pairs) => {
+                        let pairs: Vec<(&[u8], &[u8])> =
+                            pairs.iter().map(|(f, v)| (&f[..], &v[..])).collect();
+                        let own = engine.hash_set_need(&key, &pairs, 0);
+                        engine.hash_set(&key, &pairs, false, 0).unwrap();
+                        own
+                    }
+                    Change::Remove(names) => {
+                        let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+                        if is_set {
+                            engine.set_remove(&key, &names, 0).unwrap();
+                        } else {
+                            engine.hash_del(&key, &names, 0).unwrap();
+                        }
+                        removed = true;
+                        0
+                    }
+                    Change::Expiry(expiry) => {
+                        let own = engine.set_expiry_need(&key, *expiry, 0);
+                        engine.set_expiry(&key, *expiry, 0).unwrap();
+                        own
+                    }
+                    Change::Del => {
+                        engine.del(&key, 0);
+                        0
+                    }
+                };
+                // A deadline for a collection that no write here has made larger
+                // is not in the need of the writes.
+                if !all.is_empty() {
+                    // Chunks put together are not foreseen.
+                    let own = if removed { 0 } else { own };
+                    assert!(
+                        taken + own <= need,
+                        "seed {seed}, round {round}, change {nth}: {taken} + {own} of {need}"
+                    );
+                    let most = &mut most[usize::from(is_set)];
+                    *most = most.max((taken + own) as f64 / need as f64);
+                }
+                changes_made += 1;
+            }
+            engine.check_invariants();
+        }
+    }
+    println!("{changes_made} changes, at most {most:.2?} of the need");
+    if !cfg!(miri) {
+        assert!(changes_made > 10_000 && most.iter().all(|&most| most > 0.4));
+    }
+}
+
 /// With the log full to the last byte and nothing to clean, fields can
 /// still be removed, until nothing is left.
 #[test]
