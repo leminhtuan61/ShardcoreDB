@@ -16,7 +16,8 @@
 //! The stream is a function of the seed alone. It covers `GET`, `MGET`,
 //! `SET` with every option, `SETEX`, `PSETEX`, `MSET`, `MSETNX`, `DEL`,
 //! `EXISTS`, the `INCR`
-//! and `EXPIRE` families, `TTL`, `PTTL`, `PERSIST` and `DBSIZE`, valid and
+//! and `EXPIRE` families, `TTL`, `PTTL`, `PERSIST`, `DBSIZE`, the commands
+//! on hashes and `TYPE`, valid and
 //! invalid, over a few dozen keys, so that commands collide on the same keys all the
 //! time. Every fourth key has the hash tag `{t}`, so those keys are on one
 //! shard of ShardcoreDB. `MSETNX` is sent with those keys, with one key, or
@@ -26,6 +27,26 @@
 //! and are only sent the first two. Commands are sent in pipelined batches of random size over several
 //! connections, used one at a time: each batch is answered in full by both
 //! servers before the next one is sent, so both see the same sequence.
+//!
+//! # Hashes
+//!
+//! Every type of command is sent to every key, so commands meet keys of the
+//! other type all the time. One key in four is mostly left alone by the
+//! commands that are not about hashes: the hashes on those keys live long
+//! enough to gain hundreds of fields and to lose them again.
+//!
+//! Neither server promises an order of the fields. The replies to
+//! `HGETALL`, `HKEYS` and `HVALS` are compared as sorted lists, of pairs in
+//! the case of `HGETALL`; all other replies are compared as they are.
+//!
+//! An `HDEL` that removes the last field removes the key, and with it the
+//! deadline. The harness does not follow the fields, so after an `HDEL` it
+//! accepts two kinds of replies to `TTL` and `PTTL`: within the bounds of
+//! the deadline on both servers, or the same reply without a time to live
+//! on both.
+//!
+//! A replicated node (`--replicated-node`) refuses these commands; none is
+//! sent to it.
 //!
 //! # Time
 //!
@@ -110,7 +131,8 @@ Options:
       --connections <N>         Connections to each server [default: 4]
       --redis-version <V>       Fail unless the Redis server reports this version
       --replicated-node         ShardcoreDB is a replicated node: its DBSIZE may count a key
-                                that has run out until a write names the key
+                                that has run out until a write names the key, and it is
+                                sent no commands on hashes, which it refuses
       --multi-key <atomic|split>
                                 What ShardcoreDB was started with: with split, as on a
                                 replicated node, MSETNX is not sent on keys of several
@@ -301,8 +323,14 @@ enum Kind {
     Expire { when: Expiry, compares: bool },
     /// `PERSIST`.
     Persist,
-    /// `INCR`, `DECR`, `INCRBY`, `DECRBY`: keep the deadline of the key.
+    /// `INCR`, `DECR`, `INCRBY`, `DECRBY`, and `HSET`, `HSETNX` and
+    /// `HINCRBY`: change the key or create it, and keep its deadline.
     Incr,
+    /// `HDEL`: like `Incr`, but it may also remove the key.
+    Hdel,
+    /// `HKEYS` and `HVALS`, or `HGETALL` if `pairs`: a read whose reply is a
+    /// list in no particular order.
+    Unordered { pairs: bool },
     /// `DBSIZE`: depends on every key, names none.
     Dbsize,
 }
@@ -349,6 +377,8 @@ struct Generator {
     start_ms: i64,
     /// `MSETNX` is also sent with keys of several shards.
     msetnx_across_shards: bool,
+    /// Whether commands on hashes are part of the stream.
+    hashes: bool,
 }
 
 /// A time argument of a command and what it means.
@@ -359,7 +389,7 @@ struct Time {
 }
 
 impl Generator {
-    fn new(seed: u64, keys: usize, start_ms: i64) -> Self {
+    fn new(seed: u64, keys: usize, start_ms: i64, hashes: bool) -> Self {
         Self {
             rng: Rng(seed),
             // Names of different lengths, so that the items differ in size.
@@ -371,11 +401,26 @@ impl Generator {
                 .collect(),
             start_ms,
             msetnx_across_shards: false,
+            hashes,
         }
     }
 
+    /// Any key. Those that are kept for hashes come up less often.
     fn key(&mut self) -> usize {
-        self.rng.below(self.keys.len() as u64) as usize
+        let key = self.rng.below(self.keys.len() as u64) as usize;
+        if self.hashes && key % 4 == 1 && !self.rng.one_in(8) {
+            return key - 1;
+        }
+        key
+    }
+
+    /// The key of a command on a hash: mostly one of those kept for hashes.
+    fn hash_key(&mut self) -> usize {
+        let kept = (self.keys.len() + 2) / 4;
+        if kept == 0 || self.rng.one_in(6) {
+            return self.key();
+        }
+        self.rng.below(kept as u64) as usize * 4 + 1
     }
 
     fn several_keys(&mut self, most: i64) -> Vec<usize> {
@@ -566,7 +611,138 @@ impl Generator {
         })
     }
 
+    /// The name of a field: from a small set, from a large one, or odd.
+    fn field(&mut self) -> Vec<u8> {
+        match self.rng.below(100) {
+            0..45 => format!("f{}", self.rng.below(24)).into_bytes(),
+            45..94 => format!("field:{}", self.rng.below(600)).into_bytes(),
+            94..99 => self
+                .rng
+                .pick(&[
+                    "", "0", "-1", "127", "128", "-32769", "007", "+1", "a b", "F1",
+                ])
+                .as_bytes()
+                .to_vec(),
+            // Longer than a one-byte length can say, and than a chunk.
+            _ => vec![b'n'; [63, 64, 300, 5_000][self.rng.below(4) as usize]],
+        }
+    }
+
+    /// Fields of one command: a few, now and then hundreds.
+    fn fields(&mut self, often: i64) -> Vec<Vec<u8>> {
+        let count = if self.rng.one_in(8) {
+            self.rng.between(20, 300)
+        } else {
+            self.rng.between(1, often)
+        };
+        (0..count).map(|_| self.field()).collect()
+    }
+
+    /// `NAME key`, for a command on a hash.
+    fn hash_simple(&mut self, name: &str, kind: Kind) -> Command {
+        let key = self.hash_key();
+        self.simple(name, vec![key], kind)
+    }
+
+    /// `NAME key field [field ...]`.
+    fn hash_fields(&mut self, name: &str, fields: Vec<Vec<u8>>, kind: Kind) -> Command {
+        let key = self.hash_key();
+        let mut args = vec![self.name(name), self.keys[key].clone()];
+        args.extend(fields);
+        Command::new(args, vec![key], kind)
+    }
+
+    fn hset(&mut self) -> Command {
+        let fields = self.fields(4);
+        let many = fields.len() > 4;
+        let mut args = Vec::with_capacity(2 * fields.len());
+        for field in fields {
+            args.push(field);
+            args.push(if many && !self.rng.one_in(50) {
+                let len = self.rng.between(0, 40) as usize;
+                vec![b'v'; len]
+            } else {
+                self.value()
+            });
+        }
+        self.hash_fields("HSET", args, Kind::Incr)
+    }
+
+    /// A command on a hash, or `TYPE`.
+    fn hash_command(&mut self) -> Command {
+        match self.rng.below(100) {
+            0..20 => self.hset(),
+            20..26 => {
+                let args = vec![self.field(), self.value()];
+                self.hash_fields("HSETNX", args, Kind::Incr)
+            }
+            26..38 => {
+                let field = self.field();
+                self.hash_fields("HGET", vec![field], Kind::Plain)
+            }
+            38..46 => {
+                let fields = self.fields(6);
+                self.hash_fields("HMGET", fields, Kind::Plain)
+            }
+            46..51 => self.hash_simple("HGETALL", Kind::Unordered { pairs: true }),
+            51..54 => self.hash_simple("HKEYS", Kind::Unordered { pairs: false }),
+            54..57 => self.hash_simple("HVALS", Kind::Unordered { pairs: false }),
+            57..70 => {
+                let fields = self.fields(5);
+                self.hash_fields("HDEL", fields, Kind::Hdel)
+            }
+            70..75 => {
+                let field = self.field();
+                self.hash_fields("HEXISTS", vec![field], Kind::Plain)
+            }
+            75..80 => {
+                let field = self.field();
+                self.hash_fields("HSTRLEN", vec![field], Kind::Plain)
+            }
+            80..84 => self.hash_simple("HLEN", Kind::Plain),
+            84..95 => {
+                let args = vec![self.field(), self.delta()];
+                self.hash_fields("HINCRBY", args, Kind::Incr)
+            }
+            95..98 => self.hash_simple("TYPE", Kind::Plain),
+            _ => self.malformed_hash_command(),
+        }
+    }
+
+    /// A command on a hash with the wrong number of arguments.
+    fn malformed_hash_command(&mut self) -> Command {
+        let key = self.hash_key();
+        let (name, counts) = [
+            ("HSET", &[0, 1, 2, 4, 6][..]),
+            ("HSETNX", &[0, 1, 2, 4]),
+            ("HGET", &[0, 1, 3]),
+            ("HMGET", &[0, 1]),
+            ("HGETALL", &[0, 2]),
+            ("HKEYS", &[0, 2]),
+            ("HVALS", &[0, 2]),
+            ("HDEL", &[0, 1]),
+            ("HEXISTS", &[0, 1, 3]),
+            ("HSTRLEN", &[0, 1, 3]),
+            ("HLEN", &[0, 2]),
+            ("HINCRBY", &[0, 1, 2, 4]),
+            ("TYPE", &[0, 2]),
+        ][self.rng.below(13) as usize];
+        let count = counts[self.rng.below(counts.len() as u64) as usize];
+        let mut args = vec![self.name(name)];
+        args.extend((0..count).map(|n| {
+            if n == 0 {
+                self.keys[key].clone()
+            } else {
+                b"1".to_vec()
+            }
+        }));
+        Command::new(args, Vec::new(), Kind::Fails)
+    }
+
     fn next(&mut self) -> Command {
+        if self.hashes && self.rng.below(100) < 40 {
+            return self.hash_command();
+        }
         match self.rng.below(1000) {
             0..80 => {
                 let key = self.key();
@@ -853,6 +1029,17 @@ struct KeyState {
     /// no command has looked it up since: a server may still count it in
     /// `DBSIZE`.
     lingering: bool,
+    /// An `HDEL` since `deadline` was noted may have removed the key, and
+    /// its deadline with it.
+    maybe_removed: bool,
+}
+
+impl KeyState {
+    /// The key has this deadline now, or none.
+    fn set_deadline(&mut self, deadline: Option<(i64, i64)>) {
+        self.deadline = deadline;
+        self.maybe_removed = false;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -879,7 +1066,7 @@ struct Stats {
     batches: u64,
     /// Commands of the stream by name: one count per entry of
     /// [`COMMAND_NAMES`], and a last one for any other name.
-    by_name: [u64; COMMAND_NAMES.len() + 1],
+    by_name: ByName,
     /// The racy replies to commands of the stream, by command name (as in
     /// `by_name`), class of the reply of Redis and class of the reply of
     /// ShardcoreDB: how many there were, and how many of them differed.
@@ -889,9 +1076,18 @@ struct Stats {
     batch_micros: Vec<u64>,
 }
 
+#[derive(Debug)]
+struct ByName([u64; COMMAND_NAMES.len() + 1]);
+
+impl Default for ByName {
+    fn default() -> Self {
+        Self([0; COMMAND_NAMES.len() + 1])
+    }
+}
+
 /// The commands the stream is made of, in the order the summary lists
 /// them.
-const COMMAND_NAMES: [&str; 23] = [
+const COMMAND_NAMES: [&str; 36] = [
     "GET",
     "MGET",
     "EXISTS",
@@ -915,6 +1111,19 @@ const COMMAND_NAMES: [&str; 23] = [
     "PERSIST",
     "PING",
     "NOSUCHCOMMAND",
+    "HSET",
+    "HSETNX",
+    "HGET",
+    "HMGET",
+    "HGETALL",
+    "HDEL",
+    "HEXISTS",
+    "HLEN",
+    "HKEYS",
+    "HVALS",
+    "HSTRLEN",
+    "HINCRBY",
+    "TYPE",
 ];
 
 /// Where `command` is counted in [`Stats::by_name`].
@@ -988,6 +1197,46 @@ fn is_error(reply: &[u8]) -> bool {
     reply.first() == Some(&b'-')
 }
 
+fn is_wrong_type(reply: &[u8]) -> bool {
+    reply.starts_with(b"-WRONGTYPE ")
+}
+
+/// The elements of an array of bulk strings, sorted, or the pairs of
+/// neighbours, sorted. `None` for any other reply.
+fn sorted_elements(reply: &[u8], pairs: bool) -> Option<Vec<Vec<&[u8]>>> {
+    fn length(rest: &mut &[u8], mark: u8) -> Option<usize> {
+        let end = rest.windows(2).position(|window| window == b"\r\n")?;
+        let line = rest[..end].strip_prefix(&[mark])?;
+        *rest = &rest[end + 2..];
+        std::str::from_utf8(line).ok()?.parse().ok()
+    }
+    let mut rest = reply;
+    let count = length(&mut rest, b'*')?;
+    let mut elements = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = length(&mut rest, b'$')?;
+        elements.push(rest.get(..len)?);
+        rest = rest.get(len..)?.strip_prefix(b"\r\n")?;
+    }
+    let size = if pairs { 2 } else { 1 };
+    if !rest.is_empty() || !count.is_multiple_of(size) {
+        return None;
+    }
+    let mut groups: Vec<Vec<&[u8]>> = elements.chunks(size).map(<[_]>::to_vec).collect();
+    groups.sort_unstable();
+    Some(groups)
+}
+
+/// Whether two replies to a command of this kind say the same.
+fn replies_agree(kind: &Kind, redis: &[u8], shardcoredb: &[u8]) -> bool {
+    match *kind {
+        _ if redis == shardcoredb => true,
+        Kind::Unordered { pairs } => sorted_elements(redis, pairs)
+            .is_some_and(|elements| sorted_elements(shardcoredb, pairs) == Some(elements)),
+        _ => false,
+    }
+}
+
 fn parse_integer(reply: &[u8]) -> Option<i64> {
     let text = std::str::from_utf8(reply).ok()?;
     text.strip_prefix(':')?.strip_suffix("\r\n")?.parse().ok()
@@ -1031,7 +1280,7 @@ fn judge(
         if let Some((lo, hi)) = state.deadline {
             if hi.saturating_add(SLACK_MS) < a {
                 // The deadline has passed on both servers: the key is gone.
-                state.deadline = None;
+                state.set_deadline(None);
                 state.lingering = true;
                 stats.expirations += 1;
             } else if lo.saturating_sub(SLACK_MS) <= b {
@@ -1041,7 +1290,10 @@ fn judge(
         expiring |= state.tainted;
         // Both servers removed the key if it had run out; a replicated
         // node only if the command is a write.
-        let read = matches!(command.kind, Kind::Plain | Kind::Ttl { .. });
+        let read = matches!(
+            command.kind,
+            Kind::Plain | Kind::Ttl { .. } | Kind::Unordered { .. }
+        );
         if looked_up && !(replicated_node && read) {
             state.lingering = false;
         }
@@ -1065,19 +1317,30 @@ fn judge(
             when_lo.saturating_sub(SLACK_MS) <= hi && when_hi.saturating_add(SLACK_MS) >= lo;
     }
 
-    let same = redis == shardcoredb;
+    let same = replies_agree(&command.kind, redis, shardcoredb);
     if command.kind == Kind::Fails && !(is_error(redis) && is_error(shardcoredb)) {
         return Err("the command is malformed, yet a server accepted it".to_owned());
     }
     // Whether a command is rejected never depends on the key, except for
-    // the counters, which reject a value that is not a number.
+    // the counters, which reject a value that is not a number, and for a
+    // key of the wrong type.
     let error_differs = !same && (is_error(redis) || is_error(shardcoredb));
-    if error_differs && command.kind != Kind::Incr {
+    let wrong_type = is_wrong_type(redis) || is_wrong_type(shardcoredb);
+    if error_differs && command.kind != Kind::Incr && !wrong_type {
         return Err("one server rejects the command, the other does not".to_owned());
     }
     if expiring || too_close {
         stats.racy += 1;
         stats.racy_differed += u64::from(!same);
+    } else if let Kind::Ttl { .. } = command.kind
+        && keys[command.keys[0]].maybe_removed
+        && same
+        && ReplyClass::of(redis) == ReplyClass::Negative
+    {
+        // The key went with its last field; if it is there, a later command
+        // has created it, without a deadline.
+        keys[command.keys[0]].set_deadline(None);
+        stats.exact += 1;
     } else if let (Kind::Ttl { unit_ms }, Some((lo, hi))) = (
         &command.kind,
         command.keys.first().and_then(|&key| keys[key].deadline),
@@ -1116,7 +1379,7 @@ fn judge(
     let unsure = (expiring || too_close) && !same;
     let failed = is_error(redis) && is_error(shardcoredb);
     match command.kind {
-        Kind::Plain | Kind::Fails | Kind::Ttl { .. } | Kind::Dbsize => {}
+        Kind::Plain | Kind::Fails | Kind::Ttl { .. } | Kind::Unordered { .. } | Kind::Dbsize => {}
         // Whatever the servers thought of the keys before, they are gone on
         // both now.
         Kind::Del if !failed => {
@@ -1158,17 +1421,17 @@ fn judge(
             if stored && (defines || !(expiring || state.tainted)) {
                 state.tainted &= !defines;
                 match expiry {
-                    Expiry::None => state.deadline = None,
+                    Expiry::None => state.set_deadline(None),
                     Expiry::Keep => {}
                     Expiry::In(ms) => {
-                        state.deadline = Some((a.saturating_add(ms), b.saturating_add(ms)));
+                        state.set_deadline(Some((a.saturating_add(ms), b.saturating_add(ms))));
                     }
                     // Stored, and expired already.
                     Expiry::At(at) if at.saturating_add(SLACK_MS) < a => {
-                        state.deadline = None;
+                        state.set_deadline(None);
                         state.lingering = true;
                     }
-                    Expiry::At(at) => state.deadline = Some((at, at)),
+                    Expiry::At(at) => state.set_deadline(Some((at, at))),
                 }
             } else if (expiring || unsure) && !failed {
                 taint(state);
@@ -1181,14 +1444,14 @@ fn judge(
                     taint(state);
                 }
             } else if redis == ONE {
-                state.deadline = match when {
+                state.set_deadline(match when {
                     // A time that is not in the future deletes the key.
                     Expiry::In(ms) if ms <= 0 => None,
                     Expiry::In(ms) => Some((a.saturating_add(ms), b.saturating_add(ms))),
                     Expiry::At(at) if at.saturating_add(SLACK_MS) < a => None,
                     Expiry::At(at) => Some((at, at)),
                     Expiry::None | Expiry::Keep => unreachable!("EXPIRE always has a time"),
-                };
+                });
             }
         }
         Kind::Persist => {
@@ -1196,11 +1459,19 @@ fn judge(
             if expiring {
                 taint(state);
             } else if redis == ONE {
-                state.deadline = None;
+                state.set_deadline(None);
+            }
+        }
+        Kind::Hdel => {
+            let state = &mut keys[command.keys[0]];
+            if expiring && !failed {
+                taint(state);
+            } else if ReplyClass::of(redis) == ReplyClass::Positive {
+                state.maybe_removed = true;
             }
         }
         Kind::Incr => {
-            // A counter keeps its deadline; one that is created has none,
+            // A counter or a hash keeps its deadline; one that is created has none,
             // and then the key had none before either.
             if expiring && !failed {
                 taint(&mut keys[command.keys[0]]);
@@ -1212,7 +1483,7 @@ fn judge(
 
 fn taint(state: &mut KeyState) {
     state.tainted = true;
-    state.deadline = None;
+    state.set_deadline(None);
 }
 
 // ---------------------------------------------------------------------------
@@ -1499,9 +1770,9 @@ impl Harness {
 /// seed print the same lines; the rest depends on timing and is marked so.
 /// Rows are in a fixed order.
 fn print_breakdown(stats: &Stats) {
-    assert_eq!(stats.by_name.iter().sum::<u64>(), stats.commands);
+    assert_eq!(stats.by_name.0.iter().sum::<u64>(), stats.commands);
     println!("commands by name (follows from the seed):");
-    for (index, &count) in stats.by_name.iter().enumerate() {
+    for (index, &count) in stats.by_name.0.iter().enumerate() {
         // Every known command has a line, also with a count of zero.
         if index < COMMAND_NAMES.len() || count > 0 {
             println!("  {:<14} {count:>10}", name_of(index));
@@ -1604,7 +1875,12 @@ fn run(options: &Options) -> io::Result<bool> {
     );
 
     let started = Instant::now();
-    let mut generator = Generator::new(options.seed, options.keys, now_ms());
+    let mut generator = Generator::new(
+        options.seed,
+        options.keys,
+        now_ms(),
+        !options.replicated_node,
+    );
     generator.msetnx_across_shards = !options.replicated_node && !options.split;
     // Both servers start without the keys of the test.
     let all_keys: Vec<usize> = (0..options.keys).collect();
@@ -1629,7 +1905,7 @@ fn run(options: &Options) -> io::Result<bool> {
         let resyncs = batch.len();
         batch.extend((0..size).map(|_| generator.next()));
         for command in &batch[resyncs..] {
-            harness.stats.by_name[name_index(command)] += 1;
+            harness.stats.by_name.0[name_index(command)] += 1;
         }
 
         let context = format!(
@@ -1656,7 +1932,14 @@ fn run(options: &Options) -> io::Result<bool> {
     // The state the stream left behind: every key's value and time to live.
     let mut last = harness.resync(&generator);
     for &key in &all_keys {
+        // `GET` of a hash is an error on both servers, `HGETALL` of a string
+        // as well.
         last.push(generator.simple("GET", vec![key], Kind::Plain));
+        if generator.hashes {
+            last.push(generator.simple("TYPE", vec![key], Kind::Plain));
+            last.push(generator.simple("HLEN", vec![key], Kind::Plain));
+            last.push(generator.simple("HGETALL", vec![key], Kind::Unordered { pairs: true }));
+        }
         last.push(generator.simple("PTTL", vec![key], Kind::Ttl { unit_ms: 1 }));
         last.push(generator.simple("TTL", vec![key], Kind::Ttl { unit_ms: 1000 }));
     }

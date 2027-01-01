@@ -243,6 +243,8 @@ impl ShardStore for Watched {
     }
 }
 
+common::collections::collections_of_field!(Watched, inner);
+
 impl ServerStore for Watched {
     fn peek(&self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
         self.inner.peek(key, now_ms)

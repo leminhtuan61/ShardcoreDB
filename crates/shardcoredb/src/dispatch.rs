@@ -123,8 +123,8 @@ use std::sync::Arc;
 
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
 use shardcoredb_storage::{
-    CleanerStats, EvictionStats, HashMapStore, KeyExpiry, LogStats, SetExpiry, ShardStore,
-    StoreError, Sweep,
+    CleanerStats, CollectionStore, EvictionStats, HashMapStore, KeyExpiry, LogStats, SetExpiry,
+    ShardStore, StoreError, Sweep,
 };
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -217,7 +217,7 @@ pub fn shard_of_hashed(key: &[u8], hash: u64, shards: usize) -> usize {
 
 /// What the server needs from the store of a shard on top of the data
 /// operations.
-pub trait ServerStore: ShardStore {
+pub trait ServerStore: ShardStore + CollectionStore {
     /// Bytes of memory the store uses, by its own accounting.
     fn used_memory(&self) -> usize {
         0
@@ -343,6 +343,13 @@ pub trait ServerStore: ShardStore {
         let _ = (key, expiry, now_ms);
         0
     }
+
+    /// What writing these pairs of field and value to the hash `key` holds
+    /// at `now_ms` takes from [`free_bytes`](Self::free_bytes) at most.
+    fn hash_set_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
+        let _ = (key, pairs, now_ms);
+        0
+    }
 }
 
 impl ServerStore for HashMapStore {
@@ -413,6 +420,10 @@ impl ServerStore for shardcoredb_storage::Engine {
 
     fn set_expiry_need(&self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> usize {
         shardcoredb_storage::Engine::set_expiry_need(self, key, expiry, now_ms)
+    }
+
+    fn hash_set_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
+        shardcoredb_storage::Engine::hash_set_need(self, key, pairs, now_ms)
     }
 }
 
@@ -993,6 +1004,12 @@ impl<S: ServerStore> Dispatcher<S> {
             return time;
         }
         self.engine.now_ms()
+    }
+
+    /// Limits the replies that list the contents of a collection; see
+    /// [`Engine::set_reply_limit`].
+    pub fn set_reply_limit(&mut self, bytes: usize) {
+        self.engine.set_reply_limit(bytes);
     }
 
     /// One step of the log cleaner of this thread's shard; see
@@ -2115,8 +2132,11 @@ impl<S: ServerStore> Dispatcher<S> {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::ops::ControlFlow;
 
-    use shardcoredb_storage::HashMapStore;
+    use shardcoredb_storage::{
+        CollectionError, Element, HashMapStore, HashSize, KeyType, WrongType,
+    };
 
     use super::*;
 
@@ -2211,7 +2231,7 @@ mod tests {
         } else {
             0
         };
-        assert_eq!(own, 608 + pointer);
+        assert_eq!(own, 616 + pointer);
     }
 
     #[test]
@@ -3720,6 +3740,52 @@ mod tests {
         }
         fn len(&self) -> usize {
             self.store.len()
+        }
+    }
+
+    impl CollectionStore for Recording {
+        fn key_type(&mut self, key: &[u8], now_ms: u64) -> Option<KeyType> {
+            self.store.key_type(key, now_ms)
+        }
+        fn get_string(&mut self, key: &[u8], now_ms: u64) -> Result<Option<&[u8]>, WrongType> {
+            self.store.get_string(key, now_ms)
+        }
+        fn hash_set(
+            &mut self,
+            key: &[u8],
+            pairs: &[(&[u8], &[u8])],
+            only_new: bool,
+            now_ms: u64,
+        ) -> Result<usize, CollectionError> {
+            self.store.hash_set(key, pairs, only_new, now_ms)
+        }
+        fn hash_del(
+            &mut self,
+            key: &[u8],
+            fields: &[&[u8]],
+            now_ms: u64,
+        ) -> Result<usize, WrongType> {
+            self.store.hash_del(key, fields, now_ms)
+        }
+        fn hash_get(
+            &mut self,
+            key: &[u8],
+            fields: &[&[u8]],
+            now_ms: u64,
+            visit: &mut dyn FnMut(Option<Element<'_>>) -> ControlFlow<()>,
+        ) -> Result<(), WrongType> {
+            self.store.hash_get(key, fields, now_ms, visit)
+        }
+        fn hash_size(&mut self, key: &[u8], now_ms: u64) -> Result<HashSize, WrongType> {
+            self.store.hash_size(key, now_ms)
+        }
+        fn hash_each(
+            &mut self,
+            key: &[u8],
+            now_ms: u64,
+            visit: &mut dyn FnMut(Element<'_>, Element<'_>) -> ControlFlow<()>,
+        ) -> Result<(), WrongType> {
+            self.store.hash_each(key, now_ms, visit)
         }
     }
 

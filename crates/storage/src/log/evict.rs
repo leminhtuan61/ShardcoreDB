@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 
 use super::{ItemRef, Log, NONE, SCAN_COST, Segment, State};
-use crate::item;
+use crate::item::{self, Item, Tag};
 
 /// The share of the log, in percent, that segments on probation may take
 /// before one of them is the next victim. The published figure for S3-FIFO is
@@ -32,9 +32,9 @@ const PROBATION_PERCENT: usize = 30;
 /// enough in all ([`FINE_SEGMENTS`]).
 const WORTH_FRACTION: usize = 8;
 
-/// Keys with a deadline are looked for in every segment that has any, and
-/// not only in those with an item's worth of them, if there are this many
-/// segments' worth in all. So much is certain to give a segment of its own,
+/// If only some of the items may be evicted, they are looked for in every
+/// segment that has any, and not only in those with an item's worth of them,
+/// if there are this many segments' worth in all. So much is certain to give a segment of its own,
 /// and not just to have the log copied for a few more items.
 const FINE_SEGMENTS: usize = 2;
 
@@ -94,6 +94,9 @@ pub(super) struct Turn {
     /// Bytes of the live items with a deadline. Only counted with
     /// [`Evicts::Volatile`].
     volatile: Bytes,
+    /// Bytes of the live items of collections: they are not evicted. Only
+    /// counted unless it is [`Evicts::Nothing`].
+    kept: Bytes,
     /// The size of the item that was last refused for want of room.
     pub(super) wanted: usize,
 }
@@ -113,6 +116,7 @@ impl Log {
         self.turn = Turn::default();
         for segment in &mut self.segments {
             segment.volatile = 0;
+            segment.kept = 0;
         }
     }
 
@@ -148,7 +152,8 @@ impl Log {
     /// Bytes of the live items that no policy lets go.
     fn lasting(&self) -> Bytes {
         let volatile = match self.turn.evicts {
-            Evicts::All => return Bytes::default(),
+            // Collections stay.
+            Evicts::All => return self.turn.kept,
             Evicts::Volatile => self.turn.volatile,
             Evicts::Nothing => Bytes::default(),
         };
@@ -212,12 +217,12 @@ impl Log {
     /// What a walk has to look at to free one byte, on average. Only what
     /// may be evicted counts.
     pub(crate) fn walk_per_byte(&self) -> usize {
+        let all = self.held * self.segment_size + self.large_bytes;
         match self.turn.evicts {
-            Evicts::Volatile => {
-                let all = self.held * self.segment_size + self.large_bytes;
-                all.div_ceil(self.turn.volatile.total().max(1))
-            }
-            Evicts::All | Evicts::Nothing => 1,
+            Evicts::Volatile => all.div_ceil(self.turn.volatile.total().max(1)),
+            // 1 if there are no collections.
+            Evicts::All => all.max(1).div_ceil((all - self.turn.kept.total()).max(1)),
+            Evicts::Nothing => 1,
         }
     }
 
@@ -236,7 +241,7 @@ impl Log {
     pub(crate) fn evictable_bytes(&self) -> usize {
         match self.turn.evicts {
             Evicts::Nothing => 0,
-            Evicts::All => self.live + self.large_bytes,
+            Evicts::All => self.live + self.large_bytes - self.turn.kept.total(),
             Evicts::Volatile => self.turn.volatile.total(),
         }
     }
@@ -375,7 +380,8 @@ impl Log {
                 continue;
             }
             let worth = if self.turn.scrape {
-                self.may_free(segment) >= self.max_item || (self.is_fine() && segment.volatile > 0)
+                self.may_free(segment) >= self.max_item
+                    || (self.is_fine() && self.may_evict(segment) > 0)
             } else {
                 self.may_free(segment) >= self.segment_size / WORTH_FRACTION
             };
@@ -391,19 +397,27 @@ impl Log {
         false
     }
 
-    /// `true` if there are [`FINE_SEGMENTS`] of keys with a deadline.
+    /// `true` if there are [`FINE_SEGMENTS`] of items that may be evicted.
     fn is_fine(&self) -> bool {
-        self.turn.volatile.log >= FINE_SEGMENTS * self.segment_size
+        let evictable = match self.turn.evicts {
+            Evicts::All => self.live - self.turn.kept.log,
+            Evicts::Volatile | Evicts::Nothing => self.turn.volatile.log,
+        };
+        evictable >= FINE_SEGMENTS * self.segment_size
+    }
+
+    /// Bytes of the live items of a closed segment that may be evicted.
+    fn may_evict(&self, segment: &Segment) -> usize {
+        let bytes = match self.turn.evicts {
+            Evicts::All => segment.live - segment.kept,
+            Evicts::Volatile | Evicts::Nothing => segment.volatile,
+        };
+        bytes as usize
     }
 
     /// Bytes of a closed segment that are dead or may be evicted.
     fn may_free(&self, segment: &Segment) -> usize {
-        match self.turn.evicts {
-            Evicts::All => self.segment_size,
-            Evicts::Volatile | Evicts::Nothing => {
-                self.segment_size - (segment.live - segment.volatile) as usize
-            }
-        }
+        self.segment_size - segment.live as usize + self.may_evict(segment)
     }
 
     /// Closed segments, for the pace of the walk over the large items.
@@ -411,7 +425,7 @@ impl Log {
         self.closed
     }
 
-    // ---- Items with a deadline, with `Evicts::Volatile` ----
+    // ---- What may be evicted and what not ----
 
     /// An item of `size` bytes is live from now on, in the segment `id` or
     /// (`None`) in a block of its own.
@@ -430,7 +444,7 @@ impl Log {
 
     /// An item of `size` bytes is dead from now on.
     #[inline]
-    pub(super) fn volatile_died(&mut self, id: Option<u32>, size: usize, has_deadline: bool) {
+    fn volatile_died(&mut self, id: Option<u32>, size: usize, has_deadline: bool) {
         if self.turn.evicts == Evicts::Volatile && has_deadline {
             match id {
                 Some(id) => {
@@ -440,6 +454,50 @@ impl Log {
                 None => self.turn.volatile.large -= size,
             }
         }
+    }
+
+    /// The item at `item`, whatever it is, is live from now on. It has been
+    /// written already. Only called if something may be evicted.
+    pub(super) fn turn_born(&mut self, item: ItemRef) {
+        let (id, size, has_deadline, is_string) = self.turn_item(item);
+        if is_string {
+            self.volatile_born(id, size, has_deadline);
+            return;
+        }
+        match id {
+            Some(id) => {
+                self.turn.kept.log += size;
+                self.segments[id as usize].kept += size as u32;
+            }
+            None => self.turn.kept.large += size,
+        }
+    }
+
+    /// The item at `item` is dead from now on, or about to become another
+    /// one. Only called if something may be evicted.
+    pub(super) fn turn_died(&mut self, item: ItemRef) {
+        let (id, size, has_deadline, is_string) = self.turn_item(item);
+        if is_string {
+            self.volatile_died(id, size, has_deadline);
+            return;
+        }
+        match id {
+            Some(id) => {
+                self.turn.kept.log -= size;
+                self.segments[id as usize].kept -= size as u32;
+            }
+            None => self.turn.kept.large -= size,
+        }
+    }
+
+    /// The segment the item is in, `None` for a large one, its size, and
+    /// whether it has a deadline and is a string.
+    #[inline]
+    fn turn_item(&self, at: ItemRef) -> (Option<u32>, usize, bool, bool) {
+        let item = Item::parse(self.bytes(at));
+        let id = (!at.is_large()).then_some((at.0 >> self.shift) as u32);
+        let has_deadline = item.deadline_ms().is_some();
+        (id, item.size(), has_deadline, item.tag() == Tag::STRING)
     }
 
     // ---- The mark of use ----
@@ -486,25 +544,29 @@ fn in_turn(segment: &Segment, opened: u64) -> bool {
 impl Log {
     /// Recounts what is counted for eviction. `live` is every live item.
     pub(crate) fn check_turn(&self, live: &[ItemRef]) {
-        use crate::item::Item;
         let mut volatile = vec![0u32; self.segments.len()];
-        let mut total = Bytes::default();
-        if self.turn.evicts == Evicts::Volatile {
-            for &at in live {
-                let item = Item::parse(self.bytes(at));
-                if item.deadline_ms().is_some() {
-                    if at.is_large() {
-                        total.large += item.size();
-                    } else {
-                        total.log += item.size();
-                        volatile[(at.0 >> self.shift) as usize] += item.size() as u32;
-                    }
+        let (mut total, mut total_kept) = (Bytes::default(), Bytes::default());
+        let mut kept = vec![0u32; self.segments.len()];
+        for &at in live {
+            let (id, size, has_deadline, is_string) = self.turn_item(at);
+            let (sum, by_segment) = match self.turn.evicts {
+                Evicts::All | Evicts::Volatile if !is_string => (&mut total_kept, &mut kept),
+                Evicts::Volatile if has_deadline => (&mut total, &mut volatile),
+                _ => continue,
+            };
+            match id {
+                Some(id) => {
+                    sum.log += size;
+                    by_segment[id as usize] += size as u32;
                 }
+                None => sum.large += size,
             }
         }
         assert_eq!(self.turn.volatile, total, "bytes of items with a deadline");
+        assert_eq!(self.turn.kept, total_kept, "bytes of collections");
         for (id, segment) in self.segments.iter().enumerate() {
             assert_eq!(segment.volatile, volatile[id], "segment {id}");
+            assert_eq!(segment.kept, kept[id], "segment {id}");
         }
         if self.turn.evicts != Evicts::Nothing {
             // Every closed segment has its place in the turn.

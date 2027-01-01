@@ -117,6 +117,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::mem;
+use std::ops::ControlFlow;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -124,8 +125,9 @@ use std::time::{Duration, Instant};
 
 use io_uring::{IoUring, squeue};
 use shardcoredb_storage::{
-    ApplyError, CleanerStats, Demand, Engine, EvictionStats, KeyExpiry, LogStats, Room, SetExpiry,
-    SetOptions, SetOutcome, ShardStore, SnapshotProgress, StoreError, Sweep,
+    ApplyError, CleanerStats, CollectionError, CollectionStore, Demand, Element, Engine,
+    EvictionStats, HashSize, KeyExpiry, KeyType, LogStats, Room, SetExpiry, SetOptions, SetOutcome,
+    ShardStore, SnapshotProgress, StoreError, Sweep, WrongType,
 };
 
 use crate::dispatch::{FinishedSave, SHARD_LAYOUT, ServerStore, ShardOutcome};
@@ -228,6 +230,13 @@ const IDLE_AFTER: Duration = Duration::from_millis(10);
 /// the log full and waits for room (see `Shard::make_room`): the same as a
 /// step of the event loop.
 const ROOM_STEP_BYTES: usize = 64 * 1024;
+
+/// How often a write to a collection is tried again after room was made for
+/// it. Each time a segment or more has been released, so this is room for
+/// more than any command brings; it is there for the case that the
+/// allocator refuses memory the limit allows, when a write of many items
+/// can fail half way each time and leave the cleaner something to collect.
+const ROOM_TRIES: usize = 4096;
 
 pub(crate) fn is_retryable(error: &io::Error) -> bool {
     matches!(
@@ -371,6 +380,9 @@ pub(crate) struct Shard {
     spare: Vec<u8>,
     /// Keys copied ahead of a change by the snapshots that have ended.
     copied: u64,
+    /// The records of the last file that are not keys but parts of large
+    /// collections, until they are asked for.
+    parts: u64,
     /// How often an operation waited for the disk; see `wait_for_disk`.
     waits: u64,
     /// See [`note_iteration`](Self::note_iteration).
@@ -418,6 +430,7 @@ impl Shard {
             committed: None,
             spare: Vec::new(),
             copied: 0,
+            parts: 0,
             waits: 0,
             idle: false,
             own: None,
@@ -617,12 +630,24 @@ impl Shard {
             snapshot::begin_block(&mut buffer);
         }
         self.engine.snapshot_swap_buffer(&mut buffer);
+        // Rare: an operation has copied gigabytes.
+        while let Some(rest) = snapshot::divide_block(&mut buffer, saving.block_at) {
+            let block = snapshot::seal_block(&mut buffer, saving.block_at, saving.blocks);
+            saving.blocks += u64::from(block);
+            saving.block_at = 0;
+            saving.len += buffer.len() as u64;
+            saving.unsynced += buffer.len();
+            saving.queued += buffer.capacity();
+            job.steps
+                .push_back(Step::Write(mem::replace(&mut buffer, rest)));
+        }
         let block = snapshot::seal_block(&mut buffer, saving.block_at, saving.blocks);
         saving.blocks += u64::from(block);
         saving.block_at = 0;
         if last {
             saving.records = self.engine.snapshot_records();
             self.copied += self.engine.snapshot_copied();
+            self.parts = self.engine.snapshot_parts();
             snapshot::end_marker(
                 &mut buffer,
                 saving.generation,
@@ -842,7 +867,7 @@ impl Shard {
             }
             // A step can copy keys for a snapshot in progress.
             self.relieve();
-            if self.engine.clean(ROOM_STEP_BYTES, now_ms).segments_freed > 0 {
+            if self.engine.clean(ROOM_STEP_BYTES, now_ms).made_room() {
                 return true;
             }
         }
@@ -872,6 +897,25 @@ impl Shard {
             match write(&mut self.engine) {
                 Err(StoreError::OutOfMemory) => {}
                 result => return result,
+            }
+        }
+    }
+
+    /// Makes room for a write to a collection that has just found none, by
+    /// cleaning or, on a shard that evicts, by eviction. `false` if nothing
+    /// more can be done for it.
+    #[cold]
+    fn room_for_collection(&mut self, demand: &mut Demand, now_ms: u64) -> bool {
+        if !self.engine.evicts() {
+            return self.make_room(now_ms);
+        }
+        loop {
+            // A step can copy keys for a snapshot in progress.
+            self.relieve();
+            match self.engine.evict_step(demand, now_ms) {
+                Room::Working => {}
+                Room::Made => return true,
+                Room::Full => return false,
             }
         }
     }
@@ -1120,6 +1164,12 @@ impl Shard {
         });
     }
 
+    /// How many records of the file that [`take_outcome`](Self::take_outcome)
+    /// tells of are not keys but parts of large collections, once.
+    pub fn take_parts(&mut self) -> u64 {
+        mem::take(&mut self.parts)
+    }
+
     /// How writing this shard's snapshot file ended, once.
     pub fn take_outcome(&mut self) -> Option<ShardOutcome> {
         self.outcome.take()
@@ -1293,6 +1343,80 @@ impl ShardStore for Shard {
     }
 }
 
+impl CollectionStore for Shard {
+    fn key_type(&mut self, key: &[u8], now_ms: u64) -> Option<KeyType> {
+        self.relieve();
+        self.engine.key_type(key, now_ms)
+    }
+
+    fn get_string(&mut self, key: &[u8], now_ms: u64) -> Result<Option<&[u8]>, WrongType> {
+        self.relieve();
+        self.engine.get_string(key, now_ms)
+    }
+
+    fn hash_set(
+        &mut self,
+        key: &[u8],
+        pairs: &[(&[u8], &[u8])],
+        only_new: bool,
+        now_ms: u64,
+    ) -> Result<usize, CollectionError> {
+        // A replicated log holds no such write.
+        debug_assert!(!self.applies);
+        let mut demand = Demand::default();
+        for _ in 0..ROOM_TRIES {
+            self.relieve();
+            match self.engine.hash_set(key, pairs, only_new, now_ms) {
+                Err(CollectionError::Store(StoreError::OutOfMemory))
+                    if self.room_for_collection(&mut demand, now_ms) => {}
+                result => return result,
+            }
+        }
+        Err(StoreError::OutOfMemory.into())
+    }
+
+    fn hash_del(&mut self, key: &[u8], fields: &[&[u8]], now_ms: u64) -> Result<usize, WrongType> {
+        self.relieve();
+        if !self.engine.snapshot_active() {
+            return self.engine.hash_del(key, fields, now_ms);
+        }
+        // Each field can bring a part of the hash into the buffer of the
+        // snapshot: one after the other, so that it is bounded in between.
+        let mut removed = 0;
+        for field in fields {
+            self.relieve();
+            removed += self.engine.hash_del(key, &[field], now_ms)?;
+        }
+        Ok(removed)
+    }
+
+    fn hash_get(
+        &mut self,
+        key: &[u8],
+        fields: &[&[u8]],
+        now_ms: u64,
+        visit: &mut dyn FnMut(Option<Element<'_>>) -> ControlFlow<()>,
+    ) -> Result<(), WrongType> {
+        self.relieve();
+        self.engine.hash_get(key, fields, now_ms, visit)
+    }
+
+    fn hash_size(&mut self, key: &[u8], now_ms: u64) -> Result<HashSize, WrongType> {
+        self.relieve();
+        self.engine.hash_size(key, now_ms)
+    }
+
+    fn hash_each(
+        &mut self,
+        key: &[u8],
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>, Element<'_>) -> ControlFlow<()>,
+    ) -> Result<(), WrongType> {
+        self.relieve();
+        self.engine.hash_each(key, now_ms, visit)
+    }
+}
+
 impl ServerStore for Shard {
     fn used_memory(&self) -> usize {
         // The buffers queued or being written are not the engine's any
@@ -1382,6 +1506,10 @@ impl ServerStore for Shard {
 
     fn set_expiry_need(&self, key: &[u8], expiry: SetExpiry, now_ms: u64) -> usize {
         self.engine.set_expiry_need(key, expiry, now_ms)
+    }
+
+    fn hash_set_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
+        self.engine.hash_set_need(key, pairs, now_ms)
     }
 
     fn begin_snapshot(&mut self, generation: u64, now_ms: u64) {

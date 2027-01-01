@@ -30,10 +30,11 @@ the on-disk format and the command set can all change.
 | Output buffer limits per connection: pausing clients that do not read, closing them at a hard limit | Implemented | [`crates/shardcoredb`](../crates/shardcoredb) |
 | Memory limit (`--max-memory`): a full shard refuses writes with `-OOM`; writes clean the log on demand before they are refused | Implemented | [`crates/shardcoredb`](../crates/shardcoredb), [`crates/storage`](../crates/storage) |
 | [Eviction](architecture.md#eviction) (`--max-memory-policy`): a full shard evicts keys that have not been used lately, among all keys or those with a time to live; not with `--peers` | Implemented | [`crates/shardcoredb`](../crates/shardcoredb), [`crates/storage`](../crates/storage) |
+| Hashes: `HSET`, `HSETNX`, `HGET`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HSTRLEN`, `HINCRBY`; `TYPE`. Not with `--peers` | Implemented | [`crates/shardcoredb`](../crates/shardcoredb), [`crates/storage`](../crates/storage) |
 | Automatic snapshots, configuration file, graceful shutdown | Planned | — |
 | [Replication](replication.md), behind the cargo feature `replication` (off by default): a write-ahead log per shard, Raft per shard over three nodes, one leader node, per-shard snapshots and log cuts, snapshots sent to a node that is behind, nodes added, promoted and removed one at a time with the `MEMBER` commands | Implemented | [`crates/replication`](../crates/replication), [`crates/shardcoredb`](../crates/shardcoredb) |
 | Replication: nodes on more than one machine, `--wal-sync interval` | Future | — |
-| A write-ahead log without replication, cluster mode, more data types, transactions, RESP3, TLS and ACLs, tiering | Future | — |
+| A write-ahead log without replication, cluster mode, lists, sets and sorted sets, transactions, RESP3, TLS and ACLs, tiering | Future | — |
 
 ## Roadmap
 
@@ -45,11 +46,11 @@ entries below are the earlier design for a server without that feature.
 
 ```mermaid
 flowchart TB
-  REL["First release<br/>strings, TTL, counters<br/>multi-core, snapshot"] --> D["Durability<br/>per-core write-ahead log via io_uring<br/>group commit, snapshot + log replay"]
+  REL["First release<br/>strings, hashes, TTL, counters<br/>multi-core, snapshot"] --> D["Durability<br/>per-core write-ahead log via io_uring<br/>group commit, snapshot + log replay"]
   REL --> E["Memory control<br/>eviction with --peers<br/>a cleaner budget that follows the garbage"]
   D --> R["Replication<br/>snapshot streaming + log tailing<br/>asynchronous replicas, per-shard streams"]
   R --> CL["Cluster<br/>Redis Cluster slot compatibility<br/>MOVED/ASK, resharding by segment"]
-  REL --> T["More types<br/>Hash, Set, Sorted Set, List"]
+  REL --> T["More types<br/>Set, Sorted Set, List"]
   T --> TX["Transactions<br/>MULTI/EXEC, single-shard first<br/>cross-shard via ordered locking"]
   REL --> P["Protocol<br/>RESP3, client tracking<br/>AUTH/ACL, TLS"]
   E --> TI["Tiering<br/>cold values on NVMe<br/>keys and metadata stay in RAM"]
@@ -62,4 +63,4 @@ flowchart TB
 | Cluster | Map Redis Cluster's 16,384 slots onto cores and nodes (hashing by slot instead of by shard); migrate whole segments rather than single keys. |
 | Eviction | Without `--peers` it is implemented ([Architecture](architecture.md#eviction)). With `--peers` the leader would have to decide what goes and put it into the log, so that every copy removes the same keys. |
 | Transactions | A single-shard `MULTI`/`EXEC` executes as one message on the owning core. Cross-shard: lock keys in a global order, then execute. |
-| Data types | Compact encodings stored as log items first; segment-backed structures for large collections. |
+| Data types | Lists, sets and sorted sets in the two forms hashes have ([Data types](architecture.md#data-types)). |

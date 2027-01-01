@@ -1,0 +1,185 @@
+//! Collections: values that are more than one string. So far hashes.
+//!
+//! A small collection is one item of the log, like a string, whose value is
+//! its elements one after the other (*packed*). A larger one is *split*:
+//! its elements are in several items, the *chunks*, and the item of the key
+//! holds the number of the collection. See *Data types* in
+//! `docs/architecture.md` for the design and what it costs.
+//!
+//! * [`element`]: how fields and values are encoded.
+//! * [`table`]: what is kept outside the log about split collections.
+//! * [`hash`]: the operations on hashes.
+//! * [`load`]: reading collections back from a snapshot.
+//! * [`need`]: how much of the memory limit a write can take.
+
+mod element;
+mod hash;
+mod load;
+mod need;
+mod table;
+
+#[cfg(test)]
+mod evict_tests;
+#[cfg(test)]
+mod measure;
+#[cfg(test)]
+pub(crate) mod tests;
+
+use std::ops::ControlFlow;
+
+use crate::{ShardStore, StoreError};
+
+pub use element::{Element, ElementBuffer};
+pub(crate) use element::{is_well_formed, used};
+pub(crate) use hash::{Work, split_id};
+pub use load::LoadError;
+pub(crate) use load::Loading;
+pub(crate) use table::{Collection, Collections, Owner, parse_chunk_key};
+
+/// What a key holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyType {
+    /// A byte string.
+    String,
+    /// A hash: fields with a value each.
+    Hash,
+}
+
+/// The key holds a value of another type than the operation is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrongType;
+
+impl std::fmt::Display for WrongType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the key holds a value of another type")
+    }
+}
+
+impl std::error::Error for WrongType {}
+
+/// Why a write to a collection was rejected. Nothing has changed then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectionError {
+    /// The key holds a value of another type.
+    WrongType,
+    /// The store cannot take the write.
+    Store(StoreError),
+}
+
+impl From<WrongType> for CollectionError {
+    fn from(_: WrongType) -> Self {
+        Self::WrongType
+    }
+}
+
+impl From<StoreError> for CollectionError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl std::fmt::Display for CollectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongType => WrongType.fmt(f),
+            Self::Store(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CollectionError {}
+
+/// How much a hash holds; see [`CollectionStore::hash_size`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HashSize {
+    /// Number of fields.
+    pub fields: usize,
+    /// Sum of the lengths of the fields.
+    pub field_bytes: usize,
+    /// Sum of the lengths of the values.
+    pub value_bytes: usize,
+}
+
+/// The operations on collections, next to those of [`ShardStore`].
+///
+/// The rules of the [crate documentation](crate) on time and expiry apply:
+/// a collection expires as a whole, with its key. A key without elements
+/// does not exist: the first write creates it, and removing the last
+/// element removes it. What [`ShardStore`] does to a key it does whatever
+/// the key holds, except that [`ShardStore::get`] finds no string in a
+/// collection and returns `None`.
+pub trait CollectionStore: ShardStore {
+    /// The type of the value of `key`, or `None` if it is missing or
+    /// expired.
+    fn key_type(&mut self, key: &[u8], now_ms: u64) -> Option<KeyType>;
+
+    /// [`ShardStore::get`], for a caller that has to tell a key that holds
+    /// something else from a missing one.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds a collection.
+    fn get_string(&mut self, key: &[u8], now_ms: u64) -> Result<Option<&[u8]>, WrongType>;
+
+    /// Sets fields of a hash, creating the hash if the key is missing, and
+    /// returns how many fields are new. A pair later in `pairs` wins over
+    /// an earlier one with the same field. With `only_new`, fields that
+    /// exist keep their value.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectionError`]. Either all pairs are stored or none is.
+    fn hash_set(
+        &mut self,
+        key: &[u8],
+        pairs: &[(&[u8], &[u8])],
+        only_new: bool,
+        now_ms: u64,
+    ) -> Result<usize, CollectionError>;
+
+    /// Removes fields of a hash and returns how many of them existed. Like
+    /// [`ShardStore::del`] it never fails for want of memory.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else.
+    fn hash_del(&mut self, key: &[u8], fields: &[&[u8]], now_ms: u64) -> Result<usize, WrongType>;
+
+    /// Calls `visit` for each of `fields`, in order, with its value, or
+    /// `None` if the hash (or the key) does not have it, until `visit`
+    /// breaks.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else; `visit` has not been
+    /// called then.
+    fn hash_get(
+        &mut self,
+        key: &[u8],
+        fields: &[&[u8]],
+        now_ms: u64,
+        visit: &mut dyn FnMut(Option<Element<'_>>) -> ControlFlow<()>,
+    ) -> Result<(), WrongType>;
+
+    /// How many fields the hash has and how long they and their values are
+    /// together, without going through them. Zeros for a missing key.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else.
+    fn hash_size(&mut self, key: &[u8], now_ms: u64) -> Result<HashSize, WrongType>;
+
+    /// Calls `visit` with every field and its value, in no particular
+    /// order, until `visit` breaks.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else; `visit` has not been
+    /// called then.
+    fn hash_each(
+        &mut self,
+        key: &[u8],
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>, Element<'_>) -> ControlFlow<()>,
+    ) -> Result<(), WrongType>;
+}

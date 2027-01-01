@@ -18,6 +18,11 @@
 //! | [`ShardStore::set_expiry`] | `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `PERSIST` |
 //! | [`ShardStore::sweep`] | none: called by the event loop to collect expired keys |
 //!
+//! [`CollectionStore`] adds what `TYPE` and the commands on hashes need. A key
+//! holds a string or a hash; the methods above work on either, except that
+//! [`ShardStore::get`] finds only strings ([`CollectionStore::get_string`]
+//! tells the two apart).
+//!
 //! ```
 //! use shardcoredb_storage::{Engine, KeyExpiry, SetOptions, SetOutcome, ShardStore};
 //!
@@ -295,6 +300,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod collection;
 mod engine;
 mod index;
 mod item;
@@ -319,6 +325,10 @@ mod proptests;
 #[cfg(test)]
 mod snapshot_tests;
 
+pub use collection::{
+    CollectionError, CollectionStore, Element, ElementBuffer, HashSize, KeyType, LoadError,
+    WrongType,
+};
 pub use engine::evict::{Demand, EvictionPolicy, EvictionStats, Room};
 pub use engine::{CleanStep, CleanerStats, Engine, MemoryUsage, SnapshotProgress};
 pub use log::LogStats;
@@ -336,7 +346,8 @@ pub const MAX_VALUE_LEN: usize = 512 << 20;
 /// by every method. Keys and values are arbitrary byte strings; both may be
 /// empty.
 pub trait ShardStore {
-    /// Returns the value of `key`, or `None` if it is missing or expired.
+    /// Returns the value of `key`, or `None` if it is missing or expired, or
+    /// holds a collection (see [`CollectionStore::get_string`] to tell).
     ///
     /// The returned slice borrows from the store, so it must be copied (for
     /// example into the reply buffer) before the next operation on the shard.

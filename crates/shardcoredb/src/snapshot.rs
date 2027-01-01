@@ -199,7 +199,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use shardcoredb_storage::snapshot::{Record, encode_record, records};
+use shardcoredb_storage::snapshot::{Entry as Stored, Record, encode_record, entries};
 use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 
 use crate::dispatch::shard_of;
@@ -848,6 +848,41 @@ pub fn seal_block(out: &mut Vec<u8>, at: usize, number: u64) -> bool {
     true
 }
 
+/// The longest payload of a block, unless a single record is longer. The
+/// format has room for 4 GiB.
+const MAX_BLOCK_LEN: usize = 1 << 30;
+
+/// Keeps a block from getting too long: if the payload of the block whose
+/// header starts at `out[at]` is longer than [`MAX_BLOCK_LEN`], leaves as
+/// many whole records in it as fit, at least one, and returns the others
+/// behind room for the header of another block.
+pub fn divide_block(out: &mut Vec<u8>, at: usize) -> Option<Vec<u8>> {
+    divide_block_at(out, at, MAX_BLOCK_LEN)
+}
+
+fn divide_block_at(out: &mut Vec<u8>, at: usize, max_len: usize) -> Option<Vec<u8>> {
+    let payload = &out[at + BLOCK_HEADER_LEN..];
+    if payload.len() <= max_len {
+        return None;
+    }
+    let mut end = 0;
+    for entry in entries(payload) {
+        let len = entry.expect("the store writes whole records").encoded_len();
+        if end > 0 && end + len > max_len {
+            break;
+        }
+        end += len;
+    }
+    if end == payload.len() {
+        return None;
+    }
+    let mut rest = Vec::new();
+    begin_block(&mut rest);
+    rest.extend_from_slice(&payload[end..]);
+    out.truncate(at + BLOCK_HEADER_LEN + end);
+    Some(rest)
+}
+
 /// Appends the end marker of a shard file of `blocks` blocks and `records`
 /// records.
 pub fn end_marker(out: &mut Vec<u8>, generation: u64, blocks: u64, records: u64) {
@@ -1089,6 +1124,19 @@ impl ShardReader {
         })
     }
 
+    /// [`step_entries`](Self::step_entries) for a reader that stores strings
+    /// alone. A collection is an error.
+    pub fn step(
+        &mut self,
+        max_records: usize,
+        mut visit: impl FnMut(&ShardHeader, Record<'_>) -> Result<(), String>,
+    ) -> Result<Step, String> {
+        self.step_entries(max_records, |header, entry| match entry {
+            Stored::String(record) => visit(header, record),
+            _ => Err(ONLY_STRINGS.to_owned()),
+        })
+    }
+
     /// Goes on reading: verifies what has been fed and passes the records
     /// to `visit`, in the order of the file, until `max_records` have been
     /// passed on in this call (one, if that is 0), the bytes fed are used
@@ -1097,10 +1145,10 @@ impl ShardReader {
     /// An error, from the file or from `visit`, is final: every later call
     /// returns it again. It says what is wrong and where, but not in which
     /// file; the reader does not know.
-    pub fn step(
+    pub fn step_entries(
         &mut self,
         max_records: usize,
-        mut visit: impl FnMut(&ShardHeader, Record<'_>) -> Result<(), String>,
+        mut visit: impl FnMut(&ShardHeader, Stored<'_>) -> Result<(), String>,
     ) -> Result<Step, String> {
         if let Some(problem) = &self.failed {
             return Err(problem.clone());
@@ -1160,7 +1208,7 @@ impl ShardReader {
     fn advance(
         &mut self,
         max_records: usize,
-        visit: &mut dyn FnMut(&ShardHeader, Record<'_>) -> Result<(), String>,
+        visit: &mut dyn FnMut(&ShardHeader, Stored<'_>) -> Result<(), String>,
     ) -> Result<Step, String> {
         let max_records = max_records.max(1);
         let mut passed = 0;
@@ -1180,7 +1228,7 @@ impl ShardReader {
                         return Ok(Step::Paused);
                     }
                     let header = self.header.as_ref().expect("the header comes first");
-                    let mut records = records(&self.buf[self.start..self.start + left]);
+                    let mut records = entries(&self.buf[self.start..self.start + left]);
                     let place = |problem: String| {
                         format!("block {} at byte {block_at}: {problem}", self.blocks)
                     };
@@ -1570,6 +1618,11 @@ impl ShardLoader {
     }
 }
 
+/// Why a file that holds a collection is refused by a reader of strings:
+/// only a shard that is replicated reads files that way.
+const ONLY_STRINGS: &str = "a key holds a hash or another collection, which a server started with \
+                            --peers does not store";
+
 /// How much of a file a blocking reader asks for at a time, unless one
 /// block needs more.
 const READ_LEN: usize = 256 * 1024;
@@ -1620,6 +1673,18 @@ fn open(path: &Path) -> Result<(File, u64), SnapshotError> {
     Ok((file, len))
 }
 
+/// [`read_shard_entries`] for a caller that knows only strings. A file that
+/// holds a collection is an error.
+pub fn read_shard_file(
+    path: &Path,
+    mut visit: impl FnMut(&ShardHeader, Record<'_>) -> Result<(), String>,
+) -> Result<ShardSummary, SnapshotError> {
+    read_shard_entries(path, |header, entry| match entry {
+        Stored::String(record) => visit(header, record),
+        _ => Err(ONLY_STRINGS.to_owned()),
+    })
+}
+
 /// Reads and verifies one shard file of either version, passing every
 /// record to `visit`, and returns what the file holds.
 ///
@@ -1628,9 +1693,9 @@ fn open(path: &Path) -> Result<(File, u64), SnapshotError> {
 /// when this returns an error.
 ///
 /// This is a [`ShardReader`] given the whole file with blocking reads.
-pub fn read_shard_file(
+pub fn read_shard_entries(
     path: &Path,
-    mut visit: impl FnMut(&ShardHeader, Record<'_>) -> Result<(), String>,
+    mut visit: impl FnMut(&ShardHeader, Stored<'_>) -> Result<(), String>,
 ) -> Result<ShardSummary, SnapshotError> {
     let (mut file, file_len) = open(path)?;
     // Shared by the two closures, of which one runs at a time.
@@ -1646,7 +1711,7 @@ pub fn read_shard_file(
         },
         || {
             let mut reader = reader.borrow_mut();
-            let step = reader.step(usize::MAX, &mut visit)?;
+            let step = reader.step_entries(usize::MAX, &mut visit)?;
             Ok((step, reader.wanted()))
         },
         &mut file,
@@ -1714,8 +1779,10 @@ pub struct Loaded {
 }
 
 /// Reads the keys that belong to shard `shard` of a server with `shards`
-/// shards from the snapshot described by `manifest`, and passes each to
-/// `insert` as key, value and deadline.
+/// shards from the snapshot described by `manifest`, and passes the entries
+/// of each to `insert`. The parts of a hash are passed on even if its key
+/// has expired and was not: `insert` has to ignore those (as
+/// [`Engine::load`](shardcoredb_storage::Engine::load) does).
 ///
 /// `seed` identifies how the running server assigns keys to shards. Keys
 /// that have expired at `now_ms` are skipped ([`Expiry::DropAt`]). See the
@@ -1728,7 +1795,7 @@ pub fn load_shard(
     shards: usize,
     seed: u64,
     now_ms: u64,
-    mut insert: impl FnMut(&[u8], &[u8], Option<u64>),
+    mut insert: impl FnMut(Stored<'_>),
 ) -> Result<Loaded, SnapshotError> {
     let same_layout = manifest.shards() == shards && manifest.seed == seed;
     let files = if same_layout {
@@ -1757,8 +1824,7 @@ pub fn load_shard(
                 ),
             ));
         }
-        let expiry = Expiry::DropAt(now_ms);
-        let summary = read_shard_file(&path, |header, record| {
+        let summary = read_shard_entries(&path, |header, entry| {
             // Checked for every record, the first included, so that nothing
             // of a file that belongs elsewhere is taken.
             if header.generation != manifest.generation
@@ -1772,7 +1838,7 @@ pub fn load_shard(
                         .to_owned(),
                 );
             }
-            let owner = shard_of(record.key, shards);
+            let owner = shard_of(entry.key(), shards);
             if owner != shard {
                 if same_layout {
                     return Err(format!(
@@ -1781,11 +1847,11 @@ pub fn load_shard(
                 }
                 return Ok(());
             }
-            if expiry.drops(&record) {
+            if entry.expired_at(now_ms) {
                 loaded.expired += 1;
             } else {
-                insert(record.key, record.value, record.deadline_ms);
-                loaded.keys += 1;
+                loaded.keys += u64::from(!entry.is_part());
+                insert(entry);
             }
             Ok(())
         })?;
@@ -1996,11 +2062,11 @@ mod tests {
                 shards,
                 SHARD_LAYOUT,
                 now_ms,
-                |key, value, deadline| {
+                strings(|key, value, deadline| {
                     assert_eq!(shard_of(key, shards), shard);
                     let previous = image.insert(key.to_vec(), (value.to_vec(), deadline));
                     assert!(previous.is_none(), "a key was loaded twice");
-                },
+                }),
             )?;
         }
         Ok(image)
@@ -2016,6 +2082,40 @@ mod tests {
             block_len,
         )
         .unwrap()
+    }
+
+    /// A receiver of entries that must all be strings.
+    fn strings(mut insert: impl FnMut(&[u8], &[u8], Option<u64>)) -> impl FnMut(super::Stored<'_>) {
+        move |entry| match entry {
+            super::Stored::String(record) => insert(record.key, record.value, record.deadline_ms),
+            other => panic!("not a string: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_long_block_is_divided_between_records() {
+        let mut out = b"header".to_vec();
+        begin_block(&mut out);
+        for i in 0..50u8 {
+            encode_record(&mut out, &[i], &vec![i; usize::from(i)], None);
+        }
+        let whole = out[6 + BLOCK_HEADER_LEN..].to_vec();
+        for max_len in [1, 60, 500, whole.len() - 1, whole.len()] {
+            let mut block = out.clone();
+            let mut at = 6;
+            let mut blocks = Vec::new();
+            while let Some(rest) = divide_block_at(&mut block, at, max_len) {
+                blocks.push(std::mem::replace(&mut block, rest)[at + BLOCK_HEADER_LEN..].to_vec());
+                at = 0;
+            }
+            blocks.push(block[at + BLOCK_HEADER_LEN..].to_vec());
+            for block in &blocks {
+                assert!(block.len() <= max_len.max(10 + 49), "{}", block.len());
+                assert!(super::entries(block).all(|entry| entry.is_ok()));
+            }
+            assert_eq!(blocks.len() == 1, max_len == whole.len());
+            assert_eq!(blocks.concat(), whole);
+        }
     }
 
     #[test]
@@ -2120,9 +2220,9 @@ mod tests {
                 2,
                 SHARD_LAYOUT,
                 later,
-                |k, v, d| {
+                strings(|k, v, d| {
                     live.insert(k.to_vec(), (v.to_vec(), d));
-                },
+                }),
             )
             .unwrap();
             loaded.keys += part.keys;
@@ -3312,6 +3412,112 @@ mod tests {
         );
         assert_eq!(loader.step(10, |_, _, _| {}), Err(problem.clone()));
         assert_eq!(loader.cut_short(), problem);
+    }
+
+    /// The file of a shard alone in its server, version 2 with `last`: what
+    /// a store of 50 strings and one hash of `fields` fields writes.
+    fn file_with_a_hash(fields: usize, last: Option<&LastIncluded>) -> Vec<u8> {
+        use shardcoredb_storage::{CollectionStore, Engine, SetOptions, ShardStore};
+        let mut engine = Engine::new();
+        for i in 0..50 {
+            let key = format!("string:{i}");
+            engine
+                .set(key.as_bytes(), b"value", SetOptions::new(), NOW)
+                .unwrap();
+        }
+        for i in 0..fields {
+            let field = format!("field:{i}");
+            let pair = (field.as_bytes(), &b"some value"[..]);
+            engine.hash_set(b"the hash", &[pair], false, NOW).unwrap();
+        }
+        let mut out = Vec::new();
+        match last {
+            Some(last) => header(0, 1).encode_replicated(&mut out, last),
+            None => header(0, 1).encode(&mut out),
+        }
+        let block = out.len();
+        begin_block(&mut out);
+        let mut records = Vec::new();
+        engine.snapshot_begin(NOW);
+        while engine.snapshot_step(100) != shardcoredb_storage::SnapshotProgress::Complete {}
+        engine.snapshot_swap_buffer(&mut records);
+        out.extend_from_slice(&records);
+        assert!(seal_block(&mut out, block, 0));
+        end_marker(
+            &mut out,
+            header(0, 1).generation,
+            1,
+            engine.snapshot_records(),
+        );
+        out
+    }
+
+    /// The readers of a replicated shard take strings alone. They refuse a
+    /// file that holds a collection, of any size, and say why.
+    #[test]
+    fn a_reader_of_strings_refuses_a_collection_by_name() {
+        let dir = TempDir::new("strings-only");
+        let path = shard_path(&dir.0, 0);
+        for fields in [1, 5, 2_000] {
+            for last in [None, Some(last())] {
+                let bytes = file_with_a_hash(fields, last.as_ref());
+                fs::write(&path, &bytes).unwrap();
+                let problem = read_shard_file(&path, |_, _| Ok(()))
+                    .unwrap_err()
+                    .to_string();
+                assert!(problem.contains("--peers does not store"), "{problem}");
+                for (chunk, budget) in [(1, 1), (100, 7), (usize::MAX, usize::MAX)] {
+                    let problem =
+                        load_in_steps(&bytes, 0, 1, SHARD_LAYOUT, Expiry::Keep, chunk, budget)
+                            .unwrap_err();
+                    assert!(problem.contains("--peers does not store"), "{problem}");
+                    assert!(problem.contains("holds a hash"), "{problem}");
+                }
+                // The file itself is sound.
+                let mut keys = 0;
+                let summary = read_shard_entries(&path, |_, entry| {
+                    keys += u64::from(!entry.is_part());
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(keys, 51);
+                assert_eq!(summary.records > keys, fields == 2_000);
+            }
+        }
+    }
+
+    /// Snapshots written before collections existed, by a server of that
+    /// time and, for a replicated shard, by its library. See the file
+    /// `README.md` next to them, which says what they hold.
+    #[test]
+    fn files_from_before_collections_are_read_as_they_were() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut expected = BTreeMap::new();
+        for i in 0..200u64 {
+            let value = i.to_string().repeat(i as usize % 40);
+            let deadline = (i % 5 == 0).then_some(4_102_444_800_000 + i);
+            expected.insert(
+                format!("key:{i}").into_bytes(),
+                (value.into_bytes(), deadline),
+            );
+        }
+        expected.insert(b"large".to_vec(), (vec![b'x'; 20_000], None));
+        expected.insert(vec![b'k'; 300], (b"long key".to_vec(), None));
+        expected.insert(b"\0\r\n\xff".to_vec(), (b"\xff\0\r\n".to_vec(), None));
+
+        // With the threads it was written by, fewer and more.
+        for shards in [1, 2, 3] {
+            let image = load(&fixtures.join("strings-v1"), shards, 2_000_000_000_000).unwrap();
+            assert_eq!(image, expected);
+        }
+        let bytes = fs::read(fixtures.join("strings-v2.shard")).unwrap();
+        for (chunk, budget) in [(1, 1), (1_000, 7), (usize::MAX, usize::MAX)] {
+            let (summary, loaded, read) =
+                load_in_steps(&bytes, 0, 1, SHARD_LAYOUT, Expiry::Keep, chunk, budget).unwrap();
+            assert_eq!(summary.last_included, Some(last()));
+            assert_eq!((loaded.keys, loaded.expired), (expected.len() as u64, 0));
+            assert_eq!(image(&read), expected);
+        }
     }
 
     #[test]
