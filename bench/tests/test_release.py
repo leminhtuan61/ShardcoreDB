@@ -46,6 +46,7 @@ class Tables(unittest.TestCase):
         self.assertEqual(release_report.compare([100, 101, 110], [99, 105, 111])[1], "overlap")
         # Apart, but by less than the runs of one side differ.
         self.assertEqual(release_report.compare([100, 110, 120], [95, 96, 97])[1], "overlap")
+        self.assertEqual(release_report.compare([100], [50])[1], "one run")
 
     def test_before_after_names_what_became_slower(self):
         dirs = [

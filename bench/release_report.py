@@ -41,8 +41,11 @@ def lowest_peak(dirs):
 def compare(before, after):
     """(ratio of the medians, word). A difference counts only if every run of
     one side is above every run of the other and the ratio differs from 1 by
-    more than the larger spread, (highest - lowest) / median, of the two."""
+    more than the larger spread, (highest - lowest) / median, of the two. One
+    run has no spread, so nothing is said about it."""
     ratio = median(after) / median(before)
+    if min(len(before), len(after)) < 2:
+        return ratio, "one run"
     spread = max((max(v) - min(v)) / median(v) for v in (before, after))
     apart = max(after) < min(before) or min(after) > max(before)
     if not apart or abs(ratio - 1) <= spread:
