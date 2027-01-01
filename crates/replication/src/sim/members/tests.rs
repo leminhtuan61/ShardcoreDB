@@ -174,22 +174,35 @@ fn a_node_that_lost_its_disk_and_is_counted_or_leads_is_caught() {
     checks.holds(0, 3, 9);
     checks.leader_seen(0, (0, 1, 1), &began(), held(7)).unwrap();
     checks.lose(3);
-    // What the node says it holds under the id now is not what it held.
-    checks.holds(0, 3, 20);
     // An acknowledgement that was on its way is counted, by any leader.
     checks.leader_seen(0, (0, 1, 1), &began(), held(9)).unwrap();
     checks.leader_seen(0, (1, 2, 2), &began(), held(9)).unwrap();
+    // One for an entry that no node under the id was seen to hold is not.
     caught(
         checks.leader_seen(0, (0, 1, 1), &began(), held(10)),
-        "it ended with entry 9 when that node lost its disk",
+        "which lost its disk, never held more than entry 9",
+    );
+    // What the node is sent under the id since, it holds and acknowledges.
+    checks.holds(0, 3, 20);
+    checks
+        .leader_seen(0, (0, 1, 1), &began(), held(20))
+        .unwrap();
+    caught(
+        checks.leader_seen(0, (0, 1, 1), &began(), held(21)),
+        "which lost its disk, never held more than entry 20",
     );
     // In another group the node held nothing.
     caught(
         checks.leader_seen(1, (1, 2, 2), &began(), held(1)),
-        "it ended with entry 0 when that node lost its disk",
+        "which lost its disk, never held more than entry 0",
     );
+    // It leads nothing where it held entries; where it held none it has
+    // lost none.
     caught(
-        checks.leader_seen(1, (2, 3, 5), &began(), |_| None),
+        checks.leader_seen(0, (2, 3, 5), &began(), |_| None),
         "which it had when it lost its disk",
     );
+    checks
+        .leader_seen(1, (2, 3, 5), &began(), |_| None)
+        .unwrap();
 }

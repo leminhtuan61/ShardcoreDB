@@ -62,11 +62,13 @@ fn counted(stats: &Stats) -> [(&'static str, u64); COUNTERS] {
         ("members_diverged", stats.members_diverged),
         ("removals_told", stats.removals_told),
         ("members_differed", stats.members_differed),
+        ("short_answers", stats.short_answers),
+        ("snapshots_held", stats.snapshots_held),
     ]
 }
 
 /// Number of figures in [`Stats`].
-const COUNTERS: usize = 24;
+const COUNTERS: usize = 26;
 
 /// What the thread of a shard says about it besides what is in the
 /// [`NodeView`].
@@ -692,6 +694,8 @@ mod tests {
             members_diverged: _,
             removals_told: _,
             members_differed: _,
+            short_answers: _,
+            snapshots_held: _,
         } = Stats::default();
         let names: Vec<&str> = counted(&Stats::default())
             .iter()

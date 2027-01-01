@@ -200,6 +200,8 @@ pub struct Boot<'a, C> {
     /// The node ran before, and its disk was emptied since
     /// ([`World::wipe`]).
     pub emptied: bool,
+    /// Which start of the node this is, in ascending order.
+    pub life: u64,
     /// A seed for the node's own random choices (its election timeout,
     /// say). It differs between nodes and between starts of one node.
     pub seed: u64,

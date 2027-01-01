@@ -853,6 +853,15 @@ pub(crate) fn place(name: &str) {
     let _ = name;
 }
 
+/// A random number, for what has to differ from one start of a node to
+/// the next. Its source is what the standard library seeds its hash maps
+/// from: the operating system.
+#[cfg(feature = "replication")]
+pub fn random() -> u64 {
+    use std::hash::{BuildHasher as _, Hasher as _, RandomState};
+    RandomState::new().build_hasher().finish()
+}
+
 /// What a node says when it finds that it is no longer a member of its
 /// cluster, with the ids of the members if it knows them.
 pub fn removed_message(node: u64, cluster: u64, members: Option<&[u64]>) -> String {

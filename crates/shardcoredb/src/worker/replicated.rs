@@ -938,7 +938,7 @@ impl Worker {
 
         let roster = status.roster();
         let config = shard_config(settings, &roster.first, shard, threads, max_memory);
-        let links = Links::new(config.hello());
+        let links = Links::new(config.hello(), crate::cluster::random());
         let mut wal_config = WalConfig::new(&settings.data_dir, config.identity(), WAL_USER_DATA);
         // A segment ends at about the length a snapshot is taken at.
         wal_config.reserve_bytes = RESERVE_BYTES.min(config.snapshot_bytes.max(MIN_RESERVE_BYTES));

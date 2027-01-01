@@ -857,6 +857,7 @@ impl<N: Node> World<N> {
             founders: self.config.nodes,
             join: slot.join,
             emptied: slot.wipes > 0,
+            life: slot.incarnation,
             seed,
             now: slot.clock.now(self.now),
             disk: &slot.disk,
@@ -965,8 +966,9 @@ impl<N: Node> World<N> {
     }
 
     fn request(&mut self, workload: Workload) -> Result<(), Violation> {
+        // A node that is kept from running takes no request either.
         let up: Vec<NodeId> = (0..self.slots.len())
-            .filter(|&node| self.is_up(node))
+            .filter(|&node| self.is_up(node) && self.slots[node].stalled_until <= self.now)
             .collect();
         if up.is_empty() {
             return Ok(());

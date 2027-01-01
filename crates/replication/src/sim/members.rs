@@ -25,11 +25,20 @@
 //!   every change of its group but the last, at most: a member that was
 //!   elected with older members could have been elected by nodes of which
 //!   no majority of today's knows.
-//! * **A lost disk is a lost id.** A node whose disk was emptied
-//!   ([`World::wipe`]) leads nothing from then on, under the id it had,
-//!   and no leader counts an entry as held by that id that the node did
-//!   not hold when it lost the disk: an acknowledgement for such an entry
-//!   was sent by a node that took the id.
+//! * **A lost disk is a lost log.** A node whose disk was emptied
+//!   ([`World::wipe`]) does not lead a shard in which it held entries,
+//!   under the id it had, until that shard has caught up again
+//!   ([`ShardNode::caught_up_in`]), and no leader counts an entry as held
+//!   by that id that no node under the id was seen to hold. When every
+//!   shard has caught up it is a member like the others. (In a shard in
+//!   which it held nothing it has lost nothing, and is what a node is
+//!   that starts for the first time.)
+//! * **A term is not forgotten.** A node that lost its disk and is back
+//!   under its id takes no entries from the leader of a term below one in
+//!   which it had a leader or had voted. This is reported under a kind of its
+//!   own ([`Kind::ForgottenTerm`]): it is the one way that is left for a
+//!   node which comes back empty to help lose what was acknowledged, and
+//!   nothing in the protocol closes it.
 //!
 //! [`MemberChecks::at_rest`] is what a cluster must reach once the faults
 //! and the changes have stopped: every member is up, every shard of every
@@ -42,18 +51,25 @@
 //! and starts it, promotes the learner, removes a voter, the learner or
 //! the node that leads, and loses a disk, after which the node is removed
 //! under its id and the machine comes back under a new one, or under the
-//! old one, to be refused. A node that was removed and still runs,
+//! old one, to be refused. With [`Duties::at_once`] the machine is started
+//! under its id right after it lost the disk, as one of the nodes the
+//! cluster began with or as one that joins, while its id is a member. A
+//! node that was removed and still runs,
 //! because one of its shards was never told, it stops once every member
 //! that stays has the removal in every shard ([`Operator::retire`]): from
 //! then on no group needs the node. It sends a command twice, sends it to
 //! a node that does not lead, and asks for changes that must be refused. It never
 //! asks for a change after which the nodes that still have their disks
 //! are no majority of the voters: that cluster would be lost, and no
-//! protocol brings it back.
+//! protocol brings it back. Neither does it ask for one after which the
+//! voters that vote are no majority: a node that joined, or came back
+//! empty, and has not caught up since gives no vote, so such a cluster elects nobody once
+//! it is without a leader, and a server refuses a removal that leaves too
+//! few voters that hold the log.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::group::Role;
+use crate::group::{Group, Role};
 use crate::members::{Member, MemberChange, MemberError, MemberRole, MemberTable, Standing};
 use crate::shard::ChangeError;
 
@@ -142,6 +158,9 @@ pub struct MembersSeen {
     /// Members that found out from the members of another node that their
     /// node was removed, and not from an entry they applied.
     pub told_removed: u64,
+    /// Nodes that lost their disk, came back under their id and caught up
+    /// in every shard.
+    pub caught_up_again: u64,
 }
 
 /// What was last seen of one member.
@@ -170,8 +189,17 @@ pub struct MemberChecks {
     /// Per shard and id: the last entry the log of the node with that id
     /// was seen to hold while the node had its disk.
     held: Vec<BTreeMap<u64, u64>>,
-    /// The ids of the nodes whose disks were emptied.
+    /// The ids of the nodes whose disks were emptied, and that have not
+    /// caught up since.
     lost: BTreeSet<u64>,
+    /// Per shard and id: the last entry the node held when its disk was
+    /// last emptied, until the shard has caught up under the id.
+    lost_with: Vec<BTreeMap<u64, u64>>,
+    /// Per node and shard: the highest term in which the node was seen
+    /// with a leader or a vote, and the one it was seen in before it lost
+    /// its disk, until it is seen in one that is not below.
+    terms: Vec<Vec<u64>>,
+    forgot: Vec<Vec<u64>>,
     /// Per node: how often its disk was emptied, and how often it was
     /// started or taken down, when it was last looked at.
     wipes: Vec<u64>,
@@ -192,6 +220,9 @@ impl MemberChecks {
             led: vec![BTreeMap::new(); shards],
             held: vec![BTreeMap::new(); shards],
             lost: BTreeSet::new(),
+            lost_with: vec![BTreeMap::new(); shards],
+            terms: vec![vec![0; shards]; nodes],
+            forgot: vec![vec![0; shards]; nodes],
             wipes: vec![0; nodes],
             starts: vec![0; nodes],
             marks: vec![vec![Mark::default(); shards]; nodes],
@@ -226,16 +257,16 @@ impl MemberChecks {
     /// Tells the checks that the node with this id has lost its disk.
     pub fn lose(&mut self, id: u64) {
         self.lost.insert(id);
+        for (with, held) in self.lost_with.iter_mut().zip(&self.held) {
+            with.insert(id, held.get(&id).copied().unwrap_or(0));
+        }
     }
 
     /// Tells the checks that the log of the node with this id, in the
-    /// group of `shard`, ends with the entry `last`. What a node says
-    /// under an id after it lost its disk is not taken.
+    /// group of `shard`, ends with the entry `last`.
     pub fn holds(&mut self, shard: u32, id: u64, last: u64) {
-        if !self.lost.contains(&id) {
-            let held = self.held[shard as usize].entry(id).or_default();
-            *held = last.max(*held);
-        }
+        let held = self.held[shard as usize].entry(id).or_default();
+        *held = last.max(*held);
     }
 
     /// Checks the members that a member of the group of `shard` has
@@ -383,7 +414,8 @@ impl MemberChecks {
                  the members it has applied, ({table})"
             ));
         }
-        if self.lost.contains(&id) {
+        let lost_with = self.lost_with[shard as usize].get(&id).copied();
+        if self.lost.contains(&id) && lost_with.is_some_and(|last| last > 0) {
             return fail(format!(
                 "shard {shard}: node {node} leads term {term} under the id {id}, which it had \
                  when it lost its disk"
@@ -401,8 +433,8 @@ impl MemberChecks {
             self.seen.led_behind += u64::from(table.epoch() < latest);
         }
         // An acknowledgement that the node sent before it lost its disk
-        // may arrive after; one for an entry it never held was sent by a
-        // node that took its id.
+        // may arrive after, and it acknowledges what it is sent since;
+        // one for an entry that no node under the id held is made up.
         let lost = |member: &&Member| self.lost.contains(&member.id);
         for member in table.members().iter().filter(lost) {
             let counted = matched(member.id).unwrap_or(0);
@@ -411,8 +443,8 @@ impl MemberChecks {
             if counted > held {
                 return fail(format!(
                     "shard {shard}: node {node}, leading term {term}, counts the log of id {} \
-                     as held up to entry {counted}; it ended with entry {held} when that node \
-                     lost its disk",
+                     as held up to entry {counted}; the node, which lost its disk, never held \
+                     more than entry {held}",
                     member.id
                 ));
             }
@@ -425,8 +457,20 @@ impl MemberChecks {
         for node in 0..world.nodes() {
             if self.wipes[node] != world.wipes(node) {
                 self.wipes[node] = world.wipes(node);
-                self.lost.insert(node as u64 + 1);
+                self.lose(node as u64 + 1);
                 self.marks[node].fill(Mark::default());
+                for (forgot, term) in self.forgot[node].iter_mut().zip(&mut self.terms[node]) {
+                    *forgot = std::mem::take(term).max(*forgot);
+                }
+            }
+        }
+        // A node that lost its disk and has caught up in every shard is a
+        // member like the others again.
+        for node in 0..world.nodes() {
+            let id = node as u64 + 1;
+            if self.lost.contains(&id) && world.node(node).is_some_and(ShardNode::caught_up) {
+                self.lost.remove(&id);
+                self.seen.caught_up_again += 1;
             }
         }
         for node in 0..world.nodes() {
@@ -440,6 +484,32 @@ impl MemberChecks {
                 let group = up.group_of(shard);
                 let log = group.log();
                 self.holds(shard, up.member_id(), log.last_index());
+                let at = shard as usize;
+                if up.caught_up_in(shard) {
+                    self.lost_with[at].remove(&up.member_id());
+                }
+                let term = group.term();
+                // Not that it hears of such a leader: it answers that it
+                // holds nothing, and is told that it has lost its log if
+                // the leader had counted on it.
+                if group.leader() != 0 && log.last_index() > 0 && term < self.forgot[node][at] {
+                    return Err(Violation::new(
+                        Kind::ForgottenTerm,
+                        format!(
+                            "shard {shard}: node {node} has taken entries from node {} in term \
+                             {term} under the id it had when it lost its disk; before that it \
+                             was in term {}",
+                            group.leader() - 1,
+                            self.forgot[node][at]
+                        ),
+                    ));
+                }
+                if group.leader() != 0 || log.hard_state().vote != 0 {
+                    self.terms[node][at] = self.terms[node][at].max(term);
+                    if term >= self.forgot[node][at] {
+                        self.forgot[node][at] = 0;
+                    }
+                }
                 let mark = &mut self.marks[node][shard as usize];
                 if restarted {
                     // What a crash took of the log: a change among it is
@@ -554,8 +624,13 @@ pub struct Duties {
     /// the machine back under a new one.
     pub wipes: bool,
     /// Start a machine whose disk was emptied under the id it had, once
-    /// that id was removed: it must be refused.
+    /// that id was removed: it must be refused. Not with `at_once`, where
+    /// the machine has run under the id since.
     pub returns: bool,
+    /// Start a machine whose disk was emptied under the id it had at
+    /// once, while the id is a member: as one of the nodes the cluster
+    /// began with or as one that joins. Disks are then lost more often.
+    pub at_once: bool,
     /// Ask for what must be refused, and ask nodes that do not lead.
     pub mistakes: bool,
 }
@@ -571,6 +646,7 @@ impl Default for Duties {
             removals: true,
             wipes: true,
             returns: true,
+            at_once: false,
             mistakes: true,
         }
     }
@@ -598,6 +674,11 @@ pub struct Operated {
     pub returned: u64,
     /// See `returned`.
     pub returns_refused: u64,
+    /// Starts of a node under the id it had right after it lost its disk,
+    /// and how many of these nodes caught up and stayed members.
+    pub returned_at_once: u64,
+    /// See `returned_at_once`.
+    pub stayed: u64,
     /// Nodes that were started before they were added.
     pub started_early: u64,
     /// Commands that were sent, in all.
@@ -627,6 +708,8 @@ impl Operated {
         self.replaced += other.replaced;
         self.returned += other.returned;
         self.returns_refused += other.returns_refused;
+        self.returned_at_once += other.returned_at_once;
+        self.stayed += other.stayed;
         self.started_early += other.started_early;
         self.commands += other.commands;
         self.twice += other.twice;
@@ -637,12 +720,25 @@ impl Operated {
     }
 }
 
-/// `true` if the voters of `members` that still have their disks are a
-/// majority of the voters.
-fn survives(members: &MemberTable, lost: &BTreeSet<u64>) -> bool {
+/// `true` if the voters of `members` that still have their disks, and
+/// have caught up since they first started (`ready`), are a majority of
+/// the voters.
+/// Whether a node that is up leads a shard, or asks for votes, in a term
+/// before the one that another has reached.
+pub(super) fn leads_an_earlier_term(world: &World<ShardNode>) -> bool {
+    let up = || (0..world.nodes()).filter_map(|node| world.node(node));
+    let shards = up().next().map_or(0, ShardNode::shards);
+    (0..shards).any(|shard| {
+        let groups = || up().map(|node| node.group_of(shard));
+        let last = groups().map(Group::term).max();
+        groups().any(|group| group.role() != Role::Follower && Some(group.term()) < last)
+    })
+}
+
+fn survives(members: &MemberTable, lost: &BTreeSet<u64>, ready: &BTreeSet<u64>) -> bool {
     let voters = members.voters();
-    let well = voters.iter().filter(|id| !lost.contains(id)).count();
-    2 * well > voters.len()
+    let well = |id: &&u64| !lost.contains(id) && ready.contains(id);
+    2 * voters.iter().filter(well).count() > voters.len()
 }
 
 /// The operator of the cluster of a simulation; see the [module](self).
@@ -657,8 +753,13 @@ pub struct Operator {
     /// whether it removes the node it was first sent to.
     pending: Option<MemberChange>,
     of_leader: bool,
-    /// The ids of the nodes that lost their disks.
+    /// The ids of the nodes that lost their disks, and have not caught up
+    /// under their id since.
     lost: BTreeSet<u64>,
+    /// The ids of the nodes that were seen to vote in every shard on the
+    /// disk they have: founders, once the cluster is founded, and nodes
+    /// that have caught up since they started on an empty disk.
+    ready: BTreeSet<u64>,
     /// The machines of nodes that lost their disks and were removed: each
     /// can come back under a new id, with the address it had.
     machines: Vec<NodeId>,
@@ -687,6 +788,7 @@ impl Operator {
             pending: None,
             of_leader: false,
             lost: BTreeSet::new(),
+            ready: BTreeSet::new(),
             machines: Vec::new(),
             gone: Vec::new(),
             back: Vec::new(),
@@ -794,16 +896,18 @@ impl Operator {
     pub fn retire(&mut self, world: &mut World<ShardNode>) {
         let mut stop = Vec::new();
         for node in (0..world.nodes()).filter(|node| !self.back.contains(node)) {
-            let Some(id) = world.node(node).map(ShardNode::member_id) else {
+            if world.is_absent(node) {
                 continue;
-            };
-            if self.removal_applied(world, id) {
+            }
+            // A node that is down as well: nothing starts it again under
+            // an id that is gone.
+            if self.removal_applied(world, node as u64 + 1) {
                 stop.push(node);
             }
         }
         for node in stop {
+            self.done.retired += u64::from(world.is_up(node));
             world.dismiss(node);
-            self.done.retired += 1;
         }
     }
 
@@ -874,8 +978,49 @@ impl Operator {
     pub fn wipe(&mut self, world: &mut World<ShardNode>, node: NodeId) {
         world.wipe(node);
         self.lost.insert(node as u64 + 1);
+        self.ready.remove(&(node as u64 + 1));
         self.back.retain(|back| *back != node);
         self.done.wiped += 1;
+    }
+
+    /// Remembers the nodes that have caught up in every shard.
+    fn look(&mut self, world: &World<ShardNode>) {
+        for node in 0..world.nodes() {
+            if world.node(node).is_some_and(ShardNode::caught_up) {
+                self.ready.insert(node as u64 + 1);
+            }
+        }
+    }
+
+    /// Whether the cluster gets over the loss of the disk of `node`: the
+    /// other voters that have their disks and have caught up since they
+    /// first started are a majority of the voters. Otherwise it could be
+    /// left without a leader for good: a node that has not caught up
+    /// gives no vote, and catches up only under a leader.
+    ///
+    /// Of those, only the ones count that are up and have made the last
+    /// change of the members in every shard. One that has not goes by the
+    /// voters of before, and may need one of them that is lost.
+    ///
+    /// Nor is a disk lost while a node goes on as the leader of a term
+    /// that the others have left. It could count what the node answers
+    /// under it, if it never did before, in a term that the node gave its
+    /// vote after and has forgotten. That case is open, and has a test of
+    /// its own.
+    pub fn can_lose(&mut self, world: &World<ShardNode>, node: NodeId) -> bool {
+        self.look(world);
+        if leads_an_earlier_term(world) {
+            return false;
+        }
+        let mut lost = self.lost.clone();
+        lost.insert(node as u64 + 1);
+        let epoch = self.known.epoch();
+        let follows = |id: &u64| {
+            let up = world.node((*id - 1) as NodeId);
+            up.is_some_and(|up| (0..up.shards()).all(|at| up.members_of(at).epoch() >= epoch))
+        };
+        let ready = self.ready.iter().copied().filter(follows).collect();
+        survives(&self.known, &lost, &ready)
     }
 
     /// The next node in reserve, to be added under its id; `None` if all
@@ -1024,6 +1169,18 @@ impl Operator {
             world.dismiss(node);
         }
         self.retire(world);
+        // A node that lost its disk, is back under its id and has caught
+        // up in every shard is a member like the others.
+        let caught_up = |id: &u64| {
+            let up = world.node((*id - 1) as NodeId);
+            self.known.contains(*id) && up.is_some_and(ShardNode::caught_up)
+        };
+        let stayed: Vec<u64> = self.lost.iter().copied().filter(caught_up).collect();
+        for id in stayed {
+            self.lost.remove(&id);
+            self.done.stayed += 1;
+        }
+        self.look(world);
 
         if self.pending.is_some() {
             return self.ask(world, self.duties.mistakes);
@@ -1032,8 +1189,11 @@ impl Operator {
             return Ok(());
         };
         let known = self.known.clone();
+        let caught_up = self.ready.clone();
         let fits = |change: &MemberChange, lost: &BTreeSet<u64>| {
-            known.change(change).is_ok_and(|made| survives(&made, lost))
+            known
+                .change(change)
+                .is_ok_and(|made| survives(&made, lost, &caught_up))
         };
         // A node that lost its disk is removed before anything else.
         if let Some(id) = self.lost_member() {
@@ -1061,13 +1221,13 @@ impl Operator {
             choices.push((3, 3));
         }
         if self.duties.wipes && self.spare < world.nodes() {
-            choices.push((1, 4));
+            choices.push((if self.duties.at_once { 4 } else { 1 }, 4));
         }
         // A machine comes back under the id it lost once every member
         // has applied the removal of that id.
         let applied = |machine: &NodeId| self.removal_applied(world, *machine as u64 + 1);
         let ready: Vec<NodeId> = self.gone.iter().copied().filter(applied).collect();
-        if self.duties.returns && !ready.is_empty() {
+        if self.duties.returns && !self.duties.at_once && !ready.is_empty() {
             choices.push((2, 5));
         }
         if self.duties.mistakes {
@@ -1122,10 +1282,20 @@ impl Operator {
                 // A member loses its disk, if the cluster survives it.
                 let members = known.members();
                 let id = members[self.rng.index(members.len())].id;
-                let mut lost = self.lost.clone();
-                lost.insert(id);
-                if survives(&known, &lost) {
-                    self.wipe(world, (id - 1) as NodeId);
+                let node = (id - 1) as NodeId;
+                if self.can_lose(world, node) {
+                    self.wipe(world, node);
+                    if self.duties.at_once {
+                        self.done.returned_at_once += 1;
+                        // As one of the nodes the cluster began with only
+                        // if it is one: any other would make up members of
+                        // its own. And never as the only one: such a node
+                        // has nobody to wait for, and would begin another
+                        // cluster.
+                        let first = world.founders() > 1 && node < world.founders();
+                        let join = self.rng.chance(500) || !first;
+                        return world.enlist(node, join);
+                    }
                 }
                 return Ok(());
             }

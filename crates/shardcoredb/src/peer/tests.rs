@@ -127,7 +127,7 @@ impl Side {
                 .register_buf_ring_with_flags(bufs.ring_addr() as u64, bufs.entries(), GROUP, 0)
                 .unwrap();
         }
-        let links = Links::new(config.hello());
+        let links = Links::new(config.hello(), config.node.id);
         let (mut shard, start) = Shard::open(config, None, &[], &silent()).unwrap();
         shard.wal_synced(start.segment, start.end);
         let mut side = Self {

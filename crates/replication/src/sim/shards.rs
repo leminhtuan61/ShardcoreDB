@@ -80,6 +80,16 @@
 //!   asks for no votes and hears nothing calls the others now and then
 //!   ([`KNOCK_TICKS`]), which gets it that answer, or the members behind
 //!   the handshake of a lasting connection.
+//! * **The founding.** With [`ShardNodeConfig::founding`] the nodes found
+//!   their cluster before its first election, as servers do
+//!   ([`crate::founding`]): a node keeps what it has of the founding in a
+//!   file ([`FOUNDING_FILE`]), which it replaces as a whole, its shards
+//!   wait until the file says that the cluster is founded, and a node that
+//!   joins waits until it was told whose member it is. That takes lasting
+//!   connections: a packet that is a connection of its own cannot answer
+//!   anything. Without, a node that starts for the first time is a member
+//!   from the first moment, and one whose disk was emptied is told that
+//!   it came back.
 //! * **Threads.** A server gives each shard a thread of its own, which
 //!   takes what has arrived, hands it to the shard and ends the pass with
 //!   one [`Shard::finish`]. Two things follow from that, and the node does
@@ -127,13 +137,14 @@ use raft::protocompat::PbMessage;
 
 use crate::commit::ClientError;
 use crate::entry::{Entry, OpKind};
-use crate::group::{Committed, ConfChange, Group, Message, Role, silent};
+use crate::founding::{Founding, Record};
+use crate::group::{Began, Committed, ConfChange, Group, Message, Role, silent};
 use crate::members::{Follow, Member, MemberChange, MemberRole, MemberTable, Standing};
 use crate::node::{NodeConfig, NodeReport};
 use crate::peer::{Frame, FrameKind};
 use crate::shard::{
-    ChangeError, Do, Fatal, Link, Load, NodeShards, OpenError, Refusal, Shard, ShardConfig,
-    SnapshotMeta, Start, Stats,
+    ChangeError, Do, Fatal, Link, LinkNews, Load, NodeShards, OpenError, Refusal, Shard,
+    ShardConfig, SnapshotMeta, Start, Stats,
 };
 use crate::ticks::{Due, Ticker};
 use crate::wal::SnapshotMark;
@@ -159,6 +170,10 @@ enum Done {
     Stored { shard: u32, serial: u64 },
     /// The store holds the snapshot that another node sent.
     Loaded { shard: u32, serial: u64 },
+    /// The file that says that a shard has caught up is on the disk.
+    Recorded { shard: u32 },
+    /// The file of the founding is replaced.
+    Founding,
 }
 
 /// The token of an operation whose completion says nothing.
@@ -176,6 +191,60 @@ pub fn snapshot_file(shard: u32, index: u64) -> String {
 
 /// The file a node keeps the members in that it was first started with.
 pub const MEMBERS_FILE: &str = "members";
+
+/// The file with which a node that joined, or came back empty, says that a
+/// shard has caught up: the shard is started as one that has not
+/// ([`ShardConfig::began`]) while the file is not there, or not whole.
+pub fn caught_up_file(shard: u32) -> String {
+    format!("caught-up-{shard}")
+}
+
+/// What [`caught_up_file`] holds.
+const CAUGHT_UP: &[u8] = b"caught up";
+
+/// Whether the disk says that `shard` has caught up.
+pub fn caught_up(disk: &Disk, shard: u32) -> bool {
+    disk.read(&caught_up_file(shard)) == Some(CAUGHT_UP)
+}
+
+/// The file a node keeps the founding of its cluster in, and the one it
+/// writes before it gives it that name.
+pub const FOUNDING_FILE: &str = "founding";
+const FOUNDING_NEXT: &str = "founding.next";
+
+/// What the disk of a node holds of the founding of its cluster; `None` if
+/// the node never started.
+pub fn founding_record(disk: &Disk) -> Option<Record> {
+    let (body, checksum) = disk.read(FOUNDING_FILE)?.split_last_chunk::<8>()?;
+    if xxh3_64(body) != u64::from_le_bytes(*checksum) {
+        return None;
+    }
+    Some(Record::decode(body)?.0)
+}
+
+/// Starts replacing the file of the founding.
+fn write_founding(record: &Record, token: u64, out: &mut Output<Packet>) {
+    let mut bytes = Vec::new();
+    record.encode(&mut bytes);
+    let checksum = xxh3_64(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    out.truncate(NOTHING, FOUNDING_NEXT, 0);
+    out.write(NOTHING, FOUNDING_NEXT, 0, bytes);
+    out.sync(NOTHING, FOUNDING_NEXT);
+    out.rename(NOTHING, FOUNDING_NEXT, FOUNDING_FILE);
+    out.sync_dir(token);
+}
+
+/// How the shards of a node start whose disk holds `record`, as far as
+/// they have not caught up since: `None` for a founder, which has nothing
+/// to catch up with.
+fn began(id: NodeId, members: &MemberTable, record: &Record) -> Option<Began> {
+    match members.is_empty() {
+        true => Some(Began::Join),
+        false if record.founder_of(id as u64 + 1) => None,
+        false => Some(Began::Back),
+    }
+}
 
 /// The address of a node, as far as a simulation has addresses: a name
 /// for the machine it runs on.
@@ -479,6 +548,10 @@ pub enum Fault {
     /// The node ends when shard 0 finds that it was removed, while another
     /// of its shards has not made the removal.
     LeaveBeforeFollowed,
+    /// A node does not look at how it was started: its shards vote and
+    /// ask to be elected from the first moment, also on a disk that held
+    /// nothing, where the node may have had a log before.
+    ForgetEmptyStart,
     /// A node does not start if a snapshot of one of its shards says that
     /// the node was removed from the group, although another of its
     /// shards has not made the removal.
@@ -590,6 +663,9 @@ pub struct ShardNodeConfig {
     /// How the ticks are given that were due while a thread, or the
     /// node, was kept from running.
     pub ticks: Ticks,
+    /// The nodes found their cluster before its first election; needs
+    /// [`Transport::Stream`].
+    pub founding: bool,
     /// The rule to break.
     pub fault: Fault,
 }
@@ -604,7 +680,8 @@ impl Default for ShardNodeConfig {
     /// waits to be, apply never held, no entries for the time alone,
     /// everything synced, a removed node that ends at its next tick,
     /// requests that are followed by the end of the pass, threads that
-    /// always run, one tick per timer as a server gives them, and no fault.
+    /// always run, one tick per timer as a server gives them, no founding,
+    /// and no fault.
     fn default() -> Self {
         Self {
             tick_ms: 100,
@@ -630,6 +707,7 @@ impl Default for ShardNodeConfig {
             late_permille: 0,
             stall_permille: 0,
             ticks: Ticks::OneLate,
+            founding: false,
             fault: Fault::None,
         }
     }
@@ -656,6 +734,9 @@ pub struct Packet {
     /// With [`Transport::Stream`], how many packets the sender sent on
     /// the connection before this one; 0 otherwise.
     pub sequence: u64,
+    /// With [`Transport::Stream`], which start of the sender this is, in
+    /// ascending order; 0 otherwise. A connection ends with the process.
+    pub life: u64,
     /// What the packet is.
     pub kind: PacketKind,
     /// The bytes: a handshake, frames, or both.
@@ -926,6 +1007,8 @@ struct Peer {
     /// For how many ticks nothing has arrived since the first packet was
     /// sent, while none has arrived at all.
     silent: u64,
+    /// The start of the other node that was heard of last.
+    life: u64,
 }
 
 /// A snapshot that another node sends.
@@ -1044,6 +1127,8 @@ struct Local {
 #[derive(Debug)]
 pub struct ShardNode {
     id: NodeId,
+    /// Which start of the node this is.
+    life: u64,
     config: ShardNodeConfig,
     shards: NodeShards<Ticket>,
     local: Vec<Local>,
@@ -1064,6 +1149,12 @@ pub struct ShardNode {
     votes: Vec<(u32, u64, u64)>,
     /// The disk was emptied after the node had run.
     emptied: bool,
+    /// The members the node was first started with.
+    first: MemberTable,
+    /// With [`ShardNodeConfig::founding`]: the node's part in it, and
+    /// whether the disk holds what it goes by. The node says nothing to
+    /// anybody before.
+    founding: Option<(Founding, bool)>,
     /// Ticks the node still goes on once it knows that it was removed.
     leave_left: u64,
 }
@@ -1184,6 +1275,26 @@ impl ShardNode {
         sum
     }
 
+    /// Whether every shard of the node votes as far as the node's start is
+    /// concerned: its cluster is founded, and if the node was not one of
+    /// the founders, or has lost its disk since, the shard has caught up
+    /// and the disk says so.
+    pub fn caught_up(&self) -> bool {
+        (0..self.config.shards).all(|shard| self.caught_up_in(shard))
+    }
+
+    /// The same of one shard; see [`caught_up`](Self::caught_up).
+    pub fn caught_up_in(&self, shard: u32) -> bool {
+        let shard = self.shards.shard(shard);
+        !shard.held() && shard.catching_up().is_none()
+    }
+
+    /// The node's part in the founding of its cluster, if the nodes found
+    /// it ([`ShardNodeConfig::founding`]).
+    pub fn founding(&self) -> Option<&Founding> {
+        self.founding.as_ref().map(|(founding, _)| founding)
+    }
+
     /// The id of the node in its groups.
     pub fn member_id(&self) -> u64 {
         self.id as u64 + 1
@@ -1217,7 +1328,12 @@ impl ShardNode {
     /// * a new change is handed to shard 0 only when every shard of the
     ///   node has the members of shard 0, so that no group is ever asked
     ///   to make up more than one change;
-    /// * there is one learner at a time.
+    /// * there is one learner at a time;
+    /// * a learner is promoted only by a node that leads every shard and
+    ///   counts entries of the learner's log in every one of them, as a
+    ///   server asks before it promotes: a voter then holds something in
+    ///   every shard, and a node that joins, holds nothing and is told
+    ///   that it votes has lost what it held.
     ///
     /// Asking again is safe at any time and on any node.
     pub fn change_members(
@@ -1250,6 +1366,17 @@ impl ShardNode {
         }
         if let (MemberChange::Add { .. }, Some(learner)) = (change, members.learners().first()) {
             return Asked::Learner(*learner);
+        }
+        if let MemberChange::Promote { id } = change {
+            let holds = |shard| {
+                let group = self.group_of(shard);
+                group.role() == Role::Leader && group.matched(*id).is_some_and(|at| at > 0)
+            };
+            // With the fault the node does not look at its other shards.
+            let looks = self.config.fault != Fault::ChangeBeforeFollowed;
+            if looks && members.is_learner(*id) && !(0..self.config.shards).all(holds) {
+                return Asked::Busy;
+            }
         }
         let asked = match self.shards.shard_mut(0).change_members(change) {
             Ok(_) => Asked::Begun,
@@ -1325,7 +1452,23 @@ impl ShardNode {
         out: &mut Output<Packet>,
     ) -> Result<(Shard<Ticket>, Local), String> {
         let config = *boot.config;
-        let settings = settings(boot.id, members, boot.seed, &config, shard);
+        let mut settings = settings(boot.id, members, boot.seed, &config, shard);
+        // A node that joins, or whose disk was emptied, has not caught up
+        // in a shard until the disk says so.
+        let record = founding_record(boot.disk);
+        settings.founded = !config.founding
+            || config.fault == Fault::ForgetEmptyStart
+            || record
+                .as_ref()
+                .is_some_and(|record| record.mark().is_some());
+        let began = match &record {
+            Some(record) => began(boot.id, members, record),
+            None if members.is_empty() => Some(Began::Join),
+            None => boot.emptied.then_some(Began::Back),
+        };
+        if files && !caught_up(boot.disk, shard) && config.fault != Fault::ForgetEmptyStart {
+            settings.began = began;
+        }
 
         // The newest snapshot that reads back is the one the store is
         // loaded from. The others go: a file that does not read is what a
@@ -1468,6 +1611,88 @@ impl ShardNode {
         Ok((opened, local))
     }
 
+    /// `false` while the disk does not hold what the node would say of the
+    /// founding of its cluster: it opens no connection before.
+    fn speaks(&self) -> bool {
+        self.founding.as_ref().is_none_or(|(_, stored)| *stored)
+    }
+
+    /// Opens the first connections to the other nodes.
+    fn open_links(&mut self) {
+        if self.config.transport != Transport::Stream {
+            return;
+        }
+        for shard in 0..self.config.shards {
+            for peer in (0..self.local[0].peers.len()).filter(|&peer| peer != self.id) {
+                let expected = self.expected(peer);
+                let links = self.shards.links_mut(shard);
+                links.open(link(peer, 0), expected);
+            }
+        }
+    }
+
+    /// Has the connections and the shards go by what the disk now holds of
+    /// the founding.
+    fn take_founding(&mut self, now: Now, out: &mut Output<Packet>) {
+        let Some((founding, stored)) = &mut self.founding else {
+            return;
+        };
+        founding.recorded();
+        let first = !std::mem::replace(stored, true);
+        let (says, founded) = (founding.says(), founding.mark().is_some());
+        let began = began(self.id, &self.first, founding.record());
+        if first {
+            self.open_links();
+        }
+        for shard in 0..self.config.shards {
+            self.shards.links_mut(shard).say(says.clone());
+            if founded {
+                self.shards.shard_mut(shard).founded(began);
+            }
+            if self.local[shard as usize].away.is_none() {
+                self.finish(shard, now, &[], out);
+            }
+        }
+    }
+
+    /// Takes what the connections have shown about the clusters of the
+    /// nodes, and the next step of the founding, if there is one.
+    fn follow_founding(&mut self, out: &mut Output<Packet>) {
+        for shard in 0..self.config.shards {
+            for news in self.shards.links_mut(shard).take_news() {
+                if let LinkNews::Displaced { from, theirs, ours } = news {
+                    out.exit_because(format!(
+                        "node {} was founded into the cluster {ours}, and node {} counts it as \
+                         a member of the cluster {theirs}",
+                        self.id,
+                        from - 1
+                    ));
+                    return;
+                }
+                // Shard 0 speaks for the node.
+                let Some((founding, _)) = self.founding.as_mut().filter(|_| shard == 0) else {
+                    continue;
+                };
+                match news {
+                    LinkNews::Says { from, order, says } => {
+                        if let Err(error) = founding.hear(from, order, says) {
+                            out.exit_because(format!("node {}: {error}", self.id));
+                            return;
+                        }
+                    }
+                    LinkNews::Lost { from, order } => founding.lost(from, order),
+                    LinkNews::CountedBy(mark) => founding.counted_by(mark),
+                    LinkNews::Displaced { .. } => {}
+                }
+            }
+        }
+        if let Some((founding, true)) = &mut self.founding
+            && let Some(record) = founding.to_record()
+        {
+            write_founding(&record, self.tokens.token(Done::Founding), out);
+        }
+    }
+
     /// The side that makes the connection to `peer` names the node it
     /// expects; the other side learns it from the handshake.
     fn expected(&self, peer: NodeId) -> Option<u64> {
@@ -1485,6 +1710,7 @@ impl ShardNode {
         links.close(link(peer, state.connection));
         *state = Peer {
             connection,
+            life: state.life,
             ..Peer::default()
         };
         links.open(link(peer, connection), expected);
@@ -1494,6 +1720,20 @@ impl ShardNode {
     /// A packet of a lasting connection.
     fn receive_stream(&mut self, from: NodeId, packet: Packet, out: &mut Output<Packet>) {
         let shard = packet.shard;
+        let state = &mut self.local[shard as usize].peers[from];
+        if packet.life < state.life {
+            // On its way since before the other node was started again.
+            return;
+        }
+        if packet.life > state.life {
+            // What was heard on this connection was said by a process that
+            // is gone, and the connection with it.
+            state.life = packet.life;
+            if state.received > 0 || !state.early.is_empty() {
+                let next = state.connection + 1;
+                self.reconnect(shard, from, next);
+            }
+        }
         let current = self.local[shard as usize].peers[from].connection;
         if packet.kind == PacketKind::Behind {
             // The other node is further on. Its connection has lost what
@@ -1508,6 +1748,7 @@ impl ShardNode {
                 shard,
                 connection: current,
                 sequence: 0,
+                life: self.life,
                 kind: PacketKind::Behind,
                 bytes: Vec::new(),
             };
@@ -1546,6 +1787,9 @@ impl ShardNode {
     /// from it.
     fn receive(&mut self, from: NodeId, message: Packet, now: Now, out: &mut Output<Packet>) {
         let shard = message.shard;
+        if !self.speaks() {
+            return;
+        }
         match self.config.transport {
             Transport::Datagram => self.receive_datagram(from, &message, out),
             Transport::Stream => self.receive_stream(from, message, out),
@@ -1558,6 +1802,9 @@ impl ShardNode {
     /// may not know of them, and a member that waits for a snapshot sends
     /// nothing of its own accord that would tell it.
     fn age_connections(&mut self, ticks: u64) {
+        if !self.speaks() {
+            return;
+        }
         for shard in 0..self.config.shards {
             // A node that keeps back what arrives does not read it, and
             // cannot tell that nothing came.
@@ -1624,6 +1871,7 @@ impl ShardNode {
                 shard: packet.shard,
                 connection: 0,
                 sequence: 0,
+                life: 0,
                 kind: PacketKind::Data,
                 bytes,
             };
@@ -1705,11 +1953,19 @@ impl ShardNode {
                 // had, and is told that it has lost what it acknowledged,
                 // ends, as a server does. Any other node that is told so
                 // has lost what its disk was to keep.
-                Err(fatal @ Fatal::Behind(_)) if self.emptied => {
+                Err(fatal @ (Fatal::Behind(_) | Fatal::Emptied { .. })) if self.emptied => {
                     out.exit_because(format!("node {}, shard {shard}: {fatal}", self.id));
                     return;
                 }
                 Err(fatal) => panic!("node {}, shard {shard}: {fatal}", self.id),
+            }
+            if self.shards.shard_mut(shard).take_caught_up() {
+                // The shard goes on meanwhile; it votes when the file is
+                // on the disk.
+                let file = caught_up_file(shard);
+                out.truncate(NOTHING, &file, 0);
+                out.write(NOTHING, &file, 0, CAUGHT_UP.to_vec());
+                out.sync(self.tokens.token(Done::Recorded { shard }), &file);
             }
             self.note_votes(shard, &todo.frames);
             if self.config.transport == Transport::Stream {
@@ -1804,6 +2060,7 @@ impl ShardNode {
                     shard,
                     connection: 0,
                     sequence: 0,
+                    life: 0,
                     kind: PacketKind::Data,
                     bytes,
                 };
@@ -1819,6 +2076,7 @@ impl ShardNode {
                     shard,
                     connection: state.connection,
                     sequence: state.sent,
+                    life: self.life,
                     kind: PacketKind::Data,
                     bytes,
                 };
@@ -2146,13 +2404,18 @@ impl ShardNode {
     /// connections it begins the next connection, whose handshake such a
     /// node answers with its members before it closes.
     fn knock(&mut self, ticks: u64, out: &mut Output<Packet>) {
+        if !self.speaks() {
+            return;
+        }
         for shard in 0..self.config.shards {
             let driver = self.shards.shard(shard);
             let local = &mut self.local[shard as usize];
             // A member that votes asks for votes when it hears nothing,
             // unless it waits for a snapshot: it has dropped its store,
             // and its group stands still until the snapshot is whole.
-            let asks = driver.group().votes() && !driver.empty();
+            // So is one whose cluster is not founded: what the others said
+            // may be lost, and nothing else would follow it.
+            let asks = driver.group().votes() && !driver.empty() && !driver.held();
             // One that keeps back what arrives does not know that nothing
             // has come.
             let reads = local.waiting == 0 && local.away.is_none();
@@ -2190,6 +2453,7 @@ impl ShardNode {
                     shard,
                     connection: 0,
                     sequence: 0,
+                    life: 0,
                     kind: PacketKind::Data,
                     bytes,
                 };
@@ -2295,7 +2559,10 @@ impl ShardNode {
                 | Done::Synced { shard, .. }
                 | Done::Kept { shard, .. }
                 | Done::Stored { shard, .. }
-                | Done::Loaded { shard, .. } => *shard,
+                | Done::Loaded { shard, .. }
+                | Done::Recorded { shard } => *shard,
+                // It is the node's.
+                Done::Founding => return None,
             },
             // Requests are divided among the shards first, and a tick is
             // the node's.
@@ -2370,6 +2637,23 @@ impl Node for ShardNode {
             out.sync(NOTHING, MEMBERS_FILE);
             members
         });
+        let mut drawn = Rng::new(boot.seed ^ 0x666f_756e_6469_6e67);
+        let founding = config.founding.then(|| {
+            assert!(config.transport == Transport::Stream, "needs connections");
+            let id = boot.id as u64 + 1;
+            let founders: Vec<u64> = members.members().iter().map(|member| member.id).collect();
+            let record = founding_record(boot.disk);
+            let stored = record.is_some();
+            let record = record.unwrap_or_else(|| {
+                let record = match founders.is_empty() {
+                    true => Record::joining(),
+                    false => Record::founder(id, &founders, drawn.next_u64()),
+                };
+                write_founding(&record, tokens.token(Done::Founding), out);
+                record
+            });
+            (Founding::new(id, &founders, record), stored)
+        });
         let mut refused = None;
         let (shards, local): (Vec<_>, Vec<_>) = (0..config.shards)
             .map(|shard| {
@@ -2410,8 +2694,9 @@ impl Node for ShardNode {
         }
         let mut node = Self {
             id: boot.id,
+            life: boot.life,
             config,
-            shards: NodeShards::new(shards),
+            shards: NodeShards::new(shards, drawn.next_u64()),
             local,
             tokens,
             last_tick_ms: boot.now.monotonic_ms,
@@ -2425,13 +2710,16 @@ impl Node for ShardNode {
             rng: Rng::new(boot.seed ^ 0x6170_706c_7968_6f6c),
             votes: Vec::new(),
             emptied: boot.emptied,
+            first: members,
+            founding,
             leave_left: config.leave_ticks,
         };
-        if config.transport == Transport::Stream {
-            for shard in 0..config.shards {
-                for peer in (0..boot.nodes).filter(|&peer| peer != boot.id) {
-                    let expected = node.expected(peer);
-                    node.shards.links_mut(shard).open(link(peer, 0), expected);
+        if node.speaks() {
+            node.open_links();
+            if let Some((founding, _)) = &node.founding {
+                let says = founding.says();
+                for shard in 0..config.shards {
+                    node.shards.links_mut(shard).say(says.clone());
                 }
             }
         }
@@ -2465,6 +2753,7 @@ impl Node for ShardNode {
             return;
         }
         self.take(now, input, out);
+        self.follow_founding(out);
     }
 }
 
@@ -2506,6 +2795,10 @@ impl ShardNode {
                     return;
                 }
                 let shard = match done {
+                    Done::Founding => {
+                        self.take_founding(now, out);
+                        return;
+                    }
                     Done::Written {
                         shard,
                         segment,
@@ -2531,6 +2824,10 @@ impl ShardNode {
                             Self::keep_snapshot(local, shard, written, &sending, out);
                             self.shards.shard_mut(shard).snapshot_durable(index);
                         }
+                        shard
+                    }
+                    Done::Recorded { shard } => {
+                        self.shards.shard_mut(shard).caught_up_recorded();
                         shard
                     }
                     Done::Stored { shard, serial } => {

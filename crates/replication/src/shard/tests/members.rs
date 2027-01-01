@@ -3,9 +3,9 @@
 //! the members that shard 0 was given.
 
 use super::*;
+use crate::founding::Founding;
 use crate::group::ConfChange;
 use crate::members::{Member, MemberRole};
-use crate::peer::HELLO_LEN;
 
 fn address(id: u64) -> String {
     format!("n{id}:7000")
@@ -1245,14 +1245,18 @@ fn linked(members: MemberTable) -> (Shard<u32>, Links) {
     config.node.members = members;
     let (mut shard, start) = Shard::open(config, None, &[], &silent()).unwrap();
     shard.wal_synced(0, start.end);
-    (shard, Links::new(hello(1)))
+    (shard, Links::new(hello(1), 1))
 }
 
-/// The handshake of `node` and a frame that a shard counts as refused,
-/// so that it shows whether the shard was handed it.
+/// The handshake of `node`, of a cluster without a mark like that of
+/// these tests, and a frame that a shard counts as refused, so that it
+/// shows whether the shard was handed it.
 fn greeting(node: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
     hello(node).encode(&mut bytes);
+    let mut said = [7u64.to_le_bytes(), 0u64.to_le_bytes()].concat();
+    Says::of(Record::unmarked()).encode(&mut said);
+    encode_frame(&mut bytes, FrameKind::Founding, 0, &said).unwrap();
     encode_frame(&mut bytes, FrameKind::NodeState, 0, b"state").unwrap();
     bytes
 }
@@ -1285,7 +1289,7 @@ fn a_connection_is_kept_with_members_and_with_nodes_that_may_be_added() {
     assert_eq!(links.len(), 4);
     // And told the members, once.
     let expected: Vec<(u64, Vec<u8>)> = (10..14).map(|at| (at, told(&members))).collect();
-    assert_eq!(out.sends, expected);
+    assert_eq!(besides_founding(&out.sends), expected);
     out.clear();
     links.route(&mut out, &shard);
     assert!(out.sends.is_empty());
@@ -1319,7 +1323,7 @@ fn a_connection_to_a_removed_node_is_told_the_members_and_closed() {
     assert_eq!(out.closes, [10, 11, 12]);
     // Each got the handshake and the members, and nothing behind them.
     let expected: Vec<(u64, Vec<u8>)> = (10..14).map(|at| (at, told(&members))).collect();
-    assert_eq!(out.sends, expected);
+    assert_eq!(besides_founding(&out.sends), expected);
     assert_eq!(links.len(), 1);
     for connection in 10..13 {
         assert_eq!(links.peer(connection), None);
@@ -1346,7 +1350,7 @@ fn a_node_that_joins_takes_every_node_of_its_cluster() {
     let expected: Vec<(u64, Vec<u8>)> = (10..13)
         .map(|at| (at, told(&MemberTable::default())))
         .collect();
-    assert_eq!(out.sends, expected);
+    assert_eq!(besides_founding(&out.sends), expected);
     // A node of another cluster is still refused.
     let mut other = hello(2);
     other.cluster += 1;
@@ -1360,12 +1364,12 @@ fn a_node_that_joins_takes_every_node_of_its_cluster() {
 #[test]
 fn the_members_are_sent_again_after_every_change_and_a_removed_node_is_closed_then() {
     let (mut shard, _, mut out) = solo();
-    let mut links = Links::new(hello(1));
+    let mut links = Links::new(hello(1), 1);
     let members = shard.members().clone();
     links.open(10, None);
     links.received(10, &greeting(2), &mut shard).unwrap();
     links.route(&mut out, &shard);
-    assert_eq!(out.sends, [(10, told(&members))]);
+    assert_eq!(besides_founding(&out.sends), [(10, told(&members))]);
 
     // A change: every connection is told the members as they are now.
     let frame = |members: &MemberTable| told(members)[HELLO_LEN..].to_vec();
@@ -1397,7 +1401,7 @@ fn the_members_are_sent_again_after_every_change_and_a_removed_node_is_closed_th
     shard.set_members(gone.clone());
     out.clear();
     links.route(&mut out, &shard);
-    assert_eq!(out.sends, [(10, frame(&gone))]);
+    assert_eq!(besides_founding(&out.sends), [(10, frame(&gone))]);
     assert_eq!(out.closes, [10]);
     assert!(links.is_empty());
 }
@@ -1436,4 +1440,302 @@ fn a_link_tells_the_members_once_for_each_version_of_them() {
     assert!(matches!(link.next_frame(&began()), Ok(Some(_))));
     assert_eq!(link.next_frame(&without), Ok(None));
     assert!(link.refused());
+}
+
+// ---- what the nodes say of their cluster ----
+
+/// Two nodes of a cluster of two, each with the connections of its shard.
+/// The shards wait for the founding.
+struct Pair {
+    shards: [Shard<u32>; 2],
+    links: [Links; 2],
+    /// What was sent and has not arrived, by the node it is for.
+    sent: [Vec<(u64, Vec<u8>)>; 2],
+}
+
+impl Pair {
+    fn new(says: [Says; 2], members: [MemberTable; 2]) -> Self {
+        let [one, two] = members;
+        let shard = |node: u64, members: MemberTable| {
+            let mut config = settings(node, 1, 0);
+            config.node.members = members;
+            config.founded = false;
+            let (mut shard, start) = Shard::open(config, None, &[], &silent()).unwrap();
+            shard.wal_synced(0, start.end);
+            shard
+        };
+        let mut links = [1, 2].map(|node| Links::new(hello(node), 40 + node));
+        for (links, says) in links.iter_mut().zip(says) {
+            links.say(says);
+        }
+        Self {
+            shards: [shard(1, one), shard(2, two)],
+            links,
+            sent: Default::default(),
+        }
+    }
+
+    /// Node 1 makes a connection to node 2, which accepts it.
+    fn connect(&mut self, connection: u64) {
+        self.links[0].open(connection, Some(2));
+        self.links[1].open(connection, None);
+    }
+
+    /// Each node sends what it has to say.
+    fn route(&mut self) {
+        for at in 0..2 {
+            let mut out = Output::new();
+            self.links[at].route(&mut out, &self.shards[at]);
+            self.sent[1 - at].extend(out.sends);
+        }
+    }
+
+    /// What was sent to node `at + 1` arrives. Returns what it learns.
+    fn arrive(&mut self, at: usize) -> Result<Vec<LinkNews>, LinkError> {
+        let mut result = Ok(());
+        for (connection, bytes) in std::mem::take(&mut self.sent[at]) {
+            let received = self.links[at].received(connection, &bytes, &mut self.shards[at]);
+            result = result.and(received);
+        }
+        result.map(|()| self.links[at].take_news())
+    }
+
+    /// Everything said arrives, until there is nothing more to say.
+    fn talk(&mut self) -> [Vec<LinkNews>; 2] {
+        let mut news = <[Vec<LinkNews>; 2]>::default();
+        for _ in 0..4 {
+            self.route();
+            for (at, news) in news.iter_mut().enumerate() {
+                news.extend(self.arrive(at).unwrap());
+            }
+        }
+        assert!(self.sent.iter().all(Vec::is_empty), "they go on talking");
+        news
+    }
+}
+
+/// What a founder of two nodes says at first.
+fn alone(node: u64, number: u64) -> Says {
+    Founding::new(node, &[1, 2], Record::founder(node, &[1, 2], number)).says()
+}
+
+/// What the only founder of a cluster says.
+fn only(node: u64, number: u64) -> Says {
+    Founding::new(node, &[node], Record::founder(node, &[node], number)).says()
+}
+
+#[test]
+fn what_a_node_says_of_the_founding_counts_as_an_answer_only() {
+    let two = MemberTable::from_ids(&[1, 2], &[]);
+    let (one, other) = (alone(1, 11), alone(2, 22));
+    let mut pair = Pair::new([one.clone(), other.clone()], [two.clone(), two]);
+    pair.connect(5);
+    // The first word of each crosses that of the other, and answers
+    // nothing.
+    pair.route();
+    assert_eq!(pair.arrive(0), Ok(vec![]));
+    assert_eq!(pair.arrive(1), Ok(vec![]));
+    let heard = |from, order, says: &Says| LinkNews::Says {
+        from,
+        order,
+        says: says.clone(),
+    };
+    let news = pair.talk();
+    assert_eq!(news[0], [heard(2, 1, &other)]);
+    assert_eq!(news[1], [heard(1, 1, &one)]);
+    // What changes is said again, once.
+    let next = alone(2, 23);
+    pair.links[1].say(next.clone());
+    pair.links[1].say(next.clone());
+    let news = pair.talk();
+    assert_eq!(news[0], [heard(2, 1, &next)]);
+    assert!(news[1].is_empty());
+
+    // On another connection both have to answer again. The one before is
+    // told from it, also by what its end says.
+    pair.connect(6);
+    let news = pair.talk();
+    assert_eq!(news[0], [heard(2, 2, &next)]);
+    assert_eq!(news[1], [heard(1, 2, &one)]);
+    pair.links[0].close(5);
+    let lost = LinkNews::Lost { from: 2, order: 1 };
+    assert_eq!(pair.links[0].take_news(), [lost]);
+    // Nothing of this was for the shards.
+    for shard in &pair.shards {
+        assert_eq!(shard.stats(), Stats::default());
+        assert!(shard.held());
+    }
+}
+
+#[test]
+fn what_does_not_read_as_a_word_of_the_founding_ends_the_connection() {
+    let mut said = [7u64.to_le_bytes(), 0u64.to_le_bytes()].concat();
+    Says::of(Record::unmarked()).encode(&mut said);
+    let begins = |nonce: u64| [&nonce.to_le_bytes()[..], &said[8..]].concat();
+    let cases = [
+        vec![said[..said.len() - 1].to_vec()],
+        vec![[&said[..], &[0]].concat()],
+        vec![b"short".to_vec()],
+        vec![begins(0)],
+        // Another process than the one that spoke first.
+        vec![begins(7), begins(8)],
+    ];
+    for frames in cases {
+        let (mut shard, mut links) = linked(began());
+        links.open(1, None);
+        let mut bytes = Vec::new();
+        hello(2).encode(&mut bytes);
+        for frame in &frames {
+            encode_frame(&mut bytes, FrameKind::Founding, 0, frame).unwrap();
+        }
+        let received = links.received(1, &bytes, &mut shard);
+        assert_eq!(received, Err(LinkError::Founding), "{frames:?}");
+        assert!(links.is_empty());
+    }
+}
+
+#[test]
+fn a_node_without_a_mark_learns_from_the_members_whose_it_is() {
+    let marked = only(1, 11);
+    let mark = marked.record.mark().unwrap();
+    let joins = Says::of(Record::joining());
+    // Node 2 is not a member yet.
+    let one = MemberTable::from_ids(&[1], &[]);
+    let members = [one.clone(), MemberTable::default()];
+    let mut pair = Pair::new([marked.clone(), joins], members);
+    pair.shards[0].founded(None);
+    pair.connect(5);
+    let news = pair.talk();
+    let counted = |news: &[LinkNews]| news.contains(&LinkNews::CountedBy(mark));
+    assert!(!counted(&news[1]), "{news:?}");
+    // It is added, and is told so.
+    let added = one.change(&add(2)).unwrap();
+    pair.shards[0].set_members(added.clone());
+    let news = pair.talk();
+    assert!(counted(&news[1]), "{news:?}");
+    assert!(pair.shards[1].held() && pair.shards[1].members().is_empty());
+
+    // Nothing else of node 1 is for its shard, before it has the mark.
+    let frame = |pair: &mut Pair| {
+        let mut bytes = Vec::new();
+        encode_frame(&mut bytes, FrameKind::NodeState, 0, b"state").unwrap();
+        pair.sent[1].push((5, bytes));
+        pair.arrive(1).unwrap();
+        pair.shards[1].stats().frames_refused
+    };
+    assert_eq!(frame(&mut pair), 0);
+    let mut founding = Founding::new(2, &[], Record::joining());
+    founding.counted_by(mark);
+    founding.to_record().unwrap();
+    founding.recorded();
+    pair.links[1].say(founding.says());
+    pair.shards[1].founded(Some(Began::Join));
+    let _ = pair.talk();
+    assert_eq!(pair.shards[1].catching_up(), Some(Began::Join));
+    assert_eq!(frame(&mut pair), 1);
+}
+
+/// A node that waits for the founding, or to be told whose member it is,
+/// takes nothing but that it was removed.
+#[test]
+fn a_node_without_a_mark_is_told_that_it_was_removed() {
+    let marked = only(1, 11);
+    let gone = MemberTable::new(3, 2, MemberTable::from_ids(&[1], &[]).members().to_vec());
+    let members = [gone.unwrap(), MemberTable::default()];
+    let joins = Says::of(Record::joining());
+    let mut pair = Pair::new([marked, joins], members);
+    pair.shards[0].founded(None);
+    pair.connect(5);
+    pair.route();
+    let _ = pair.arrive(1);
+    let _ = pair.arrive(0);
+    pair.route();
+    let _ = pair.arrive(1);
+    assert!(pair.shards[1].held() && pair.shards[1].removed());
+}
+
+#[test]
+fn nodes_of_different_clusters_take_nothing_from_each_other() {
+    let (one, other) = (only(1, 11), only(2, 22));
+    let marks = [&one, &other].map(|says| says.record.mark().unwrap());
+    let two = MemberTable::from_ids(&[1, 2], &[]);
+    let alone = MemberTable::from_ids(&[1], &[]);
+    // Node 2 counts node 1, which knows of node 2 as well or does not.
+    for (ours, displaced) in [(alone, true), (two.clone(), false)] {
+        let mut pair = Pair::new([one.clone(), other.clone()], [ours, two.clone()]);
+        for shard in &mut pair.shards {
+            shard.founded(None);
+        }
+        pair.connect(5);
+        pair.route();
+        let error = pair.arrive(0).unwrap_err();
+        let stranger = LinkError::Stranger {
+            ours: marks[0],
+            theirs: marks[1],
+        };
+        assert_eq!(error, stranger);
+        assert!(pair.links[0].is_empty());
+        let news = pair.links[0].take_news();
+        let says = LinkNews::Displaced {
+            from: 2,
+            theirs: marks[1],
+            ours: marks[0],
+        };
+        assert_eq!(news.contains(&says), displaced, "{news:?}");
+        assert_eq!(pair.shards[0].stats(), Stats::default());
+    }
+}
+
+/// What a node says once on a connection is said again when it was
+/// dropped on the way out.
+#[test]
+fn what_was_dropped_for_want_of_room_is_said_again() {
+    let (shard, mut links) = linked(MemberTable::from_ids(&[1, 2], &[]));
+    links.open(10, Some(2));
+    let said = |links: &mut Links| {
+        let mut out = Output::<u32>::new();
+        links.route(&mut out, &shard);
+        out.sends
+    };
+    let first = said(&mut links);
+    assert!(said(&mut links).is_empty());
+    // Of another connection, which is nothing to this one.
+    links.unsent(11);
+    assert!(said(&mut links).is_empty());
+    links.unsent(10);
+    let again = said(&mut links);
+    // All but the handshake, which nothing can be sent before.
+    assert_eq!(again[0].1, first[0].1[HELLO_LEN..]);
+    assert!(said(&mut links).is_empty());
+}
+
+/// A shard that is held opens its log and does nothing: no ticks, nothing
+/// of what arrives, no requests. When the cluster is founded it goes on
+/// like one that has just started.
+#[test]
+fn a_shard_waits_for_the_founding() {
+    let mut config = settings(1, 1, 0);
+    config.node.members = MemberTable::from_ids(&[1], &[]);
+    config.founded = false;
+    let view = NodeView::new(1);
+    let (mut shard, start) = Shard::<u32>::open(config, None, &[], &silent()).unwrap();
+    shard.wal_synced(0, start.end);
+    let mut out = Output::new();
+    for _ in 0..100 {
+        shard.tick(&view);
+        pump(&mut shard, &mut out).unwrap();
+        assert!(out.frames.is_empty());
+    }
+    assert_eq!((shard.group().term(), shard.leader()), (0, 0));
+    assert_ne!(shard.status(), ShardStatus::Serving);
+    shard.founded(None);
+    assert!(!shard.held());
+    for _ in 0..100 {
+        shard.tick(&view);
+        pump(&mut shard, &mut out).unwrap();
+    }
+    assert_eq!(shard.status(), ShardStatus::Serving);
+    // Once is enough.
+    shard.founded(Some(Began::Back));
+    assert_eq!(shard.catching_up(), None);
 }
