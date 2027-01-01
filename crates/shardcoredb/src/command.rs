@@ -161,7 +161,7 @@ impl Command {
     }
 
     /// The name used in error messages.
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Get => "get",
             Self::Set => "set",
@@ -193,7 +193,7 @@ impl Command {
 
     /// `true` if a request of `args` arguments (the name included) has an
     /// acceptable number of them.
-    fn arity_ok(self, args: usize) -> bool {
+    pub(crate) fn arity_ok(self, args: usize) -> bool {
         match self {
             Self::Get | Self::Incr | Self::Decr | Self::Ttl | Self::Pttl | Self::Persist => {
                 args == 2

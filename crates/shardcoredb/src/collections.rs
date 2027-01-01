@@ -176,6 +176,29 @@ impl CollectionCommand {
         }
     }
 
+    /// The pairs of field and value the command stores at most, if it is one
+    /// that stores any.
+    pub(crate) fn stored<'a>(
+        self,
+        request: Request<'_, 'a>,
+    ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+        let pairs = match self {
+            Self::Hset | Self::Hsetnx => request.len() / 2 - 1,
+            Self::Hincrby => 1,
+            _ => 0,
+        };
+        let number = (self == Self::Hincrby).then_some(&[b'0'; 20][..]);
+        pairs_of(request)
+            .take(pairs)
+            .map(move |(field, value)| (field, number.unwrap_or(value)))
+    }
+
+    /// The members the command adds to a set, if it is one that adds any.
+    pub(crate) fn added<'a>(self, request: Request<'_, 'a>) -> impl Iterator<Item = &'a [u8]> {
+        let members = if self == Self::Sadd { usize::MAX } else { 0 };
+        request.args().skip(2).take(members)
+    }
+
     /// The reply on a server that replicates its shards: neither its log
     /// nor its snapshots know collections.
     #[cfg_attr(not(feature = "replication"), allow(dead_code))]

@@ -6,7 +6,7 @@ of the code on `main`, then those of a [replicated cluster](#replication).
 
 ## Out of scope for the first release
 
-- `MULTI`/`EXEC`, Lua scripting, and a cluster mode in the sense of Redis
+- `WATCH` and `UNWATCH`, Lua scripting, and a cluster mode in the sense of Redis
   Cluster (slots, `-MOVED`, keys spread over nodes).
 - Replication in the default build. It exists behind the cargo feature `replication`, to
   be tested and measured, with limits of its own ([below](#replication)).
@@ -58,6 +58,25 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   - The keys and values of such a command count towards `--output-buffer-limit` until it is
     answered, so a pipeline of large `MSET`s is paused earlier than with `split` (16
     commands of 16 values of 4096 bytes, not 85, with the default).
+- **Transactions** (`MULTI`, `EXEC`, `DISCARD`) can have keys of any shards with
+  `--multi-key atomic`. They differ from those of Redis
+  ([all differences](architecture.md#differences-from-redis)):
+  - There is no `WATCH`. Both it and `UNWATCH` are answered with an `unknown command` error,
+    which inside a transaction makes `EXEC` refuse it.
+  - A transaction holds at most 16,384 commands, where each key of a command on several keys
+    counts as one, and 16 MiB.
+  - With `--max-memory`, `EXEC` is refused with `-EXECABORT` when one of its shards may not
+    have the memory for all its writes: when it has less than about 2 MiB left, and with no
+    credit for what the transaction deletes or writes over. With a policy that evicts it
+    evicts other keys first, and refuses only if it may not evict enough.
+  - `MSETNX` on keys of several shards is refused in one.
+  - `DBSIZE` and `INFO` in one count all its writes, also those that come after them.
+  - A snapshot can hold what a transaction wrote on some shards and not what it wrote on
+    others, if it starts while the transaction is under way.
+  - A shard carries out its share without a break, and other clients of that thread wait
+    meanwhile. How long that takes at the limit has not been measured.
+  - With `--multi-key split` all keys have to be on one shard. With `--peers` there are no
+    transactions: every command after `MULTI` is refused.
 - **With `--multi-key split`** these commands are split by shard and are **not atomic
   across shards**, only within each shard: another client can see some keys of a `DEL`
   gone and others still present, and an `MGET` can return values from different moments.

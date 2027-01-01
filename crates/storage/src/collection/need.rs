@@ -22,6 +22,21 @@ fn encoded_bound(len: usize) -> usize {
     5 + len
 }
 
+/// The fields, each with the most bytes that it takes with its value.
+fn pair_sizes<'a>(pairs: &[(&'a [u8], &[u8])]) -> Vec<(&'a [u8], usize)> {
+    let size = |(field, value): &(&'a [u8], &[u8])| {
+        let bytes = encoded_bound(field.len()) + encoded_bound(value.len());
+        (*field, bytes)
+    };
+    pairs.iter().map(size).collect()
+}
+
+/// The members, each with the most bytes that it takes.
+fn member_sizes<'a>(members: &[&'a [u8]]) -> Vec<(&'a [u8], usize)> {
+    let size = |member: &&'a [u8]| (*member, encoded_bound(member.len()));
+    members.iter().map(size).collect()
+}
+
 impl Engine {
     /// What a [`hash_set`](super::CollectionStore::hash_set) of these pairs
     /// takes from [`free_bytes`](Self::free_bytes) at most, given what `key`
@@ -42,33 +57,72 @@ impl Engine {
     /// together if their needs add up to no more than what is free. The
     /// need is that of the hash as it is now, though: for a write that
     /// follows others to the same key which have been accepted and have not
-    /// run yet, the needs of those have to be added to its own.
+    /// run yet, the needs of those have to be added to its own. For many
+    /// of them see [`hash_changes_need`](Self::hash_changes_need).
     pub fn hash_set_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
-        let sizes = pairs
-            .iter()
-            .map(|(field, value)| {
-                (
-                    *field,
-                    encoded_bound(field.len()) + encoded_bound(value.len()),
-                )
-            })
-            .collect::<Vec<_>>();
-        self.need(Kind::Hash, key, &sizes, now_ms)
+        self.need(Kind::Hash, key, &pair_sizes(pairs), now_ms)
     }
 
     /// [`hash_set_need`](Self::hash_set_need) for a
     /// [`set_add`](super::SetStore::set_add) of these members.
     pub fn set_add_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
-        let sizes = members
-            .iter()
-            .map(|member| (*member, encoded_bound(member.len())))
-            .collect::<Vec<_>>();
-        self.need(Kind::Set, key, &sizes, now_ms)
+        self.need(Kind::Set, key, &member_sizes(members), now_ms)
+    }
+
+    /// What writing these pairs to the hash `key` takes from
+    /// [`free_bytes`](Self::free_bytes) at most if it is done one write
+    /// after the other, in whatever pieces, and if in between the key gets
+    /// or loses a deadline, fields of it are removed, or it is removed and
+    /// starts anew. Counts once for all of it: what one of the writes
+    /// replaces is free for the next. Nothing else may be written meanwhile
+    /// that has not been counted, too.
+    ///
+    /// There is one case this leaves out. Removing fields puts chunks
+    /// together, and a write can then find a chunk with more in it than
+    /// the one that was looked at here. It then needs for a moment what
+    /// those chunks held, in addition.
+    ///
+    /// Adding up what each of the writes needs would be far too much: each
+    /// writes the packed hash, or a chunk, as a whole.
+    pub fn hash_changes_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
+        self.changes_need(Kind::Hash, key, &pair_sizes(pairs), now_ms)
+    }
+
+    /// [`hash_changes_need`](Self::hash_changes_need) for adding these
+    /// members to the set `key`.
+    pub fn set_changes_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        self.changes_need(Kind::Set, key, &member_sizes(members), now_ms)
+    }
+
+    fn changes_need(
+        &self,
+        kind: Kind,
+        key: &[u8],
+        entries: &[(&[u8], usize)],
+        now_ms: u64,
+    ) -> usize {
+        let present = self.need(kind, key, entries, now_ms);
+        let most = present.max(self.need_from(kind, key, None, entries));
+        // By so much the collection grows, and as much is there twice while
+        // the last of it is written. A chunk that was written in pieces can
+        // have an eighth of it unused.
+        2 * most + most / 4 + self.log.need(MAX_HEADER)
     }
 
     /// The need of writing `entries`: what each is found by, and the most
     /// bytes it takes.
     fn need(&self, kind: Kind, key: &[u8], entries: &[(&[u8], usize)], now_ms: u64) -> usize {
+        self.need_from(kind, key, self.live_item(key, now_ms).as_ref(), entries)
+    }
+
+    /// The same if `item` is what the key holds.
+    fn need_from(
+        &self,
+        kind: Kind,
+        key: &[u8],
+        item: Option<&Item<'_>>,
+        entries: &[(&[u8], usize)],
+    ) -> usize {
         let limits = self.collections.limits;
         let mut added = 0;
         let mut upper = Totals::default();
@@ -80,8 +134,7 @@ impl Engine {
                 ..Totals::default()
             };
         }
-        let item = self.live_item(key, now_ms);
-        let size = match &item {
+        let size = match item {
             _ if entries.is_empty() => 0,
             None => self.need_packed(key, kind, None, added, upper),
             Some(item) if item.tag() == kind.packed() => {
