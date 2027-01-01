@@ -1598,6 +1598,14 @@ impl ServerStore for Shard {
         self.engine.set_add_need(key, members, now_ms)
     }
 
+    fn hash_changes_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
+        self.engine.hash_changes_need(key, pairs, now_ms)
+    }
+
+    fn set_changes_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        self.engine.set_changes_need(key, members, now_ms)
+    }
+
     fn begin_snapshot(&mut self, generation: u64, now_ms: u64) {
         if self.ask_own_snapshot(generation) {
             return;
