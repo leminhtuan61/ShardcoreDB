@@ -62,6 +62,9 @@
 //! - an absolute time (`EXAT`, `PXAT`, `EXPIREAT`, `PEXPIREAT`) gives
 //!   `[t, t]`.
 //!
+//! If the clock was set while a batch ran, which a second clock shows, the
+//! window is widened to what the servers can have read.
+//!
 //! With that, each reply falls into one of three cases:
 //!
 //! 1. **The key cannot be expiring during the batch** (its deadline is
@@ -146,6 +149,10 @@ Options:
 /// before the command was sent. Every comparison of a deadline with a batch
 /// window allows for this much on either side.
 const SLACK_MS: i64 = 5;
+
+/// The most that two clocks differ about the length of a batch for reasons of
+/// rounding.
+const CLOCK_ERROR_MS: i64 = 3;
 
 /// Before sending a batch, the harness waits until no key of the batch has
 /// a deadline within this many milliseconds: longer than a batch normally
@@ -246,6 +253,19 @@ fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+/// The window in which a batch was executed, on the clock of the servers: that
+/// clock read `a` before the batch was sent, and `b` after the last reply,
+/// `elapsed` later. If somebody has set it meanwhile, as the host of a virtual
+/// machine does now and then, the servers can have read anything that either
+/// of the two allows.
+fn executed_between(a: i64, b: i64, elapsed: Duration) -> (i64, i64) {
+    let elapsed = elapsed.as_millis() as i64;
+    if (b - a - elapsed).abs() <= CLOCK_ERROR_MS {
+        return (a, b);
+    }
+    (a.min(b - elapsed - 2), b.max(a + elapsed + 2))
 }
 
 /// A small deterministic generator (SplitMix64).
@@ -1752,6 +1772,7 @@ impl Harness {
         };
         // The clock is cut to milliseconds: the true time is below `b`.
         let b = now_ms() + 1;
+        let (a, b) = executed_between(a, b, sent.elapsed());
         self.stats.batches += 1;
         self.stats
             .batch_micros
