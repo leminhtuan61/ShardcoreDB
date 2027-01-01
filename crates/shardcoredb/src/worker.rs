@@ -714,7 +714,7 @@ impl Conn {
                 parser,
                 limits,
                 state,
-                Dispatcher::dispatch_replicated,
+                Dispatcher::dispatch_on_node,
             );
         }
         self.feed_with::<true>(
@@ -761,7 +761,8 @@ impl Conn {
         let mut turn_left = self.turn_left.saturating_sub(received);
         let handle = |input: Input<'_, '_, '_>| match input {
             Input::Request(request, raw) => {
-                if AHEAD && saving && writes_wait(dispatcher, state) && is_write(&request) {
+                if AHEAD && saving && writes_wait(dispatcher, state) && is_write(&request, replies)
+                {
                     held = true;
                     return Flow::Again;
                 }
@@ -828,19 +829,23 @@ fn writes_wait(dispatcher: &Dispatcher<Shard>, state: &ServerState) -> bool {
     dispatcher.store().behind_disk() || state.any_shard_behind()
 }
 
-/// `true` if the request can change a key.
+/// `true` if the request can change a key. In a transaction only `EXEC` can,
+/// if one of the commands queued can.
 #[cold]
-fn is_write(request: &Request<'_, '_>) -> bool {
-    request
-        .name()
-        .and_then(Command::parse)
-        .is_some_and(|command| {
-            !command.is_read()
-                && !matches!(
-                    command,
-                    Command::Ping | Command::Hello | Command::Introspect | Command::Client
-                )
-        })
+fn is_write(request: &Request<'_, '_>, replies: &mut ReplyQueue) -> bool {
+    let Some(name) = request.name() else {
+        return false;
+    };
+    if let Some(queued) = replies.queued() {
+        return queued.writes && name.eq_ignore_ascii_case(b"EXEC");
+    }
+    Command::parse(name).is_some_and(|command| {
+        !command.is_read()
+            && !matches!(
+                command,
+                Command::Ping | Command::Hello | Command::Introspect | Command::Client
+            )
+    })
 }
 
 pub(crate) struct Worker {
@@ -2141,11 +2146,11 @@ mod tests {
     use super::*;
 
     /// A server holds one `Conn` per connection: what a replicated shard
-    /// needs is kept out of it.
+    /// needs is kept out of it, and of a transaction there is a pointer.
     #[cfg(target_pointer_width = "64")]
     #[test]
-    fn a_connection_is_248_bytes() {
-        assert_eq!(size_of::<Conn>(), 248);
+    fn a_connection_is_272_bytes() {
+        assert_eq!(size_of::<Conn>(), 272);
     }
 
     /// There is one `Worker` per thread. Replication adds a pointer to it,
@@ -2158,7 +2163,7 @@ mod tests {
     /// 40 bytes the list of connections whose writes wait while the disk is
     /// slow to take a snapshot, and the size of the largest block of one,
     /// 48 bytes the lists of connections whose turn was over and of those
-    /// that are to receive again, and 248 bytes what it takes to hold
+    /// that are to receive again, and 256 bytes what it takes to hold
     /// collections.
     #[cfg(target_pointer_width = "64")]
     #[test]
@@ -2174,7 +2179,7 @@ mod tests {
             0
         };
         assert!(
-            size_of::<Worker>() <= 2848 + replication,
+            size_of::<Worker>() <= 2856 + replication,
             "{}",
             size_of::<Worker>()
         );

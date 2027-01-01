@@ -1,4 +1,4 @@
-//! Commands on hashes next to commands on keys of several shards: they wait
+//! Commands on collections next to commands on keys of several shards: they wait
 //! for a key that is held for one, and they do not use the memory that is
 //! set aside for one.
 //!
@@ -104,6 +104,10 @@ impl ServerStore for Store {
 
     fn hash_set_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
         self.0.hash_set_need(key, pairs, now_ms)
+    }
+
+    fn set_add_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        self.0.set_add_need(key, members, now_ms)
     }
 }
 
@@ -223,7 +227,7 @@ fn commands_on_hashes_wait_for_a_key_that_is_held() {
 /// and is stored.
 #[test]
 fn commands_on_hashes_leave_the_memory_that_is_set_aside() {
-    let (mut stored, mut refused, mut most_left) = (0, [0; 3], 0);
+    let (mut stored, mut refused, mut most_left) = (0, [0; 4], 0);
     let seeds = if cfg!(debug_assertions) { 6 } else { 24 };
     for seed in 0..seeds {
         let mut rng = Rng::new(seed);
@@ -232,6 +236,7 @@ fn commands_on_hashes_leave_the_memory_that_is_set_aside() {
         let mut keys = keys_of(1);
         let held: Vec<Vec<u8>> = keys.by_ref().take(40).collect();
         let hashes: Vec<Vec<u8>> = keys.by_ref().take(6).collect();
+        let set = keys.next().unwrap();
         // The shard fills up, but for a part of a megabyte.
         let filling = vec![b'f'; 3_000];
         for key in keys {
@@ -267,7 +272,7 @@ fn commands_on_hashes_leave_the_memory_that_is_set_aside() {
             let hash = &hashes[rng.below(6)];
             let field = format!("field:{i}").into_bytes();
             let value = &values[rng.below(3)][..];
-            let (kind, reply) = match rng.below(10) {
+            let (kind, reply) = match rng.below(11) {
                 0..5 => (0, pair.send(1, &[b"HSET", hash, &field, value])),
                 5 => (1, pair.send(1, &[b"HSETNX", hash, &field, value])),
                 6 => (2, pair.send(1, &[b"HINCRBY", hash, &field, b"7"])),
@@ -283,6 +288,7 @@ fn commands_on_hashes_leave_the_memory_that_is_set_aside() {
                     assert!(reply == ":1\r\n" || reply.starts_with("-OOM "), "{reply}");
                     continue;
                 }
+                9 => (3, pair.send(1, &[b"SADD", &set, &field, value])),
                 _ => {
                     let pairs: Vec<Vec<u8>> = (0..20)
                         .map(|n| format!("field:{i}:{n}").into_bytes())

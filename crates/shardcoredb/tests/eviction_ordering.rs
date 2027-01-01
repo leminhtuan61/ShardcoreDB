@@ -229,6 +229,18 @@ impl ServerStore for Checked {
     fn hash_set_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
         ServerStore::hash_set_need(&self.engine, key, pairs, now_ms)
     }
+
+    fn set_add_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        ServerStore::set_add_need(&self.engine, key, members, now_ms)
+    }
+
+    fn hash_changes_need(&self, key: &[u8], pairs: &[(&[u8], &[u8])], now_ms: u64) -> usize {
+        ServerStore::hash_changes_need(&self.engine, key, pairs, now_ms)
+    }
+
+    fn set_changes_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
+        ServerStore::set_changes_need(&self.engine, key, members, now_ms)
+    }
 }
 
 /// Dispatchers, the batches between them, and clients with one connection
@@ -321,6 +333,23 @@ impl Net {
         self.send(client, args);
         self.settle();
         String::from_utf8(self.take(client)).unwrap()
+    }
+
+    /// Sends `commands` between `MULTI` and `EXEC`.
+    fn send_transaction(&mut self, client: usize, commands: &[Vec<&[u8]>]) {
+        self.send(client, &[b"MULTI"]);
+        for command in commands {
+            self.send(client, command);
+        }
+        self.send(client, &[b"EXEC"]);
+    }
+
+    /// What `EXEC` answers, after the replies to the commands that were
+    /// queued.
+    fn take_transaction(&mut self, client: usize, commands: usize) -> String {
+        let reply = String::from_utf8(self.take(client)).unwrap();
+        let queued = [OK, &"+QUEUED\r\n".repeat(commands)].concat();
+        reply.strip_prefix(&queued).expect(&reply).to_owned()
     }
 
     fn store(&self, shard: usize) -> &Checked {
@@ -701,6 +730,143 @@ fn a_withdrawn_command_lets_its_keys_go() {
     assert!(!net.has(&far));
 }
 
+const ABORTED: &str = "-EXECABORT Transaction discarded because of: OOM ";
+
+/// What a transaction writes is all there for its later commands and
+/// afterwards, on one shard and on two, sent from the thread of the shard or
+/// from the other one.
+#[test]
+fn a_full_shard_makes_room_for_a_transaction() {
+    let mut net = full(EvictionPolicy::AllKeysClock);
+    let value = vec![b'v'; 20_000];
+    for round in 0..60 {
+        let tag = format!("t{round}");
+        let shards = [0..1, 1..2, 0..2][round % 3].clone();
+        let keys: Vec<_> = shards
+            .flat_map(|shard| keys_on(shard, 2, &tag).take(10))
+            .collect();
+        let mut commands: Vec<Vec<&[u8]>> = Vec::new();
+        commands.extend(keys.iter().map(|key| vec![&b"SET"[..], key, &value]));
+        let mut exists = vec![&b"EXISTS"[..]];
+        exists.extend(keys.iter().map(|key| &key[..]));
+        commands.push(exists);
+        net.send_transaction(round / 3 % 2, &commands);
+        net.settle();
+        let expected = format!(
+            "*{}\r\n{}:{}\r\n",
+            commands.len(),
+            OK.repeat(keys.len()),
+            keys.len()
+        );
+        let reply = net.take_transaction(round / 3 % 2, commands.len());
+        assert_eq!(reply, expected, "round {round}");
+        assert!(keys.iter().all(|key| net.has(key)), "round {round}");
+        net.assert_idle();
+    }
+    assert!(net.evicted() > 1_000);
+}
+
+/// A hash that is written field by field is made room for as often as it
+/// takes, and is there as a whole. What is counted for it is of the size of
+/// the hash, not of all its states one after the other.
+#[test]
+fn a_full_shard_makes_room_for_a_hash_that_grows_in_a_transaction() {
+    const FIELDS: usize = 5_000;
+    for client in 0..2 {
+        let mut net = full(EvictionPolicy::AllKeysClock);
+        let (hash, other) = (key_on(1, "hash"), key_on(0, "other"));
+        let names: Vec<String> = (0..FIELDS).map(|n| format!("field:{n}")).collect();
+        for across in [false, true] {
+            let mut commands: Vec<Vec<&[u8]>> = Vec::new();
+            commands.extend(
+                names
+                    .iter()
+                    .map(|name| vec![&b"HINCRBY"[..], &hash, name.as_bytes(), b"7"]),
+            );
+            if across {
+                commands.push(vec![b"SET", &other, b"1"]);
+            }
+            commands.push(vec![b"HLEN", &hash]);
+            let before = net.store(1).len();
+            net.send_transaction(client, &commands);
+            net.settle();
+            let reply = net.take_transaction(client, commands.len());
+            let number = if across { ":14\r\n" } else { ":7\r\n" };
+            assert_eq!(reply.matches(number).count(), FIELDS);
+            assert!(reply.ends_with(&format!(":{FIELDS}\r\n")), "{across}");
+            assert!(
+                net.store(1).len() > before / 2,
+                "{} of {before} keys are left",
+                net.store(1).len()
+            );
+            net.assert_idle();
+        }
+    }
+}
+
+/// A transaction that needs more than a shard may make free does nothing,
+/// and nothing is evicted for it there.
+#[test]
+fn a_transaction_that_finds_no_room_does_nothing() {
+    let (a, b) = (key_on(0, "a"), key_on(1, "b"));
+    let huge = vec![b'h'; USABLE + 1];
+    let value = vec![b'v'; 20_000];
+    for (policy, big) in [
+        (EvictionPolicy::AllKeysClock, &huge),
+        (EvictionPolicy::VolatileClock, &value),
+        (EvictionPolicy::NoEviction, &value),
+    ] {
+        let mut net = full(policy);
+        let before = net.store(1).len();
+        for first in [&a, &b] {
+            for client in 0..2 {
+                let commands: [Vec<&[u8]>; 2] = [vec![b"SET", first, b"1"], vec![b"SET", &b, big]];
+                net.send_transaction(client, &commands);
+                net.settle();
+                let reply = net.take_transaction(client, 2);
+                assert!(reply.starts_with(ABORTED), "{reply}");
+                assert!(!net.has(&a) && !net.has(&b), "{policy:?}");
+                net.assert_idle();
+            }
+        }
+        assert_eq!(net.store(1).len(), before, "{policy:?}");
+    }
+}
+
+/// As [`a_reserved_key_stays_until_the_command_has_run`], for the keys that
+/// a transaction reads and those it writes.
+#[test]
+fn the_keys_of_a_transaction_stay_until_it_has_run() {
+    let mut net = full(EvictionPolicy::AllKeysClock);
+    let (near, far) = (key_on(0, "near"), key_on(1, "far"));
+    let counter = key_on(1, "counter");
+    let reply = net.call(0, &[b"MSET", &near, b"1", &far, b"old", &counter, b"41"]);
+    assert_eq!(reply, OK);
+    let commands: [Vec<&[u8]>; 3] = [
+        vec![b"INCR", &counter],
+        vec![b"INCR", &near],
+        vec![b"GET", &far],
+    ];
+    net.send_transaction(0, &commands);
+    net.deliver(0, 1);
+    for (tag, back) in [("new", true), ("newer", false)] {
+        assert!(net.store(1).held.contains_key(&far), "{tag}");
+        let evicted = net.evicted();
+        assert_eq!(net.flood(1, tag, 2 * LIMIT), 0, "{tag}");
+        assert!(net.evicted() - evicted > 2_000, "{tag}");
+        assert!(net.has(&far) && net.has(&counter), "{tag}");
+        if back {
+            net.deliver(1, 0);
+        }
+    }
+    net.settle();
+    let reply = net.take_transaction(0, 3);
+    assert_eq!(reply, "*3\r\n:42\r\n:2\r\n$3\r\nold\r\n");
+    net.assert_idle();
+    net.fill(1);
+    assert!(!net.has(&far) && !net.has(&counter));
+}
+
 /// The replies in `stream`, each as the values it has: one for a single
 /// line, one per element of an array.
 fn replies(mut stream: &[u8]) -> Vec<Vec<Option<Vec<u8>>>> {
@@ -737,10 +903,10 @@ fn replies(mut stream: &[u8]) -> Vec<Vec<Option<Vec<u8>>>> {
     replies
 }
 
-/// Clients write, read and delete groups of keys, each only as a whole, and
-/// single keys on top, in a random order of messages. Keys of a group can be
-/// evicted one by one, so a reader may miss some; but it never sees values
-/// of two writes. Each client also has a hash of its own, which never loses
+/// Clients write, read and delete groups of keys, each only as a whole, with
+/// one command or a transaction, and single keys on top, in a random order of
+/// messages. Keys of a group can be evicted one by one, so a reader may miss
+/// some; but it never sees values of two writes. Each client also has a hash of its own, which never loses
 /// a field. Returns how many commands were refused, and how many keys
 /// evicted.
 fn run(seed: u64, policy: EvictionPolicy) -> (usize, u64) {
@@ -794,7 +960,7 @@ fn run(seed: u64, policy: EvictionPolicy) -> (usize, u64) {
             let group = &groups[rng.below(GROUPS)];
             let mut value = format!("<{commands}>").into_bytes();
             value.resize(rng.between(20, 60_000), b'.');
-            let name = match rng.below(20) {
+            let name = match rng.below(24) {
                 0..4 => "MSET",
                 4..8 => "MGET",
                 8 => "DEL",
@@ -803,29 +969,43 @@ fn run(seed: u64, policy: EvictionPolicy) -> (usize, u64) {
                 11 => "GET",
                 12..14 => "HSET",
                 14 => "HLEN",
+                // Transactions: a `GET` of each key, behind a `SET` or not.
+                15..17 => "GETS",
+                17..19 => "SETS",
                 _ => "SET",
             };
-            let single = format!("single:{commands}").into_bytes();
-            let hash = format!("hash:{client}").into_bytes();
-            let number = rng.below(200);
-            let field = format!("field:{number}").into_bytes();
-            let mut args = vec![name.as_bytes()];
-            match name {
-                "HSET" => args.extend([&hash[..], &field, &value[..value.len().min(3_000)]]),
-                "HLEN" => args.push(&hash),
-                "SET" => args.extend([&single[..], &value]),
-                "GET" => args.push(&group[0]),
-                _ => {
-                    for key in group {
-                        args.push(key);
-                        if name.starts_with("MSET") {
-                            args.push(&value);
+            if matches!(name, "GETS" | "SETS") {
+                let mut commands: Vec<Vec<&[u8]>> = Vec::new();
+                if name == "SETS" {
+                    commands.extend(group.iter().map(|key| vec![&b"SET"[..], key, &value]));
+                }
+                commands.extend(group.iter().map(|key| vec![&b"GET"[..], key]));
+                net.send_transaction(client, &commands);
+                sent[client].extend(std::iter::repeat_n(("MULTI", 0), 1 + commands.len()));
+                sent[client].push_back((name, 0));
+            } else {
+                let single = format!("single:{commands}").into_bytes();
+                let hash = format!("hash:{client}").into_bytes();
+                let number = rng.below(200);
+                let field = format!("field:{number}").into_bytes();
+                let mut args = vec![name.as_bytes()];
+                match name {
+                    "HSET" => args.extend([&hash[..], &field, &value[..value.len().min(3_000)]]),
+                    "HLEN" => args.push(&hash),
+                    "SET" => args.extend([&single[..], &value]),
+                    "GET" => args.push(&group[0]),
+                    _ => {
+                        for key in group {
+                            args.push(key);
+                            if name.starts_with("MSET") {
+                                args.push(&value);
+                            }
                         }
                     }
                 }
+                net.send(client, &args);
+                sent[client].push_back((name, number));
             }
-            net.send(client, &args);
-            sent[client].push_back((name, number));
         } else {
             let (from, to, full) = ways[choice - senders.len()];
             if full {
@@ -842,8 +1022,22 @@ fn run(seed: u64, policy: EvictionPolicy) -> (usize, u64) {
                 let (name, field) = sent.pop_front().expect("a reply nobody waits for");
                 let first = reply[0].as_deref().unwrap_or_default();
                 if first.starts_with(b"-") {
-                    assert!(first.starts_with(b"-OOM "), "seed {seed}: {name}");
+                    let expected = match name {
+                        "GETS" | "SETS" => ABORTED,
+                        _ => "-OOM ",
+                    };
+                    assert!(
+                        first.starts_with(expected.as_bytes()),
+                        "seed {seed}: {name}"
+                    );
                     refused += 1;
+                } else if name == "SETS" {
+                    let (set, got) = reply.split_at(reply.len() / 2);
+                    assert!(set.iter().all(|one| *one == Some(b"+OK".to_vec())));
+                    assert!(
+                        got[0].is_some() && got.iter().all(|value| *value == got[0]),
+                        "seed {seed}: a transaction does not find what it wrote"
+                    );
                 } else if name == "HSET" {
                     let new = hashes[client].insert(field);
                     let expected = format!(":{}", usize::from(new));
@@ -855,7 +1049,7 @@ fn run(seed: u64, policy: EvictionPolicy) -> (usize, u64) {
                         expected.as_bytes(),
                         "seed {seed}: a hash has changed"
                     );
-                } else if name == "MGET" {
+                } else if matches!(name, "MGET" | "GETS") {
                     let mut seen = reply.iter().flatten();
                     let one = seen.next();
                     assert!(

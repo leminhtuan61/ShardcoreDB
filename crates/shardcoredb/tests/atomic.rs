@@ -477,31 +477,31 @@ fn clients_that_are_lost_leave_no_key_held() {
         }
     }
     let mut control = server.connect();
-    let mut wait_for = |section: &str, field: &str, value: &str| {
-        // How long the server takes to get there is up to the machine. It is
-        // stuck if the figure stands still.
-        let mut last = String::new();
-        let mut changed = std::time::Instant::now();
+    // The commands of the lost clients name the same keys, so they run one
+    // after another, which takes as long as the machine is busy. What must
+    // not happen is that it gets no further.
+    let mut wait_for = |section: &str, field: &str, value: u64| {
+        let (mut nearest, mut since) = (u64::MAX, std::time::Instant::now());
         loop {
             let now = common::process::info(&mut control, section, field);
-            if now == value {
+            let left = now.parse::<u64>().unwrap().abs_diff(value);
+            if left == 0 {
                 return;
             }
-            if now != last {
-                last.clone_from(&now);
-                changed = std::time::Instant::now();
+            if left < nearest {
+                (nearest, since) = (left, std::time::Instant::now());
             }
             assert!(
-                changed.elapsed().as_secs() < 30,
-                "{field} stays at {now} and is not {value}"
+                since.elapsed().as_secs() < 30,
+                "{field} is {now} and comes no nearer to {value}"
             );
             thread::sleep(std::time::Duration::from_millis(10));
         }
     };
-    wait_for("stats", "client_output_buffer_limit_disconnections", "4");
+    wait_for("stats", "client_output_buffer_limit_disconnections", 4);
     // A lost connection is counted until the last result for it is in:
     // what is left are the two of this test.
-    wait_for("clients", "connected_clients", "2");
+    wait_for("clients", "connected_clients", 2);
     for round in 0..50 {
         let value = format!("after {round}").into_bytes();
         assert_eq!(client.call(&pairs(b"MSET", &keys, &value)), ok);

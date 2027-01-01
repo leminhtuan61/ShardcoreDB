@@ -19,6 +19,8 @@ use crate::{
 
 /// What is refused, and with what left; what one write costs.
 mod bounds;
+/// The steps of the event loop come to an end.
+pub(crate) mod idle;
 
 /// 4 KiB log segments, so the largest item of the log is 512 bytes. Under
 /// Miri a quarter of that, as what these tests cost is the number of items it
@@ -1156,6 +1158,8 @@ fn keep_promises(policy: EvictionPolicy, max: usize, ops: &[Promise]) -> Result<
     }
     prop_assert!(held.iter().all(|key| engine.peek(key, 0).is_some()));
     engine.check_invariants();
+    idle::comes_to_rest(&mut engine, 0);
+    prop_assert!(held.iter().all(|key| engine.peek(key, 0).is_some()));
     Ok(())
 }
 
@@ -1610,6 +1614,11 @@ fn run(policy: EvictionPolicy, max_segments: usize, ops: &[Op]) -> Result<(), Te
         prop_assert_eq!(engine.expiry(&key, now), expiry);
         prop_assert_eq!(engine.get(&key, now), model.get(&key, now));
     }
+    // Now, when some have run out, and when all have.
+    for later in [0, 200, 1_000] {
+        idle::comes_to_rest(&mut engine, now + later);
+    }
+    engine.check_invariants();
     Ok(())
 }
 

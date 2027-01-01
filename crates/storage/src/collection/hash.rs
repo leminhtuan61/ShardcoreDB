@@ -1,4 +1,9 @@
-//! Hashes: fields with a value each.
+//! Hashes: fields with a value each; and what hashes and sets have in common.
+//!
+//! A set is a hash whose fields have no values, not even empty ones. All
+//! that finds, writes, divides and merges entries does so for both; the
+//! [`Kind`] tells what an entry consists of. "Field" means the member of a
+//! set as well here.
 //!
 //! Every change is built as the new contents of one item (the packed hash,
 //! or a chunk) and then written like a value of a string is: over the old
@@ -17,12 +22,12 @@ use std::ops::ControlFlow;
 
 use super::element::{self, Element, Entry};
 use super::table::{CHUNK_KEY_LEN, Collections, Shape, Totals, chunk_key, chunk_of, partner};
-use super::{CollectionError, CollectionStore, HashSize, KeyType, WrongType};
+use super::{CollectionError, CollectionStore, HashSize, KeyType, Kind, WrongType};
 use crate::engine::{Engine, hash_key};
 use crate::index::Pos;
 use crate::item::{Item, Tag, item_size};
 use crate::log::{ItemRef, Log, Target};
-use crate::snapshot::encode_hash_part;
+use crate::snapshot::encode_part;
 use crate::{SetExpiry, SetOptions, StoreError, check_lengths};
 
 /// The most bytes the elements of one item may take. Item headers and
@@ -37,9 +42,10 @@ const MAX_KEPT: usize = 64 * 1024;
 /// gets its new chunks before the pairs instead of after them.
 pub(super) const PAIRS_PER_CHUNK: usize = 8;
 
-/// The key of a hash as an operation has found it.
+/// The key of a collection as an operation has found it.
 #[derive(Clone, Copy)]
 pub(super) struct Found {
+    kind: Kind,
     pos: Pos,
     item: ItemRef,
 }
@@ -70,6 +76,8 @@ impl Pair {
 /// Buffers of an operation, kept for the next one.
 #[derive(Default)]
 pub(crate) struct Work {
+    /// What the operation is on.
+    kind: Kind,
     /// The pairs or fields of the command, encoded.
     arena: Vec<u8>,
     pairs: Vec<Pair>,
@@ -80,6 +88,11 @@ pub(crate) struct Work {
 impl Work {
     pub(crate) fn memory_bytes(&self) -> usize {
         self.arena.capacity() + self.image.capacity() + self.pairs.capacity() * size_of::<Pair>()
+    }
+
+    /// What the operation is on.
+    pub(super) fn kind(&self) -> Kind {
+        self.kind
     }
 
     fn clear(&mut self) {
@@ -95,6 +108,14 @@ impl Work {
         }
     }
 
+    /// The encoding of a field to look for.
+    pub(super) fn encode(&mut self, field: &[u8]) -> &[u8] {
+        self.arena.clear();
+        element::encode(&mut self.arena, field);
+        &self.arena
+    }
+
+    /// Adds a pair to write to a hash.
     fn push(&mut self, field: &[u8], value: &[u8]) {
         let start = self.arena.len();
         element::encode(&mut self.arena, field);
@@ -110,17 +131,32 @@ impl Work {
         });
     }
 
+    /// Adds a member to write to a set.
+    pub(super) fn push_member(&mut self, member: &[u8]) {
+        let start = self.arena.len();
+        element::encode(&mut self.arena, member);
+        let end = self.arena.len();
+        self.pairs.push(Pair {
+            start,
+            value: end,
+            end,
+            field_len: member.len(),
+            value_len: 0,
+            chunk: 0,
+        });
+    }
+
     /// Takes over the entries of encoded `elements`.
     pub(super) fn push_elements(&mut self, elements: &[u8]) {
         let base = self.arena.len();
         self.arena.extend_from_slice(elements);
-        for entry in element::entries(elements) {
+        for entry in element::entries(elements, self.kind) {
             self.pairs.push(Pair {
                 start: base + entry.start,
                 value: base + entry.value,
                 end: base + entry.end,
                 field_len: element::decode(entry.field(elements)).text_len(),
-                value_len: element::decode(entry.value(elements)).text_len(),
+                value_len: entry.value_len(elements),
                 chunk: 0,
             });
         }
@@ -136,12 +172,13 @@ impl Work {
         totals: &mut Totals,
     ) -> bool {
         let Self {
+            kind,
             arena,
             pairs,
             image,
         } = self;
         let pair = &pairs[at];
-        let old = element::find(image, &arena[pair.start..pair.value]);
+        let old = element::find(image, &arena[pair.start..pair.value], *kind);
         match old {
             Some(_) if only_new => return false,
             Some(entry) => {
@@ -163,14 +200,14 @@ fn entry_totals(collections: &Collections, elements: &[u8], entry: Entry) -> Tot
         entries: 1,
         load: collections.limits.weight(entry.end - entry.start),
         field_bytes: element::decode(entry.field(elements)).text_len(),
-        value_bytes: element::decode(entry.value(elements)).text_len(),
+        value_bytes: entry.value_len(elements),
     }
 }
 
-/// The totals of a packed hash.
-pub(super) fn totals_of(collections: &Collections, elements: &[u8]) -> Totals {
+/// The totals of a packed collection.
+pub(super) fn totals_of(collections: &Collections, elements: &[u8], kind: Kind) -> Totals {
     let mut totals = Totals::default();
-    for entry in element::entries(elements) {
+    for entry in element::entries(elements, kind) {
         totals += entry_totals(collections, elements, entry);
     }
     totals
@@ -213,20 +250,68 @@ pub(super) fn chunk_item<'a>(
 
 /// Reading.
 impl Engine {
-    /// The hash `key` holds, `None` if the key is missing or expired.
-    fn find_hash(&mut self, key: &[u8], now_ms: u64) -> Result<Option<Found>, WrongType> {
+    /// The collection `key` holds, which must be of this kind; `None` if
+    /// the key is missing or expired.
+    pub(super) fn find(
+        &mut self,
+        key: &[u8],
+        kind: Kind,
+        now_ms: u64,
+    ) -> Result<Option<Found>, WrongType> {
         let Some((pos, item)) = self.lookup(key, hash_key(key), now_ms) else {
             return Ok(None);
         };
-        if !Item::parse(self.log.bytes(item)).tag().is_hash() {
+        if Kind::of(Item::parse(self.log.bytes(item)).tag()) != Some(kind) {
             return Err(WrongType);
         }
-        Ok(Some(Found { pos, item }))
+        Ok(Some(Found { kind, pos, item }))
+    }
+
+    /// The number of the collection at `found` if it is a split one.
+    pub(super) fn split_of(&self, found: Found) -> Option<u32> {
+        let item = Item::parse(self.log.bytes(found.item));
+        item.tag().is_split().then(|| split_id(&item))
+    }
+
+    /// The elements of a packed collection, or of chunk after chunk of a
+    /// split one.
+    fn contents(&self, found: Found) -> impl Iterator<Item = &[u8]> {
+        let split = self.split_of(found);
+        let pieces = split.map_or(1, |id| self.collections.get(id).len());
+        (0..pieces).map(move |piece| match split {
+            Some(id) => chunk_item(&self.log, &self.collections, id, piece)
+                .1
+                .value(),
+            None => Item::parse(self.log.bytes(found.item)).value(),
+        })
+    }
+
+    /// Calls `visit` with the elements of each part of a collection and
+    /// each entry in it, until it breaks.
+    pub(super) fn each_entry(
+        &self,
+        found: Found,
+        mut visit: impl FnMut(&[u8], Entry) -> ControlFlow<()>,
+    ) {
+        let _ = self.contents(found).try_for_each(|elements| {
+            element::entries(elements, found.kind).try_for_each(|entry| visit(elements, entry))
+        });
+    }
+
+    /// The totals of a collection.
+    pub(super) fn totals(&self, found: Found) -> Totals {
+        match self.split_of(found) {
+            Some(id) => self.collections.get(id).totals,
+            None => {
+                let item = Item::parse(self.log.bytes(found.item));
+                totals_of(&self.collections, item.value(), found.kind)
+            }
+        }
     }
 
     /// The elements among which the encoded `field` would be.
     fn elements_for<'a>(&'a self, item: &Item<'a>, field: &[u8]) -> &'a [u8] {
-        if item.tag() != Tag::SPLIT_HASH {
+        if !item.tag().is_split() {
             return item.value();
         }
         let id = split_id(item);
@@ -240,7 +325,7 @@ impl Engine {
 
 /// Writing.
 impl Engine {
-    /// Has to be called before chunks of the split hash at `found` are
+    /// Has to be called before chunks of the split collection at `found` are
     /// changed: writes the record of its key to the snapshot in progress,
     /// if that still needs it, and marks the item so that the walk leaves
     /// it out.
@@ -268,7 +353,12 @@ impl Engine {
             snapshot.records += 1;
             snapshot.parts += 1;
             snapshot.copied += 1;
-            encode_hash_part(&mut snapshot.buffer, key, element::used(item.value()));
+            encode_part(
+                &mut snapshot.buffer,
+                found.kind,
+                key,
+                element::used(item.value()),
+            );
             log.set_version(item_ref, u32::from(snapshot.epoch));
         }
     }
@@ -293,7 +383,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Replaces the elements of the packed hash at `found` with
+    /// Replaces the elements of the packed collection at `found` with
     /// `work.image`. Cannot fail if they are no longer than before.
     fn write_packed(
         &mut self,
@@ -313,7 +403,8 @@ impl Engine {
             result = self.rewrite(found.pos, found.item, key, image, deadline_ms);
         }
         result?;
-        self.log.set_tag(self.index.item(found.pos), Tag::HASH);
+        self.log
+            .set_tag(self.index.item(found.pos), found.kind.packed());
         Ok(())
     }
 
@@ -392,7 +483,7 @@ impl Engine {
         let elements = item.value();
         let old_len = elements.len();
         let (mut stay, mut go) = (Vec::new(), Vec::new());
-        for entry in element::entries(elements) {
+        for entry in element::entries(elements, found.kind) {
             let hash = self.collections.hash_field(entry.field(elements));
             let side = if chunk_of(hash, new + 1) == new {
                 &mut go
@@ -452,7 +543,8 @@ impl Engine {
         self.preserve_chunk(found, id, 1);
         let deadline_ms = Item::parse(self.log.bytes(found.item)).deadline_ms();
         self.rewrite(found.pos, found.item, key, &image, deadline_ms)?;
-        self.log.set_tag(self.index.item(found.pos), Tag::HASH);
+        self.log
+            .set_tag(self.index.item(found.pos), found.kind.packed());
         self.collections.retire(id, None);
         Ok(())
     }
@@ -499,14 +591,14 @@ impl Engine {
         let item = Item::parse(self.log.bytes(item_ref));
         let pair = &work.pairs[0];
         let elements = item.value();
-        let entry = element::find(elements, &work.arena[pair.start..pair.value])?;
+        let entry = element::find(elements, &work.arena[pair.start..pair.value], work.kind)?;
         if only_new {
             return Some(0);
         }
         if entry.end - entry.value != pair.end - pair.value {
             return None;
         }
-        let old_len = element::decode(entry.value(elements)).text_len();
+        let old_len = entry.value_len(elements);
         let at = item.value_offset() + entry.value;
         match chunk {
             None => self.preserve(found.pos.segment(), item_ref),
@@ -544,7 +636,7 @@ impl Engine {
             let item = Item::parse(self.log.bytes(found.item));
             work.image.extend_from_slice(element::used(item.value()));
         }
-        let mut totals = totals_of(&self.collections, &work.image);
+        let mut totals = totals_of(&self.collections, &work.image, work.kind);
         let before = totals.entries;
         for at in 0..work.pairs.len() {
             work.put(at, only_new, &self.collections, &mut totals);
@@ -557,6 +649,7 @@ impl Engine {
                     arena,
                     pairs,
                     image,
+                    ..
                 } = work;
                 let rest = pairs.split_off(at + 1);
                 pairs.clear();
@@ -571,6 +664,9 @@ impl Engine {
         if work.image.len() > MAX_ELEMENTS {
             return Err(StoreError::OutOfMemory);
         }
+        if only_new && totals.entries == before {
+            return Ok(0);
+        }
         match found {
             Some(found) => {
                 let mut image = std::mem::take(&mut work.image);
@@ -578,7 +674,7 @@ impl Engine {
                 work.image = image;
                 result?;
             }
-            None => self.insert_key(key, hash, &work.image, None, Tag::HASH)?,
+            None => self.insert_key(key, hash, &work.image, None, work.kind.packed())?,
         }
         Ok(totals.entries - before)
     }
@@ -622,7 +718,7 @@ impl Engine {
             }
         }
 
-        let id = self.link_split(found, key, hash, &images, None)?;
+        let id = self.link_split(work.kind, found, key, hash, &images, None)?;
         self.collections.get_mut(id).totals = totals;
         Ok(totals.entries)
     }
@@ -633,6 +729,7 @@ impl Engine {
     /// The totals are left at zero. Nothing has changed if it fails.
     fn link_split(
         &mut self,
+        kind: Kind,
         found: Option<Found>,
         key: &[u8],
         hash: u64,
@@ -645,7 +742,7 @@ impl Engine {
         };
         // The number of the collection is needed for the items; the record
         // is dropped again if the items cannot be had.
-        let id = self.collections.add(hash);
+        let id = self.collections.add(kind, hash);
         let number = id.to_le_bytes();
         let key_size = item_size(key.len(), number.len(), deadline_ms.is_some());
         let result = self
@@ -653,7 +750,7 @@ impl Engine {
             .and_then(|items| {
                 let result = match found {
                     Some(found) => self.rewrite(found.pos, found.item, key, &number, deadline_ms),
-                    None => self.insert_key(key, hash, &number, deadline_ms, Tag::SPLIT_HASH),
+                    None => self.insert_key(key, hash, &number, deadline_ms, kind.split()),
                 };
                 if result.is_err() {
                     self.free_chunks(&items);
@@ -663,8 +760,7 @@ impl Engine {
         match result {
             Ok(items) => {
                 if let Some(found) = found {
-                    self.log
-                        .set_tag(self.index.item(found.pos), Tag::SPLIT_HASH);
+                    self.log.set_tag(self.index.item(found.pos), kind.split());
                 }
                 for (item, size) in items {
                     self.collections.push_chunk(id, item, size);
@@ -683,6 +779,7 @@ impl Engine {
     /// chunks without any field: only for loading, which adds them.
     pub(super) fn create_split(
         &mut self,
+        kind: Kind,
         key: &[u8],
         chunks: usize,
         deadline_ms: Option<u64>,
@@ -691,7 +788,7 @@ impl Engine {
         for _ in 0..chunks {
             images.push(&[]);
         }
-        self.link_split(None, key, hash_key(key), &images, deadline_ms)
+        self.link_split(kind, None, key, hash_key(key), &images, deadline_ms)
     }
 
     /// Orders the pairs by the chunk they belong to, and pairs of the same
@@ -758,12 +855,25 @@ impl Engine {
         only_new: bool,
     ) -> Result<usize, StoreError> {
         let count = work.pairs.len();
+        let chunks_before = self.collections.get(id).len();
         if count > PAIRS_PER_CHUNK * self.collections.get(id).len() {
             // Many pairs for few chunks: they would make each chunk long,
             // and every pair has to look through the chunk it goes to.
+            // Those that are there already need no chunks, or writing a whole
+            // collection again would leave its chunks half full.
+            self.sort_pairs(work, self.collections.get(id).len());
             let mut upper = self.collections.get(id).totals;
             for pair in &work.pairs {
-                upper += pair.totals(&self.collections);
+                let (_, item) = chunk_item(&self.log, &self.collections, id, pair.chunk);
+                let elements = item.value();
+                let field = &work.arena[pair.start..pair.value];
+                let mut more = pair.totals(&self.collections);
+                if let Some(old) = element::find(elements, field, found.kind) {
+                    let old = entry_totals(&self.collections, elements, old);
+                    more.entries = 0;
+                    more.load = more.load.saturating_sub(old.load);
+                }
+                upper += more;
             }
             self.begin_change(found);
             loop {
@@ -803,9 +913,13 @@ impl Engine {
             while next < count {
                 let chunk = work.pairs[next].chunk;
                 let old_len = self.load_chunk(id, chunk, &mut work.image);
+                let mut added = false;
                 while next < count && work.pairs[next].chunk == chunk {
-                    work.put(next, only_new, &self.collections, &mut totals);
+                    added |= work.put(next, only_new, &self.collections, &mut totals);
                     next += 1;
+                }
+                if only_new && !added {
+                    continue;
                 }
                 if keeps_item(work.image.len(), old_len) {
                     pad(&mut work.image, old_len);
@@ -815,6 +929,10 @@ impl Engine {
                     appended.push(&work.image);
                     append_to.push(chunk);
                 }
+            }
+            let nothing_to_write = overwrite.is_empty() && append_to.is_empty();
+            if nothing_to_write && self.collections.get(id).len() == chunks_before {
+                return Ok(0);
             }
             let items = self.append_chunks(id, &appended, append_to.iter().copied(), 0)?;
             self.begin_change(found);
@@ -840,17 +958,23 @@ impl Engine {
         item.value().len()
     }
 
-    /// Runs `write` with the buffers of [`Work`], emptied.
-    pub(super) fn with_work<T>(&mut self, write: impl FnOnce(&mut Self, &mut Work) -> T) -> T {
+    /// Runs `write` with the buffers of [`Work`], emptied, for an operation
+    /// on a collection of this kind.
+    pub(super) fn with_work<T>(
+        &mut self,
+        kind: Kind,
+        write: impl FnOnce(&mut Self, &mut Work) -> T,
+    ) -> T {
         let mut work = std::mem::take(&mut self.work);
         work.clear();
+        work.kind = kind;
         let result = write(self, &mut work);
         work.trim();
         self.work = work;
         result
     }
 
-    /// Sets the pairs in `work` in the hash `key` holds, or creates it.
+    /// Sets the pairs in `work` in the collection `key` holds, or creates it.
     pub(super) fn set_pairs(
         &mut self,
         key: &[u8],
@@ -858,13 +982,11 @@ impl Engine {
         only_new: bool,
         now_ms: u64,
     ) -> Result<usize, CollectionError> {
-        let found = self.find_hash(key, now_ms)?;
-        if let Some(found) = found {
-            let item = Item::parse(self.log.bytes(found.item));
-            if item.tag() == Tag::SPLIT_HASH {
-                let id = split_id(&item);
-                return Ok(self.set_in_split(found, id, key, work, only_new)?);
-            }
+        let found = self.find(key, work.kind, now_ms)?;
+        if let Some(found) = found
+            && let Some(id) = self.split_of(found)
+        {
+            return Ok(self.set_in_split(found, id, key, work, only_new)?);
         }
         Ok(self.set_in_packed(found, key, hash_key(key), work, only_new)?)
     }
@@ -883,7 +1005,7 @@ impl Engine {
         for field in fields {
             arena.clear();
             element::encode(arena, field);
-            if let Some(entry) = element::find(image, arena) {
+            if let Some(entry) = element::find(image, arena, found.kind) {
                 image.drain(entry.start..entry.end);
                 removed += 1;
             }
@@ -914,7 +1036,7 @@ impl Engine {
             let chunk = chunk_of(hash, self.collections.get(id).len());
             let (_, item) = chunk_item(&self.log, &self.collections, id, chunk);
             let elements = item.value();
-            let Some(entry) = element::find(elements, arena) else {
+            let Some(entry) = element::find(elements, arena, found.kind) else {
                 continue;
             };
             let totals = entry_totals(&self.collections, elements, entry);
@@ -933,6 +1055,45 @@ impl Engine {
             self.settle(found, id, key, removed);
         }
         removed
+    }
+
+    /// Removes the entries of `fields` and returns how many there were.
+    pub(super) fn remove_entries(
+        &mut self,
+        key: &[u8],
+        kind: Kind,
+        fields: &[&[u8]],
+        now_ms: u64,
+    ) -> Result<usize, WrongType> {
+        let Some(found) = self.find(key, kind, now_ms)? else {
+            return Ok(0);
+        };
+        let split = self.split_of(found);
+        Ok(self.with_work(kind, |engine, work| match split {
+            Some(id) => engine.del_in_split(found, id, key, fields, work),
+            None => engine.del_in_packed(found, key, fields, work),
+        }))
+    }
+
+    /// What a write to a collection does first on an engine that evicts:
+    /// `bytes` is how much it brings.
+    pub(super) fn before_write(&mut self, key: &[u8], bytes: usize, now_ms: u64) {
+        if self.evicts() {
+            // What is not given stays.
+            let options = SetOptions {
+                expiry: SetExpiry::Keep,
+                ..SetOptions::new()
+            };
+            self.before_set(hash_key(key), key.len(), bytes, options, now_ms);
+        }
+    }
+
+    /// Looks for the encoded `field` in the collection at `found` and gives
+    /// its entry, with the elements it is in.
+    pub(super) fn entry_of(&self, found: Found, field: &[u8]) -> Option<(&[u8], Entry)> {
+        let item = Item::parse(self.log.bytes(found.item));
+        let elements = self.elements_for(&item, field);
+        Some((elements, element::find(elements, field, found.kind)?))
     }
 }
 
@@ -966,10 +1127,10 @@ impl CollectionStore for Engine {
     fn key_type(&mut self, key: &[u8], now_ms: u64) -> Option<KeyType> {
         let (_, item) = self.lookup(key, hash_key(key), now_ms)?;
         let tag = Item::parse(self.log.bytes(item)).tag();
-        Some(if tag.is_hash() {
-            KeyType::Hash
-        } else {
-            KeyType::String
+        Some(match Kind::of(tag) {
+            Some(Kind::Hash) => KeyType::Hash,
+            Some(Kind::Set) => KeyType::Set,
+            None => KeyType::String,
         })
     }
 
@@ -1000,19 +1161,12 @@ impl CollectionStore for Engine {
             check_lengths(&[], value)?;
         }
         if pairs.is_empty() {
-            self.find_hash(key, now_ms)?;
+            self.find(key, Kind::Hash, now_ms)?;
             return Ok(0);
         }
-        if self.evicts() {
-            let bytes = pairs.iter().map(|(field, value)| field.len() + value.len());
-            // The pairs that are not given stay.
-            let options = SetOptions {
-                expiry: SetExpiry::Keep,
-                ..SetOptions::new()
-            };
-            self.before_set(hash_key(key), key.len(), bytes.sum(), options, now_ms);
-        }
-        self.with_work(|engine, work| {
+        let bytes = pairs.iter().map(|(field, value)| field.len() + value.len());
+        self.before_write(key, bytes.sum(), now_ms);
+        self.with_work(Kind::Hash, |engine, work| {
             for (field, value) in pairs {
                 work.push(field, value);
             }
@@ -1021,15 +1175,7 @@ impl CollectionStore for Engine {
     }
 
     fn hash_del(&mut self, key: &[u8], fields: &[&[u8]], now_ms: u64) -> Result<usize, WrongType> {
-        let Some(found) = self.find_hash(key, now_ms)? else {
-            return Ok(0);
-        };
-        let item = Item::parse(self.log.bytes(found.item));
-        let split = (item.tag() == Tag::SPLIT_HASH).then(|| split_id(&item));
-        Ok(self.with_work(|engine, work| match split {
-            Some(id) => engine.del_in_split(found, id, key, fields, work),
-            None => engine.del_in_packed(found, key, fields, work),
-        }))
+        self.remove_entries(key, Kind::Hash, fields, now_ms)
     }
 
     fn hash_get(
@@ -1039,15 +1185,11 @@ impl CollectionStore for Engine {
         now_ms: u64,
         visit: &mut dyn FnMut(Option<Element<'_>>) -> ControlFlow<()>,
     ) -> Result<(), WrongType> {
-        let found = self.find_hash(key, now_ms)?;
-        self.with_work(|engine, work| {
-            let item = found.map(|found| Item::parse(engine.log.bytes(found.item)));
+        let found = self.find(key, Kind::Hash, now_ms)?;
+        self.with_work(Kind::Hash, |engine, work| {
             for field in fields {
-                let value = item.and_then(|item| {
-                    work.arena.clear();
-                    element::encode(&mut work.arena, field);
-                    let elements = engine.elements_for(&item, &work.arena);
-                    let entry = element::find(elements, &work.arena)?;
+                let value = found.and_then(|found| {
+                    let (elements, entry) = engine.entry_of(found, work.encode(field))?;
                     Some(element::decode(entry.value(elements)))
                 });
                 if visit(value).is_break() {
@@ -1059,15 +1201,10 @@ impl CollectionStore for Engine {
     }
 
     fn hash_size(&mut self, key: &[u8], now_ms: u64) -> Result<HashSize, WrongType> {
-        let Some(found) = self.find_hash(key, now_ms)? else {
+        let Some(found) = self.find(key, Kind::Hash, now_ms)? else {
             return Ok(HashSize::default());
         };
-        let item = Item::parse(self.log.bytes(found.item));
-        let totals = if item.tag() == Tag::SPLIT_HASH {
-            self.collections.get(split_id(&item)).totals
-        } else {
-            totals_of(&self.collections, item.value())
-        };
+        let totals = self.totals(found);
         Ok(HashSize {
             fields: totals.entries,
             field_bytes: totals.field_bytes,
@@ -1081,28 +1218,13 @@ impl CollectionStore for Engine {
         now_ms: u64,
         visit: &mut dyn FnMut(Element<'_>, Element<'_>) -> ControlFlow<()>,
     ) -> Result<(), WrongType> {
-        let Some(found) = self.find_hash(key, now_ms)? else {
-            return Ok(());
-        };
-        let mut walk = |elements: &[u8]| {
-            element::entries(elements).try_for_each(|entry| {
+        if let Some(found) = self.find(key, Kind::Hash, now_ms)? {
+            self.each_entry(found, |elements, entry| {
                 visit(
                     element::decode(entry.field(elements)),
                     element::decode(entry.value(elements)),
                 )
-            })
-        };
-        let item = Item::parse(self.log.bytes(found.item));
-        if item.tag() != Tag::SPLIT_HASH {
-            let _ = walk(item.value());
-            return Ok(());
-        }
-        let id = split_id(&item);
-        for chunk in 0..self.collections.get(id).len() {
-            let (_, item) = chunk_item(&self.log, &self.collections, id, chunk);
-            if walk(item.value()).is_break() {
-                break;
-            }
+            });
         }
         Ok(())
     }

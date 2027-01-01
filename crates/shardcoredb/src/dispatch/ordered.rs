@@ -116,6 +116,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use shardcoredb_resp::{Parsed, Parser, Request, encode};
 use shardcoredb_storage::{KeyExpiry, SetExpiry, StoreError};
 
+use super::transaction::{self, After, Share};
 use super::{
     Dispatcher, KeyList, Multi, Op, OpKind, Outcome, Reply, ServerStore, Ticket, key_hash,
     shard_of, shard_of_hashed,
@@ -148,6 +149,13 @@ pub(super) enum Step {
     /// Shard to coordinator: the answer to [`Step::Cancel`] if the shard had
     /// not given one before. It is only about the counter it carries.
     Counter,
+    /// Not of an ordered command: a transaction whose keys are all on the
+    /// shard, which carries it out as one plain operation. The bytes are a
+    /// [`Share`](super::transaction::Share).
+    Share,
+    /// Shard to coordinator: the results of a share of a transaction,
+    /// ordered or not; see [`Body::Share`].
+    Results,
 }
 
 /// What an ordered command does.
@@ -163,6 +171,9 @@ pub(super) enum What {
     /// one that follows an undecided command of its connection and names
     /// one of its keys.
     Whole,
+    /// A shard's share of a transaction; see the sibling module
+    /// `transaction`.
+    Share,
 }
 
 impl What {
@@ -175,24 +186,25 @@ impl What {
         }
     }
 
-    fn from_byte(byte: u8) -> Self {
+    pub(super) fn from_byte(byte: u8) -> Self {
         match byte {
             0 => Self::Mget,
             1 => Self::Exists,
             2 => Self::Mset,
             3 => Self::Del,
             4 => Self::Msetnx,
-            _ => Self::Whole,
+            5 => Self::Whole,
+            _ => Self::Share,
         }
     }
 
     /// The layout of the keys a shard is sent; see [`KeyList`].
-    fn list(self) -> Multi {
+    pub(super) fn list(self) -> Multi {
         match self {
             Self::Mget => Multi::Mget,
             Self::Exists => Multi::Exists,
             Self::Del => Multi::Del,
-            Self::Mset | Self::Msetnx | Self::Whole => Multi::Mset,
+            Self::Mset | Self::Msetnx | Self::Whole | Self::Share => Multi::Mset,
         }
     }
 
@@ -290,11 +302,11 @@ fn trim<V>(table: &mut ByCounter<V>) {
 
 /// One shard's share of an undecided command.
 #[derive(Debug)]
-struct Part {
-    shard: usize,
+pub(super) struct Part {
+    pub(super) shard: usize,
     /// The message [`Step::Reserve`]; its head is written each time the
     /// part is reserved.
-    message: Vec<u8>,
+    pub(super) message: Vec<u8>,
     accepted: bool,
     /// Nothing more is expected for the reservation sent last.
     answered: bool,
@@ -302,7 +314,7 @@ struct Part {
 
 /// A command this thread coordinates, until it is decided.
 #[derive(Debug)]
-struct Undecided {
+pub(super) struct Undecided {
     conn: u32,
     slot: u64,
     /// Counts the times the command was reserved; answers to an earlier
@@ -310,7 +322,7 @@ struct Undecided {
     attempt: u32,
     what: What,
     /// Results the reply slot waits for.
-    keys: u32,
+    pub(super) keys: u32,
     /// Bytes counted for the connection while the command is undecided.
     charge: usize,
     parts: Vec<Part>,
@@ -322,9 +334,36 @@ struct Undecided {
     /// they count as output of the connection.)
     found: u32,
     exists: bool,
+    /// What a transaction has to do when its shares have been told to run.
+    pub(super) after: After,
 }
 
 impl Undecided {
+    pub(super) fn new(
+        ticket: Ticket,
+        what: What,
+        parts: Vec<Part>,
+        mut hashes: Vec<u64>,
+        charge: usize,
+    ) -> Self {
+        if hashes.len() > Self::FEW {
+            hashes.sort_unstable();
+        }
+        Self {
+            conn: ticket.conn,
+            slot: ticket.slot,
+            attempt: 0,
+            what,
+            keys: hashes.len() as u32,
+            charge,
+            parts,
+            hashes,
+            found: 0,
+            exists: false,
+            after: After::default(),
+        }
+    }
+
     /// So few hashes are gone through one by one.
     const FEW: usize = 32;
 
@@ -486,6 +525,8 @@ enum Plain {
     Command,
     /// The keys of a multi-key command that are all on this shard.
     Keys(Multi),
+    /// A transaction whose keys are all on this shard.
+    Share,
 }
 
 /// A plain command that waits for a held key.
@@ -583,15 +624,28 @@ pub(super) struct Ordered {
 
 /// The hashes of `keys`, sorted, each once.
 fn hashed<'k>(keys: impl IntoIterator<Item = &'k [u8]>, write: bool) -> Vec<(u64, bool)> {
-    let mut keys: Vec<(u64, bool)> = keys.into_iter().map(|key| (key_hash(key), write)).collect();
+    hashed_each(keys.into_iter().map(|key| (key, write)))
+}
+
+/// The hashes of `keys`, sorted, each once: as written if any of its
+/// mentions is a write.
+fn hashed_each<'k>(keys: impl IntoIterator<Item = (&'k [u8], bool)>) -> Vec<(u64, bool)> {
+    let keys = keys.into_iter().map(|(key, write)| (key_hash(key), write));
+    let mut keys: Vec<(u64, bool)> = keys.collect();
     keys.sort_unstable();
-    keys.dedup();
+    keys.dedup_by(|later, first| {
+        let same = later.0 == first.0;
+        if same {
+            first.1 |= later.1;
+        }
+        same
+    });
     keys
 }
 
 /// The keys of a request on `routing`, which is not
 /// [`Routing::Anywhere`].
-fn keys_of<'r, 'k>(
+pub(super) fn keys_of<'r, 'k>(
     command: Command,
     routing: Routing,
     request: &'r Request<'_, 'k>,
@@ -624,7 +678,7 @@ fn kept_keys<'r, 'k>(
 }
 
 /// The command of a request on keys of one shard and the keys it names.
-fn parse_whole(bytes: &[u8]) -> Option<(Command, Vec<&[u8]>)> {
+pub(super) fn parse_whole(bytes: &[u8]) -> Option<(Command, Vec<&[u8]>)> {
     let mut parser = Parser::new();
     let Ok(Parsed::Request(request)) = parser.parse(bytes) else {
         return None;
@@ -640,6 +694,10 @@ fn keys_in(what: What, payload: &[u8]) -> Vec<&[u8]> {
         What::Whole => parse_whole(payload)
             .map(|(_, keys)| keys)
             .unwrap_or_default(),
+        What::Share => {
+            let keys = Share::new(payload).keys().into_iter();
+            keys.map(|key| key.0).collect()
+        }
         _ => KeyList::keys(what.list(), payload).collect(),
     }
 }
@@ -666,7 +724,7 @@ fn answer_head(age: u64, attempt: u32, ages: &Ages) -> [u8; ANSWER_HEAD] {
 
 /// Length of the head of a [`Step::Reserve`]: the common head, the time and
 /// the kind of command. The keys of the shard follow.
-const RESERVE_HEAD: usize = 12 + 8 + 1;
+pub(super) const RESERVE_HEAD: usize = 12 + 8 + 1;
 
 /// Reads the fixed fields at the front of a message.
 struct Fields<'a>(&'a [u8]);
@@ -714,6 +772,11 @@ fn next_stuck(
 }
 
 impl Ordered {
+    /// Bytes set aside for what accepted reservations store.
+    pub(super) fn set_aside(&self) -> usize {
+        self.set_aside
+    }
+
     /// `true` if a plain command on `keys` has to wait: a reservation holds
     /// one of the keys in a way that conflicts, or a plain command that
     /// arrived earlier waits for one of them.
@@ -960,7 +1023,7 @@ impl Ordered {
 
     /// `true` if the part of `conn`'s commands that are not decided yet
     /// name the key `hash`.
-    fn follows_undecided(&self, conn: u32, hash: u64) -> bool {
+    pub(super) fn follows_undecided(&self, conn: u32, hash: u64) -> bool {
         self.by_conn.get(&u64::from(conn)).is_some_and(|sent| {
             sent.iter()
                 .filter_map(|age| self.undecided.get(age))
@@ -973,6 +1036,13 @@ impl<S: ServerStore> Dispatcher<S> {
     /// What ordered commands did on this thread.
     pub fn ordered_stats(&self) -> OrderedStats {
         self.ordered.stats
+    }
+
+    /// The age of the first command of connection `conn` that this thread
+    /// has not decided yet.
+    pub fn first_undecided(&self, conn: u32) -> Option<u64> {
+        let sent = self.ordered.by_conn.get(&u64::from(conn))?;
+        sent.front().copied()
     }
 
     /// `true` if nothing of an ordered command is left on this thread: no
@@ -1047,6 +1117,15 @@ impl<S: ServerStore> Dispatcher<S> {
             Step::Accepted => self.accepted(from, bytes, deliver),
             Step::Refused => self.refused(from, bytes),
             Step::GiveWay => self.give_way(bytes, deliver),
+            Step::Share => {
+                if self.busy == 0 || !self.receive_share_busy(from, ticket, bytes) {
+                    self.run_share(from, ticket, bytes);
+                }
+            }
+            Step::Results => {
+                self.awaiting = self.awaiting.saturating_sub(1);
+                deliver(ticket, Body::Share(bytes));
+            }
         }
         self.note_busy();
     }
@@ -1098,44 +1177,20 @@ impl<S: ServerStore> Dispatcher<S> {
             What::Mset => queue.status(keys),
             _ => queue.count(keys),
         };
-        queue.charge(bytes);
-        self.begin(conn, queue, slot, what, parts, hashes, bytes);
+        let ticket = Ticket { conn, slot };
+        self.begin(queue, Undecided::new(ticket, what, parts, hashes, bytes));
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn begin(
-        &mut self,
-        conn: u32,
-        queue: &mut ReplyQueue,
-        slot: u64,
-        what: What,
-        parts: Vec<Part>,
-        mut hashes: Vec<u64>,
-        charge: usize,
-    ) {
-        let keys = hashes.len() as u32;
-        if hashes.len() > Undecided::FEW {
-            hashes.sort_unstable();
-        }
+    /// Gives `command` its age and reserves its keys. Its bytes are counted
+    /// for its connection until it is decided.
+    pub(super) fn begin(&mut self, queue: &mut ReplyQueue, command: Undecided) {
+        queue.charge(command.charge);
+        let conn = command.conn;
         let ordered = &mut *self.ordered;
         let age = ordered.ages.next(self.id);
         ordered.stats.commands += 1;
-        ordered.stats.followers += u64::from(what == What::Whole);
-        ordered.undecided.insert(
-            age,
-            Undecided {
-                conn,
-                slot,
-                attempt: 0,
-                what,
-                keys,
-                charge,
-                parts,
-                hashes,
-                found: 0,
-                exists: false,
-            },
-        );
+        ordered.stats.followers += u64::from(command.what == What::Whole);
+        ordered.undecided.insert(age, command);
         let sent = ordered.by_conn.entry(u64::from(conn)).or_default();
         sent.push_back(age);
         self.reserve(age);
@@ -1385,19 +1440,25 @@ impl<S: ServerStore> Dispatcher<S> {
                 let error = Vec::new();
                 (true, Some(HeldBody::Status { error, keys }))
             }
-            // The shard that runs it sends the reply.
-            What::Whole => (true, None),
+            // The shards that run it send the reply.
+            What::Whole | What::Share => (true, None),
         };
         let step = if run { Step::Run } else { Step::Withdraw };
+        let mut message = head(age, command.attempt).to_vec();
+        if command.what == What::Share {
+            // The one time of the transaction.
+            message.extend_from_slice(&self.engine.now_ms().to_le_bytes());
+        }
         for part in &command.parts {
             if body.is_none() && part.shard != self.id {
                 self.awaiting += 1;
             }
-            self.post(part.shard, step, ticket, &head(age, command.attempt));
+            self.post(part.shard, step, ticket, &message);
         }
         if let Some(body) = body {
             self.released.push(Held::Local { ticket, body });
         }
+        self.look_after(ticket, &command.after);
     }
 
     /// A request of connection `conn` that is not ordered, while this
@@ -1453,12 +1514,12 @@ impl<S: ServerStore> Dispatcher<S> {
             .any(|key| self.ordered.follows_undecided(conn, key.0))
         {
             let slot = queue.pending();
-            queue.charge(raw.len());
             let mut part = Part::new(shard, What::Whole);
             part.message.extend_from_slice(raw);
             let hashes = keys.iter().map(|key| key.0).collect();
-            let parts = vec![part];
-            self.begin(conn, queue, slot, What::Whole, parts, hashes, raw.len());
+            let ticket = Ticket { conn, slot };
+            let command = Undecided::new(ticket, What::Whole, vec![part], hashes, raw.len());
+            self.begin(queue, command);
             return true;
         }
         if shard != self.id {
@@ -1545,6 +1606,21 @@ impl<S: ServerStore> Dispatcher<S> {
         self.refuse_keys_if_short(from, ticket, multi, bytes)
     }
 
+    /// [`receive_busy`](Self::receive_busy) for a transaction whose keys are
+    /// all on this shard. Whether there is the memory for it is asked when
+    /// it runs, whether or not any is set aside.
+    pub(super) fn receive_share_busy(&mut self, from: usize, ticket: Ticket, share: &[u8]) -> bool {
+        if self.ordered.keys.is_empty() {
+            return false;
+        }
+        let keys = hashed_each(Share::new(share).keys());
+        if self.ordered.must_wait(&keys) {
+            self.wait(from, ticket, Plain::Share, share, keys);
+            return true;
+        }
+        false
+    }
+
     fn wait(
         &mut self,
         from: usize,
@@ -1584,6 +1660,7 @@ impl<S: ServerStore> Dispatcher<S> {
                     self.execute_keys_for(from, ticket, multi, bytes);
                 }
             }
+            Plain::Share => self.run_share(from, ticket, bytes),
             Plain::Command => {
                 let mut parser = Parser::new();
                 let Ok(Parsed::Request(request)) = parser.parse(bytes) else {
@@ -1654,7 +1731,7 @@ impl<S: ServerStore> Dispatcher<S> {
     }
 
     /// What the pairs of `payload` take from the free memory at most.
-    fn pairs_need(&self, payload: &[u8]) -> usize {
+    pub(super) fn pairs_need(&self, payload: &[u8]) -> usize {
         let store = self.engine.store();
         let mut list = KeyList { rest: payload };
         let mut need = 0usize;
@@ -1669,7 +1746,23 @@ impl<S: ServerStore> Dispatcher<S> {
     /// while memory is set aside, so it errs on the high side: a command
     /// that stores one value is taken to store its longest argument.
     fn plain_need(&self, command: Command, request: Request<'_, '_>) -> usize {
-        if command.is_read() || self.ordered.set_aside == 0 {
+        if self.ordered.set_aside == 0 {
+            return 0;
+        }
+        self.command_need(command, request, 0)
+    }
+
+    /// What a command on keys of this shard takes from the free memory at
+    /// most. `value` is how long the value of its key may be by the time it
+    /// runs if something before it stores one: a command that changes only
+    /// the deadline writes the value anew.
+    pub(super) fn command_need(
+        &self,
+        command: Command,
+        request: Request<'_, '_>,
+        value: usize,
+    ) -> usize {
+        if command.is_read() {
             return 0;
         }
         let store = self.engine.store();
@@ -1692,7 +1785,8 @@ impl<S: ServerStore> Dispatcher<S> {
             | Command::Pexpireat
             | Command::Persist => {
                 let now_ms = self.engine.now_ms();
-                let value = store.peek(key, now_ms).map_or(0, <[u8]>::len);
+                let stored = store.peek(key, now_ms).map_or(0, <[u8]>::len);
+                let value = value.max(stored);
                 // A collection has no value to peek at.
                 [SetExpiry::At(u64::MAX), SetExpiry::Never]
                     .map(|expiry| store.set_expiry_need(key, expiry, now_ms))
@@ -1789,6 +1883,7 @@ impl<S: ServerStore> Dispatcher<S> {
             What::Mset | What::Msetnx | What::Del => {
                 hashed(KeyList::keys(what.list(), payload), true)
             }
+            What::Share => hashed_each(Share::new(payload).keys()),
         };
         let before = self.ordered.take(age);
         if let Some(before) = &before {
@@ -1876,10 +1971,14 @@ impl<S: ServerStore> Dispatcher<S> {
             return;
         };
         let (attempt, ticket, what) = (placed.attempt, placed.ticket, placed.what);
-        let need = if what.stores() {
-            self.pairs_need(&placed.payload)
-        } else {
-            0
+        let need = match what {
+            What::Share => self.share_need(&placed.payload),
+            what if what.stores() => self.pairs_need(&placed.payload),
+            _ => 0,
+        };
+        let error = match what {
+            What::Share => transaction::out_of_memory,
+            _ => |out: &mut Vec<u8>| command::store_error(out, StoreError::OutOfMemory),
         };
         // What an `MSET` replaces may go for its own pairs. An `MSETNX` must
         // not evict the key that it is about to find.
@@ -1895,7 +1994,7 @@ impl<S: ServerStore> Dispatcher<S> {
                 self.let_keys_go(&placed);
             }
             let mut bytes = answer_head(age, attempt, &self.ordered.ages).to_vec();
-            command::store_error(&mut bytes, StoreError::OutOfMemory);
+            error(&mut bytes);
             return self.post(Ages::thread(age), Step::Refused, ticket, &bytes);
         }
         if replaces {
@@ -1934,7 +2033,7 @@ impl<S: ServerStore> Dispatcher<S> {
 
     /// Makes room for `need` bytes next to what is set aside, by eviction if
     /// the store evicts. `false` if there is none to be had.
-    fn make_free(&mut self, need: usize) -> bool {
+    pub(super) fn make_free(&mut self, need: usize) -> bool {
         let bytes = self.ordered.set_aside.saturating_add(need);
         let now_ms = self.engine.now_ms();
         self.engine.store_mut().make_free(bytes, now_ms)
@@ -1954,8 +2053,15 @@ impl<S: ServerStore> Dispatcher<S> {
         if !placed.writes {
             return false;
         }
+        let keys = match placed.what {
+            What::Share => {
+                let keys = Share::new(&placed.payload).keys().into_iter();
+                keys.filter(|key| key.1).map(|key| key.0).collect()
+            }
+            what => keys_in(what, &placed.payload),
+        };
         let mut copied: Vec<(u64, Vec<u8>)> = Vec::new();
-        for key in keys_in(placed.what, &placed.payload) {
+        for key in keys {
             let hash = key_hash(key);
             if hot.is_replicated(hash, key) && !copied.iter().any(|found| found.0 == hash) {
                 hot.take_back(hash);
@@ -2044,7 +2150,7 @@ impl<S: ServerStore> Dispatcher<S> {
                 found = keys.into_iter().filter(|key| exists(key)).count() as u32;
             }
             What::Msetnx => any = KeyList::keys(Multi::Mset, &placed.payload).any(exists),
-            What::Mset | What::Whole => {}
+            What::Mset | What::Whole | What::Share => {}
         }
         let ticket = placed.ticket;
         bytes[results..results + 4].copy_from_slice(&found.to_le_bytes());
@@ -2064,7 +2170,8 @@ impl<S: ServerStore> Dispatcher<S> {
     /// Step 3, on a shard: carries out the part of the command and lets
     /// go of its keys.
     fn shard_run(&mut self, bytes: &[u8]) {
-        let age = Fields(bytes).u64();
+        let mut fields = Fields(bytes);
+        let (age, _) = (fields.u64(), fields.u32());
         let Some(placed) = self.ordered.take(age) else {
             debug_assert!(false, "a command to run has no reservation");
             return;
@@ -2095,6 +2202,15 @@ impl<S: ServerStore> Dispatcher<S> {
             What::Whole => {
                 let from = Ages::thread(age);
                 self.run_plain(from, placed.ticket, Plain::Command, &placed.payload);
+            }
+            What::Share => {
+                // Every shard judges and computes deadlines by the same
+                // time, also if its own clock is a little ahead.
+                let (own, time_ms) = (self.engine.now_ms(), fields.u64());
+                self.engine.set_now_ms(time_ms);
+                let from = Ages::thread(age);
+                self.answer_share(from, placed.ticket, &placed.payload);
+                self.engine.set_now_ms(own.max(time_ms));
             }
             What::Mget | What::Exists => debug_assert!(false, "a read has nothing to run"),
         }
@@ -2202,7 +2318,7 @@ impl<S: ServerStore> Dispatcher<S> {
 
 impl Part {
     /// The part of `shard`, without keys yet.
-    fn new(shard: usize, what: What) -> Self {
+    pub(super) fn new(shard: usize, what: What) -> Self {
         let mut message = vec![0; RESERVE_HEAD];
         message[RESERVE_HEAD - 1] = what as u8;
         Self {

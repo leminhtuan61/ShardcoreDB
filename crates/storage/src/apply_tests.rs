@@ -1106,7 +1106,7 @@ fn schedule() -> impl Strategy<Value = (Entry, [Vec<Noise>; 4])> {
     (entry(), [noise(), noise(), noise(), noise()])
 }
 
-const MAX_ENTRIES: usize = if cfg!(miri) { 40 } else { 600 };
+const MAX_ENTRIES: usize = if cfg!(miri) { 25 } else { 600 };
 
 proptest! {
     #![proptest_config(ProptestConfig {

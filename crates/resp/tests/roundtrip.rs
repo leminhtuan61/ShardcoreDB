@@ -4,7 +4,7 @@
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::Index;
-use shardcoredb_resp::{Limits, ParseError, Parsed, Parser, encode};
+use shardcoredb_resp::{Limits, ParseError, Parsed, Parser, Progress, encode};
 
 type Command = Vec<Vec<u8>>;
 
@@ -21,16 +21,31 @@ enum End {
 
 /// Drives the parser the way a server does: append each read to a buffer, parse as many
 /// requests as it holds, then drop the consumed bytes and keep the rest for the next read.
+/// `Parser::missing`, which goes on where the last read ended, must say what a parser says
+/// that starts from the first byte.
 fn run(parser: &mut Parser, reads: &[&[u8]]) -> (Vec<Command>, End) {
     let max_args = parser.limits().max_args;
     let mut commands = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
+    let mut progress = Progress::default();
     for read in reads {
         buf.extend_from_slice(read);
         let mut pos = 0;
         while pos < buf.len() {
             let rest = &buf[pos..];
-            match parser.parse(rest) {
+            let missing = parser.missing(rest, &mut progress);
+            let parsed = parser.parse(rest);
+            match (&missing, &parsed) {
+                (Ok(None), Ok(Parsed::Request(_))) => progress = Progress::default(),
+                (Ok(Some(missing)), Ok(Parsed::Incomplete { at_least })) => {
+                    assert_eq!(missing, at_least);
+                }
+                // What is wrong with a complete line is found when it is parsed.
+                (Ok(None), Err(_)) => assert_ne!(rest[0], b'*'),
+                (Err(missing), Err(error)) => assert_eq!(missing, error),
+                _ => panic!("{missing:?} missing, but {parsed:?}"),
+            }
+            match parsed {
                 Ok(Parsed::Request(request)) => {
                     let consumed = request.consumed();
                     assert!((1..=rest.len()).contains(&consumed));

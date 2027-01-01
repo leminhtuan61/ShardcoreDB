@@ -1,0 +1,10 @@
+# Used by `cargo miri nextest run`; see .github/workflows/storage.yml.
+[profile.default-miri]
+# One test fails and the others still run.
+fail-fast = false
+# A test is named as slow after two minutes and ended after ten. Make it
+# smaller with cfg!(miri) then, instead of raising the limit.
+slow-timeout = { period = "120s", terminate-after = 5 }
+# The time of every test, and the slow ones once more at the end.
+status-level = "pass"
+final-status-level = "slow"
