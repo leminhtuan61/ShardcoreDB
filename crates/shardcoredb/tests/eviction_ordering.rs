@@ -24,8 +24,8 @@ use shardcoredb::info::ServerState;
 use shardcoredb::replies::ReplyQueue;
 use shardcoredb_resp::{Parsed, Parser};
 use shardcoredb_storage::{
-    CollectionError, CollectionStore, Demand, End, Engine, EvictionPolicy, EvictionStats,
-    KeyExpiry, Room, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
+    CollectionError, Demand, End, Engine, EvictionPolicy, EvictionStats, KeyExpiry, Room,
+    SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
 };
 
 const MIB: usize = 1 << 20;
@@ -58,7 +58,7 @@ impl Checked {
         }
     }
 
-    /// A string or a hash.
+    /// A key of any type.
     fn has(&self, key: &[u8]) -> bool {
         self.engine.peek_expiry(key, 0) != KeyExpiry::Missing
     }
@@ -75,16 +75,15 @@ impl Checked {
 
     /// As the server does it: room is made until there is enough or no more
     /// to be had.
-    fn hash_set_evicting(
+    fn write_evicting<T>(
         &mut self,
         key: &[u8],
-        pairs: &[(&[u8], &[u8])],
-        only_new: bool,
         now_ms: u64,
-    ) -> Result<usize, CollectionError> {
+        write: &mut dyn FnMut(&mut Engine) -> Result<T, CollectionError>,
+    ) -> Result<T, CollectionError> {
         let mut demand = Demand::default();
         let result = loop {
-            match self.engine.hash_set(key, pairs, only_new, now_ms) {
+            match write(&mut self.engine) {
                 Err(CollectionError::Store(StoreError::OutOfMemory)) => {}
                 result => break result,
             }
@@ -106,7 +105,7 @@ impl Checked {
     }
 }
 
-common::collections::collections_of_field!(Checked, engine, Checked::hash_set_evicting);
+common::collections::collections_of_field!(Checked, engine, Checked::write_evicting);
 
 impl ShardStore for Checked {
     fn get(&mut self, key: &[u8], now_ms: u64) -> Option<&[u8]> {
