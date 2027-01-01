@@ -705,6 +705,15 @@ impl<N: Node> World<N> {
         self.checker.restarted(node);
     }
 
+    /// The node goes down, as with the power, and loses the files that
+    /// `gone` names. It is a node like the others afterwards, and is
+    /// started again from what is left.
+    pub fn lose_files(&mut self, node: NodeId, gone: impl Fn(&str) -> bool) {
+        self.crash(node, Crash::Power);
+        trace!(self, "n{node} loses files");
+        self.slots[node].disk.lose(gone);
+    }
+
     /// Lets something from outside act on a node that is up, as an
     /// operator does with a command: `act` is given the node, what its
     /// clocks show and an [`Output`], and what the node asks for there is

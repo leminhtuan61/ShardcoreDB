@@ -163,6 +163,9 @@ enum Done {
     Written { shard: u32, segment: u64, end: u64 },
     /// The file is synced up to an offset.
     Synced { shard: u32, segment: u64, end: u64 },
+    /// The same for the first file of a log that the disk does not say was
+    /// made.
+    Made { shard: u32, segment: u64, end: u64 },
     /// The snapshot that a shard asked for is on the disk.
     Kept { shard: u32, index: u64 },
     /// The snapshot that another node sent is on the disk; `serial` says
@@ -197,6 +200,28 @@ pub const MEMBERS_FILE: &str = "members";
 /// ([`ShardConfig::began`]) while the file is not there, or not whole.
 pub fn caught_up_file(shard: u32) -> String {
     format!("caught-up-{shard}")
+}
+
+/// The file with which a node says that the log of a shard was made: it is
+/// synced before the shard is told that its log is, and so before the shard
+/// votes or answers anybody. A node that has it and finds no log of the
+/// shard has lost it, and does not start.
+pub fn opened_file(shard: u32) -> String {
+    format!("opened-{shard}")
+}
+
+/// What [`opened_file`] holds.
+const OPENED: &[u8] = b"opened";
+
+/// Whether the disk says that the log of `shard` was made.
+fn log_made(disk: &Disk, shard: u32) -> bool {
+    disk.read(&opened_file(shard)) == Some(OPENED)
+}
+
+/// Whether `file` is one of those that a server keeps in the directory of
+/// `shard`: its log and its snapshots.
+pub fn in_directory_of(shard: u32, file: &str) -> bool {
+    numbered(file, "wal", shard).is_some() || numbered(file, "snap", shard).is_some()
 }
 
 /// What [`caught_up_file`] holds.
@@ -577,6 +602,9 @@ pub enum Fault {
     /// ask to be elected from the first moment, also on a disk that held
     /// nothing, where the node may have had a log before.
     ForgetEmptyStart,
+    /// A node that finds no log of a shard opens the shard as one that
+    /// never ran, also if its disk says that the log was made.
+    ForgetOpened,
     /// A node does not start if a snapshot of one of its shards says that
     /// the node was removed from the group, although another of its
     /// shards has not made the removal.
@@ -1587,10 +1615,18 @@ impl ShardNode {
                     out.sync(NOTHING, &segment_file(shard, *segment));
                 }
             }
-            let done = Done::Synced {
-                shard,
-                segment: start.segment,
-                end: start.end,
+            let (segment, end) = (start.segment, start.end);
+            let done = match log_made(boot.disk, shard) {
+                true => Done::Synced {
+                    shard,
+                    segment,
+                    end,
+                },
+                false => Done::Made {
+                    shard,
+                    segment,
+                    end,
+                },
             };
             out.sync(tokens.token(done), &file);
         }
@@ -2607,7 +2643,8 @@ impl ShardNode {
                 | Done::Kept { shard, .. }
                 | Done::Stored { shard, .. }
                 | Done::Loaded { shard, .. }
-                | Done::Recorded { shard } => *shard,
+                | Done::Recorded { shard }
+                | Done::Made { shard, .. } => *shard,
                 // It is the node's.
                 Done::Founding => return None,
             },
@@ -2710,7 +2747,12 @@ impl Node for ShardNode {
             Some((_, true)) => MemberTable::default(),
             _ => members.clone(),
         };
-        let mut refused = None;
+        // Every shard is looked at before one is opened.
+        let gone =
+            |shard: &u32| log_made(boot.disk, *shard) && segments_of(boot.disk, *shard).is_empty();
+        let gone: Vec<u32> = (0..config.shards).filter(gone).collect();
+        let mut refused = (!gone.is_empty() && config.fault != Fault::ForgetOpened)
+            .then(|| format!("node {}: the logs of the shards {gone:?} are gone", boot.id));
         let (shards, local): (Vec<_>, Vec<_>) = (0..config.shards)
             .map(|shard| {
                 let opened =
@@ -2874,6 +2916,22 @@ impl ShardNode {
                             self.shards.shard_mut(shard).snapshot_durable(index);
                         }
                         shard
+                    }
+                    Done::Made {
+                        shard,
+                        segment,
+                        end,
+                    } => {
+                        let file = opened_file(shard);
+                        out.truncate(NOTHING, &file, 0);
+                        out.write(NOTHING, &file, 0, OPENED.to_vec());
+                        let done = Done::Synced {
+                            shard,
+                            segment,
+                            end,
+                        };
+                        out.sync(self.tokens.token(done), &file);
+                        return;
                     }
                     Done::Recorded { shard } => {
                         self.shards.shard_mut(shard).caught_up_recorded();
