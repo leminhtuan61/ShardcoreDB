@@ -1837,8 +1837,11 @@ mod tests {
     /// one to its dispatcher and one to its shard, and to the shard a list
     /// that stays empty, whether or not the server is replicated; everything
     /// else is behind them. Of the rest, 256 bytes are what the engine keeps
-    /// for eviction, whatever the policy, and 56 bytes what `Spare` counts to
-    /// hand batches back.
+    /// for eviction, whatever the policy, 56 bytes what `Spare` counts to
+    /// hand batches back, 56 bytes what the dispatcher has for commands
+    /// across shards and for the hot keys whose copies they take back, and
+    /// 32 bytes the list of connections whose writes wait while the disk is
+    /// slow to take a snapshot.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn replication_adds_three_pointers_to_a_worker() {
@@ -1853,7 +1856,7 @@ mod tests {
             0
         };
         assert!(
-            size_of::<Worker>() <= 2456 + replication,
+            size_of::<Worker>() <= 2544 + replication,
             "{}",
             size_of::<Worker>()
         );
