@@ -474,19 +474,20 @@ does:
   time. The node gives up its store for the shard when the first piece arrives (and a
   snapshot of its own that it is writing just then), loads the keys as the pieces come,
   one piece per iteration of its loop, and goes on from the snapshot once its file is on
-  the disk (synced,
-  renamed, directory synced; that part runs on a thread of its own, so the shard's thread
-  does not wait for the disk). Its older snapshot and log stay until then: a node that
+  the disk (written, synced, renamed, directory synced; the shard's thread does not wait
+  for any of it). Its older snapshot and log stay until then: a node that
   goes down in the middle starts from what it had and is sent the snapshot again, and a
   leader that goes down in the middle sends it again when it is back. A snapshot that
   does not arrive whole, or is not this shard's, is dropped and asked for again.
   `raft_snapshots_sent`, `raft_sends_failed`, `raft_loads_begun`, `raft_loads_done` and
   `raft_loads_failed` of `INFO replication` count them. A node that is sent pieces faster
-  than it loads them keeps at most 4 MiB of them in memory: beyond that it stops reading
-  from the other nodes until it has worked them off, and the sender waits. Meanwhile it
-  tells the node that sends the snapshot at every tick that it is there, so that a leader
-  that needs it for a majority does not take it for gone. Writing a
-  piece that arrived to its file is a write into the page cache on the shard's thread.
+  than it loads them, or than its disk takes them, keeps about 4 MiB of them per shard in
+  memory: beyond that it stops reading from the other nodes until it has worked them off,
+  and the sender waits. Meanwhile it tells the node that sends the snapshot at every tick
+  that it is there, so that a leader that needs it for a majority does not take it for
+  gone. Everything that is done to the file of a snapshot that arrives, each write
+  included, is done by a thread of its own, one per shard: on a busy disk the kernel makes
+  even a write into the page cache wait.
 - **Keys expire by the time of the log, the same on every node.** No node removes a key by
   its own clock: a write finds a key expired by the time of its log entry, and the expiry
   sweep and the log cleaner of every node go by the time the log has been executed up to,
