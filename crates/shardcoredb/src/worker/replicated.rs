@@ -1758,6 +1758,7 @@ impl Worker {
                     connection,
                     node,
                     frames,
+                    entries,
                 } => {
                     replication.frames_dropped += frames;
                     replication.links.unsent(connection);
@@ -1767,6 +1768,11 @@ impl Worker {
                     // waits for.
                     if let Some(node) = node {
                         replica.peer_changed(node);
+                        // A heartbeat alone says nothing about the entries
+                        // that are on their way.
+                        if entries {
+                            replica.entries_lost(node);
+                        }
                     }
                 }
             }

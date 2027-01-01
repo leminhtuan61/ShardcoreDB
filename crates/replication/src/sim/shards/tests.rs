@@ -344,6 +344,10 @@ struct Tally {
     stalls_over_late: u64,
     ticks_made_up: u64,
     ticks_dropped: u64,
+    /// Comparisons of what was under way to a member with what was sent
+    /// to it, and those that found it at the limit.
+    compared: u64,
+    full: u64,
 }
 
 impl Tally {
@@ -382,6 +386,8 @@ impl Tally {
         self.stalls_over_late += other.stalls_over_late;
         self.ticks_made_up += other.ticks_made_up;
         self.ticks_dropped += other.ticks_dropped;
+        self.compared += other.compared;
+        self.full += other.full;
     }
 }
 
@@ -573,6 +579,8 @@ fn conclude(
         stalls_over_late: before.stalls_over_late.max(after.stalls_over_late),
         ticks_made_up: before.ticks_made_up.max(after.ticks_made_up),
         ticks_dropped: before.ticks_dropped.max(after.ticks_dropped),
+        compared: before.compared.max(after.compared),
+        full: before.full.max(after.full),
     })
 }
 
@@ -697,6 +705,8 @@ fn every_preset_violates_nothing() {
     assert!(all.late_feeds > 0 && all.stalls > 0, "{all:?}");
     assert!(all.stalls_over_late > 0, "{all:?}");
     assert!(all.ticks_made_up > 0 && all.ticks_dropped > 0, "{all:?}");
+    // Followers were sent as much as may be under way.
+    assert!(all.compared > 1000 && all.full > 10, "{all:?}");
 }
 
 fn seeds_from_env() -> std::ops::Range<u64> {
