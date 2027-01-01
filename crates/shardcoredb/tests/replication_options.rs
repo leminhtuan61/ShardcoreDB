@@ -513,9 +513,11 @@ Options:
             started(&node(&dir, &["--cluster-state", "existing"]));
             assert_eq!(fs::read_to_string(dir.meta()).unwrap(), written);
 
-            // A directory with logs and no `node.meta` is neither.
+            // A directory with logs and no `node.meta` is neither. The
+            // message names one of the two shards, whichever the file system
+            // lists first.
             fs::remove_file(dir.meta()).unwrap();
-            refused_at_start(&node(&dir, &NEW), &["shard-0", "no node.meta"]);
+            refused_at_start(&node(&dir, &NEW), &["it holds shard-", "no node.meta"]);
             refused_at_start(&node(&dir, &[]), &["has no node.meta", lost]);
             assert!(!dir.meta().exists());
 
