@@ -158,7 +158,7 @@ on keys; the others refuse them.
 | `MULTI`, `EXEC`, `DISCARD`, `WATCH` | There are no transactions: `WATCH` is refused, `MULTI` is answered `+OK`, every command after it is refused, and `EXEC` is answered with `EXECABORT`. Nothing was done | The same |
 | `DBSIZE` | A read of every shard, after the writes before it | Refused like a command on a key |
 | `INFO` (sections `memory`, `persistence`, `stats`, `keyspace`), `DEBUG KEYS` | After the writes before them | Answered from what the node holds: diagnostics, not a read of the cluster |
-| `INFO` (sections `server`, `clients`, `replication`), `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `COMMAND`, `CLIENT` | Answered at once | Answered at once |
+| `INFO` (sections `server`, `clients`, `replication`), `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `DEBUG CONNECTIONS`, `COMMAND`, `CLIENT` | Answered at once | Answered at once |
 | `BGSAVE`, `SAVE` | A snapshot of every shard of that node | The same |
 | `MEMBER LIST` | The members of the cluster as the node has them | The same |
 | `MEMBER ADD`, `MEMBER PROMOTE`, `MEMBER REMOVE` | Change the members, one node at a time; see [Changing the members](replication.md#changing-the-members) | `-READONLY Node N leads the cluster; nothing was done, send the command there` |
@@ -234,6 +234,7 @@ A few commands exist only so that clients can connect without errors:
 |---|---|
 | `DEBUG CORE`, `DEBUG SHARD key` | The number of the thread serving the connection, and of the shard (thread) that owns `key`. |
 | `DEBUG KEYS` | The number of keys the shard of the thread serving the connection holds, expired keys that have not been removed yet included. Answered by every node of a cluster, from what that node holds. |
+| `DEBUG CONNECTIONS` | What the thread serving the connection holds for each of its connections: a line for the thread and one for each connection, as `name=value`. `unparsed` bytes were received and not taken yet, `results_awaited` counts the results that other threads or the log still owe, and `recv_armed=0` means that the thread does not read from the connection, for the reason given by `paused`, `turn_over` or `disk_hold`. Its form can change with any version. |
 | `DEBUG COPY key` | `1` if the thread serving the connection would answer a read of `key` from a [hot-key copy](configuration.md#hot-keys), `0` otherwise. |
 
 ## Usage patterns

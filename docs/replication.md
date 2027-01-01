@@ -683,7 +683,7 @@ server without `--peers`, and each shard's part goes through that shard's log on
 | `DBSIZE` | **Ordered.** A read of every shard: answered after the writes each shard took before it, those earlier on the same connection among them. The shards are not read at one instant | Refused with `-READONLY` or `-TRYAGAIN`, like `GET` |
 | `INFO` sections `memory`, `persistence`, `stats`, `keyspace`, and `INFO` without arguments | Ordered like `DBSIZE` | **Diagnostics, from local data**: what this node holds, which can be behind the leader. Not a read of the cluster |
 | `DEBUG KEYS` | Ordered, for the shard of the connection's thread | Diagnostics, from local data |
-| `INFO` sections `server`, `clients`, `replication`; `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `COMMAND`, `CLIENT` | Answered at once: they read no store | The same |
+| `INFO` sections `server`, `clients`, `replication`; `HELLO`, `PING`, `ECHO`, `LASTSAVE`, `DEBUG CORE`, `DEBUG SHARD`, `DEBUG CONNECTIONS`, `COMMAND`, `CLIENT` | Answered at once: they read no store | The same |
 | `BGSAVE`, `SAVE` | Ask every shard **of that node** for a snapshot; they change no data | The same |
 
 ```text

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use common::process::{Server, TempDir, info, info_text};
 use common::script::{Rng, request};
+use common::silence::Patient;
 
 const MIB: usize = 1 << 20;
 const OOM: &str = "-OOM the shard is out of memory";
@@ -26,7 +27,7 @@ const OOM: &str = "-OOM the shard is out of memory";
 /// A connection that reads replies one at a time.
 struct Conn {
     stream: TcpStream,
-    reader: BufReader<TcpStream>,
+    reader: BufReader<Patient>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +40,7 @@ enum Reply {
 impl Conn {
     fn new(server: &Server) -> Self {
         let stream = server.connect();
-        let reader = BufReader::with_capacity(1 << 16, stream.try_clone().unwrap());
+        let reader = BufReader::with_capacity(1 << 16, Patient(stream.try_clone().unwrap()));
         Self { stream, reader }
     }
 

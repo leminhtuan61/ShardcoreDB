@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use common::process::{IO_TIMEOUT, Server, TempDir, info, replicated};
 use common::script::{Rng, request};
+use common::silence::Patient;
 
 const WRONG_TYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 
@@ -70,13 +71,13 @@ impl Reply {
 
 struct Client {
     stream: TcpStream,
-    reader: BufReader<TcpStream>,
+    reader: BufReader<Patient>,
 }
 
 impl Client {
     fn new(server: &Server) -> Self {
         let stream = server.connect();
-        let reader = BufReader::new(stream.try_clone().unwrap());
+        let reader = BufReader::new(Patient(stream.try_clone().unwrap()));
         Self { stream, reader }
     }
 

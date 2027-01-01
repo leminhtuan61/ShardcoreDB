@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use common::process::Server;
 use common::script::{Rng, request};
+use common::silence::Patient;
 
 const THREADS: usize = 4;
 
@@ -32,13 +33,13 @@ enum Reply {
 }
 
 struct Client {
-    stream: BufReader<TcpStream>,
+    stream: BufReader<Patient>,
 }
 
 impl Client {
     fn new(server: &Server) -> Self {
         Self {
-            stream: BufReader::new(server.connect()),
+            stream: BufReader::new(Patient(server.connect())),
         }
     }
 

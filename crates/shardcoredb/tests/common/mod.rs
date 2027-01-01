@@ -6,6 +6,8 @@
 //!   engine. Portable.
 //! - [`process`]: starting the server binary and talking to it over TCP.
 //!   Linux only, like the server.
+//! - [`silence`]: what a server is doing that does not answer in time. Linux
+//!   only as well.
 //! - [`replicated`]: members of replication groups for dispatchers of
 //!   replicated shards. Portable; only with the `replication` feature.
 
@@ -18,6 +20,8 @@ pub mod process;
 #[cfg(feature = "replication")]
 pub mod replicated;
 pub mod script;
+#[cfg(target_os = "linux")]
+pub mod silence;
 
 /// Thread counts far above the handful most tests use, which the tests of
 /// the multi-threaded server run with as well: one ring per ordered pair of
