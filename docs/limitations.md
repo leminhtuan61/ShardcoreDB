@@ -29,7 +29,9 @@ of the code on `main`, then those of a [replicated cluster](#replication).
   - A time limit that runs out while such a command is under way is judged by one time on
     all shards, but a shard whose clock is ahead of that time may have dropped the key
     already and then counts it as missing. The difference is the time the command takes to
-    reach the shard and get its turn there.
+    reach the shard and get its turn there. The other way round, an `MGET` that has to wait
+    on one shard can return a value of another shard whose time limit has run out since the
+    `MGET` was sent, although a `GET` in between has already found that key gone.
   - With `--max-memory`, a write across shards is refused with `-OOM` when one of its
     shards has less than about 2 MiB left, although a write on one shard still fits:
     whether there is room has to be certain before any shard stores anything.
@@ -45,6 +47,14 @@ of the code on `main`, then those of a [replicated cluster](#replication).
     one. That was on a busy machine (8 cores, load 27, no CPU limit), where a thread that
     is woken waits for a core; a quiet machine has not been measured. Commands on
     different keys, and commands that only read, do not wait for each other.
+  - **A thread that is held up also holds up writers on other threads.** While one thread
+    is busy with a long command, or waits for the disk during a snapshot, the commands
+    across shards that need it stay undecided and keep their keys on the other threads:
+    writes of these keys wait, and reads of those the command writes. With `split` only
+    commands that need the busy thread wait.
+  - The keys and values of such a command count towards `--output-buffer-limit` until it is
+    answered, so a pipeline of large `MSET`s is paused earlier than with `split` (16
+    commands of 16 values of 4096 bytes, not 85, with the default).
 - **With `--multi-key split`** these commands are split by shard and are **not atomic
   across shards**, only within each shard: another client can see some keys of a `DEL`
   gone and others still present, and an `MGET` can return values from different moments.

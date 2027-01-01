@@ -24,7 +24,7 @@ leaves the threads unpinned. `SIGINT` or `SIGTERM` stops the server.
 | `--recv-buffers N`, `--recv-buffer-size BYTES` | Receive buffers per thread (default 1024 × 16 KiB) |
 | `--ring-capacity N` | Capacity, in batches, of the ring between each pair of threads (default 64) |
 | `--spin-us MICROS` | How long a thread waiting for results from other threads polls before it sleeps (default 0). The poll ends early when the thread has I/O to handle |
-| `--output-buffer-limit BYTES` | Replies a connection may have waiting to be read by its client before the server stops taking requests from it; it resumes at half of this (default 1048576; 0 disables) |
+| `--output-buffer-limit BYTES` | Replies a connection may have waiting to be read by its client before the server stops taking requests from it; it resumes at half of this (default 1048576; 0 disables). With `--multi-key atomic`, the keys and values of its commands on keys of several threads count as well until these are answered |
 | `--output-buffer-hard-limit BYTES` | Replies waiting to be read above which a connection is closed (default 67108864; 0 disables; must not be below `--output-buffer-limit`). A single reply larger than this cannot be delivered |
 | `--max-memory BYTES` | Most memory the stored items may take up, divided evenly between the threads (default 0: no limit). See [Memory limit](#memory-limit) |
 | `--max-memory-policy POLICY` | What to do with a write that finds its shard full: `noeviction` answers it with `-OOM`, `allkeys-clock` and `volatile-clock` evict other keys for it (default `noeviction`). See [Eviction](#eviction) |

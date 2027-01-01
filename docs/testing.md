@@ -207,15 +207,25 @@ SHARDCOREDB_TEST_THREADS=16,32,64 cargo test -p shardcoredb --release \
 A seeded scheduler decides which client sends next, which thread hands its batch over and
 which batch is handled next, and what the clients saw is checked for an order of all
 commands that explains every reply and agrees with real time. The runs include copies of hot
-keys, a shard without room, clients that go away and snapshots; at the end nothing may be
-reserved, held, waiting or set aside on any thread. The same check finds a server that
-splits these commands within 200 seeds. A failure names its seed:
+keys, a shard without room, clients that go away and snapshots, each alone and together;
+time limits that run out while the clocks of the threads move at different moments; commands
+with up to 44 keys; and threads whose ages start up to 200 commands apart. At the end nothing
+may be reserved, held, waiting or set aside on any thread, and no command may have been
+overtaken by more commands of another thread than that thread had under way. The same check
+finds a server that splits these commands within 200 seeds. A failure names its seed:
 
 ```sh
 cargo test -p shardcoredb --release --test ordering                          # 2000 seeds per mix
 SHARDCOREDB_ORDERING_SEEDS=200000 cargo test -p shardcoredb --release --test ordering
 SHARDCOREDB_ORDERING_SEED=3000069 cargo test -p shardcoredb --test ordering  # one seed again
 ```
+
+`DBSIZE` is part of the runs, but its replies are not checked there, since the shards are
+counted at different moments; a unit test checks that it counts what has been answered.
+Copies of hot keys and moving clocks are not combined. `tests/ordering_cost.rs` checks what
+these commands cost: `DEL` of many keys and the letting go of many keys that others wait for
+take time in proportion to the keys, a command with 200,000 keys leaves no memory behind, and
+a command on one key that arrives while another key is held allocates nothing.
 
 ## Simulation of a replicated shard
 
