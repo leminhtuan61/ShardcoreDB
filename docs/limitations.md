@@ -1,10 +1,10 @@
 # Limitations
 
 ShardcoreDB is in early development and is not ready for production. This page lists what it
-does not do: first what is deliberately left out of the first release, then the known limits
+does not do: first what is deliberately left out of version 0.1.0, then the known limits
 of the code on `main`, then those of a [replicated cluster](#replication).
 
-## Out of scope for the first release
+## Not in version 0.1.0
 
 - Lua scripting, and a cluster mode in the sense of Redis Cluster (slots, `-MOVED`, keys
   spread over nodes).
@@ -187,6 +187,13 @@ of the code on `main`, then those of a [replicated cluster](#replication).
     values with a time to live are left.
   - Keys are evicted a segment at a time and ahead of need, so `evicted_keys` grows in steps,
     and a full shard has up to a segment free.
+  - Next to large collections strings are evicted before the limit is used in full. Garbage
+    that is spread thinly over the segments of collections is not collected: the cleaner starts
+    when a fifth of the log is garbage, and eviction passes over a segment with less than an
+    eighth to gain. With a hash that took half of the limit, about 8% of the limit stayed unused,
+    at 64 MiB and at 256 MiB (release builds), and more writes did not raise that; the most that was found in the
+    storage engine is a tenth of the limit, after a fifth of the fields of a very large hash had
+    been deleted at random.
   - A `SET` with `KEEPTTL` or `XX` of a value over 4096 bytes needs room for the old value and
     the new one. Without these options the old value may be evicted for the new one.
   - Hashes, sets, lists and sorted sets are never evicted, whatever the policy and also if they
@@ -312,8 +319,11 @@ account, with what was run, is in
   per thread with the default, from the first start. A node whose disk is full stops.
   A data directory is locked with `flock`, which a network file system may not honour.
 - **No authentication or encryption between nodes.**
-- **What the tests cover.** Every test ran on one arm64 machine, in one container, with
-  the nodes as processes that reach each other over loopback: the server's own tests of
+- **What the tests cover.** In every test all nodes were processes on one machine that reach
+  each other over loopback. The jobs of the pull requests that change the server run on
+  x86-64: the server's own tests, the simulation, and four short runs of the test of
+  linearizability. The campaigns of that test and the long runs were made on one arm64
+  machine, in one container. There are the server's own tests of
   one, three and up to seven nodes, with nodes killed at the steps of a snapshot, of a
   snapshot sent to another node and of a change of the members; a test of
   linearizability against three nodes under slow and cut connections, killed and stopped
@@ -324,11 +334,13 @@ account, with what was run, is in
 - **Not verified:**
   - **A real disk, and power loss.** A crash in the tests of the server is a killed
     process, which keeps what the kernel holds; power is cut only on the simulated disks.
-  - **x86-64.**
+  - **Long runs on x86-64.** Nothing longer than the jobs of a pull request has run there.
   - **Nodes on several hosts**: real network delay and loss, and peer ports on another
     address than loopback.
-  - **A run of many hours.** The longest run of one cluster is 30 minutes, under load and
-    faults ([Testing](testing.md#a-long-run-of-one-cluster)).
+  - **More than three hours, and hours under a high load.** The longest runs of one cluster
+    are two of three hours under a light load (2.0 and 1.5 million commands), the second with 77
+    faults ([Testing](testing.md#a-long-run-of-one-cluster)). No acknowledged write was lost,
+    and memory levelled off. The machine was busy with other work.
   - Also: clocks that run at different speeds; three nodes with three different
     `--max-memory`; client libraries other than go-redis with a loop that follows the
     leader; snapshots of more than about half a gigabyte sent between nodes; a campaign

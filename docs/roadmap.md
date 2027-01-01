@@ -1,7 +1,8 @@
 # Status and roadmap
 
-**Early development — not ready for production.** There is no released version; interfaces,
-the on-disk format and the command set can all change.
+**Early development — not ready for production.** Version 0.1.0 is the first release
+([changelog](../CHANGELOG.md)); interfaces, the on-disk format and the command set can still
+change between versions.
 
 ## Status labels
 
@@ -9,8 +10,8 @@ the on-disk format and the command set can all change.
 |---|---|
 | **Implemented** | In the code on `main` |
 | **In progress** | Being built; not on `main` yet, or only partly |
-| **Planned** | Designed for the first release; not started |
-| **Future** | A direction after the first release; no commitment |
+| **Planned** | Designed; not started, and not in version 0.1.0 |
+| **Future** | A direction for later; no commitment |
 
 ## Component status
 
@@ -39,7 +40,7 @@ the on-disk format and the command set can all change.
 
 ## Roadmap
 
-Directions after the first release. These are planned designs, not commitments. Of them
+Directions after version 0.1.0. These are planned designs, not commitments. Of them
 only replication is started, and it took another form than the one drawn here: every shard
 is replicated synchronously by Raft, with a write-ahead log of its own, behind the cargo
 feature `replication` ([Replication](replication.md)). The durability and replication
@@ -52,7 +53,6 @@ flowchart TB
   D --> R["Replication<br/>snapshot streaming + log tailing<br/>asynchronous replicas, per-shard streams"]
   R --> CL["Cluster<br/>Redis Cluster slot compatibility<br/>MOVED/ASK, resharding by segment"]
   REL --> T["More types<br/>Streams"]
-  T --> TX["Transactions<br/>MULTI/EXEC, single-shard first<br/>cross-shard via ordered locking"]
   REL --> P["Protocol<br/>RESP3, client tracking<br/>AUTH/ACL, TLS"]
   E --> TI["Tiering<br/>cold values on NVMe<br/>keys and metadata stay in RAM"]
 ```
@@ -63,5 +63,5 @@ flowchart TB
 | Replication | A replica bootstraps from a streamed fork-less snapshot, then tails each shard's log. Shared-nothing makes per-shard streams natural; ordering is per shard. |
 | Cluster | Map Redis Cluster's 16,384 slots onto cores and nodes (hashing by slot instead of by shard); migrate whole segments rather than single keys. |
 | Eviction | Without `--peers` it is implemented ([Architecture](architecture.md#eviction)). With `--peers` the leader would have to decide what goes and put it into the log, so that every copy removes the same keys. |
-| Transactions | A single-shard `MULTI`/`EXEC` executes as one message on the owning core. Across shards it is ordered like an `MSET`. [Design](architecture.md#transactions). |
+| Transactions | Without `--peers` they are implemented, on keys of any shards ([Architecture](architecture.md#transactions)). With `--peers` they are refused; what they would need there is described in the same place. |
 | Data types | Hashes, sets, lists and sorted sets are implemented ([Data types](architecture.md#data-types)). Streams are not designed yet. |
