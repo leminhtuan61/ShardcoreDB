@@ -2836,6 +2836,17 @@ impl Node for ShardNode {
         let mut tokens = Tokens::default();
         let mut counters = Counters::default();
         let unread = boot.disk.files().any(|name| boot.disk.load(name).is_err());
+        // What a server keeps in node.meta is in files of their own here.
+        // One that reads may still be one that a power loss takes, like a
+        // snapshot, so it is synced before the node goes by what it says.
+        let of_shards =
+            (0..config.shards).flat_map(|shard| [caught_up_file(shard), opened_file(shard)]);
+        let of_node = [MEMBERS_FILE, FOUNDING_FILE].map(str::to_owned);
+        for file in of_node.into_iter().chain(of_shards) {
+            if boot.disk.read(&file).is_some() {
+                out.sync(NOTHING, &file);
+            }
+        }
         // How the node was first started: as its disk says, and on a disk
         // that does not say, as it is started now, which is written down
         // before anything else.
@@ -2856,11 +2867,6 @@ impl Node for ShardNode {
                 founders.clear();
             }
             let on_disk = stored.is_some();
-            if on_disk {
-                // It may still be one that a power loss takes, like a
-                // snapshot: the log must not get further than it.
-                out.sync(NOTHING, FOUNDING_FILE);
-            }
             let record = stored.map(|(record, _)| record).unwrap_or_else(|| {
                 let record = match founders.is_empty() {
                     true => Record::joining(),
