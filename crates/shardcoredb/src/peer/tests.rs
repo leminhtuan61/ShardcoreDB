@@ -1467,6 +1467,48 @@ fn a_connection_is_closed_once_what_it_was_sent_has_left() {
     assert_eq!(side.downs()[before..], [Why::Removed]);
 }
 
+/// The other end is told that a connection is closed, behind what it was
+/// sent, also if something else still holds the socket. The kernel can: a
+/// request that has completed may keep it for as long as the ring has
+/// nothing more to do. Receives are held here, so that no request is left
+/// that closing would have to end.
+#[test]
+fn the_other_end_is_told_of_a_close_while_the_socket_is_still_held() {
+    const FRAME: usize = 50_000;
+    let fake = Fake::new();
+    let mut side = Side::alone(1, &fake, |_| {});
+    let stream = fake.accept(&mut side);
+    write_all(&stream, &mut side, &fake.hello_bytes());
+    side.until("the handshake is accepted", |side| side.peers.connected(2));
+    let connection = *side.ups().last().unwrap();
+    side.peers.hold(&mut side.ring, true).unwrap();
+    side.send_frames(2, frame(7, FRAME));
+    side.until("no request is left in the kernel", |side| {
+        side.peers.conns().all(|conn| !conn.busy())
+    });
+    let conn = side.peers.conns().next().unwrap();
+    let held = conn.socket.try_clone().unwrap();
+    side.peers.close_when_sent(&mut side.links, connection);
+    assert_eq!(side.peers.draining(), 0);
+    side.step();
+    assert_eq!(side.downs(), [Why::Removed]);
+
+    let mut inbound = Inbound::new();
+    side.until("the end of the stream arrives", |_| {
+        !read_some(&stream, &mut inbound)
+    });
+    let mut arrived = Vec::new();
+    while let Some(wire) = inbound.next_event().unwrap() {
+        if let Wire::Frame(frame) = wire
+            && frame.kind == FrameKind::Message
+        {
+            arrived.push(frame.payload.len());
+        }
+    }
+    assert_eq!(arrived, [FRAME]);
+    drop(held);
+}
+
 /// A node that is known is dialled where it was last said to be, and
 /// that is what `remotes` says: the owner compares with it to decide
 /// which of two addresses of a node comes next.
