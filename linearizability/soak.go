@@ -42,7 +42,10 @@ import (
 //   - Every 30 seconds a sample of every node goes to samples.tsv (memory,
 //     open files, threads, the files of the logs and snapshots) and one of
 //     the load to load.tsv (throughput and latency). At the end each series
-//     is judged by its trend after a warm-up (soak_sample.go).
+//     is judged by its trend after a warm-up (soak_sample.go). A load that
+//     became slower is not a failure by itself, as the machine may have
+//     become slower: the cluster is then compared with a new one
+//     (soak_fresh.go).
 //   - Every line a server writes to its log must be one that is expected.
 //
 // A machine that is stopped as a whole stops the test program with the
@@ -78,6 +81,8 @@ type soakOptions struct {
 	window, windowCheck time.Duration
 	// How long a node is kept away at most while the others cut their logs.
 	snapshotWait time.Duration
+	// Compare with a new cluster at the end even if nothing became slower.
+	compare bool
 	// How long a key with a write without a reply is left alone.
 	grace time.Duration
 	// What stands in for the look at a node's process and files, and for
@@ -130,10 +135,11 @@ type soak struct {
 	rng   *rand.Rand
 
 	started soakMark
-	stalls  soakStalls
+	stalls  *soakStalls
 	gate    *soakGate
 	load    soakLoad
 	gaps    soakGaps
+	disk    soakDisk
 	writers []*soakWriter
 	// Commands per second of all writers; 0 for as many as there are.
 	rate atomic.Int64
@@ -147,6 +153,11 @@ type soak struct {
 	// A fault, a stall or a check touched the interval of the load that is
 	// being measured.
 	dirty atomic.Bool
+	// The new cluster this one is being compared with, and what came of it;
+	// the samples stop when it begins.
+	beside    atomic.Pointer[soak]
+	comparing atomic.Bool
+	compared  *soakComparison
 	// The cluster lost or made up data, or did not come back: the run ends.
 	violated atomic.Bool
 	// The probe has written its key.
@@ -168,12 +179,14 @@ type soak struct {
 	intervals             []soakInterval
 	logs                  map[int]*soakLog
 	cutLines, loggedLines int
-	sampleFile, loadFile  *os.File
+	// How often a leader gave up because it did not hear from a majority.
+	steppedDown          int
+	sampleFile, loadFile *os.File
 }
 
 func newSoak(o options, so soakOptions, nodes func() []endpoint, c *cluster) (*soak, error) {
 	so.defaults(o.duration)
-	s := &soak{o: o, so: so, nodes: nodes, c: c, rng: rand.New(rand.NewSource(o.seed ^ 0x736f616b)), gate: newSoakGate(), logs: map[int]*soakLog{}}
+	s := &soak{o: o, so: so, nodes: nodes, c: c, rng: rand.New(rand.NewSource(o.seed ^ 0x736f616b)), gate: newSoakGate(), stalls: &soakStalls{}, logs: map[int]*soakLog{}}
 	s.stop = func() {}
 	var err error
 	if s.events, err = os.Create(filepath.Join(o.out, "events.log")); err != nil {
@@ -251,8 +264,12 @@ func (s *soak) stalled(away time.Duration) {
 	s.stalls.count++
 	s.stalls.mu.Unlock()
 	stoodStill.Add(int64(away))
-	s.resumed.Store(time.Now().UnixNano())
-	s.dirty.Store(true)
+	for _, of := range []*soak{s, s.beside.Load()} {
+		if of != nil {
+			of.resumed.Store(time.Now().UnixNano())
+			of.dirty.Store(true)
+		}
+	}
 	s.event("stall: the test program stood still for %v; no limit counts that time", away.Round(time.Millisecond))
 }
 
@@ -415,6 +432,13 @@ func (g *soakGate) open() {
 	g.mu.Unlock()
 }
 
+// startAll starts the clients and returns what waits for their end.
+func (s *soak) startAll(ctx context.Context) *sync.WaitGroup {
+	clients := &sync.WaitGroup{}
+	s.start(ctx, clients)
+	return clients
+}
+
 // start starts the clients of the long run; they end with the context.
 func (s *soak) start(ctx context.Context, clients *sync.WaitGroup) {
 	run := func(client func(context.Context)) {
@@ -431,6 +455,7 @@ func (s *soak) start(ctx context.Context, clients *sync.WaitGroup) {
 	}
 	run(s.probe)
 	go s.watchClock(ctx)
+	go s.probeDisk(ctx)
 	if s.so.window > 0 {
 		run(s.windows)
 	}
@@ -880,6 +905,17 @@ func (s *soak) run(ctx context.Context) int {
 	}
 
 	s.direct(ctx)
+
+	// A cluster that seems to have become slower is held against a new one
+	// while the load is still there.
+	if s.c != nil && ctx.Err() == nil && !s.violated.Load() && (s.so.compare || s.suspect()) {
+		s.comparing.Store(true)
+		s.event("compare: a new cluster is started, and the two take the load in turns")
+		compared := s.compareFresh(ctx)
+		s.compared = &compared
+		text, _, _, _ := compared.verdict()
+		s.event("compare: %s", text)
+	}
 
 	// The end: the load stops, every key is read once more, and every node
 	// is read as the leader.

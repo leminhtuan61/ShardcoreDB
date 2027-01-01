@@ -9,7 +9,7 @@ use crate::collection::{self, Collections, Kind, Owner, Work, parse_chunk_key};
 use crate::index::{Cursor, Index, IndexConfig, Pos};
 use crate::item::{self, Item, Tag};
 use crate::log::{ALLOC_OVERHEAD, DEFAULT_SEGMENT_SIZE, ItemRef, Log, LogStats, Target};
-use crate::snapshot::{encode_packed, encode_part, encode_record, encode_split};
+use crate::snapshot::{encode_packed, encode_record, encode_split};
 use crate::{
     ApplyError, KeyExpiry, SetCondition, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError,
     Sweep, check_lengths, is_expired,
@@ -507,12 +507,11 @@ impl Engine {
             snapshot.parts += 1;
             snapshot.copied += 1;
             let key = collection.key.as_deref();
-            encode_part(
+            collection.encode_chunk(
                 &mut snapshot.buffer,
-                collection.kind,
                 key.expect("the key is kept for the snapshot"),
                 chunk,
-                collection::used(item.value()),
+                item.value(),
             );
         }
         let size = item.size();
@@ -1491,7 +1490,7 @@ fn encode_item(collections: &mut Collections, snapshot: &mut Snapshot, item: Ite
     match Kind::of(item.tag()) {
         Some(kind) if item.tag().is_split() => {
             let collection = collections.get_mut(collection::split_id(&item));
-            collection.recorded = snapshot.epoch;
+            collection.record(snapshot.epoch);
             let counts = (collection.totals.entries as u64, collection.len() as u64);
             let field_key = collection.field_key.to_bytes();
             encode_split(buffer, kind, key, counts, field_key, deadline_ms);
@@ -1520,13 +1519,13 @@ fn serialize_chunks(
         let collection = collections
             .find(id)
             .filter(|collection| collection.recorded == snapshot.epoch);
-        let Some(collection) = collection.filter(|collection| snapshot.chunk < collection.len())
+        let Some((collection, chunk)) =
+            collection.and_then(|collection| Some((collection, collection.walk(snapshot.chunk)?)))
         else {
             snapshot.collection += 1;
             snapshot.chunk = 0;
             continue;
         };
-        let chunk = snapshot.chunk;
         snapshot.chunk += 1;
         // The chunks of a collection that is dying may have been released,
         // and serialized before that.
@@ -1548,9 +1547,8 @@ fn serialize_chunks(
                 Item::parse(log.bytes(index.item(pos))).key()
             }
         };
-        let elements = collection::used(item.value());
-        left = left.saturating_sub(elements.len() / SNAPSHOT_SLOT_BYTES);
-        encode_part(&mut snapshot.buffer, collection.kind, key, chunk, elements);
+        left = left.saturating_sub(item.value().len() / SNAPSHOT_SLOT_BYTES);
+        collection.encode_chunk(&mut snapshot.buffer, key, chunk, item.value());
         snapshot.records += 1;
         snapshot.parts += 1;
         log.set_version(item_ref, u32::from(snapshot.epoch));
