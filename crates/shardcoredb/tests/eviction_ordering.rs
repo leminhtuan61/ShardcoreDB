@@ -24,8 +24,8 @@ use shardcoredb::info::ServerState;
 use shardcoredb::replies::ReplyQueue;
 use shardcoredb_resp::{Parsed, Parser};
 use shardcoredb_storage::{
-    CollectionError, CollectionStore, Demand, Engine, EvictionPolicy, EvictionStats, KeyExpiry,
-    Room, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
+    CollectionError, CollectionStore, Demand, End, Engine, EvictionPolicy, EvictionStats,
+    KeyExpiry, Room, SetExpiry, SetOptions, SetOutcome, ShardStore, StoreError, Sweep,
 };
 
 const MIB: usize = 1 << 20;
@@ -240,6 +240,10 @@ impl ServerStore for Checked {
 
     fn set_changes_need(&self, key: &[u8], members: &[&[u8]], now_ms: u64) -> usize {
         ServerStore::set_changes_need(&self.engine, key, members, now_ms)
+    }
+
+    fn list_push_need(&self, key: &[u8], end: End, elements: &[&[u8]], now_ms: u64) -> usize {
+        ServerStore::list_push_need(&self.engine, key, end, elements, now_ms)
     }
 }
 

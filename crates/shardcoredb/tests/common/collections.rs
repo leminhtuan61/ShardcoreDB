@@ -1,7 +1,8 @@
 //! The commands on collections for a store that wraps an engine.
 
-/// Implements `CollectionStore` and `SetStore` for `$store` by what its field
-/// `$engine` does, but for `hash_set` if a function for that is given.
+/// Implements `CollectionStore`, `SetStore` and `ListStore` for `$store` by
+/// what its field `$engine` does, but for `hash_set` if a function for that is
+/// given.
 macro_rules! collections_of_field {
     ($store:ty, $engine:tt) => {
         $crate::common::collections::collections_of_field!(
@@ -77,6 +78,48 @@ macro_rules! collections_of_field {
                     ) -> ControlFlow<()>,
                 ) -> Result<(), storage::WrongType> {
                     self.$engine.hash_each(key, now_ms, visit)
+                }
+            }
+
+            impl storage::ListStore for $store {
+                fn list_push(
+                    &mut self,
+                    key: &[u8],
+                    end: storage::End,
+                    elements: &[&[u8]],
+                    now_ms: u64,
+                ) -> Result<usize, storage::CollectionError> {
+                    self.$engine.list_push(key, end, elements, now_ms)
+                }
+
+                fn list_pop(
+                    &mut self,
+                    key: &[u8],
+                    end: storage::End,
+                    count: usize,
+                    now_ms: u64,
+                    visit: &mut dyn FnMut(storage::Element<'_>),
+                ) -> Result<usize, storage::WrongType> {
+                    self.$engine.list_pop(key, end, count, now_ms, visit)
+                }
+
+                fn list_size(
+                    &mut self,
+                    key: &[u8],
+                    now_ms: u64,
+                ) -> Result<storage::ListSize, storage::WrongType> {
+                    self.$engine.list_size(key, now_ms)
+                }
+
+                fn list_range(
+                    &mut self,
+                    key: &[u8],
+                    from: usize,
+                    count: usize,
+                    now_ms: u64,
+                    visit: &mut dyn FnMut(storage::Element<'_>) -> ControlFlow<()>,
+                ) -> Result<(), storage::WrongType> {
+                    self.$engine.list_range(key, from, count, now_ms, visit)
                 }
             }
 
