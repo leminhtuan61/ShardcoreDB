@@ -51,18 +51,23 @@ const SPAN: Micros = 30 * SECOND;
 
 type Settings = Config<ShardNodeConfig>;
 
-/// How long a group has to come to rest when the faults of a run have
-/// ended, for [`World::quiesce`], which starts the nodes again in the
-/// middle. Connections say what was lost with them. Packets do not, and
-/// then it can take as long as a leader waits before it takes the entries
+/// How long it can take until entries that were lost are sent again, if
+/// nobody says that they were. Connections say what was lost with them.
+/// Packets do not, and then a leader waits before it takes the entries
 /// under way to a follower for lost.
-fn rest_of(node: &ShardNodeConfig) -> Micros {
+fn unsaid(node: &ShardNodeConfig) -> Micros {
     let ticks = LOST_AFTER_ELECTIONS * node.election_ticks.max(node.shard_election_ticks) as u64;
-    let lost = match node.transport {
+    match node.transport {
         Transport::Stream => 0,
         Transport::Datagram => ticks * node.tick_ms * 1000,
-    };
-    2 * (10 * SECOND + lost)
+    }
+}
+
+/// How long a group has to come to rest when the faults of a run have
+/// ended, for [`World::quiesce`], which starts the nodes again in the
+/// middle.
+fn rest_of(node: &ShardNodeConfig) -> Micros {
+    2 * (10 * SECOND + unsaid(node))
 }
 
 fn node(fault: Fault) -> ShardNodeConfig {
