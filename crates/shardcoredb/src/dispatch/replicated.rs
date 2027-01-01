@@ -616,6 +616,8 @@ impl<S: ServerStore> Dispatcher<S> {
         );
         assert!(self.shards < LOCAL as usize, "too many threads");
         self.set_hot_keys(None);
+        // Commands are not ordered across replicated shards.
+        self.set_multi_key(super::MultiKey::Split);
         self.replicated = Some(Box::new(Replicated {
             replica,
             parked: Parked::default(),
