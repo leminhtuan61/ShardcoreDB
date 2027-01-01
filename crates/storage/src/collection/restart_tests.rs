@@ -108,8 +108,12 @@ enum What {
     Strings,
     Hash,
     Sets,
+    List,
     Mixed,
 }
+
+/// One type each.
+const ALL: [What; 4] = [What::Strings, What::Hash, What::Sets, What::List];
 
 /// How long its values and members are, in bytes: from and below.
 #[derive(Clone, Copy, Debug)]
@@ -139,7 +143,7 @@ impl Load {
 
     fn write(&mut self, engine: &mut Engine) -> bool {
         let what = match self.what {
-            What::Mixed => [What::Strings, What::Hash, What::Sets][self.rng.below(3) as usize],
+            What::Mixed => ALL[self.rng.below(ALL.len() as u64) as usize],
             what => what,
         };
         let name = self.name();
@@ -151,9 +155,14 @@ impl Load {
             true => SetOptions::new().expire_at(1 << 40),
             false => SetOptions::new(),
         };
+        let end = match self.rng.one_in(3) {
+            true => End::Front,
+            false => End::Back,
+        };
         write(engine, |engine| match what {
             What::Strings => Ok(engine.set(&name, &value, options, 0).map(|_| 0)?),
             What::Hash => engine.hash_set(b"h", &[(&name, &value)], false, 0),
+            What::List => engine.list_push(b"l", end, &[&value], 0),
             _ => engine.set_add(&set, &[&[&name[..], &value].concat()], 0),
         })
     }
@@ -162,6 +171,11 @@ impl Load {
         let name = self.name();
         engine.del(&name, 0);
         let _ = engine.hash_del(b"h", &[&name], 0);
+        let end = match self.rng.one_in(2) {
+            true => End::Front,
+            false => End::Back,
+        };
+        let _ = engine.list_pop(b"l", end, 1, 0, &mut |_| {});
         if self.rng.one_in(200) {
             engine.del(b"s1", 0);
         }
@@ -207,6 +221,8 @@ fn loads_again(
         panic!("{context}, loaded with {policy:?}: {error}");
     });
     assert!(most <= loaded.log.most_loaded(), "{context}");
+    // What the limit for loading counts on, for each type of key.
+    assert!(live(&loaded) <= live(source), "{context}");
     assert_eq!(loaded.eviction_stats().evicted_keys, 0, "{context}");
     loaded.check_invariants();
     let again = taken(&mut loaded);
@@ -265,7 +281,7 @@ fn a_full_shard_loads_its_own_snapshot() {
             above += fill_and_load(What::Mixed, SPREAD, 5, policy, 100);
         }
     } else {
-        for what in [What::Strings, What::Hash, What::Sets, What::Mixed] {
+        for what in ALL.into_iter().chain([What::Mixed]) {
             for sizes in [SMALL_ONES, SPREAD, NEAR_MAX, BOTH, LARGE] {
                 for policy in EvictionPolicy::ALL {
                     for max_segments in [4, 9, 40] {
@@ -285,7 +301,7 @@ fn a_full_shard_loads_its_own_snapshot() {
 #[test]
 #[cfg_attr(miri, ignore = "the same code as for a full shard")]
 fn a_shard_that_is_almost_full_loads_its_own_snapshot() {
-    for what in [What::Strings, What::Hash, What::Mixed] {
+    for what in [What::Strings, What::Hash, What::List, What::Mixed] {
         for sizes in [SPREAD, NEAR_MAX, BOTH] {
             for percent in [70, 80, 90, 95, 98] {
                 for max_segments in [8, 32] {

@@ -2,9 +2,9 @@
 //!
 //! A split collection comes as the record of its key and then in parts, one per
 //! chunk it had, anywhere behind that record. The record says how many there
-//! are and what the hash of the fields is keyed with, so each part becomes the
-//! chunk it was: loading writes every chunk once, and takes no more room than
-//! the collection had.
+//! are and, for a hash or a set, what the hash of the fields is keyed with, so
+//! each part becomes the chunk it was: loading writes every chunk once, and
+//! takes no more room than the collection had.
 //!
 //! A file can be damaged or made up. What it says about the layout is checked,
 //! since a field in the wrong chunk would not be found, and no memory is taken
@@ -13,7 +13,7 @@
 use super::field_key::FieldKey;
 use super::hash::totals_of;
 use super::table::{CHUNK_KEY_LEN, chunk_of};
-use super::{Kind, element, split_id};
+use super::{End, Kind, element, split_id};
 use crate::engine::{Engine, hash_key};
 use crate::item::{Item, item_size};
 use crate::snapshot::Entry;
@@ -50,7 +50,7 @@ impl std::fmt::Display for LoadError {
 impl std::error::Error for LoadError {}
 
 /// Whether `elements` are encoded in the one way in which the engine writes them
-/// and looks for them, and no field is there twice.
+/// and looks for them, and no field or member is there twice.
 fn entries_are_sound(elements: &[u8], kind: Kind) -> bool {
     let mut fields = Vec::new();
     for entry in element::entries(elements, kind) {
@@ -61,6 +61,9 @@ fn entries_are_sound(elements: &[u8], kind: Kind) -> bool {
         {
             return false;
         }
+    }
+    if kind == Kind::List {
+        return true;
     }
     fields.sort_unstable();
     fields.windows(2).all(|pair| pair[0] != pair[1])
@@ -128,13 +131,17 @@ impl Engine {
                 field_key,
                 deadline_ms,
             } => {
-                // A split collection has two chunks at least, and their numbers
-                // have 32 bits.
-                if entries == 0 || !(2..=1 << 32).contains(&parts) {
+                let field_key = FieldKey::from_bytes(field_key);
+                // A split hash or set has two chunks at least, a list can come
+                // down to one. The numbers of chunks have 32 bits.
+                let (least, sound) = match kind {
+                    Kind::Hash | Kind::Set => (2, true),
+                    Kind::List => (1, field_key == FieldKey::NONE),
+                };
+                if entries == 0 || !(least..=1 << 32).contains(&parts) || !sound {
                     return Err(LoadError::Inconsistent);
                 }
                 self.del(key, now_ms);
-                let field_key = FieldKey::from_bytes(field_key);
                 self.with_room(now_ms, |engine| {
                     let expected = (parts as usize, entries);
                     engine.create_split(kind, key, field_key, expected, deadline_ms)
@@ -195,7 +202,15 @@ impl Engine {
         self.with_room(now_ms, |engine| {
             engine.with_work(kind, |engine, work| {
                 work.push_elements(elements);
-                engine.set_in_packed(None, key, hash, work, false)
+                match kind {
+                    Kind::Hash | Kind::Set => {
+                        engine.set_in_packed(None, key, hash, work, false)?;
+                    }
+                    Kind::List => {
+                        engine.push_to_packed(None, key, End::Back, work)?;
+                    }
+                }
+                Ok(())
             })
         })?;
         if let Some(deadline_ms) = deadline_ms {
@@ -231,9 +246,14 @@ impl Engine {
             let hash = (self.collections).hash_field(field_key, entry.field(elements));
             chunk_of(hash, chunks) == number
         };
+        let placed = || match kind {
+            Kind::Hash | Kind::Set => element::entries(elements, kind).all(belongs),
+            // A chunk without elements is not kept.
+            Kind::List => !elements.is_empty(),
+        };
         if number >= chunks
             || collection.chunk(number).is_some()
-            || !element::entries(elements, kind).all(belongs)
+            || !placed()
             || !entries_are_sound(elements, kind)
         {
             return Err(LoadError::Inconsistent);

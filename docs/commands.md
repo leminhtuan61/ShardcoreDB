@@ -23,7 +23,7 @@ The server speaks RESP2. Requests can be pipelined; replies come back in request
 | `TTL key`, `PTTL key` | |
 | `PERSIST key` | |
 | `INCR key`, `INCRBY key increment`, `DECR key`, `DECRBY key decrement` | 64-bit signed integers. The key keeps its time limit. |
-| The commands on [hashes](#hashes) and [sets](#sets), and `TYPE key` | Not on a node started with `--peers`. |
+| The commands on [hashes](#hashes), [sets](#sets) and [lists](#lists), and `TYPE key` | Not on a node started with `--peers`. |
 | `MULTI`, `EXEC`, `DISCARD` | The commands between `MULTI` and `EXEC` are carried out as one step, whichever shards their keys are on: other clients see all of their effects or none ([how](architecture.md#transactions), [differences from Redis](architecture.md#differences-from-redis)). At most 16,384 commands and 16 MiB. With `--multi-key split` all keys must be on one shard, otherwise the command is refused with a `CROSSSLOT` error and `EXEC` with `EXECABORT`. Not available on a node started with `--peers`. |
 | `WATCH key [key ...]`, `UNWATCH` | `EXEC` carries the transaction out only if none of the watched keys has been written, has expired or was evicted since; otherwise it answers a null array ([what counts as a change](architecture.md#watch)). `EXEC`, `DISCARD` and `UNWATCH` give up all watched keys. Keys of any shards, with `--multi-key split` of one shard. Not available on a node started with `--peers`. |
 | `DBSIZE` | Keys on all shards, added up; each shard counts at its own moment, after every command that has been answered. Can include expired keys that have not been removed yet. On a node started with `--peers` it is a read of every shard, answered by the node that leads; see [A cluster of nodes](configuration.md#a-cluster-of-nodes). |
@@ -42,8 +42,8 @@ the time of the shard's log; see [Expiry and time](replication.md#expiry-and-tim
 
 ## Collections
 
-A key can hold a collection instead of a string: a hash or a set. `TYPE key` answers with
-`string`, `hash`, `set` or `none`.
+A key can hold a collection instead of a string: a hash, a set or a list. `TYPE key` answers with
+`string`, `hash`, `set`, `list` or `none`.
 
 ### Hashes
 
@@ -75,6 +75,21 @@ Strings without order, each at most once.
 | `SCARD key` | The number of members |
 | `SMEMBERS key` | The members, in no particular order |
 
+### Lists
+
+Strings in an order, added and removed at the two ends. An index counts from 0 at the front, or
+from -1 at the back.
+
+| Command | Reply |
+|---|---|
+| `LPUSH key element [element ...]` | The length of the list afterwards. The elements are put in front one after the other, so the last one given is the first of the list. All of them are stored or, if there is no memory for all of them, none |
+| `RPUSH key element [element ...]` | The same at the back |
+| `LPOP key [count]` | The first element, which is removed, or nil. With a count an array of up to that many, or a nil array if there is no list. The key goes with its last element |
+| `RPOP key [count]` | The same at the back; the last element comes first |
+| `LRANGE key start stop` | The elements from index `start` to `stop`, both included |
+| `LLEN key` | The number of elements |
+| `LINDEX key index` | The element, or nil |
+
 ### What holds for all of them
 
 A command on one type that meets a key of another, and `GET` or one of the `INCR` family that
@@ -82,26 +97,28 @@ meets a collection, is answered with
 `WRONGTYPE Operation against a key holding the wrong kind of value`.
 `SET`, `MSET`, `DEL`, `EXISTS`, the `EXPIRE` family, `TTL` and `PERSIST` work on a key of
 any type, and `MGET` gives nil for a collection, as in Redis. The time limit belongs to the
-key; fields and members have none.
+key; fields, members and elements have none.
 
 Differences from Redis:
 
-- **An `HSET` or `SADD` that runs out of memory stores nothing.** The room for the whole
+- **An `HSET`, `SADD`, `LPUSH` or `RPUSH` that runs out of memory stores nothing.** The room for the whole
   command is checked first; the reply is `-OOM the shard is out of memory`. (An `MSET` with
-  all keys on one shard can store some of its pairs.) `HDEL`, `SREM` and `DEL` work whether or
-  not there is memory left.
+  all keys on one shard can store some of its pairs.) `HDEL`, `SREM`, `LPOP`, `RPOP` and `DEL` work
+  whether or not there is memory left.
 - **A reply that could not be delivered is an error.** When the reply to `HGETALL`, `HKEYS`,
-  `HVALS`, `HMGET` or `SMEMBERS` alone would be longer than `--output-buffer-hard-limit`, the
+  `HVALS`, `HMGET`, `SMEMBERS`, `LRANGE`, or `LPOP` or `RPOP` with a count, alone would be longer than `--output-buffer-hard-limit`, the
   reply is `-ERR the reply is longer than the hard limit of the output buffer, <n> bytes`, and
   the connection stays open. Redis builds the reply and then closes the connection, if it has
-  such a limit for the client. With the limit off (`0`) there is no such check.
+  such a limit for the client. An `LPOP` or `RPOP` with that answer has removed nothing. With the limit off (`0`) there is no such check.
 - The order of fields and members is not that of Redis, and it changes when some are added or
   removed. Small collections list them in no promised order either; a set of integers is not
   sorted.
 - Collections are not [evicted](configuration.md#eviction), whatever the policy.
 - `HSCAN`, `HINCRBYFLOAT`, `HRANDFIELD`, `HMSET`, time limits on fields (`HEXPIRE` and
   others), `SSCAN`, `SPOP`, `SRANDMEMBER`, `SMISMEMBER`, `SMOVE`, the commands on several sets
-  (`SINTER`, `SUNION`, `SDIFF` and the others), `OBJECT` and `MEMORY` are not supported.
+  (`SINTER`, `SUNION`, `SDIFF` and the others), `LPUSHX`, `RPUSHX`, `LSET`, `LINSERT`, `LREM`,
+  `LTRIM`, `LPOS`, `LMOVE`, `RPOPLPUSH`, `LMPOP`, the commands that wait for an element (`BLPOP`,
+  `BRPOP`, `BLMOVE`, `BLMPOP`), `OBJECT` and `MEMORY` are not supported.
 
 How collections are stored, and what a field costs, is under
 [Data types](architecture.md#data-types).

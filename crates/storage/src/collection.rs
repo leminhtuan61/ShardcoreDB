@@ -1,4 +1,5 @@
-//! Collections: values that are more than one string. So far hashes and sets.
+//! Collections: values that are more than one string. So far hashes, sets and
+//! lists.
 //!
 //! A small collection is one item of the log, like a string, whose value is
 //! its elements one after the other (*packed*). A larger one is *split*:
@@ -10,19 +11,25 @@
 //! * [`table`]: what is kept outside the log about split collections.
 //! * [`hash`]: the operations on hashes, and what they share with sets.
 //! * [`set`]: the operations on sets.
+//! * [`list`]: the operations on lists, and [`sequence`], where their chunks
+//!   are.
 //! * [`load`]: reading collections back from a snapshot.
 //! * [`need`]: how much of the memory limit a write can take.
 
 mod element;
 mod field_key;
 mod hash;
+mod list;
 mod load;
 mod need;
+mod sequence;
 mod set;
 mod table;
 
 #[cfg(test)]
 mod evict_tests;
+#[cfg(test)]
+mod list_tests;
 #[cfg(test)]
 mod load_tests;
 #[cfg(test)]
@@ -53,10 +60,13 @@ pub enum KeyType {
     Hash,
     /// A set of strings.
     Set,
+    /// A list of strings.
+    List,
 }
 
-/// The collections whose entries are found by a hash, which share all code
-/// that does not look at what an entry is.
+/// What a collection is. All share the packed form and the chunks; the
+/// entries of hashes and sets are found by a hash, those of a list by their
+/// place.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
     /// An entry is a field and its value.
@@ -64,6 +74,17 @@ pub enum Kind {
     Hash,
     /// An entry is a member.
     Set,
+    /// An entry is an element.
+    List,
+}
+
+/// An end of a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Where the first element is, number 0.
+    Front,
+    /// Where the last one is.
+    Back,
 }
 
 impl Kind {
@@ -73,6 +94,7 @@ impl Kind {
         match tag {
             Tag::HASH | Tag::SPLIT_HASH => Some(Self::Hash),
             Tag::SET | Tag::SPLIT_SET => Some(Self::Set),
+            Tag::LIST | Tag::SPLIT_LIST => Some(Self::List),
             _ => None,
         }
     }
@@ -83,6 +105,7 @@ impl Kind {
         match self {
             Self::Hash => Tag::HASH,
             Self::Set => Tag::SET,
+            Self::List => Tag::LIST,
         }
     }
 
@@ -92,6 +115,7 @@ impl Kind {
         match self {
             Self::Hash => Tag::SPLIT_HASH,
             Self::Set => Tag::SPLIT_SET,
+            Self::List => Tag::SPLIT_LIST,
         }
     }
 
@@ -99,7 +123,7 @@ impl Kind {
     pub(crate) fn elements(self) -> usize {
         match self {
             Self::Hash => 2,
-            Self::Set => 1,
+            Self::Set | Self::List => 1,
         }
     }
 }
@@ -168,6 +192,75 @@ pub struct SetSize {
     pub bytes: usize,
 }
 
+/// How much a list holds; see [`ListStore::list_size`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ListSize {
+    /// Number of elements.
+    pub elements: usize,
+    /// Sum of their lengths.
+    pub bytes: usize,
+}
+
+/// The operations on lists. What [`CollectionStore`] says about hashes goes
+/// for lists as well.
+pub trait ListStore: CollectionStore {
+    /// Adds elements at an end of a list, one after the other, creating the
+    /// list if the key is missing: of several added at the front the last is
+    /// the first of the list. Returns how many elements it has then.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectionError`]. Either all elements are added or none is.
+    fn list_push(
+        &mut self,
+        key: &[u8],
+        end: End,
+        elements: &[&[u8]],
+        now_ms: u64,
+    ) -> Result<usize, CollectionError>;
+
+    /// Removes up to `count` elements at an end of a list and returns how
+    /// many it had. `visit` is called with each, from the end inwards. Like
+    /// [`ShardStore::del`] it never fails for want of memory.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else; `visit` has not been
+    /// called then.
+    fn list_pop(
+        &mut self,
+        key: &[u8],
+        end: End,
+        count: usize,
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>),
+    ) -> Result<usize, WrongType>;
+
+    /// How many elements the list has and how long they are together,
+    /// without going through them. Zeros for a missing key.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else.
+    fn list_size(&mut self, key: &[u8], now_ms: u64) -> Result<ListSize, WrongType>;
+
+    /// Calls `visit` with up to `count` elements from number `from` on, in
+    /// order, until `visit` breaks.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongType`] if the key holds something else; `visit` has not been
+    /// called then.
+    fn list_range(
+        &mut self,
+        key: &[u8],
+        from: usize,
+        count: usize,
+        now_ms: u64,
+        visit: &mut dyn FnMut(Element<'_>) -> ControlFlow<()>,
+    ) -> Result<(), WrongType>;
+}
+
 /// The operations on sets. What [`CollectionStore`] says about hashes goes
 /// for sets as well.
 pub trait SetStore: CollectionStore {
@@ -228,7 +321,8 @@ pub trait SetStore: CollectionStore {
 }
 
 /// The operations on collections, next to those of [`ShardStore`]: what
-/// concerns all types, and hashes. Those on sets are in [`SetStore`].
+/// concerns all types, and hashes. Those on sets are in [`SetStore`], those
+/// on lists in [`ListStore`].
 ///
 /// The rules of the [crate documentation](crate) on time and expiry apply:
 /// a collection expires as a whole, with its key. A key without elements

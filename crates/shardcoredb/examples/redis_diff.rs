@@ -17,7 +17,7 @@
 //! `SET` with every option, `SETEX`, `PSETEX`, `MSET`, `MSETNX`, `DEL`,
 //! `EXISTS`, the `INCR`
 //! and `EXPIRE` families, `TTL`, `PTTL`, `PERSIST`, `DBSIZE`, the commands
-//! on hashes and sets and `TYPE`, valid and
+//! on hashes, sets and lists and `TYPE`, valid and
 //! invalid, over a few dozen keys, so that commands collide on the same keys all the
 //! time. Every fourth key has the hash tag `{t}`, so those keys are on one
 //! shard of ShardcoreDB. `MSETNX` is sent with those keys, with one key, or
@@ -52,15 +52,15 @@
 //! Every type of command is sent to every key, so commands meet keys of
 //! another type all the time. One key in four is mostly left to the
 //! commands of one of the types of collections: what is in those keys lives
-//! long enough to gain hundreds of fields or members and to lose them again.
+//! long enough to gain hundreds of elements and to lose them again.
 //!
 //! Neither server promises an order of fields or members. The replies to
 //! `HGETALL`, `HKEYS`, `HVALS` and `SMEMBERS` are compared as sorted lists,
 //! of pairs in the case of `HGETALL`; all other replies are compared as they
-//! are.
+//! are, those of the commands on lists too.
 //!
-//! An `HDEL` or `SREM` that removes the last element removes the key, and
-//! with it the deadline. The harness does not follow the elements, so after
+//! An `HDEL`, `SREM`, `LPOP` or `RPOP` that removes the last element removes
+//! the key, and with it the deadline. The harness does not follow the elements, so after
 //! one it accepts two kinds of replies to `TTL` and `PTTL`: within the
 //! bounds of the deadline on both servers, or the same reply without a time
 //! to live on both.
@@ -369,9 +369,11 @@ enum Kind {
     /// `PERSIST`.
     Persist,
     /// `INCR`, `DECR`, `INCRBY`, `DECRBY`, and `HSET`, `HSETNX`,
-    /// `HINCRBY` and `SADD`: change the key or create it, and keep its deadline.
+    /// `HINCRBY`, `SADD`, `LPUSH` and `RPUSH`: change the key or create it, and
+    /// keep its deadline.
     Incr,
-    /// `HDEL` and `SREM`: like `Incr`, but it may also remove the key.
+    /// `HDEL`, `SREM`, `LPOP` and `RPOP`: like `Incr`, but it may also remove
+    /// the key.
     Remove,
     /// `HKEYS`, `HVALS` and `SMEMBERS`, or `HGETALL` if `pairs`: a read whose reply is a
     /// list in no particular order.
@@ -458,9 +460,10 @@ struct Time {
 enum Type {
     Hash,
     Set,
+    List,
 }
 
-const TYPES: usize = 2;
+const TYPES: usize = 3;
 
 impl Generator {
     fn new(seed: u64, keys: usize, start_ms: i64, collections: bool) -> Self {
@@ -892,6 +895,80 @@ impl Generator {
         }
     }
 
+    /// The index of an element of a list: one that may be there, one that may
+    /// not, or one that is odd, which is no number with `odd`.
+    fn index(&mut self, odd: bool) -> Vec<u8> {
+        match self.rng.below(100) {
+            0..50 => self.rng.between(-12, 12).to_string().into_bytes(),
+            50..90 => self.rng.between(-700, 700).to_string().into_bytes(),
+            90..96 if odd => self
+                .rng
+                .pick(&["", "x", "1.0", "+1", "01", "-0", "9223372036854775808"])
+                .as_bytes()
+                .to_vec(),
+            _ => self
+                .rng
+                .pick(&["9223372036854775807", "-9223372036854775808", "0", "-1"])
+                .as_bytes()
+                .to_vec(),
+        }
+    }
+
+    /// A command on a list.
+    fn list_command(&mut self) -> Command {
+        let front = self.rng.one_in(2);
+        match self.rng.below(100) {
+            0..32 => {
+                let mut elements = self.fields(4);
+                if elements.len() <= 4 {
+                    elements
+                        .iter_mut()
+                        .for_each(|element| *element = self.value());
+                }
+                let name = if front { "LPUSH" } else { "RPUSH" };
+                self.on_elements(Type::List, name, elements, Kind::Incr)
+            }
+            32..58 => {
+                let name = if front { "LPOP" } else { "RPOP" };
+                let mut count = Vec::new();
+                match self.rng.below(20) {
+                    0..11 => {}
+                    11..16 => count.push(self.rng.between(0, 6).to_string().into_bytes()),
+                    16..18 => count.push(self.rng.between(0, 400).to_string().into_bytes()),
+                    _ => count.push(self.index(true)),
+                }
+                self.on_elements(Type::List, name, count, Kind::Remove)
+            }
+            58..76 => {
+                let range = vec![self.index(true), self.index(true)];
+                self.on_elements(Type::List, "LRANGE", range, Kind::Plain)
+            }
+            76..88 => {
+                let index = self.index(false);
+                self.on_elements(Type::List, "LINDEX", vec![index], Kind::Plain)
+            }
+            // Whether this is an error depends on the key, as with `INCR`.
+            88..90 => {
+                let index = self.index(true);
+                self.on_elements(Type::List, "LINDEX", vec![index], Kind::Incr)
+            }
+            90..97 => self.on_key(Type::List, "LLEN", Kind::Plain),
+            97..98 => self.on_key(Type::List, "TYPE", Kind::Plain),
+            _ => self.malformed_on(
+                Type::List,
+                &[
+                    ("LPUSH", &[0, 1]),
+                    ("RPUSH", &[0, 1]),
+                    ("LPOP", &[0, 3]),
+                    ("RPOP", &[0, 3]),
+                    ("LRANGE", &[0, 1, 2, 4]),
+                    ("LLEN", &[0, 2]),
+                    ("LINDEX", &[0, 1, 3]),
+                ],
+            ),
+        }
+    }
+
     /// One of `commands`, each with the numbers of arguments it does not
     /// take.
     fn malformed_on(&mut self, of: Type, commands: &[(&str, &[usize])]) -> Command {
@@ -912,8 +989,9 @@ impl Generator {
     fn next(&mut self) -> Command {
         if self.collections {
             match self.rng.below(100) {
-                0..30 => return self.hash_command(),
-                30..50 => return self.set_command(),
+                0..26 => return self.hash_command(),
+                26..42 => return self.set_command(),
+                42..60 => return self.list_command(),
                 _ => {}
             }
         }
@@ -1269,7 +1347,7 @@ impl Default for ByName {
 
 /// The commands the stream is made of, in the order the summary lists
 /// them.
-const COMMAND_NAMES: [&str; 41] = [
+const COMMAND_NAMES: [&str; 48] = [
     "GET",
     "MGET",
     "EXISTS",
@@ -1311,6 +1389,13 @@ const COMMAND_NAMES: [&str; 41] = [
     "SISMEMBER",
     "SCARD",
     "SMEMBERS",
+    "LPUSH",
+    "RPUSH",
+    "LPOP",
+    "RPOP",
+    "LRANGE",
+    "LLEN",
+    "LINDEX",
 ];
 
 /// Where `command` is counted in [`Stats::by_name`].
@@ -1524,7 +1609,7 @@ fn judge(
         && same
         && ReplyClass::of(redis) == ReplyClass::Negative
     {
-        // The key went with its last field; if it is there, a later command
+        // The key went with its last element; if it is there, a later command
         // has created it, without a deadline.
         keys[command.keys[0]].set_deadline(None);
         stats.exact += 1;
@@ -1658,7 +1743,10 @@ fn judge(
             let state = &mut keys[command.keys[0]];
             if expiring && !failed {
                 taint(state);
-            } else if ReplyClass::of(redis) == ReplyClass::Positive {
+            } else if matches!(
+                ReplyClass::of(redis),
+                ReplyClass::Positive | ReplyClass::Bulk | ReplyClass::Array
+            ) {
                 state.maybe_removed = true;
             }
         }
@@ -2385,6 +2473,10 @@ fn run(options: &Options) -> io::Result<bool> {
             last.push(generator.simple("HGETALL", vec![key], Kind::Unordered { pairs: true }));
             last.push(generator.simple("SCARD", vec![key], Kind::Plain));
             last.push(generator.simple("SMEMBERS", vec![key], Kind::Unordered { pairs: false }));
+            last.push(generator.simple("LLEN", vec![key], Kind::Plain));
+            let mut list = generator.simple("LRANGE", vec![key], Kind::Plain);
+            list.args.extend([b"0".to_vec(), b"-1".to_vec()]);
+            last.push(list);
         }
         last.push(generator.simple("PTTL", vec![key], Kind::Ttl { unit_ms: 1 }));
         last.push(generator.simple("TTL", vec![key], Kind::Ttl { unit_ms: 1000 }));
