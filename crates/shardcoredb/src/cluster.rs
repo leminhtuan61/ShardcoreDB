@@ -727,6 +727,9 @@ pub enum Error {
         path: PathBuf,
         /// What is missing, a sentence for each of those shards.
         missing: Vec<String>,
+        /// `node.meta` is of an earlier version of the server, whose first
+        /// start may have been ended before it had begun every log.
+        earlier: bool,
     },
     /// The data directory is that of a node that was removed from its
     /// cluster.
@@ -862,7 +865,11 @@ impl fmt::Display for Error {
                  under an id that was never used in the cluster, with a directory of its own",
                 path.display()
             ),
-            Self::ShardsLost { path, missing } => write!(
+            Self::ShardsLost {
+                path,
+                missing,
+                earlier,
+            } => write!(
                 f,
                 "the data directory {} has lost what it held of its shards: {}. No shard was \
                  opened. If the files were moved or mixed up, put them back as they were when \
@@ -871,9 +878,18 @@ impl fmt::Display for Error {
                  count on what it had acknowledged and voted for. Replace it: start a new node \
                  under an id the cluster never had with --cluster-state join, add and promote \
                  it with MEMBER ADD and MEMBER PROMOTE on the node that leads, and take this \
-                 one out with MEMBER REMOVE",
+                 one out with MEMBER REMOVE{}",
                 path.display(),
                 missing.join("; "),
+                match earlier {
+                    true =>
+                        ". There is one other case: node.meta was written by an earlier version \
+                         of the server, and if that server was ended during the very first start \
+                         of this node, before it said where it listens, it had not begun every \
+                         log yet. Such a node has answered nothing: empty the directory and give \
+                         the command of its first start again",
+                    false => "",
+                },
             ),
             Self::Removed {
                 node,

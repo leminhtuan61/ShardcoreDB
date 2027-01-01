@@ -2663,3 +2663,59 @@ fn a_member_stops_when_its_leader_has_another_entry_than_it_has_committed() {
     old.log_term += 1;
     assert!(!matches!(group.step(old), Err(StepError::Diverged(_))));
 }
+
+/// A member holds an entry that was never committed. The leader of a later
+/// term has another one there, and a snapshot that ends at it. Until the
+/// snapshot has reached the store, that still holds the entry of before,
+/// which is not compared with the one of the leader.
+#[test]
+fn an_entry_that_a_snapshot_is_about_to_replace_is_not_compared() {
+    let mut cluster = Cluster::new(3, 5);
+    let leader = cluster.elect();
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    cluster.propose(leader, b"first");
+    cluster.pump();
+    cluster.tick();
+    cluster.pump();
+    let group = cluster.group(follower);
+    let (term, last) = (group.term(), group.log().last_index());
+    assert_eq!(group.commit_index(), last);
+    let index = last + 1;
+    let append = |term: u64, before: (u64, u64), data: &[u8]| {
+        let mut entry = raft::eraftpb::Entry::default();
+        (entry.index, entry.term) = (index, term);
+        entry.data = data.to_vec();
+        let mut message = Message::default();
+        message.set_msg_type(MessageType::MsgAppend);
+        (message.from, message.to, message.term) = (leader, follower, term);
+        (message.index, message.log_term) = before;
+        message.commit = last;
+        message.entries = vec![entry];
+        message
+    };
+    let before = (last, group.log().term(last).unwrap());
+    group
+        .step(append(term, before, b"never committed"))
+        .unwrap();
+    cluster.process(follower);
+    let group = cluster.group(follower);
+    assert_eq!(group.log().last_index(), index);
+    assert_eq!(group.commit_index(), last);
+
+    let mut message = Message::default();
+    message.set_msg_type(MessageType::MsgSnapshot);
+    (message.from, message.to, message.term) = (leader, follower, term + 1);
+    let metadata = message.mut_snapshot().mut_metadata();
+    (metadata.index, metadata.term) = (index, term + 1);
+    metadata.mut_conf_state().voters = vec![1, 2, 3];
+    assert!(group.step_snapshot(message).unwrap());
+    assert_eq!(group.commit_index(), index);
+    let stored = group.log().entry(index).expect("the entry of before");
+    assert_eq!(stored.term, term);
+
+    let sent = append(term + 1, before, b"committed");
+    group.same_log(&sent).unwrap();
+    // The entry of before is another one than the snapshot ends at.
+    let said = group.same_log(&append(term + 2, before, b"committed"));
+    assert!(matches!(said, Err(StepError::Diverged(_))), "{said:?}");
+}

@@ -1347,11 +1347,13 @@ impl Group {
             // 0 for an entry that is not held any more.
             let ours = log.term(index).ok().filter(|term| *term != 0)?;
             // From the offset on the entries are on their way to the store,
-            // which may still hold those that they replace.
+            // which may still hold those that they replace. So may it below
+            // the offset if a snapshot is on its way: what it then holds at
+            // the end of the snapshot is of another term.
             let stored = || {
                 log.store
                     .entry(index)
-                    .filter(|_| index < log.unstable.offset)
+                    .filter(|entry| index < log.unstable.offset && entry.term == ours)
             };
             let other = |data: &[u8]| stored().is_some_and(|entry| entry.data != data);
             (ours != theirs || data.is_some_and(other)).then_some(Diverged {

@@ -2685,7 +2685,8 @@ mod lost_disk {
         );
         let said = cluster.logged(1);
         assert!(said.contains("and has another entry"), "{said}");
-        assert!(said.contains("Replace it"), "{said}");
+        assert!(said.contains("Keep this data directory"), "{said}");
+        assert!(!said.contains("Replace it"), "{said}");
         // The cluster has every write of its own, and none of the others.
         for (prefix, count) in [("a", 20), ("b", 10), ("c", 10), ("d", 10)] {
             cluster.check(prefix, count);

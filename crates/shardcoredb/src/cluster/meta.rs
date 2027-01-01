@@ -424,6 +424,7 @@ impl Settings {
                     return Err(Error::ShardsLost {
                         path: dir.clone(),
                         missing,
+                        earlier,
                     });
                 }
                 warnings.extend(stored.peers_warning(self));
@@ -2364,6 +2365,7 @@ mod tests {
         let error = settings.prepare(2, client(6379)).unwrap_err().to_string();
         assert!(error.contains(&both.join("; ")), "{error}");
         assert!(error.contains("--cluster-state join"), "{error}");
+        assert!(!error.contains("very first start"), "{error}");
         // Nothing was written by all of that.
         assert!(!dir.0.join("shard-0").exists());
 
@@ -2440,6 +2442,10 @@ mod tests {
                 ["shard-0", "shard-1"].map(|name| format!("the directory {name} is not there"));
             let earlier = !text.starts_with(&format!("{META_MAGIC} {META_VERSION}\n"));
             assert_eq!(missing(&settings), if earlier { &none[..] } else { &[] });
+            if earlier {
+                let said = settings.prepare(2, client(6379)).unwrap_err().to_string();
+                assert!(said.contains("the very first start of this node"), "{said}");
+            }
 
             // One shard has run, so both have: the other one is missed.
             begin();

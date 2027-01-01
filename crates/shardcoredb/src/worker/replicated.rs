@@ -519,6 +519,15 @@ const REMOVED_SAY_TICKS: usize = 500;
 /// every this many ticks.
 const FOUNDING_SAY_TICKS: u32 = 100;
 
+/// What is to be done with a node that has committed another log than its
+/// leader. Which of the two lost something is not known here, and the one
+/// that stops may be the one that did not.
+const KEEP: &str = "Keep this data directory, and do not start the node again on it for now. One of \
+     the two nodes has lost a part of its log, and it may be the other one: this directory can \
+     hold the only copy of writes that were answered. Find out which of them it was before you \
+     replace either; docs/replication.md says how, under 'Two nodes that have committed \
+     different logs'";
+
 /// What to do with a node that cannot come back under its id.
 const REPLACE: &str = "Do not start the node again on this directory. Replace it: start a new \
      node under an id the cluster never had with --cluster-state join, add and promote it with \
@@ -1078,9 +1087,8 @@ fn member_failed(shard: usize, stop: Stop) -> io::Error {
              disk lost what was written and not synced. Such a node cannot rejoin its cluster \
              under its id, because the others count on what it had acknowledged. {REPLACE}"
         ),
-        false if matches!(stop, Stop::Log(Fatal::Unfit { .. } | Fatal::Diverged(_))) => {
-            format!(". {REPLACE}")
-        }
+        false if matches!(stop, Stop::Log(Fatal::Diverged(_))) => format!(". {KEEP}"),
+        false if matches!(stop, Stop::Log(Fatal::Unfit { .. })) => format!(". {REPLACE}"),
         false => String::new(),
     };
     io::Error::other(format!(

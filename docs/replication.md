@@ -326,9 +326,10 @@ starts. Give every node the same, or the weakest setting is what the cluster has
   run and another has no log, or if no shard has a log file, the start is refused. Only if
   none of the files has a record, as after a first start that ended early, are the missing
   ones made. An older file that is lost by then is found when the shard is opened; that the
-  newest files are gone cannot be told at this one start. A node whose very first start ended
-  between `node.meta` and the first log file, some hundredths of a second, is refused as well:
-  it has promised nothing, and is begun again on an empty directory.
+  newest files are gone cannot be told at this one start. A node whose very first start was
+  ended between `node.meta` and the last log file it began, some hundredths of a second, can be
+  refused as well, and the message names that case: it has answered nothing, and is begun again
+  on an empty directory with the command of its first start.
 
   **Give every node the same `--peers` at the first start of a cluster**, address for
   address: the members of the shards begin as that list, and are passed on whole from
@@ -1303,11 +1304,11 @@ waits.
     beyond the end of the leader's log:
 
     ```text
-    shardcoredb: event loop failed: shard 0 cannot go on: member 3 leads term 5 and has another entry 41 (of term 5) than this member (of term 2), which has committed its log up to entry 60: the two have not been members of one group all the time. The server stops. Do not start the node again on this directory. Replace it: ...
+    shardcoredb: event loop failed: shard 0 cannot go on: member 3 leads term 5 and has another entry 41 (of term 5) than this member (of term 2), which has committed its log up to entry 60: the two have not been members of one group all the time. The server stops. Keep this data directory, and do not start the node again on it for now. One of the two nodes has lost a part of its log, and it may be the other one: ...
     ```
 
-    A node gets there if it led a shard alone with a log that had lost its end. What it
-    answered then is in its data directory and not in the cluster.
+    The node that stops is not always the one that lost something: see
+    [Two nodes that have committed different logs](#two-nodes-that-have-committed-different-logs).
   - **Never put a data directory back from a copy.** The check above needs a leader that
     remembers how far this node's log went. After a change of leader no node remembers,
     and an older copy of a directory is taken for the directory itself: the node rejoins
@@ -1445,6 +1446,38 @@ Where the loss is not noticed, the node goes on as one that has lost entries it 
 acknowledged and votes it gave. What then stops it is what it is told by its leader
 ([above](#what-does-not-change)), and that can be too late for a write that only it and a node
 that is down had.
+
+### Two nodes that have committed different logs
+
+A node stops when its leader has another entry than it has committed itself. One of the two has
+lost the end of its log before, unnoticed, and a majority was then made without what it had
+held. There are two ways to get there:
+
+- **The node that stops had lost it.** It led with its shorter log, alone or with a node that
+  had the entries no more than it did, and then met the others.
+- **The leader had lost it**, and was elected with the vote of a node that lagged behind. The
+  node that stops is the healthy one, and its directory can hold the only copy of writes that
+  were answered.
+
+Nothing in the two logs says which it was. Until it is known:
+
+1. Keep the data directories of all nodes of the cluster, and take a copy of that of the node
+   that stopped. Do not start that node again, and do not remove it yet.
+2. Keep clients from writing if the writes matter more than the service: every further one is
+   added to a log that may be the wrong one.
+3. Look for what can shorten a log, on both machines and before the term that the message
+   names for the leader: a loss of power or a crash of the machine with `--wal-sync never`, a
+   disk or a file system that reported errors or was repaired, and files that were removed or
+   put back from a copy.
+4. Read from the leader what clients know to have been answered before the node stopped. If
+   something is missing that no one has overwritten or deleted, and that did not expire, the
+   leader's log lacks it.
+
+If the node that stopped had lost a part, [replace it](#replacing-a-node). Writes that it
+answered while it led without the others are in its directory and not in the cluster, so keep
+that until nobody misses them. If the leader had, do not remove the node that stopped: stop the
+servers, and keep every directory as it is. No command of the server reads the writes out of a
+directory on its own, or puts two logs together.
 
 ### The data directory has to outlive the process
 
