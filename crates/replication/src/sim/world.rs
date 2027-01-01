@@ -378,6 +378,11 @@ impl<N: Node> World<N> {
         self.slots.len()
     }
 
+    /// What every node is set up with.
+    pub fn node_config(&self) -> &N::Config {
+        &self.config.node
+    }
+
     /// Number of nodes the group began with: the nodes before those in
     /// reserve.
     pub fn founders(&self) -> usize {

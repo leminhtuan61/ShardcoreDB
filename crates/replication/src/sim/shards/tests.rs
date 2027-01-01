@@ -29,7 +29,7 @@ use std::rc::Rc;
 
 use super::*;
 use crate::commit::ClientError;
-use crate::group::Message;
+use crate::group::{LOST_AFTER_ELECTIONS, Message};
 use crate::peer::{Frame, FrameKind, HELLO_LEN, Hello, encode_frame};
 use crate::sim::check::{Kind, Violation};
 use crate::sim::disk::{Disk, DiskConfig, DiskOp};
@@ -50,6 +50,20 @@ const SECOND: Micros = 1_000_000;
 const SPAN: Micros = 30 * SECOND;
 
 type Settings = Config<ShardNodeConfig>;
+
+/// How long a group has to come to rest when the faults of a run have
+/// ended, for [`World::quiesce`], which starts the nodes again in the
+/// middle. Connections say what was lost with them. Packets do not, and
+/// then it can take as long as a leader waits before it takes the entries
+/// under way to a follower for lost.
+fn rest_of(node: &ShardNodeConfig) -> Micros {
+    let ticks = LOST_AFTER_ELECTIONS * node.election_ticks.max(node.shard_election_ticks) as u64;
+    let lost = match node.transport {
+        Transport::Stream => 0,
+        Transport::Datagram => ticks * node.tick_ms * 1000,
+    };
+    2 * (10 * SECOND + lost)
+}
 
 fn node(fault: Fault) -> ShardNodeConfig {
     ShardNodeConfig {
@@ -499,7 +513,7 @@ fn finish(world: &mut World<ShardNode>) -> Result<Tally, Violation> {
     // The counters of a node end with it; these are of the nodes that
     // lived through the faults.
     let before = counters(world);
-    world.settle(20 * SECOND)?;
+    world.settle(rest_of(world.node_config()))?;
     conclude(world, before, down_at)
 }
 

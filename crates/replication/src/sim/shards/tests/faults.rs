@@ -483,7 +483,7 @@ pub(super) fn run_refusing(
     let result = (|| {
         let down_at = faults(&mut world)?;
         let before = counters(&world);
-        world.quiesce(20 * SECOND)?;
+        world.quiesce(rest_of(&config))?;
         let refused: Vec<NodeId> = (0..nodes).filter(|&node| !world.is_up(node)).collect();
         for &node in &refused {
             if refusal(node, nodes, &config, world.disk(node)).is_none() {

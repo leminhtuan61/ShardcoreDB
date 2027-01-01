@@ -256,7 +256,7 @@ use crate::wal::{HardState, RecordWriter, SnapshotMark};
 /// How long a follower to which enough is under way may acknowledge nothing
 /// before that is taken for lost, in election timeouts. See *What is under
 /// way* in the [module](self) documentation.
-const LOST_AFTER_ELECTIONS: u64 = 10;
+pub(crate) const LOST_AFTER_ELECTIONS: u64 = 10;
 
 /// The default of [`GroupConfig::max_under_way_bytes`].
 pub const MAX_UNDER_WAY_BYTES: u64 = 6 << 20;
