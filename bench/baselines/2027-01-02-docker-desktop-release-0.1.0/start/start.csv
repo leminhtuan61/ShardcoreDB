@@ -1,0 +1,16 @@
+what,cache,run,ready_s,snapshots_loaded_s,loads_done,applied
+full-log,cold,1,1.700,,0,12868
+full-log,warm,1,0.200,,0,12868
+full-log,cold,2,1.580,,0,12868
+full-log,warm,2,0.200,,0,12868
+full-log,cold,3,0.180,,0,12868
+full-log,warm,3,0.220,,0,12868
+full-log,cold,4,0.180,,0,12868
+full-log,warm,4,0.250,,0,12868
+full-log,cold,5,0.250,,0,12868
+full-log,warm,5,0.250,,0,12868
+snapshot,warm,1,1.310,1.310,2,36710
+snapshot,warm,2,0.960,0.980,2,41260
+snapshot,warm,3,0.870,0.880,2,40309
+snapshot,warm,4,1.360,1.360,2,40337
+snapshot,warm,5,1.600,1.570,2,38147
