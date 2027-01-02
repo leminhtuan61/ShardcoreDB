@@ -216,7 +216,7 @@ each load. The shares compare the seconds of the snapshot with the 30 s before i
 | RSS change | +0.4% | +0.3% | +0.2% |
 
 - **Throughput drop under 10% while the snapshot runs: missed**, with 10.2% in `mixed` and 11.9%
-  in `set`. On 2026-12-28 it was met with 8.8%.
+  in `set`. On 2026-12-28 the drop was 8.8%.
 - **The slow machine does not explain it.** The three runs that were not slow lost 14.9%
   (`mixed`), 15.5% and 9.6% (`set`); the three slow ones lost 10.2% and 7.6% (`mixed`) and 11.9%
   (`set`).

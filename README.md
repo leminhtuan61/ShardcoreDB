@@ -440,8 +440,8 @@ most of those cells are limited by the load generator. All cells are in
 ### Where ShardcoreDB loses
 
 The p99 of `get`, `set` and `mixed` on 4 cores is from 2027-01-02
-(version 0.1.0), everything else from the runs of 2026-12-30 (`main` at `77b89fe`). Commands on several
-keys were not atomic across shards then. **With the default of 0.1.0 they
+(version 0.1.0), everything else from the runs of 2026-12-30 (`main` at
+`77b89fe`). Commands on several keys were not atomic across shards then. **With the default of 0.1.0 they
 are slower than in those runs** ([above](#what-atomic-commands-across-shards-cost-2027-01-02)),
 and the comparison of `MGET` and `MSET` with Valkey was not repeated. The
 base build is `main` at `83d3e5b`, before the four performance changes
@@ -502,13 +502,13 @@ and
 the raw data is in
 [`bench/baselines/2026-12-24-docker-desktop-snapshot/`](bench/baselines/2026-12-24-docker-desktop-snapshot/).
 
-| | target | `shardcoredb` | `shardcoredb` 0.1.0, 2027-01-02 | `valkey` (`BGSAVE`) |
+| | target | `shardcoredb`, 2026-12-24 and 2026-12-28 | `shardcoredb` 0.1.0, 2027-01-02 | `valkey` (`BGSAVE`), 2026-12-28 |
 |---|---|---:|---:|---:|
 | lookup of a key that is there, ns (Linux VM / macOS) | under 100 | 320 / 217, **missed** | not measured | not measured |
 | memory per key, bytes (engine accounting / RSS in the VM) | at most 80 | 75.0 / 77.2, met | not measured | not measured |
 | snapshot duration, s | | 27.4 | 25.9 | 8.7 |
 | snapshot size, MB | | 650 | 650 | 390 |
-| throughput during the snapshot, against the 30 s before | drop under 10% | −8.8% (worst second −25%), met | −10.2% (worst second −30%), **missed** | −49% (worst second −61%) |
+| throughput during the snapshot, against the 30 s before | drop under 10% | −8.8% (worst second −25%) | −10.2% (worst second −30%), **missed** | −49% (worst second −61%) |
 | requests lost over the whole snapshot | | 775,000, **more than Valkey** | 534,000 [388,000..1,295,000] | 675,000 |
 | highest per-second p99 during the snapshot, ms | | 2.7 | 8.1 | 15 |
 | memory during the snapshot, against the 30 s before | increase under 5% | +0.2%, met | +0.4%, met | +36% (copy-on-write) |
