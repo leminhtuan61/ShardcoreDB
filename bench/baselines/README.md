@@ -10,6 +10,15 @@ Runs recorded before the project was renamed to ShardcoreDB name the server `ove
 their recorded files (target names, image names, directory names); the READMEs call it
 `shardcoredb`.
 
+## 2027-01-02-docker-desktop-release
+
+The figures of version 0.1.0 (`main` at `558477c`), taken with `bench/release.py`: the throughput
+of the last commit before commands on several keys were atomic across shards, of 0.1.0 and of
+0.1.0 with `--multi-key split`; ShardcoreDB against Valkey 9.2.2 at pipeline 1 on 1, 2 and 4
+cores; memory per key, with Dragonfly; latency with a hot key; and a snapshot under load: the
+source of [`docs/benchmarks.md`](../../docs/benchmarks.md#version-010-2027-01-02). Its README
+names the cells that ran on a slower machine.
+
 ## 2027-01-01-docker-desktop-spare-batches
 
 Why the bound on a thread's spare batches costs a plain server throughput with 4096-byte

@@ -1,0 +1,24 @@
+host:
+  kernel=6.4.16-linuxkit arch=aarch64 cpu=Apple
+  cpus_online=0-7 isolated=none
+  loadavg=0.93 2.62 3.61 2/678 20
+  swap_total_kb=1048572 swap_used_kb=465140 swap_pages_in_sample=0 (2 s)
+    (465140 kB in swap from earlier, nothing paged during the sample: no warning)
+  mem_total_kb=8039948 mem_available_kb=7251340 thp=always [madvise] never
+  governor=unknown turbo_disabled=unknown boost=unknown
+    (no cpufreq in sysfs: a virtual machine, or the firmware controls frequency)
+  smt_active=0 smt_control=notimplemented
+  server_cpus=0-1 (2 logical CPUs on 2 physical cores)
+  client_cpus=2-7 (6 logical CPUs on 6 physical cores)
+  numa: no node information (a single node, or not exposed)
+  container (other work, exited): not part of this harness, not touched
+  container (other work, exited): not part of this harness, not touched
+  container (other work, exited): not part of this harness, not touched
+  container (other work, paused): not part of this harness, not touched
+  container (other work, exited): not part of this harness, not touched
+  container (other work, paused): not part of this harness, not touched
+  container (other work, exited): not part of this harness, not touched
+  container (other work, exited): not part of this harness, not touched
+  container (other work, exited): not part of this harness, not touched
+  container (other work, exited): not part of this harness, not touched
+warnings: 0

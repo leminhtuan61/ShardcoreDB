@@ -44,7 +44,9 @@ of the code on `main`, then those of a [replicated cluster](#replication).
     the window described below, as before: the owner takes the copies back before it
     accepts a multi-key write, which closes the window for those writes only.
   - They are slower than with `--multi-key split`: a third message per thread, and keys
-    held in between ([what it costs](architecture.md#atomic-across-shards)).
+    held in between. `MSET` of 16 keys reaches 0.80 of the throughput of `split` on 2 cores and
+    0.88 on 4, `MGET` of 16 keys 0.81 and 0.86
+    ([measured](benchmarks.md#what-atomic-commands-across-shards-cost)).
   - **Commands that write the same few keys run one at a time**, however many clients send
     them, and each takes two trips between threads during which the others wait. On 4
     threads 64 clients that all `MSET` the same 8 keys got 1,500 to 1,600 commands per

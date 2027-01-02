@@ -11,10 +11,11 @@ make baseline
 Published results, with the raw CSV behind every number, are in
 [`bench/baselines/`](../bench/baselines/).
 
-Fifteen sets of results are published. All come from one laptop, not from real Linux hardware:
+Sixteen sets of results are published. All come from one laptop, not from real Linux hardware:
 
 | Results | Section |
 |---|---|
+| Version 0.1.0: what atomic commands across shards cost, throughput without pipelining against Valkey on 1, 2 and 4 cores, and memory per key | [Version 0.1.0, 2027-01-02](#version-010-2027-01-02) |
 | Throughput and latency against Valkey on 1, 2 and 4 server cores | [Local results, 2026-12-23](#local-results-2026-12-23) |
 | Storage microbenchmarks at 10,000,000 keys, and the cost of a snapshot under load against Valkey's `BGSAVE` | [Storage microbenchmarks and snapshot cost, 2026-12-24](#storage-microbenchmarks-and-snapshot-cost-2026-12-24) |
 | Skewed and hot keys, 1 to 4 KB values, multi-key commands, up to 10,000 connections, mass expiry, restart from a snapshot, the snapshot under load after its fix, and the cells missing from 2026-12-23 | [Other workloads, 2026-12-28](#other-workloads-2026-12-28) |
@@ -37,6 +38,7 @@ compares builds, its "before" and "after" are these:
 
 | Section | Measured | ShardcoreDB at |
 |---|---|---|
+| Version 0.1.0 | 2027-01-02 | `558477c`; before: `e782384` |
 | Local results | 2026-12-23 | `6a1ebfd` |
 | Storage microbenchmarks; the cost of a snapshot under load | 2026-12-24, one run on 2026-12-27 | `3b92edf` |
 | Other workloads | 2026-12-28 | `1c7d3ee` for skew, values, multi-key commands and connections; `b3ee5f0` for the rest |
@@ -59,6 +61,127 @@ compares builds, its "before" and "after" are these:
 Earlier throughput runs (2026-12-20 to 2026-12-22, on 2 cores, with an older harness and an
 older build of the server) are replaced by the results below. Their files stay in
 [`bench/baselines/`](../bench/baselines/README.md).
+
+## Version 0.1.0, 2027-01-02
+
+**What this is:** the measurement of the release, taken with one command
+([`bench/release.py`](../bench/README.md#the-measurement-of-a-release)) on `main` at
+`558477c`: what 0.1.0 costs against the last commit before commands on several keys became
+atomic across shards (`e782384`), ShardcoreDB against Valkey 9.2.2 without pipelining, and
+the memory per key next to Valkey and Dragonfly v2.2.1. **These are laptop VM figures**, from
+the same laptop and VM as every other section; nothing here says anything about more than 4
+cores or about real Linux hardware. A Valkey cluster was not part of the comparison. The raw
+files, the conditions and the paging of the Mac are in
+[`bench/baselines/2027-01-02-docker-desktop-release/`](../bench/baselines/2027-01-02-docker-desktop-release/README.md).
+
+| | |
+|---|---|
+| Server | 1 core (vCPU `0`), 2 cores (`0-1`) and 4 cores (`0-3`); ShardcoreDB with one thread per core, default build; Valkey as one process with `io-threads` 1, 2 and 3; persistence off |
+| Load generator | memtier 2.6.2 on the other vCPUs, 6 threads × 25 connections = 150, loopback |
+| Keys | 1,000,000 of 16 bytes with values of 32 bytes and a TTL; `mget16` and `mset16` are `MGET` and `MSET` of 16 random keys, so nearly every command has keys on every shard |
+| Runs | before and after: 4 per build, 20 s per test; against Valkey: 3 per server, 30 s per test; the order of the servers changes from run to run, and each run is a fresh server with its own load |
+| Machine | 2027-01-02, 04:48 to 06:31, with no other container running and the preflight without warnings. The Mac was not idle (load average 3.5 to 12.5), and its swap was nearly full but hardly used during the cells |
+
+Medians with the lowest and the highest run in brackets. **†** marks a side with a run in
+which memtier used 70% or more of its vCPUs: a lower bound. A difference is reported only if
+the runs do not overlap and it is larger than the spread of the runs; "overlap" does not
+mean that two figures are equal.
+
+### What atomic commands across shards cost
+
+Operations per second. "Before" is `e782384`, where these commands were split by shard;
+`atomic` is the default of 0.1.0, and `split` is 0.1.0 with `--multi-key split`:
+
+| cores | pipeline | test | runs | before | `atomic` | `split` | `atomic` / before | `split` / before | `atomic` / `split` |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 1 | get | 4 | 348,766 [344,583..350,353] † | 336,299 [332,590..348,802] † | 344,325 [341,124..349,344] † | 0.96 overlap | 0.99 overlap | 0.98 overlap |
+| 2 | 1 | set | 4 | 341,682 [332,168..344,671] † | 345,413 [334,299..345,948] † | 345,084 [342,220..345,629] † | 1.01 overlap | 1.01 overlap | 1.00 overlap |
+| 2 | 1 | mixed | 4 | 348,081 [340,932..352,062] † | 345,072 [336,056..347,711] † | 349,722 [330,990..350,581] † | 0.99 overlap | 1.00 overlap | 0.99 overlap |
+| 2 | 1 | mget16 | 4 | 147,796 [141,790..149,218] | 124,130 [120,964..125,556] | 152,921 [143,017..154,856] | **0.84 slower** | 1.03 overlap | **0.81 slower** |
+| 2 | 1 | mset16 | 4 | 135,667 [132,118..136,038] | 97,520 [96,228..100,649] | 122,040 [120,078..123,795] | **0.72 slower** | **0.90 slower** | **0.80 slower** |
+| 4 | 1 | get | 4 | 350,688 [339,792..356,528] † | 341,891 [335,800..348,940] † | 350,912 [340,964..366,510] † | 0.97 overlap | 1.00 overlap | 0.97 overlap |
+| 4 | 1 | set | 4 | 344,388 [339,464..354,349] † | 345,064 [338,681..350,571] † | 346,978 [345,573..350,889] † | 1.00 overlap | 1.01 overlap | 0.99 overlap |
+| 4 | 1 | mixed | 4 | 344,245 [333,250..348,178] † | 345,810 [343,467..350,699] † | 353,837 [340,484..360,521] † | 1.00 overlap | 1.03 overlap | 0.98 overlap |
+| 4 | 1 | mget16 | 4 | 175,228 [173,137..181,111] † | 168,032 [163,268..171,436] † | 195,067 [178,225..198,893] † | 0.96 overlap | 1.11 overlap | **0.86 slower** |
+| 4 | 1 | mset16 | 4 | 179,183 [178,126..182,157] † | 157,619 [154,330..158,663] † | 179,891 [175,468..183,970] † | **0.88 slower** | 1.00 overlap | **0.88 slower** |
+| 2 | 16 | get | 4 | 2,590,325 [2,545,489..2,629,638] | 2,540,859 [2,481,563..2,591,559] | 2,575,264 [2,547,632..2,586,773] | 0.98 overlap | 0.99 overlap | 0.99 overlap |
+| 2 | 16 | set | 4 | 2,362,449 [2,348,411..2,419,237] | 2,357,668 [2,300,159..2,376,426] | 2,293,019 [2,268,958..2,304,797] | 1.00 overlap | 0.97 overlap | 1.03 overlap |
+
+- **The default is slower in `MSET` and `MGET` of 16 keys on several shards.** `MSET` reaches
+  0.72 of the throughput before at 2 cores and 0.88 at 4, `MGET` 0.84 at 2 cores. At 4 cores
+  `MGET` is at 0.96, less than the spread of the runs.
+- **Against `split` of the same build `atomic` is slower in all four cells**: `MSET` 0.80 at 2
+  cores and 0.88 at 4, `MGET` 0.81 and 0.86. The p99 of `MSET` at 2 cores is 2.62 ms
+  [2.40..2.72] with `atomic`, 2.29 [2.24..2.38] with `split` and 2.00 [1.98..2.11] before. What
+  the difference pays for is under
+  [Atomic across shards](architecture.md#atomic-across-shards).
+- **`MSET` at 2 cores is slower with `split` too, at 0.90 of the throughput before. This is not
+  explained**: `split` carries these commands out as before. At 4 cores it is at 1.00.
+- Commands on one key show no difference beyond the spread. At pipeline 1 every one of these
+  cells is client-bound, so a smaller cost of the server could be hidden. At pipeline 16, where
+  none is, `get` and `set` are at 0.97 to 1.00. The `mget16` and `mset16` cells at 4 cores are
+  client-bound as well, those at 2 cores are not.
+- **Not measured**: commands on several keys at pipeline 16 or on 1 core, where there is one
+  shard; `DEL`, `EXISTS`, `MSETNX` and transactions; many clients on the same few keys; the
+  time a shard needs for the largest share of a transaction; hashes, lists, sets and sorted
+  sets.
+- **The comparison of `MGET` and `MSET` with Valkey was not repeated.** The tables of
+  [2026-12-28](#multi-key-commands-one-operation-per-shard-2026-12-28) and
+  [2026-12-30](#the-four-performance-changes-together-2026-12-30) are of builds without atomic
+  commands across shards.
+
+### Against Valkey, pipeline 1
+
+| cores | test | `shardcoredb` | `valkey` | `shardcoredb` / `valkey` | ranked | p99 ms `shardcoredb` | p99 ms `valkey` |
+|---:|---|---:|---:|---:|---|---:|---:|
+| 1 | get | 197,741 [181,948..199,482] | 130,564 [130,551..134,550] | 1.51 | `shardcoredb` | 1.45 [1.38..1.58] | 2.22 [2.14..2.22] |
+| 1 | set | 194,147 [187,792..196,324] | 123,132 [119,749..123,435] | 1.58 | `shardcoredb` | 1.48 [1.38..1.50] | 2.35 [2.33..2.43] |
+| 1 | mixed | 194,482 [189,892..195,302] | 136,221 [130,984..136,454] | 1.43 | `shardcoredb` | 1.45 [1.45..1.47] | 2.13 [2.10..2.21] |
+| 2 | get | 344,474 [343,556..347,811] † | 154,134 [153,580..154,823] | 2.23 | `shardcoredb` (one †) | 0.97 [0.91..0.97] | 1.33 [1.26..1.33] |
+| 2 | set | 346,872 [342,547..347,000] † | 148,402 [148,102..149,664] | 2.34 | `shardcoredb` (one †) | 0.97 [0.95..0.97] | 1.34 [1.33..1.42] |
+| 2 | mixed | 346,540 [341,999..352,773] † | 155,178 [152,635..157,419] | 2.23 | `shardcoredb` (one †) | 0.92 [0.91..0.94] | 1.27 [1.27..1.53] |
+| 4 | get | 349,217 [348,920..351,765] † | 271,737 [269,353..275,357] † | 1.29 | `shardcoredb` (both †) | 1.72 [1.66..1.77] | 1.06 [1.06..1.19] |
+| 4 | set | 346,572 [342,222..356,464] † | 268,424 [257,708..269,371] † | 1.29 | `shardcoredb` (both †) | 1.77 [1.74..1.87] | 1.33 [1.14..1.81] |
+| 4 | mixed | 352,110 [348,405..358,232] † | 271,390 [265,602..277,170] † | 1.30 | `shardcoredb` (both †) | 1.66 [1.62..1.67] | 1.08 [0.95..1.25] |
+
+- **On 4 cores Valkey has the lower p99**: 1.06 and 1.08 ms against 1.72 and 1.66 ms in `get`
+  and `mixed`, each server at its own peak, without overlap. In `set` it is 1.33 against 1.77
+  ms, and the runs overlap. In `get` and `mixed` the distance is larger than on
+  [2026-12-30](#latency); whether that is the server or the day was not looked into. At 1 and 2
+  cores ShardcoreDB has the lower p99.
+- **ShardcoreDB is ahead in throughput in every cell**: 1.43 to 1.58 times on 1 core, where
+  neither server is limited by memtier; 2.23 to 2.34 times on 2 cores, where ShardcoreDB is, so
+  the ratio may be larger; 1.29 to 1.30 times on 4 cores, where both are, so that these are
+  ratios of two lower bounds.
+- The ratios are close to those of 2026-12-30: 1.47 to 1.60, 2.26 to 2.30 and 1.32 to 1.33.
+- Pipeline 16 was not measured against Valkey again.
+
+### Memory per key
+
+1,000,000 keys, 2 cores, loaded over 100 connections at pipeline 1; RSS after the load minus
+RSS when empty, medians of 3 runs, which differ by 0.6% at most:
+
+| value size | `shardcoredb` B/key | `valkey` B/key | `dragonfly` B/key | `shardcoredb` efficiency | `valkey` efficiency | `dragonfly` efficiency |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 B | 62.5 | 92.1 | 100.0 | 38.4% | 26.1% | 24.0% |
+| 32 B | 86.9 | 124.0 | 132.0 | 55.2% | 38.7% | 36.4% |
+| 128 B | 182.8 | 253.0 | 228.4 | 78.8% | 56.9% | 63.0% |
+| 1024 B | 1,081.0 | 1,375.9 | 1,125.9 | 96.2% | 75.6% | 92.4% |
+| mixed, 20–430 B | 167.6 | 210.5 | 217.2 | 76.7% | 61.0% | 59.2% |
+
+- With values of 1024 bytes Dragonfly needs only 4% more than ShardcoreDB.
+- Every figure is within 0.6% of the earlier ones ([Memory](#memory)).
+- In the throughput runs the memory per key of ShardcoreDB grew with the threads, as before:
+  82 bytes on 1 core, 87 on 2 and 96 on 4, against 124 to 125 for Valkey.
+
+<!-- Latency with a hot key and the snapshot under load: after their second round. -->
+
+### Reproducing these results
+
+```sh
+git checkout 558477c
+python3 bench/release.py
+```
 
 ## Local results, 2026-12-23
 
@@ -817,6 +940,12 @@ log does (169 against 109 bytes of overhead), and Valkey more still: its allocat
 
 ### Multi-key commands across shards
 
+> **The default is slower today.** These builds split a command on several keys by shard. In
+> version 0.1.0 such a command is atomic across shards, and on 2 and 4 cores `MSET` of 16 keys
+> reaches 0.80 and 0.88 of the throughput of `--multi-key split`, `MGET` of 16 keys 0.81 and
+> 0.86 ([measured on 2027-01-02](#what-atomic-commands-across-shards-cost)). The comparison
+> with Valkey below, which was ahead in `mget16` on both core counts, was not repeated.
+
 ShardcoreDB splits `MGET`, `EXISTS` and `DEL` by key: the thread that received the command
 sends each other shard its part and gathers the replies. **It does not implement `MSET`,
 so `MSET` was not measured.** These figures are from before the change that sends one
@@ -1120,6 +1249,12 @@ How the new tests work: [Other workloads](../bench/README.md#other-workloads) in
 harness's README.
 
 ## Multi-key commands: one operation per shard, 2026-12-28
+
+> **The default is slower today.** These builds split a command on several keys by shard. In
+> version 0.1.0 such a command is atomic across shards, and on 2 and 4 cores `MSET` of 16 keys
+> reaches 0.80 and 0.88 of the throughput of `--multi-key split`, `MGET` of 16 keys 0.81 and
+> 0.86 ([measured on 2027-01-02](#what-atomic-commands-across-shards-cost)). The comparison
+> with Valkey below, which was ahead in `mget16` on both core counts and in `mset16` on 2 cores, was not repeated.
 
 **What this is:** `MGET`, `EXISTS`, `DEL` and `MSET` before and after the change that sends
 each other shard **one operation carrying all of its keys** instead of one operation per key
@@ -2005,6 +2140,12 @@ python3 bench/baselines/2026-12-30-docker-desktop-cluster/tables.py
 ```
 
 ## The four performance changes together, 2026-12-30
+
+> **`mget16` and `mset16` are slower by default today.** These builds split a command on several keys by shard. In
+> version 0.1.0 such a command is atomic across shards, and on 2 and 4 cores `MSET` of 16 keys
+> reaches 0.80 and 0.88 of the throughput of `--multi-key split`, `MGET` of 16 keys 0.81 and
+> 0.86 ([measured on 2027-01-02](#what-atomic-commands-across-shards-cost)). The comparison
+> with Valkey below, which was ahead in `mget16` in three of six cells, was not repeated.
 
 **What this is:** one set of figures for `main` after four performance changes, measured
 in one day on one machine: multi-key commands as

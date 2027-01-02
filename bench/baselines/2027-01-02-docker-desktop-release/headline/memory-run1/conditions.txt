@@ -1,0 +1,15 @@
+commit: 558477cab8f3f812da07cc431d4bb8d7b2c410d2
+start: 2027-01-02 06:25:09
+end: 2027-01-02 06:27:13
+load average of the host (1 min): at the start 8.24, lowest 6.19, highest 8.37, 4 samples
+power: AC
+lid: open
+sleep or wake during the cell: none
+free on the disk of the docker host at the start: 22.8 GB
+most servers of the harness at one time: 1
+database servers on the host itself: mongod
+containers of other work, running: 0 at most
+containers of other work, paused: 2 at most
+binary of docker.dragonflydb.io/dragonflydb/dragonfly:v2.2.1 (sha256): 16a7c224463d083e618bb083e2d4fc15fab6b2566ee8a0f526c5aa1b0679bced
+binary of scbench-shardcoredb:local (sha256): 292a65cedd5b1800afe8a99b02679043866551c1d8eadd02bb65da4d9c65df91
+binary of valkey/valkey:9.2.2 (sha256): 3ff5103e04a53e6b5d01345fc7d0b35e8a2354dfc0d2783a2084ff906f3b233a
