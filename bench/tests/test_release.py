@@ -205,6 +205,26 @@ class Run(unittest.TestCase):
         self.assertEqual((missing, self.count("bad"), self.count("good")), (0, 3, 1))
         self.assertTrue((self.tmp / "results/x/publish/one/good/conditions.txt").exists())
 
+    def test_a_failed_attempt_leaves_no_binary_to_compare_with(self):
+        run = release.Release(argparse.Namespace(dry_run=False, id="x", parts=None, max_hours=1, lock_wait=0, wait=0))
+        run.root.mkdir(parents=True)
+        self.assertEqual(run.check_binaries({"image": "old"}, record=False), [])
+        self.assertEqual(run.check_binaries({"image": "new"}), [])
+        self.assertEqual(run.check_binaries({"image": "other"}), ["image has another binary than before"])
+
+    def test_a_slow_warm_up_is_named_and_the_cell_counts(self):
+        line = "Totals     224311.00    203907.58         0.00"
+        (self.tmp / "good.sh").write_text(
+            f'#!/bin/sh\nd="{self.tmp}/results/$RUN_ID/run1/shardcoredb/warmup"\nmkdir -p "$d"\necho "{line}" > "$d/memtier.log"\n'
+        )
+        cell = release.Cell("good", {"TARGETS": "shardcoredb", "SERVER_CPUS": "0-1"}, 1, script="good.sh")
+        with mock.patch.object(release, "parts", lambda dry: [("one", "One", [cell])]):
+            missing, out = self.run_it()
+        self.assertEqual(missing, 0)
+        self.assertIn("one/good: WARNING: the warm-up of ShardcoreDB reached 224,311/s", out)
+        conditions = (self.tmp / "results/x/publish/one/good/conditions.txt").read_text()
+        self.assertIn("warm-up of shardcoredb: 224,311 requests/s", conditions)
+
     def test_nothing_runs_while_something_else_does(self):
         self.problems = ["a container of something else runs: theirs"]
         missing, _ = self.run_it()

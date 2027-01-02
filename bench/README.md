@@ -1355,6 +1355,12 @@ than before. `caffeinate` runs throughout. A dry run only records all this, and 
 take the lock: it can run beside other work, as its figures mean nothing. It does not start,
 and it ends the cell that runs, while somebody else has the lock.
 
+**A machine that is slow for no visible reason** is only named. `run.sh` warms every server up
+before its tests, and the rate of each warm-up is printed and recorded for every cell. If
+ShardcoreDB stays under 300,000 requests/s there on 2 cores, the output and `summary.md` have a
+warning, and the cell counts all the same. The threshold is for the laptop of the published
+figures, where the rate is usually 345,000 to 370,000.
+
 **When something fails.** A cell that fails is tried once more; its first attempt stays beside it
 as `<cell>.failed1`. Then the next cell runs. The end of the output, `summary.md` and
 the exit status (1) say what is missing. **The same command again** runs only what is missing.

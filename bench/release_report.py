@@ -178,6 +178,8 @@ def conditions(record):
         f"most servers of the harness at one time: {max(len(s['servers']) for s in states)}",
         f"database servers on the host itself: {', '.join(sorted({n for s in states for n in s['host_servers']})) or 'none'}",
     ]
+    for target, rates in record.get("warmup", {}).items():
+        lines.append(f"warm-up of {target}: {', '.join(f'{r:,}' for r in rates)} requests/s")
     for kind in ("running", "paused"):
         most = max((s[kind] for s in states), key=len)
         lines.append(f"containers of other work, {kind}: {len(most)} at most")
