@@ -1,0 +1,32 @@
+t_s	fault	node	serving_again_ms	no_write_answered_ms	snapshot	failed	detail
+87.9	pause-leader	2	7075	2128	0	0	stopped, continued after 7.019s
+218.0	kill	2	6575	0	0	0	killed, started again after 6.432s
+319.7	pause	3	3720	0	0	0	stopped, continued after 3.669s
+400.7	replace	3	2439	0	0	0	replaced by node 4: node 4 added at 127.0.0.1:28828 as a learner and started with --cluster-state join: MEMBER ADD 4 127.0.0.1:28828, 2 attempts, 0 without a reply; node 3: -READONLY Node 1 leads the cluster; nothing was done, send the command there; node 1: +OK; node 4 promoted (node 1 had it as a learner in 2 of 2 shards, connected, behind by 0): MEMBER PROMOTE 4, 1 attempts, 0 without a reply; node 1: +OK; node 3 removed (replaced): MEMBER REMOVE 3, 1 attempts, 0 without a reply; node 1: +OK; sent again: MEMBER REMOVE 3, 1 attempts, 0 without a reply; node 1: +OK; the node ended by itself
+569.6	kill-leader	4	4709	2236	0	0	killed, started again after 3.949s
+670.2	pause	4	9543	0	0	0	stopped, continued after 9.488s
+746.8	kill	1	5067	0	0	0	killed, started again after 4.923s
+816.4	snapshot	4	11170	0	1	0	killed, started again after 10.525s, when the leader had cut its logs twice in every shard; the node took 2 snapshots of another node in
+952.8	pause-leader	1	5705	1397	0	0	stopped, continued after 5.68s
+1042.0	kill	2	5665	0	0	0	killed, started again after 5.477s
+1146.8	kill-leader	1	4521	2512	0	0	killed, started again after 4.383s
+1243.0	pause	4	8445	0	0	0	stopped, continued after 8.414s
+1372.0	pause	4	5303	0	0	0	stopped, continued after 5.266s
+1510.0	kill	2	4208	0	0	0	killed, started again after 4.079s
+1658.4	snapshot	1	12669	0	1	0	killed, started again after 12.527s, when the leader had cut its logs twice in every shard; the node took 2 snapshots of another node in
+1789.8	replace	2	2206	0	0	0	replaced by node 5: node 5 added at 127.0.0.1:18381 as a learner and started with --cluster-state join: MEMBER ADD 5 127.0.0.1:18381, 1 attempts, 0 without a reply; node 4: +OK; sent again: MEMBER ADD 5 127.0.0.1:18381, 1 attempts, 0 without a reply; node 4: +OK; node 5 promoted (node 4 had it as a learner in 2 of 2 shards, connected, behind by 2): MEMBER PROMOTE 5, 2 attempts, 0 without a reply; node 5: -READONLY Node 4 leads the cluster; nothing was done, send the command there; node 4: +OK; node 2 removed (replaced): MEMBER REMOVE 2, 2 attempts, 0 without a reply; node 1: -READONLY Node 4 leads the cluster; nothing was done, send the command there; node 4: +OK; the node ended by itself
+1896.9	kill-leader	5	3026	1917	0	0	killed, started again after 2.888s
+1981.6	kill	5	3155	0	0	0	killed, started again after 2.342s
+2157.0	snapshot	1	8153	0	1	0	killed, started again after 8.016s, when the leader had cut its logs twice in every shard; the node took 1 snapshots of another node in
+2250.3	kill	4	3059	0	0	0	killed, started again after 2.642s
+2317.4	pause	4	3037	0	0	0	stopped, continued after 3.019s
+2494.1	pause	5	6756	0	0	0	stopped, continued after 6.722s
+2633.0	pause-leader	5	3433	2107	0	0	stopped, continued after 3.425s
+2713.9	replace	5	2550	0	0	0	replaced by node 6: node 6 added at 127.0.0.1:25670 as a learner and started with --cluster-state join: MEMBER ADD 6 127.0.0.1:25670, 2 attempts, 0 without a reply; node 5: -READONLY Node 1 leads the cluster; nothing was done, send the command there; node 1: +OK; node 6 promoted (node 1 had it as a learner in 2 of 2 shards, connected, behind by 1): MEMBER PROMOTE 6, 1 attempts, 0 without a reply; node 1: +OK; node 5 removed (replaced): MEMBER REMOVE 5, 1 attempts, 0 without a reply; node 1: +OK; the node ended by itself
+2782.7	kill	6	6297	0	0	0	killed, started again after 5.425s
+2884.0	snapshot	1	8662	0	1	0	killed, started again after 8.521s, when the leader had cut its logs twice in every shard; the node took 2 snapshots of another node in
+3038.1	kill-leader	4	7421	1931	0	0	killed, started again after 7.29s
+3186.4	pause	1	5036	0	0	0	stopped, continued after 5.004s
+3298.4	pause-leader	4	5854	2108	0	0	stopped, continued after 5.808s
+3374.7	replace	6	2045	0	0	0	replaced by node 7: node 7 added at 127.0.0.1:26887 as a learner and started with --cluster-state join: MEMBER ADD 7 127.0.0.1:26887, 1 attempts, 0 without a reply; node 4: +OK; node 7 promoted (node 4 had it as a learner in 2 of 2 shards, connected, behind by 4): MEMBER PROMOTE 7, 1 attempts, 0 without a reply; node 4: +OK; node 6 removed (replaced): MEMBER REMOVE 6, 1 attempts, 0 without a reply; node 4: +OK; the node ended by itself
+3494.3	kill	1	4439	0	0	0	killed, started again after 4.298s

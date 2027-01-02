@@ -1,0 +1,24 @@
+ran for 1h0m26s (1h0m26s without the 0 stalls of the test program, 0s in all)
+4935224 commands answered (2188 of them -OOM), 813 refused by a node that does not serve, 552 without a reply (400 of them had their connection closed by the server, as a write that is done in part has); 1612 writes of keys left open and read back later
+15992 keys used by 8 writers, 2806 of them there at the end; 13 checks with the load standing still
+242 windows of the linearizability test, 0 of them without a verdict
+31 faults:
+  kill         8, no write answered for 0s on average and 0s at most
+  pause        7, no write answered for 0s on average and 0s at most
+  kill-leader  4, no write answered for 2.15s on average and 2.513s at most
+  pause-leader 4, no write answered for 1.935s on average and 2.128s at most
+  snapshot     4, no write answered for 0s on average and 0s at most; the node came back by a snapshot in 4 of them
+  replace      4, no write answered for 0s on average and 0s at most
+  the longest time without an answered write outside of the faults: 93ms
+throughput: 1380 commands per second in the first third after the warm-up, 1380 in the last (63 undisturbed intervals, 44 disturbed)
+latency, 99th percentile: 3.58 ms in the first third after the warm-up, 3.30 ms in the last, highest of an interval 11.51 ms
+resident memory bounded: 69.0 MiB in the first third after the warm-up, 68.6 MiB in the last, the line through the 101 samples rises by 0.2 MiB, highest 73.2 MiB
+memory of the storage engine bounded: 11.1 MiB in the first third after the warm-up, 10.5 MiB in the last, the line through the 101 samples rises by -0.1 MiB, highest 14.7 MiB
+open files bounded: 36.0 in the first third after the warm-up, 36.0 in the last, the line through the 101 samples rises by 0.0, highest 37.0
+threads bounded: 12.0 in the first third after the warm-up, 12.0 in the last, the line through the 101 samples rises by 0.0, highest 19.0
+log files bounded: 4.0 MiB in the first third after the warm-up, 4.0 MiB in the last, the line through the 101 samples rises by 0.0 MiB, highest 6.0 MiB
+number of log files bounded: 2.0 in the first third after the warm-up, 2.0 in the last, the line through the 101 samples rises by 0.0, highest 2.0
+snapshot files bounded: 5.3 MiB in the first third after the warm-up, 5.4 MiB in the last, the line through the 101 samples rises by -0.1 MiB, highest 11.7 MiB
+number of snapshot files bounded: 2.0 in the first third after the warm-up, 2.0 in the last, the line through the 101 samples rises by 0.0, highest 3.0
+910 lines in the logs of the servers, all of them expected unless a failure below says otherwise; 0 were cut by a kill or by another line
+PASS: nothing acknowledged was lost, the nodes hold the same, nothing grew, and the logs have no unexpected line

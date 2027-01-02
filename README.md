@@ -246,7 +246,7 @@ What it does not do:
 How to operate a cluster, what a client has to do, the guarantees and
 all limits are in [docs/replication.md](docs/replication.md). What
 replication costs in throughput, as ratios on one laptop, is in
-[docs/benchmarks.md](docs/benchmarks.md#three-replicated-nodes-2026-12-30).
+[docs/benchmarks.md](docs/benchmarks.md#replication-three-nodes-one-replicated-node-and-the-plain-server).
 
 ## Performance
 

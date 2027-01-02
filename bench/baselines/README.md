@@ -10,6 +10,16 @@ Runs recorded before the project was renamed to ShardcoreDB name the server `ove
 their recorded files (target names, image names, directory names); the READMEs call it
 `shardcoredb`.
 
+## 2027-01-02-docker-desktop-release-0.1.0
+
+Replication on version 0.1.0 (`558477c`): a plain server, one replicated node and three
+nodes with the data directory on the virtual disk, 3 trios per cell with a reference load
+before each; one replicated node with and without a sync; failover with the leader killed,
+20 runs; the start of a node; an hour of a cluster under faults and a campaign of 30 runs
+with cut links: the source of
+[`docs/benchmarks.md`](../../docs/benchmarks.md#replication-three-nodes-one-replicated-node-and-the-plain-server).
+`tables.py` prints every table.
+
 ## 2027-01-02-docker-desktop-release
 
 The figures of version 0.1.0 (`main` at `558477c`), taken with `bench/release.py`: the throughput
