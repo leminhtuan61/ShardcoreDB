@@ -91,6 +91,9 @@ The commands and their options are in [docs/commands.md](docs/commands.md).
   `--multi-key split`: `MSET` and `MGET` of 16 keys reach 0.80 to 0.88 of
   its throughput on 2 and 4 cores
   ([measured](docs/benchmarks.md#what-atomic-commands-across-shards-cost)).
+- Throughput falls by 10 to 12% while a snapshot runs, measured on 2
+  cores with 10,000,000 keys; the aim was less than 10%
+  ([measured](docs/benchmarks.md#a-snapshot-under-load)).
 - All performance figures come from one laptop (a Docker Desktop VM on an
   Apple M1 Pro) and say nothing about more than 4 cores.
 

@@ -110,6 +110,8 @@ of the code on `main`, then those of a [replicated cluster](#replication).
 - A snapshot is not one instant across shards (see [Snapshots](snapshots.md#what-a-snapshot-contains)).
 - While a snapshot runs, a thread gives the snapshot a fortieth of its time when it is
   busy with clients, so under load a snapshot takes longer than on an idle server.
+  Throughput falls by 10 to 12% meanwhile (medians on 2 cores with 10,000,000 keys; the aim was
+  less than 10%, [measured](benchmarks.md#a-snapshot-under-load)).
 - A burst of writes that changes keys faster than the disk takes the snapshot makes the
   snapshot hold copies of those keys in memory, up to a 32nd of the store (at least 8 MiB
   per thread). Beyond that clients' writes wait until the disk has caught up, on all

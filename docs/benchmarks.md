@@ -15,7 +15,7 @@ Sixteen sets of results are published. All come from one laptop, not from real L
 
 | Results | Section |
 |---|---|
-| Version 0.1.0: what atomic commands across shards cost, throughput without pipelining against Valkey on 1, 2 and 4 cores, and memory per key | [Version 0.1.0, 2027-01-02](#version-010-2027-01-02) |
+| Version 0.1.0: what atomic commands across shards cost, throughput without pipelining against Valkey on 1, 2 and 4 cores, memory per key, a snapshot under load, and latency with a hot key | [Version 0.1.0, 2027-01-02](#version-010-2027-01-02) |
 | Throughput and latency against Valkey on 1, 2 and 4 server cores | [Local results, 2026-12-23](#local-results-2026-12-23) |
 | Storage microbenchmarks at 10,000,000 keys, and the cost of a snapshot under load against Valkey's `BGSAVE` | [Storage microbenchmarks and snapshot cost, 2026-12-24](#storage-microbenchmarks-and-snapshot-cost-2026-12-24) |
 | Skewed and hot keys, 1 to 4 KB values, multi-key commands, up to 10,000 connections, mass expiry, restart from a snapshot, the snapshot under load after its fix, and the cells missing from 2026-12-23 | [Other workloads, 2026-12-28](#other-workloads-2026-12-28) |
@@ -67,8 +67,9 @@ older build of the server) are replaced by the results below. Their files stay i
 **What this is:** the measurement of the release, taken with one command
 ([`bench/release.py`](../bench/README.md#the-measurement-of-a-release)) on `main` at
 `558477c`: what 0.1.0 costs against the last commit before commands on several keys became
-atomic across shards (`e782384`), ShardcoreDB against Valkey 9.2.2 without pipelining, and
-the memory per key next to Valkey and Dragonfly v2.2.1. **These are laptop VM figures**, from
+atomic across shards (`e782384`), ShardcoreDB against Valkey 9.2.2 without pipelining, the
+memory per key next to Valkey and Dragonfly v2.2.1, a snapshot under load, and latency with
+a hot key next to Valkey. **These are laptop VM figures**, from
 the same laptop and VM as every other section; nothing here says anything about more than 4
 cores or about real Linux hardware. A Valkey cluster was not part of the comparison. The raw
 files, the conditions and the paging of the Mac are in
@@ -80,7 +81,7 @@ files, the conditions and the paging of the Mac are in
 | Load generator | memtier 2.6.2 on the other vCPUs, 6 threads × 25 connections = 150, loopback |
 | Keys | 1,000,000 of 16 bytes with values of 32 bytes and a TTL; `mget16` and `mset16` are `MGET` and `MSET` of 16 random keys, so nearly every command has keys on every shard |
 | Runs | before and after: 4 per build, 20 s per test; against Valkey: 3 per server, 30 s per test; the order of the servers changes from run to run, and each run is a fresh server with its own load |
-| Machine | 2027-01-02, 04:48 to 06:31, with no other container running and the preflight without warnings. The Mac was not idle (load average 3.5 to 12.5), and its swap was nearly full but hardly used during the cells |
+| Machine | 2027-01-02, 04:48 to 06:31 for the first three parts below, with no other container running and the preflight without warnings. The Mac was not idle (load average 3.5 to 12.5), and its swap was nearly full but hardly used during the cells |
 
 Medians with the lowest and the highest run in brackets. **†** marks a side with a run in
 which memtier used 70% or more of its vCPUs: a lower bound. A difference is reported only if
@@ -174,7 +175,116 @@ RSS when empty, medians of 3 runs, which differ by 0.6% at most:
 - In the throughput runs the memory per key of ShardcoreDB grew with the threads, as before:
   82 bytes on 1 core, 87 on 2 and 96 on 4, against 124 to 125 for Valkey.
 
-<!-- Latency with a hot key and the snapshot under load: after their second round. -->
+### A machine that was slower from about 06:32 on
+
+The two parts below ran after the others, from 06:32 to 08:13, and six of their cells ran on a
+machine that was slower. Every server is warmed up before its tests. Until then ShardcoreDB
+reached 345,000 to 371,000 requests/s in the warm-up on 2 cores without pipelining, and 316,000
+once; in these cells it reached 205,000 to 280,000:
+
+| cell | warm-up of ShardcoreDB, requests/s |
+|---|---:|
+| `hotkey-50/2c-run3` | 279,845 |
+| `snapshot/mixed-run1` | 224,311 |
+| `snapshot/set-run1` | 230,081 |
+| `snapshot/mixed-run2` | 222,819 |
+| `hotkey-80/2c-run2` | 230,027 |
+| `hotkey-80/2c-run3` | 204,651 |
+
+Valkey was slower in the warm-up of every hot-key cell than in the part against Valkey, by 7 to
+18% on 2 cores and by 9 to 25% on 4. **The cause is not known**: the load average, the paging, sleep and the
+thermal log of macOS do not show it. No cell was left out of the tables for it. The warm-up of
+every cell is in the [README of the results](../bench/baselines/2027-01-02-docker-desktop-release/README.md).
+
+### A snapshot under load
+
+The [snapshot test](#the-cost-of-a-snapshot-under-load-after-the-fix) again, for ShardcoreDB
+only: 10,000,000 keys, 2 cores, 150 connections, pipeline 1, one `BGSAVE` 35 s in, 3 runs with
+each load. The shares compare the seconds of the snapshot with the 30 s before it:
+
+| | `mixed` | `set` | `mixed`, 2026-12-28 |
+|---|---:|---:|---:|
+| ops/s in the 30 s before | 201,901 [195,513..321,934] | 314,617 [207,727..325,637] | 314,326 [311,647..315,748] |
+| ops change over the snapshot | **−10.2%** [−14.9..−7.6] | **−11.9%** [−15.5..−9.6] | −8.8% [−9.8..−8.1] |
+| worst second | −30.0% [−61.2..−26.2] | −47.3% [−64.8..−29.7] | −24.6% [−26.6..−24.5] |
+| requests lost in total | 533,781 [388,151..1,295,297] | 752,897 [643,978..1,258,700] | 774,996 [684,776..852,717] |
+| p99 ms, 30 s before | 1.73 [1.10..1.78] | 1.07 [1.07..1.73] | 0.90 [0.83..0.97] |
+| highest per-second p99 during, ms | 8.06 [5.54..12.73] | 4.22 [3.36..38.66] | 2.65 [1.81..2.72] |
+| p99 ms, 30 s after | 1.61 [1.03..1.70] | 1.03 [0.99..1.77] | 0.94 [0.84..0.97] |
+| snapshot, s | 25.9 [25.6..26.5] | 24.7 [24.7..25.7] | 27.4 [26.5..27.5] |
+| size, MB | 650 | 650 | 650 |
+| RSS change | +0.4% | +0.3% | +0.2% |
+
+- **Throughput drop under 10% while the snapshot runs: missed**, with 10.2% in `mixed` and 11.9%
+  in `set`. On 2026-12-28 it was met with 8.8%.
+- **The slow machine does not explain it.** The three runs that were not slow lost 14.9%
+  (`mixed`), 15.5% and 9.6% (`set`); the three slow ones lost 10.2% and 7.6% (`mixed`) and 11.9%
+  (`set`).
+- The worst second and the highest p99 are worse than on 2026-12-28 as well, in `mixed` without
+  overlap in the p99. Why was not looked into, and the builds were not run side by side.
+- **RSS increase under 5%: met**, with 0.4% at most. No write was held back and no thread waited
+  for the disk.
+- Valkey was not measured again.
+
+### Latency with a hot key
+
+The [hot-key test](../bench/README.md#latency-with-a-hot-key) sends requests at a fixed rate, 50%
+and 80% of the lowest peak of the two servers in the part before, and a share of them goes to one
+key that is only read or only written. 3 runs per server, 15 s per step. p99 in ms, median with
+the lowest and the highest run; bold where the runs of the two servers do not overlap:
+
+| cores | requests/s | hot key | share | hot key: `shardcoredb` | hot key: `valkey` | other keys: `shardcoredb` | other keys: `valkey` |
+|---:|---:|---|---:|---:|---:|---:|---:|
+| 2 | 74,000 | none | 0% | – | – | 0.69 [0.66..3.76] | 9.94 [2.34..220] |
+| 2 | 74,000 | read | 25% | 0.55 [0.27..52] | 1.12 [1.01..184] | 0.94 [0.34..69] | 1.12 [1.02..177] |
+| 2 | 74,000 | read | 50% | 0.58 [0.28..4.01] | 2.35 [1.74..4.23] | 0.70 [0.28..3.97] | 2.42 [1.75..4.67] |
+| 2 | 74,000 | read | 75% | 0.28 [0.25..27] | 94 [4.35..177] | 0.32 [0.30..36] | 105 [3.92..175] |
+| 2 | 74,000 | read | 90% | 2.53 [0.65..4.41] | 0.92 [0.51..4.62] | 2.58 [0.63..4.43] | 0.88 [0.52..4.84] |
+| 2 | 74,000 | written | 25% | 0.58 [0.31..44] | 1.70 [0.77..2.22] | 0.59 [0.32..46] | 1.66 [0.78..2.31] |
+| 2 | 74,000 | written | 50% | **0.39 [0.38..0.54]** | 1.52 [1.43..4.52] | **0.40 [0.40..0.55]** | 1.49 [1.45..4.63] |
+| 2 | 74,000 | written | 75% | 5.32 [1.81..6.17] | 1.77 [1.20..81] | 5.90 [1.86..7.22] | 1.88 [1.21..83] |
+| 2 | 74,000 | written | 90% | 1.20 [0.51..61] | 3.71 [0.59..116] | 0.99 [0.56..59] | 3.79 [0.61..116] |
+| 4 | 134,000 | none | 0% | – | – | 3.22 [1.04..158] | 7.92 [0.74..216] |
+| 4 | 134,000 | read | 25% | 2.40 [2.16..6.13] | 1.86 [0.49..2.16] | 3.28 [2.93..8.34] | **2.05 [0.49..2.25]** |
+| 4 | 134,000 | read | 50% | 7.04 [3.24..9.21] | 2.68 [2.59..4.81] | 7.80 [3.22..9.25] | 2.68 [2.64..4.82] |
+| 4 | 134,000 | read | 75% | 1.24 [0.56..135] | 5.16 [2.94..262] | 2.08 [0.84..174] | 5.41 [2.94..258] |
+| 4 | 134,000 | read | 90% | 4.49 [1.70..218] | 1.82 [1.47..220] | 4.79 [1.48..227] | 1.71 [1.42..222] |
+| 4 | 134,000 | written | 25% | 3.14 [1.38..247] | 2.04 [1.05..247] | 4.01 [1.81..271] | 1.84 [1.12..249] |
+| 4 | 134,000 | written | 50% | 4.53 [3.09..343] | 3.84 [3.76..158] | 5.50 [3.56..379] | 3.87 [3.78..165] |
+| 4 | 134,000 | written | 75% | 4.32 [2.28..6.29] | 3.10 [0.55..9.60] | 4.16 [2.42..5.96] | 3.25 [0.55..9.41] |
+| 4 | 134,000 | written | 90% | 3.77 [2.09..11] | 1.01 [0.75..2.45] | 3.10 [2.15..7.22] | 0.99 [0.75..2.42] |
+| 2 | 118,500 | none | 0% | – | – | 1.13 [0.59..222] | 8.75 [1.26..235] |
+| 2 | 118,500 | read | 25% | 55 [23..136] | 4.70 [2.42..219] | 34 [27..162] | 4.96 [2.47..226] |
+| 2 | 118,500 | read | 50% | 2.68 [0.79..328] | 3.78 [3.62..308] | 3.01 [0.89..315] | 3.79 [3.76..313] |
+| 2 | 118,500 | read | 75% | 1.34 [0.48..80] | 4.38 [1.58..226] | 1.43 [0.49..92] | 4.38 [1.58..227] |
+| 2 | 118,500 | read | 90% | 0.54 [0.31..1.55] | 1.91 [1.40..2.73] | 0.56 [0.32..1.57] | 1.93 [1.41..2.71] |
+| 2 | 118,500 | written | 25% | 3.59 [0.48..16] | 3.37 [2.36..33] | 3.66 [0.50..18] | 3.42 [2.31..32] |
+| 2 | 118,500 | written | 50% | 1.05 [0.67..11] | 1.64 [1.38..2.86] | 1.08 [0.68..11] | 1.65 [1.38..2.91] |
+| 2 | 118,500 | written | 75% | 5.42 [2.25..229] | 2.72 [1.81..273] | 5.21 [2.43..212] | 2.71 [1.80..283] |
+| 2 | 118,500 | written | 90% | 21 [1.92..99] | 2.41 [1.74..157] | 27 [1.93..99] | 2.41 [1.74..158] |
+| 4 | 214,500 | none | 0% | – | – | 10 [1.27..284] | 6.70 [2.20..226] |
+| 4 | 214,500 | read | 25% | 6.45 [3.03..8.87] | 3.17 [2.08..4.30] | 7.73 [4.42..13] | 3.21 [2.11..4.42] |
+| 4 | 214,500 | read | 50% | 29 [8.92..220] | 8.90 [2.46..283] | 32 [9.61..255] | 8.79 [2.53..282] |
+| 4 | 214,500 | read | 75% | 4.86 [3.47..262] | 15 [7.32..260] | 7.24 [3.94..267] | 15 [7.61..262] |
+| 4 | 214,500 | read | 90% | 6.45 [5.12..6.52] | 11 [1.54..300] | 6.66 [5.75..7.25] | 11 [1.55..300] |
+| 4 | 214,500 | written | 25% | 15 [9.08..231] | 6.85 [4.47..236] | 16 [9.22..245] | 6.49 [4.37..232] |
+| 4 | 214,500 | written | 50% | 10 [6.78..11] | 3.67 [1.38..8.86] | 9.99 [7.16..11] | 3.67 [1.37..8.99] |
+| 4 | 214,500 | written | 75% | 4.63 [3.58..17] | 9.62 [2.15..51] | 5.31 [3.46..16] | 9.75 [2.17..53] |
+| 4 | 214,500 | written | 90% | 5.17 [3.12..253] | 4.08 [1.85..267] | 3.70 [3.31..269] | 3.97 [1.91..265] |
+
+- **These runs do not separate the two servers in the tail.** At 80% of the peak p99 and p99.9
+  overlap in every step, on 2 and on 4 cores. Single runs of one step go from under 1 ms to more
+  than 200 ms for either server, without a hot key as well, and a part of that is the load generator, which
+  sent requests late.
+- At 50% the p99 of two steps is apart. **On 4 cores with 25% of the requests reading the hot key
+  Valkey is lower** for the other keys: 2.05 ms [0.49..2.25] against 3.28 [2.93..8.34]. On 2 cores
+  with 50% writes to the hot key ShardcoreDB is lower, for the hot key and for the others. With
+  three runs each, about 3 of 34 comparisons come out apart by chance, and 3 did.
+- Nothing follows from these runs about what copies of hot keys cost or gain in latency.
+- Every step reached its rate, without an error or a missing reply.
+
+The median and p99.9, the groups of keys by shard and connection, and the CPU of the servers are in
+[`summary.md`](../bench/baselines/2027-01-02-docker-desktop-release/summary.md).
 
 ### Reproducing these results
 
@@ -1133,6 +1243,8 @@ The 2026-12-24 figures, **before the fix**, are kept next to them:
 "Requests lost" is the rate of the 30 s before times the snapshot's seconds, minus the
 requests answered in them.
 
+- **Measured again on version 0.1.0 the drop is over 10%**: see
+  [A snapshot under load](#a-snapshot-under-load).
 - **The stall is gone**: over the snapshot ShardcoreDB answered 8.8% fewer requests than
   before it, its worst second lost
   25% instead of 88%, and its highest per-second p99 was 2.7 ms instead of 21 ms. No thread

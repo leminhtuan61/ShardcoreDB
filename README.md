@@ -370,6 +370,14 @@ Read these numbers with their limits:
   held the rate and their p99 and p99.9 overlap across runs in every
   cell; ShardcoreDB used about half of Valkey's CPU at 2 cores for the
   same rate.
+- **Latency with a hot key at a fixed rate does not separate them in the
+  tail either** (2027-01-02, version 0.1.0). At 80% of the peak of the
+  slower server the p99 and p99.9 of both overlap in every step, and
+  single runs go from under 1 ms to more than 200 ms for either. At 50%,
+  on 4 cores with 25% of the requests reading the hot key, Valkey's p99 for
+  the other keys is lower (2.05 against 3.28 ms). Nothing follows about a
+  cost or a gain of copies of hot keys
+  ([all steps](docs/benchmarks.md#latency-with-a-hot-key)).
 - **Memory, and how the saving depends on the number of threads**:
   after a load without pipelining ShardcoreDB used 80 to 94 MB of RSS
   and Valkey 130 to 132 MB. Per key that is about 82 bytes on 1 core, 87
@@ -459,12 +467,12 @@ that `77b89fe` contains.
 
 The causes were not looked into. Older results in which ShardcoreDB is
 behind or misses its own target are in the sections below: a lookup at
-2 to 3 times its target and more requests lost over a snapshot than
+2 to 3 times its target, throughput during a snapshot, and more requests lost over a snapshot than
 Valkey, a lower median p99 for Valkey in `set` and `mixed` at 50% of
 its peak rate, and more memory than both other servers at 100,000
 keys.
 
-### Storage and snapshots, 2026-12-24 and 2026-12-28
+### Storage and snapshots, 2026-12-24 to 2027-01-02
 
 On the same laptop: criterion microbenchmarks of one shard's store at
 10,000,000 keys (16-byte keys, 32-byte values, each with a TTL),
@@ -477,10 +485,16 @@ figures, with the load generator in the same VM; they say nothing
 about real hardware or more cores.** Medians of 3 runs, the snapshot
 runs interleaved between the servers. The targets were set before the
 measurements, and nothing was tuned to meet them: ShardcoreDB misses
-one of the four, as a lookup takes 2 to 3 times the 100 ns target.
-The snapshot keeps the drop in throughput under 10%, but it lasts
+two of the four. A lookup takes 2 to 3 times the 100 ns target, and **on
+version 0.1.0 (2027-01-02) the throughput during a snapshot falls by
+10.2% with the `mixed` and by 11.9% with the `set` load**, where under
+10% was the target and 8.8% was measured on 2026-12-28. Some of these
+runs were on a machine that was slower for an unknown reason; the
+others lost 9.6 to 15.5%
+([all runs](docs/benchmarks.md#a-snapshot-under-load)). The snapshot lasts
 about 3 times as long as Valkey's, so over the whole snapshot
-ShardcoreDB answers more requests fewer than Valkey. Ranges,
+ShardcoreDB answered more requests fewer than Valkey on 2026-12-28.
+Valkey was not measured again. Ranges,
 per-second figures and the limits of the method are in
 [docs/benchmarks.md](docs/benchmarks.md#storage-microbenchmarks-and-snapshot-cost-2026-12-24)
 and
@@ -488,16 +502,16 @@ and
 the raw data is in
 [`bench/baselines/2026-12-24-docker-desktop-snapshot/`](bench/baselines/2026-12-24-docker-desktop-snapshot/).
 
-| | target | `shardcoredb` | `valkey` (`BGSAVE`) |
-|---|---|---:|---:|
-| lookup of a key that is there, ns (Linux VM / macOS) | under 100 | 320 / 217, **missed** | not measured |
-| memory per key, bytes (engine accounting / RSS in the VM) | at most 80 | 75.0 / 77.2, met | not measured |
-| snapshot duration, s | | 27.4 | 8.7 |
-| snapshot size, MB | | 650 | 390 |
-| throughput during the snapshot, against the 30 s before | drop under 10% | −8.8% (worst second −25%), met | −49% (worst second −61%) |
-| requests lost over the whole snapshot | | 775,000, **more than Valkey** | 675,000 |
-| highest per-second p99 during the snapshot, ms | | 2.7 | 15 |
-| memory during the snapshot, against the 30 s before | increase under 5% | +0.2%, met | +36% (copy-on-write) |
+| | target | `shardcoredb` | `shardcoredb` 0.1.0, 2027-01-02 | `valkey` (`BGSAVE`) |
+|---|---|---:|---:|---:|
+| lookup of a key that is there, ns (Linux VM / macOS) | under 100 | 320 / 217, **missed** | not measured | not measured |
+| memory per key, bytes (engine accounting / RSS in the VM) | at most 80 | 75.0 / 77.2, met | not measured | not measured |
+| snapshot duration, s | | 27.4 | 25.9 | 8.7 |
+| snapshot size, MB | | 650 | 650 | 390 |
+| throughput during the snapshot, against the 30 s before | drop under 10% | −8.8% (worst second −25%), met | −10.2% (worst second −30%), **missed** | −49% (worst second −61%) |
+| requests lost over the whole snapshot | | 775,000, **more than Valkey** | 534,000 [388,000..1,295,000] | 675,000 |
+| highest per-second p99 during the snapshot, ms | | 2.7 | 8.1 | 15 |
+| memory during the snapshot, against the 30 s before | increase under 5% | +0.2%, met | +0.4%, met | +36% (copy-on-write) |
 
 ### Other workloads, 2026-12-28 to 2026-12-31
 
