@@ -44,7 +44,9 @@ of the code on `main`, then those of a [replicated cluster](#replication).
     the window described below, as before: the owner takes the copies back before it
     accepts a multi-key write, which closes the window for those writes only.
   - They are slower than with `--multi-key split`: a third message per thread, and keys
-    held in between ([what it costs](architecture.md#atomic-across-shards)).
+    held in between. `MSET` of 16 keys reaches 0.80 of the throughput of `split` on 2 cores and
+    0.88 on 4, `MGET` of 16 keys 0.81 and 0.86
+    ([measured](benchmarks.md#what-atomic-commands-across-shards-cost)).
   - **Commands that write the same few keys run one at a time**, however many clients send
     them, and each takes two trips between threads during which the others wait. On 4
     threads 64 clients that all `MSET` the same 8 keys got 1,500 to 1,600 commands per
@@ -108,6 +110,8 @@ of the code on `main`, then those of a [replicated cluster](#replication).
 - A snapshot is not one instant across shards (see [Snapshots](snapshots.md#what-a-snapshot-contains)).
 - While a snapshot runs, a thread gives the snapshot a fortieth of its time when it is
   busy with clients, so under load a snapshot takes longer than on an idle server.
+  Throughput falls by 10 to 12% meanwhile (medians on 2 cores with 10,000,000 keys; the aim was
+  less than 10%, [measured](benchmarks.md#a-snapshot-under-load)).
 - A burst of writes that changes keys faster than the disk takes the snapshot makes the
   snapshot hold copies of those keys in memory, up to a 32nd of the store (at least 8 MiB
   per thread). Beyond that clients' writes wait until the disk has caught up, on all

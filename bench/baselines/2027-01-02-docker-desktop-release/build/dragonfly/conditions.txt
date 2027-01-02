@@ -1,0 +1,13 @@
+commit: 558477cab8f3f812da07cc431d4bb8d7b2c410d2
+start: 2027-01-02 04:46:59
+end: 2027-01-02 04:47:16
+load average of the host (1 min): at the start 7.06, lowest 5.91, highest 7.06, 2 samples
+power: AC
+lid: open
+sleep or wake during the cell: none
+free on the disk of the docker host at the start: 22.8 GB
+most servers of the harness at one time: 0
+database servers on the host itself: mongod
+containers of other work, running: 0 at most
+containers of other work, paused: 2 at most
+binary of docker.dragonflydb.io/dragonflydb/dragonfly:v2.2.1 (sha256): 16a7c224463d083e618bb083e2d4fc15fab6b2566ee8a0f526c5aa1b0679bced

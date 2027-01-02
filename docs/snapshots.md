@@ -65,7 +65,9 @@ Before this design, a change wrote out the whole part of the index it fell into,
 waited for the disk whenever 1 MiB was waiting. On a laptop VM at 10,000,000 keys under a load
 with one write in eleven requests ([benchmarks](benchmarks.md#the-cost-of-a-snapshot-under-load))
 memory rose by only 0.7%, but in the first second or two of the 2 s snapshot the server
-answered 6% to 14% of its earlier rate. The present design has not been measured there yet.
+answered 6% to 14% of its earlier rate. With the present design the snapshot takes 25 to 27 s
+there and throughput falls by 10% to 12% meanwhile, on version 0.1.0, in medians of 3 runs
+([benchmarks](benchmarks.md#a-snapshot-under-load)); less than 10% was the aim and is missed.
 
 ## What a snapshot contains
 

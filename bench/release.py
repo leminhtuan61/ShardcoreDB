@@ -71,6 +71,11 @@ PROGRAMS = {
     "valkey/valkey:9.2.2": "valkey-server",
     "docker.dragonflydb.io/dragonflydb/dragonfly:v2.2.1": "dragonfly",
 }
+# run.sh warms every server up before its tests. Below this rate of ShardcoreDB, in
+# requests/s on 2 cores, the machine is slower than it was for the published figures
+# (345,000 to 370,000/s on the M1 Pro laptop, and 205,000 to 230,000/s in the cells of
+# 2027-01-02 that were slow without any other sign of it).
+WARMUP_CPUS, WARMUP_MIN = "0-1", 300_000
 NOT_SERVERS = {"scbench-client", "scbench-tools", "scbench-hotkey", "scbench-perf", "scbench-sampler"}
 COMPARED_SERVERS = {"shardcoredb", "valkey-server", "redis-server", "dragonfly"}
 OTHER_SERVERS = {"mongod", "postgres", "mysqld", "memcached"}
@@ -95,6 +100,16 @@ def output(*cmd, timeout=120):
         return done.stdout if done.returncode == 0 else ""
     except (OSError, subprocess.TimeoutExpired):
         return ""
+
+
+def warmups(directory):
+    """Requests/s of the warm-up of every server in the directory of a cell."""
+    rates = {}
+    for path in sorted(directory.glob("run*/*/warmup/memtier.log")):
+        totals = re.search(r"^Totals\s+([\d.]+)", path.read_text(errors="replace"), re.M)
+        if totals:
+            rates.setdefault(path.parent.parent.name, []).append(round(float(totals[1])))
+    return rates
 
 
 # ---- what is measured ---------------------------------------------------------
@@ -460,25 +475,36 @@ class Release:
                      for kind in ("failed", "skipped") for p in sorted((target / "mem").glob(f"**/{kind}"))]  # fmt: skip
         after, _ = machine()
         binaries = self.binaries(self.images_of(cell))
-        problems += self.check_binaries(binaries)
+        # An attempt that failed can have ended before it built anything: what is
+        # there then is the image of an earlier commit.
+        problems += self.check_binaries(binaries, record=not problems)
         disturbed = watch.problems + [p for p in self.source_problems() if p]
         if not self.dry:
             problems += disturbed
         record = {
             "part": part, "cell": cell.name, "ok": not problems, "problems": problems, "start": start, "end": end,
             "commit": self.commit, "binaries": binaries, "disturbances": disturbed,
-            "states": [before, *watch.states, after],
+            "warmup": warmups(target), "states": [before, *watch.states, after],
         }  # fmt: skip
         (target / "cell.json").write_text(json.dumps(record, indent=1))
         if problems:
             self.note(f"{part}/{cell.name}: FAILED: {'; '.join(problems)}")
+        elif record["warmup"]:
+            log(f"{part}/{cell.name}: warm-up, requests/s: "
+                + ", ".join(f"{t} {'/'.join(f'{r:,}' for r in rates)}" for t, rates in record["warmup"].items()))  # fmt: skip
+        slow = [r for t, rates in record["warmup"].items() for r in rates if t.startswith("shardcoredb") and r < WARMUP_MIN]
+        if slow and part != "build" and cell.env.get("SERVER_CPUS") == WARMUP_CPUS and not self.dry:
+            self.note(f"{part}/{cell.name}: WARNING: the warm-up of ShardcoreDB reached {min(slow):,}/s, less than "
+                      f"{WARMUP_MIN:,}/s: the machine was slow, and the cell counts all the same")  # fmt: skip
         return not problems
 
-    def check_binaries(self, found):
+    def check_binaries(self, found, record=True):
+        """What is another than before. `record`: the next cells are compared with it."""
         path = self.root / "binaries.json"
         known = json.loads(path.read_text()) if path.exists() else {}
         changed = [f"{image} has another binary than before" for image, sha in found.items() if known.get(image, sha) != sha]
-        path.write_text(json.dumps({**found, **known}, indent=1))
+        if record:
+            path.write_text(json.dumps({**found, **known}, indent=1))
         return changed
 
     def wait_for_child(self, seconds):

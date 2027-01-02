@@ -422,8 +422,8 @@ flowchart LR
 
 ## Multi-key commands
 
-*Status: Implemented. Atomicity across shards is implemented and tested, and not measured
-yet (see [Atomic across shards](#atomic-across-shards)).*
+*Status: Implemented. Atomicity across shards is implemented, tested and measured with `MSET`
+and `MGET` of 16 keys (see [Atomic across shards](#atomic-across-shards)).*
 
 ```mermaid
 flowchart LR
@@ -485,7 +485,9 @@ Measured effect: see [benchmarks](benchmarks.md).
 
 ### Atomic across shards
 
-*Status: Implemented and tested, not measured yet. On by default (`--multi-key atomic`);
+*Status: Implemented and tested. Measured with `MSET` and `MGET` of 16 keys on 2 and 4 cores:
+0.80 to 0.88 of the throughput of `split`
+([benchmarks](benchmarks.md#what-atomic-commands-across-shards-cost)). On by default (`--multi-key atomic`);
 `--multi-key split` turns it off, and a server started with `--peers` always splits. The
 code is [`crates/shardcoredb/src/dispatch/ordered.rs`](../crates/shardcoredb/src/dispatch/ordered.rs).*
 
@@ -703,7 +705,7 @@ A single-key write to one of those keys that arrives in between waits that long:
 handovers between threads, each of which waits for the receiving thread's next loop
 iteration (microseconds when both threads are busy, and a wake-up through the eventfd
 when one sleeps). Reads of the key are not delayed. A workload of `MGET` with `SET` on
-the same keys is part of the measurements for this change.
+the same keys has not been measured.
 
 Commands across shards that conflict with each other run one after another, each with such
 a trip of its own: many clients that `MSET` the same few keys get one command per trip out
@@ -1034,7 +1036,7 @@ removed already.
 | Entries: queued commands, where each key of a command on several keys counts as one, plus watched keys | 16,384 per connection | The command is refused, `EXEC` answers `EXECABORT`; a `WATCH` is refused and watches nothing new |
 | Bytes of the queued requests and the watched keys | 16 MiB per connection | The same |
 | Time between `MULTI` and `EXEC` | None: an open transaction holds no key and keeps nobody waiting, only its bytes | |
-| Time a shard is taken up by one share | None of its own; at most 16,384 entries. Less than 10 ms with small values is the aim. To be measured: a share of 16,384 small writes, and the longest wait of another client of that thread meanwhile. If it takes longer, the limit is lowered or the time is stated here | |
+| Time a shard is taken up by one share | None of its own; at most 16,384 entries. Less than 10 ms with small values is the aim. Not measured yet: a share of 16,384 small writes, and the longest wait of another client of that thread meanwhile. If it takes longer, the limit is lowered or the time is stated here | |
 | Size of the reply | `--output-buffer-hard-limit`, as for every command. The transaction has been carried out when the connection is closed. What the replies take until then: [Clients that do not read](#clients-that-do-not-read) | |
 
 Libraries send ordinary pipelines as transactions (redis-py does by default), with

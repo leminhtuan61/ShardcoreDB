@@ -1,0 +1,13 @@
+commit: 558477cab8f3f812da07cc431d4bb8d7b2c410d2
+start: 2027-01-02 07:10:04
+end: 2027-01-02 07:14:08
+load average of the host (1 min): at the start 4.32, lowest 4.32, highest 9.11, 6 samples
+power: AC
+lid: open
+sleep or wake during the cell: none
+free on the disk of the docker host at the start: 22.8 GB
+most servers of the harness at one time: 1
+database servers on the host itself: mongod
+containers of other work, running: 0 at most
+containers of other work, paused: 2 at most
+binary of scbench-shardcoredb:local (sha256): 292a65cedd5b1800afe8a99b02679043866551c1d8eadd02bb65da4d9c65df91

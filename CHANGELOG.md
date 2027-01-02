@@ -57,6 +57,16 @@ The commands and their options are in [docs/commands.md](docs/commands.md).
   high load have not been tested.
   One node serves all clients, and a client has to find the leader
   itself.
+- A replicated node that has lost the log of a shard is not started, and
+  one whose committed log is not that of its leader stops. The loss of the
+  newest part of a log is not always noticed
+  ([which losses are](docs/replication.md#a-data-directory-that-has-lost-a-part)), and an old `node.meta` that
+  is put back by hand can end the process once.
+- Clients that send large values to a replicated cluster without waiting
+  for the answers can cost the leader its place, because it sends no
+  heartbeat while it cuts its log. What is on its way to a follower is
+  limited to about 6 MiB, but a value of more than about 2 MiB can still
+  overflow the connection to a slow node; what was dropped is sent again.
 - Hashes, lists, sets and sorted sets are never evicted, and next to
   large ones strings are evicted before the memory limit is used in full.
   Their speed and their memory per element have not been measured. A large
@@ -72,6 +82,18 @@ The commands and their options are in [docs/commands.md](docs/commands.md).
   has arrived is lost; the server finds such input by itself after about
   100 ms
   ([which kernels](docs/limitations.md#current-limitations-of-the-code-on-main)).
+- Some kernels close a file late that the server has closed. The server
+  ends a connection before it closes the socket, so the client is told at
+  once; the memory of the socket, or the space of a deleted file, can be
+  given back about 100 ms later
+  ([which kernels](docs/limitations.md#current-limitations-of-the-code-on-main)).
+- Commands on keys of several shards are slower than with
+  `--multi-key split`: `MSET` and `MGET` of 16 keys reach 0.80 to 0.88 of
+  its throughput on 2 and 4 cores
+  ([measured](docs/benchmarks.md#what-atomic-commands-across-shards-cost)).
+- Throughput falls by 10 to 12% while a snapshot runs, measured on 2
+  cores with 10,000,000 keys; the aim was less than 10%
+  ([measured](docs/benchmarks.md#a-snapshot-under-load)).
 - All performance figures come from one laptop (a Docker Desktop VM on an
   Apple M1 Pro) and say nothing about more than 4 cores.
 
